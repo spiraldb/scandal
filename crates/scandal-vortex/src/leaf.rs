@@ -10,8 +10,10 @@ use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::runend::{RunEndArrayExt, RunEndArraySlotsExt};
 use vortex_array::arrays::{
-    Dict, DictArray, Extension, ExtensionArray, PrimitiveArray, RunEnd, VarBinViewArray,
+    Dict, DictArray, Extension, ExtensionArray, Filter, PrimitiveArray, RunEnd, Slice,
+    VarBinViewArray,
 };
+use vortex_array::matcher::Matcher;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::PValue;
@@ -374,8 +376,14 @@ impl LeafNode for VortexFlatLeaf {
             let mut exec_ctx = self.session.create_execution_ctx();
             let canon_codes = codes.execute::<Canonical>(&mut exec_ctx)?.into_array();
             if canon_codes.len() < dict.values().len() {
-                let taken = dict.values().take(canon_codes)?;
-                return taken
+                if self.defer_canonical && dict.values().encoding_id().as_ref() == "vortex.onpair" {
+                    return DictArray::try_new(canon_codes, dict.values().clone())
+                        .map(IntoArray::into_array)
+                        .map(wrap_ext);
+                }
+                return dict
+                    .values()
+                    .take(canon_codes)?
                     .execute::<Canonical>(&mut exec_ctx)
                     .map(IntoArray::into_array)
                     .map(wrap_ext);
@@ -395,11 +403,41 @@ impl LeafNode for VortexFlatLeaf {
                 .map_err(|e| vortex_error::vortex_err!("window start overflow: {e}"))?;
             let hi = usize::try_from(self.row_window.end)
                 .map_err(|e| vortex_error::vortex_err!("window end overflow: {e}"))?;
+            let is_onpair = self.defer_canonical && array.encoding_id().as_ref() == "vortex.onpair";
             array = array.slice(lo..hi)?;
+            if is_onpair {
+                struct NonSlice;
+                impl Matcher for NonSlice {
+                    type Match<'a> = &'a ArrayRef;
+                    fn matches(arr: &ArrayRef) -> bool {
+                        !arr.is::<Slice>()
+                    }
+                    fn try_match(arr: &ArrayRef) -> Option<Self::Match<'_>> {
+                        (!arr.is::<Slice>()).then_some(arr)
+                    }
+                }
+                let mut exec_ctx = self.session.create_execution_ctx();
+                array = array.execute_until::<NonSlice>(&mut exec_ctx)?;
+            }
         }
 
         if !mask.all_true() {
+            let is_onpair = self.defer_canonical && array.encoding_id().as_ref() == "vortex.onpair";
             array = array.filter(mask)?;
+            if is_onpair {
+                struct NonFilter;
+                impl Matcher for NonFilter {
+                    type Match<'a> = &'a ArrayRef;
+                    fn matches(arr: &ArrayRef) -> bool {
+                        !arr.is::<Filter>()
+                    }
+                    fn try_match(arr: &ArrayRef) -> Option<Self::Match<'_>> {
+                        (!arr.is::<Filter>()).then_some(arr)
+                    }
+                }
+                let mut exec_ctx = self.session.create_execution_ctx();
+                array = array.execute_until::<NonFilter>(&mut exec_ctx)?;
+            }
         }
 
         // When `defer_canonical` is false (standalone `Scan` without `vortex-file` session),

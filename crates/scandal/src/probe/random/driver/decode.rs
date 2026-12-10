@@ -8,7 +8,8 @@ use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ChunkedArray, DictArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, Canonical, IntoArray};
+use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
+use crate::morsel::{CanonicalSlots, ColumnCache};
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::budget::{CacheTier, PinnedKind};
@@ -134,6 +135,75 @@ impl Probe {
         collect_tiered_reads(&chunk.plan, rows, &self.proj_cols, true, out)
     }
 
+
+    /// Thread-safe synchronous decode of a single chunk using pre-fetched `bufs` and caller-owned
+    /// `col_cache` / `exec_ctx`. Returns `Ok(None)` if a `Plan::Nested` node requires async I/O.
+    pub(super) fn decode_chunk_projected_sync(
+        files: &[super::FileEntry],
+        proj_cols: &ColMask,
+        canonical_slots: &CanonicalSlots,
+        fi: usize,
+        ci: usize,
+        rows: &RowSet,
+        bufs: &ReadBuffers,
+        col_cache: &mut ColumnCache,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if let Some(cps) = &files[fi].chunks[ci].cached_proj_struct {
+            let mut cols = Vec::with_capacity(cps.field_plans.len());
+            for child in &cps.field_plans {
+                let Some(arr) = decode_projected_plan_sync(
+                    child,
+                    rows,
+                    bufs,
+                    proj_cols,
+                    canonical_slots,
+                    col_cache,
+                    exec_ctx,
+                )?
+                else {
+                    return Ok(None);
+                };
+                cols.push(arr);
+            }
+            let len = cols
+                .first()
+                .map_or_else(|| usize::try_from(rows.len()).unwrap_or(0), ArrayRef::len);
+            let validity = if let Some(val_plan) = &cps.validity_plan {
+                let Some(val_arr) = decode_projected_plan_sync(
+                    val_plan,
+                    rows,
+                    bufs,
+                    proj_cols,
+                    canonical_slots,
+                    col_cache,
+                    exec_ctx,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let bool_arr = val_arr.execute::<BoolArray>(exec_ctx)?;
+                Validity::from(bool_arr.to_bit_buffer())
+            } else if cps.is_nullable {
+                Validity::AllValid
+            } else {
+                Validity::NonNullable
+            };
+            return Ok(Some(
+                StructArray::try_new(cps.field_names.clone(), cols, len, validity)?.into_array(),
+            ));
+        }
+        decode_projected_plan_sync(
+            &files[fi].chunks[ci].plan,
+            rows,
+            bufs,
+            proj_cols,
+            canonical_slots,
+            col_cache,
+            exec_ctx,
+        )
+    }
+
     pub(super) fn decode_chunk_projected(
         &mut self,
         fi: usize,
@@ -218,11 +288,14 @@ impl Probe {
                 vortex_bail!("Plan::List is not yet supported in random-access Probe decode")
             }
             Plan::Nested(nested) => {
+                let masks = self.proj_cols.to_field_masks(nested.dtype());
+                if let Some(arr) = nested.decode_preloaded(rows, &masks, bufs)? {
+                    return Ok(arr);
+                }
                 let mut io_cx =
                     IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
                 let waker = Waker::noop();
                 let mut cx = Context::from_waker(waker);
-                let masks = self.proj_cols.to_field_masks(nested.dtype());
                 let mut fut = nested.execute(rows, &masks, &mut io_cx);
                 match fut.as_mut().poll(&mut cx) {
                     Poll::Ready(res) => res,
@@ -567,6 +640,15 @@ pub(super) fn collect_tiered_reads(
                 offset = end;
             }
         }
+        Plan::Nested(nested) => {
+            let masks = cols.to_field_masks(nested.dtype());
+            let mut tmp = Vec::new();
+            if nested.collect_reads(rows, &masks, &mut tmp)? {
+                for r in tmp {
+                    out.push((r, CacheTier::Data));
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -591,5 +673,189 @@ pub(super) fn project_dtype(dtype: &DType, proj_cols: &ColMask) -> DType {
             Nullability::NonNullable,
         ),
         _ => dtype.clone(),
+    }
+}
+
+fn decode_projected_plan_sync(
+    plan: &Plan,
+    rows: &RowSet,
+    bufs: &ReadBuffers,
+    proj_cols: &ColMask,
+    canonical_slots: &CanonicalSlots,
+    col_cache: &mut ColumnCache,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    match plan {
+        Plan::Leaf(leaf) => {
+            let mut cx = EvalCx::new(canonical_slots, col_cache);
+            Ok(Some(leaf.decode(rows, bufs, &mut cx)?))
+        }
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+            decode_projected_plan_sync(data, rows, bufs, proj_cols, canonical_slots, col_cache, exec_ctx)
+        }
+        Plan::Struct { fields, .. } => {
+            let masks = proj_cols.to_field_masks(fields.dtype());
+            let projected = fields.fields(&masks)?;
+            let mut names = Vec::with_capacity(projected.len());
+            let mut cols = Vec::with_capacity(projected.len());
+            let sf_opt = fields.dtype().as_struct_fields_opt();
+            for (idx, child) in projected {
+                let name = sf_opt
+                    .and_then(|sf| sf.field_name(idx).cloned())
+                    .unwrap_or_else(|| format!("c_{idx}").into());
+                names.push(name);
+                let Some(arr) = decode_projected_plan_sync(
+                    &child,
+                    rows,
+                    bufs,
+                    proj_cols,
+                    canonical_slots,
+                    col_cache,
+                    exec_ctx,
+                )?
+                else {
+                    return Ok(None);
+                };
+                cols.push(arr);
+            }
+            let len = cols
+                .first()
+                .map_or_else(|| usize::try_from(rows.len()).unwrap_or(0), ArrayRef::len);
+            let validity = if let Some(val_plan) = fields.validity()? {
+                let Some(val_arr) = decode_projected_plan_sync(
+                    &val_plan,
+                    rows,
+                    bufs,
+                    proj_cols,
+                    canonical_slots,
+                    col_cache,
+                    exec_ctx,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let bool_arr = val_arr.execute::<BoolArray>(exec_ctx)?;
+                Validity::from(bool_arr.to_bit_buffer())
+            } else if fields.dtype().is_nullable() {
+                Validity::AllValid
+            } else {
+                Validity::NonNullable
+            };
+            let field_names: FieldNames = names.into_iter().collect();
+            Ok(Some(
+                StructArray::try_new(field_names, cols, len, validity)?.into_array(),
+            ))
+        }
+        Plan::Dict { codes, values, .. } => {
+            let Some(codes_arr) = decode_projected_plan_sync(
+                codes,
+                rows,
+                bufs,
+                proj_cols,
+                canonical_slots,
+                col_cache,
+                exec_ctx,
+            )?
+            else {
+                return Ok(None);
+            };
+            let val_rows = RowSet::from_range(0..values.row_count());
+            let Some(vals_arr) = decode_projected_plan_sync(
+                values,
+                &val_rows,
+                bufs,
+                proj_cols,
+                canonical_slots,
+                col_cache,
+                exec_ctx,
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(DictArray::try_new(codes_arr, vals_arr)?.into_array()))
+        }
+        Plan::Nested(nested) => {
+            let masks = proj_cols.to_field_masks(nested.dtype());
+            nested.decode_preloaded(rows, &masks, bufs)
+        }
+        Plan::Sequence(seq) => {
+            let mut chunks = Vec::new();
+            if let Some(bounds) = rows.bounds() {
+                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
+                for i in start_idx..seq.len() {
+                    let cr = seq.child_row_range(i);
+                    if cr.start >= bounds.end {
+                        break;
+                    }
+                    let local = rows.intersect(&RowSet::from_range(cr.clone()));
+                    if !local.is_empty() {
+                        let shifted = shift_row_set_left(&local, cr.start);
+                        let child = seq.materialize(i, None)?;
+                        col_cache.clear();
+                        let Some(arr) = decode_projected_plan_sync(
+                            &child,
+                            &shifted,
+                            bufs,
+                            proj_cols,
+                            canonical_slots,
+                            col_cache,
+                            exec_ctx,
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        chunks.push(arr);
+                        col_cache.clear();
+                    }
+                }
+            }
+            if chunks.len() == 1 {
+                return Ok(Some(chunks.remove(0)));
+            }
+            let out_dt = chunks.first().map_or_else(
+                || project_dtype(seq.dtype(), proj_cols),
+                |c| c.dtype().clone(),
+            );
+            Ok(Some(ChunkedArray::try_new(chunks, out_dt)?.into_array()))
+        }
+        Plan::Concat {
+            children, dtype, ..
+        } => {
+            let mut chunks = Vec::new();
+            let mut offset = 0_u64;
+            for child in children {
+                let c_len = child.row_count();
+                let end = offset.saturating_add(c_len);
+                let local = rows.intersect(&RowSet::from_range(offset..end));
+                if !local.is_empty() {
+                    let shifted = shift_row_set_left(&local, offset);
+                    col_cache.clear();
+                    let Some(arr) = decode_projected_plan_sync(
+                        child,
+                        &shifted,
+                        bufs,
+                        proj_cols,
+                        canonical_slots,
+                        col_cache,
+                        exec_ctx,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    chunks.push(arr);
+                    col_cache.clear();
+                }
+                offset = end;
+            }
+            if chunks.len() == 1 {
+                return Ok(Some(chunks.remove(0)));
+            }
+            let out_dt = chunks.first().map_or_else(
+                || project_dtype(dtype, proj_cols),
+                |c| c.dtype().clone(),
+            );
+            Ok(Some(ChunkedArray::try_new(chunks, out_dt)?.into_array()))
+        }
+        _ => Ok(None),
     }
 }

@@ -250,6 +250,80 @@ impl WorkerExecutor for PumpExecutor<'_> {
     }
 }
 
+impl PartitionStream {
+    /// Drives this partition's worker to its next raw decoded Vortex `ArrayRef` batch,
+    /// bypassing Arrow `RecordBatch` conversion so fused dictionary-aware operators can
+    /// consume `DictArray` / `PrimitiveArray` / `StructArray` chunks with zero copies.
+    pub fn poll_next_vortex(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<VortexResult<vortex_array::ArrayRef>>> {
+        self.parked_registration = None;
+        if matches!(self.state, PartitionState::Finished) {
+            return Poll::Ready(None);
+        }
+        if self.yield_next {
+            self.yield_next = false;
+            self.last_yield = Some(Instant::now());
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+
+        loop {
+            let PartitionState::Active(ref mut worker) = self.state else {
+                return Poll::Ready(None);
+            };
+
+            let mut exec = PumpExecutor(&self.pump);
+            match worker.drive(&mut self.exec_ctx, &mut exec) {
+                Ok(DriveStep::Batch(arr)) => {
+                    if arr.is_empty() {
+                        continue;
+                    }
+                    self.yield_next = self
+                        .last_yield
+                        .is_none_or(|t| t.elapsed() >= self.yield_interval);
+                    return Poll::Ready(Some(Ok(arr)));
+                }
+                Ok(DriveStep::Blocked(waiter)) => {
+                    self.pump.kick();
+                    match waiter.register_scoped(cx.waker().clone()) {
+                        None => continue,
+                        Some(reg) => {
+                            self.parked_registration = Some(reg);
+                            return Poll::Pending;
+                        }
+                    }
+                }
+                Ok(DriveStep::Done) => {
+                    self.state = PartitionState::Finished;
+                    self.lease.mark_completed_cleanly();
+                    self.lease.release();
+                    if let Some(sl) = &mut self.stream_lease {
+                        sl.mark_completed_cleanly();
+                        sl.release();
+                    }
+                    return Poll::Ready(None);
+                }
+                Err(e) => {
+                    self.state = PartitionState::Finished;
+                    self.scan.cancel();
+                    self.lease.release();
+                    if let Some(sl) = &mut self.stream_lease {
+                        sl.release();
+                    }
+                    return Poll::Ready(Some(Err(e)));
+                }
+            }
+        }
+    }
+
+    /// Awaits the next raw decoded Vortex `ArrayRef` batch from this partition.
+    pub async fn next_vortex(&mut self) -> Option<VortexResult<vortex_array::ArrayRef>> {
+        std::future::poll_fn(|cx| self.poll_next_vortex(cx)).await
+    }
+}
+
 impl Stream for PartitionStream {
     type Item = VortexResult<RecordBatch>;
 

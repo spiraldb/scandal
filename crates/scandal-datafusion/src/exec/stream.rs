@@ -530,8 +530,55 @@ pub(super) async fn build_vortex_from_cached(
     } else {
         None
     };
-    let morsel_windows = if let Some(ref chunks) = nat_chunks {
-        split_along_natural_chunks(&surviving_windows, chunks)
+    // Build morsel windows + optional intra-morsel pruned-gap deletes:
+    // 1. Multiple surviving sub-ranges inside the SAME natural chunk are grouped into ONE chunk
+    //    window with the excluded intra-chunk gaps masked via `StaticDeleteSource`, so the shared
+    //    `FlatLayout` segment is fetched and decoded at most once.
+    // 2. When `allowed_ranges` produced many contiguous/adjacent chunks (e.g. n-gram block pruning),
+    //    batch consecutive chunk windows up to 262,144 rows into a single macro-morsel so
+    //    `IoScheduler` submits all adjacent segments in one `ReadBatch` and coalesces them into
+    //    large multi-MiB cloud GETs instead of one GET per 8K-24K chunk.
+    let morsel_groups: Vec<(Range<u64>, Vec<Range<u64>>)> = if let Some(ref chunks) = nat_chunks {
+        let raw_splits = split_along_natural_chunks(&surviving_windows, chunks);
+        // Step 1: merge multiple sub-windows belonging to the same natural chunk.
+        let mut per_chunk: Vec<(usize, Range<u64>, Vec<Range<u64>>)> =
+            Vec::with_capacity(raw_splits.len());
+        for w in raw_splits {
+            let c_idx = chunks.partition_point(|c| c.end <= w.start);
+            if let Some(last) = per_chunk.last_mut()
+                && last.0 == c_idx
+            {
+                if w.start > last.1.end {
+                    last.2.push(last.1.end..w.start);
+                }
+                last.1.end = w.end;
+            } else {
+                per_chunk.push((c_idx, w, Vec::new()));
+            }
+        }
+        // Step 2: when scanning many surviving windows (especially on cloud storage), group
+        // strictly contiguous chunk windows up to `CLOUD_MACRO_MORSEL_ROWS` so adjacent Vortex
+        // flat segments are submitted together in one `ReadBatch` and coalesced into one GET.
+        const MACRO_MORSEL_ROWS: u64 = 1_048_576;
+        let mut grouped: Vec<(Range<u64>, Vec<Range<u64>>)> = Vec::with_capacity(per_chunk.len());
+        if allowed_ranges.is_some() {
+            for (_c_idx, win, mut gaps) in per_chunk {
+                if let Some((last_win, last_gaps)) = grouped.last_mut()
+                    && last_win.end == win.start
+                    && win.end.saturating_sub(last_win.start) <= MACRO_MORSEL_ROWS
+                {
+                    last_win.end = win.end;
+                    last_gaps.append(&mut gaps);
+                } else {
+                    grouped.push((win, gaps));
+                }
+            }
+        } else {
+            for (_c_idx, win, gaps) in per_chunk {
+                grouped.push((win, gaps));
+            }
+        }
+        grouped
     } else {
         let mut mw = Vec::new();
         for win in surviving_windows {
@@ -542,22 +589,63 @@ pub(super) async fn build_vortex_from_cached(
                 let mut pos = win.start;
                 while pos < win.end {
                     let next = (pos + target).min(win.end);
-                    mw.push(pos..next);
+                    mw.push((pos..next, Vec::new()));
                     pos = next;
                 }
             } else {
-                mw.push(win);
+                mw.push((win, Vec::new()));
             }
         }
         mw
     };
 
-    let mut children = Vec::with_capacity(morsel_windows.len());
+    let mut children = Vec::with_capacity(morsel_groups.len());
     let mut total_surv_rows = 0_u64;
-    for win in morsel_windows {
+    for (win, gap_deletes) in morsel_groups {
         total_surv_rows = total_surv_rows.saturating_add(win.end.saturating_sub(win.start));
         let child = base_cx.with_row_window(Some(win.clone())).lower(root)?;
-        children.push(attach_window_deletes(child, win, deleted_rows));
+        let child = if gap_deletes.is_empty() {
+            attach_window_deletes(child, win, deleted_rows)
+        } else {
+            // Combine intra-chunk gap deletes with any existing table delete mask.
+            let mut merged_runs = Vec::with_capacity(gap_deletes.len());
+            for g in gap_deletes {
+                let s = g.start.saturating_sub(win.start);
+                let e = g.end.saturating_sub(win.start);
+                if s < e {
+                    merged_runs.push(s..e);
+                }
+            }
+            if let Some(del) = deleted_rows {
+                let win_len = win.end.saturating_sub(win.start);
+                for r in del.to_runs_vec() {
+                    let s = r.start.max(win.start);
+                    let e = r.end.min(win.end);
+                    if s < e {
+                        merged_runs.push((s - win.start)..(e - win.start).min(win_len));
+                    }
+                }
+                merged_runs.sort_by_key(|r| (r.start, r.end));
+                let mut coalesced: Vec<Range<u64>> = Vec::with_capacity(merged_runs.len());
+                for r in merged_runs {
+                    if let Some(last) = coalesced.last_mut()
+                        && r.start <= last.end
+                    {
+                        last.end = last.end.max(r.end);
+                    } else {
+                        coalesced.push(r);
+                    }
+                }
+                merged_runs = coalesced;
+            }
+            Arc::new(Plan::Deleted {
+                data: child,
+                deletes: Arc::new(StaticDeleteSource(RowSet::from_sorted_disjoint_runs(
+                    merged_runs,
+                ))),
+            })
+        };
+        children.push(child);
     }
     if children.len() == 1
         && let Some(only) = children.pop()

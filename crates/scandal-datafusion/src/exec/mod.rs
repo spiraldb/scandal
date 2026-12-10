@@ -40,6 +40,7 @@ use scandal_parquet::ParquetPlanBuilder;
 use scandal_vortex::{DEFAULT_VORTEX_MORSEL_ROWS, VortexPlanBuilder};
 use tokio::sync::OnceCell;
 use vortex_array::dtype::DType;
+use vortex_expr::Expression;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
@@ -104,6 +105,8 @@ pub struct ScandalExec {
     runtime_bloom: Option<Arc<crate::rules::RuntimeBloomAttachment>>,
     zone_sort_order: Option<(FieldId, SortOptions)>,
     nested_field_masks: Option<Arc<[FieldMask]>>,
+    pushed_output_exprs: Option<Arc<[(String, vortex_expr::Expression)]>>,
+    projected_expr: Option<Expression>,
     file_int_bounds: Arc<FxHashMap<FieldId, (i64, i64)>>,
     cached_files: Option<Arc<[CachedFileMetadata]>>,
     file_row_ranges: Option<Arc<[Option<Vec<Range<u64>>>]>>,
@@ -211,6 +214,8 @@ impl ScandalExec {
             runtime_bloom: None,
             zone_sort_order: None,
             nested_field_masks: None,
+            pushed_output_exprs: None,
+            projected_expr: None,
             file_int_bounds: Arc::new(FxHashMap::default()),
             cached_files: None,
             file_row_ranges: None,
@@ -608,6 +613,55 @@ impl ScandalExec {
         next
     }
 
+    /// Optional pushed output expressions (`Emit::Project(pack(...))`) from [`ScandalProjectionPushdownRule`](crate::optimizer::ScandalProjectionPushdownRule).
+    #[must_use]
+    pub fn pushed_output_exprs(&self) -> Option<&[(String, vortex_expr::Expression)]> {
+        self.pushed_output_exprs.as_deref()
+    }
+
+    /// Clones this `ScandalExec` with pushed Vortex output projection expressions and target Arrow schema.
+    #[must_use]
+    pub fn clone_with_pushed_output_exprs(
+        &self,
+        exprs: Vec<(String, vortex_expr::Expression)>,
+        output_schema: SchemaRef,
+    ) -> Self {
+        let mut next = self.fresh_clone();
+        let n = exprs.len();
+        next.pushed_output_exprs = Some(Arc::from(exprs));
+        next.projected_expr = None;
+        next.projected_schema = Arc::clone(&output_schema);
+        next.sorted_projected_schema = Arc::clone(&output_schema);
+        next.col_perm = Arc::from((0..n).collect::<Vec<_>>());
+        next.is_identity_perm = true;
+        next.nested_field_masks = None;
+        next.cache = Arc::new(build_plan_properties(&output_schema, self.output_partitions));
+        next
+    }
+
+    /// Optional pushed-down `Emit::Project` Vortex expression (e.g. `try_variant_get` projections).
+    #[must_use]
+    pub fn projected_expr(&self) -> Option<&Expression> {
+        self.projected_expr.as_ref()
+    }
+
+    /// Clones this `ScandalExec` with a pushed-down `Emit::Project` expression and output schema
+    /// (preserving `self.projection` so already-attached `dynamic_filters` stay aligned).
+    #[must_use]
+    pub fn clone_with_projected_expr(&self, expr: Expression, output_schema: SchemaRef) -> Self {
+        let n = output_schema.fields().len();
+        let identity: Vec<usize> = (0..n).collect();
+        let mut next = self.fresh_clone();
+        next.projected_expr = Some(expr);
+        next.pushed_output_exprs = None;
+        next.projected_schema = Arc::clone(&output_schema);
+        next.sorted_projected_schema = Arc::clone(&output_schema);
+        next.col_perm = Arc::from(identity.as_slice());
+        next.is_identity_perm = true;
+        next.cache = Arc::new(build_plan_properties(&output_schema, self.output_partitions));
+        next
+    }
+
     /// Pre-parsed file footers & zone-index cache, if present.
     #[must_use]
     pub const fn cached_metadata(&self) -> Option<&Arc<[CachedFileMetadata]>> {
@@ -677,6 +731,8 @@ impl ScandalExec {
         next.limit = None;
         next.zone_sort_order = None;
         next.nested_field_masks = None;
+        next.pushed_output_exprs = None;
+        next.projected_expr = None;
         next
     }
 
@@ -706,6 +762,8 @@ impl ScandalExec {
             runtime_bloom: self.runtime_bloom.as_ref().map(Arc::clone),
             zone_sort_order: self.zone_sort_order,
             nested_field_masks: self.nested_field_masks.as_ref().map(Arc::clone),
+            pushed_output_exprs: self.pushed_output_exprs.as_ref().map(Arc::clone),
+            projected_expr: self.projected_expr.clone(),
             file_int_bounds: Arc::clone(&self.file_int_bounds),
             cached_files: self.cached_files.as_ref().map(Arc::clone),
             file_row_ranges: self.file_row_ranges.as_ref().map(Arc::clone),
@@ -722,6 +780,195 @@ impl ScandalExec {
             metrics,
             global_counters,
         }
+    }
+
+    pub(crate) fn cached_file_count(&self) -> usize {
+        self.cached_files.as_ref().map_or(0, |c| c.len())
+    }
+
+    pub(crate) fn with_selected_files(&self, selected: &[usize]) -> Self {
+        let mut clone = self.fresh_clone();
+        let n = self.cached_file_count();
+        if n > 0 {
+            let mut ranges: Vec<Option<Vec<Range<u64>>>> = vec![Some(Vec::new()); n];
+            for &idx in selected {
+                if idx < n {
+                    ranges[idx] = self
+                        .file_row_ranges
+                        .as_ref()
+                        .and_then(|arr| arr.get(idx).cloned())
+                        .flatten();
+                }
+            }
+            clone.file_row_ranges = Some(Arc::from(ranges));
+        }
+        clone
+    }
+
+    /// Reads whole-file `min` (or `max`) `i64` bounds for `val_expr` directly from cached Vortex
+    /// footers and preloaded `Zoned` segments in memory (zero I/O). Supports both top-level
+    /// columns (`get_item`) and completely-shredded `variant_get` leaves.
+    pub(crate) fn cached_vortex_file_i64_bounds(
+        &self,
+        val_expr: &vortex_expr::Expression,
+        is_max: bool,
+    ) -> Option<Vec<(Option<i64>, usize)>> {
+        use vortex_array::VortexSessionExecute as _;
+        use vortex_array::arrays::StructArray;
+        use vortex_array::serde::SerializedArray;
+        use vortex_array::stats::Stat;
+        use vortex_layout::layouts::file_stats::FileStats;
+        use vortex_layout::layouts::flat::Flat;
+        use vortex_layout::layouts::zoned::Zoned;
+
+        if self.format != ScandalFormat::Vortex || self.with_row_address {
+            return None;
+        }
+        let cached = self.cached_files.as_ref()?;
+        if cached.is_empty() {
+            return None;
+        }
+
+        // Parse either `get_item(root, col)` or `variant_get(get_item(root, col), path, dtype)`.
+        let mut variant_targets = Vec::new();
+        scandal_vortex::collect_promoted_variant_targets_unbound(val_expr, &mut variant_targets);
+        let direct_col: Option<String> = if variant_targets.is_empty() {
+            val_expr
+                .as_opt::<vortex_array::scalar_fn::builtin::get_item::GetItem>()
+                .filter(|_| val_expr.children().len() == 1 && val_expr.child(0).is_root())
+                .map(|n| n.as_ref().to_string())
+        } else {
+            None
+        };
+        if variant_targets.len() != 1 && direct_col.is_none() {
+            return None;
+        }
+
+        let stat = if is_max { Stat::Max } else { Stat::Min };
+        let trunc_name = if is_max {
+            "max_is_truncated"
+        } else {
+            "min_is_truncated"
+        };
+        let mut ctx = self.vortex_session.create_execution_ctx();
+        let mut out = Vec::with_capacity(cached.len());
+
+        for (file_idx, item) in cached.iter().enumerate() {
+            // Skip files explicitly excluded by existing file_row_ranges.
+            if let Some(ref fr) = self.file_row_ranges
+                && let Some(Some(ranges)) = fr.get(file_idx)
+                && ranges.is_empty()
+            {
+                continue;
+            }
+            let CachedFileMetadata::Vortex {
+                footer,
+                zone_segments,
+                ..
+            } = item
+            else {
+                return None;
+            };
+
+            let field_layout_opt = if let Some((src_col, path, dt)) = variant_targets.first() {
+                scandal_vortex::resolve_complete_shredded_leaf(footer.layout(), src_col, path, dt)
+                    .ok()
+                    .flatten()
+            } else if let Some(ref col_name) = direct_col {
+                let mut root = Arc::clone(footer.layout());
+                while let Some(fs) = root.as_opt::<FileStats>() {
+                    root = match fs.child() {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    };
+                }
+                root.dtype()
+                    .as_struct_fields_opt()
+                    .and_then(|sf| sf.find(col_name.as_str()))
+                    .and_then(|idx| root.slot(idx + 1).ok().flatten())
+            } else {
+                None
+            };
+
+            let mut bound: Option<i64> = None;
+            if let Some(mut fl) = field_layout_opt {
+                while let Some(fs) = fl.as_opt::<FileStats>() {
+                    fl = match fs.child() {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    };
+                }
+                if let Some(zoned) = fl.as_opt::<Zoned>() {
+                    // Pick the coarsest zone map (largest zone_len, typically 1-row whole-file `zones_0`).
+                    if let Some((slot_idx, _)) = zoned
+                        .zone_maps()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, zm)| !zm.aggregate_fns().is_empty())
+                        .filter_map(|(idx, zm)| {
+                            let zl = u64::try_from(zm.zone_len()).ok()?;
+                            (zl > 0).then_some((idx + 1, zl))
+                        })
+                        .max_by_key(|&(_, zl)| zl)
+                        && let Ok(Some(stats_layout)) = fl.slot(slot_idx)
+                        && let Some(flat) = stats_layout.as_opt::<Flat>()
+                        && let Some(&seg_id) = stats_layout.segment_ids().first()
+                        && let Some(handle) = zone_segments.get(&(*seg_id))
+                    {
+                        let nzones = usize::try_from(stats_layout.row_count()).unwrap_or(0);
+                        if nzones > 0
+                            && let Ok(parts) = match flat.array_tree() {
+                                Some(tree) => SerializedArray::from_flatbuffer_and_segment(
+                                    tree.clone(),
+                                    handle.clone(),
+                                ),
+                                None => SerializedArray::try_from(handle.clone()),
+                            }
+                            && let Ok(arr) = parts.decode(
+                                stats_layout.dtype(),
+                                nzones,
+                                flat.array_ctx(),
+                                &self.vortex_session,
+                            )
+                            && let Ok(st) = arr.execute::<StructArray>(&mut ctx)
+                            && let Ok(Some(stat_col)) = canon_stat_field(&st, stat, &mut ctx)
+                        {
+                            let trunc_col = canon_named_field(&st, trunc_name, &mut ctx).ok().flatten();
+                            let mut all_known = true;
+                            for z in 0..nzones {
+                                let is_trunc = trunc_col
+                                    .as_ref()
+                                    .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
+                                    .and_then(|s| s.as_bool_opt()?.value())
+                                    .unwrap_or(false);
+                                if is_trunc {
+                                    all_known = false;
+                                    break;
+                                }
+                                let val_opt = stat_col
+                                    .execute_scalar(z, &mut ctx)
+                                    .ok()
+                                    .and_then(|s| s.as_primitive_opt()?.as_::<i64>());
+                                let Some(v) = val_opt else {
+                                    all_known = false;
+                                    break;
+                                };
+                                bound = Some(match bound {
+                                    None => v,
+                                    Some(cur) => if is_max { cur.max(v) } else { cur.min(v) },
+                                });
+                            }
+                            if !all_known {
+                                bound = None;
+                            }
+                        }
+                    }
+                }
+            }
+            out.push((bound, file_idx));
+        }
+
+        Some(out)
     }
 
     /// Lowers all backing files/partitions into a root [`Plan`] + [`IoScheduler`] + [`SharedIoPump`],
@@ -745,6 +992,7 @@ impl ScandalExec {
                 &[],
                 one_zone_per_morsel,
                 &OpenTimeDynamicPruning::default(),
+                None,
                 None,
             )
             .await?;
@@ -787,6 +1035,37 @@ impl ScandalExec {
             one_zone_per_morsel,
             open_dyn,
             Some(&compile_bp),
+            None,
+        )
+        .await
+    }
+
+    #[expect(clippy::type_complexity)]
+    pub(crate) async fn open_plan_for_custom_blueprint_with_emit_zone<F>(
+        &self,
+        emit_zone_col: Option<usize>,
+        one_zone_per_morsel: bool,
+        open_dyn: &OpenTimeDynamicPruning,
+        compile_bp: F,
+    ) -> DFResult<(
+        Arc<Plan>,
+        Arc<Blueprint>,
+        ColMask,
+        Arc<IoScheduler>,
+        Arc<SharedIoPump>,
+        bool,
+        u64,
+    )>
+    where
+        F: Fn(&DType, &[PushedPredicate]) -> DFResult<Arc<Blueprint>> + Send + Sync,
+    {
+        self.open_plan_with_zone_cols_and_dyn_pruning(
+            &[],
+            &[],
+            one_zone_per_morsel,
+            open_dyn,
+            Some(&compile_bp),
+            emit_zone_col,
         )
         .await
     }
@@ -801,6 +1080,7 @@ impl ScandalExec {
         custom_compile_bp: Option<
             &(dyn Fn(&DType, &[PushedPredicate]) -> DFResult<Arc<Blueprint>> + Send + Sync),
         >,
+        emit_zone_col: Option<usize>,
     ) -> DFResult<(
         Arc<Plan>,
         Arc<Blueprint>,
@@ -879,46 +1159,81 @@ impl ScandalExec {
             proj_ids.push(FieldId(n_tbl + 1));
         }
         let proj_mask = ColMask::from_indices(proj_ids);
+        let compile_default_bp = |dt: &vortex_array::dtype::DType,
+                                  preds: &[PushedPredicate],
+                                  skip_unselective: bool|
+         -> DFResult<Arc<Blueprint>> {
+            let f = PushedPredicate::bind_conjunction(preds, dt).map_err(vortex_to_df_err)?;
+            if let Some(ref out_exprs) = self.pushed_output_exprs {
+                let packed = vortex_expr::pack(
+                    out_exprs
+                        .iter()
+                        .map(|(n, e)| (vortex_array::dtype::FieldName::from(n.as_str()), e.clone())),
+                    vortex_array::dtype::Nullability::NonNullable,
+                )
+                .bind(dt)
+                .and_then(|b| b.optimize_recursive())
+                .map_err(vortex_to_df_err)?;
+                let mut bp = Blueprint::compile_emit_with_session(
+                    f,
+                    scandal::plan::Emit::Project(packed),
+                    &self.vortex_session,
+                );
+                if skip_unselective {
+                    bp = bp.with_skip_unselective_dynamic(true);
+                }
+                Ok(Arc::new(bp))
+            } else if let Some(ref proj_expr) = self.projected_expr {
+                let bound_proj = proj_expr
+                    .bind(dt)
+                    .and_then(|b| b.optimize_recursive())
+                    .map_err(vortex_to_df_err)?;
+                let mut bp = Blueprint::compile_emit_with_session(
+                    f,
+                    scandal::plan::Emit::Project(bound_proj),
+                    &self.vortex_session,
+                );
+                if skip_unselective {
+                    bp = bp.with_skip_unselective_dynamic(true);
+                }
+                Ok(Arc::new(bp))
+            } else if let Some(ref masks) = self.nested_field_masks {
+                let mut bp = Blueprint::compile_masks(dt, f, masks).map_err(vortex_to_df_err)?;
+                if skip_unselective {
+                    bp = bp.with_skip_unselective_dynamic(true);
+                }
+                Ok(Arc::new(bp))
+            } else {
+                let mut bp =
+                    Blueprint::compile(dt, f, proj_mask.clone()).map_err(vortex_to_df_err)?;
+                if skip_unselective {
+                    bp = bp.with_skip_unselective_dynamic(true);
+                }
+                Ok(Arc::new(bp))
+            }
+        };
+
         let is_static_unmasked = custom_compile_bp.is_none()
             && all_preds.len() == self.pushed_predicates.len()
-            && self.nested_field_masks.is_none();
+            && self.nested_field_masks.is_none()
+            && self.pushed_output_exprs.is_none()
+            && self.projected_expr.is_none();
+
         let mut blueprint = if let Some(compile_fn) = custom_compile_bp {
             compile_fn(&schema_fallback_dtype, &all_preds)?
         } else if is_static_unmasked {
             if let Some(cached) = self.cached_static_blueprint.get() {
                 Arc::clone(cached)
             } else {
-                let initial_filter =
-                    PushedPredicate::bind_conjunction(&all_preds, &schema_fallback_dtype)
-                        .map_err(vortex_to_df_err)?;
-                let compiled = Arc::new(
-                    Blueprint::compile(&schema_fallback_dtype, initial_filter, proj_mask.clone())
-                        .map_err(vortex_to_df_err)?
-                        .with_skip_unselective_dynamic(true),
-                );
+                let compiled = compile_default_bp(&schema_fallback_dtype, &all_preds, true)?;
                 let _ = self.cached_static_blueprint.set(Arc::clone(&compiled));
                 compiled
             }
         } else {
-            let initial_filter =
-                PushedPredicate::bind_conjunction(&all_preds, &schema_fallback_dtype)
-                    .map_err(vortex_to_df_err)?;
-            if let Some(ref masks) = self.nested_field_masks {
-                Arc::new(
-                    Blueprint::compile_masks(&schema_fallback_dtype, initial_filter, masks)
-                        .map_err(vortex_to_df_err)?
-                        .with_skip_unselective_dynamic(true),
-                )
-            } else {
-                Arc::new(
-                    Blueprint::compile(&schema_fallback_dtype, initial_filter, proj_mask.clone())
-                        .map_err(vortex_to_df_err)?
-                        .with_skip_unselective_dynamic(true),
-                )
-            }
+            compile_default_bp(&schema_fallback_dtype, &all_preds, true)?
         };
 
-        let static_bp = if is_static_unmasked {
+        let mut static_bp = if is_static_unmasked {
             Arc::clone(&blueprint)
         } else if let Some(compile_fn) = custom_compile_bp {
             if all_preds.len() == self.pushed_predicates.len() && self.nested_field_masks.is_none()
@@ -927,33 +1242,10 @@ impl ScandalExec {
             } else {
                 compile_fn(&schema_fallback_dtype, &self.pushed_predicates)?
             }
-        } else if self.nested_field_masks.is_none() {
-            if let Some(cached) = self.cached_static_blueprint.get() {
-                Arc::clone(cached)
-            } else {
-                let static_filter = PushedPredicate::bind_conjunction(
-                    &self.pushed_predicates,
-                    &schema_fallback_dtype,
-                )
-                .map_err(vortex_to_df_err)?;
-                let compiled = Arc::new(
-                    Blueprint::compile(&schema_fallback_dtype, static_filter, proj_mask.clone())
-                        .map_err(vortex_to_df_err)?
-                        .with_skip_unselective_dynamic(true),
-                );
-                let _ = self.cached_static_blueprint.set(Arc::clone(&compiled));
-                compiled
-            }
         } else {
-            let static_filter =
-                PushedPredicate::bind_conjunction(&self.pushed_predicates, &schema_fallback_dtype)
-                    .map_err(vortex_to_df_err)?;
-            Arc::new(
-                Blueprint::compile(&schema_fallback_dtype, static_filter, proj_mask.clone())
-                    .map_err(vortex_to_df_err)?,
-            )
+            compile_default_bp(&schema_fallback_dtype, &self.pushed_predicates, false)?
         };
-        let open_pruning_bp: Arc<Blueprint> = if open_dyn.predicates.is_empty() {
+        let mut open_pruning_bp: Arc<Blueprint> = if open_dyn.predicates.is_empty() {
             Arc::clone(&static_bp)
         } else {
             let mut merged_preds = self.pushed_predicates.clone();
@@ -966,24 +1258,108 @@ impl ScandalExec {
                 compile_fn(&schema_fallback_dtype, &merged_preds)
                     .unwrap_or_else(|_| Arc::clone(&blueprint))
             } else {
-                let rebound_res =
-                    PushedPredicate::bind_conjunction(&merged_preds, &schema_fallback_dtype)
-                        .and_then(|f| {
-                            if let Some(ref masks) = self.nested_field_masks {
-                                Blueprint::compile_masks(&schema_fallback_dtype, f, masks)
-                            } else {
-                                Blueprint::compile(&schema_fallback_dtype, f, proj_mask.clone())
-                            }
-                        });
-                match rebound_res {
-                    Ok(compiled) => Arc::new(compiled),
-                    Err(_) => Arc::clone(&blueprint),
-                }
+                compile_default_bp(&schema_fallback_dtype, &merged_preds, false)
+                    .unwrap_or_else(|_| Arc::clone(&blueprint))
             }
         };
+        // Virtual Shredded Variant Column Promotion:
+        // Promote completely-shredded `variant_get(col, path, T)` leaves into first-class virtual
+        // columns in each Vortex file's root StructLayout so SegmentCache, Plan::Dict pushdown,
+        // 2-phase late materialization, ZonedV2/FileStats pruning, and Dict GroupBy fire natively.
+        let mut effective_dtype = schema_fallback_dtype.clone();
+        let mut promoted_footers: Option<Arc<[vortex_file::Footer]>> = None;
+        if self.format == ScandalFormat::Vortex
+            && !with_row_addr
+            && !matches!(blueprint.emit, scandal::plan::Emit::Aggregate(_))
+            && let Some(ref cached) = self.cached_files
+        {
+            let mut targets = Vec::new();
+            collect_bp_variant_targets(&blueprint, &mut targets);
+            collect_bp_variant_targets(&open_pruning_bp, &mut targets);
+            if !targets.is_empty() {
+                let mut vx_footers = Vec::with_capacity(cached.len());
+                let mut all_vortex = true;
+                for item in cached.iter() {
+                    if let CachedFileMetadata::Vortex { footer, .. } = item {
+                        vx_footers.push(footer);
+                    } else {
+                        all_vortex = false;
+                        break;
+                    }
+                }
+                if all_vortex
+                    && !vx_footers.is_empty()
+                    && let Ok(Some((promoted, aug_dt, aug_footers))) =
+                        scandal_vortex::try_promote_shredded_variants(&vx_footers, &targets)
+                    && let Ok(new_bp) = rewrite_bp_with_promoted_variants(
+                        &blueprint,
+                        &promoted,
+                        &aug_dt,
+                        &self.vortex_session,
+                        true,
+                    )
+                    && let Ok(new_static_bp) = rewrite_bp_with_promoted_variants(
+                        &static_bp,
+                        &promoted,
+                        &aug_dt,
+                        &self.vortex_session,
+                        false,
+                    )
+                    && let Ok(new_open_bp) = rewrite_bp_with_promoted_variants(
+                        &open_pruning_bp,
+                        &promoted,
+                        &aug_dt,
+                        &self.vortex_session,
+                        false,
+                    )
+                {
+                    blueprint = new_bp;
+                    static_bp = new_static_bp;
+                    open_pruning_bp = new_open_bp;
+                    if let Some(sf) = aug_dt.as_struct_fields_opt() {
+                        for p in &promoted {
+                            let src_in_zone_cols = sf
+                                .find(p.source_col.as_ref())
+                                .is_some_and(|src_idx| zone_cols.contains(&FieldId(src_idx)));
+                            if src_in_zone_cols
+                                && let Some(v_idx) = sf.find(p.virtual_name.as_ref())
+                            {
+                                let v_fid = FieldId(v_idx);
+                                if !zone_cols.contains(&v_fid) {
+                                    zone_cols.push(v_fid);
+                                }
+                            }
+                        }
+                        zone_cols.sort_unstable();
+                        zone_cols.dedup();
+                    }
+                    effective_dtype = aug_dt;
+                    promoted_footers = Some(Arc::from(aug_footers));
+                }
+            }
+        }
+
+        if let Some(ec) = emit_zone_col
+            && let scandal::plan::Emit::Project(ref packed) = blueprint.emit
+            && let Some(child) = packed.children().get(ec)
+            && let Some(name) =
+                child.as_opt::<vortex_array::scalar_fn::builtin::get_item::GetItem>()
+            && child.children().len() == 1
+            && child.child(0).is_root()
+            && let Some(sf) = effective_dtype.as_struct_fields_opt()
+            && let Some(idx) = sf.find(name.as_ref())
+        {
+            let fid = FieldId(idx);
+            if !zone_cols.contains(&fid) {
+                zone_cols.push(fid);
+                zone_cols.sort_unstable();
+                zone_cols.dedup();
+            }
+        }
+
         let vortex_scan_query = Some(Arc::new(ScanQuery::from_blueprint(
             &blueprint,
-            &schema_fallback_dtype,
+            &effective_dtype,
         )));
         let has_open_dyn_preds = !open_dyn.predicates.is_empty();
         let dyn_pruned_counter = Arc::new(AtomicU64::new(0));
@@ -1292,6 +1668,9 @@ impl ScandalExec {
                                     .cached_files
                                     .as_ref()
                                     .and_then(|arr| arr.get(file_idx).cloned());
+                                let promoted_footer_item = promoted_footers
+                                    .as_ref()
+                                    .and_then(|arr| arr.get(file_idx).cloned());
                                 let allowed_ranges_item = self
                                     .file_row_ranges
                                     .as_ref()
@@ -1461,28 +1840,53 @@ impl ScandalExec {
                                                 || is_ordered_scan
                                                 || rb_for_file.is_some()
                                                 || vx_idx_for_file.is_some();
-                                            let raw_plan = if let Some(CachedFileMetadata::Vortex {
+                                            let raw_plan = if allowed_ranges_item
+                                                .as_ref()
+                                                .is_some_and(Vec::is_empty)
+                                            {
+                                                let empty_dt = promoted_footer_item
+                                                    .as_ref()
+                                                    .map(|f| f.layout().dtype().clone())
+                                                    .or_else(|| {
+                                                        if let Some(CachedFileMetadata::Vortex {
+                                                            footer,
+                                                            ..
+                                                        }) = cached_item
+                                                        {
+                                                            Some(footer.layout().dtype().clone())
+                                                        } else {
+                                                            None
+                                                        }
+                                                    })
+                                                    .unwrap_or(DType::Null);
+                                                Arc::new(Plan::Leaf(Arc::new(EmptyVortexLeaf {
+                                                    dtype: empty_dt,
+                                                })))
+                                            } else if let Some(CachedFileMetadata::Vortex {
                                                 footer,
                                                 zone_segments,
                                                 decoded_zone_bounds,
                                                 decoded_zone_stats,
                                             }) = cached_item
                                             {
+                                                let skip_eager_static =
+                                                    with_row_addr || is_topk_zone_order;
                                                 let st_conj: &[scandal::compile::CompiledConjunct] =
-                                                    if with_row_addr {
+                                                    if skip_eager_static {
                                                         &[]
                                                     } else {
                                                         &st_bp.conjuncts
                                                     };
                                                 let op_conj: &[scandal::compile::CompiledConjunct] =
-                                                    if with_row_addr {
+                                                    if skip_eager_static {
                                                         &[]
                                                     } else {
                                                         &open_bp.conjuncts
                                                     };
+                                                let active_footer = promoted_footer_item.as_ref().unwrap_or(&footer);
                                                 let (plan, dyn_pruned) = drive_with_pump(
                                                     build_vortex_from_cached(
-                                                        &footer,
+                                                        active_footer,
                                                         &zone_segments,
                                                         Some(&decoded_zone_bounds),
                                                         Some(&decoded_zone_stats),
@@ -1770,15 +2174,22 @@ impl ScandalExec {
             })
         };
 
-        if let Ok(actual_dtype) = infer_plan_dtype(&root_plan)
-            && actual_dtype != schema_fallback_dtype
+        if promoted_footers.is_none()
+            && let Ok(actual_dtype) = infer_plan_dtype(&root_plan)
+            && actual_dtype != effective_dtype
         {
             if let Some(compile_fn) = custom_compile_bp {
                 blueprint = compile_fn(&actual_dtype, &all_preds)?;
             } else {
                 let rebound_filter = PushedPredicate::bind_conjunction(&all_preds, &actual_dtype)
                     .map_err(vortex_to_df_err)?;
-                blueprint = if let Some(ref masks) = self.nested_field_masks {
+                blueprint = if let Some(ref proj_expr) = self.projected_expr {
+                    let bound_proj = proj_expr.bind(&actual_dtype).map_err(vortex_to_df_err)?;
+                    Arc::new(
+                        Blueprint::compile_project(rebound_filter, bound_proj)
+                            .with_skip_unselective_dynamic(true),
+                    )
+                } else if let Some(ref masks) = self.nested_field_masks {
                     Arc::new(
                         Blueprint::compile_masks(&actual_dtype, rebound_filter, masks)
                             .map_err(vortex_to_df_err)?
@@ -2055,7 +2466,7 @@ impl ScandalExec {
             is_cloud_coalesced,
             open_dyn_pruned_zones,
         ) = self
-            .open_plan_with_zone_cols_and_dyn_pruning(&dyn_field_ids, &[], false, &open_dyn, None)
+            .open_plan_with_zone_cols_and_dyn_pruning(&dyn_field_ids, &[], false, &open_dyn, None, None)
             .await?;
 
         let should_announce = is_cloud_coalesced
@@ -2200,6 +2611,12 @@ impl DisplayAs for ScandalExec {
         }
         if let Some(ref masks) = self.nested_field_masks {
             write!(f, ", nested_masks={}", masks.len())?;
+        }
+        if let Some(ref exprs) = self.pushed_output_exprs {
+            write!(f, ", pushed_proj={}", exprs.len())?;
+        }
+        if self.projected_expr.is_some() {
+            write!(f, ", projected_expr=true")?;
         }
         if self.order_mode != OrderMode::Unordered {
             write!(f, ", order_mode={:?}", self.order_mode)?;
@@ -2478,6 +2895,7 @@ impl ExecutionPlan for ScandalExec {
         let projected_schema = Arc::clone(&self.projected_schema);
         let sorted_projected_schema = Arc::clone(&self.sorted_projected_schema);
         let has_nested_field_masks = self.nested_field_masks.is_some();
+        let has_projected_expr = self.projected_expr.is_some();
         let col_perm = Arc::clone(&self.col_perm);
         let is_identity_perm = self.is_identity_perm;
         let intra_zone_sort = self
@@ -2502,7 +2920,10 @@ impl ExecutionPlan for ScandalExec {
             let maybe_scan = state.scan.lock().clone();
             let inner = maybe_scan.map(|scan| {
                 let mut ps = PartitionStream::new(scan, Arc::clone(&state.pump));
-                if !has_nested_field_masks && !sorted_projected_schema.fields().is_empty() {
+                if !has_nested_field_masks
+                    && !has_projected_expr
+                    && !sorted_projected_schema.fields().is_empty()
+                {
                     ps = ps.with_schema(Arc::clone(&sorted_projected_schema));
                 }
                 ps
@@ -2526,4 +2947,128 @@ impl ExecutionPlan for ScandalExec {
             out_schema, flattened,
         )))
     }
+}
+
+fn collect_bp_variant_targets(
+    bp: &Blueprint,
+    out: &mut Vec<scandal_vortex::VariantGetTarget>,
+) {
+    for c in &bp.conjuncts {
+        scandal_vortex::collect_promoted_variant_targets(&c.eval, out);
+    }
+    match &bp.emit {
+        scandal::plan::Emit::Project(expr) => {
+            scandal_vortex::collect_promoted_variant_targets(expr, out);
+        }
+        scandal::plan::Emit::Aggregate(reqs) => {
+            for r in reqs {
+                if let Some(ref inp) = r.input {
+                    scandal_vortex::collect_promoted_variant_targets(inp, out);
+                }
+            }
+        }
+        scandal::plan::Emit::GroupBy { keys, aggs } => {
+            for k in keys {
+                scandal_vortex::collect_promoted_variant_targets(k, out);
+            }
+            for r in aggs {
+                if let Some(ref inp) = r.input {
+                    scandal_vortex::collect_promoted_variant_targets(inp, out);
+                }
+            }
+        }
+        scandal::plan::Emit::Unnest(_) => {}
+    }
+}
+
+fn rewrite_bp_with_promoted_variants(
+    bp: &Blueprint,
+    promoted: &[scandal_vortex::PromotedVariantField],
+    aug_dt: &vortex_array::dtype::DType,
+    session: &VortexSession,
+    skip_unselective: bool,
+) -> vortex_error::VortexResult<Arc<Blueprint>> {
+    use vortex_array::scalar_fn::ScalarFnVTableExt as _;
+    use vortex_array::scalar_fn::builtin::boolean::Boolean;
+    use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
+
+    let mut new_filter: Option<vortex_array::expr::BoundExpression> = None;
+    for c in &bp.conjuncts {
+        let rw = scandal_vortex::rewrite_bound_expr_with_promoted_variants(
+            &c.eval, promoted, aug_dt,
+        )?
+        .optimize_recursive()?;
+        new_filter = Some(match new_filter {
+            None => rw,
+            Some(prev) => vortex_array::expr::BoundExpression::try_new(
+                Boolean.bind(BooleanOperator::And),
+                vec![prev, rw],
+            )?,
+        });
+    }
+
+    let new_emit = match &bp.emit {
+        scandal::plan::Emit::Project(expr) => {
+            let rw = scandal_vortex::rewrite_bound_expr_with_promoted_variants(
+                expr, promoted, aug_dt,
+            )?
+            .optimize_recursive()?;
+            scandal::plan::Emit::Project(rw)
+        }
+        scandal::plan::Emit::Aggregate(reqs) => {
+            let mut new_reqs = Vec::with_capacity(reqs.len());
+            for r in reqs {
+                let new_inp = match &r.input {
+                    Some(inp) => Some(
+                        scandal_vortex::rewrite_bound_expr_with_promoted_variants(
+                            inp, promoted, aug_dt,
+                        )?
+                        .optimize_recursive()?,
+                    ),
+                    None => None,
+                };
+                new_reqs.push(match new_inp {
+                    Some(e) => scandal::plan::AggRequest::expr(e, r.func.clone()),
+                    None => scandal::plan::AggRequest::row_count(),
+                });
+            }
+            scandal::plan::Emit::Aggregate(new_reqs)
+        }
+        scandal::plan::Emit::GroupBy { keys, aggs } => {
+            let mut new_keys = Vec::with_capacity(keys.len());
+            for k in keys {
+                new_keys.push(
+                    scandal_vortex::rewrite_bound_expr_with_promoted_variants(k, promoted, aug_dt)?
+                        .optimize_recursive()?,
+                );
+            }
+            let mut new_aggs = Vec::with_capacity(aggs.len());
+            for r in aggs {
+                let new_inp = match &r.input {
+                    Some(inp) => Some(
+                        scandal_vortex::rewrite_bound_expr_with_promoted_variants(
+                            inp, promoted, aug_dt,
+                        )?
+                        .optimize_recursive()?,
+                    ),
+                    None => None,
+                };
+                new_aggs.push(match new_inp {
+                    Some(e) => scandal::plan::AggRequest::expr(e, r.func.clone()),
+                    None => scandal::plan::AggRequest::row_count(),
+                });
+            }
+            scandal::plan::Emit::GroupBy {
+                keys: new_keys,
+                aggs: new_aggs,
+            }
+        }
+        scandal::plan::Emit::Unnest(spec) => scandal::plan::Emit::Unnest(spec.clone()),
+    };
+
+    let mut compiled = Blueprint::compile_emit_with_session(new_filter, new_emit, session);
+    if skip_unselective {
+        compiled = compiled.with_skip_unselective_dynamic(true);
+    }
+    Ok(Arc::new(compiled))
 }

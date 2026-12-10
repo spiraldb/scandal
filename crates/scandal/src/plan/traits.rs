@@ -1824,6 +1824,29 @@ pub trait NestedNode: Send + Sync + fmt::Debug + 'static {
         masks: &[FieldMask],
         io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<ArrayRef>>;
+
+    /// Optional static I/O read collection for synchronous pre-fetched decode (used by
+    /// `Probe::Random` and nested `VariantLayout` coalescing). Returns `Ok(true)` when all
+    /// leaf reads were appended to `out` and [`Self::decode_preloaded`] can decode synchronously.
+    fn collect_reads(
+        &self,
+        _rows: &RowSet,
+        _masks: &[FieldMask],
+        _out: &mut Vec<IoRequest>,
+    ) -> VortexResult<bool> {
+        Ok(false)
+    }
+
+    /// Optional synchronous decode from pre-fetched [`ReadBuffers`] collected via
+    /// [`Self::collect_reads`]. Returns `Ok(None)` when async [`Self::execute`] is required.
+    fn decode_preloaded(
+        &self,
+        _rows: &RowSet,
+        _masks: &[FieldMask],
+        _bufs: &ReadBuffers,
+    ) -> VortexResult<Option<ArrayRef>> {
+        Ok(None)
+    }
 }
 
 /// Pre-loaded 0-I/O delete representation exposed synchronously by a [`DeleteSource`].

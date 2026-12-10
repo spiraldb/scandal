@@ -644,6 +644,200 @@ pub(crate) fn predicate_touches_struct_col(
     })
 }
 
+fn collect_layout_meta_segment_ids(
+    layout: &vortex_layout::LayoutRef,
+    wanted: &mut Vec<u32>,
+    depth: usize,
+) -> VortexResult<()> {
+    if depth > 16 {
+        return Ok(());
+    }
+    let mut cur = Arc::clone(layout);
+    while let Some(fs) = cur.as_opt::<vortex_layout::layouts::file_stats::FileStats>() {
+        let raw_id = *fs.stats_segment();
+        if !wanted.contains(&raw_id) {
+            wanted.push(raw_id);
+        }
+        cur = fs.child()?;
+    }
+    if let Some(variant) = cur.as_opt::<vortex_layout::layouts::variant::Variant>() {
+        if let Some(shredded) = variant.slot(2)? {
+            collect_layout_meta_segment_ids(&shredded, wanted, depth + 1)?;
+        }
+        return Ok(());
+    }
+    if let Some(zoned) = cur.as_opt::<Zoned>() {
+        for (zm_idx, zm) in zoned.zone_maps().iter().enumerate() {
+            if zm.aggregate_fns().is_empty() {
+                continue;
+            }
+            let Some(stats_layout) = cur.slot(zm_idx + 1)? else {
+                continue;
+            };
+            for seg_id in stats_layout.segment_ids() {
+                let raw_id = *seg_id;
+                if !wanted.contains(&raw_id) {
+                    wanted.push(raw_id);
+                }
+            }
+        }
+        return Ok(());
+    }
+    if cur.dtype().is_struct() {
+        let num_fields = cur.nslots().saturating_sub(1);
+        for idx in 0..num_fields {
+            if let Some(field_layout) = cur.slot(idx + 1)? {
+                collect_layout_meta_segment_ids(&field_layout, wanted, depth + 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Collects the Vortex segment IDs needed for `FileStats` and (optionally filtered)
+/// `Zoned` / `ZonedV2` zone maps, recursing into shredded `Variant` and nested `Struct` fields.
+///
+/// When `needed_fields` is `None`, every column's zone-map segments are included.
+/// When `needed_fields` is `Some(cols)`, only root `FileStats` and the `Zoned` / `ZonedV2`
+/// / `FileStats` segments for columns in `cols` are included.
+pub fn collect_vortex_zone_segment_ids(
+    footer: &Footer,
+    needed_fields: Option<&[usize]>,
+) -> VortexResult<Vec<u32>> {
+    let mut wanted: Vec<u32> = Vec::new();
+    let mut root = Arc::clone(footer.layout());
+    while let Some(fs) = root.as_opt::<vortex_layout::layouts::file_stats::FileStats>() {
+        let raw_id = *fs.stats_segment();
+        if !wanted.contains(&raw_id) {
+            wanted.push(raw_id);
+        }
+        root = fs.child()?;
+    }
+
+    let num_fields = root.nslots().saturating_sub(1);
+    for idx in 0..num_fields {
+        if let Some(cols) = needed_fields
+            && !cols.contains(&idx)
+        {
+            continue;
+        }
+        if let Some(field_layout) = root.slot(idx + 1)? {
+            collect_layout_meta_segment_ids(&field_layout, &mut wanted, 0)?;
+        }
+    }
+
+    Ok(wanted)
+}
+
+/// Fetches a specific list of Vortex segment IDs for one file via `scheduler`.
+pub async fn fetch_vortex_segments_by_id(
+    footer: &Footer,
+    seg_ids: &[u32],
+    object_id: ObjectId,
+    scheduler: &Arc<IoScheduler>,
+    session: &mut IoSession,
+    scope: &IoScope,
+) -> VortexResult<FxHashMap<u32, BufferHandle>> {
+    let mut wanted_segs: Vec<(u32, ReadTarget)> = Vec::with_capacity(seg_ids.len());
+    for &raw_id in seg_ids {
+        let seg_idx = usize::try_from(raw_id).unwrap_or(usize::MAX);
+        if let Some(spec) = footer.segment_map().get(seg_idx) {
+            wanted_segs.push((
+                raw_id,
+                ReadTarget {
+                    object: object_id,
+                    read: ByteRead::Range {
+                        offset: spec.offset,
+                        len: spec.length,
+                        alignment: spec.alignment,
+                    },
+                },
+            ));
+        }
+    }
+    if wanted_segs.is_empty() {
+        return Ok(FxHashMap::default());
+    }
+    let mut builder = ReadBatchBuilder::with_capacity(wanted_segs.len());
+    for &(_, target) in &wanted_segs {
+        let _ = builder.add_fetch(target);
+    }
+    let batch = session.submit_batch(builder, Priority::Pioneer);
+    scheduler.flush(session, Some(scope));
+
+    let handles = poll_fn(|cx| match batch.poll() {
+        ReadBatchStep::Ready(res) => Poll::Ready(res),
+        ReadBatchStep::Blocked(waiter) => {
+            if waiter.register(cx.waker().clone()) {
+                cx.waker().wake_by_ref();
+            }
+            Poll::Pending
+        }
+    })
+    .await
+    .map_err(|e| vortex_err!("{e}"))?;
+
+    let mut out = FxHashMap::default();
+    for ((seg_id, _), handle) in wanted_segs.into_iter().zip(handles) {
+        out.insert(seg_id, handle);
+    }
+    Ok(out)
+}
+
+/// Pre-fetches only the requested `seg_ids_per_file` (typically missing `FileStats` and
+/// predicate/order-column zone maps) in parallel across `storage`.
+pub async fn prefetch_vortex_segments_batch(
+    storage: &ScandalStorage,
+    footers: &[Footer],
+    seg_ids_per_file: &[Vec<u32>],
+    config: &ScandalTableConfig,
+) -> DFResult<Vec<FxHashMap<u32, BufferHandle>>> {
+    if footers.len() != storage.num_files() || seg_ids_per_file.len() != storage.num_files() {
+        return Err(DataFusionError::Plan(
+            "prefetch_vortex_segments_batch length mismatch".to_owned(),
+        ));
+    }
+    if seg_ids_per_file.iter().all(|v| v.is_empty()) {
+        return Ok(vec![FxHashMap::default(); footers.len()]);
+    }
+    let coalesce = config.effective_coalesce(storage);
+    let scheduler = Arc::new(IoScheduler::new(config.io_limits, config.build_budget()));
+    let (io_driver, specs) =
+        register_storage_objects(storage, &scheduler, coalesce).map_err(vortex_to_df_err)?;
+    let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
+
+    let futs = footers
+        .iter()
+        .zip(seg_ids_per_file.iter())
+        .zip(specs)
+        .map(|((footer, seg_ids), (obj_id, _, _))| {
+            let sched = Arc::clone(&scheduler);
+            let pmp = Arc::clone(&pump);
+            async move {
+                if seg_ids.is_empty() {
+                    return Ok::<FxHashMap<u32, BufferHandle>, DataFusionError>(FxHashMap::default());
+                }
+                let io_scope = sched.scope();
+                let mut io_session = sched.session(&io_scope);
+                let segs = drive_with_pump(
+                    fetch_vortex_segments_by_id(
+                        footer,
+                        seg_ids,
+                        obj_id,
+                        &sched,
+                        &mut io_session,
+                        &io_scope,
+                    ),
+                    &pmp,
+                )
+                .await
+                .map_err(vortex_to_df_err)?;
+                Ok(segs)
+            }
+        });
+    try_join_all(futs).await
+}
+
 pub(super) async fn prefetch_vortex_zone_segments(
     footer: &Footer,
     object_id: ObjectId,
@@ -672,46 +866,52 @@ pub(super) async fn prefetch_vortex_zone_segments(
         }
     };
 
-    let mut root = Arc::clone(footer.layout());
-    while let Some(fs) = root.as_opt::<vortex_layout::layouts::file_stats::FileStats>() {
-        push_seg(*fs.stats_segment(), &mut wanted_segs);
-        root = fs.child()?;
+    fn collect_meta_segs(
+        layout: &vortex_layout::LayoutRef,
+        push_seg: &dyn Fn(u32, &mut Vec<(u32, ReadTarget)>),
+        wanted_segs: &mut Vec<(u32, ReadTarget)>,
+        depth: usize,
+    ) -> VortexResult<()> {
+        if depth > 16 {
+            return Ok(());
+        }
+        let mut cur = Arc::clone(layout);
+        while let Some(fs) = cur.as_opt::<vortex_layout::layouts::file_stats::FileStats>() {
+            push_seg(*fs.stats_segment(), wanted_segs);
+            cur = fs.child()?;
+        }
+        if let Some(variant) = cur.as_opt::<vortex_layout::layouts::variant::Variant>() {
+            if let Some(shredded) = variant.slot(2)? {
+                collect_meta_segs(&shredded, push_seg, wanted_segs, depth + 1)?;
+            }
+            return Ok(());
+        }
+        if let Some(zoned) = cur.as_opt::<Zoned>() {
+            for (zm_idx, zm) in zoned.zone_maps().iter().enumerate() {
+                if zm.aggregate_fns().is_empty() {
+                    continue;
+                }
+                let Some(stats_layout) = cur.slot(zm_idx + 1)? else {
+                    continue;
+                };
+                for seg_id in stats_layout.segment_ids() {
+                    push_seg(*seg_id, wanted_segs);
+                }
+            }
+            return Ok(());
+        }
+        if cur.dtype().is_struct() {
+            let num_fields = cur.nslots().saturating_sub(1);
+            for idx in 0..num_fields {
+                if let Some(field_layout) = cur.slot(idx + 1)? {
+                    collect_meta_segs(&field_layout, push_seg, wanted_segs, depth + 1)?;
+                }
+            }
+        }
+        Ok(())
     }
 
-    let num_fields = root.nslots().saturating_sub(1);
-    for idx in 0..num_fields {
-        let Some(mut field_layout) = root.slot(idx + 1)? else {
-            continue;
-        };
-        while let Some(fs) = field_layout.as_opt::<vortex_layout::layouts::file_stats::FileStats>()
-        {
-            push_seg(*fs.stats_segment(), &mut wanted_segs);
-            field_layout = fs.child()?;
-        }
-        if let Some(variant) = field_layout.as_opt::<vortex_layout::layouts::variant::Variant>() {
-            if let Some(shredded) = variant.slot(2)?
-                && let Some(fs) =
-                    shredded.as_opt::<vortex_layout::layouts::file_stats::FileStats>()
-            {
-                push_seg(*fs.stats_segment(), &mut wanted_segs);
-            }
-            continue;
-        }
-        let Some(zoned) = field_layout.as_opt::<Zoned>() else {
-            continue;
-        };
-        for (zm_idx, zm) in zoned.zone_maps().iter().enumerate() {
-            if zm.aggregate_fns().is_empty() {
-                continue;
-            }
-            let Some(stats_layout) = field_layout.slot(zm_idx + 1)? else {
-                continue;
-            };
-            for seg_id in stats_layout.segment_ids() {
-                push_seg(*seg_id, &mut wanted_segs);
-            }
-        }
-    }
+    collect_meta_segs(footer.layout(), &push_seg, &mut wanted_segs, 0)?;
 
     if wanted_segs.is_empty() {
         return Ok(FxHashMap::default());

@@ -444,10 +444,15 @@ impl EvidenceSource for VortexZoneSource {
             self.zone_base_idx?
         };
         let seg_id = self.stats_segment_id()?;
+        let cache_seg = if self.is_whole_col_subwindow {
+            seg_id | 0x8000_0000
+        } else {
+            seg_id
+        };
         let nzones = bounds.len();
         let full = self.shared_state.get_zone_proof_for_object(
             self.object_id,
-            seg_id,
+            cache_seg,
             &ExactBoundExpr(proof.clone()),
         )?;
         (base_z.saturating_add(nzones) <= full.len()).then(|| full.slice(base_z..(base_z + nzones)))
@@ -460,12 +465,37 @@ impl EvidenceSource for VortexZoneSource {
         io: &'a mut IoCx<'_>,
         ctx: &'a mut ExecutionCtx,
     ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
-        if DynamicExprUpdates::new(proof).is_some() || self.is_whole_col_subwindow {
+        if DynamicExprUpdates::new(proof).is_some() {
             return None;
         }
-        let base_z = self.zone_base_idx?;
         let seg_id = self.stats_segment_id()?;
         let nzones = bounds.len();
+        if self.is_whole_col_subwindow {
+            if nzones != 1 {
+                return None;
+            }
+            let cache_seg = seg_id | 0x8000_0000;
+            return Some(Box::pin(async move {
+                let key = ExactBoundExpr(proof.clone());
+                if let Some(cached) =
+                    self.shared_state
+                        .get_zone_proof_for_object(self.object_id, cache_seg, &key)
+                    && cached.len() == 1
+                {
+                    return Ok(Some(cached));
+                }
+                let mask =
+                    EvidenceEvaluator::eval_proof_uncached(proof, self, bounds, io, ctx).await?;
+                self.shared_state.insert_zone_proof_for_object(
+                    self.object_id,
+                    cache_seg,
+                    key,
+                    mask.clone(),
+                );
+                Ok(Some(mask))
+            }));
+        }
+        let base_z = self.zone_base_idx?;
         Some(Box::pin(async move {
             let key = ExactBoundExpr(proof.clone());
             if let Some(full) =
@@ -910,6 +940,55 @@ impl EvidenceSource for VortexFileStatsSource {
             zone_len: self.row_count.max(1),
             row_count: self.row_count,
         }
+    }
+
+    fn try_cached_proof(&self, proof: &BoundExpression, bounds: &ZoneBounds) -> Option<Mask> {
+        if DynamicExprUpdates::new(proof).is_some() || bounds.len() != 1 {
+            return None;
+        }
+        let cache_rows = if self.is_full_range { self.row_count } else { 0 };
+        self.shared_state.get_file_stats_proof(
+            self.object_id,
+            *self.stats_segment,
+            self.is_full_range,
+            cache_rows,
+            &ExactBoundExpr(proof.clone()),
+        )
+    }
+
+    fn eval_proof_cached<'a>(
+        &'a self,
+        proof: &'a BoundExpression,
+        bounds: &'a ZoneBounds,
+        io: &'a mut IoCx<'_>,
+        ctx: &'a mut ExecutionCtx,
+    ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
+        if DynamicExprUpdates::new(proof).is_some() || bounds.len() != 1 {
+            return None;
+        }
+        Some(Box::pin(async move {
+            let key = ExactBoundExpr(proof.clone());
+            let cache_rows = if self.is_full_range { self.row_count } else { 0 };
+            if let Some(cached) = self.shared_state.get_file_stats_proof(
+                self.object_id,
+                *self.stats_segment,
+                self.is_full_range,
+                cache_rows,
+                &key,
+            ) {
+                return Ok(Some(cached));
+            }
+            let mask = EvidenceEvaluator::eval_proof_uncached(proof, self, bounds, io, ctx).await?;
+            self.shared_state.insert_file_stats_proof(
+                self.object_id,
+                *self.stats_segment,
+                self.is_full_range,
+                cache_rows,
+                key,
+                mask.clone(),
+            );
+            Ok(Some(mask))
+        }))
     }
 
     fn evidence_cost(&self) -> EvidenceCost {

@@ -19,10 +19,10 @@ use scandal::io::{
     ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, ColMask,
-    EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, IoCx, LeafNode,
-    NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ScanQuery, SeekGranularity, ZoneBounds,
-    ZoneMask,
+    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, BooleanOperator,
+    ColMask, CompareOperator, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, IoCx,
+    LazyNode, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ScanQuery,
+    SeekGranularity, ZoneBounds, ZoneMask,
 };
 use scandal_parquet::{ParquetLazyFileNode, ParquetMetadataLoader, ParquetPlanBuilder};
 use scandal_vortex::{
@@ -32,6 +32,7 @@ use scandal_vortex::{
 use vortex_array::ArrayRef;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::{
+    all_nan::AllNan, all_non_nan::AllNonNan, all_non_null::AllNonNull, all_null::AllNull,
     max::Max, min::Min, null_count::NullCount, sum::Sum, sum_v2::SumV2,
 };
 use vortex_array::arrays::StructArray;
@@ -40,6 +41,12 @@ use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::{PValue, Scalar};
+use vortex_array::scalar_fn::builtin::boolean::Boolean;
+use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_array::scalar_fn::builtin::not::Not;
+use vortex_expr::stats::stat_fn::StatFn;
 use vortex_array::serde::SerializedArray;
 use vortex_array::stats::Stat;
 use vortex_error::{VortexResult, vortex_err};
@@ -67,6 +74,7 @@ pub(crate) fn infer_plan_dtype(plan: &Plan) -> VortexResult<DType> {
         Plan::Nested(node) => Ok(node.dtype().clone()),
         Plan::Sequence(seq) => Ok(seq.dtype().clone()),
         Plan::List { dtype, .. } => Ok(dtype.clone()),
+        Plan::Lazy(lazy) if !matches!(lazy.dtype(), DType::Null) => Ok(lazy.dtype().clone()),
         Plan::Lazy(_) => Err(vortex_err!("Plan::Lazy has no synchronous DType")),
     }
 }
@@ -266,9 +274,312 @@ pub(super) struct VortexWindowZoneStats {
     cols: Arc<FxHashMap<FieldId, Arc<[VortexZoneStatEntry]>>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TriBool {
+    True,
+    False,
+    Unknown,
+}
+
+impl TriBool {
+    #[inline]
+    fn from_bool(v: bool) -> Self {
+        if v { Self::True } else { Self::False }
+    }
+    #[inline]
+    fn not(self) -> Self {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+    #[inline]
+    fn and(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::False, _) | (_, Self::False) => Self::False,
+            (Self::True, x) | (x, Self::True) => x,
+            (Self::Unknown, Self::Unknown) => Self::Unknown,
+        }
+    }
+    #[inline]
+    fn or(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::True, _) | (_, Self::True) => Self::True,
+            (Self::False, x) | (x, Self::False) => x,
+            (Self::Unknown, Self::Unknown) => Self::Unknown,
+        }
+    }
+}
+
+impl VortexWindowZoneStats {
+    /// Fast sound 3-valued scalar evaluation for `min`/`max`/`null_count` zone proofs (e.g. TopK
+    /// dynamic comparisons across 1,280+ single-zone windows) without invoking `Optimizer::optimize`.
+    fn eval_proof_fast(&self, expr: &BoundExpression, nzones: usize) -> Option<Vec<TriBool>> {
+        if expr.is::<Cast>() && expr.children().len() == 1 {
+            return self.eval_proof_fast(expr.child(0), nzones);
+        }
+        if let Some(lit) = expr.as_opt::<Literal>() {
+            let v = match lit.as_bool_opt().and_then(|b| b.value()) {
+                Some(b) => TriBool::from_bool(b),
+                None => TriBool::Unknown,
+            };
+            return Some(vec![v; nzones]);
+        }
+        if expr.is::<Not>() && expr.children().len() == 1 {
+            let inner = self.eval_proof_fast(expr.child(0), nzones)?;
+            return Some(inner.into_iter().map(TriBool::not).collect());
+        }
+        if let Some(st_fn) = expr.as_opt::<StatFn>()
+            && expr.children().len() == 1
+        {
+            let Some(fp) = FieldMaskOps::pure_field_path(expr.child(0)) else {
+                // Non-top-level / VariantGet / computed expressions have no stats in `self.cols`.
+                return Some(vec![TriBool::Unknown; nzones]);
+            };
+            let col_idx = match fp.parts() {
+                [Field::Name(name)] => self
+                    .struct_dtype
+                    .as_struct_fields_opt()
+                    .and_then(|sf| sf.find(name)),
+                [] if !self.struct_dtype.is_struct() => Some(0),
+                _ => None,
+            };
+            let Some(entries) = col_idx.and_then(|idx| self.cols.get(&FieldId(idx))) else {
+                return Some(vec![TriBool::Unknown; nzones]);
+            };
+            let agg = st_fn.aggregate_fn();
+            if agg.is::<AllNonNull>() {
+                let mut out = Vec::with_capacity(nzones);
+                for z in 0..nzones {
+                    let v = match entries.get(self.zone_offset + z).and_then(|e| e.null_count) {
+                        Some(0) => TriBool::True,
+                        Some(_) => TriBool::False,
+                        None => TriBool::Unknown,
+                    };
+                    out.push(v);
+                }
+                return Some(out);
+            }
+            if agg.is::<AllNull>() {
+                let mut out = Vec::with_capacity(nzones);
+                for z in 0..nzones {
+                    let Some(zr) = self.bounds.range(z) else {
+                        return None;
+                    };
+                    let zlen = zr.end.saturating_sub(zr.start);
+                    let v = match entries.get(self.zone_offset + z).and_then(|e| e.null_count) {
+                        Some(nc) if nc == zlen => TriBool::True,
+                        Some(_) => TriBool::False,
+                        None => TriBool::Unknown,
+                    };
+                    out.push(v);
+                }
+                return Some(out);
+            }
+            if agg.is::<AllNonNan>() {
+                let mut out = Vec::with_capacity(nzones);
+                for z in 0..nzones {
+                    let v = match entries.get(self.zone_offset + z) {
+                        Some(e) if !e.has_nan => TriBool::True,
+                        Some(_) => TriBool::Unknown,
+                        None => TriBool::Unknown,
+                    };
+                    out.push(v);
+                }
+                return Some(out);
+            }
+            if agg.is::<AllNan>() {
+                let mut out = Vec::with_capacity(nzones);
+                for z in 0..nzones {
+                    let v = match entries.get(self.zone_offset + z) {
+                        Some(e) if !e.has_nan => TriBool::False,
+                        _ => TriBool::Unknown,
+                    };
+                    out.push(v);
+                }
+                return Some(out);
+            }
+            return None;
+        }
+        if let Some(op) = expr.as_opt::<Boolean>()
+            && expr.children().len() == 2
+        {
+            return match op {
+                BooleanOperator::Or => {
+                    let lhs = self.eval_proof_fast(expr.child(0), nzones)?;
+                    if lhs.iter().all(|&b| b == TriBool::True) {
+                        return Some(lhs);
+                    }
+                    let rhs = self.eval_proof_fast(expr.child(1), nzones)?;
+                    Some(lhs.into_iter().zip(rhs).map(|(a, b)| a.or(b)).collect())
+                }
+                BooleanOperator::And => {
+                    let lhs = self.eval_proof_fast(expr.child(0), nzones)?;
+                    if lhs.iter().all(|&b| b == TriBool::False) {
+                        return Some(lhs);
+                    }
+                    let rhs = self.eval_proof_fast(expr.child(1), nzones)?;
+                    Some(lhs.into_iter().zip(rhs).map(|(a, b)| a.and(b)).collect())
+                }
+            };
+        }
+        if let Some(cmp) = expr.as_opt::<Compare>()
+            && expr.children().len() == 2
+        {
+            if let (Some(l_lit), Some(r_lit)) = (
+                expr.child(0).as_opt::<Literal>(),
+                expr.child(1).as_opt::<Literal>(),
+            ) {
+                if l_lit.is_null() || r_lit.is_null() {
+                    return Some(vec![TriBool::Unknown; nzones]);
+                }
+                let r_cast = if l_lit.dtype() == r_lit.dtype() {
+                    r_lit.clone()
+                } else {
+                    r_lit.cast(l_lit.dtype()).ok()?
+                };
+                let ord = l_lit.partial_cmp(&r_cast)?;
+                let res = match cmp.operator() {
+                    CompareOperator::Eq => ord == std::cmp::Ordering::Equal,
+                    CompareOperator::NotEq => ord != std::cmp::Ordering::Equal,
+                    CompareOperator::Lt => ord == std::cmp::Ordering::Less,
+                    CompareOperator::Lte => ord != std::cmp::Ordering::Greater,
+                    CompareOperator::Gt => ord == std::cmp::Ordering::Greater,
+                    CompareOperator::Gte => ord != std::cmp::Ordering::Less,
+                };
+                return Some(vec![TriBool::from_bool(res); nzones]);
+            }
+            let (stat_node, lit_scalar, op) = if let (Some(_st), Some(lit)) = (
+                expr.child(0).as_opt::<StatFn>(),
+                expr.child(1).as_opt::<Literal>(),
+            ) {
+                (expr.child(0), lit, cmp.operator())
+            } else if let (Some(lit), Some(_st)) = (
+                expr.child(0).as_opt::<Literal>(),
+                expr.child(1).as_opt::<StatFn>(),
+            ) {
+                let flipped = match cmp.operator() {
+                    CompareOperator::Lt => CompareOperator::Gt,
+                    CompareOperator::Lte => CompareOperator::Gte,
+                    CompareOperator::Gt => CompareOperator::Lt,
+                    CompareOperator::Gte => CompareOperator::Lte,
+                    CompareOperator::Eq => CompareOperator::Eq,
+                    CompareOperator::NotEq => CompareOperator::NotEq,
+                };
+                (expr.child(1), lit, flipped)
+            } else {
+                return None;
+            };
+            if lit_scalar.is_null() {
+                return Some(vec![TriBool::Unknown; nzones]);
+            }
+            let st_fn = stat_node.as_opt::<StatFn>()?;
+            if stat_node.children().len() != 1 {
+                return None;
+            }
+            let Some(fp) = FieldMaskOps::pure_field_path(stat_node.child(0)) else {
+                return Some(vec![TriBool::Unknown; nzones]);
+            };
+            let col_idx = match fp.parts() {
+                [Field::Name(name)] => self
+                    .struct_dtype
+                    .as_struct_fields_opt()
+                    .and_then(|sf| sf.find(name)),
+                [] if !self.struct_dtype.is_struct() => Some(0),
+                _ => None,
+            };
+            let Some(entries) = col_idx.and_then(|idx| self.cols.get(&FieldId(idx))) else {
+                return Some(vec![TriBool::Unknown; nzones]);
+            };
+            let agg = st_fn.aggregate_fn();
+            let is_min = agg.is::<Min>();
+            let is_max = agg.is::<Max>();
+            let is_nc = agg.is::<NullCount>();
+            if !is_min && !is_max && !is_nc {
+                return None;
+            }
+            let mut out = Vec::with_capacity(nzones);
+            for z in 0..nzones {
+                let Some(entry) = entries.get(self.zone_offset + z) else {
+                    out.push(TriBool::Unknown);
+                    continue;
+                };
+                if is_nc {
+                    let Some(nc) = entry.null_count else {
+                        out.push(TriBool::Unknown);
+                        continue;
+                    };
+                    let Some(rhs_u64) = scalar_to_u64_opt(lit_scalar) else {
+                        return None;
+                    };
+                    let res = match op {
+                        CompareOperator::Eq => nc == rhs_u64,
+                        CompareOperator::NotEq => nc != rhs_u64,
+                        CompareOperator::Lt => nc < rhs_u64,
+                        CompareOperator::Lte => nc <= rhs_u64,
+                        CompareOperator::Gt => nc > rhs_u64,
+                        CompareOperator::Gte => nc >= rhs_u64,
+                    };
+                    out.push(TriBool::from_bool(res));
+                    continue;
+                }
+                if entry.has_nan {
+                    out.push(TriBool::Unknown);
+                    continue;
+                }
+                let stat_sc = if is_min {
+                    entry.zone_stats.min.as_ref()
+                } else {
+                    entry.zone_stats.max.as_ref()
+                };
+                let Some(lhs_sc) = stat_sc else {
+                    out.push(TriBool::Unknown);
+                    continue;
+                };
+                let rhs_cast = if lhs_sc.dtype() == lit_scalar.dtype() {
+                    lit_scalar.clone()
+                } else {
+                    lit_scalar.cast(lhs_sc.dtype()).ok()?
+                };
+                let Some(ord) = lhs_sc.partial_cmp(&rhs_cast) else {
+                    out.push(TriBool::Unknown);
+                    continue;
+                };
+                let res = match op {
+                    CompareOperator::Eq => ord == std::cmp::Ordering::Equal,
+                    CompareOperator::NotEq => ord != std::cmp::Ordering::Equal,
+                    CompareOperator::Lt => ord == std::cmp::Ordering::Less,
+                    CompareOperator::Lte => ord != std::cmp::Ordering::Greater,
+                    CompareOperator::Gt => ord == std::cmp::Ordering::Greater,
+                    CompareOperator::Gte => ord != std::cmp::Ordering::Less,
+                };
+                out.push(TriBool::from_bool(res));
+            }
+            return Some(out);
+        }
+        None
+    }
+}
+
 impl EvidenceSource for VortexWindowZoneStats {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
+    }
+
+    fn try_cached_proof(
+        &self,
+        proof: &BoundExpression,
+        bounds: &ZoneBounds,
+    ) -> Option<vortex::mask::Mask> {
+        let nzones = bounds.len();
+        if nzones != self.bounds.len() {
+            return None;
+        }
+        let bits = self.eval_proof_fast(proof, nzones)?;
+        Some(vortex::mask::Mask::from_iter(
+            bits.into_iter().map(|t| t == TriBool::True),
+        ))
     }
 
     fn bind_zone_stat(
@@ -684,12 +995,12 @@ pub(super) async fn wrap_vortex_dynamic_zones(
         Arc::clone(footer.segment_map()),
         session,
         object_id,
-        next_share_id,
+        Arc::clone(&next_share_id),
     )
-    .with_object_identity(Some(object_identity))
+    .with_object_identity(Some(object_identity.clone()))
     .with_target_morsel_rows(target_morsel_rows)
-    .with_scan_query(scan_query)
-    .with_window_and_state(None, shared_state);
+    .with_scan_query(scan_query.clone())
+    .with_window_and_state(None, Arc::clone(&shared_state));
 
     let base_zl = finest_zone_len.unwrap_or(8_192).max(1);
     let morsel_step = if one_zone_per_morsel {
@@ -739,6 +1050,22 @@ pub(super) async fn wrap_vortex_dynamic_zones(
         mw
     };
 
+    let use_lazy_windows =
+        one_zone_per_morsel && !decoded_cols.is_empty() && planned_morsels.len() > 2;
+    let lazy_shared = use_lazy_windows.then(|| {
+        Arc::new(LazyVortexWindowShared {
+            root: Arc::clone(root),
+            segment_map: Arc::clone(footer.segment_map()),
+            session: session.clone(),
+            object_id,
+            object_identity: object_identity.clone(),
+            next_share_id: Arc::clone(&next_share_id),
+            target_morsel_rows,
+            scan_query: scan_query.clone(),
+            shared_state: Arc::clone(&shared_state),
+        })
+    });
+
     let mut children = Vec::with_capacity(planned_morsels.len());
     let mut total_surv_rows = 0_u64;
 
@@ -751,7 +1078,15 @@ pub(super) async fn wrap_vortex_dynamic_zones(
         }
         total_surv_rows = total_surv_rows.saturating_add(win_rows);
 
-        let child_data = base_cx.with_row_window(Some(win.clone())).lower(root)?;
+        let child_data = if let Some(ref shared) = lazy_shared {
+            Arc::new(Plan::Lazy(Arc::new(LazyVortexWindowNode {
+                shared: Arc::clone(shared),
+                window: win.clone(),
+                row_count: win_rows,
+            })))
+        } else {
+            base_cx.with_row_window(Some(win.clone())).lower(root)?
+        };
         let child_data = super::stream::attach_window_deletes(child_data, win, deleted_rows);
         if decoded_cols.is_empty() {
             children.push(child_data);
@@ -1416,5 +1751,63 @@ pub(super) fn canon_named_field(
             .execute::<vortex_array::Canonical>(ctx)
             .map(|can| Some(vortex_array::IntoArray::into_array(can))),
         None => Ok(None),
+    }
+}
+
+/// Shared lowering state for [`LazyVortexWindowNode`] so pruned TopK single-zone windows never
+/// pay `VortexLowerCx::lower` (layout splitting, nested `VariantLowerer`, zone evidence setup).
+#[derive(Debug)]
+struct LazyVortexWindowShared {
+    root: vortex_layout::LayoutRef,
+    segment_map: Arc<[vortex_file::SegmentSpec]>,
+    session: VortexSession,
+    object_id: ObjectId,
+    object_identity: ObjectIdentity,
+    next_share_id: Arc<AtomicU64>,
+    target_morsel_rows: Option<u64>,
+    scan_query: Option<Arc<ScanQuery>>,
+    shared_state: Arc<VortexSharedState>,
+}
+
+#[derive(Debug)]
+struct LazyVortexWindowNode {
+    shared: Arc<LazyVortexWindowShared>,
+    window: Range<u64>,
+    row_count: u64,
+}
+
+impl LazyNode for LazyVortexWindowNode {
+    fn row_count(&self) -> u64 {
+        self.row_count
+    }
+
+    fn dtype(&self) -> &DType {
+        self.shared.root.dtype()
+    }
+
+    fn expand(
+        &self,
+        _masks: &[FieldMask],
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+        let shared = Arc::clone(&self.shared);
+        let window = self.window.clone();
+        Box::pin(async move {
+            let registry = VortexLowererRegistry::with_builtins();
+            let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableVortexSegSource);
+            let cx = VortexLowerCx::new(
+                &registry,
+                segments,
+                Arc::clone(&shared.segment_map),
+                &shared.session,
+                shared.object_id,
+                Arc::clone(&shared.next_share_id),
+            )
+            .with_object_identity(Some(shared.object_identity.clone()))
+            .with_target_morsel_rows(shared.target_morsel_rows)
+            .with_scan_query(shared.scan_query.clone())
+            .with_window_and_state(Some(window), Arc::clone(&shared.shared_state));
+            cx.lower(&shared.root)
+        })
     }
 }

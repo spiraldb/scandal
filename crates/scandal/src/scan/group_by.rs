@@ -24,6 +24,7 @@ use vortex_array::arrays::dict::{DictArrayExt, DictArraySlotsExt};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{
     BoolArray, ChunkedArray, Constant, ConstantArray, Dict, PrimitiveArray, Struct, StructArray,
+    VarBinViewArray,
 };
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability, PType};
@@ -263,6 +264,11 @@ pub fn eval_group_by_chunk(
         }
         if matches!(key_arr.dtype(), DType::Primitive(..))
             && let Some(out) = try_eval_primitive_key_group_by(batch, key_arr, aggs, ctx)?
+        {
+            return Ok(out);
+        }
+        if matches!(key_arr.dtype(), DType::Utf8(..))
+            && let Some(out) = try_eval_utf8_key_group_by(batch, key_arr, aggs, ctx)?
         {
             return Ok(out);
         }
@@ -605,6 +611,114 @@ fn try_eval_primitive_key_group_by(
     let active_slots: Vec<usize> = (0..num_groups).collect();
     let take_idx = PrimitiveArray::from_iter(key_first_row).into_array();
     let key_col = prim.into_array().take(take_idx)?;
+
+    let mut cols = Vec::with_capacity(1 + aggs.len());
+    cols.push(key_col);
+
+    for (kind, input_arr, out_dt) in agg_inputs {
+        let col = accumulate_slots(
+            &kind,
+            input_arr,
+            &row_slots,
+            &group_counts,
+            &active_slots,
+            num_groups,
+            &out_dt,
+            ctx,
+        )?;
+        cols.push(col);
+    }
+
+    let names = group_by_field_names(1, aggs.len());
+    Ok(Some(
+        StructArray::try_new(names, cols, num_groups, Validity::NonNullable)?.into_array(),
+    ))
+}
+
+
+fn try_eval_utf8_key_group_by(
+    batch: &ArrayRef,
+    key_arr: &ArrayRef,
+    aggs: &[AggRequest],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let mut agg_inputs: Vec<(FastAggKind, Option<ArrayRef>, DType)> =
+        Vec::with_capacity(aggs.len());
+    for req in aggs {
+        let input_arr = match &req.input {
+            None => None,
+            Some(inp) => Some(eval_expr_preserving_encoding(batch, inp)?),
+        };
+        let input_dt = input_arr
+            .as_ref()
+            .map_or_else(|| req.input_dtype(), |a| a.dtype().clone());
+        let Some(kind) = FastAggKind::classify(req, &input_dt) else {
+            return Ok(None);
+        };
+        let out_dt = kind.output_dtype(req, &input_dt);
+        agg_inputs.push((kind, input_arr, out_dt));
+    }
+
+    let views_arr = key_arr.clone().execute::<VarBinViewArray>(ctx)?;
+    let n = views_arr.len();
+    let valid = array_validity_mask(views_arr.validity()?, n, ctx)?;
+    let all_valid = valid.all_true();
+    let resolved = views_arr.resolved_views();
+
+    let mut map: FxHashMap<&[u8], u32> = FxHashMap::default();
+    let mut key_first_row: Vec<u32> = Vec::new();
+    let mut group_counts: Vec<u64> = Vec::new();
+    let mut null_slot: Option<u32> = None;
+    let mut row_slots: Vec<u32> = Vec::with_capacity(n);
+
+    let bailout_check = 1024usize;
+    let max_groups = 4096usize;
+    let mut bailed = false;
+
+    for row in 0..n {
+        if row == bailout_check && map.len() > (bailout_check * 3 / 4) {
+            bailed = true;
+            break;
+        }
+        let slot = if !all_valid && !valid.value(row) {
+            if let Some(s) = null_slot {
+                group_counts[s as usize] += 1;
+                s
+            } else {
+                let s = group_counts.len() as u32;
+                null_slot = Some(s);
+                key_first_row.push(row as u32);
+                group_counts.push(1);
+                s
+            }
+        } else {
+            let bytes = resolved.bytes(row);
+            if let Some(&s) = map.get(bytes) {
+                group_counts[s as usize] += 1;
+                s
+            } else {
+                if group_counts.len() >= max_groups {
+                    bailed = true;
+                    break;
+                }
+                let s = group_counts.len() as u32;
+                map.insert(bytes, s);
+                key_first_row.push(row as u32);
+                group_counts.push(1);
+                s
+            }
+        };
+        row_slots.push(slot);
+    }
+
+    if bailed {
+        return Ok(None);
+    }
+
+    let num_groups = group_counts.len();
+    let active_slots: Vec<usize> = (0..num_groups).collect();
+    let take_idx = PrimitiveArray::from_iter(key_first_row).into_array();
+    let key_col = views_arr.into_array().take(take_idx)?;
 
     let mut cols = Vec::with_capacity(1 + aggs.len());
     cols.push(key_col);

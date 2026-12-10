@@ -444,7 +444,7 @@ pub struct Worker {
     conjunct_dyn_updates: Arc<[Option<DynamicExprUpdates>]>,
     conjunct_dyn_proofs: Vec<Option<CachedDynamicProofs>>,
     cached_dynamic_zone_falsify:
-        Option<(PinnedArcKey<dyn EvidenceSource>, SmallVec<[u64; 4]>, Mask)>,
+        FxHashMap<PinnedArcKey<dyn EvidenceSource>, (SmallVec<[u64; 4]>, Mask)>,
     wake_queue: WaitQueue,
     wake_bridge: Arc<WorkerWakeBridge>,
     /// LIFO stack of claimed `ConcatRun`s: top is the deepest active run (e.g. current file's
@@ -624,7 +624,7 @@ impl Worker {
             dict_filter_cache,
             conjunct_dyn_updates,
             conjunct_dyn_proofs,
-            cached_dynamic_zone_falsify: None,
+            cached_dynamic_zone_falsify: FxHashMap::default(),
             wake_queue,
             wake_bridge,
             local_runs: Vec::with_capacity(2),
@@ -1087,6 +1087,16 @@ impl Worker {
             || self.output.has_row_limit()
             || (self.last_coalesce_max_size.is_none()
                 && !self.local_runs.iter().any(|r| r.is_lazy_parent))
+        {
+            let _ = self.flush_io_if_dirty();
+            return Ok(());
+        }
+        // On lazy-window dynamic scans (e.g. Vortex TopK), yield Batch 0 to the downstream
+        // SortExec before expanding remaining lazy scouts while `dyn_gen == 0`, so the TopK
+        // cutoff tightens first and prunes those zones in 0 I/O on the next poll.
+        if self.has_any_dynamic_conjunct()
+            && self.local_runs.iter().any(|r| r.is_lazy_parent)
+            && self.current_dyn_gens().iter().all(|&g| g == 0)
         {
             let _ = self.flush_io_if_dirty();
             return Ok(());

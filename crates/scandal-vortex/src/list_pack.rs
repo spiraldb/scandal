@@ -752,6 +752,9 @@ fn concat_chunk_arrays(
         return Ok(only);
     }
     let chunked = ChunkedArray::try_new(chunks, dtype.clone())?;
+    if dtype.is_variant() {
+        return Ok(chunked.into_array());
+    }
     let mut ctx = session.create_execution_ctx();
     chunked
         .into_array()
@@ -902,7 +905,11 @@ pub(crate) fn collect_subplan_leaf_reads(
             }
             Ok(())
         }
-        Plan::Nested(_) | Plan::Lazy(_) => Ok(()),
+        Plan::Nested(nested) => {
+            nested.collect_reads(&clipped, masks, out)?;
+            Ok(())
+        }
+        Plan::Lazy(_) => Ok(()),
     }
 }
 
@@ -1033,7 +1040,13 @@ pub(crate) fn execute_subplan_with_bufs<'a>(
                 let expanded = lazy.expand(masks, io).await?;
                 execute_subplan_with_bufs(&expanded, &clipped, masks, session, preloaded, io).await
             }
-            Plan::Nested(nested) => nested.execute(&clipped, masks, io).await,
+            Plan::Nested(nested) => {
+                if let Some(arr) = nested.decode_preloaded(&clipped, masks, preloaded)? {
+                    Ok(arr)
+                } else {
+                    nested.execute(&clipped, masks, io).await
+                }
+            }
             Plan::Dict { codes, values, .. } => {
                 let all_masks = [FieldMask::All];
                 let codes_arr =
@@ -1228,6 +1241,173 @@ pub(crate) fn execute_subplan_with_bufs<'a>(
             }
         }
     })
+}
+
+/// Synchronous subplan decode using pre-fetched [`ReadBuffers`] (returns `Ok(None)` if any
+/// leaf buffer is missing or a node requires async I/O).
+pub(crate) fn decode_subplan_sync(
+    plan: &Plan,
+    rows: &RowSet,
+    masks: &[FieldMask],
+    session: &VortexSession,
+    preloaded: &ReadBuffers,
+) -> VortexResult<Option<ArrayRef>> {
+    let projected_dt = FieldMaskOps::project_dtype(plan.dtype(), masks);
+    let clipped = rows.intersect(&RowSet::from_range(0..plan.row_count()));
+    if clipped.is_empty() {
+        return Ok(Some(Canonical::try_empty(&projected_dt)?.into_array()));
+    }
+
+    match plan {
+        Plan::Leaf(leaf) => {
+            let mut reqs = Vec::new();
+            leaf.reads(&clipped, &mut reqs);
+            if reqs.iter().any(|r| preloaded.get_request(r).is_none()) {
+                return Ok(None);
+            }
+            let slots = CanonicalSlots::new();
+            let mut col_cache = ColumnCache::new();
+            let mut eval_cx = EvalCx::new(&slots, &mut col_cache);
+            let decoded = leaf.decode(&clipped, preloaded, &mut eval_cx)?;
+            Ok(Some(project_array_to_dtype(
+                decoded,
+                &projected_dt,
+                session,
+            )?))
+        }
+        Plan::Indexed { data, .. } => {
+            decode_subplan_sync(data, &clipped, masks, session, preloaded)
+        }
+        Plan::Deleted { data, deletes } => {
+            let mut live = clipped;
+            if let Some(keep) = deletes.initial_keep() {
+                live = live.intersect(keep);
+            }
+            if let Some(del) = deletes.initial_mask() {
+                live = live.difference(del);
+            }
+            if !live.is_empty()
+                && deletes.initial_mask().is_none()
+                && deletes.initial_keep().is_none()
+            {
+                return Ok(None);
+            }
+            if live.is_empty() {
+                return Ok(Some(Canonical::try_empty(&projected_dt)?.into_array()));
+            }
+            decode_subplan_sync(data, &live, masks, session, preloaded)
+        }
+        Plan::Nested(nested) => nested.decode_preloaded(&clipped, masks, preloaded),
+        Plan::Dict { codes, values, .. } => {
+            let all_masks = [FieldMask::All];
+            let Some(codes_arr) =
+                decode_subplan_sync(codes, &clipped, &all_masks, session, preloaded)?
+            else {
+                return Ok(None);
+            };
+            let all_vals = RowSet::from_range(0..values.row_count());
+            let Some(vals_arr) =
+                decode_subplan_sync(values, &all_vals, masks, session, preloaded)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(DictArray::try_new(codes_arr, vals_arr)?.into_array()))
+        }
+        Plan::Concat { children, .. } => {
+            let mut chunks = Vec::new();
+            let mut cur = 0_u64;
+            for child in children {
+                let c_rows = child.row_count();
+                let c_end = cur.saturating_add(c_rows);
+                let sub_rows = shift_row_set(&clipped, cur, c_end);
+                if !sub_rows.is_empty() {
+                    let Some(chunk) =
+                        decode_subplan_sync(child, &sub_rows, masks, session, preloaded)?
+                    else {
+                        return Ok(None);
+                    };
+                    chunks.push(chunk);
+                }
+                cur = c_end;
+            }
+            Ok(Some(concat_chunk_arrays(chunks, &projected_dt, session)?))
+        }
+        Plan::Sequence(seq) => {
+            let mut chunks = Vec::new();
+            for idx in 0..seq.len() {
+                let range = seq.child_row_range(idx);
+                let sub_rows = shift_row_set(&clipped, range.start, range.end);
+                if !sub_rows.is_empty() {
+                    let child = seq.materialize(idx, None)?;
+                    let Some(chunk) =
+                        decode_subplan_sync(&child, &sub_rows, masks, session, preloaded)?
+                    else {
+                        return Ok(None);
+                    };
+                    chunks.push(chunk);
+                }
+            }
+            Ok(Some(concat_chunk_arrays(chunks, &projected_dt, session)?))
+        }
+        Plan::Struct { fields, .. } => {
+            let DType::Struct(proj_sf, struct_nullability) = &projected_dt else {
+                vortex_bail!("Plan::Struct projected to non-struct dtype {projected_dt}");
+            };
+            let orig_sf = fields
+                .dtype()
+                .as_struct_fields_opt()
+                .ok_or_else(|| vortex_err!("FieldTable dtype is not DType::Struct"))?;
+            let field_plans = fields.fields(masks)?;
+            let mut cols = Vec::with_capacity(field_plans.len());
+            let mut names = Vec::with_capacity(field_plans.len());
+            for (f_idx, f_plan) in field_plans {
+                let fname = orig_sf
+                    .field_name(f_idx)
+                    .ok_or_else(|| vortex_err!("FieldTable index {f_idx} out of bounds"))?
+                    .clone();
+                if proj_sf.find(&fname).is_none() {
+                    continue;
+                }
+                let sub_masks = if masks.is_empty() || masks.iter().any(FieldMask::matches_all) {
+                    vec![FieldMask::All]
+                } else {
+                    let stepped = FieldMaskOps::step(masks, &Field::Name(fname.clone()));
+                    if stepped.is_empty() {
+                        vec![FieldMask::All]
+                    } else {
+                        stepped
+                    }
+                };
+                let Some(col_arr) =
+                    decode_subplan_sync(&f_plan, &clipped, &sub_masks, session, preloaded)?
+                else {
+                    return Ok(None);
+                };
+                names.push(fname);
+                cols.push(col_arr);
+            }
+            let out_len = usize::try_from(clipped.len())
+                .map_err(|e| vortex_err!("Struct row count overflow: {e}"))?;
+            let validity = match (struct_nullability, fields.validity()?) {
+                (Nullability::NonNullable, _) => Validity::NonNullable,
+                (Nullability::Nullable, None) => Validity::AllValid,
+                (Nullability::Nullable, Some(v_plan)) => {
+                    let all_masks = [FieldMask::All];
+                    let Some(v_arr) =
+                        decode_subplan_sync(&v_plan, &clipped, &all_masks, session, preloaded)?
+                    else {
+                        return Ok(None);
+                    };
+                    Validity::Array(v_arr)
+                }
+            };
+            Ok(Some(
+                StructArray::try_new(names.into_iter().collect(), cols, out_len, validity)?
+                    .into_array(),
+            ))
+        }
+        Plan::Lazy(_) | Plan::List { .. } => Ok(None),
+    }
 }
 
 #[cfg(test)]

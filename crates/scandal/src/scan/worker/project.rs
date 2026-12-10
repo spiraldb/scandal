@@ -90,6 +90,7 @@ impl Worker {
         est_bytes: usize,
     ) -> VortexResult<bool> {
         let mut progressed = false;
+        let mut nested_repolls: u32 = 0;
         loop {
             let waiter = self.wake_queue.waiter();
             let waker = Waker::from(Arc::clone(&self.wake_bridge));
@@ -353,6 +354,10 @@ impl Worker {
                             && !self.scheduler.has_pending_io()
                             && !waiter.has_advanced()
                         {
+                            if nested_repolls < 1024 {
+                                nested_repolls += 1;
+                                continue;
+                            }
                             vortex_bail!(
                                 "NestedNode::execute returned Poll::Pending with zero I/O submitted or in flight"
                             );

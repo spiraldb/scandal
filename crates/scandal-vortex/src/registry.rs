@@ -650,6 +650,8 @@ pub struct VortexSharedState {
     #[allow(clippy::mutable_key_type)]
     zone_proof_cache: RwLock<FxHashMap<(ObjectId, u32, ExactBoundExpr), Mask>>,
     #[allow(clippy::mutable_key_type)]
+    file_stats_proof_cache: RwLock<FxHashMap<(ObjectId, u32, bool, u64, ExactBoundExpr), Mask>>,
+    #[allow(clippy::mutable_key_type)]
     zone_prunable_filters: RwLock<FxHashMap<ExactBoundExpr, bool>>,
     decoded_segments: Arc<DecodedSegmentCache>,
     decoded_zone_stats: Arc<DecodedZoneStatsCache>,
@@ -700,6 +702,7 @@ impl VortexSharedState {
             natural_windows: RwLock::new(FxHashMap::default()),
             zoned_agg_fns: RwLock::new(FxHashMap::default()),
             zone_proof_cache: RwLock::new(FxHashMap::default()),
+            file_stats_proof_cache: RwLock::new(FxHashMap::default()),
             zone_prunable_filters: RwLock::new(FxHashMap::default()),
             decoded_segments: Arc::new(DecodedSegmentCache::new()),
             decoded_zone_stats: Arc::new(DecodedZoneStatsCache::new()),
@@ -1018,6 +1021,38 @@ impl VortexSharedState {
         self.zone_proof_cache
             .write()
             .entry((object_id, stats_seg_id, proof))
+            .or_insert(mask);
+    }
+
+    /// Looks up a previously evaluated `FileStatsLayout` proof mask.
+    #[must_use]
+    #[allow(clippy::mutable_key_type)]
+    pub fn get_file_stats_proof(
+        &self,
+        object_id: ObjectId,
+        stats_seg_id: u32,
+        is_full_range: bool,
+        row_count: u64,
+        proof: &ExactBoundExpr,
+    ) -> Option<Mask> {
+        let key = (object_id, stats_seg_id, is_full_range, row_count, proof.clone());
+        self.file_stats_proof_cache.read().get(&key).cloned()
+    }
+
+    /// Stores a `FileStatsLayout` proof mask keyed by `(object_id, stats_seg_id, is_full_range, row_count, proof)`.
+    #[allow(clippy::mutable_key_type)]
+    pub fn insert_file_stats_proof(
+        &self,
+        object_id: ObjectId,
+        stats_seg_id: u32,
+        is_full_range: bool,
+        row_count: u64,
+        proof: ExactBoundExpr,
+        mask: Mask,
+    ) {
+        self.file_stats_proof_cache
+            .write()
+            .entry((object_id, stats_seg_id, is_full_range, row_count, proof))
             .or_insert(mask);
     }
 

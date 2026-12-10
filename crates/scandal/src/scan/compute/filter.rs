@@ -5,7 +5,14 @@ use vortex_array::arrays::dict::{Dict, DictArraySlotsExt};
 use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
 use vortex_array::arrays::{BoolArray, ConstantArray, DictArray, ExtensionArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, FieldPath};
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::boolean::Boolean;
+use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
+use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_buffer::BitBufferMut;
+use vortex_functions::like::{Like, LikeAny, LikeAnyOptions};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
@@ -213,6 +220,20 @@ pub(crate) fn eval_conjunct_mask(
         return apply_bound_rebound(cols[0].1.clone(), &conjunct.eval)?
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx);
+    }
+    if !has_non_trivial_root_validity {
+        let mut or_root = &conjunct.eval;
+        while or_root.is::<vortex_array::scalar_fn::builtin::cast::Cast>()
+            && or_root.children().len() == 1
+        {
+            or_root = or_root.child(0);
+        }
+        if or_root.as_opt::<Boolean>() == Some(&BooleanOperator::Or)
+            && let Some(mask) =
+                try_eval_grouped_or_mask(or_root, cols, len, root_dtype, exec_ctx)?
+        {
+            return Ok(mask);
+        }
     }
     if !has_non_trivial_root_validity
         && let Some((col_id, col_expr)) = &conjunct.single_col_expr
@@ -530,4 +551,168 @@ pub(crate) fn apply_residual_filters_to_decoded(
 
     *live_rows = cur_rows;
     Ok(!decoded.is_empty())
+}
+
+fn flatten_or_leaves<'a>(expr: &'a BoundExpression, out: &mut Vec<&'a BoundExpression>) {
+    if expr.as_opt::<Boolean>() == Some(&BooleanOperator::Or) && expr.children().len() == 2 {
+        flatten_or_leaves(expr.child(0), out);
+        flatten_or_leaves(expr.child(1), out);
+    } else {
+        out.push(expr);
+    }
+}
+
+/// Extracts `(col_name, pattern, case_insensitive)` if `expr` is a positive constant-pattern
+/// `Like(GetItem(col_name, root()), Literal(utf8), negated=false)`.
+fn extract_positive_like_leaf(expr: &BoundExpression) -> Option<(String, String, bool)> {
+    let opts = expr.as_opt::<Like>()?;
+    if opts.negated || expr.children().len() != 2 {
+        return None;
+    }
+    let lhs = expr.child(0);
+    let col_name = lhs.as_opt::<GetItem>()?;
+    if lhs.children().len() != 1 || !lhs.child(0).is_root() {
+        return None;
+    }
+    let pat_scalar = expr.child(1).as_opt::<Literal>()?;
+    let pat_str = pat_scalar.as_utf8_opt()?.value()?.as_str().to_owned();
+    Some((col_name.as_ref().to_owned(), pat_str, opts.case_insensitive))
+}
+
+/// Grouped short-circuit evaluation of `Boolean(Or)` trees over `Like(col, lit)` predicates.
+///
+/// Groups positive `Like`/`ILIKE` leaves by column (`input` before `output`), evaluates each column
+/// group in ONE fused `LikeAny` pass (unpacking OnPair codes once), and short-circuits subsequent
+/// columns to ONLY the rows that did not match earlier columns (0 CPU on `output` when `input`
+/// matched every row!).
+fn try_eval_grouped_or_mask(
+    expr: &BoundExpression,
+    cols: &[(FieldId, ArrayRef)],
+    len: usize,
+    root_dtype: Option<&DType>,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<Mask>> {
+    let sf = match root_dtype.and_then(DType::as_struct_fields_opt) {
+        Some(sf) => sf,
+        None => return Ok(None),
+    };
+    let mut leaves = Vec::new();
+    flatten_or_leaves(expr, &mut leaves);
+    if leaves.len() < 2 {
+        return Ok(None);
+    }
+
+    // Only engage when every leaf is a positive constant-pattern `Like` on a top-level column.
+    // Preserves order of first appearance of `(FieldId, case_insensitive)`.
+    let mut groups: Vec<(FieldId, bool, Vec<String>)> = Vec::new();
+    for leaf in &leaves {
+        let Some((col_name, pat, ci)) = extract_positive_like_leaf(leaf) else {
+            return Ok(None);
+        };
+        let Some(f_idx) = sf.find(col_name.as_str()) else {
+            return Ok(None);
+        };
+        let fid = FieldId(f_idx);
+        if let Some((_, _, pats)) = groups.iter_mut().find(|(id, g_ci, _)| *id == fid && *g_ci == ci)
+        {
+            if !pats.contains(&pat) {
+                pats.push(pat);
+            }
+        } else {
+            groups.push((fid, ci, vec![pat]));
+        }
+    }
+    if groups.is_empty() {
+        return Ok(None);
+    }
+
+    let mut acc = BitBufferMut::new_unset(len);
+    let mut matched_count = 0usize;
+
+    for (fid, ci, pats) in groups {
+        if matched_count == len {
+            break;
+        }
+        let Some((_, col_arr)) = cols.iter().find(|(id, _)| *id == fid) else {
+            return Ok(None);
+        };
+
+        let eval_slice = |arr: ArrayRef, exec_ctx: &mut ExecutionCtx| -> VortexResult<Mask> {
+            let bool_arr = if pats.len() == 1 {
+                let pat_arr = ConstantArray::new(
+                    Scalar::utf8(pats[0].as_str(), vortex_array::dtype::Nullability::NonNullable),
+                    arr.len(),
+                )
+                .into_array();
+                Like::try_new(
+                    arr,
+                    pat_arr,
+                    vortex_functions::like::LikeOptions {
+                        negated: false,
+                        case_insensitive: ci,
+                    },
+                )?
+                .into_array()
+                .execute::<BoolArray>(exec_ctx)?
+            } else {
+                LikeAny::try_new(
+                    arr,
+                    LikeAnyOptions {
+                        patterns: pats.clone(),
+                        case_insensitive: ci,
+                    },
+                )?
+                .into_array()
+                .execute::<BoolArray>(exec_ctx)?
+            };
+            bool_arr.to_mask_fill_null_false(exec_ctx)
+        };
+
+        if matched_count == 0 {
+            let m = eval_slice(col_arr.clone(), exec_ctx)?;
+            match m {
+                Mask::AllTrue(_) => {
+                    return Ok(Some(Mask::new_true(len)));
+                }
+                Mask::AllFalse(_) => {}
+                Mask::Values(vals) => {
+                    for idx in vals.indices() {
+                        acc.set(*idx);
+                    }
+                    matched_count = vals.true_count();
+                }
+            }
+        } else {
+            // Short-circuit: evaluate this column ONLY on rows not yet matched by earlier columns!
+            let mut rem_indices = Vec::with_capacity(len - matched_count);
+            for i in 0..len {
+                if !acc.value(i) {
+                    rem_indices.push(i);
+                }
+            }
+            let rem_mask = Mask::from_indices(len, rem_indices.clone());
+            let sub_arr = col_arr.filter(rem_mask)?;
+            let sub_res = eval_slice(sub_arr, exec_ctx)?;
+            match sub_res {
+                Mask::AllTrue(_) => {
+                    return Ok(Some(Mask::new_true(len)));
+                }
+                Mask::AllFalse(_) => {}
+                Mask::Values(vals) => {
+                    for &sub_idx in vals.indices() {
+                        acc.set(rem_indices[sub_idx]);
+                    }
+                    matched_count += vals.true_count();
+                }
+            }
+        }
+    }
+
+    if matched_count == 0 {
+        Ok(Some(Mask::new_false(len)))
+    } else if matched_count == len {
+        Ok(Some(Mask::new_true(len)))
+    } else {
+        Ok(Some(Mask::from_buffer(acc.freeze())))
+    }
 }

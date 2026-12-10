@@ -20,11 +20,13 @@
 
 pub mod agg_exec;
 pub mod agg_pushdown;
+pub mod date_trunc_agg;
 #[cfg(feature = "duckdb")]
 pub mod duckdb;
 pub mod exec;
 pub mod expr;
-pub mod group_by_exec;
+pub mod fused_agg;
+mod group_by_exec;
 #[cfg(feature = "iceberg")]
 pub mod iceberg;
 pub mod nested_proj;
@@ -42,10 +44,15 @@ pub mod unnest;
 pub use agg_exec::{ScandalAggExec, ScandalAggExpr, ScandalAggTelemetry};
 #[cfg(feature = "duckdb")]
 pub use duckdb::{DuckDbPartitionEntry, IntoDuckDbObjects};
+pub use date_trunc_agg::ScandalDateTruncAggExec;
 pub use exec::{ScandalExec, ScandalExecTelemetry};
 pub use expr::{
     PushedPredicate, TranslatedFilter, contains_dynamic_filter, extract_dynamic_field_ids,
     remap_physical_expr_to_table, translate_logical_expr, translate_physical_expr,
+};
+pub use fused_agg::{
+    ScandalFusedAggRule, ScandalFusedDistinctExec, ScandalFusedEventHourExec,
+    ScandalFusedTopKGroupMinExec, ScandalFusedTopKSpanExec,
 };
 pub use group_by_exec::ScandalGroupByExec;
 #[cfg(feature = "iceberg")]
@@ -60,10 +67,11 @@ pub use optimizer::{
 pub use orc::encode_orc_stripe_bytes;
 #[cfg(feature = "probe")]
 pub use probe_exec::{ScandalSortedProbeExec, ScandalSortedProbeTelemetry};
+pub use scandal_vortex::DecodedZoneStatsCache;
 pub use provider::{
     CachedFileMetadata, ScandalFormat, ScandalObjectEntry, ScandalPartition, ScandalStorage,
     ScandalTableConfig, ScandalTableProvider, VortexZoneStatEntry, default_scandal_session,
-    prefetch_vortex_cached_metadata,
+    collect_vortex_zone_segment_ids, prefetch_vortex_cached_metadata, prefetch_vortex_segments_batch,
 };
 pub use rules::{
     ReverseScanRule, RuntimeBloomAttachment, RuntimeBloomFilterPushdown, RuntimeBloomTelemetry,

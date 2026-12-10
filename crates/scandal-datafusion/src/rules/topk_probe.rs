@@ -26,7 +26,7 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{
     EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr,
@@ -54,7 +54,7 @@ use scandal::budget::S3FifoCache;
 use scandal::host::SharedIoPump;
 use scandal::io::{CoalesceConfig, IoLimits, IoRequest, IoScheduler, ReadTarget};
 use scandal::plan::{
-    ColMask, EvalCx, Field as VxField, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx,
+    ColMask, EvalCx, Field as VxField, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, LazyNode,
     LeafNode, Plan, PlanSequence, ReadBuffers, RowSet, SeekGranularity,
 };
 use scandal::probe::{PointProbeProgress, Probe, ProbeBatch, ProbeWave, RandomProbe, RowAddress};
@@ -703,17 +703,12 @@ async fn hydrate_deferred_columns_via_random_probe(
 
     let mut exec_ctx = sess.create_execution_ctx();
     let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
-    let arrow_arr = probe_batch
-        .batch
-        .execute_arrow_with_options(None, &export_opts, &mut exec_ctx)
-        .map_err(vortex_to_df_err)?;
-    let struct_arr = arrow_arr
-        .as_any()
-        .downcast_ref::<ArrowStructArray>()
-        .ok_or_else(|| {
-            DataFusionError::Internal("ProbeBatch did not export to Arrow StructArray".to_string())
-        })?;
-    let raw_rb = RecordBatch::from(struct_arr.clone());
+    let raw_rb = export_probe_batch_to_record_batch(
+        probe_batch.batch,
+        &deferred_schema,
+        &export_opts,
+        &mut exec_ctx,
+    )?;
     let identity_perm: Vec<usize> = (0..deferred_table_cols.len()).collect();
     reconcile_batch(raw_rb, &deferred_schema, &identity_perm, true)
 }
@@ -796,7 +791,64 @@ fn try_rewrite_topk_probe(
         return Ok(None);
     }
 
-    let Some((scandal, filter_steps)) = extract_filter_chain_to_scandal(sort_exec.input()) else {
+    // Optional simple column+literal `ProjectionExec` directly below `SortExec` (e.g. adding
+    // constant score columns like `2 AS text_score` in Q05/Q08). Lift it above hydration.
+    let (inner_proj_opt, sort_input_below_proj, effective_sort_exprs): (
+        Option<Arc<ProjectionExec>>,
+        Arc<dyn ExecutionPlan>,
+        Vec<PhysicalSortExpr>,
+    ) = if let Some(inner_proj) = downcast_arc::<ProjectionExec>(sort_exec.input()) {
+        // Verify every expression in `inner_proj` is either a `Column` or a `Literal`.
+        let mut proj_map: Vec<Option<usize>> = Vec::with_capacity(inner_proj.expr().len());
+        let mut all_simple = true;
+        for pe in inner_proj.expr() {
+            if let Some(c) = (pe.expr.as_ref() as &dyn Any).downcast_ref::<Column>() {
+                proj_map.push(Some(c.index()));
+            } else if (pe.expr.as_ref() as &dyn Any).downcast_ref::<Literal>().is_some() {
+                proj_map.push(None);
+            } else {
+                all_simple = false;
+                break;
+            }
+        }
+        if !all_simple {
+            return Ok(None);
+        }
+        let mut mapped_sorts = Vec::with_capacity(sort_exec.expr().len());
+        for se in sort_exec.expr().iter() {
+            if let Some(c) = (se.expr.as_ref() as &dyn Any).downcast_ref::<Column>() {
+                match proj_map.get(c.index()).copied().flatten() {
+                    Some(src_idx) => {
+                        let src_name = inner_proj.input().schema().field(src_idx).name().clone();
+                        mapped_sorts.push(PhysicalSortExpr {
+                            expr: Arc::new(Column::new(&src_name, src_idx)),
+                            options: se.options,
+                        });
+                    }
+                    None => {
+                        // Constant literal sort key has no effect on ordering; skip it.
+                    }
+                }
+            } else if (se.expr.as_ref() as &dyn Any).downcast_ref::<Literal>().is_some() {
+                // Constant literal sort key; skip.
+            } else {
+                return Ok(None);
+            }
+        }
+        if mapped_sorts.is_empty() {
+            return Ok(None);
+        }
+        let below = Arc::clone(inner_proj.input());
+        (Some(inner_proj), below, mapped_sorts)
+    } else {
+        (
+            None,
+            Arc::clone(sort_exec.input()),
+            sort_exec.expr().iter().cloned().collect(),
+        )
+    };
+
+    let Some((scandal, filter_steps)) = extract_filter_chain_to_scandal(&sort_input_below_proj) else {
         return Ok(None);
     };
 
@@ -806,6 +858,7 @@ fn try_rewrite_topk_probe(
         || scandal.has_deletes()
         || scandal.has_file_row_ranges()
         || scandal.nested_field_masks().is_some()
+        || scandal.projected_expr().is_some()
         || scandal.limit().is_some()
         || scandal.storage().num_files() == 0
         || !matches!(
@@ -838,7 +891,7 @@ fn try_rewrite_topk_probe(
     };
 
     let mut needed_slots: Vec<usize> = Vec::new();
-    for se in sort_exec.expr().iter() {
+    for se in &effective_sort_exprs {
         for col in collect_columns(&se.expr) {
             let Some(scan_slot) = map_slot_below_steps(col.index(), filter_steps.len()) else {
                 return Ok(None);
@@ -885,7 +938,19 @@ fn try_rewrite_topk_probe(
     }
     deferred_table_cols.sort_unstable();
 
-    if deferred_table_cols.len() < min_payload_cols {
+    let deferred_has_heavy_col = deferred_table_cols.iter().any(|&tbl_col| {
+        scandal
+            .table_schema()
+            .fields()
+            .get(tbl_col)
+            .is_some_and(|f| {
+                matches!(
+                    f.data_type(),
+                    DataType::Struct(_) | DataType::List(_) | DataType::LargeList(_)
+                )
+            })
+    });
+    if deferred_table_cols.len() < min_payload_cols && !deferred_has_heavy_col {
         return Ok(None);
     }
 
@@ -904,7 +969,7 @@ fn try_rewrite_topk_probe(
     // Attach best-first Top-K zone ordering onto Phase 1's narrow scan whenever the leading sort
     // key is a simple column of a min/max-orderable type AND cached zone bounds show non-trivial
     // inter-zone separation (preserving multi-partition parallel Phase-1 scan on unsorted data!).
-    let primary_sort = sort_exec.expr().first();
+    let primary_sort = &effective_sort_exprs[0];
     if narrow_scandal.zone_sort_order().is_none()
         && let Some(lead_col_expr) =
             (primary_sort.expr.as_ref() as &dyn Any).downcast_ref::<Column>()
@@ -948,8 +1013,8 @@ fn try_rewrite_topk_probe(
         narrow_plan = Arc::new(CoalescePartitionsExec::new(narrow_plan));
     }
 
-    let mut remapped_sort_exprs = Vec::with_capacity(sort_exec.expr().len());
-    for se in sort_exec.expr().iter() {
+    let mut remapped_sort_exprs = Vec::with_capacity(effective_sort_exprs.len());
+    for se in &effective_sort_exprs {
         let Some(new_expr) =
             remap_expr_slots(&se.expr, &old_slot_to_narrow, narrow_schema.as_ref())
         else {
@@ -974,6 +1039,9 @@ fn try_rewrite_topk_probe(
     let row_idx_col_idx = kept_table_cols.len() + 1;
     let clean_probe_source = Arc::new(scandal.clone_clean_for_probe());
 
+    let Some(hydrate_ordering) = LexOrdering::new(effective_sort_exprs) else {
+        return Ok(None);
+    };
     let mut result: Arc<dyn ExecutionPlan> = Arc::new(ScandalProbeHydrateExec::new(
         narrow_topk,
         clean_probe_source,
@@ -983,9 +1051,12 @@ fn try_rewrite_topk_probe(
         file_id_col_idx,
         row_idx_col_idx,
         scandal.schema(),
-        sort_exec.expr().clone(),
+        hydrate_ordering,
     ));
 
+    if let Some(inner_proj) = inner_proj_opt {
+        result = Arc::new(ProjectionExec::try_new(inner_proj.expr().to_vec(), result)?);
+    }
     if let Some(outer_proj) = outer_proj_opt {
         result = Arc::new(ProjectionExec::try_new(outer_proj.expr().to_vec(), result)?);
     }
@@ -1163,6 +1234,15 @@ fn wrap_plan_at_offset(plan: Arc<Plan>, file_id: u32, base_row: u64) -> VortexRe
                 }),
             }))
         }
+        Plan::Lazy(lazy) => {
+            let ext_dtype = extend_dtype_with_row_address(lazy.dtype());
+            Ok(Arc::new(Plan::Lazy(Arc::new(RowAddressLazyNode {
+                inner: Arc::clone(lazy),
+                extended_dtype: ext_dtype,
+                file_id,
+                base_row,
+            }))))
+        }
         Plan::Leaf(leaf) if leaf.row_count() == 0 => {
             let ext_dtype = extend_dtype_with_row_address(leaf.dtype());
             Ok(Arc::new(Plan::Leaf(Arc::new(EmptyExtendedLeaf {
@@ -1172,6 +1252,53 @@ fn wrap_plan_at_offset(plan: Arc<Plan>, file_id: u32, base_row: u64) -> VortexRe
         _ => Err(vortex_err!(
             "Unsupported root Plan variant for row-address wrapping"
         )),
+    }
+}
+
+
+#[derive(Debug)]
+struct RowAddressLazyNode {
+    inner: Arc<dyn LazyNode>,
+    extended_dtype: DType,
+    file_id: u32,
+    base_row: u64,
+}
+
+impl LazyNode for RowAddressLazyNode {
+    fn row_count(&self) -> u64 {
+        self.inner.row_count()
+    }
+
+    fn dtype(&self) -> &DType {
+        &self.extended_dtype
+    }
+
+    fn expand(
+        &self,
+        masks: &[FieldMask],
+        io: &mut IoCx<'_>,
+    ) -> futures::future::BoxFuture<'_, VortexResult<Arc<Plan>>> {
+        let fut = self.inner.expand(masks, io);
+        let file_id = self.file_id;
+        let base_row = self.base_row;
+        Box::pin(async move {
+            let expanded = fut.await?;
+            wrap_plan_at_offset(expanded, file_id, base_row)
+        })
+    }
+
+    fn expand_query<'a>(
+        &'a self,
+        query: &'a ScanQuery,
+        io: &'a mut IoCx<'_>,
+    ) -> futures::future::BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        let fut = self.inner.expand_query(query, io);
+        let file_id = self.file_id;
+        let base_row = self.base_row;
+        Box::pin(async move {
+            let expanded = fut.await?;
+            wrap_plan_at_offset(expanded, file_id, base_row)
+        })
     }
 }
 
@@ -1386,4 +1513,128 @@ impl LeafNode for EmptyExtendedLeaf {
     ) -> VortexResult<ArrayRef> {
         Canonical::try_empty(&self.dtype).map(IntoArray::into_array)
     }
+}
+
+
+fn export_probe_batch_to_record_batch(
+    batch: ArrayRef,
+    deferred_schema: &SchemaRef,
+    export_opts: &ArrowExportOptions,
+    ctx: &mut vortex_array::ExecutionCtx,
+) -> DFResult<RecordBatch> {
+    use vortex_array::arrays::chunked::ChunkedArrayExt;
+    use vortex_array::arrays::struct_::StructArrayExt;
+    use vortex_array::arrays::{Chunked, StructArray};
+
+    let DType::Struct(sf, _) = batch.dtype() else {
+        let arrow_arr = batch
+            .execute_arrow_with_options(None, export_opts, ctx)
+            .map_err(vortex_to_df_err)?;
+        let struct_arr = arrow_arr
+            .as_any()
+            .downcast_ref::<ArrowStructArray>()
+            .ok_or_else(|| {
+                DataFusionError::Internal(
+                    "ProbeBatch did not export to Arrow StructArray".to_string(),
+                )
+            })?;
+        return Ok(RecordBatch::from(struct_arr.clone()));
+    };
+    if !sf.fields().any(|dt| dt.is_variant()) {
+        let arrow_arr = batch
+            .execute_arrow_with_options(None, export_opts, ctx)
+            .map_err(vortex_to_df_err)?;
+        let struct_arr = arrow_arr
+            .as_any()
+            .downcast_ref::<ArrowStructArray>()
+            .ok_or_else(|| {
+                DataFusionError::Internal(
+                    "ProbeBatch did not export to Arrow StructArray".to_string(),
+                )
+            })?;
+        return Ok(RecordBatch::from(struct_arr.clone()));
+    }
+
+    // Export each column independently; for `Chunked` `Variant` columns spanning multiple files with
+    // heterogeneous inferred shredding schemas, export each homogeneous chunk to the target
+    // unshredded Arrow Variant field and concatenate the Arrow arrays directly.
+    use vortex_array::arrays::{Dict, Struct};
+    use vortex_array::matcher::Matcher;
+
+    struct NonDict;
+    impl Matcher for NonDict {
+        type Match<'a> = &'a ArrayRef;
+        fn matches(arr: &ArrayRef) -> bool {
+            !arr.is::<Dict>()
+        }
+        fn try_match(arr: &ArrayRef) -> Option<Self::Match<'_>> {
+            (!arr.is::<Dict>()).then_some(arr)
+        }
+    }
+
+    let (st_names, st_fields): (FieldNames, Vec<ArrayRef>) =
+        if let Some(st_view) = batch.as_opt::<Struct>() {
+            (
+                st_view.names().clone(),
+                st_view.iter_unmasked_fields().cloned().collect(),
+            )
+        } else {
+            let st = batch.execute::<StructArray>(ctx).map_err(vortex_to_df_err)?;
+            (
+                st.names().clone(),
+                st.iter_unmasked_fields().cloned().collect(),
+            )
+        };
+    let mut arrow_fields = Vec::with_capacity(st_names.len());
+    let mut arrow_cols: Vec<ArrowArrayRef> = Vec::with_capacity(st_names.len());
+    for (idx, (name, raw_col)) in st_names.iter().zip(st_fields.into_iter()).enumerate() {
+        let target_field = deferred_schema.fields().get(idx).map(|f| f.as_ref());
+        let col = if raw_col.dtype().is_variant() && raw_col.is::<Dict>() {
+            raw_col.execute_until::<NonDict>(ctx).map_err(vortex_to_df_err)?
+        } else {
+            raw_col
+        };
+        let arrow_col: ArrowArrayRef = if col.dtype().is_variant()
+            && let Some(chunked) = col.as_opt::<Chunked>()
+        {
+            let mut parts: Vec<ArrowArrayRef> = Vec::with_capacity(chunked.nchunks());
+            for chunk in chunked.iter_chunks() {
+                if chunk.is_empty() {
+                    continue;
+                }
+                parts.push(
+                    chunk
+                        .clone()
+                        .execute_arrow_with_options(target_field, export_opts, ctx)
+                        .map_err(vortex_to_df_err)?,
+                );
+            }
+            if parts.is_empty() {
+                col.clone()
+                    .execute_arrow_with_options(target_field, export_opts, ctx)
+                    .map_err(vortex_to_df_err)?
+            } else if parts.len() == 1 {
+                parts.pop().unwrap()
+            } else {
+                let refs: Vec<&dyn arrow_array::Array> = parts.iter().map(|a| a.as_ref()).collect();
+                arrow_select::concat::concat(&refs)?
+            }
+        } else {
+            col.clone()
+                .execute_arrow_with_options(None, export_opts, ctx)
+                .map_err(vortex_to_df_err)?
+        };
+        let out_field = match target_field {
+            Some(tf) if col.dtype().is_variant() => Arc::new(tf.clone()),
+            _ => Arc::new(arrow_schema::Field::new(
+                name.as_ref(),
+                arrow_col.data_type().clone(),
+                true,
+            )),
+        };
+        arrow_fields.push(out_field);
+        arrow_cols.push(arrow_col);
+    }
+    let schema = Arc::new(Schema::new(arrow_fields));
+    Ok(RecordBatch::try_new(schema, arrow_cols)?)
 }

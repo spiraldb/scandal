@@ -146,7 +146,12 @@ pub use stats::{
 };
 #[cfg(test)]
 pub(crate) use tests::ObjectStoreIoPump;
-pub use variant::{VariantLowerer, VortexVariantNestedNode, VortexVariantProjector};
+pub use variant::{
+    PromotedVariantField, VariantGetTarget, VariantLowerer, VortexVariantNestedNode,
+    VortexVariantProjector, collect_promoted_variant_targets,
+    collect_promoted_variant_targets_unbound, resolve_complete_shredded_leaf,
+    rewrite_bound_expr_with_promoted_variants, rewrite_expr_with_promoted_variants, try_promote_shredded_variants,
+};
 
 /// Default target rows per morsel when partitioning multi-block Vortex `StructLayout`s (`16,384` rows = 2 zones).
 pub const DEFAULT_VORTEX_MORSEL_ROWS: u64 = 16_384;

@@ -26,8 +26,7 @@ impl Worker {
         cur_gens: &SmallVec<[u64; 4]>,
     ) -> VortexResult<Option<Mask>> {
         let key = PinnedArcKey::new(Arc::clone(source));
-        if let Some((cached_key, cached_gens, cached_mask)) = &self.cached_dynamic_zone_falsify
-            && cached_key == &key
+        if let Some((cached_gens, cached_mask)) = self.cached_dynamic_zone_falsify.get(&key)
             && cached_gens == cur_gens
         {
             return Ok(Some(cached_mask.clone()));
@@ -73,7 +72,11 @@ impl Worker {
         }
 
         let mask = combined.unwrap_or_else(|| Mask::new_false(nzones));
-        self.cached_dynamic_zone_falsify = Some((key, cur_gens.clone(), mask.clone()));
+        if self.cached_dynamic_zone_falsify.len() >= 16 {
+            self.cached_dynamic_zone_falsify.clear();
+        }
+        self.cached_dynamic_zone_falsify
+            .insert(key, (cur_gens.clone(), mask.clone()));
         Ok(Some(mask))
     }
 
@@ -1128,6 +1131,17 @@ impl Worker {
         let waker = Waker::noop();
         let mut task_cx = Context::from_waker(waker);
 
+        let mut active: SmallVec<
+            [(
+                usize,
+                bool,
+                BoundExpression,
+                Option<BoundExpression>,
+                Option<BoundExpression>,
+                ColMask,
+                bool,
+            ); 8],
+        > = SmallVec::new();
         for c_idx in 0..n_conj {
             if only_conjunct.is_some_and(|(only, _)| only != c_idx) {
                 continue;
@@ -1194,8 +1208,33 @@ impl Worker {
                         true,
                     )
                 };
+            active.push((
+                c_idx,
+                is_dynamic,
+                eval_expr,
+                falsify_opt,
+                satisfy_opt,
+                roi_cols,
+                allow_index,
+            ));
+        }
+        // Check dynamic conjuncts first in Pass 1 (falsify): on TopK/ordered scans with
+        // single-zone `VortexWindowZoneStats`, a tightened dynamic bound falsifies remaining
+        // zones in 5ns and skips evaluating static conjuncts against zone stats that lack them.
+        if active.len() > 1 && active.iter().any(|a| a.1) {
+            active.sort_by_key(|a| !a.1);
+        }
 
-            if let Some(proof) = &falsify_opt {
+        // Pass 1: Evaluate all falsify proofs first (dynamic conjuncts before static conjuncts)
+        // so pruned zones exit immediately without evaluating static falsify/satisfy proofs.
+        for pass_dynamic in [true, false] {
+            for &(_, is_dynamic, _, ref falsify_opt, _, _, _) in &active {
+                if is_dynamic != pass_dynamic {
+                    continue;
+                }
+                let Some(proof) = falsify_opt else {
+                    continue;
+                };
                 let mut io_cx =
                     IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
                 match EvidenceEvaluator::eval_proof_now(
@@ -1231,7 +1270,11 @@ impl Worker {
                     None => return None,
                 }
             }
+        }
 
+        // Pass 2: Evaluate satisfy proofs and secondary indexes only when at least one zone survives.
+        let downgrade_exact_index = only_conjunct.is_some_and(|(_, anc_null)| anc_null);
+        for (c_idx, _, eval_expr, _, satisfy_opt, roi_cols, allow_index) in active {
             if let Some(proof) = &satisfy_opt {
                 let mut io_cx =
                     IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
@@ -1248,7 +1291,6 @@ impl Worker {
                 }
             }
 
-            let downgrade_exact_index = only_conjunct.is_some_and(|(_, anc_null)| anc_null);
             if allow_index
                 && self.passes_eval_index_roi_gate(evidence, &eval_expr, data, live_rows, &roi_cols)
             {

@@ -18,7 +18,7 @@ use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::scalar::Scalar;
-use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, VortexSessionExecute, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::BitBufferMut;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
@@ -961,13 +961,72 @@ impl Probe {
         let mut found_flags = vec![false; wave_len];
         let mut concat_offset = 0_u64;
 
-        for spec in chunk_specs {
+        // Pre-populate chunk projection caches, then decode multi-chunk waves in parallel
+        // across worker threads (critical when hydrating wide Variant/Zstd columns across many files).
+        let mut pre_decoded: Vec<Option<ArrayRef>> = vec![None; chunk_specs.len()];
+        if chunk_specs.len() >= 2 {
+            for spec in chunk_specs {
+                if !spec.rows.is_empty() {
+                    self.ensure_chunk_proj_cached(spec.file_idx, spec.chunk_idx)?;
+                }
+            }
+            let session = self.exec_ctx.session().clone();
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let n_workers = chunk_specs.len().min(16);
+            let results: parking_lot::Mutex<Vec<VortexResult<Option<ArrayRef>>>> =
+                parking_lot::Mutex::new((0..chunk_specs.len()).map(|_| Ok(None)).collect());
+            std::thread::scope(|scope| {
+                for _ in 0..n_workers {
+                    let sess = session.clone();
+                    let next_ref = &next_idx;
+                    let res_ref = &results;
+                    let files_ref = &self.files;
+                    let proj_ref = &self.proj_cols;
+                    let slots_ref = &self.canonical_slots;
+                    scope.spawn(move || {
+                        let mut local_cache = ColumnCache::new();
+                        let mut local_ctx = sess.create_execution_ctx();
+                        loop {
+                            let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= chunk_specs.len() {
+                                break;
+                            }
+                            let spec = &chunk_specs[idx];
+                            if spec.rows.is_empty() {
+                                continue;
+                            }
+                            local_cache.clear();
+                            let r = Probe::decode_chunk_projected_sync(
+                                files_ref,
+                                proj_ref,
+                                slots_ref,
+                                spec.file_idx,
+                                spec.chunk_idx,
+                                &spec.rows,
+                                bufs,
+                                &mut local_cache,
+                                &mut local_ctx,
+                            );
+                            res_ref.lock()[idx] = r;
+                        }
+                    });
+                }
+            });
+            for (idx, r) in results.into_inner().into_iter().enumerate() {
+                pre_decoded[idx] = r?;
+            }
+        }
+
+        for (spec_idx, spec) in chunk_specs.iter().enumerate() {
             if spec.rows.is_empty() {
                 continue;
             }
-            self.col_cache.clear();
-            let decoded =
-                self.decode_chunk_projected(spec.file_idx, spec.chunk_idx, &spec.rows, bufs)?;
+            let decoded = if let Some(arr) = pre_decoded[spec_idx].take() {
+                arr
+            } else {
+                self.col_cache.clear();
+                self.decode_chunk_projected(spec.file_idx, spec.chunk_idx, &spec.rows, bufs)?
+            };
             let decoded_len = u64::try_from(decoded.len()).unwrap_or(0);
 
             let mappings_sorted = spec.mappings.windows(2).all(|w| w[0].0 <= w[1].0);

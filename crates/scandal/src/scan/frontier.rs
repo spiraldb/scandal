@@ -133,7 +133,9 @@ impl ConcatRun {
         let mut off = base_offset;
         let mut is_lazy_parent = false;
         for c in &children {
-            if matches!(c.as_ref(), Plan::Lazy(_)) {
+            if matches!(c.as_ref(), Plan::Lazy(_))
+                || matches!(c.as_ref(), Plan::Indexed { data, .. } if matches!(data.as_ref(), Plan::Lazy(_)))
+            {
                 is_lazy_parent = true;
             }
             let end = off.saturating_add(c.row_count());

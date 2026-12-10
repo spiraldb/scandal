@@ -172,6 +172,12 @@ impl VortexLayoutLowerer for FileStatsLowerer {
         let is_full_range = cx
             .row_window()
             .is_none_or(|w| w.start == 0 && w.end >= full_rows);
+        // When lowering a single-zone sub-window of a multi-zone file, per-column `Zoned` /
+        // `VortexWindowZoneStats` evidence already covers every column; wrapping every sub-window
+        // in the whole-file `FileStatsLayout` adds redundant proof overhead without tightening bounds.
+        if !is_full_range && matches!(data.as_ref(), Plan::Struct { .. }) {
+            return Ok(data);
+        }
         let evidence = Arc::new(VortexFileStatsSource::new(
             Arc::clone(layout),
             file_stats.stats_segment(),

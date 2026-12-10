@@ -43,7 +43,7 @@ use crate::expr::{TranslatedFilter, translate_logical_expr};
 mod builder;
 use builder::*;
 
-pub use builder::prefetch_vortex_cached_metadata;
+pub use builder::{collect_vortex_zone_segment_ids, prefetch_vortex_cached_metadata, prefetch_vortex_segments_batch};
 pub(crate) use builder::{
     RegisteredMixedPartition, build_schema_statistics, drive_with_pump,
     predicate_touches_struct_col, register_mixed_partitions,
@@ -86,6 +86,19 @@ pub fn default_scandal_session() -> VortexSession {
 /// Pre-parsed footer & zone-index metadata cached at table registration (matching DataFusion's
 /// `FileMetadataCache` and `vortex-datafusion`'s `CachedVortexMetadata` so queries avoid redundant
 /// Thrift/FlatBuffers decode and S3 footer RTTs).
+impl CachedFileMetadata {
+    /// Constructs a cached Vortex entry with an empty `zone_segments` map so callers can
+    /// incrementally prefetch only the `FileStats` and zone-map segments needed by a query.
+    pub fn empty_vortex(footer: vortex_file::Footer) -> Self {
+        Self::Vortex {
+            footer,
+            zone_segments: Arc::new(FxHashMap::default()),
+            decoded_zone_bounds: Arc::new(parking_lot::RwLock::new(FxHashMap::default())),
+            decoded_zone_stats: Arc::new(scandal_vortex::DecodedZoneStatsCache::new()),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum CachedFileMetadata {
     /// Cached `ParquetMetaData` (including `ColumnIndex` & `OffsetIndex` when present) + `ParquetSchemaMap`.

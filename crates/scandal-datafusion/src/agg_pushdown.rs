@@ -24,6 +24,8 @@ use vortex_datafusion::convert::{DefaultExpressionConverter, ExpressionConverter
 
 use crate::agg_exec::{ScandalAggExec, ScandalAggExpr};
 use crate::exec::ScandalExec;
+use datafusion::physical_expr::ScalarFunctionExpr;
+use crate::date_trunc_agg::{DateTruncGranularity, ScandalDateTruncAggExec};
 use crate::group_by_exec::ScandalGroupByExec;
 use crate::optimizer::{downcast_plan, peel_coop, supports_minmax_or_count_col};
 
@@ -367,6 +369,18 @@ fn try_rewrite_grouped_aggregate(agg: &AggregateExec) -> DFResult<Option<Arc<dyn
     let Some(key_field) = agg.schema().fields().first().cloned() else {
         return Ok(None);
     };
+    // Special fast path: `GROUP BY date_trunc('minute'|'second'|'hour'|'day', ts_col)` + `COUNT(*)`!
+    if let Some(dt_plan) = try_rewrite_date_trunc_count(
+        agg,
+        wrap_in_final,
+        &key_table_expr,
+        key_name,
+        &key_field,
+        &scandal_exec,
+        proj_exprs.as_deref(),
+    )? {
+        return Ok(Some(dt_plan));
+    }
     if !is_supported_group_key_type(key_field.data_type())
         || key_table_expr.data_type(table_schema)? != *key_field.data_type()
     {
@@ -726,4 +740,95 @@ fn unwrap_avg_widening_cast(expr: PhysicalExprRef, schema: &Schema) -> DFResult<
         }
     }
     Ok(expr)
+}
+
+
+fn try_rewrite_date_trunc_count(
+    agg: &AggregateExec,
+    wrap_in_final: bool,
+    key_table_expr: &PhysicalExprRef,
+    key_name: &String,
+    key_field: &FieldRef,
+    scandal_exec: &Arc<ScandalExec>,
+    proj_exprs: Option<&[PhysicalExprRef]>,
+) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
+    let Some(sf) = (key_table_expr.as_ref() as &dyn Any).downcast_ref::<ScalarFunctionExpr>() else {
+        return Ok(None);
+    };
+    if !sf.name().eq_ignore_ascii_case("date_trunc") || sf.args().len() != 2 {
+        return Ok(None);
+    }
+    let Some(gran_lit) = (sf.args()[0].as_ref() as &dyn Any).downcast_ref::<Literal>() else {
+        return Ok(None);
+    };
+    let Some(Some(gran_str)) = gran_lit.value().try_as_str() else {
+        return Ok(None);
+    };
+    let Some(granularity) = DateTruncGranularity::parse(gran_str) else {
+        return Ok(None);
+    };
+    let table_schema = scandal_exec.table_schema().as_ref();
+    let Some(ts_col) = direct_table_col(&sf.args()[1], table_schema) else {
+        return Ok(None);
+    };
+    let DataType::Timestamp(ts_unit, ts_tz) = key_field.data_type() else {
+        return Ok(None);
+    };
+    if table_schema.field(ts_col.0).data_type() != key_field.data_type() {
+        return Ok(None);
+    }
+    let Some(lowered_aggs) =
+        try_lower_aggs_full(agg.aggr_expr(), true, scandal_exec, proj_exprs)?
+    else {
+        return Ok(None);
+    };
+    if lowered_aggs.len() != 1 || !matches!(lowered_aggs[0], ScandalAggExpr::CountStar) {
+        return Ok(None);
+    }
+
+    let partial_schema = if wrap_in_final {
+        let mut fields: Vec<FieldRef> = Vec::with_capacity(2);
+        fields.push(Arc::clone(key_field));
+        fields.extend(agg.aggr_expr()[0].state_fields()?);
+        Arc::new(Schema::new_with_metadata(
+            fields,
+            agg.schema().metadata().clone(),
+        ))
+    } else {
+        agg.schema()
+    };
+    if partial_schema.fields().len() != 2 {
+        return Ok(None);
+    }
+    let out_partitions = if wrap_in_final {
+        1
+    } else {
+        agg.properties().partitioning.partition_count().max(1)
+    };
+    let exec: Arc<dyn ExecutionPlan> = Arc::new(ScandalDateTruncAggExec::new(
+        Arc::clone(scandal_exec),
+        ts_col,
+        granularity,
+        *ts_unit,
+        ts_tz.clone(),
+        partial_schema,
+        out_partitions,
+    ));
+    if wrap_in_final {
+        let final_gby = PhysicalGroupBy::new_single(vec![(
+            Arc::new(Column::new(key_name, 0)) as PhysicalExprRef,
+            key_name.clone(),
+        )]);
+        let final_agg = AggregateExec::try_new(
+            AggregateMode::Final,
+            final_gby,
+            agg.aggr_expr().to_vec(),
+            vec![None; agg.aggr_expr().len()],
+            exec,
+            agg.input_schema(),
+        )?;
+        Ok(Some(Arc::new(final_agg)))
+    } else {
+        Ok(Some(exec))
+    }
 }

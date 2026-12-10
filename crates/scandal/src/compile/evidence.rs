@@ -18,7 +18,10 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability, PType};
 use vortex_array::expr::{BoundExpression, ExactBoundExpr};
 use vortex_array::scalar::StringLike;
+use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::not::Not;
+use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::{CompareOperator, FloatOrder};
 use vortex_array::scalar_fn::{ScalarFnId, ScalarFnVTable};
@@ -530,6 +533,12 @@ impl EvidenceEvaluator {
                 bound_map.insert((key, agg), fname);
             }
 
+            if field_arrays.is_empty()
+                && proof_cannot_be_true_with_all_stats_null(proof)
+            {
+                return Ok(Mask::new_false(nzones));
+            }
+
             let stats_struct = StructArray::try_new(
                 FieldNames::from(field_names),
                 field_arrays,
@@ -707,4 +716,71 @@ impl EvidenceEvaluator {
         }
         Ok(None)
     }
+}
+
+/// Three-valued evaluation of a stats proof when every `StatFn` evaluates to `NULL`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NullStatTri {
+    True,
+    False,
+    Null,
+    Unknown,
+}
+
+fn eval_with_all_stats_null(expr: &BoundExpression) -> NullStatTri {
+    if expr.as_opt::<StatFn>().is_some() {
+        return NullStatTri::Null;
+    }
+    if let Some(lit) = expr.as_opt::<Literal>() {
+        if lit.is_null() {
+            return NullStatTri::Null;
+        }
+        if let Some(b) = lit.as_bool_opt().and_then(|v| v.value()) {
+            return if b { NullStatTri::True } else { NullStatTri::False };
+        }
+        return NullStatTri::Unknown;
+    }
+    if let Some(op) = expr.as_opt::<Boolean>() {
+        let l = eval_with_all_stats_null(expr.child(0));
+        let r = eval_with_all_stats_null(expr.child(1));
+        return match op {
+            BooleanOperator::And => match (l, r) {
+                (NullStatTri::False, _) | (_, NullStatTri::False) => NullStatTri::False,
+                (NullStatTri::Null, _) | (_, NullStatTri::Null) => NullStatTri::Null,
+                (NullStatTri::True, NullStatTri::True) => NullStatTri::True,
+                _ => NullStatTri::Unknown,
+            },
+            BooleanOperator::Or => match (l, r) {
+                (NullStatTri::True, _) | (_, NullStatTri::True) => NullStatTri::True,
+                (NullStatTri::False, NullStatTri::False) => NullStatTri::False,
+                (NullStatTri::Null, NullStatTri::Null | NullStatTri::False)
+                | (NullStatTri::False, NullStatTri::Null) => NullStatTri::Null,
+                _ => NullStatTri::Unknown,
+            },
+        };
+    }
+    if expr.is::<Compare>() {
+        let l = eval_with_all_stats_null(expr.child(0));
+        let r = eval_with_all_stats_null(expr.child(1));
+        if l == NullStatTri::Null || r == NullStatTri::Null {
+            return NullStatTri::Null;
+        }
+        return NullStatTri::Unknown;
+    }
+    if expr.is::<Not>() {
+        return match eval_with_all_stats_null(expr.child(0)) {
+            NullStatTri::True => NullStatTri::False,
+            NullStatTri::False => NullStatTri::True,
+            NullStatTri::Null => NullStatTri::Null,
+            NullStatTri::Unknown => NullStatTri::Unknown,
+        };
+    }
+    NullStatTri::Unknown
+}
+
+fn proof_cannot_be_true_with_all_stats_null(proof: &BoundExpression) -> bool {
+    matches!(
+        eval_with_all_stats_null(proof),
+        NullStatTri::False | NullStatTri::Null
+    )
 }

@@ -610,34 +610,22 @@ fn collect_layout_splits_at(
         };
     }
     if id == crate::layout_ids::variant() {
-        let mut children = Vec::with_capacity(2);
-        if let Some(core) = layout.slot(1)? {
-            children.push(collect_layout_splits_at(
+        // Core and shredded share the same Variant row boundaries; inspect only `core` (slot 1)
+        // instead of recursively walking up to 100+ shredded nested Variant sub-columns per file.
+        return match layout.slot(1)? {
+            Some(core) => collect_layout_splits_at(
                 &core,
                 base_offset,
                 outer_rows,
                 &[FieldMask::All],
                 max_fanout,
                 has_list_col,
-            )?);
-        }
-        if let Some(shredded) = layout.slot(2)? {
-            children.push(collect_layout_splits_at(
-                &shredded,
-                base_offset,
-                outer_rows,
-                &[FieldMask::All],
-                max_fanout,
-                has_list_col,
-            )?);
-        }
-        if children.is_empty() {
-            return Ok(FieldSplits {
+            ),
+            None => Ok(FieldSplits {
                 boundaries: vec![span_end],
                 soft: Vec::new(),
-            });
-        }
-        return Ok(combine_child_splits(children, base_offset, span_end));
+            }),
+        };
     }
     if id == crate::layout_ids::dict() {
         return match layout.slot(1)? {

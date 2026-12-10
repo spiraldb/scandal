@@ -24,7 +24,13 @@ use rustc_hash::FxHashMap;
 use scandal::plan::{FieldMask, FieldPath};
 
 use crate::exec::ScandalExec;
-use crate::optimizer::downcast_plan;
+use crate::expr::remap_physical_expr_to_table;
+use crate::optimizer::{downcast_plan, peel_coop};
+use crate::provider::ScandalFormat;
+use vortex_array::dtype::{FieldName, Nullability};
+use vortex_arrow::ArrowSessionExt;
+use vortex_datafusion::convert::{DefaultExpressionConverter, ExpressionConverter};
+use vortex_expr::{Expression, pack};
 
 /// Narrows nested `Struct` [`FieldMask`]s on [`ScandalExec`] beneath `ProjectionExec` when SQL
 /// projects struct sub-fields via `get_field(col, 'sub')` / `col['sub']['leaf']`, avoiding all
@@ -502,5 +508,121 @@ mod tests {
         );
         assert!(!can_pad_unreferenced_siblings(&zero_fsl_dt, &kept));
         Ok(())
+    }
+}
+
+fn is_parquet_variant_field(field: &arrow_schema::Field) -> bool {
+    field
+        .metadata()
+        .get("ARROW:extension:name")
+        .is_some_and(|n| n == "arrow.parquet.variant" || n == "parquet.variant")
+}
+
+/// Checks whether `expr` accesses Variant columns ONLY via `try_variant_get(...)` and returns
+/// `(saw_try_variant_get, saw_raw_variant_ref)`.
+fn inspect_variant_proj_expr(
+    expr: &Arc<dyn PhysicalExpr>,
+    input_schema: &Schema,
+) -> (bool, bool) {
+    if let Some(sf) = (expr.as_ref() as &dyn Any).downcast_ref::<ScalarFunctionExpr>()
+        && sf.name() == "try_variant_get"
+        && let Some(arg0) = sf.args().first()
+        && let Some(col) = (arg0.as_ref() as &dyn Any).downcast_ref::<Column>()
+        && input_schema
+            .fields()
+            .get(col.index())
+            .is_some_and(|f| is_parquet_variant_field(f))
+    {
+        return (true, false);
+    }
+    if let Some(col) = (expr.as_ref() as &dyn Any).downcast_ref::<Column>() {
+        if input_schema
+            .fields()
+            .get(col.index())
+            .is_some_and(|f| is_parquet_variant_field(f))
+        {
+            return (false, true);
+        }
+        return (false, false);
+    }
+    let mut saw_vg = false;
+    let mut saw_raw = false;
+    for child in expr.children() {
+        let (vg, raw) = inspect_variant_proj_expr(child, input_schema);
+        saw_vg |= vg;
+        saw_raw |= raw;
+    }
+    (saw_vg, saw_raw)
+}
+
+/// Fuses `ProjectionExec` containing `try_variant_get(payload, ...)` directly into an underlying
+/// Vortex [`ScandalExec`] via `Emit::Project(pack(...))`, allowing `VariantLowerer` to skip `core`
+/// storage and all unreferenced shredded columns completely (including when `dynamic_filters` or
+/// `zone_sort_order` are attached).
+pub(crate) fn try_fuse_variant_projection_into_scandal(
+    proj: &ProjectionExec,
+) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
+    let raw_input = Arc::clone(proj.input());
+    let peeled = peel_coop(&raw_input);
+    let has_coop = !Arc::ptr_eq(&raw_input, &peeled);
+    let Some(scandal) = downcast_plan::<ScandalExec>(&peeled) else {
+        return Ok(None);
+    };
+    if scandal.format() != ScandalFormat::Vortex
+        || scandal.has_row_address()
+        || scandal.pushed_output_exprs().is_some()
+        || scandal.projected_expr().is_some()
+        || scandal.nested_field_masks().is_some()
+        || scandal.order_mode() != scandal::scan::OrderMode::Unordered
+        || scandal.projection().is_empty()
+    {
+        return Ok(None);
+    }
+
+    let input_schema = scandal.schema();
+    let mut any_variant_get = false;
+    for pe in proj.expr() {
+        let (vg, raw) = inspect_variant_proj_expr(&pe.expr, input_schema.as_ref());
+        if raw {
+            return Ok(None);
+        }
+        any_variant_get |= vg;
+    }
+    if !any_variant_get {
+        return Ok(None);
+    }
+
+    let table_schema = scandal.table_schema();
+    let session = scandal.vortex_session();
+    let Ok(table_dtype) = session.arrow().from_arrow_schema(table_schema.as_ref()) else {
+        return Ok(None);
+    };
+    let converter = DefaultExpressionConverter::new(session.clone());
+    let mut packed_fields: Vec<(FieldName, Expression)> = Vec::with_capacity(proj.expr().len());
+    for pe in proj.expr() {
+        let Some(remapped) =
+            remap_physical_expr_to_table(&pe.expr, scandal.projection(), table_schema.as_ref())
+        else {
+            return Ok(None);
+        };
+        let Ok(Some(vx_expr)) = converter.try_convert(&remapped, table_schema.as_ref()) else {
+            return Ok(None);
+        };
+        packed_fields.push((FieldName::from(pe.alias.as_str()), vx_expr));
+    }
+    let pack_expr = pack(packed_fields, Nullability::NonNullable);
+    if pack_expr.bind(&table_dtype).is_err() {
+        return Ok(None);
+    }
+
+    let fused: Arc<dyn ExecutionPlan> =
+        Arc::new(scandal.clone_with_projected_expr(pack_expr, proj.schema()));
+    if has_coop {
+        Ok(Some(raw_input.replace_children(
+            vec![fused],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?))
+    } else {
+        Ok(Some(fused))
     }
 }

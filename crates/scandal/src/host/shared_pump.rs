@@ -337,6 +337,68 @@ impl SharedIoPump {
         .await
     }
 
+    /// Drives an `Emit::Aggregate` [`Scan`] to completion across `num_workers` concurrent Tokio
+    /// workers sharing `self`, merging every worker's [`ScanAggState`] at completion.
+    pub async fn drive_aggregate_parallel(
+        self: &Arc<Self>,
+        scan: Arc<Scan>,
+        num_workers: usize,
+    ) -> VortexResult<ScanAggState> {
+        let workers = num_workers.max(1);
+        if workers == 1 {
+            return self.drive_aggregate(scan).await;
+        }
+        let mut lease = self.acquire_lease(Arc::clone(&scan));
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let pump_c = Arc::clone(self);
+            let scan_c = Arc::clone(&scan);
+            handles.push(tokio::spawn(async move {
+                let mut worker = Some(scan_c.worker());
+                poll_fn(|cx| loop {
+                    let Some(ref mut w) = worker else {
+                        return Poll::Ready(Ok(ScanAggState::default()));
+                    };
+                    match w.step() {
+                        Ok(Progress::Batch(_) | Progress::Yield) => continue,
+                        Ok(Progress::Blocked(waiter)) => {
+                            pump_c.kick();
+                            if waiter.register(cx.waker().clone()) {
+                                continue;
+                            }
+                            return Poll::Pending;
+                        }
+                        Ok(Progress::Done) => {
+                            let out = w.take_agg_state();
+                            worker = None;
+                            return Poll::Ready(Ok(out));
+                        }
+                        Err(e) => {
+                            worker = None;
+                            scan_c.cancel();
+                            return Poll::Ready(Err(e));
+                        }
+                    }
+                })
+                .await
+            }));
+        }
+
+        let mut merged: Option<ScanAggState> = None;
+        for h in handles {
+            let mut st = h
+                .await
+                .map_err(|e| vortex_err!("aggregate worker task panicked: {e}"))??;
+            match &mut merged {
+                None => merged = Some(st),
+                Some(acc) => acc.merge_from(&mut st)?,
+            }
+        }
+        lease.mark_completed_cleanly();
+        lease.release();
+        Ok(merged.unwrap_or_default())
+    }
+
     /// Notifies the pump that new formable demand is queued in `IoScheduler`. With a synchronous
     /// driver (`HostIoDriver::is_synchronous()`) it first executes a bounded batch inline, then
     /// overflows any remaining reads to the background pump.

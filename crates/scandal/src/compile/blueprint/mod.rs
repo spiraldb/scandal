@@ -23,6 +23,13 @@ use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_expr::ScalarFnExprExt;
 use vortex_expr::traversal::{NodeExt, Transformed};
+use vortex_array::scalar_fn::builtin::boolean::Boolean;
+use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_array::scalar_fn::builtin::not::Not;
+use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
+use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_functions::like::Like;
+use vortex_functions::regexp_like::{RegexpBoolTree, RegexpLike, RegexpLikeOptions, RegexpLikeSet, RegexpLikeSetOptions};
 use vortex_functions::select::{FieldSelection, Select};
 use vortex_session::VortexSession;
 
@@ -211,7 +218,8 @@ impl Blueprint {
         session: Option<&VortexSession>,
     ) -> Self {
         let emit = Self::normalize_emit(emit);
-        let raw_conjuncts: Vec<BoundExpression> = match &filter {
+        let optimized_filter = filter.as_ref().map(|f| optimize_text_predicates_root(f, true));
+        let raw_conjuncts: Vec<BoundExpression> = match &optimized_filter {
             Some(f) => Self::split_conjuncts(f),
             None => Vec::new(),
         };
@@ -266,6 +274,7 @@ impl Blueprint {
             .collect();
         conjuncts.sort_by_key(|c| {
             (
+                expr_text_scan_tier(&c.eval),
                 u8::from(c.single_path_expr.is_none()),
                 u8::from(QueryMasks::referenced_field_masks(&c.eval).len() > 1),
             )
@@ -868,4 +877,266 @@ impl Blueprint {
         }
         target
     }
+}
+
+
+fn expr_text_scan_tier(expr: &BoundExpression) -> u8 {
+    if expr.is::<RegexpLike>() || expr.is::<RegexpLikeSet>() {
+        return 2;
+    }
+    if expr.is::<Like>() {
+        return 1;
+    }
+    expr.children()
+        .iter()
+        .map(expr_text_scan_tier)
+        .max()
+        .unwrap_or(0)
+}
+
+fn plain_ilike_contains_literal(expr: &BoundExpression) -> Option<(&BoundExpression, String)> {
+    let opts = expr.as_opt::<Like>()?;
+    if !opts.case_insensitive || opts.negated {
+        return None;
+    }
+    let pat = expr.child(1).as_opt::<Literal>()?.as_utf8_opt()?.value()?;
+    let inner = pat.as_str().strip_prefix('%')?.strip_suffix('%')?;
+    if inner.is_empty()
+        || !inner.is_ascii()
+        || inner.contains('%')
+        || inner.contains('_')
+        || inner.contains('\\')
+    {
+        return None;
+    }
+    Some((expr.child(0), inner.to_owned()))
+}
+
+fn collect_and_flat(expr: &BoundExpression, out: &mut Vec<BoundExpression>) {
+    if let Some(BooleanOperator::And) = expr.as_opt::<Boolean>() {
+        collect_and_flat(expr.child(0), out);
+        collect_and_flat(expr.child(1), out);
+    } else {
+        out.push(expr.clone());
+    }
+}
+
+fn collect_or_flat(expr: &BoundExpression, out: &mut Vec<BoundExpression>) {
+    if let Some(BooleanOperator::Or) = expr.as_opt::<Boolean>() {
+        collect_or_flat(expr.child(0), out);
+        collect_or_flat(expr.child(1), out);
+    } else {
+        out.push(expr.clone());
+    }
+}
+
+fn make_bound_and(terms: Vec<BoundExpression>) -> Option<BoundExpression> {
+    let mut iter = terms.into_iter();
+    let first = iter.next()?;
+    let mut acc = first;
+    for next in iter {
+        acc = BoundExpression::try_new(Boolean.bind(BooleanOperator::And), [acc, next]).ok()?;
+    }
+    Some(acc)
+}
+
+fn make_bound_or(terms: Vec<BoundExpression>) -> Option<BoundExpression> {
+    let mut iter = terms.into_iter();
+    let first = iter.next()?;
+    let mut acc = first;
+    for next in iter {
+        acc = BoundExpression::try_new(Boolean.bind(BooleanOperator::Or), [acc, next]).ok()?;
+    }
+    Some(acc)
+}
+
+fn extract_regexp_tree(
+    expr: &BoundExpression,
+    target_col: &mut Option<BoundExpression>,
+    leaves: &mut Vec<RegexpLikeOptions>,
+) -> Option<RegexpBoolTree> {
+    if let Some(opts) = expr.as_opt::<RegexpLike>() {
+        let col = expr.child(0);
+        match target_col {
+            None => *target_col = Some(col.clone()),
+            Some(existing) if existing == col => {}
+            Some(_) => return None,
+        }
+        let idx = if let Some(pos) = leaves.iter().position(|l| l == opts) {
+            pos
+        } else {
+            if leaves.len() >= 32 {
+                return None;
+            }
+            let pos = leaves.len();
+            leaves.push(opts.clone());
+            pos
+        };
+        return Some(RegexpBoolTree::Leaf(idx as u8));
+    }
+    if expr.is::<Not>() {
+        let inner = extract_regexp_tree(expr.child(0), target_col, leaves)?;
+        return Some(RegexpBoolTree::Not(Box::new(inner)));
+    }
+    if let Some(op) = expr.as_opt::<Boolean>() {
+        match op {
+            BooleanOperator::And => {
+                let mut flat = Vec::new();
+                collect_and_flat(expr, &mut flat);
+                let mut children = Vec::with_capacity(flat.len());
+                for c in &flat {
+                    children.push(extract_regexp_tree(c, target_col, leaves)?);
+                }
+                return Some(RegexpBoolTree::And(children));
+            }
+            BooleanOperator::Or => {
+                let mut flat = Vec::new();
+                collect_or_flat(expr, &mut flat);
+                let mut children = Vec::with_capacity(flat.len());
+                for c in &flat {
+                    children.push(extract_regexp_tree(c, target_col, leaves)?);
+                }
+                return Some(RegexpBoolTree::Or(children));
+            }
+        }
+    }
+    None
+}
+
+fn count_tree_leaves(tree: &RegexpBoolTree) -> usize {
+    match tree {
+        RegexpBoolTree::Leaf(_) => 1,
+        RegexpBoolTree::Not(inner) => count_tree_leaves(inner),
+        RegexpBoolTree::And(cs) | RegexpBoolTree::Or(cs) => {
+            cs.iter().map(count_tree_leaves).sum()
+        }
+    }
+}
+
+fn optimize_text_predicates_root(expr: &BoundExpression, is_top_and: bool) -> BoundExpression {
+    if is_top_and && let Some(BooleanOperator::And) = expr.as_opt::<Boolean>() {
+        let mut raw_terms = Vec::new();
+        collect_and_flat(expr, &mut raw_terms);
+        // Keep top-level ILIKE conjuncts intact so compressed-domain OnPair/FSST LikeKernel
+        // filters rows before decompressing for RegexpLike; optimize each child (e.g. OR subtrees).
+        let rewritten: Vec<BoundExpression> = raw_terms
+            .iter()
+            .map(|t| {
+                if let Some(BooleanOperator::Or) = t.as_opt::<Boolean>() {
+                    optimize_text_predicates(t)
+                } else {
+                    t.clone()
+                }
+            })
+            .collect();
+        return make_bound_and(rewritten).unwrap_or_else(|| expr.clone());
+    }
+    optimize_text_predicates(expr)
+}
+
+fn optimize_text_predicates(expr: &BoundExpression) -> BoundExpression {
+    if let Some(op) = expr.as_opt::<Boolean>() {
+        match op {
+            BooleanOperator::And => {
+                let mut raw_terms = Vec::new();
+                collect_and_flat(expr, &mut raw_terms);
+                let terms: Vec<BoundExpression> =
+                    raw_terms.iter().map(optimize_text_predicates).collect();
+
+                let mut regex_terms: Vec<(&BoundExpression, &RegexpLikeOptions)> = Vec::new();
+                for t in &terms {
+                    if let Some(opts) = t.as_opt::<RegexpLike>() {
+                        regex_terms.push((t.child(0), opts));
+                    }
+                }
+                let mut kept: Vec<BoundExpression> = Vec::with_capacity(terms.len());
+                for t in &terms {
+                    if let Some((col, lit)) = plain_ilike_contains_literal(t)
+                        && regex_terms.iter().any(|(rcol, ropts)| {
+                            *rcol == col && ropts.implies_ascii_ilike_contains(&lit)
+                        })
+                    {
+                        continue;
+                    }
+                    kept.push(t.clone());
+                }
+                if kept.is_empty() {
+                    return terms[0].clone();
+                }
+
+                let mut col_groups: Vec<(BoundExpression, Vec<BoundExpression>)> = Vec::new();
+                let mut others: Vec<BoundExpression> = Vec::new();
+                for k in kept {
+                    let mut tc = None;
+                    let mut lvs = Vec::new();
+                    if extract_regexp_tree(&k, &mut tc, &mut lvs).is_some()
+                        && let Some(col) = tc
+                    {
+                        if let Some((_, list)) = col_groups.iter_mut().find(|(c, _)| *c == col) {
+                            list.push(k);
+                        } else {
+                            col_groups.push((col, vec![k]));
+                        }
+                    } else {
+                        others.push(k);
+                    }
+                }
+
+                let mut final_terms = others;
+                for (col, group) in col_groups {
+                    if group.len() == 1 {
+                        final_terms.push(group.into_iter().next().unwrap());
+                    } else if let Some(combined) = make_bound_and(group) {
+                        let mut tc = None;
+                        let mut lvs = Vec::new();
+                        if let Some(tree) = extract_regexp_tree(&combined, &mut tc, &mut lvs)
+                            && count_tree_leaves(&tree) >= 2
+                            && let Ok(fused) = BoundExpression::try_new(
+                                RegexpLikeSet.bind(RegexpLikeSetOptions::new(lvs, tree)),
+                                [col],
+                            )
+                        {
+                            final_terms.push(fused);
+                        } else {
+                            final_terms.push(combined);
+                        }
+                    }
+                }
+                return make_bound_and(final_terms).unwrap_or_else(|| expr.clone());
+            }
+            BooleanOperator::Or => {
+                let mut raw_terms = Vec::new();
+                collect_or_flat(expr, &mut raw_terms);
+                let terms: Vec<BoundExpression> =
+                    raw_terms.iter().map(optimize_text_predicates).collect();
+                let Some(rebuilt) = make_bound_or(terms) else {
+                    return expr.clone();
+                };
+                let mut tc = None;
+                let mut lvs = Vec::new();
+                if let Some(tree) = extract_regexp_tree(&rebuilt, &mut tc, &mut lvs)
+                    && let Some(col) = tc
+                    && count_tree_leaves(&tree) >= 2
+                    && let Ok(fused) = BoundExpression::try_new(
+                        RegexpLikeSet.bind(RegexpLikeSetOptions::new(lvs, tree)),
+                        [col],
+                    )
+                {
+                    return fused;
+                }
+                return rebuilt;
+            }
+        }
+    }
+    if expr.is::<Not>() {
+        let inner = optimize_text_predicates(expr.child(0));
+        if let Ok(rebuilt) = BoundExpression::try_new(
+            vortex_array::scalar_fn::builtin::not::Not
+                .bind(vortex_array::scalar_fn::EmptyOptions),
+            [inner],
+        ) {
+            return rebuilt;
+        }
+    }
+    expr.clone()
 }

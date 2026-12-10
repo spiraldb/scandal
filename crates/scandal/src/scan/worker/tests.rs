@@ -2385,7 +2385,8 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_lazy_scan_query(
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
 
     // 1. File 0 expands at gen=0 (`lit(true)`): all 16 rows survive, 0 zones pruned!
-    //    (1-file pre-batch lookahead also opens File 1 at gen=0 while emitting File 0's batch.)
+    //    Pre-batch lookahead defers expanding File 1 while `dyn_gen == 0` so downstream
+    //    dynamic bounds tighten before opening File 1.
     let first_batch = loop {
         match worker.step()? {
             Progress::Batch(b) => break b,
@@ -2398,8 +2399,8 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_lazy_scan_query(
     assert_eq!(worker.stats().zones_pruned_dynamic, 0);
 
     // 2. Evolve DynamicExpression to `ts >= 200 AND ts <= 299` (gen=1):
-    //    File 1 filters via live snapshot (`[210..213]`), and 1-file pre-batch lookahead opens
-    //    File 2 at gen=1, pruning 3 of 4 zones via refreshed DynamicExpression `falsify_proof`!
+    //    File 1 expands at gen=1 (pruning 3 of 4 zones) and emits `[210..213]`, while 1-file
+    //    pre-batch lookahead opens File 2 at gen=1 (pruning 3 of 4 zones) -> 6 zones pruned total!
     *source.mode.lock() = 1;
     source.generation.store(1, Ordering::Release);
 
@@ -2422,8 +2423,8 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_lazy_scan_query(
     );
     assert_eq!(
         worker.stats().zones_pruned_dynamic,
-        3,
-        "File 2 lookahead must prune 3 of 4 zones via refreshed DynamicExpression falsify_proof!"
+        6,
+        "Files 1 & 2 must each prune 3 of 4 zones via refreshed DynamicExpression falsify_proof!"
     );
 
     // 3. Evolve DynamicExpression to `lit(false)` (gen=2):
@@ -2450,23 +2451,21 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_lazy_scan_query(
         decodes_before_gen2,
         "Files 2 & 3 must prune at 0 leaf decodes when DynamicExpression becomes lit(false)!"
     );
-    assert_eq!(worker.stats().zones_pruned_dynamic, 7);
+    assert_eq!(worker.stats().zones_pruned_dynamic, 10);
 
     // Verify `LazyNode::expand_query` received live concrete snapshots (NOT opaque DynamicExpression)!
     let recorded = recorded_filters.lock();
     assert_eq!(recorded.len(), 4);
     assert_eq!(recorded[0], vec![lit(true).bind(&st_dt)?]);
-    assert_eq!(recorded[1], vec![lit(true).bind(&st_dt)?]);
-    assert_eq!(
-        recorded[2],
-        vec![
-            and(
-                gt_eq(col("ts"), lit(200_i64)),
-                lt_eq(col("ts"), lit(299_i64))
-            )
-            .bind(&st_dt)?
-        ]
-    );
+    let gen1_filter = vec![
+        and(
+            gt_eq(col("ts"), lit(200_i64)),
+            lt_eq(col("ts"), lit(299_i64)),
+        )
+        .bind(&st_dt)?,
+    ];
+    assert_eq!(recorded[1], gen1_filter);
+    assert_eq!(recorded[2], gen1_filter);
     assert_eq!(recorded[3], vec![lit(false).bind(&st_dt)?]);
     Ok(())
 }
