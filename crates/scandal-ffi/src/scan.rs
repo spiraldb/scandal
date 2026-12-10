@@ -185,8 +185,9 @@ fn open_scan_stream(
         scan = scan.with_row_limit(lim);
     }
     let scan = Arc::new(scan);
-    let scanner =
-        SyncPullScanner::new(scan, 1, rt.io_driver()).with_schema(parsed.canonical_schema);
+    let num_workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let scanner = SyncPullScanner::new(scan, num_workers, rt.io_driver())
+        .with_schema(parsed.canonical_schema);
     let reader = ScandalStreamReader {
         scanner,
         schema: parsed.projected_schema,

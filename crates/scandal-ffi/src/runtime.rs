@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use scandal::host::HostIoDriver;
 use scandal::runtime::ObjectLease;
-use scandal::{IoLimits, ObjectIdentity, ObjectSpec, ScanRuntime};
+use scandal::{CoalesceConfig, IoLimits, ObjectSpec, ScanRuntime};
 
 use crate::error::{
     FfiResult, ScandalError, ScandalStatus, cstr_to_str, ffi_guard, ffi_void_guard,
@@ -77,15 +77,15 @@ impl ScandalRuntime {
 
     pub(crate) fn register_path(&self, path: &str) -> FfiResult<(ObjectLease, u64)> {
         if let Some(cb) = &self.callback_driver {
-            let lease = self.inner.register_custom_object_leased(
-                ObjectSpec::new(
-                    ObjectIdentity::named(path),
-                    self.max_concurrent_ops,
-                    None,
-                    None,
-                ),
-                Arc::clone(cb) as Arc<dyn HostIoDriver>,
-            );
+            let is_local = !path.contains("://") || path.starts_with("file://");
+            let spec = if is_local {
+                ObjectSpec::nvme(path, None)
+            } else {
+                ObjectSpec::object_storage(path, None)
+            };
+            let lease = self
+                .inner
+                .register_custom_object_leased(spec, Arc::clone(cb) as Arc<dyn HostIoDriver>);
             let id = lease.id();
             cb.register_path(id, path)?;
             let size = cb.file_size(id)?;
@@ -103,7 +103,11 @@ impl ScandalRuntime {
                 .len();
             let lease = self
                 .inner
-                .register_local_file_leased(Path::new(path), self.max_concurrent_ops, None)
+                .register_local_file_leased(
+                    Path::new(path),
+                    self.max_concurrent_ops,
+                    Some(CoalesceConfig::nvme()),
+                )
                 .map_err(|e| {
                     let status = if e.kind() == std::io::ErrorKind::NotFound {
                         ScandalStatus::NotFound
