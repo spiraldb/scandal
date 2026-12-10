@@ -23,6 +23,7 @@ struct EwmaSlot {
     tag: AtomicU64,
     score: AtomicU64,
     selectivity_ppm: AtomicU64,
+    samples: AtomicU64,
 }
 
 #[repr(align(64))]
@@ -123,6 +124,10 @@ impl ConjunctEwmaTable {
             let slot = &self.entries[(start + probe) & (EWMA_SLOTS - 1)];
             let cur = slot.tag.load(Ordering::Acquire);
             if cur == tag {
+                let s = slot.samples.fetch_add(1, Ordering::Relaxed);
+                if s >= 32 && (s & 15) != 0 {
+                    return;
+                }
                 let prev = slot.score.load(Ordering::Relaxed);
                 slot.score.store((prev * 3 + sample) / 4, Ordering::Relaxed);
                 let prev_sel = slot.selectivity_ppm.load(Ordering::Relaxed);
@@ -138,6 +143,7 @@ impl ConjunctEwmaTable {
             {
                 slot.score.store(sample, Ordering::Relaxed);
                 slot.selectivity_ppm.store(sel_clamped, Ordering::Relaxed);
+                slot.samples.store(1, Ordering::Relaxed);
                 slot.tag.store(tag, Ordering::Release);
                 return;
             }

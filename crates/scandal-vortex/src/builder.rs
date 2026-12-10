@@ -162,7 +162,7 @@ impl VortexPlanBuilder {
         if cur < full_rows {
             windows.push(cur..full_rows);
         }
-        let min_windows = 16usize.saturating_mul(2).max(16);
+        let min_windows = self.expected_workers.max(1).saturating_mul(2).max(16);
         if windows.len() >= min_windows
             || (windows.len() >= 2 && full_rows <= MAX_NATURAL_CHUNK_ROWS)
         {
@@ -296,6 +296,11 @@ impl VortexPlanBuilder {
                 VortexSharedState::new()
                     .with_decoded_segment_cache(Arc::clone(cache))
                     .with_expected_workers(self.expected_workers),
+            );
+            cx = cx.with_window_and_state(None, state);
+        } else {
+            let state = Arc::new(
+                VortexSharedState::new().with_expected_workers(self.expected_workers),
             );
             cx = cx.with_window_and_state(None, state);
         }
