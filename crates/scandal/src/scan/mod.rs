@@ -6,6 +6,8 @@ pub mod driver;
 pub mod frontier;
 pub mod group_by;
 pub(crate) mod steal;
+#[doc(hidden)]
+pub use steal::{BenchStealPool, BenchWorkerDeque};
 pub(crate) mod unnest;
 pub mod worker;
 

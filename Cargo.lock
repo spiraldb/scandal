@@ -3371,6 +3371,7 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "async-trait",
+ "blake3",
  "bytes",
  "datafusion",
  "divan",
