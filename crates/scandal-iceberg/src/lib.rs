@@ -502,7 +502,8 @@ mod tests {
             }],
             None,
         );
-        let exp_ok = rt.block_on(snap_identified.expand(&ScanQuery::default(), &mut io))?;
+        let q_all = ScanQuery::new(vec![], None, vec![FieldMask::All]);
+        let exp_ok = rt.block_on(snap_identified.expand(&q_all, &mut io))?;
         let Plan::Concat { children: c_ok, .. } = exp_ok.as_ref() else {
             vortex_bail!("expected Plan::Concat");
         };
@@ -520,7 +521,7 @@ mod tests {
             }],
             None,
         );
-        let exp_unident = rt.block_on(snap_unident.expand(&ScanQuery::default(), &mut io))?;
+        let exp_unident = rt.block_on(snap_unident.expand(&q_all, &mut io))?;
         let Plan::Concat {
             children: c_unident,
             ..
