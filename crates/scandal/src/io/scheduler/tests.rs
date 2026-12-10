@@ -81,13 +81,11 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
         ReadTarget::new(obj_a, ByteRead::range(0, 4096)),
         IoIntent::Fetch(Priority::Pioneer),
     );
-    // Bridge intermediate ranges within 2 MiB gap up to 16 MiB so coalesced read is 16 MiB!
-    for step_mb in 1..8u64 {
+    // Bridge intermediate ranges within a 1 MiB stripe so the coalesced read is 512 KiB
+    // (`slice_len * 4 < parent_len` -> 128x ratio triggers `S9` detach-on-retain).
+    for step in 1..=8u64 {
         let _ = session.submit(
-            ReadTarget::new(
-                obj_a,
-                ByteRead::range(step_mb * 2 * 1024 * 1024 - 4096, 4096),
-            ),
+            ReadTarget::new(obj_a, ByteRead::range(step * 64 * 1024 - 4096, 4096)),
             IoIntent::Announce,
         );
     }
@@ -98,7 +96,7 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
     assert_eq!(sched.take_reads(1, &mut phys), 1);
     // Pioneer MUST win over earlier FIFO Prefetch!
     assert_eq!(phys[0].priority, Priority::Pioneer);
-    assert_eq!(phys[0].read.len(), 14 * 1024 * 1024);
+    assert_eq!(phys[0].read.len(), 512 * 1024);
 
     // Complete with a giant 14 MiB backing buffer (`slice_len * 4 < parent_len` -> 3,584x ratio!).
     let giant_buf = ByteBuffer::full(0x5A, phys[0].read.len());
