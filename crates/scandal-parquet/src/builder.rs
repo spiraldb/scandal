@@ -46,7 +46,7 @@ use scandal::plan::{
 use scandal::probe::sorted::{SemiJoin, SemiJoinOrderMode};
 
 use crate::bloom::ParquetBloomStore;
-use crate::chunk::{ParquetRowGroupFieldTable, SharedRowGroupDictCache};
+use crate::chunk::{ParquetRowGroupFieldTable, ParquetRowGroupShared, SharedRowGroupDictCache};
 use crate::metadata::{ParquetMetadataLoader, ParquetSchemaMap};
 use crate::stats::{ParquetStatsExtractor, ParquetZoneSource, RowGroupZoneCache};
 
@@ -148,6 +148,7 @@ pub struct ParquetPlanBuilder {
     has_explicit_conjuncts: bool,
     target_morsel_rows: Option<u64>,
     custom_morsel_rows: bool,
+    expected_workers: usize,
     skip_offset_index: bool,
     tail_prefetch_bytes: Option<u64>,
     sorted_key_col: Option<FieldId>,
@@ -162,6 +163,9 @@ impl ParquetPlanBuilder {
     /// when `OffsetIndex` enables row-level seeking, scaling 1..16 threads cleanly across single-RowGroup files!
     pub const DEFAULT_MORSEL_ROWS: u64 = 20_000;
 
+    /// Default expected worker concurrency (`P`) used when scaling RowGroup sub-splitting.
+    pub const DEFAULT_EXPECTED_WORKERS: usize = 8;
+
     /// Creates a new `ParquetPlanBuilder` for `object_id`.
     #[must_use]
     pub fn new(session: VortexSession, object_id: ObjectId) -> Self {
@@ -175,6 +179,7 @@ impl ParquetPlanBuilder {
             has_explicit_conjuncts: false,
             target_morsel_rows: Some(Self::DEFAULT_MORSEL_ROWS),
             custom_morsel_rows: false,
+            expected_workers: Self::DEFAULT_EXPECTED_WORKERS,
             skip_offset_index: false,
             tail_prefetch_bytes: None,
             sorted_key_col: None,
@@ -225,6 +230,17 @@ impl ParquetPlanBuilder {
     pub fn with_conjuncts(mut self, conjuncts: Vec<CompiledConjunct>) -> Self {
         self.conjuncts = conjuncts;
         self.has_explicit_conjuncts = true;
+        self
+    }
+
+    /// Sets the expected worker concurrency (`P`) used to scale RowGroup sub-splitting.
+    #[must_use]
+    pub const fn with_expected_workers(mut self, expected_workers: usize) -> Self {
+        self.expected_workers = if expected_workers == 0 {
+            1
+        } else {
+            expected_workers
+        };
         self
     }
 
@@ -558,6 +574,13 @@ impl ParquetPlanBuilder {
         let next_share_id = Arc::new(AtomicU64::new(1));
 
         let num_surviving_rgs = live_per_rg.len();
+        let total_surviving_rows: u64 = live_per_rg
+            .iter()
+            .map(|(rg_idx, _, _)| {
+                u64::try_from(metadata.row_group(*rg_idx).num_rows()).unwrap_or(0)
+            })
+            .sum();
+        let shared_schema_map = Arc::new(schema_map);
         let mut rg_plans = Vec::with_capacity(num_surviving_rgs);
         let mut total_rows = 0u64;
 
@@ -569,13 +592,27 @@ impl ParquetPlanBuilder {
 
             let rg_zone_cache = cache_opt.unwrap_or_default();
             let shared_dicts = Arc::new(SharedRowGroupDictCache::new());
+            let shared_rg = Arc::new(ParquetRowGroupShared {
+                object_id: self.object_id,
+                object_identity: self.object_identity.clone(),
+                file_len: effective_file_len,
+                row_group_idx: rg_idx,
+                rg_rows,
+                metadata: Arc::clone(&metadata),
+                arrow_meta: arrow_meta.clone(),
+                schema_map: Arc::clone(&shared_schema_map),
+                session: self.session.clone(),
+                next_share_id: Arc::clone(&next_share_id),
+                shared_dicts,
+            });
             let windows = self.compute_row_group_windows(
                 &metadata,
-                &schema_map,
+                &shared_schema_map,
                 rg_idx,
                 rg_rows,
                 live_opt.as_ref(),
                 num_surviving_rgs,
+                total_surviving_rows,
             );
             if windows.is_empty() {
                 continue;
@@ -593,7 +630,7 @@ impl ParquetPlanBuilder {
                         rg_idx,
                         slice::from_ref(&win),
                         Arc::clone(&metadata),
-                        schema_map.clone(),
+                        (*shared_schema_map).clone(),
                         self.session.clone(),
                         Arc::clone(&bloom_store),
                         rg_zone_cache.clone(),
@@ -601,26 +638,13 @@ impl ParquetPlanBuilder {
                     .with_relevant_leaves(relevant_leaves.clone()),
                 );
 
-                let table = ParquetRowGroupFieldTable::new(
-                    self.object_id,
-                    effective_file_len,
-                    rg_idx,
-                    rg_rows,
-                    win,
-                    Arc::clone(&metadata),
-                    arrow_meta.clone(),
-                    schema_map.clone(),
-                    self.session.clone(),
-                    Arc::clone(&next_share_id),
-                    Arc::clone(&shared_dicts),
-                )
-                .with_object_identity(self.object_identity.clone())
-                .with_sorted_key_col(self.sorted_key_col)
-                .with_dict_pushdown_cols(self.dict_pushdown_cols.clone())
-                .with_dynamic_zone_source(
-                    (!self.dynamic_zone_cols.is_empty()).then(|| Arc::clone(&zones)),
-                    self.dynamic_zone_cols.clone(),
-                );
+                let table = ParquetRowGroupFieldTable::from_shared(Arc::clone(&shared_rg), win)
+                    .with_sorted_key_col(self.sorted_key_col)
+                    .with_dict_pushdown_cols(self.dict_pushdown_cols.clone())
+                    .with_dynamic_zone_source(
+                        (!self.dynamic_zone_cols.is_empty()).then(|| Arc::clone(&zones)),
+                        self.dynamic_zone_cols.clone(),
+                    );
 
                 let data_plan = Arc::new(Plan::Struct {
                     row_count: win_len,
@@ -642,7 +666,7 @@ impl ParquetPlanBuilder {
             return Ok(Arc::new(Plan::Struct {
                 row_count: 0,
                 fields: Arc::new(EmptyFieldTable {
-                    dtype: schema_map.vortex_dtype().clone(),
+                    dtype: shared_schema_map.vortex_dtype().clone(),
                 }),
             }));
         }
@@ -655,7 +679,7 @@ impl ParquetPlanBuilder {
 
         Ok(Arc::new(Plan::Concat {
             row_count: total_rows,
-            dtype: schema_map.vortex_dtype().clone(),
+            dtype: shared_schema_map.vortex_dtype().clone(),
             children: rg_plans,
         }))
     }
@@ -664,6 +688,7 @@ impl ParquetPlanBuilder {
     /// `live_rows` so 1..16 workers scale across single-RowGroup files while skipping pruned pages!
     /// Never splits a RowGroup lacking `OffsetIndex` (`SeekGranularity::RowGroup`, `R15`).
     #[allow(clippy::single_range_in_vec_init)]
+    #[allow(clippy::too_many_arguments)]
     fn compute_row_group_windows(
         &self,
         metadata: &ParquetMetaData,
@@ -672,6 +697,7 @@ impl ParquetPlanBuilder {
         rg_rows: u64,
         live_rows: Option<&RowSet>,
         num_surviving_rgs: usize,
+        total_surviving_rows: u64,
     ) -> Vec<Range<u64>> {
         let Some(pi) = metadata.page_index() else {
             return vec![0..rg_rows];
@@ -756,13 +782,21 @@ impl ParquetPlanBuilder {
             return base_runs;
         }
         let fanout = (max_col_values / rg_rows.max(1)).max(1);
-        // When a Parquet file already has >= 16 surviving RowGroups and no nested list fanout
-        // (matching `formats/vortex/mod.rs:219`), preserve whole RowGroup runs without sub-splitting!
-        if !self.custom_morsel_rows && num_surviving_rgs >= 16 && fanout == 1 {
+        let target_rgs = self.expected_workers.saturating_mul(2).max(16);
+        // When a Parquet file already has >= `target_rgs` surviving RowGroups and no nested list fanout,
+        // preserve whole RowGroup runs without sub-splitting!
+        if !self.custom_morsel_rows && num_surviving_rgs >= target_rgs && fanout == 1 {
             return base_runs;
         }
+        let effective_morsel_target = if self.custom_morsel_rows {
+            target
+        } else {
+            let workers_4x =
+                u64::try_from(self.expected_workers.saturating_mul(4).max(1)).unwrap_or(u64::MAX);
+            (total_surviving_rows / workers_4x).clamp(16_384, 131_072)
+        };
         let min_parent_rows = (65_536 / fanout).clamp(1, 256);
-        let effective_target = (target / fanout).max(min_parent_rows);
+        let effective_target = (effective_morsel_target / fanout).max(min_parent_rows);
 
         let mut windows = Vec::new();
         for run in base_runs {

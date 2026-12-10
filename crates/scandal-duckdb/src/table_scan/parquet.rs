@@ -93,6 +93,7 @@ impl BoundTable for ParquetTable {
                 conjuncts.into(),
                 SESSION.clone(),
             )
+            .with_expected_workers(query.expected_workers)
         } else {
             ParquetLazyFileNode::with_unknown_len(
                 object_id,
@@ -100,6 +101,7 @@ impl BoundTable for ParquetTable {
                 conjuncts.into(),
                 SESSION.clone(),
             )
+            .with_expected_workers(query.expected_workers)
         };
         Ok(Arc::new(Plan::Lazy(Arc::new(file))))
     }

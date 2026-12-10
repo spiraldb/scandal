@@ -109,6 +109,7 @@ pub struct ScandalExec {
     vortex_session: VortexSession,
     cache: Arc<PlanProperties>,
     shared_state: Arc<Mutex<Arc<OnceCell<SharedScanState>>>>,
+    init_exec: Arc<std::sync::OnceLock<Arc<Self>>>,
     last_telemetry: Arc<Mutex<Option<ScandalExecTelemetry>>>,
     stream_slots: Arc<StreamSlotTracker>,
     metrics: ExecutionPlanMetricsSet,
@@ -212,6 +213,7 @@ impl ScandalExec {
             vortex_session,
             cache,
             shared_state: Arc::new(Mutex::new(Arc::new(OnceCell::new()))),
+            init_exec: Arc::new(std::sync::OnceLock::new()),
             last_telemetry: Arc::new(Mutex::new(None)),
             stream_slots: Arc::new(StreamSlotTracker::default()),
             metrics,
@@ -668,6 +670,7 @@ impl ScandalExec {
             vortex_session: self.vortex_session.clone(),
             cache: Arc::clone(&self.cache),
             shared_state: Arc::new(Mutex::new(Arc::new(OnceCell::new()))),
+            init_exec: Arc::new(std::sync::OnceLock::new()),
             last_telemetry: Arc::new(Mutex::new(None)),
             stream_slots: Arc::new(StreamSlotTracker::default()),
             metrics,
@@ -1040,6 +1043,7 @@ impl ScandalExec {
                                     let builder = ParquetPlanBuilder::new(sess, object_id)
                                         .with_object_identity(object_identity)
                                         .with_dict_pushdown_cols(f_mask)
+                                        .with_expected_workers(self.output_partitions)
                                         .with_target_morsel_rows(if one_zone {
                                             Some(1)
                                         } else {
@@ -1064,6 +1068,7 @@ impl ScandalExec {
                                 } => {
                                     let builder = VortexPlanBuilder::new(sess, object_id)
                                         .with_object_identity(object_identity)
+                                        .with_expected_workers(self.output_partitions)
                                         .with_target_morsel_rows(target_rows)
                                         .with_scan_query(sq);
                                     let (_, plan) = drive_with_pump(
@@ -1218,6 +1223,7 @@ impl ScandalExec {
                                             let mut builder =
                                                 ParquetPlanBuilder::new(sess.clone(), obj_id)
                                                     .with_object_identity(obj_ident)
+                                                    .with_expected_workers(self.output_partitions)
                                                     .with_dict_pushdown_cols(
                                                         eligible_dict_pushdown_cols_with_extra(
                                                             &bp.conjuncts,
@@ -1427,6 +1433,7 @@ impl ScandalExec {
                                                 let builder =
                                                     VortexPlanBuilder::new(sess.clone(), obj_id)
                                                         .with_object_identity(obj_ident.clone())
+                                                        .with_expected_workers(self.output_partitions)
                                                         .with_target_morsel_rows(target_rows)
                                                         .with_scan_query(sq.clone());
                                                 let init_conj: &[scandal::compile::CompiledConjunct] =
@@ -1994,11 +2001,7 @@ impl ScandalExec {
             None
         };
 
-        let expected_workers = if self.zone_sort_order.is_some() {
-            1
-        } else {
-            self.output_partitions.max(1)
-        };
+        let expected_workers = self.output_partitions.max(1);
         let mut scan_options = ScanOptions::new();
         if let Some(kv) = self.kv_cache.as_ref() {
             scan_options = scan_options.with_kv_cache(Arc::clone(kv));
@@ -2222,8 +2225,10 @@ impl ExecutionPlan for ScandalExec {
                 {
                     updated.dynamic_filters.push(expr);
                     changed = true;
+                    results.push(PushedDown::No);
+                } else {
+                    results.push(PushedDown::No);
                 }
-                results.push(PushedDown::No);
                 continue;
             }
 
@@ -2334,22 +2339,7 @@ impl ExecutionPlan for ScandalExec {
             )));
         }
 
-        // When `TopKZoneOrderRule` reorders zones best-first (`zone_sort_order.is_some()`),
-        // Partition 0 scans the ordered zones sequentially so `SortExec`'s shared TopK
-        // `DynamicFilterPhysicalExpr` tightens on the very first batch and prunes remaining zones
-        // in 0 leaf I/O instead of concurrent partitions bisect-stealing unpruned tail zones!
-        if self.zone_sort_order.is_some() && partition > 0 {
-            return Ok(Box::pin(RecordBatchStreamAdapter::new(
-                Arc::clone(&self.projected_schema),
-                futures::stream::empty(),
-            )));
-        }
-
-        let expected_streams = if self.zone_sort_order.is_some() {
-            1
-        } else {
-            self.output_partitions.max(1)
-        };
+        let expected_streams = self.output_partitions.max(1);
         let shared_state = Arc::clone(&self.shared_state.lock());
         let ticket = ExecStreamTicket::acquire(
             Arc::clone(&self.stream_slots),
@@ -2359,72 +2349,54 @@ impl ExecutionPlan for ScandalExec {
             expected_streams,
         );
 
-        let exec_clone = Self {
-            format: self.format,
-            storage: self.storage.clone(),
-            table_schema: Arc::clone(&self.table_schema),
-            projected_schema: Arc::clone(&self.projected_schema),
-            sorted_projected_schema: Arc::clone(&self.sorted_projected_schema),
-            projection: self.projection.clone(),
-            col_perm: Arc::clone(&self.col_perm),
-            is_identity_perm: self.is_identity_perm,
-            pushed_predicates: self.pushed_predicates.clone(),
-            has_inexact_pushed_filter: self.has_inexact_pushed_filter,
-            dynamic_filters: self.dynamic_filters.iter().map(Arc::clone).collect(),
-            limit: self.limit,
-            output_partitions: self.output_partitions,
-            total_rows: self.total_rows,
-            total_bytes: self.total_bytes,
-            lazy_files: self.lazy_files,
-            order_mode: self.order_mode,
-            ordered_sort_spec: self.ordered_sort_spec.clone(),
-            with_row_address: self.with_row_address,
-            runtime_bloom: self.runtime_bloom.as_ref().map(Arc::clone),
-            zone_sort_order: self.zone_sort_order,
-            nested_field_masks: self.nested_field_masks.as_ref().map(Arc::clone),
-            file_int_bounds: Arc::clone(&self.file_int_bounds),
-            cached_files: self.cached_files.as_ref().map(Arc::clone),
-            kv_cache: self.kv_cache.as_ref().map(Arc::clone),
-            config: self.config.clone(),
-            vortex_session: self.vortex_session.clone(),
-            cache: Arc::clone(&self.cache),
-            shared_state: Arc::new(Mutex::new(Arc::clone(&shared_state))),
-            last_telemetry: Arc::clone(&self.last_telemetry),
-            stream_slots: Arc::clone(&self.stream_slots),
-            metrics: self.metrics.clone(),
-            global_counters: Arc::clone(&self.global_counters),
+        let exec_for_init = if shared_state.get().is_some() {
+            None
+        } else {
+            Some(Arc::clone(
+                self.init_exec.get_or_init(|| Arc::new(self.fresh_clone())),
+            ))
         };
 
         let out_schema = Arc::clone(&self.projected_schema);
+        let projected_schema = Arc::clone(&self.projected_schema);
+        let sorted_projected_schema = Arc::clone(&self.sorted_projected_schema);
+        let has_nested_field_masks = self.nested_field_masks.is_some();
+        let col_perm = Arc::clone(&self.col_perm);
+        let is_identity_perm = self.is_identity_perm;
+        let intra_zone_sort = self
+            .ordered_sort_spec
+            .as_ref()
+            .filter(|s| s.verify_intra_zone)
+            .map(|s| s.output_ordering.clone());
         let baseline = BaselineMetrics::new(&self.metrics, partition);
         let counters = Arc::clone(&self.global_counters);
 
         let stream_fut = async move {
             let state = shared_state
-                .get_or_try_init(|| exec_clone.init_shared_state())
+                .get_or_try_init(|| async move {
+                    match exec_for_init {
+                        Some(exec) => exec.init_shared_state().await,
+                        None => Err(DataFusionError::Internal(
+                            "ScandalExec shared_state uninitialized without exec_for_init".into(),
+                        )),
+                    }
+                })
                 .await?;
             let maybe_scan = state.scan.lock().clone();
             let inner = maybe_scan.map(|scan| {
                 let mut ps = PartitionStream::new(scan, Arc::clone(&state.pump));
-                if exec_clone.nested_field_masks.is_none()
-                    && !exec_clone.sorted_projected_schema.fields().is_empty()
-                {
-                    ps = ps.with_schema(Arc::clone(&exec_clone.sorted_projected_schema));
+                if !has_nested_field_masks && !sorted_projected_schema.fields().is_empty() {
+                    ps = ps.with_schema(Arc::clone(&sorted_projected_schema));
                 }
                 ps
             });
             let done = inner.is_none();
-            let intra_zone_sort = exec_clone
-                .ordered_sort_spec
-                .as_ref()
-                .filter(|s| s.verify_intra_zone)
-                .map(|s| s.output_ordering.clone());
             Ok::<ScandalDfPartitionStream, DataFusionError>(ScandalDfPartitionStream {
                 inner,
                 ticket,
-                projected_schema: Arc::clone(&exec_clone.projected_schema),
-                col_perm: Arc::clone(&exec_clone.col_perm),
-                is_identity_perm: exec_clone.is_identity_perm,
+                projected_schema,
+                col_perm,
+                is_identity_perm,
                 intra_zone_sort,
                 baseline,
                 counters,

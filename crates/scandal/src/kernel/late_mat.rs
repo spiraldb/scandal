@@ -215,6 +215,11 @@ impl Default for LateMatCostGate {
 impl LateMatCostGate {
     /// Default minimum object RTT (`1 ms` = `1_000_000 ns`) required for adaptive 1-RTT fusion.
     pub const DEFAULT_MIN_RTT_NS_FOR_FUSION: u64 = 1_000_000;
+    /// Per-wave scheduling, `RowSet` clipping, and decode round-trip overhead (~75 µs) on local NVMe.
+    pub const NVME_WAVE_OVERHEAD_NS: u64 = 75_000;
+    /// Ultra-selective threshold (`1.0%` = `10,000` ppm) below which sequential short-circuiting
+    /// is always preserved even on low-RTT NVMe.
+    pub const ULTRA_SELECTIVE_PPM: u64 = 10_000;
     /// High-selectivity threshold (`85.0%` = `850,000` ppm) at or above which `Adaptive` fuses
     /// filter + payload reads into Wave 1 even on sub-millisecond local NVMe (`0 < rtt_ns < min_rtt_ns_for_fusion`),
     /// avoiding 0%-byte-saving Wave-2 round-trips and cross-column coalescing splits on >=85% scans.
@@ -244,6 +249,30 @@ impl LateMatCostGate {
     pub const fn with_mode(mut self, mode: LateMaterializationMode) -> Self {
         self.mode = mode;
         self
+    }
+
+    /// Returns `true` when sequential short-circuiting on low-RTT NVMe is cost-effective:
+    /// either the filter is ultra-selective (`< 1%`) or the estimated bytes saved divided by
+    /// NVMe bandwidth exceeds the per-wave scheduling/clipping overhead (`NVME_WAVE_OVERHEAD_NS`).
+    #[must_use]
+    pub const fn should_short_circuit_nvme(
+        &self,
+        profile: &ObjectLatencyProfile,
+        remaining_bytes: u64,
+        row_selectivity_ppm: u64,
+    ) -> bool {
+        if row_selectivity_ppm < Self::ULTRA_SELECTIVE_PPM {
+            return true;
+        }
+        let bw = if profile.bandwidth_bytes_per_sec == 0 {
+            1
+        } else {
+            profile.bandwidth_bytes_per_sec
+        };
+        let skip_ppm = 1_000_000u64.saturating_sub(row_selectivity_ppm);
+        let saved_bytes = remaining_bytes.saturating_mul(skip_ppm) / 1_000_000;
+        let saved_ns = saved_bytes.saturating_mul(1_000_000_000) / bw;
+        saved_ns >= Self::NVME_WAVE_OVERHEAD_NS
     }
 
     /// Overrides [`Self::min_rtt_ns_for_fusion`].

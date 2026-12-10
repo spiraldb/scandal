@@ -73,6 +73,11 @@ fn step_top_field_masks(
     vec![FieldMask::All]
 }
 
+const fn expected_workers_min_windows(expected_workers: usize) -> usize {
+    let doubled = expected_workers.saturating_mul(2);
+    if doubled > 16 { doubled } else { 16 }
+}
+
 fn resolve_top_split_fields(
     root_dtype: &DType,
     num_fields: usize,
@@ -82,7 +87,7 @@ fn resolve_top_split_fields(
     if let Some(cols) = split_cols.filter(|c| !c.is_empty()) {
         return cols
             .iter()
-            .take(16)
+            .take(32)
             .map(|c| c.0)
             .filter(|&idx| idx < num_fields)
             .collect();
@@ -94,12 +99,12 @@ fn resolve_top_split_fields(
         if !indices.is_empty() {
             return indices
                 .into_iter()
-                .take(16)
+                .take(32)
                 .filter(|&idx| idx < num_fields)
                 .collect();
         }
     }
-    (0..num_fields.min(8)).collect()
+    (0..num_fields.min(16)).collect()
 }
 
 pub(crate) fn compute_natural_chunk_windows(
@@ -416,7 +421,8 @@ pub(crate) fn compute_struct_morsel_windows(
             if cur < full_rows {
                 natural_windows.push(cur..full_rows);
             }
-            if natural_windows.len() >= 32
+            if natural_windows.len()
+                >= expected_workers_min_windows(shared_state.expected_workers())
                 || (natural_windows.len() >= 2 && full_rows <= MAX_NATURAL_CHUNK_ROWS)
             {
                 return Ok(natural_windows);

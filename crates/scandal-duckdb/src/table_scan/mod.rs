@@ -145,19 +145,6 @@ pub(crate) fn table_scan_init_global(
         .v3_query_plan
         .as_ref()
         .vortex_expect("table scan missing v3_query_plan");
-    let query = TableQuery {
-        plan: query_plan,
-        row_range: global.filter.row_range.clone(),
-        selection: &global.filter.row_selection,
-    };
-    let mut registered = Vec::with_capacity(table.paths.len());
-    let mut files: Vec<Arc<Plan>> = Vec::with_capacity(table.paths.len());
-    for path in &table.paths {
-        let object = io.register_object(file_spec(path));
-        files.push(table.table.lazy_file(path, object.id(), &query)?);
-        registered.push(object);
-    }
-
     let rows = table
         .bind
         .first_file_row_count
@@ -179,6 +166,21 @@ pub(crate) fn table_scan_init_global(
         .unwrap_or(usize::MAX)
         .min(global.max_threads)
         .max(1);
+
+    let query = TableQuery {
+        plan: query_plan,
+        row_range: global.filter.row_range.clone(),
+        selection: &global.filter.row_selection,
+        expected_workers,
+    };
+    let mut registered = Vec::with_capacity(table.paths.len());
+    let mut files: Vec<Arc<Plan>> = Vec::with_capacity(table.paths.len());
+    for path in &table.paths {
+        let object = io.register_object(file_spec(path));
+        files.push(table.table.lazy_file(path, object.id(), &query)?);
+        registered.push(object);
+    }
+
     let blueprint = Arc::clone(query_plan.blueprint());
     let scan = V3TableScan::open(
         files,
