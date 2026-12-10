@@ -16,7 +16,7 @@ use crate::compile::{Blueprint, CompiledConjunct, DictPushdownEligibility, apply
 use crate::morsel::CanonicalSlots;
 use crate::plan::{
     ColMask, ConjunctSatisfaction, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet,
-    SeekGranularity, ShareId,
+    ShareId,
 };
 
 use super::{
@@ -26,7 +26,7 @@ use super::{
 
 pub(crate) fn plan_is_rowgroup_granular(plan: &Plan) -> bool {
     match plan {
-        Plan::Leaf(l) => l.seekable_granularity() == SeekGranularity::RowGroup,
+        Plan::Leaf(l) => l.prefers_full_span_eval(),
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => plan_is_rowgroup_granular(data),
         Plan::Dict { codes, .. } => plan_is_rowgroup_granular(codes),
         _ => false,

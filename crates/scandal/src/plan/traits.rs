@@ -1490,6 +1490,12 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     fn seekable_granularity(&self) -> SeekGranularity {
         SeekGranularity::Row
     }
+    /// Returns `true` when full-span (`0..morsel_rows`) evaluation on compressed data followed by
+    /// mask intersection is preferred over pre-filtering rows before decode (e.g. whole-segment
+    /// compressed leaves like Vortex `FlatLayout`), independent of `Splitter` row sub-splittability.
+    fn prefers_full_span_eval(&self) -> bool {
+        self.seekable_granularity() == SeekGranularity::RowGroup
+    }
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>);
     fn decode(
         &self,

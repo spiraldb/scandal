@@ -275,7 +275,11 @@ impl LeafNode for VortexFlatLeaf {
     }
 
     fn seekable_granularity(&self) -> SeekGranularity {
-        SeekGranularity::RowGroup
+        SeekGranularity::Row
+    }
+
+    fn prefers_full_span_eval(&self) -> bool {
+        true
     }
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
