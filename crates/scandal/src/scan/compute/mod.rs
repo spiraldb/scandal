@@ -24,10 +24,10 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use crate::compile::{Blueprint, CompiledConjunct};
+use crate::compile::Blueprint;
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
 use crate::plan::{
-    ConjunctSatisfaction, FieldId, FieldMask, Plan, ReadBuffers, RowSet, SeekGranularity, ShareId,
+    ConjunctSatisfaction, FieldId, FieldMask, Plan, ReadBuffers, RowSet, ShareId,
 };
 use crate::sync::{SpanGuard, Waiter};
 

@@ -124,7 +124,10 @@ impl ComputeWork {
                     // Synchronous multi-conjunct loop: evaluate subsequent steps whose buffers
                     // are already present in `bufs` (e.g. from Wave-1 coalescing) without
                     // bouncing back through `advance_filter_step`.
-                    let struct_plan = if is_struct_root && root_validity_plan.is_none() {
+                    let struct_plan = if is_struct_root
+                        && root_validity_plan.is_none()
+                        && kv_store_meta.is_none()
+                    {
                         Some(Arc::clone(&state.lease.plan))
                     } else {
                         None
@@ -174,11 +177,13 @@ impl ComputeWork {
                                         (FieldId(idx), p, child_masks)
                                     })
                                     .collect();
-                            if next_filter_fields.iter().any(|(_, p, _)| {
-                                matches!(
-                                    p.as_ref(),
-                                    Plan::Indexed { .. } | Plan::Lazy(_) | Plan::Nested { .. }
-                                )
+                            if !next_filter_fields.iter().all(|(_, p, _)| match p.as_ref() {
+                                Plan::Leaf(_) => true,
+                                Plan::Dict { codes, values, .. } => {
+                                    matches!(codes.as_ref(), Plan::Leaf(_))
+                                        && matches!(values.as_ref(), Plan::Leaf(_))
+                                }
+                                _ => false,
                             }) {
                                 break;
                             }
@@ -460,8 +465,8 @@ impl ComputeWork {
                 {
                     let target_rows = if read_full { &active_rows } else { &eval_rows };
                     let slot = bp.slot_for_field_id(*id);
-                    if state.col_cache.get(slot, target_rows).is_none()
-                        && (!is_partial || state.col_cache.get(slot, &active_rows).is_none())
+                    if !state.col_cache.has(slot, target_rows)
+                        && (!is_partial || !state.col_cache.has(slot, &active_rows))
                     {
                         let _ = resolve_ready_lists_at_plan_path(
                             &mut state,
@@ -857,6 +862,20 @@ fn execute_single_filter_step(
             is_struct_root,
             exec_ctx,
         )?;
+        let num_filter_cols = u64::try_from(eval_cols.len().max(1)).unwrap_or(1);
+        if matches!(full_eval_mask, Mask::AllTrue(_)) {
+            runtime.record_conjunct_ewma(c_idx, num_filter_cols.saturating_mul(1_000), 1_000_000);
+            return Ok(true);
+        }
+        if matches!(full_eval_mask, Mask::AllFalse(_))
+            && !matches!(
+                state.satisfaction.get(c_idx),
+                Some(ConjunctSatisfaction::Partial(_))
+            )
+        {
+            runtime.record_conjunct_ewma(c_idx, num_filter_cols.saturating_mul(1_000), 0);
+            return Ok(false);
+        }
         let active_mask = active_rows
             .slice_to_mask(0..morsel_rows)
             .unwrap_or_else(|| Mask::new_false(morsel_len));
@@ -876,7 +895,6 @@ fn execute_single_filter_step(
         let sel_ppm = (surv * 1_000_000)
             .checked_div(active_len)
             .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
-        let num_filter_cols = u64::try_from(eval_cols.len().max(1)).unwrap_or(1);
         runtime.record_conjunct_ewma(c_idx, num_filter_cols.saturating_mul(1_000), sel_ppm);
 
         if surv == 0 {

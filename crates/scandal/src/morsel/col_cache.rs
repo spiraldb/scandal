@@ -296,7 +296,6 @@ mod tests {
     use smallvec::smallvec;
     use vortex_array::IntoArray;
     use vortex_array::arrays::PrimitiveArray;
-    use vortex_buffer::buffer;
     use vortex_mask::Mask;
 
     use super::ColumnCache;

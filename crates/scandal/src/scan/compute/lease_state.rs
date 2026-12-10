@@ -414,7 +414,7 @@ impl LeaseState {
                             .and_then(|cp| blueprint.slot_for_path(cp))
                     };
                     if !(is_full_child
-                        && cached_slot.is_some_and(|s| self.col_cache.get(s, rows).is_some()))
+                        && cached_slot.is_some_and(|s| self.col_cache.has(s, rows)))
                     {
                         let next_plan_path =
                             plan_path.push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
@@ -662,7 +662,7 @@ impl LeaseState {
                     };
                     if is_root && child_masks.iter().any(FieldMask::matches_all) {
                         let slot = blueprint.slot_for_field_id(FieldId(idx));
-                        if self.col_cache.get(slot, rows).is_some() {
+                        if self.col_cache.has(slot, rows) {
                             continue;
                         }
                     }
@@ -843,7 +843,7 @@ impl LeaseState {
                     };
                     let is_full_child = child_masks.iter().any(FieldMask::matches_all);
                     let slot = blueprint.slot_for_field_id(FieldId(idx));
-                    if !(is_root && is_full_child && self.col_cache.get(slot, rows).is_some()) {
+                    if !(is_root && is_full_child && self.col_cache.has(slot, rows)) {
                         let next_plan_path =
                             plan_path.push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
                         self.collect_uncached_nested_at_plan_path(
@@ -1067,7 +1067,7 @@ impl LeaseState {
                     let is_full_child = child_masks.iter().any(FieldMask::matches_all);
                     if is_root && is_full_child {
                         let slot = blueprint.slot_for_field_id(FieldId(idx));
-                        if self.col_cache.get(slot, rows).is_some() {
+                        if self.col_cache.has(slot, rows) {
                             continue;
                         }
                     }

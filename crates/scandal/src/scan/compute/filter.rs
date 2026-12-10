@@ -215,7 +215,7 @@ pub(crate) fn eval_conjunct_mask(
             let dict_info = if let Some(d) = col_arr.as_opt::<Dict>() {
                 Some((d.codes().clone(), d.values().clone(), None))
             } else if let Some(ext) = col_arr.as_opt::<Extension>()
-                && let Some(d) = ext.storage().as_opt::<Dict>()
+                && let Some(d) = ext.storage_array().as_opt::<Dict>()
             {
                 Some((
                     d.codes().clone(),
@@ -227,7 +227,11 @@ pub(crate) fn eval_conjunct_mask(
             };
             if let Some((codes, values, ext_dtype)) = dict_info {
                 let eval_values = match ext_dtype {
-                    Some(edt) => ExtensionArray::new(edt, values).into_array(),
+                    Some(edt) => ExtensionArray::try_new(
+                        edt.with_nullability(values.dtype().nullability()),
+                        values,
+                    )?
+                    .into_array(),
                     None => values,
                 };
                 let val_mask = apply_bound_rebound(eval_values, col_expr)?
@@ -270,8 +274,12 @@ pub(crate) fn eval_conjunct_mask(
         });
         let scope = StructArray::try_new(sub.field_names.clone(), arrays, len, struct_validity)?
             .into_array();
-        return scope
-            .apply_bound(&sub.eval)?
+        let evaluated = if scope.dtype() == &sub.sub_dtype {
+            scope.apply_bound(&sub.eval)?
+        } else {
+            apply_bound_rebound(scope, &sub.eval)?
+        };
+        return evaluated
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx);
     }
@@ -410,7 +418,7 @@ pub(crate) fn apply_dict_codes_filter(
             if in_decode
                 && canon_col
                 && !values_arr.is_canonical()
-                && !CanonicalSlots::should_sparse_take(codes_arr.len(), values_arr.len())
+                && !CanonicalSlots::should_sparse_take(surv, values_arr.len())
             {
                 values_arr =
                     runtime

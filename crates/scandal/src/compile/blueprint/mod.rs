@@ -505,6 +505,7 @@ impl Blueprint {
         Some(CompiledSubStructExpr {
             col_ids: Arc::from(col_ids),
             field_names,
+            sub_dtype: sub_dt,
             eval: bound,
         })
     }

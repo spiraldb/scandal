@@ -401,6 +401,8 @@ pub struct CompiledSubStructExpr {
     pub col_ids: Arc<[FieldId]>,
     /// Field names matching `col_ids` in sorted order.
     pub field_names: vortex_array::dtype::FieldNames,
+    /// Expected `DType` of the compact `k`-column `DType::Struct`.
+    pub sub_dtype: DType,
     /// Predicate bound against the compact `k`-column `DType::Struct`.
     pub eval: BoundExpression,
 }
