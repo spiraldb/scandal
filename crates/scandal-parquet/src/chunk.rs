@@ -1128,6 +1128,7 @@ impl ParquetRowGroupFieldTable {
         if let Some(ref zones) = self.zone_source
             && self.dynamic_zone_cols.contains(&field_id)
             && self
+                .shared
                 .schema_map
                 .leaf_range(field_id)
                 .is_some_and(|r| r.len() == 1)
@@ -1156,6 +1157,7 @@ impl ParquetRowGroupFieldTable {
             )
         })?;
         let arrow_field = self
+            .shared
             .schema_map
             .arrow_schema()
             .fields()
@@ -1176,6 +1178,7 @@ impl ParquetRowGroupFieldTable {
             let col_descr = parquet_schema.column(leaf_idx);
             if ParquetPageDecoder::supports_flat_column(&col_descr, &field_dtype) {
                 let col_meta = self
+                    .shared
                     .metadata
                     .column_chunk(self.shared.row_group_idx, leaf_idx)
                     .map_err(pq_err)?;
@@ -1200,7 +1203,8 @@ impl ParquetRowGroupFieldTable {
                     && !is_plain_fixed_binary
                     && is_all_dictionary_encoded(col_meta)
                     && self.shared.rg_rows > 0
-                    && col_meta.statistics().and_then(|s| s.null_count_opt()) != Some(self.shared.rg_rows)
+                    && col_meta.statistics().and_then(|s| s.null_count_opt())
+                        != Some(self.shared.rg_rows)
                     && let Some(cached) =
                         self.get_or_init_root_dict(root_idx, col_meta, &col_descr, &field_dtype)
                 {
@@ -1258,6 +1262,7 @@ impl ParquetRowGroupFieldTable {
             return self.get_or_lower_field(field_id);
         };
         let Some(arrow_field) = self
+            .shared
             .schema_map
             .arrow_schema()
             .fields()

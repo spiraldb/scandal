@@ -257,7 +257,7 @@ impl LateMatCostGate {
     #[must_use]
     pub const fn should_short_circuit_nvme(
         &self,
-        profile: &IoProfile,
+        profile: &ObjectLatencyProfile,
         remaining_bytes: u64,
         row_selectivity_ppm: u64,
     ) -> bool {

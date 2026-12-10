@@ -1143,27 +1143,34 @@ impl Worker {
             }
             observed_ppms.push(self.ewma.selectivity_ppm(c_idx, 0));
         }
+        let decode_cols = self
+            .blueprint
+            .masks
+            .decode_cols(self.blueprint.is_aggregate());
         let row_sel_ppm = self.late_mat_gate.combined_selectivity_ppm(&observed_ppms);
-        let remaining_conjuncts = order.get((step + 1)..).map_or(0, |s| s.len() as u64).max(1);
-        let remaining_bytes = (state.lease.live_rows.len() as u64)
+        let remaining_conjuncts = order.get((step + 1)..).map_or(0, |s| s.len() as u64);
+        let decode_col_count = decode_cols
+            .indices()
+            .map(<[_]>::len)
+            .or_else(|| decode_cols.field_masks().map(<[_]>::len))
+            .unwrap_or(1) as u64;
+        let remaining_cols = remaining_conjuncts.saturating_add(decode_col_count).max(1);
+        let remaining_bytes = state
+            .lease
+            .live_rows
+            .len()
             .saturating_mul(8)
-            .saturating_mul(remaining_conjuncts);
+            .saturating_mul(remaining_cols);
         if self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::Adaptive
             && profile.rtt_ns < self.late_mat_gate.min_rtt_ns_for_fusion
-            && self.late_mat_gate.should_short_circuit_nvme(
-                profile,
-                remaining_bytes,
-                row_sel_ppm,
-            )
+            && self
+                .late_mat_gate
+                .should_short_circuit_nvme(&profile, remaining_bytes, row_sel_ppm)
         {
             state.late_mat_recorded = true;
             self.stats.late_mat_morsels += 1;
             return Ok(false);
         }
-        let decode_cols = self
-            .blueprint
-            .masks
-            .decode_cols(self.blueprint.is_aggregate());
 
         // Skip fusion when all projected/aggregated outputs can fold without payload leaf reads
         // (e.g. `COUNT(*)` with empty `decode_cols`).

@@ -646,6 +646,7 @@ pub struct VortexSharedState {
     max_morsel_rows: Option<u64>,
     skip_zone_evidence: bool,
     defer_canonical: bool,
+    expected_workers: usize,
 }
 
 impl Default for VortexSharedState {
@@ -659,6 +660,19 @@ impl VortexSharedState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the expected worker count used for natural chunk window splitting.
+    #[must_use]
+    pub fn with_expected_workers(mut self, expected_workers: usize) -> Self {
+        self.expected_workers = expected_workers.max(1);
+        self
+    }
+
+    /// Returns the expected worker count used for natural chunk window splitting.
+    #[must_use]
+    pub const fn expected_workers(&self) -> usize {
+        self.expected_workers
     }
 
     /// Creates a `VortexSharedState` pre-populated with raw segment buffers covered by the initial footer read.
@@ -681,6 +695,7 @@ impl VortexSharedState {
             max_morsel_rows: None,
             skip_zone_evidence: false,
             defer_canonical: false,
+            expected_workers: 16,
         }
     }
 

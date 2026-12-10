@@ -50,6 +50,7 @@ pub struct VortexPlanBuilder {
     object_identity: Option<ObjectIdentity>,
     shared_state: Option<Arc<VortexSharedState>>,
     decoded_cache: Option<Arc<DecodedSegmentCache>>,
+    expected_workers: usize,
 }
 
 impl VortexPlanBuilder {
@@ -184,6 +185,7 @@ impl VortexPlanBuilder {
             object_identity: None,
             shared_state: None,
             decoded_cache: None,
+            expected_workers: 16,
         }
     }
 
@@ -207,6 +209,13 @@ impl VortexPlanBuilder {
     #[must_use]
     pub fn with_shared_state(mut self, shared_state: Arc<VortexSharedState>) -> Self {
         self.shared_state = Some(shared_state);
+        self
+    }
+
+    /// Sets the expected worker count used for natural chunk window splitting.
+    #[must_use]
+    pub fn with_expected_workers(mut self, expected_workers: usize) -> Self {
+        self.expected_workers = expected_workers.max(1);
         self
     }
 
@@ -283,8 +292,11 @@ impl VortexPlanBuilder {
         if let Some(shared) = &self.shared_state {
             cx = cx.with_window_and_state(None, Arc::clone(shared));
         } else if let Some(cache) = &self.decoded_cache {
-            let state =
-                Arc::new(VortexSharedState::new().with_decoded_segment_cache(Arc::clone(cache)));
+            let state = Arc::new(
+                VortexSharedState::new()
+                    .with_decoded_segment_cache(Arc::clone(cache))
+                    .with_expected_workers(self.expected_workers),
+            );
             cx = cx.with_window_and_state(None, state);
         }
         self.registry.lower(layout, &cx)
@@ -430,6 +442,7 @@ impl VortexPlanBuilder {
             Arc::clone(shared)
         } else {
             let mut st = VortexSharedState::with_preloaded_segments(preloaded)
+                .with_expected_workers(self.expected_workers)
                 .with_zone_stats_cache(zone_stats_cache);
             if let Some(cache) = &self.decoded_cache {
                 st = st.with_decoded_segment_cache(Arc::clone(cache));

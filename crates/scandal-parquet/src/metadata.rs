@@ -1068,6 +1068,7 @@ pub struct ParquetLazyFileNode {
     dtype: DType,
     conjuncts: Arc<[CompiledConjunct]>,
     session: VortexSession,
+    expected_workers: usize,
 }
 
 impl ParquetLazyFileNode {
@@ -1089,6 +1090,7 @@ impl ParquetLazyFileNode {
             dtype,
             conjuncts,
             session,
+            expected_workers: ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS,
         }
     }
 
@@ -1114,6 +1116,7 @@ impl ParquetLazyFileNode {
             dtype,
             conjuncts,
             session,
+            expected_workers: ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS,
         }
     }
 
@@ -1136,6 +1139,7 @@ impl ParquetLazyFileNode {
             dtype,
             conjuncts,
             session,
+            expected_workers: ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS,
         }
     }
 
@@ -1150,6 +1154,17 @@ impl ParquetLazyFileNode {
     #[must_use]
     pub fn with_object_identity_opt(mut self, identity: Option<ObjectIdentity>) -> Self {
         self.object_identity = identity;
+        self
+    }
+
+    /// Sets the expected worker count used for row-group splitting during expansion.
+    #[must_use]
+    pub const fn with_expected_workers(mut self, expected_workers: usize) -> Self {
+        self.expected_workers = if expected_workers == 0 {
+            1
+        } else {
+            expected_workers
+        };
         self
     }
 }
@@ -1246,6 +1261,7 @@ impl LazyNode for ParquetLazyFileNode {
                 .with_file_len(loader.file_len)
                 .with_surviving_row_groups(surviving_rgs)
                 .with_conjuncts(self.conjuncts.to_vec())
+                .with_expected_workers(self.expected_workers)
                 .build_pruned_with_schema_map(meta, schema_map, &mut sub_io)
                 .await
         })

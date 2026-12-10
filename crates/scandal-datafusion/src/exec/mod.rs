@@ -109,6 +109,7 @@ pub struct ScandalExec {
     vortex_session: VortexSession,
     cache: Arc<PlanProperties>,
     shared_state: Arc<Mutex<Arc<OnceCell<SharedScanState>>>>,
+    init_exec: Arc<std::sync::OnceLock<Arc<Self>>>,
     last_telemetry: Arc<Mutex<Option<ScandalExecTelemetry>>>,
     stream_slots: Arc<StreamSlotTracker>,
     metrics: ExecutionPlanMetricsSet,
@@ -212,6 +213,7 @@ impl ScandalExec {
             vortex_session,
             cache,
             shared_state: Arc::new(Mutex::new(Arc::new(OnceCell::new()))),
+            init_exec: Arc::new(std::sync::OnceLock::new()),
             last_telemetry: Arc::new(Mutex::new(None)),
             stream_slots: Arc::new(StreamSlotTracker::default()),
             metrics,
@@ -668,6 +670,7 @@ impl ScandalExec {
             vortex_session: self.vortex_session.clone(),
             cache: Arc::clone(&self.cache),
             shared_state: Arc::new(Mutex::new(Arc::new(OnceCell::new()))),
+            init_exec: Arc::new(std::sync::OnceLock::new()),
             last_telemetry: Arc::new(Mutex::new(None)),
             stream_slots: Arc::new(StreamSlotTracker::default()),
             metrics,
@@ -1040,6 +1043,7 @@ impl ScandalExec {
                                     let builder = ParquetPlanBuilder::new(sess, object_id)
                                         .with_object_identity(object_identity)
                                         .with_dict_pushdown_cols(f_mask)
+                                        .with_expected_workers(self.output_partitions)
                                         .with_target_morsel_rows(if one_zone {
                                             Some(1)
                                         } else {
@@ -1064,6 +1068,7 @@ impl ScandalExec {
                                 } => {
                                     let builder = VortexPlanBuilder::new(sess, object_id)
                                         .with_object_identity(object_identity)
+                                        .with_expected_workers(self.output_partitions)
                                         .with_target_morsel_rows(target_rows)
                                         .with_scan_query(sq);
                                     let (_, plan) = drive_with_pump(
@@ -1218,6 +1223,7 @@ impl ScandalExec {
                                             let mut builder =
                                                 ParquetPlanBuilder::new(sess.clone(), obj_id)
                                                     .with_object_identity(obj_ident)
+                                                    .with_expected_workers(self.output_partitions)
                                                     .with_dict_pushdown_cols(
                                                         eligible_dict_pushdown_cols_with_extra(
                                                             &bp.conjuncts,
@@ -1427,6 +1433,7 @@ impl ScandalExec {
                                                 let builder =
                                                     VortexPlanBuilder::new(sess.clone(), obj_id)
                                                         .with_object_identity(obj_ident.clone())
+                                                        .with_expected_workers(self.output_partitions)
                                                         .with_target_morsel_rows(target_rows)
                                                         .with_scan_query(sq.clone());
                                                 let init_conj: &[scandal::compile::CompiledConjunct] =
@@ -2218,7 +2225,7 @@ impl ExecutionPlan for ScandalExec {
                 {
                     updated.dynamic_filters.push(expr);
                     changed = true;
-                    results.push(PushedDown::Yes);
+                    results.push(PushedDown::No);
                 } else {
                     results.push(PushedDown::No);
                 }
@@ -2345,41 +2352,9 @@ impl ExecutionPlan for ScandalExec {
         let exec_for_init = if shared_state.get().is_some() {
             None
         } else {
-            Some(Self {
-                format: self.format,
-                storage: self.storage.clone(),
-                table_schema: Arc::clone(&self.table_schema),
-                projected_schema: Arc::clone(&self.projected_schema),
-                sorted_projected_schema: Arc::clone(&self.sorted_projected_schema),
-                projection: self.projection.clone(),
-                col_perm: Arc::clone(&self.col_perm),
-                is_identity_perm: self.is_identity_perm,
-                pushed_predicates: self.pushed_predicates.clone(),
-                has_inexact_pushed_filter: self.has_inexact_pushed_filter,
-                dynamic_filters: self.dynamic_filters.iter().map(Arc::clone).collect(),
-                limit: self.limit,
-                output_partitions: self.output_partitions,
-                total_rows: self.total_rows,
-                total_bytes: self.total_bytes,
-                lazy_files: self.lazy_files,
-                order_mode: self.order_mode,
-                ordered_sort_spec: self.ordered_sort_spec.clone(),
-                with_row_address: self.with_row_address,
-                runtime_bloom: self.runtime_bloom.as_ref().map(Arc::clone),
-                zone_sort_order: self.zone_sort_order,
-                nested_field_masks: self.nested_field_masks.as_ref().map(Arc::clone),
-                file_int_bounds: Arc::clone(&self.file_int_bounds),
-                cached_files: self.cached_files.as_ref().map(Arc::clone),
-                kv_cache: self.kv_cache.as_ref().map(Arc::clone),
-                config: self.config.clone(),
-                vortex_session: self.vortex_session.clone(),
-                cache: Arc::clone(&self.cache),
-                shared_state: Arc::clone(&self.shared_state),
-                last_telemetry: Arc::clone(&self.last_telemetry),
-                stream_slots: Arc::clone(&self.stream_slots),
-                metrics: self.metrics.clone(),
-                global_counters: Arc::clone(&self.global_counters),
-            })
+            Some(Arc::clone(
+                self.init_exec.get_or_init(|| Arc::new(self.fresh_clone())),
+            ))
         };
 
         let out_schema = Arc::clone(&self.projected_schema);

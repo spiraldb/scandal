@@ -576,7 +576,9 @@ impl ParquetPlanBuilder {
         let num_surviving_rgs = live_per_rg.len();
         let total_surviving_rows: u64 = live_per_rg
             .iter()
-            .map(|(rg_idx, _, _)| u64::try_from(metadata.row_group(*rg_idx).num_rows()).unwrap_or(0))
+            .map(|(rg_idx, _, _)| {
+                u64::try_from(metadata.row_group(*rg_idx).num_rows()).unwrap_or(0)
+            })
             .sum();
         let shared_schema_map = Arc::new(schema_map);
         let mut rg_plans = Vec::with_capacity(num_surviving_rgs);
@@ -664,7 +666,7 @@ impl ParquetPlanBuilder {
             return Ok(Arc::new(Plan::Struct {
                 row_count: 0,
                 fields: Arc::new(EmptyFieldTable {
-                    dtype: schema_map.vortex_dtype().clone(),
+                    dtype: shared_schema_map.vortex_dtype().clone(),
                 }),
             }));
         }
@@ -677,7 +679,7 @@ impl ParquetPlanBuilder {
 
         Ok(Arc::new(Plan::Concat {
             row_count: total_rows,
-            dtype: schema_map.vortex_dtype().clone(),
+            dtype: shared_schema_map.vortex_dtype().clone(),
             children: rg_plans,
         }))
     }

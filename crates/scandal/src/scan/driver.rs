@@ -755,9 +755,16 @@ impl Scan {
     /// Hints the expected number of concurrent workers joining this [`Scan`] so the first worker
     /// partitions budget headroom and unclaimed chunks fairly before sibling workers arrive.
     #[must_use]
+    /// Overrides the expected concurrent worker count for this scan.
     pub fn with_expected_workers(mut self, expected_workers: usize) -> Self {
         self.expected_workers = expected_workers.max(1);
         self
+    }
+
+    /// Returns the expected concurrent worker count for this scan.
+    #[must_use]
+    pub const fn expected_workers(&self) -> usize {
+        self.expected_workers
     }
 
     /// Shares an existing [`ConjunctEwmaTable`] across scans (e.g. across partitioned file scans

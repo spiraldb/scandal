@@ -1436,8 +1436,8 @@ impl TableProvider for ScandalTableProvider {
         let effective_limit = if all_filters_exact { limit } else { None };
         let target_partitions = state.config().target_partitions().max(1);
         let effective_partitions = if self.storage.is_local() && self.total_bytes > 0 {
-            let by_bytes = usize::try_from(self.total_bytes.div_ceil(512 * 1024))
-                .unwrap_or(target_partitions);
+            let by_bytes =
+                usize::try_from(self.total_bytes.div_ceil(512 * 1024)).unwrap_or(target_partitions);
             let by_rows = if self.total_rows > 0 {
                 usize::try_from(self.total_rows.div_ceil(65_536)).unwrap_or(target_partitions)
             } else {
