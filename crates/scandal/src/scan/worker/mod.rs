@@ -97,6 +97,8 @@ pub struct WorkerStats {
     pub zones_pruned_dynamic: u64,
     pub fused_single_rtt_morsels: u64,
     pub late_mat_morsels: u64,
+    pub zones_folded_zero_io: u64,
+    pub zones_scanned_fallback: u64,
 }
 
 #[derive(Debug)]
@@ -798,6 +800,8 @@ impl Worker {
             fused_single_rtt_morsels: self.stats.fused_single_rtt_morsels,
             late_mat_morsels: self.stats.late_mat_morsels,
             cancelled_early: false,
+            zones_folded_zero_io: self.stats.zones_folded_zero_io,
+            zones_scanned_fallback: self.stats.zones_scanned_fallback,
         };
         self.telemetry.record_delta(&self.flushed_telemetry, &cur);
         self.flushed_telemetry = cur;

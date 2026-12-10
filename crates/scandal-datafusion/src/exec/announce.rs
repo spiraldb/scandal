@@ -919,6 +919,7 @@ pub(super) async fn expand_single_lazy_file(
             } else {
                 let mut builder = ParquetPlanBuilder::new(session.clone(), object_id)
                     .with_object_identity(object_identity)
+                    .with_projected_cols(open_cols.clone())
                     .with_dict_pushdown_cols(eligible_dict_pushdown_cols_with_extra(
                         &blueprint.conjuncts,
                         extra_dict_cols,
@@ -1117,6 +1118,23 @@ pub(super) async fn reorder_plan_zones_for_topk(
     let mut sess = scheduler.session(&scope);
     let mut io_cx = IoCx::new(scheduler, &mut sess, Some(&scope));
 
+    let root_dtype = infer_plan_dtype(&plan).unwrap_or(DType::Null);
+    let bound_fn = if opts.descending {
+        Max.bind(NumericalAggregateOpts::default())
+    } else {
+        Min.bind(NumericalAggregateOpts::default())
+    };
+    let cached_bound_req = AggRequest::top_field(&root_dtype, sort_col, bound_fn.clone()).ok();
+    let sort_col_nullable = root_dtype
+        .as_struct_fields_opt()
+        .and_then(|sf| sf.field_by_index(sort_col.0))
+        .is_none_or(|dt| dt.is_nullable());
+    let cached_nc_req = (opts.nulls_first && sort_col_nullable)
+        .then(|| {
+            AggRequest::top_field(&root_dtype, sort_col, NullCount.bind(AggregateEmptyOptions)).ok()
+        })
+        .flatten();
+
     let mut keyed: Vec<(Option<TopKZoneBound>, bool, usize, Arc<Plan>)> =
         Vec::with_capacity(units.len());
     for (orig_idx, unit) in units.into_iter().enumerate() {
@@ -1128,56 +1146,75 @@ pub(super) async fn reorder_plan_zones_for_topk(
                 let mask = ZoneMask {
                     live: vec![true; nzones],
                 };
-                let unit_dtype = infer_plan_dtype(data).unwrap_or(DType::Null);
-                let bound_fn = if opts.descending {
-                    Max.bind(NumericalAggregateOpts::default())
+                let unit_dtype_opt = (cached_bound_req.is_none()
+                    || (opts.nulls_first && sort_col_nullable && cached_nc_req.is_none()))
+                .then(|| infer_plan_dtype(data).unwrap_or(DType::Null));
+                let bound_req_owned = if cached_bound_req.is_some() {
+                    None
                 } else {
-                    Min.bind(NumericalAggregateOpts::default())
+                    unit_dtype_opt
+                        .as_ref()
+                        .and_then(|dt| AggRequest::top_field(dt, sort_col, bound_fn.clone()).ok())
                 };
-                if let Ok(req) = AggRequest::top_field(&unit_dtype, sort_col, bound_fn)
-                    && let Ok(partials) =
-                        drive_with_pump(evidence.eval_aggregate(&req, &mask, &mut io_cx), pump)
-                            .await
-                {
-                    let mut all_zones_known = partials.len() == nzones;
-                    for part_opt in partials {
-                        let Some(sc) = part_opt else {
-                            all_zones_known = false;
-                            break;
-                        };
-                        let Some(cand) = topk_bound_from_scalar(&sc) else {
-                            all_zones_known = false;
-                            break;
-                        };
-                        extreme = Some(match extreme {
-                            None => cand,
-                            Some(cur) => {
-                                if cmp_topk_zone_bound(&cand, &cur, opts)
-                                    == std::cmp::Ordering::Less
-                                {
-                                    cand
-                                } else {
-                                    cur
+                if let Some(req) = cached_bound_req.as_ref().or(bound_req_owned.as_ref()) {
+                    let mut fut = evidence.eval_aggregate(req, &mask, &mut io_cx);
+                    let first_poll = {
+                        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                        fut.as_mut().poll(&mut cx)
+                    };
+                    let partials_res = match first_poll {
+                        std::task::Poll::Ready(res) => res,
+                        std::task::Poll::Pending => drive_with_pump(fut, pump).await,
+                    };
+                    if let Ok(partials) = partials_res {
+                        let mut all_zones_known = partials.len() == nzones;
+                        for part_opt in partials {
+                            let Some(sc) = part_opt else {
+                                all_zones_known = false;
+                                break;
+                            };
+                            let Some(cand) = topk_bound_from_scalar(&sc) else {
+                                all_zones_known = false;
+                                break;
+                            };
+                            extreme = Some(match extreme {
+                                None => cand,
+                                Some(cur) => {
+                                    if cmp_topk_zone_bound(&cand, &cur, opts)
+                                        == std::cmp::Ordering::Less
+                                    {
+                                        cand
+                                    } else {
+                                        cur
+                                    }
                                 }
-                            }
-                        });
-                    }
-                    if !all_zones_known {
-                        extreme = None;
+                            });
+                        }
+                        if !all_zones_known {
+                            extreme = None;
+                        }
                     }
                 }
-                if opts.nulls_first {
-                    if let Ok(nc_req) = AggRequest::top_field(
-                        &unit_dtype,
-                        sort_col,
-                        NullCount.bind(AggregateEmptyOptions),
-                    ) {
-                        if let Ok(cnts) = drive_with_pump(
-                            evidence.eval_aggregate(&nc_req, &mask, &mut io_cx),
-                            pump,
-                        )
-                        .await
-                        {
+                if opts.nulls_first && sort_col_nullable {
+                    let nc_req_owned = if cached_nc_req.is_some() {
+                        None
+                    } else {
+                        unit_dtype_opt.as_ref().and_then(|dt| {
+                            AggRequest::top_field(dt, sort_col, NullCount.bind(AggregateEmptyOptions))
+                                .ok()
+                        })
+                    };
+                    if let Some(nc_req) = cached_nc_req.as_ref().or(nc_req_owned.as_ref()) {
+                        let mut fut = evidence.eval_aggregate(nc_req, &mask, &mut io_cx);
+                        let first_poll = {
+                            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                            fut.as_mut().poll(&mut cx)
+                        };
+                        let cnts_res = match first_poll {
+                            std::task::Poll::Ready(res) => res,
+                            std::task::Poll::Pending => drive_with_pump(fut, pump).await,
+                        };
+                        if let Ok(cnts) = cnts_res {
                             for cs in &cnts {
                                 match cs {
                                     Some(sc) => {

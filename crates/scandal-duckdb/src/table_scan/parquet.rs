@@ -28,7 +28,7 @@ use crate::native_io::DuckDbIo;
 const MAX_CACHED_PARQUET_FOOTERS: usize = 256;
 
 /// Target uncompressed morsel byte ceiling matching `scandal-parquet`'s RG windowing threshold.
-const TARGET_MORSEL_UNCOMPRESSED_BYTES: i64 = 2 * 1024 * 1024;
+const TARGET_MORSEL_UNCOMPRESSED_BYTES: i64 = 8 * 1024 * 1024;
 
 /// Cross-bind cache of parsed Parquet footers and [`ParquetSchemaMap`]s keyed by path and
 /// validated against the file's byte length on every bind.

@@ -492,6 +492,7 @@ impl ParquetPlanBuilder {
             .with_object_identity_opt(resolved_identity)
             .with_surviving_row_groups(surviving_rgs)
             .with_conjuncts(conjuncts.to_vec())
+            .with_projected_cols(cols.clone())
             .build_pruned_with_schema_map(meta, schema_map, io)
             .await
     }
@@ -876,7 +877,7 @@ impl ParquetPlanBuilder {
         if target == 0 || pages.len() <= 1 {
             return base_runs;
         }
-        const TARGET_MORSEL_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024;
+        const TARGET_MORSEL_UNCOMPRESSED_BYTES: u64 = 8 * 1024 * 1024;
         let projected_uncompressed_bytes: u64 = match relevant_leaves {
             Some(leaves) => leaves
                 .iter()

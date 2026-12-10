@@ -188,18 +188,19 @@ impl ScandalGroupByExec {
                     | ScandalAggExpr::Sum { .. }
             )
         });
-        let all_preds_zone_provable = self.source.pushed_predicates().iter().all(|p| {
-            p.expr()
-                .bind(&fallback_schema_dtype)
-                .ok()
-                .and_then(|b| scandal::compile::EvidenceEvaluator::compile_falsify(&b))
-                .is_some()
-        });
+        let key_is_fixed_width = self
+            .key_col
+            .and_then(|col| {
+                fallback_schema_dtype
+                    .as_struct_fields_opt()
+                    .and_then(|sf| sf.field_by_index(col.0))
+            })
+            .is_some_and(|dt| !matches!(dt, DType::Utf8(_) | DType::Binary(_)));
         let mut zone_cols = Vec::new();
-        if self.key_col.is_some() && all_aggs_zone_foldable && all_preds_zone_provable {
-            for pred in self.source.pushed_predicates() {
-                zone_cols.extend_from_slice(pred.referenced_cols());
-            }
+        if key_is_fixed_width
+            && all_aggs_zone_foldable
+            && self.source.pushed_predicates().is_empty()
+        {
             zone_cols.extend_from_slice(&self.key_referenced_cols);
             for agg in &self.aggs {
                 agg.collect_referenced_cols(&mut zone_cols);

@@ -1045,7 +1045,7 @@ impl ParquetMetadataLoader {
         }
 
         if conjuncts.is_empty() && extra_indexed_cols.is_empty() && surviving_rgs.len() >= 16 {
-            const TARGET_MORSEL_UNCOMPRESSED_BYTES: i64 = 2 * 1024 * 1024;
+            const TARGET_MORSEL_UNCOMPRESSED_BYTES: i64 = 8 * 1024 * 1024;
             let needs_byte_split = surviving_rgs.iter().any(|&rg_idx| {
                 let rg = base_meta.row_group(rg_idx);
                 let proj_bytes: i64 = offset_leaves

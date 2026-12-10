@@ -31,12 +31,10 @@ use tokio::sync::OnceCell;
 use scandal::host::SharedIoPump;
 use scandal::io::IoScheduler;
 use scandal::plan::{
-    AggRequest, AggregateFnRef, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts, Plan,
-    TotalOrderFloatExtremum, TotalOrderFloatOpts, ZoneMask,
+    AggRequest, AggregateFnRef, AggregateFnVTableExt, FieldId, NumericalAggregateOpts, Plan,
+    TotalOrderFloatExtremum, TotalOrderFloatOpts,
 };
 use scandal::scan::{OrderMode, Scan, ScanAggState, ScanOptions};
-use scandal::split::WindowedPlan;
-use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::{count::Count as VxCount, max::Max, min::Min, sum_v2::SumV2};
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
@@ -47,7 +45,7 @@ use vortex_expr::Expression;
 
 use crate::exec::ScandalExec;
 use crate::expr::{DynamicValue, PushedPredicate};
-use crate::provider::{drive_with_pump, vortex_to_df_err};
+use crate::provider::vortex_to_df_err;
 
 /// Supported pushdown aggregate descriptor lowered onto [`ScandalAggExec`] and [`ScandalGroupByExec`](crate::ScandalGroupByExec).
 #[derive(Clone, Debug)]
@@ -422,10 +420,7 @@ struct DTypeAggGroup {
     dtype: DType,
     requests: Vec<AggRequest>,
     combined_filter: Option<BoundExpression>,
-    falsify_proofs: Vec<Option<BoundExpression>>,
-    satisfy_proofs: Vec<Option<BoundExpression>>,
     agg_state: ScanAggState,
-    satisfied_fallback_by_slots: Vec<(Vec<usize>, Vec<Arc<Plan>>)>,
     uncertain_plans: Vec<Arc<Plan>>,
 }
 
@@ -441,37 +436,14 @@ impl DTypeAggGroup {
         }
         let combined_filter =
             PushedPredicate::bind_conjunction(pushed_preds, &dtype).map_err(vortex_to_df_err)?;
-        let mut falsify_proofs = Vec::with_capacity(pushed_preds.len());
-        let mut satisfy_proofs = Vec::with_capacity(pushed_preds.len());
-        for pred in pushed_preds {
-            let bound = pred.bind(&dtype).map_err(vortex_to_df_err)?;
-            falsify_proofs.push(EvidenceEvaluator::compile_falsify(&bound));
-            satisfy_proofs.push(EvidenceEvaluator::compile_satisfy(&bound));
-        }
         let agg_state = ScanAggState::try_new(&requests).map_err(map_agg_vortex_err)?;
         Ok(Self {
             dtype,
             requests,
             combined_filter,
-            falsify_proofs,
-            satisfy_proofs,
             agg_state,
-            satisfied_fallback_by_slots: Vec::new(),
             uncertain_plans: Vec::new(),
         })
-    }
-
-    fn push_satisfied_fallback(&mut self, missing_slots: Vec<usize>, plan: Arc<Plan>) {
-        if let Some((_, bucket)) = self
-            .satisfied_fallback_by_slots
-            .iter_mut()
-            .find(|(slots, _)| *slots == missing_slots)
-        {
-            bucket.push(plan);
-        } else {
-            self.satisfied_fallback_by_slots
-                .push((missing_slots, vec![plan]));
-        }
     }
 }
 
@@ -637,7 +609,17 @@ impl ScandalAggExec {
             .from_arrow_schema(self.source.table_schema().as_ref())
             .unwrap_or(DType::Null);
 
-        let can_zone_fold = pushed_preds.is_empty()
+        let all_aggs_zone_foldable = self.aggs.iter().all(|a| {
+            matches!(
+                a,
+                ScandalAggExpr::CountStar
+                    | ScandalAggExpr::CountCol { .. }
+                    | ScandalAggExpr::Min { .. }
+                    | ScandalAggExpr::Max { .. }
+                    | ScandalAggExpr::Sum { .. }
+            )
+        });
+        let all_preds_zone_provable = pushed_preds.is_empty()
             || pushed_preds.iter().all(|p| {
                 p.expr()
                     .bind(&fallback_schema_dtype)
@@ -645,6 +627,7 @@ impl ScandalAggExec {
                     .and_then(|b| EvidenceEvaluator::compile_falsify(&b))
                     .is_some()
             });
+        let can_zone_fold = all_aggs_zone_foldable && all_preds_zone_provable;
 
         let mut zone_cols = Vec::new();
         if can_zone_fold {
@@ -663,208 +646,31 @@ impl ScandalAggExec {
             .open_plan_with_zone_cols(&zone_cols, false)
             .await?;
 
-        let mut units = Vec::new();
-        flatten_concat_units(&root_plan, &mut units);
+        // Partition top-level file/plan children by schema `DType` without eagerly flattening
+        // `Plan::Sequence` so core `scandal::Scan` (`Emit::Aggregate`) executes zone pruning,
+        // 0-I/O zone folding, and fallback scanning in parallel across all workers.
+        let top_units: Vec<Arc<Plan>> = match root_plan.as_ref() {
+            Plan::Concat { children, .. } => children.clone(),
+            _ => vec![Arc::clone(&root_plan)],
+        };
 
         let mut groups: Vec<DTypeAggGroup> = Vec::new();
-        let mut folded_zones = 0_u64;
-        let mut fallback_zones = 0_u64;
-
-        {
-            let io_scope = scheduler.scope();
-            let mut io_sess = scheduler.session(&io_scope);
-            let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&io_scope));
-            let mut prune_ctx = self.source.vortex_session().create_execution_ctx();
-
-            for unit in units {
-                if unit.row_count() == 0 {
-                    continue;
-                }
-                let unit_dtype = crate::exec::infer_plan_dtype(&unit)
-                    .unwrap_or_else(|_| fallback_schema_dtype.clone());
-                let g_idx =
-                    find_or_insert_group(&mut groups, &unit_dtype, &self.aggs, pushed_preds)?;
-
-                let Plan::Indexed {
-                    ref data,
-                    ref evidence,
-                } = *unit
-                else {
-                    fallback_zones += 1;
-                    groups[g_idx].uncertain_plans.push(unit);
-                    continue;
-                };
-                let bounds = evidence.zone_bounds();
-                let nzones = bounds.len();
-                if nzones == 0 {
-                    continue;
-                }
-
-                // 1. Vectorized falsification across all zones of `unit`.
-                let mut falsified = vec![false; nzones];
-                for fproof in groups[g_idx].falsify_proofs.iter().flatten() {
-                    if let Ok(mask) = drive_with_pump(
-                        EvidenceEvaluator::eval_proof(
-                            fproof,
-                            evidence.as_ref(),
-                            &bounds,
-                            &mut io_cx,
-                            &mut prune_ctx,
-                        ),
-                        &pump,
-                    )
-                    .await
-                    {
-                        for (z, slot) in falsified
-                            .iter_mut()
-                            .enumerate()
-                            .take(nzones.min(mask.len()))
-                        {
-                            if mask.value(z) {
-                                *slot = true;
-                            }
-                        }
-                    }
-                }
-
-                // 2. Vectorized satisfaction across surviving zones when predicates exist.
-                let mut all_satisfied = vec![true; nzones];
-                if !pushed_preds.is_empty() {
-                    for sproof_opt in &groups[g_idx].satisfy_proofs {
-                        let Some(sproof) = sproof_opt else {
-                            all_satisfied.fill(false);
-                            break;
-                        };
-                        match drive_with_pump(
-                            EvidenceEvaluator::eval_proof(
-                                sproof,
-                                evidence.as_ref(),
-                                &bounds,
-                                &mut io_cx,
-                                &mut prune_ctx,
-                            ),
-                            &pump,
-                        )
-                        .await
-                        {
-                            Ok(mask) => {
-                                for (z, sat_slot) in
-                                    all_satisfied.iter_mut().enumerate().take(nzones)
-                                {
-                                    if z >= mask.len() || !mask.value(z) {
-                                        *sat_slot = false;
-                                    }
-                                }
-                            }
-                            Err(_) => {
-                                all_satisfied.fill(false);
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                let live_mask = ZoneMask {
-                    live: (0..nzones)
-                        .map(|z| !falsified[z] && all_satisfied[z])
-                        .collect(),
-                };
-                let has_any_satisfied = live_mask.live.iter().any(|&b| b);
-
-                let num_reqs = groups[g_idx].requests.len();
-                let mut per_req_partials: Vec<Option<Vec<Option<Scalar>>>> =
-                    Vec::with_capacity(num_reqs);
-                if has_any_satisfied {
-                    for req in &groups[g_idx].requests {
-                        let partials = drive_with_pump(
-                            evidence.eval_aggregate(req, &live_mask, &mut io_cx),
-                            &pump,
-                        )
-                        .await
-                        .ok()
-                        .filter(|v| v.len() == nzones);
-                        per_req_partials.push(partials);
-                    }
-                } else {
-                    per_req_partials.resize_with(num_reqs, || None);
-                }
-
-                for z in 0..nzones {
-                    let Some(z_range) = bounds.range(z) else {
-                        continue;
-                    };
-                    if z_range.start >= z_range.end {
-                        continue;
-                    }
-                    if falsified[z] {
-                        folded_zones += 1;
-                        continue;
-                    }
-
-                    if ScanAggState::can_pushdown(all_satisfied[z]) {
-                        let mut missing_slots = Vec::new();
-                        for (idx, partials_slot) in
-                            per_req_partials.iter().enumerate().take(num_reqs)
-                        {
-                            let partial_opt = partials_slot
-                                .as_ref()
-                                .and_then(|v| v.get(z))
-                                .and_then(Option::as_ref);
-                            if let Some(partial) = partial_opt
-                                && groups[g_idx].agg_state.fold_partial(idx, partial).is_ok()
-                            {
-                                // Folded in 0 leaf I/O via `AccumulatorRef::combine_partials`!
-                            } else {
-                                missing_slots.push(idx);
-                            }
-                        }
-                        if missing_slots.is_empty() {
-                            folded_zones += 1;
-                        } else {
-                            fallback_zones += 1;
-                            let sliced = WindowedPlan::slice(data, z_range);
-                            groups[g_idx].push_satisfied_fallback(missing_slots, sliced);
-                        }
-                    } else {
-                        fallback_zones += 1;
-                        let sliced = WindowedPlan::slice(data, z_range);
-                        groups[g_idx].uncertain_plans.push(sliced);
-                    }
-                }
+        for unit in top_units {
+            if unit.row_count() == 0 {
+                continue;
             }
+            let unit_dtype = crate::exec::infer_plan_dtype(&unit)
+                .unwrap_or_else(|_| fallback_schema_dtype.clone());
+            let g_idx = find_or_insert_group(&mut groups, &unit_dtype, &self.aggs, pushed_preds)?;
+            groups[g_idx].uncertain_plans.push(unit);
         }
 
         let mut fallback_scans = Vec::new();
         for (group_idx, group) in groups.iter_mut().enumerate() {
-            // 1. Scan satisfied zones that had partial `None` fallback slots (0 filter columns read!).
-            for (missing_slots, plans) in std::mem::take(&mut group.satisfied_fallback_by_slots) {
-                let sub_requests: Vec<AggRequest> = missing_slots
-                    .iter()
-                    .map(|&s| group.requests[s].clone())
-                    .collect();
-                if let Some(scan) = open_aggregate_scan(
-                    plans,
-                    &group.dtype,
-                    None,
-                    sub_requests,
-                    &scheduler,
-                    self.source.vortex_session(),
-                    self.source.kv_cache(),
-                    self.output_partitions,
-                ) {
-                    fallback_scans.push(SharedFallbackScan {
-                        group_idx,
-                        missing_slots: Some(missing_slots),
-                        scan,
-                    });
-                }
-            }
-
-            // 2. Scan uncertain boundary zones with full pushed predicates active!
-            let uncertain = std::mem::take(&mut group.uncertain_plans);
-            if !uncertain.is_empty()
+            let plans = std::mem::take(&mut group.uncertain_plans);
+            if !plans.is_empty()
                 && let Some(scan) = open_aggregate_scan(
-                    uncertain,
+                    plans,
                     &group.dtype,
                     group.combined_filter.clone(),
                     group.requests.clone(),
@@ -888,8 +694,8 @@ impl ScandalAggExec {
             folded_groups: Mutex::new(Some(groups)),
             group_dtypes,
             fallback_scans,
-            folded_zones,
-            fallback_zones,
+            folded_zones: 0,
+            fallback_zones: 0,
             remaining_partitions: AtomicUsize::new(self.output_partitions.max(1)),
         })
     }
@@ -918,9 +724,16 @@ impl ScandalAggExec {
 
         if shared.remaining_partitions.fetch_sub(1, Ordering::AcqRel) == 1 {
             let pm = shared.pump.metrics();
+            let mut folded_zones = shared.folded_zones;
+            let mut fallback_zones = shared.fallback_zones;
+            for fb in &shared.fallback_scans {
+                let t = fb.scan.telemetry();
+                folded_zones = folded_zones.saturating_add(t.zones_folded_zero_io);
+                fallback_zones = fallback_zones.saturating_add(t.zones_scanned_fallback);
+            }
             self.counters.record(ScandalAggTelemetry {
-                zones_folded_zero_io: shared.folded_zones,
-                zones_scanned_fallback: shared.fallback_zones,
+                zones_folded_zero_io: folded_zones,
+                zones_scanned_fallback: fallback_zones,
                 physical_gets: pm.physical_gets,
                 bytes_transferred: pm.bytes_read,
             });
@@ -1225,24 +1038,6 @@ fn open_aggregate_scan(
             .with_options(scan_options)
             .with_session(session.clone()),
     ))
-}
-
-fn flatten_concat_units(plan: &Arc<Plan>, out: &mut Vec<Arc<Plan>>) {
-    match plan.as_ref() {
-        Plan::Concat { children, .. } => {
-            for c in children {
-                flatten_concat_units(c, out);
-            }
-        }
-        Plan::Sequence(seq) => {
-            for idx in 0..seq.len() {
-                if let Ok(child) = seq.materialize(idx, None) {
-                    flatten_concat_units(&child, out);
-                }
-            }
-        }
-        _ => out.push(Arc::clone(plan)),
-    }
 }
 
 #[derive(Clone, Debug)]
