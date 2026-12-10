@@ -9,7 +9,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure};
 
 use scandal::io::ObjectId;
-use scandal::plan::{AggRequest, FieldMask, FieldMaskOps, IoCx, LazyNode, Plan};
+use scandal::plan::{AggRequest, FieldMaskOps, IoCx, LazyNode, Plan};
 
 use crate::catalog::DuckDbTableMeta;
 use crate::deser::{MetaReadError, MetadataBlockStore};

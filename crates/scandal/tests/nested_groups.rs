@@ -43,7 +43,7 @@ use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
 use scandal::split::WindowedPlan;
 
 fn row_indices(rows: &RowSet) -> impl Iterator<Item = u64> + '_ {
-    rows.to_runs_vec().into_iter().flat_map(|r| r)
+    rows.to_runs_vec().into_iter().flatten()
 }
 
 async fn await_batch(batch: ReadBatch) -> VortexResult<()> {

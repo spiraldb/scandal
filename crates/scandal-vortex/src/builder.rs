@@ -2,7 +2,6 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::task::Poll;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_array::buffer::BufferHandle;

@@ -27,7 +27,7 @@ use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::expr::{BoundExpression, ExactBoundExpr};
-use vortex_array::scalar::{PValue, Scalar};
+use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_err};

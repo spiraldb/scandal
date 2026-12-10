@@ -33,8 +33,8 @@ use vortex_session::VortexSession;
 
 use scandal::cache::PlanCacheIdentity;
 use scandal::io::{
-    ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, ObjectIdentity, Priority,
-    ReadBatchBuilder, ReadTarget,
+    IoIntent, IoRequest, IoRequestId, ObjectId, ObjectIdentity, Priority,
+    ReadBatchBuilder,
 };
 use scandal::kernel::{CompressedProbe, NullsOrder, SortOrder, SortedNullSpan, ZoneGallop};
 use scandal::plan::{
@@ -151,7 +151,6 @@ pub struct ParquetColumnChunk {
     single_col_meta: Arc<OnceLock<Arc<ParquetMetaData>>>,
     page_cache_id: u64,
     eager_dict: bool,
-    synthetic_meta: OnceLock<ParquetMetaData>,
 }
 
 impl ParquetColumnChunk {
@@ -187,7 +186,6 @@ impl ParquetColumnChunk {
             single_col_meta: Arc::new(OnceLock::new()),
             page_cache_id: NEXT_RG_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             eager_dict: false,
-            synthetic_meta: OnceLock::new(),
         }
     }
 

@@ -18,20 +18,19 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::cache::{CanonicalFingerprint, PlanCacheIdentity};
 use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
+    ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, ObjectIdentity,
     ReadTarget,
 };
 use scandal::kernel::RowSet;
 use scandal::plan::{
     AggRequest, DeleteSource, DynamicExprUpdates, Emit, EvidenceSource, Field, FieldId, FieldMask,
-    FieldMaskOps, IoCx, LazyNode, Plan, PlanSequence, ScanQuery, ZoneMask,
+    FieldMaskOps, IoCx, LazyNode, Plan, PlanSequence, ScanQuery,
 };
 use scandal::scan::PriorityOrder;
 use vortex_array::VortexSessionExecute as _;
