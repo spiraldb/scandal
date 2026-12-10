@@ -145,7 +145,7 @@ impl BoundTable for ParquetTable {
             if conjuncts.is_empty() {
                 let referenced_cols = query.plan.blueprint().referenced_field_ids(&self.dtype);
                 let is_aggregate = query.plan.blueprint().is_aggregate();
-                let target_rgs = query.expected_workers.saturating_mul(2).max(16);
+                let target_rgs = query.expected_workers.saturating_mul(2).clamp(16, 64);
                 let can_skip_offset_index = is_aggregate
                     || (cached.metadata.num_row_groups() >= target_rgs && {
                         let col_mask = ColMask::from_indices(referenced_cols.clone());
