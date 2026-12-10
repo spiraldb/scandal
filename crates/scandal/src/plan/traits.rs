@@ -701,6 +701,43 @@ impl ReadBuffers {
         self.get_placed(&req.target, req.placement())
     }
 
+    /// Returns `true` if `self` can satisfy `req` either by an exact `(target, placement)` match
+    /// or, for unaligned `ByteRead::Range` requests, by an enclosing `ByteRead::Range` buffer for
+    /// the same `(object, placement)`.
+    #[must_use]
+    pub fn satisfies_request(&self, req: &crate::io::IoRequest) -> bool {
+        if self.get_request(req).is_some() {
+            return true;
+        }
+        let crate::io::ByteRead::Range {
+            offset,
+            len,
+            alignment,
+        } = req.target.read
+        else {
+            return false;
+        };
+        if alignment != vortex_buffer::Alignment::of::<u8>() {
+            return false;
+        }
+        let placement = req.placement();
+        let end = offset.saturating_add(u64::from(len));
+        self.entries.iter().any(|((t, p), _)| {
+            if t.object != req.target.object || *p != placement {
+                return false;
+            }
+            let crate::io::ByteRead::Range {
+                offset: e_off,
+                len: e_len,
+                ..
+            } = t.read
+            else {
+                return false;
+            };
+            e_off <= offset && end <= e_off.saturating_add(u64::from(e_len))
+        })
+    }
+
     /// Returns the buffer at `idx`.
     #[must_use]
     pub fn get_index(&self, idx: usize) -> Option<&BufferHandle> {
@@ -2038,5 +2075,42 @@ impl AggregateFnVTable for TotalOrderFloatExtremum {
         partial: &Self::Partial,
     ) -> VortexResult<Scalar> {
         self.to_scalar(args, partial)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_buffer::{Alignment, BufferHandle, ByteBuffer};
+
+    use super::*;
+    use crate::io::{ByteRead, IoRequest, ObjectId, ReadTarget};
+
+    #[test]
+    fn read_buffers_satisfies_request_enclosing_range() {
+        let obj = ObjectId::from(1);
+        let other_obj = ObjectId::from(2);
+        let parent_req = IoRequest::new(ReadTarget::new(obj, ByteRead::range(100, 64)));
+        let bufs = ReadBuffers::from_requests(vec![(
+            parent_req,
+            BufferHandle::new_host(ByteBuffer::zeroed(64)),
+        )]);
+
+        let exact = IoRequest::new(ReadTarget::new(obj, ByteRead::range(100, 64)));
+        assert!(bufs.satisfies_request(&exact));
+
+        let inner = IoRequest::new(ReadTarget::new(obj, ByteRead::range(110, 16)));
+        assert!(bufs.satisfies_request(&inner));
+
+        let aligned_inner = IoRequest::new(ReadTarget::new(
+            obj,
+            ByteRead::range_aligned(110, 16, Alignment::of::<u64>()),
+        ));
+        assert!(!bufs.satisfies_request(&aligned_inner));
+
+        let oob = IoRequest::new(ReadTarget::new(obj, ByteRead::range(150, 32)));
+        assert!(!bufs.satisfies_request(&oob));
+
+        let wrong_obj = IoRequest::new(ReadTarget::new(other_obj, ByteRead::range(110, 16)));
+        assert!(!bufs.satisfies_request(&wrong_obj));
     }
 }

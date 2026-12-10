@@ -546,7 +546,7 @@ impl Worker {
                         )?;
                         let mut missing_vals: Vec<_> = val_reqs
                             .into_iter()
-                            .filter(|r| bufs.get_request(r).is_none())
+                            .filter(|r| !bufs.satisfies_request(r))
                             .collect();
                         if !missing_vals.is_empty() {
                             let fused = self.maybe_fuse_late_mat_reads(
@@ -687,7 +687,7 @@ impl Worker {
                     .fold(0_u64, u64::saturating_add);
                 let mut missing: Vec<_> = reqs
                     .into_iter()
-                    .filter(|r| bufs.get_request(r).is_none())
+                    .filter(|r| !bufs.satisfies_request(r))
                     .collect();
                 if !missing.is_empty() {
                     let fused = self.maybe_fuse_late_mat_reads(
@@ -953,7 +953,7 @@ impl Worker {
         );
         let mut missing_codes: Vec<_> = codes_reqs
             .into_iter()
-            .filter(|r| bufs.get_request(r).is_none())
+            .filter(|r| !bufs.satisfies_request(r))
             .collect();
         if !missing_codes.is_empty() {
             let fused = self.maybe_fuse_late_mat_reads(
@@ -1256,14 +1256,14 @@ impl Worker {
                 &self.blueprint,
                 codes_plan,
                 active_rows,
-                &mut extra_payload_raw,
+                &mut extra_filter_raw,
             )?;
             for val_plan in ancestor_validities {
                 state.collect_reads(
                     &self.blueprint,
                     val_plan,
                     active_rows,
-                    &mut extra_payload_raw,
+                    &mut extra_filter_raw,
                 )?;
             }
         }
@@ -1310,7 +1310,7 @@ impl Worker {
                 let elem_bytes: u64 = cand
                     .reqs
                     .iter()
-                    .filter(|r| bufs.get_request(r).is_none())
+                    .filter(|r| !bufs.satisfies_request(r))
                     .map(|r| r.target.read.len() as u64)
                     .fold(0_u64, u64::saturating_add);
                 if elem_bytes == 0 {
@@ -1350,7 +1350,7 @@ impl Worker {
                           other: &mut Vec<IoRequest>,
                           dest: &mut Vec<IoRequest>| {
             for cand in cands {
-                if bufs.get_request(&cand).is_some() {
+                if bufs.satisfies_request(&cand) {
                     continue;
                 }
                 let cand_placement = cand.placement();

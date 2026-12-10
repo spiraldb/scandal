@@ -154,9 +154,6 @@ pub(crate) fn decode_plan_at_plan_path(
                         allow_canonicalize,
                         exec_ctx,
                     )?;
-                    if is_root && is_full_child {
-                        state.col_cache.insert(top_slot, rows.clone(), arr.clone());
-                    }
                     cols.push(arr);
                 }
             }

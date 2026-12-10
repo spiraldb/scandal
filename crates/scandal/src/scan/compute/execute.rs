@@ -126,192 +126,57 @@ impl ComputeWork {
                     // Synchronous multi-conjunct loop: evaluate subsequent steps whose buffers
                     // are already present in `bufs` (e.g. from Wave-1 coalescing) without
                     // bouncing back through `advance_filter_step`.
-                    let struct_plan = if is_struct_root
-                        && root_validity_plan.is_none()
-                        && kv_store_meta.is_none()
-                    {
-                        Some(Arc::clone(&state.lease.plan))
-                    } else {
-                        None
-                    };
-                    if let Some(plan_arc) = struct_plan
-                        && let Plan::Struct { fields, .. } = plan_arc.as_ref()
-                    {
-                        let morsel_rows = plan_arc.row_count();
-                        while cur_step + 1 < order.len() {
-                            let next_step = cur_step + 1;
-                            let next_c = order[next_step];
-                            if state
-                                .satisfaction
-                                .get(next_c)
-                                .is_some_and(ConjunctSatisfaction::is_all)
-                            {
-                                cur_step = next_step;
-                                continue;
-                            }
-                            if runtime
-                                .conjunct_dyn_gens
-                                .as_ref()
-                                .and_then(|g| g.get(next_c))
-                                .and_then(Option::as_ref)
-                                .is_some()
-                            {
-                                break;
-                            }
-                            let next_conjunct = &bp.conjuncts[next_c];
-                            let f_masks = next_conjunct.filter_cols.to_field_masks(fields.dtype());
-                            let sf_opt = fields.dtype().as_struct_fields_opt();
-                            let Ok(resolved_raw) = fields.fields(&f_masks) else {
-                                break;
-                            };
-                            let next_filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)> =
-                                resolved_raw
-                                    .into_iter()
-                                    .map(|(idx, p)| {
-                                        let child_masks =
-                                            match sf_opt.and_then(|sf| sf.field_name(idx)) {
-                                                Some(name) => FieldMaskOps::step(
-                                                    &f_masks,
-                                                    &Field::Name(name.clone()),
-                                                ),
-                                                None => vec![FieldMask::All],
-                                            };
-                                        (FieldId(idx), p, child_masks)
-                                    })
-                                    .collect();
-                            if !next_filter_fields.iter().all(|(_, p, _)| match p.as_ref() {
-                                Plan::Leaf(_) => true,
-                                Plan::Dict { codes, values, .. } => {
-                                    matches!(codes.as_ref(), Plan::Leaf(_))
-                                        && matches!(values.as_ref(), Plan::Leaf(_))
-                                }
-                                _ => false,
-                            }) {
-                                break;
-                            }
-                            let next_eval_rows = state.satisfaction.get(next_c).map_or_else(
-                                || active_rows.clone(),
-                                |s| s.unsatisfied_rows(&active_rows),
-                            );
-                            if next_eval_rows.is_empty() {
-                                if let Some(slot) = state.satisfaction.get_mut(next_c) {
-                                    *slot = ConjunctSatisfaction::All;
-                                }
-                                cur_step = next_step;
-                                continue;
-                            }
-                            let next_is_partial = next_eval_rows.len() < active_rows.len();
-                            let next_use_full_span = should_use_full_span(
-                                &state,
-                                &bp,
-                                next_conjunct,
-                                true,
-                                None,
-                                &next_filter_fields,
-                                &active_rows,
-                                morsel_rows,
-                            );
-                            let full_rows =
-                                next_use_full_span.then(|| RowSet::from_range(0..morsel_rows));
-                            let mut next_col_needs_full =
-                                Vec::with_capacity(next_filter_fields.len());
-                            let mut reqs = Vec::new();
-                            let mut collect_ok = true;
-                            for (id, child, child_masks) in &next_filter_fields {
-                                let slot = bp.slot_for_field_id(*id);
-                                if let Some(full_rs) = &full_rows {
-                                    next_col_needs_full.push(true);
-                                    if state.col_cache.get_full(slot, morsel_rows).is_none()
-                                        && state
-                                            .collect_reads_at_plan_path(
-                                                &bp,
-                                                child,
-                                                full_rs,
-                                                child_masks,
-                                                &PlanPath::root_field(id.0),
-                                                None,
-                                                &mut reqs,
-                                            )
-                                            .is_err()
-                                    {
-                                        collect_ok = false;
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                                let in_decode = match root_dtype.as_ref() {
-                                    Some(dt) => decode_cols.contains_in_dtype(*id, dt),
-                                    None => decode_cols.contains(*id),
-                                };
-                                let read_full = !next_is_partial || (is_full_child && in_decode);
-                                next_col_needs_full.push(read_full);
-                                let target_rows = if read_full {
-                                    &active_rows
-                                } else {
-                                    &next_eval_rows
-                                };
-                                if !state.col_cache.has(slot, target_rows)
-                                    && (!next_is_partial
-                                        || !state.col_cache.has(slot, &active_rows))
-                                    && state
-                                        .collect_reads_at_plan_path(
-                                            &bp,
-                                            child,
-                                            target_rows,
-                                            child_masks,
-                                            &PlanPath::root_field(id.0),
-                                            None,
-                                            &mut reqs,
-                                        )
-                                        .is_err()
-                                {
-                                    collect_ok = false;
-                                    break;
-                                }
-                            }
-                            if !collect_ok || reqs.iter().any(|r| bufs.get_request(r).is_none()) {
-                                break;
-                            }
-                            survived = execute_single_filter_step(
+                    let mut cur_step = step;
+                    if kv_store_meta.is_none() {
+                        survived = run_sync_filter_loop(
+                            &mut state,
+                            &runtime,
+                            &bp,
+                            &order,
+                            &mut cur_step,
+                            &mut active_rows,
+                            &bufs,
+                            exec_ctx,
+                        )?;
+                    }
+                    if survived {
+                        if cur_step + 1 >= order.len()
+                            && kv_store_meta.is_none()
+                            && !bp.is_aggregate()
+                            && !bp.has_unnest()
+                            && let Some(outcome) = try_chain_decode_lease(
                                 &mut state,
                                 &runtime,
                                 &bp,
-                                decode_cols,
-                                &order,
-                                next_step,
-                                &mut active_rows,
-                                &next_eval_rows,
-                                next_is_partial,
-                                true,
-                                root_dtype.as_ref(),
-                                None,
-                                next_filter_fields,
-                                next_col_needs_full,
-                                next_use_full_span,
+                                &active_rows,
                                 &bufs,
                                 exec_ctx,
-                            )?;
-                            cur_step = next_step;
-                            if !survived {
-                                break;
-                            }
-                            if let Some(slot) = state.satisfaction.get_mut(next_c) {
-                                *slot = ConjunctSatisfaction::All;
-                            }
+                            )?
+                        {
+                            return Ok(outcome);
                         }
-                    }
-                }
-
-                if survived {
-                    let kv_filter_bitmap = kv_store_meta.map(|meta| (meta, active_rows.clone()));
-                    ComputeOutcome::FilterStep {
-                        state,
-                        order,
-                        next_step: cur_step + 1,
-                        active_rows,
-                        bufs,
-                        kv_filter_bitmap,
+                        let kv_filter_bitmap =
+                            kv_store_meta.map(|meta| (meta, active_rows.clone()));
+                        ComputeOutcome::FilterStep {
+                            state,
+                            order,
+                            next_step: cur_step + 1,
+                            active_rows,
+                            bufs,
+                            kv_filter_bitmap,
+                        }
+                    } else {
+                        let row_range = state.lease.row_range.clone();
+                        let span_guard = state.span_guard.take();
+                        let result_cache = state.pending_result_cache.take();
+                        drop(bufs);
+                        drop(state);
+                        ComputeOutcome::Pruned {
+                            row_range,
+                            span_guard,
+                            kv_empty_filter: kv_store_meta,
+                            result_cache,
+                        }
                     }
                 } else {
                     let row_range = state.lease.row_range.clone();
@@ -370,6 +235,101 @@ impl ComputeWork {
                         dyn_gen: gen_before,
                     }
                 };
+                if matches!(cached.val_mask, Mask::Values(_)) {
+                    let mut active_rows = active_rows;
+                    let mut codes_reqs = Vec::new();
+                    let mut codes_ok = state
+                        .collect_reads(&bp, &codes_plan, &active_rows, &mut codes_reqs)
+                        .is_ok();
+                    if codes_ok {
+                        for val_plan in &ancestor_validities {
+                            if state
+                                .collect_reads(&bp, val_plan, &active_rows, &mut codes_reqs)
+                                .is_err()
+                            {
+                                codes_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if codes_ok && codes_reqs.iter().all(|r| bufs.satisfies_request(r)) {
+                        let root_dtype = plan_dtype(&state.lease.plan).cloned();
+                        let mut survived = apply_dict_codes_filter(
+                            &mut state,
+                            &runtime,
+                            &bp,
+                            c_idx,
+                            &order,
+                            step,
+                            &mut active_rows,
+                            &target_path,
+                            top_col,
+                            &ancestor_validities,
+                            &codes_plan,
+                            share_id,
+                            cached,
+                            &bufs,
+                            root_dtype.as_ref(),
+                            exec_ctx,
+                        )?;
+                        if survived {
+                            if let Some(slot) = state.satisfaction.get_mut(c_idx) {
+                                *slot = ConjunctSatisfaction::All;
+                            }
+                            if let Some(gens) = &runtime.conjunct_dyn_gens
+                                && let Some(Some(dg)) = gens.get(c_idx)
+                            {
+                                state.note_satisfied_dyn_gen(c_idx, *dg);
+                            }
+                            let mut cur_step = step;
+                            survived = run_sync_filter_loop(
+                                &mut state,
+                                &runtime,
+                                &bp,
+                                &order,
+                                &mut cur_step,
+                                &mut active_rows,
+                                &bufs,
+                                exec_ctx,
+                            )?;
+                            if survived {
+                                if cur_step + 1 >= order.len()
+                                    && !bp.is_aggregate()
+                                    && !bp.has_unnest()
+                                    && let Some(outcome) = try_chain_decode_lease(
+                                        &mut state,
+                                        &runtime,
+                                        &bp,
+                                        &active_rows,
+                                        &bufs,
+                                        exec_ctx,
+                                    )?
+                                {
+                                    return Ok(outcome);
+                                }
+                                return Ok(ComputeOutcome::FilterStep {
+                                    state,
+                                    order,
+                                    next_step: cur_step + 1,
+                                    active_rows,
+                                    bufs,
+                                    kv_filter_bitmap: None,
+                                });
+                            }
+                        }
+                        let row_range = state.lease.row_range.clone();
+                        let span_guard = state.span_guard.take();
+                        let result_cache = state.pending_result_cache.take();
+                        drop(bufs);
+                        drop(state);
+                        return Ok(ComputeOutcome::Pruned {
+                            row_range,
+                            span_guard,
+                            kv_empty_filter: None,
+                            result_cache,
+                        });
+                    }
+                }
                 ComputeOutcome::DictValues {
                     state,
                     order,
@@ -428,14 +388,58 @@ impl ComputeWork {
                     {
                         state.note_satisfied_dyn_gen(c_idx, *dg);
                     }
-                    let kv_filter_bitmap = kv_store_meta.map(|meta| (meta, active_rows.clone()));
-                    ComputeOutcome::FilterStep {
-                        state,
-                        order,
-                        next_step: step + 1,
-                        active_rows,
-                        bufs,
-                        kv_filter_bitmap,
+                    let mut cur_step = step;
+                    let mut loop_survived = true;
+                    if kv_store_meta.is_none() {
+                        loop_survived = run_sync_filter_loop(
+                            &mut state,
+                            &runtime,
+                            &bp,
+                            &order,
+                            &mut cur_step,
+                            &mut active_rows,
+                            &bufs,
+                            exec_ctx,
+                        )?;
+                    }
+                    if loop_survived {
+                        if cur_step + 1 >= order.len()
+                            && kv_store_meta.is_none()
+                            && !bp.is_aggregate()
+                            && !bp.has_unnest()
+                            && let Some(outcome) = try_chain_decode_lease(
+                                &mut state,
+                                &runtime,
+                                &bp,
+                                &active_rows,
+                                &bufs,
+                                exec_ctx,
+                            )?
+                        {
+                            return Ok(outcome);
+                        }
+                        let kv_filter_bitmap =
+                            kv_store_meta.map(|meta| (meta, active_rows.clone()));
+                        ComputeOutcome::FilterStep {
+                            state,
+                            order,
+                            next_step: cur_step + 1,
+                            active_rows,
+                            bufs,
+                            kv_filter_bitmap,
+                        }
+                    } else {
+                        let row_range = state.lease.row_range.clone();
+                        let span_guard = state.span_guard.take();
+                        let result_cache = state.pending_result_cache.take();
+                        drop(bufs);
+                        drop(state);
+                        ComputeOutcome::Pruned {
+                            row_range,
+                            span_guard,
+                            kv_empty_filter: kv_store_meta,
+                            result_cache,
+                        }
                     }
                 } else {
                     let row_range = state.lease.row_range.clone();
@@ -862,9 +866,10 @@ fn execute_single_filter_step(
             is_struct_root,
             exec_ctx,
         )?;
-        let num_filter_cols = u64::try_from(eval_cols.len().max(1)).unwrap_or(1);
+        let decoded_bytes: u64 = eval_cols.iter().map(|(_, a)| a.nbytes() as u64).sum();
+        let cost_ns = (decoded_bytes / 64).max(250);
         if matches!(full_eval_mask, Mask::AllTrue(_)) {
-            runtime.record_conjunct_ewma(c_idx, num_filter_cols.saturating_mul(1_000), 1_000_000);
+            runtime.record_conjunct_ewma(c_idx, cost_ns, 1_000_000);
             return Ok(true);
         }
         if matches!(full_eval_mask, Mask::AllFalse(_))
@@ -873,7 +878,7 @@ fn execute_single_filter_step(
                 Some(ConjunctSatisfaction::Partial(_))
             )
         {
-            runtime.record_conjunct_ewma(c_idx, num_filter_cols.saturating_mul(1_000), 0);
+            runtime.record_conjunct_ewma(c_idx, cost_ns, 0);
             return Ok(false);
         }
         let active_mask = active_rows
@@ -894,7 +899,7 @@ fn execute_single_filter_step(
         let sel_ppm = (surv * 1_000_000)
             .checked_div(active_len)
             .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
-        runtime.record_conjunct_ewma(c_idx, num_filter_cols.saturating_mul(1_000), sel_ppm);
+        runtime.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
 
         if surv == 0 {
             return Ok(false);
@@ -1024,11 +1029,12 @@ fn execute_single_filter_step(
         exec_ctx,
     )?;
     let surv_eval_count = eval_mask.true_count();
-    let num_filter_cols = u64::try_from(eval_cols.len().max(1)).unwrap_or(1);
+    let decoded_bytes: u64 = eval_cols.iter().map(|(_, a)| a.nbytes() as u64).sum();
+    let cost_ns = (decoded_bytes / 64).max(250);
     let sel_ppm = (surv_eval_count * 1_000_000)
         .checked_div(eval_len)
         .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
-    runtime.record_conjunct_ewma(c_idx, num_filter_cols.saturating_mul(1_000), sel_ppm);
+    runtime.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
 
     if !is_partial {
         if surv_eval_count == 0 {
@@ -1139,4 +1145,222 @@ fn execute_single_filter_step(
         );
         Ok(true)
     }
+}
+
+fn peel_indexed(plan: &Arc<Plan>) -> Arc<Plan> {
+    let mut cur = plan;
+    while let Plan::Indexed { data, .. } = cur.as_ref() {
+        cur = data;
+    }
+    Arc::clone(cur)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn run_sync_filter_loop(
+    state: &mut LeaseState,
+    runtime: &LeaseRuntime,
+    bp: &Blueprint,
+    order: &[usize],
+    cur_step: &mut usize,
+    active_rows: &mut RowSet,
+    bufs: &ReadBuffers,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
+    let plan_arc = Arc::clone(&state.lease.plan);
+    let Some(fields) = plan_arc.as_struct_fields() else {
+        return Ok(true);
+    };
+    let root_dtype = plan_dtype(&state.lease.plan).cloned();
+    let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
+    let morsel_rows = plan_arc.row_count();
+
+    while *cur_step + 1 < order.len() {
+        let next_step = *cur_step + 1;
+        let next_c = order[next_step];
+        if state
+            .satisfaction
+            .get(next_c)
+            .is_some_and(ConjunctSatisfaction::is_all)
+        {
+            *cur_step = next_step;
+            continue;
+        }
+        if runtime
+            .conjunct_dyn_gens
+            .as_ref()
+            .and_then(|g| g.get(next_c))
+            .and_then(Option::as_ref)
+            .is_some()
+        {
+            break;
+        }
+        let next_conjunct = &bp.conjuncts[next_c];
+        let f_masks = next_conjunct.filter_cols.to_field_masks(fields.dtype());
+        let sf_opt = fields.dtype().as_struct_fields_opt();
+        let Ok(resolved_raw) = fields.fields(&f_masks) else {
+            break;
+        };
+        let next_filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)> = resolved_raw
+            .into_iter()
+            .map(|(idx, p)| {
+                let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
+                    Some(name) => FieldMaskOps::step(&f_masks, &Field::Name(name.clone())),
+                    None => vec![FieldMask::All],
+                };
+                (FieldId(idx), peel_indexed(&p), child_masks)
+            })
+            .collect();
+        if !next_filter_fields.iter().all(|(_, p, _)| match p.as_ref() {
+            Plan::Leaf(_) => true,
+            Plan::Dict { codes, values, .. } => {
+                matches!(codes.as_ref(), Plan::Leaf(_)) && matches!(values.as_ref(), Plan::Leaf(_))
+            }
+            _ => false,
+        }) {
+            break;
+        }
+        let next_eval_rows = state.satisfaction.get(next_c).map_or_else(
+            || active_rows.clone(),
+            |s| s.unsatisfied_rows(active_rows),
+        );
+        if next_eval_rows.is_empty() {
+            if let Some(slot) = state.satisfaction.get_mut(next_c) {
+                *slot = ConjunctSatisfaction::All;
+            }
+            *cur_step = next_step;
+            continue;
+        }
+        let next_is_partial = next_eval_rows.len() < active_rows.len();
+        let next_use_full_span = should_use_full_span(
+            state,
+            bp,
+            next_conjunct,
+            true,
+            None,
+            &next_filter_fields,
+            active_rows,
+            morsel_rows,
+        );
+        let full_rows = next_use_full_span.then(|| RowSet::from_range(0..morsel_rows));
+        let mut next_col_needs_full = Vec::with_capacity(next_filter_fields.len());
+        let mut reqs = Vec::new();
+        let mut collect_ok = true;
+        for (id, child, child_masks) in &next_filter_fields {
+            let slot = bp.slot_for_field_id(*id);
+            if let Some(full_rs) = &full_rows {
+                next_col_needs_full.push(true);
+                if state.col_cache.get_full(slot, morsel_rows).is_none()
+                    && state
+                        .collect_reads_at_plan_path(
+                            bp,
+                            child,
+                            full_rs,
+                            child_masks,
+                            &PlanPath::root_field(id.0),
+                            None,
+                            &mut reqs,
+                        )
+                        .is_err()
+                {
+                    collect_ok = false;
+                    break;
+                }
+                continue;
+            }
+            let is_full_child = child_masks.iter().any(FieldMask::matches_all);
+            let in_decode = match root_dtype.as_ref() {
+                Some(dt) => decode_cols.contains_in_dtype(*id, dt),
+                None => decode_cols.contains(*id),
+            };
+            let read_full = !next_is_partial || (is_full_child && in_decode);
+            next_col_needs_full.push(read_full);
+            let target_rows = if read_full {
+                active_rows
+            } else {
+                &next_eval_rows
+            };
+            if !state.col_cache.has(slot, target_rows)
+                && (!next_is_partial || !state.col_cache.has(slot, active_rows))
+                && state
+                    .collect_reads_at_plan_path(
+                        bp,
+                        child,
+                        target_rows,
+                        child_masks,
+                        &PlanPath::root_field(id.0),
+                        None,
+                        &mut reqs,
+                    )
+                    .is_err()
+            {
+                collect_ok = false;
+                break;
+            }
+        }
+        if !collect_ok || reqs.iter().any(|r| !bufs.satisfies_request(r)) {
+            break;
+        }
+        let survived = execute_single_filter_step(
+            state,
+            runtime,
+            bp,
+            decode_cols,
+            order,
+            next_step,
+            active_rows,
+            &next_eval_rows,
+            next_is_partial,
+            true,
+            root_dtype.as_ref(),
+            None,
+            next_filter_fields,
+            next_col_needs_full,
+            next_use_full_span,
+            bufs,
+            exec_ctx,
+        )?;
+        *cur_step = next_step;
+        if !survived {
+            return Ok(false);
+        }
+        if let Some(slot) = state.satisfaction.get_mut(next_c) {
+            *slot = ConjunctSatisfaction::All;
+        }
+    }
+    Ok(true)
+}
+
+fn try_chain_decode_lease(
+    state: &mut LeaseState,
+    runtime: &LeaseRuntime,
+    bp: &Blueprint,
+    active_rows: &RowSet,
+    bufs: &ReadBuffers,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ComputeOutcome>> {
+    let mut decode_reqs = Vec::new();
+    let decode_ready = state
+        .collect_reads_masked(
+            bp,
+            &state.lease.plan,
+            active_rows,
+            &bp.decode_cols,
+            &mut decode_reqs,
+        )
+        .is_ok()
+        && decode_reqs.iter().all(|r| bufs.satisfies_request(r));
+    if !decode_ready {
+        return Ok(None);
+    }
+    state.active_rows = active_rows.clone();
+    let decoded = execute_decode_lease(state, runtime, bufs, exec_ctx)?;
+    let row_range = state.lease.row_range.clone();
+    let span_guard = state.span_guard.take();
+    let result_cache = state.pending_result_cache.take();
+    Ok(Some(ComputeOutcome::Decoded {
+        row_range,
+        span_guard,
+        output: decoded,
+        result_cache,
+    }))
 }
