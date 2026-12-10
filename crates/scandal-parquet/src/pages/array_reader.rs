@@ -453,23 +453,14 @@ pub(crate) struct SingleColumnRowGroup<'a> {
     last_needed_row: u64,
     shared_dict_page: Option<Arc<OnceLock<Page>>>,
     fast_dict_ok: Option<Arc<AtomicBool>>,
-    synthetic_meta: ParquetMetaData,
+    synthetic_meta: &'a ParquetMetaData,
 }
 
 impl<'a> SingleColumnRowGroup<'a> {
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn try_new(
-        reader: Arc<SparseChunkReader>,
-        col_meta: &'a ColumnChunkMetaData,
+    pub(crate) fn build_synthetic_meta(
         descr: &ColumnDescPtr,
-        file_len: u64,
         rg_rows: u64,
-        sound_locs: Option<&'a [PageLocation]>,
-        start_page_idx: usize,
-        last_needed_row: u64,
-        shared_dict_page: Option<Arc<OnceLock<Page>>>,
-        fast_dict_ok: Option<Arc<AtomicBool>>,
-    ) -> VortexResult<Self> {
+    ) -> VortexResult<ParquetMetaData> {
         let root = SchemaType::group_type_builder("schema")
             .with_fields(vec![descr.self_type_ptr()])
             .build()
@@ -483,7 +474,23 @@ impl<'a> SingleColumnRowGroup<'a> {
             schema_descr,
             None,
         );
-        Ok(Self {
+        Ok(ParquetMetaData::new(file_meta, Vec::new()))
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        reader: Arc<SparseChunkReader>,
+        col_meta: &'a ColumnChunkMetaData,
+        file_len: u64,
+        rg_rows: u64,
+        sound_locs: Option<&'a [PageLocation]>,
+        start_page_idx: usize,
+        last_needed_row: u64,
+        shared_dict_page: Option<Arc<OnceLock<Page>>>,
+        fast_dict_ok: Option<Arc<AtomicBool>>,
+        synthetic_meta: &'a ParquetMetaData,
+    ) -> Self {
+        Self {
             reader,
             col_meta,
             file_len,
@@ -493,8 +500,8 @@ impl<'a> SingleColumnRowGroup<'a> {
             last_needed_row,
             shared_dict_page,
             fast_dict_ok,
-            synthetic_meta: ParquetMetaData::new(file_meta, Vec::new()),
-        })
+            synthetic_meta,
+        }
     }
 }
 
@@ -844,6 +851,7 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
     eager_dict: bool,
     shared_dict_page: Option<Arc<OnceLock<Page>>>,
     fast_dict_ok: Option<Arc<AtomicBool>>,
+    synthetic_meta: Option<&ParquetMetaData>,
 ) -> VortexResult<Option<ArrayRef>> {
     if descr.max_rep_level() != 0 || descr.max_def_level() > 1 {
         return Ok(None);
@@ -889,10 +897,17 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
 
     let reader = Arc::new(SparseChunkReader::from_slices(file_len, slices)?);
 
-    let single_rg = SingleColumnRowGroup::try_new(
+    let owned_meta;
+    let meta = match synthetic_meta {
+        Some(m) => m,
+        None => {
+            owned_meta = SingleColumnRowGroup::build_synthetic_meta(descr, rg_rows)?;
+            &owned_meta
+        }
+    };
+    let single_rg = SingleColumnRowGroup::new(
         reader,
         col_meta,
-        descr,
         file_len,
         rg_rows,
         sound_locs,
@@ -900,7 +915,8 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
         last_needed_row,
         shared_dict_page,
         fast_dict_ok,
-    )?;
+        meta,
+    );
 
     let arrow_arr = drive_array_reader_over_runs(
         &single_rg,

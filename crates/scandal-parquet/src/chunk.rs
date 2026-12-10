@@ -149,6 +149,7 @@ pub struct ParquetColumnChunk {
     shared_dict_page: Arc<OnceLock<Page>>,
     fast_dict_ok: Arc<AtomicBool>,
     eager_dict: bool,
+    synthetic_meta: OnceLock<ParquetMetaData>,
 }
 
 impl ParquetColumnChunk {
@@ -182,6 +183,7 @@ impl ParquetColumnChunk {
             shared_dict_page: Arc::new(OnceLock::new()),
             fast_dict_ok: Arc::new(AtomicBool::new(false)),
             eager_dict: false,
+            synthetic_meta: OnceLock::new(),
         }
     }
 
@@ -280,6 +282,15 @@ impl LeafNode for ParquetColumnChunk {
     ) -> VortexResult<ArrayRef> {
         let needed = self.planned_ranges(rows)?;
         let slices = slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs)?;
+        let synthetic_meta = if let Some(m) = self.synthetic_meta.get() {
+            m
+        } else {
+            let m = crate::pages::array_reader::SingleColumnRowGroup::build_synthetic_meta(
+                &self.col_descr,
+                self.rg_rows,
+            )?;
+            self.synthetic_meta.get_or_init(|| m)
+        };
         if let Some(arr) = crate::pages::array_reader::try_decode_flat_column_via_array_reader(
             &self.col_meta,
             &self.col_descr,
@@ -293,6 +304,7 @@ impl LeafNode for ParquetColumnChunk {
             self.eager_dict,
             Some(Arc::clone(&self.shared_dict_page)),
             Some(Arc::clone(&self.fast_dict_ok)),
+            Some(synthetic_meta),
         )? {
             return Ok(arr);
         }

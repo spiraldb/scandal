@@ -174,6 +174,7 @@ impl ParquetPageDecoder {
             false,
             None,
             None,
+            None,
         )? {
             return Ok(arr);
         }
@@ -219,6 +220,7 @@ impl ParquetPageDecoder {
             rows,
             slices,
             eager_dict,
+            None,
             None,
             None,
         )? {

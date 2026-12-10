@@ -115,6 +115,7 @@ impl SkippedPageDecoder {
             eager_dict,
             None,
             None,
+            None,
         )? {
             return Ok(arr);
         }
