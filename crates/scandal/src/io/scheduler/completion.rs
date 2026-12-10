@@ -26,6 +26,7 @@ impl IoScheduler {
     pub fn complete(&self, id: PhysicalReadId, result: SharedVortexResult<ReadResult>) {
         let object_id = id.object();
         let read_seq = id.read_seq();
+        let sub_idx = (read_seq as usize) & (super::NUM_SUB_SHARDS - 1);
 
         let Some(shard) = self.shard(object_id) else {
             return;
@@ -47,12 +48,13 @@ impl IoScheduler {
         let mut become_formable = false;
 
         {
-            let mut demand = shard.demand.lock();
+            let mut demand = shard.sub_shards[sub_idx].demand.lock();
             let Some(group) = demand.in_flight.remove(&read_seq) else {
                 return;
             };
 
             demand.in_flight_count = demand.in_flight_count.saturating_sub(1);
+            shard.in_flight_count.fetch_sub(1, Ordering::AcqRel);
             self.in_flight_reads.0.fetch_sub(1, Ordering::AcqRel);
             self.in_flight_bytes
                 .0
@@ -300,7 +302,7 @@ impl IoScheduler {
         }
 
         if become_formable {
-            self.enqueue_formable(&shard);
+            self.enqueue_formable(&shard, sub_idx);
             let _ = self.driver_queue.notify_all();
         } else if self.formable_len.0.load(Ordering::Acquire) > 0 {
             let _ = self.driver_queue.notify_all();
@@ -324,16 +326,18 @@ impl IoScheduler {
         let (mut freed, mut freed_slabs) = current_demand.evict_held_host_bytes(target_bytes);
         if freed < target_bytes {
             let shards = self.shards.load();
-            for shard in shards.iter().flatten() {
+            'outer: for shard in shards.iter().flatten() {
                 if shard.id == current_id {
                     continue;
                 }
-                if let Some(mut sibling) = shard.demand.try_lock() {
-                    let (f, fs) = sibling.evict_held_host_bytes(target_bytes - freed);
-                    freed = freed.saturating_add(f);
-                    freed_slabs = freed_slabs.saturating_add(fs);
-                    if freed >= target_bytes {
-                        break;
+                for sub in &shard.sub_shards {
+                    if let Some(mut sibling) = sub.demand.try_lock() {
+                        let (f, fs) = sibling.evict_held_host_bytes(target_bytes - freed);
+                        freed = freed.saturating_add(f);
+                        freed_slabs = freed_slabs.saturating_add(fs);
+                        if freed >= target_bytes {
+                            break 'outer;
+                        }
                     }
                 }
             }
@@ -359,7 +363,8 @@ impl IoScheduler {
                 let Some(shard) = self.shard(obj_id) else {
                     continue;
                 };
-                let mut demand = shard.demand.lock();
+                for sub in &shard.sub_shards {
+                    let mut demand = sub.demand.lock();
                 let keys: Vec<DemandKey> = demand.entries.keys().copied().collect();
                 let mut dropped_held_bytes = 0usize;
                 for key in keys {
@@ -389,6 +394,7 @@ impl IoScheduler {
                         .0
                         .fetch_sub(dropped_slab_bytes, Ordering::Relaxed);
                     released_held = true;
+                }
                 }
             }
         }

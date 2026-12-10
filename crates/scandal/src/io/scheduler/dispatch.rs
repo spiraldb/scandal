@@ -62,12 +62,12 @@ impl IoScheduler {
         // For session-scoped drains (`take_reads_for_session`), snapshot the formable shards
         // instead of popping them so a sibling worker's concurrent drain never observes a
         // transient `formable_len == 0` while its own seeds remain queued on the same shard.
-        let mut scoped_shards: SmallVec<[Arc<super::ObjectShard>; 8]> = if session_filter.is_some()
-        {
-            self.snapshot_formable()
-        } else {
-            SmallVec::new()
-        };
+        let mut scoped_shards: SmallVec<[(Arc<super::ObjectShard>, usize); 8]> =
+            if session_filter.is_some() {
+                self.snapshot_formable()
+            } else {
+                SmallVec::new()
+            };
         let mut scoped_idx = 0usize;
         let mut spins_remaining = if session_filter.is_some() {
             scoped_shards.len()
@@ -82,11 +82,14 @@ impl IoScheduler {
                 break;
             }
 
-            let shard = if session_filter.is_some() {
+            let (shard, sub_idx) = if session_filter.is_some() {
                 if scoped_idx >= scoped_shards.len() {
                     break;
                 }
-                let s = Arc::clone(&scoped_shards[scoped_idx]);
+                let s = (
+                    Arc::clone(&scoped_shards[scoped_idx].0),
+                    scoped_shards[scoped_idx].1,
+                );
                 scoped_idx += 1;
                 s
             } else {
@@ -99,9 +102,9 @@ impl IoScheduler {
 
             let mut requeue = false;
             {
-                let mut demand = shard.demand.lock();
+                let mut demand = shard.sub_shards[sub_idx].demand.lock();
                 while out.len() - start_len < max
-                    && demand.in_flight_count < shard.spec.concurrency
+                    && shard.in_flight_count.load(Ordering::Acquire) < shard.spec.concurrency
                     && self.in_flight_reads.0.load(Ordering::Acquire) < self.limits.concurrency
                 {
                     let Some((prio, seed_idx, seq, seed_key)) = (match session_filter {
@@ -391,13 +394,15 @@ impl IoScheduler {
                         }
                     }
 
-                    let read_seq = demand.next_read_seq;
+                    let sub_seq = demand.next_read_seq;
                     demand.next_read_seq = demand.next_read_seq.wrapping_add(1);
+                    let read_seq = (sub_seq << 4) | (sub_idx as u32 & 0xF);
                     let phys_id = PhysicalReadId::pack(shard.id, read_seq);
 
                     demand.commit_coalesced_members(&members, phys_id);
 
                     demand.in_flight_count += 1;
+                    shard.in_flight_count.fetch_add(1, Ordering::AcqRel);
                     demand.in_flight.insert(
                         read_seq,
                         InFlightGroup {
@@ -426,15 +431,17 @@ impl IoScheduler {
 
                 if session_filter.is_some() {
                     if !demand.has_seeds() {
-                        self.remove_formable_if_present(&shard);
+                        self.remove_formable_if_present(&shard, sub_idx);
                     }
-                } else if demand.has_seeds() && demand.in_flight_count < shard.spec.concurrency {
+                } else if demand.has_seeds()
+                    && shard.in_flight_count.load(Ordering::Acquire) < shard.spec.concurrency
+                {
                     requeue = true;
                 }
             }
 
             if session_filter.is_none() && requeue {
-                self.enqueue_formable(&shard);
+                self.enqueue_formable(&shard, sub_idx);
             }
         }
 
