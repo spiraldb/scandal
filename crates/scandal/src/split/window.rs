@@ -279,6 +279,9 @@ impl WindowedPlan {
         let win_len = clamped.end - clamped.start;
 
         match plan.as_ref() {
+            Plan::Empty { dtype } => Arc::new(Plan::Empty {
+                dtype: dtype.clone(),
+            }),
             Plan::Struct { fields, .. } => Arc::new(Plan::Struct {
                 row_count: win_len,
                 fields: Arc::new(WindowedFieldTable::new(Arc::clone(fields), clamped)),
@@ -433,9 +436,10 @@ impl WindowedPlan {
     #[must_use]
     pub fn dtype(plan: &Plan) -> DType {
         match plan {
-            Plan::Concat { dtype, .. } | Plan::Dict { dtype, .. } | Plan::List { dtype, .. } => {
-                dtype.clone()
-            }
+            Plan::Concat { dtype, .. }
+            | Plan::Dict { dtype, .. }
+            | Plan::List { dtype, .. }
+            | Plan::Empty { dtype } => dtype.clone(),
             Plan::Sequence(seq) => seq.dtype().clone(),
             Plan::Struct { fields, .. } => fields.dtype().clone(),
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::dtype(data),
@@ -481,6 +485,7 @@ impl WindowedPlan {
             }
             Plan::List { offsets, .. } => Self::seek_granularity(offsets),
             Plan::Lazy(_) | Plan::Nested(_) => SeekGranularity::RowGroup,
+            Plan::Empty { .. } => SeekGranularity::Row,
         }
     }
 
@@ -499,6 +504,7 @@ impl WindowedPlan {
 
     fn visit_objects(plan: &Plan, found: &mut Option<ObjectId>) -> bool {
         match plan {
+            Plan::Empty { .. } => true,
             Plan::Leaf(leaf) => {
                 let n = leaf.row_count();
                 if n == 0 {

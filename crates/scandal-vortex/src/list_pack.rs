@@ -771,6 +771,7 @@ fn collect_subplan_leaf_reads(
         return Ok(());
     }
     match plan {
+        Plan::Empty { .. } => Ok(()),
         Plan::Leaf(leaf) => {
             leaf.reads(&clipped, out);
             Ok(())
@@ -905,6 +906,7 @@ fn collect_subplan_leaf_reads(
 
 fn is_single_segment_subplan(plan: &Plan, rows: &RowSet, masks: &[FieldMask]) -> bool {
     match plan {
+        Plan::Empty { .. } => true,
         Plan::Leaf(leaf) => {
             let mut probe = Vec::new();
             leaf.reads(rows, &mut probe);
@@ -982,6 +984,7 @@ fn execute_subplan_with_bufs<'a>(
         }
 
         match plan {
+            Plan::Empty { dtype } => Canonical::try_empty(dtype).map(IntoArray::into_array),
             Plan::Leaf(leaf) => {
                 let mut reqs = Vec::new();
                 leaf.reads(&clipped, &mut reqs);

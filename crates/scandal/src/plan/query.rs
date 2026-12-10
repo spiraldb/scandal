@@ -56,6 +56,9 @@ pub struct ScanQuery {
     /// [`Self::narrow_list_elements_for_layout`] still attaches element zone evidence on
     /// `ListLayout::elements`.
     unnest_element_filter: Option<(FieldPath, BoundExpression)>,
+    /// `true` when an enclosing node (`Plan::Deleted`, `Plan::List::elements`, etc.) requires
+    /// uncompacted row coordinates so downstream lowerers must not drop/compact rows.
+    disallow_compaction: bool,
 }
 
 fn extract_unnest_element_filter(
@@ -89,6 +92,7 @@ impl ScanQuery {
             field_masks,
             has_opaque_filters: false,
             unnest_element_filter,
+            disallow_compaction: false,
         }
     }
 
@@ -101,6 +105,7 @@ impl ScanQuery {
             field_masks,
             has_opaque_filters: false,
             unnest_element_filter: None,
+            disallow_compaction: false,
         }
     }
 
@@ -123,6 +128,7 @@ impl ScanQuery {
             field_masks,
             has_opaque_filters: false,
             unnest_element_filter,
+            disallow_compaction: false,
         }
     }
 
@@ -152,6 +158,22 @@ impl ScanQuery {
     #[must_use]
     pub const fn with_has_opaque_filters(mut self, has_opaque_filters: bool) -> Self {
         self.has_opaque_filters = has_opaque_filters;
+        self
+    }
+
+    /// Returns `true` when downstream lowerers/adapters may compact or drop rows (e.g. via
+    /// pushed-down filters). Automatically `false` under `Plan::Deleted` or inside `Plan::List`
+    /// elements where uncompacted row coordinates must be preserved.
+    #[inline]
+    #[must_use]
+    pub const fn compaction_allowed(&self) -> bool {
+        !self.disallow_compaction
+    }
+
+    /// Sets whether downstream lowerers/adapters may compact rows.
+    #[must_use]
+    pub const fn with_compaction_allowed(mut self, allowed: bool) -> Self {
+        self.disallow_compaction = !allowed;
         self
     }
 
@@ -260,6 +282,7 @@ impl ScanQuery {
             field_masks,
             has_opaque_filters,
             unnest_element_filter,
+            disallow_compaction: self.disallow_compaction,
         }
     }
 
@@ -349,6 +372,7 @@ impl ScanQuery {
             field_masks,
             has_opaque_filters,
             unnest_element_filter: None,
+            disallow_compaction: true,
         }
     }
 }

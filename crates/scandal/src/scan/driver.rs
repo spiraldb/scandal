@@ -169,6 +169,8 @@ pub struct ScanOptions {
     pub late_mat_gate: LateMatCostGate,
     /// Optional shared sans-IO KV cache (`None` default, zero overhead when disabled).
     pub kv_cache: Option<Arc<ScanKvCache>>,
+    /// Optional format-agnostic scan-global [`crate::io::MetadataCache`].
+    pub metadata_cache: Option<Arc<crate::io::MetadataCache>>,
 }
 
 impl PartialEq for ScanOptions {
@@ -178,6 +180,11 @@ impl PartialEq for ScanOptions {
             && self.row_idx_offset == other.row_idx_offset
             && self.late_mat_gate == other.late_mat_gate
             && match (&self.kv_cache, &other.kv_cache) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+            && match (&self.metadata_cache, &other.metadata_cache) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 _ => false,
@@ -203,6 +210,7 @@ impl ScanOptions {
             row_idx_offset: 0,
             late_mat_gate: LateMatCostGate::new(),
             kv_cache: None,
+            metadata_cache: None,
         }
     }
 
@@ -235,6 +243,13 @@ impl ScanOptions {
     #[must_use]
     pub const fn with_late_mat_gate(mut self, gate: LateMatCostGate) -> Self {
         self.late_mat_gate = gate;
+        self
+    }
+
+    /// Attaches a format-agnostic scan-global [`crate::io::MetadataCache`].
+    #[must_use]
+    pub fn with_metadata_cache(mut self, cache: Arc<crate::io::MetadataCache>) -> Self {
+        self.metadata_cache = Some(cache);
         self
     }
 
@@ -707,6 +722,7 @@ impl Scan {
             row_idx_offset: self.row_idx_offset,
             late_mat_gate: self.late_mat_gate,
             kv_cache: self.kv_cache.clone(),
+            metadata_cache: Some(Arc::clone(self.scheduler.metadata_cache())),
         }
     }
 

@@ -518,6 +518,11 @@ impl Splitter {
 
                 let plan_ref = Arc::clone(&seg.plan);
                 match plan_ref.as_ref() {
+                    Plan::Empty { .. } => {
+                        changed = true;
+                        stats.segments_pruned += 1;
+                        continue;
+                    }
                     Plan::Lazy(lazy) => {
                         if lazy
                             .summarize(&AggRequest::row_count())
@@ -529,6 +534,17 @@ impl Splitter {
                             stats.pruned_rows =
                                 stats.pruned_rows.saturating_add(seg.estimated_rows);
                             continue;
+                        }
+                        if let Some(bp) = blueprint {
+                            let lazy_query =
+                                crate::plan::ScanQuery::from_blueprint(bp, lazy.dtype());
+                            if lazy.prune(&lazy_query) == crate::plan::PruneDecision::Prune {
+                                changed = true;
+                                stats.segments_pruned += 1;
+                                stats.pruned_rows =
+                                    stats.pruned_rows.saturating_add(seg.estimated_rows);
+                                continue;
+                            }
                         }
                         if can_stop_lazy && seg.pending_deletes.is_none() {
                             next.push(FrontierSlot::Ready(seg));

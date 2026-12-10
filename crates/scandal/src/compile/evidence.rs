@@ -496,8 +496,26 @@ impl EvidenceEvaluator {
                 FxHashMap::default();
             let mut row_counts_cache: Option<ArrayRef> = None;
 
-            for (idx, (key, agg, stat_dt)) in requests.into_iter().enumerate() {
-                let mut col_opt = evidence.bind_zone_stat(&key.0, &agg, &stat_dt, io).await?;
+            let stat_reqs: Vec<crate::plan::ZoneStatRequest<'_>> = requests
+                .iter()
+                .map(|(key, agg, stat_dt)| crate::plan::ZoneStatRequest {
+                    input: &key.0,
+                    agg,
+                    stat_dtype: stat_dt,
+                })
+                .collect();
+            let mut batched = if stat_reqs.is_empty() {
+                Vec::new()
+            } else {
+                evidence.bind_zone_stats(&stat_reqs, io).await?
+            };
+            if batched.len() < requests.len() {
+                batched.resize(requests.len(), None);
+            }
+
+            for (idx, ((key, agg, stat_dt), mut col_opt)) in
+                requests.into_iter().zip(batched).enumerate()
+            {
                 if col_opt.is_none() {
                     col_opt = Self::synthesize_derived_bool_stat(
                         evidence,

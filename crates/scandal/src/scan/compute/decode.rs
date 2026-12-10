@@ -109,6 +109,7 @@ pub(crate) fn decode_plan_at_plan_path(
 ) -> VortexResult<ArrayRef> {
     let is_root = cur_path.is_some_and(FieldPath::is_root);
     match plan {
+        Plan::Empty { dtype } => Ok(vortex_array::Canonical::empty(dtype).into_array()),
         Plan::Leaf(leaf) => {
             let mut cx = EvalCx::new(&runtime.canonical_slots, &mut state.col_cache);
             leaf.decode(rows, bufs, &mut cx)

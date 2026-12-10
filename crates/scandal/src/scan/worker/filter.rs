@@ -154,7 +154,7 @@ impl Worker {
             let col_span = 0..col_data.row_count();
             if col_ev.zone_stat_cost() == EvidenceCost::InMemory
                 && let Some(sync_res) = self.try_eval_evidence_sync(
-                    col_ev.as_ref(),
+                    col_ev,
                     col_data,
                     &bounds,
                     col_span,
@@ -373,7 +373,7 @@ impl Worker {
                         let col_span = 0..col_data.row_count();
                         if col_ev.zone_stat_cost() == EvidenceCost::InMemory
                             && let Some(sync_res) = self.try_eval_evidence_sync(
-                                col_ev.as_ref(),
+                                col_ev,
                                 col_data,
                                 &bounds,
                                 col_span.clone(),
@@ -1034,7 +1034,7 @@ impl Worker {
                         .flatten()
                         .is_some_and(|v| Self::contains_nested_plan_masked(&v, &[FieldMask::All]))
             }
-            Plan::Lazy(_) => false,
+            Plan::Lazy(_) | Plan::Empty { .. } => false,
         }
     }
 
@@ -1044,7 +1044,7 @@ impl Worker {
         }
         match plan {
             Plan::Nested(_) | Plan::List { .. } => true,
-            Plan::Leaf(_) | Plan::Sequence(_) | Plan::Lazy(_) => false,
+            Plan::Leaf(_) | Plan::Sequence(_) | Plan::Lazy(_) | Plan::Empty { .. } => false,
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 Self::contains_nested_or_list_plan_masked(data, masks)
             }

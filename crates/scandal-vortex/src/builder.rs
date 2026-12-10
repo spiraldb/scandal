@@ -707,7 +707,9 @@ fn root_plan_dtype(plan: &Plan) -> Option<&DType> {
         Plan::Nested(nested) => Some(nested.dtype()),
         Plan::Lazy(lazy) => Some(lazy.dtype()),
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => root_plan_dtype(data),
-        Plan::Concat { dtype, .. } | Plan::List { dtype, .. } => Some(dtype),
+        Plan::Concat { dtype, .. } | Plan::List { dtype, .. } | Plan::Empty { dtype } => {
+            Some(dtype)
+        }
         Plan::Sequence(seq) => Some(seq.dtype()),
         Plan::Dict { values, .. } => root_plan_dtype(values),
     }

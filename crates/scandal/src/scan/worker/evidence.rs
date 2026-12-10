@@ -226,6 +226,11 @@ impl Worker {
         }
 
         match scout.plan.as_ref() {
+            Plan::Empty { .. } => {
+                self.output.mark_pruned(scout.row_range);
+                self.frontier.finish_scout();
+                Ok(())
+            }
             Plan::Concat { children, .. } => {
                 if children.len() > 1 {
                     let run = if self.output.order_buffer().is_none()
@@ -370,7 +375,7 @@ impl Worker {
 
                 if evidence.zone_stat_cost() == EvidenceCost::InMemory
                     && let Some(sync_res) = self.try_eval_evidence_sync(
-                        evidence.as_ref(),
+                        evidence,
                         data,
                         &bounds,
                         0..total_rows,
@@ -514,7 +519,9 @@ impl Worker {
                     return Ok(());
                 }
                 let query = self.lazy_scan_query(lazy.dtype(), &satisfaction, false);
-                if query.is_empty() {
+                if query.is_empty()
+                    || lazy.prune(&query) == crate::plan::PruneDecision::Prune
+                {
                     self.output.mark_pruned(scout.row_range);
                     self.frontier.finish_scout();
                     return Ok(());
@@ -730,17 +737,17 @@ impl Worker {
                 let mut cx = Context::from_waker(waker);
 
                 let reqs = self.blueprint.aggregates().to_vec();
-                let mut per_agg_partials: Vec<Option<Vec<Option<Scalar>>>> =
-                    Vec::with_capacity(reqs.len());
-                for req in &reqs {
-                    let mut fut = evidence.eval_aggregate(req, &live_mask, &mut io_cx);
-                    let partials = match fut.as_mut().poll(&mut cx) {
-                        Poll::Ready(Ok(s)) if s.len() == nzones => Some(s),
+                let per_agg_partials: Vec<Option<Vec<Option<Scalar>>>> = {
+                    let mut fut = evidence.eval_aggregates(&reqs, &live_mask, &mut io_cx);
+                    match fut.as_mut().poll(&mut cx) {
+                        Poll::Ready(Ok(batches)) if batches.len() == reqs.len() => batches
+                            .into_iter()
+                            .map(|s| (s.len() == nzones).then_some(s))
+                            .collect(),
                         Poll::Ready(Err(e)) => return Err(e),
-                        _ => None,
-                    };
-                    per_agg_partials.push(partials);
-                }
+                        _ => vec![None; reqs.len()],
+                    }
+                };
 
                 let mut fallback_rows = RowSet::empty();
                 for z in 0..nzones {
@@ -837,45 +844,28 @@ impl Worker {
                     Count.bind(NumericalAggregateOpts::default()),
                 );
 
-                let min_vals = match evidence
-                    .eval_aggregate(&min_req, &live_mask, &mut io_cx)
-                    .as_mut()
-                    .poll(&mut cx)
-                {
-                    Poll::Ready(Ok(s)) if s.len() == nzones => Some(s),
-                    Poll::Ready(Err(e)) => return Err(e),
-                    _ => None,
-                };
-                let max_vals = match evidence
-                    .eval_aggregate(&max_req, &live_mask, &mut io_cx)
-                    .as_mut()
-                    .poll(&mut cx)
-                {
-                    Poll::Ready(Ok(s)) if s.len() == nzones => Some(s),
-                    Poll::Ready(Err(e)) => return Err(e),
-                    _ => None,
-                };
-                let cnt_vals = match evidence
-                    .eval_aggregate(&cnt_req, &live_mask, &mut io_cx)
-                    .as_mut()
-                    .poll(&mut cx)
-                {
-                    Poll::Ready(Ok(s)) if s.len() == nzones => Some(s),
-                    Poll::Ready(Err(e)) => return Err(e),
-                    _ => None,
-                };
+                let mut all_reqs = Vec::with_capacity(3 + aggs.len());
+                all_reqs.push(min_req);
+                all_reqs.push(max_req);
+                all_reqs.push(cnt_req);
+                all_reqs.extend(aggs.iter().cloned());
 
-                let mut per_agg_partials: Vec<Option<Vec<Option<Scalar>>>> =
-                    Vec::with_capacity(aggs.len());
-                for req in &aggs {
-                    let mut fut = evidence.eval_aggregate(req, &live_mask, &mut io_cx);
-                    let partials = match fut.as_mut().poll(&mut cx) {
-                        Poll::Ready(Ok(s)) if s.len() == nzones => Some(s),
+                let mut batched = {
+                    let mut fut = evidence.eval_aggregates(&all_reqs, &live_mask, &mut io_cx);
+                    match fut.as_mut().poll(&mut cx) {
+                        Poll::Ready(Ok(batches)) if batches.len() == all_reqs.len() => batches
+                            .into_iter()
+                            .map(|s| (s.len() == nzones).then_some(s))
+                            .collect::<Vec<_>>(),
                         Poll::Ready(Err(e)) => return Err(e),
-                        _ => None,
-                    };
-                    per_agg_partials.push(partials);
-                }
+                        _ => vec![None; all_reqs.len()],
+                    }
+                };
+                let mut iter = batched.drain(..);
+                let min_vals = iter.next().flatten();
+                let max_vals = iter.next().flatten();
+                let cnt_vals = iter.next().flatten();
+                let per_agg_partials: Vec<Option<Vec<Option<Scalar>>>> = iter.collect();
 
                 let mut folded_rows = Vec::new();
                 let mut fallback_rows = RowSet::empty();
@@ -1092,7 +1082,7 @@ impl Worker {
     #[expect(clippy::too_many_arguments)]
     pub(super) fn try_eval_evidence_sync(
         &mut self,
-        evidence: &dyn EvidenceSource,
+        evidence: &Arc<dyn EvidenceSource>,
         data: &Plan,
         bounds: &ZoneBounds,
         row_range: Range<u64>,
@@ -1183,7 +1173,7 @@ impl Worker {
                     IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
                 match EvidenceEvaluator::eval_proof_now(
                     proof,
-                    evidence,
+                    evidence.as_ref(),
                     bounds,
                     &mut io_cx,
                     &mut self.exec_ctx,
@@ -1220,7 +1210,7 @@ impl Worker {
                     IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
                 match EvidenceEvaluator::eval_proof_now(
                     proof,
-                    evidence,
+                    evidence.as_ref(),
                     bounds,
                     &mut io_cx,
                     &mut self.exec_ctx,
@@ -1232,23 +1222,48 @@ impl Worker {
             }
 
             let downgrade_exact_index = only_conjunct.is_some_and(|(_, anc_null)| anc_null);
-            if allow_index
-                && self.passes_eval_index_roi_gate(evidence, &eval_expr, data, live_rows, &roi_cols)
-            {
-                let mut io_cx =
-                    IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-                let mut fut = evidence.eval_index(&eval_expr, row_range.clone(), &mut io_cx);
-                match fut.as_mut().poll(&mut task_cx) {
-                    Poll::Ready(Ok(ev)) => {
-                        index_per_conjunct[c_idx] = match ev {
-                            IndexEvidence::Exact(rows) if downgrade_exact_index => {
-                                IndexEvidence::Candidates(rows)
+            if allow_index {
+                let prepared_opt = self.get_or_prepare_index(evidence, c_idx);
+                if let Some((cost, prepared)) = prepared_opt {
+                    if self.passes_index_cost_roi_gate(cost, data, None, live_rows, &roi_cols) {
+                        let mut io_cx =
+                            IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+                        let mut fut = prepared.eval(row_range.clone(), &mut io_cx);
+                        match fut.as_mut().poll(&mut task_cx) {
+                            Poll::Ready(Ok(ev)) => {
+                                index_per_conjunct[c_idx] = match ev {
+                                    IndexEvidence::Exact(rows) if downgrade_exact_index => {
+                                        IndexEvidence::Candidates(rows)
+                                    }
+                                    other => other,
+                                };
                             }
-                            other => other,
-                        };
+                            Poll::Ready(Err(e)) => return Some(Err(e)),
+                            Poll::Pending => return None,
+                        }
                     }
-                    Poll::Ready(Err(e)) => return Some(Err(e)),
-                    Poll::Pending => return None,
+                } else if self.passes_eval_index_roi_gate(
+                    evidence.as_ref(),
+                    &eval_expr,
+                    data,
+                    live_rows,
+                    &roi_cols,
+                ) {
+                    let mut io_cx =
+                        IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+                    let mut fut = evidence.eval_index(&eval_expr, row_range.clone(), &mut io_cx);
+                    match fut.as_mut().poll(&mut task_cx) {
+                        Poll::Ready(Ok(ev)) => {
+                            index_per_conjunct[c_idx] = match ev {
+                                IndexEvidence::Exact(rows) if downgrade_exact_index => {
+                                    IndexEvidence::Candidates(rows)
+                                }
+                                other => other,
+                            };
+                        }
+                        Poll::Ready(Err(e)) => return Some(Err(e)),
+                        Poll::Pending => return None,
+                    }
                 }
             }
         }
@@ -1274,8 +1289,9 @@ impl Worker {
     ) -> PinnedNodeFuture<dyn EvidenceSource, EvidenceTaskArgs, VortexResult<ResolvedEvidence>>
     {
         self.refresh_all_dynamic_proofs();
-        let mut conj_specs = Vec::with_capacity(self.blueprint.conjuncts.len());
-        for (c_idx, conj) in self.blueprint.conjuncts.iter().enumerate() {
+        let blueprint = Arc::clone(&self.blueprint);
+        let mut conj_specs = Vec::with_capacity(blueprint.conjuncts.len());
+        for (c_idx, conj) in blueprint.conjuncts.iter().enumerate() {
             let skip = only_conjunct.is_some_and(|(only, _)| only != c_idx)
                 || satisfaction
                     .get(c_idx)
@@ -1285,6 +1301,9 @@ impl Worker {
             } else {
                 conj.filter_cols.clone()
             };
+            let prepared_opt = (!skip)
+                .then(|| self.get_or_prepare_index(&evidence, c_idx))
+                .flatten();
             let dyn_proof = self.conjunct_dyn_proofs.get(c_idx).and_then(Option::as_ref);
             let eval_for_roi = if only_conjunct.is_some() {
                 dyn_proof
@@ -1293,16 +1312,23 @@ impl Worker {
             } else {
                 dyn_proof.map(|dp| &dp.snap_eval).or(Some(&conj.eval))
             };
-            let run_idx = !skip
-                && eval_for_roi.is_some_and(|pred| {
-                    self.passes_eval_index_roi_gate(
-                        evidence.as_ref(),
-                        pred,
-                        data,
-                        live_rows,
-                        &roi_cols,
-                    )
-                });
+            let (run_idx, prepared_idx) = if let Some((cost, prepared)) = prepared_opt {
+                let passes =
+                    self.passes_index_cost_roi_gate(cost, data, None, live_rows, &roi_cols);
+                (passes, passes.then_some(prepared))
+            } else {
+                let passes = !skip
+                    && eval_for_roi.is_some_and(|pred| {
+                        self.passes_eval_index_roi_gate(
+                            evidence.as_ref(),
+                            pred,
+                            data,
+                            live_rows,
+                            &roi_cols,
+                        )
+                    });
+                (passes, None)
+            };
             let is_dynamic = dyn_proof.is_some();
             let skipped_spec = || EvidenceConjunctSpec {
                 eval_expr: conj.eval.clone(),
@@ -1310,6 +1336,7 @@ impl Worker {
                 satisfy_opt: None,
                 skip: true,
                 run_idx: false,
+                prepared_idx: None,
                 downgrade_exact_index: false,
                 is_dynamic: false,
             };
@@ -1327,6 +1354,7 @@ impl Worker {
                                 satisfy_opt: None,
                                 skip,
                                 run_idx: run_idx && allow_falsify,
+                                prepared_idx: allow_falsify.then_some(prepared_idx).flatten(),
                                 downgrade_exact_index: any_ancestor_nullable,
                                 is_dynamic: true,
                             });
@@ -1347,6 +1375,7 @@ impl Worker {
                                 .flatten(),
                             skip,
                             run_idx: run_idx && allow_falsify,
+                            prepared_idx: allow_falsify.then_some(prepared_idx).flatten(),
                             downgrade_exact_index: any_ancestor_nullable,
                             is_dynamic: false,
                         });
@@ -1363,6 +1392,7 @@ impl Worker {
                     satisfy_opt: None,
                     skip,
                     run_idx,
+                    prepared_idx,
                     downgrade_exact_index: false,
                     is_dynamic: true,
                 });
@@ -1373,6 +1403,7 @@ impl Worker {
                     satisfy_opt: conj.satisfy_proof.clone(),
                     skip,
                     run_idx,
+                    prepared_idx,
                     downgrade_exact_index: false,
                     is_dynamic,
                 });
@@ -1442,9 +1473,12 @@ impl Worker {
                         satisfied_per_conjunct[c_idx] = Some(mask);
                     }
                     if spec.run_idx {
-                        let ev = src
-                            .eval_index(&spec.eval_expr, a.row_range.clone(), io_cx)
-                            .await?;
+                        let ev = if let Some(prepared) = &spec.prepared_idx {
+                            prepared.eval(a.row_range.clone(), io_cx).await?
+                        } else {
+                            src.eval_index(&spec.eval_expr, a.row_range.clone(), io_cx)
+                                .await?
+                        };
                         index_per_conjunct[c_idx] = match ev {
                             IndexEvidence::Exact(rows) if spec.downgrade_exact_index => {
                                 IndexEvidence::Candidates(rows)
@@ -1645,6 +1679,17 @@ impl Worker {
         let Some(cost) = evidence.index_cost(predicate) else {
             return false;
         };
+        self.passes_index_cost_roi_gate(cost, data, fallback_plan, live_rows, filter_cols)
+    }
+
+    pub(super) fn passes_index_cost_roi_gate(
+        &self,
+        cost: EvidenceCost,
+        data: &Plan,
+        fallback_plan: Option<&Plan>,
+        live_rows: &RowSet,
+        filter_cols: &ColMask,
+    ) -> bool {
         match cost {
             EvidenceCost::InMemory => true,
             EvidenceCost::IoIndex { estimated_bytes } => {
@@ -2175,7 +2220,7 @@ impl Worker {
         }
         let local_span = 0..data.row_count();
         if let Some(res) = self.try_eval_evidence_sync(
-            evidence.as_ref(),
+            evidence,
             data,
             &bounds,
             local_span,

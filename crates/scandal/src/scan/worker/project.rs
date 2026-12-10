@@ -565,7 +565,9 @@ impl Worker {
                         &state.satisfaction,
                         has_row_restriction,
                     );
-                    if query.is_empty() {
+                    if query.is_empty()
+                        || lazy.prune(&query) == crate::plan::PruneDecision::Prune
+                    {
                         if let Some(guard) = state.span_guard.take() {
                             drop(guard);
                         } else {
@@ -2251,7 +2253,7 @@ fn snapshot_elem_conjuncts(
 fn plan_contains_list_or_lazy(plan: &Plan) -> bool {
     match plan {
         Plan::List { .. } | Plan::Lazy(_) => true,
-        Plan::Leaf(_) | Plan::Nested(_) => false,
+        Plan::Leaf(_) | Plan::Nested(_) | Plan::Empty { .. } => false,
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => plan_contains_list_or_lazy(data),
         Plan::Dict { codes, values, .. } => {
             plan_contains_list_or_lazy(codes) || plan_contains_list_or_lazy(values)
