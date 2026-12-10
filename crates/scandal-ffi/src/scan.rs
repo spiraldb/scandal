@@ -147,6 +147,7 @@ pub(crate) unsafe fn parse_projection(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_scan_stream(
     rt: &ScandalRuntime,
     tbl: &ScandalTable,
