@@ -1026,22 +1026,39 @@ impl SharedRowGroupDictCache {
     }
 }
 
+/// Immutable + shared per-RowGroup state shared across all intra-RowGroup morsel windows.
+#[derive(Debug)]
+pub struct ParquetRowGroupShared {
+    /// Logical object identifier for I/O scheduling.
+    pub object_id: ObjectId,
+    /// Optional physical storage identity for KV caching.
+    pub object_identity: Option<ObjectIdentity>,
+    /// Validated byte length of the backing Parquet object.
+    pub file_len: u64,
+    /// RowGroup index within the Parquet file.
+    pub row_group_idx: usize,
+    /// Total rows in this RowGroup.
+    pub rg_rows: u64,
+    /// Parsed Parquet file metadata.
+    pub metadata: Arc<ParquetMetaData>,
+    /// Arrow reader metadata.
+    pub arrow_meta: ArrowReaderMetadata,
+    /// Shared schema mapping for the file.
+    pub schema_map: Arc<ParquetSchemaMap>,
+    /// Vortex session.
+    pub session: VortexSession,
+    /// Monotonic share ID generator for `Plan::Share`.
+    pub next_share_id: Arc<AtomicU64>,
+    /// Shared per-RowGroup dictionary cache.
+    pub shared_dicts: Arc<SharedRowGroupDictCache>,
+}
+
 /// Lazy $O(K)$ `FieldTable` over a Parquet RowGroup (or page-aligned window `[start..end)`).
 ///
 /// Unprojected columns are **never** allocated or lowered (`S2` 10,000-column guarantee!).
 pub struct ParquetRowGroupFieldTable {
-    object_id: ObjectId,
-    object_identity: Option<ObjectIdentity>,
-    file_len: u64,
-    row_group_idx: usize,
-    rg_rows: u64,
+    shared: Arc<ParquetRowGroupShared>,
     window_range: Range<u64>,
-    metadata: Arc<ParquetMetaData>,
-    arrow_meta: ArrowReaderMetadata,
-    schema_map: ParquetSchemaMap,
-    session: VortexSession,
-    next_share_id: Arc<AtomicU64>,
-    shared_dicts: Arc<SharedRowGroupDictCache>,
     sorted_key_col: Option<FieldId>,
     dict_pushdown_cols: Option<ColMask>,
     dynamic_zone_cols: Vec<FieldId>,
@@ -1052,43 +1069,20 @@ pub struct ParquetRowGroupFieldTable {
 impl std::fmt::Debug for ParquetRowGroupFieldTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ParquetRowGroupFieldTable")
-            .field("row_group_idx", &self.row_group_idx)
+            .field("row_group_idx", &self.shared.row_group_idx)
             .field("window_range", &self.window_range)
-            .field("num_roots", &self.schema_map.num_roots())
+            .field("num_roots", &self.shared.schema_map.num_roots())
             .finish_non_exhaustive()
     }
 }
 
 impl ParquetRowGroupFieldTable {
-    /// Creates a new lazy $O(K)$ `ParquetRowGroupFieldTable`.
-    #[allow(clippy::too_many_arguments)]
+    /// Creates a new lazy $O(K)$ `ParquetRowGroupFieldTable` from shared RowGroup state.
     #[must_use]
-    pub fn new(
-        object_id: ObjectId,
-        file_len: u64,
-        row_group_idx: usize,
-        rg_rows: u64,
-        window_range: Range<u64>,
-        metadata: Arc<ParquetMetaData>,
-        arrow_meta: ArrowReaderMetadata,
-        schema_map: ParquetSchemaMap,
-        session: VortexSession,
-        next_share_id: Arc<AtomicU64>,
-        shared_dicts: Arc<SharedRowGroupDictCache>,
-    ) -> Self {
+    pub fn from_shared(shared: Arc<ParquetRowGroupShared>, window_range: Range<u64>) -> Self {
         Self {
-            object_id,
-            object_identity: None,
-            file_len,
-            row_group_idx,
-            rg_rows,
+            shared,
             window_range,
-            metadata,
-            arrow_meta,
-            schema_map,
-            session,
-            next_share_id,
-            shared_dicts,
             sorted_key_col: None,
             dict_pushdown_cols: None,
             dynamic_zone_cols: Vec::new(),
@@ -1102,13 +1096,6 @@ impl ParquetRowGroupFieldTable {
     #[must_use]
     pub const fn with_sorted_key_col(mut self, key_col: Option<FieldId>) -> Self {
         self.sorted_key_col = key_col;
-        self
-    }
-
-    /// Attaches an optional physical storage [`ObjectIdentity`] for KV cache identity resolution.
-    #[must_use]
-    pub fn with_object_identity(mut self, identity: Option<ObjectIdentity>) -> Self {
-        self.object_identity = identity;
         self
     }
 
@@ -1162,10 +1149,10 @@ impl ParquetRowGroupFieldTable {
 
     fn lower_single_field(&self, field_id: FieldId) -> VortexResult<Arc<Plan>> {
         let root_idx = field_id.0;
-        let leaf_range = self.schema_map.leaf_range(field_id).ok_or_else(|| {
+        let leaf_range = self.shared.schema_map.leaf_range(field_id).ok_or_else(|| {
             vortex_err!(
                 "Parquet FieldId({root_idx}) out of bounds (num_roots = {})",
-                self.schema_map.num_roots()
+                self.shared.schema_map.num_roots()
             )
         })?;
         let arrow_field = self
@@ -1176,24 +1163,24 @@ impl ParquetRowGroupFieldTable {
             .cloned()
             .ok_or_else(|| vortex_err!("Missing Arrow field at {root_idx}"))?;
 
-        let field_dtype = match self.schema_map.vortex_dtype() {
+        let field_dtype = match self.shared.schema_map.vortex_dtype() {
             DType::Struct(sf, _) => sf
                 .field_by_index(root_idx)
                 .ok_or_else(|| vortex_err!("Missing Vortex struct field {root_idx}"))?,
-            _ => arrow_field_to_vortex_dtype(arrow_field.as_ref(), &self.session)?,
+            _ => arrow_field_to_vortex_dtype(arrow_field.as_ref(), &self.shared.session)?,
         };
 
-        let parquet_schema = self.metadata.file_metadata().schema_descr();
+        let parquet_schema = self.shared.metadata.file_metadata().schema_descr();
         if leaf_range.len() == 1 {
             let leaf_idx = leaf_range.start;
             let col_descr = parquet_schema.column(leaf_idx);
             if ParquetPageDecoder::supports_flat_column(&col_descr, &field_dtype) {
                 let col_meta = self
                     .metadata
-                    .column_chunk(self.row_group_idx, leaf_idx)
+                    .column_chunk(self.shared.row_group_idx, leaf_idx)
                     .map_err(pq_err)?;
                 let chunk_bounds =
-                    PageRangePlanner::validate_chunk_bounds(col_meta, self.file_len)?;
+                    PageRangePlanner::validate_chunk_bounds(col_meta, self.shared.file_len)?;
                 let page_locations = self.sound_page_locations(leaf_idx, &chunk_bounds);
 
                 // Gate `Plan::Dict` strictly on `R18` (bypassing `Plan::Dict` for `sorted_key_col`
@@ -1212,15 +1199,15 @@ impl ParquetRowGroupFieldTable {
                     && !matches!(field_dtype, DType::Extension(_))
                     && !is_plain_fixed_binary
                     && is_all_dictionary_encoded(col_meta)
-                    && self.rg_rows > 0
-                    && col_meta.statistics().and_then(|s| s.null_count_opt()) != Some(self.rg_rows)
+                    && self.shared.rg_rows > 0
+                    && col_meta.statistics().and_then(|s| s.null_count_opt()) != Some(self.shared.rg_rows)
                     && let Some(cached) =
                         self.get_or_init_root_dict(root_idx, col_meta, &col_descr, &field_dtype)
                 {
                     let codes_leaf = ParquetDictCodesLeaf::new(
-                        self.object_id,
-                        self.file_len,
-                        self.rg_rows,
+                        self.shared.object_id,
+                        self.shared.file_len,
+                        self.shared.rg_rows,
                         self.window_range.clone(),
                         col_meta.clone(),
                         col_descr,
@@ -1236,18 +1223,18 @@ impl ParquetRowGroupFieldTable {
                 }
 
                 let chunk = ParquetColumnChunk::new(
-                    self.object_id,
-                    self.file_len,
-                    self.rg_rows,
+                    self.shared.object_id,
+                    self.shared.file_len,
+                    self.shared.rg_rows,
                     self.window_range.clone(),
                     col_meta.clone(),
                     col_descr,
                     page_locations,
                     field_dtype,
-                    self.shared_dicts.fallback_slot(leaf_idx),
+                    self.shared.shared_dicts.fallback_slot(leaf_idx),
                 )
-                .with_shared_dict_page(self.shared_dicts.dict_page_slot(leaf_idx))
-                .with_fast_dict_flag(self.shared_dicts.fast_dict_flag(leaf_idx))
+                .with_shared_dict_page(self.shared.shared_dicts.dict_page_slot(leaf_idx))
+                .with_fast_dict_flag(self.shared.shared_dicts.fast_dict_flag(leaf_idx))
                 .with_eager_dict(true);
                 return Ok(Arc::new(Plan::Leaf(Arc::new(chunk))));
             }
@@ -1267,7 +1254,7 @@ impl ParquetRowGroupFieldTable {
             return self.get_or_lower_field(field_id);
         }
         let root_idx = field_id.0;
-        let Some(leaf_range) = self.schema_map.leaf_range(field_id) else {
+        let Some(leaf_range) = self.shared.schema_map.leaf_range(field_id) else {
             return self.get_or_lower_field(field_id);
         };
         let Some(arrow_field) = self
@@ -1279,14 +1266,14 @@ impl ParquetRowGroupFieldTable {
         else {
             return self.get_or_lower_field(field_id);
         };
-        let field_dtype = match self.schema_map.vortex_dtype() {
+        let field_dtype = match self.shared.schema_map.vortex_dtype() {
             DType::Struct(sf, _) => sf
                 .field_by_index(root_idx)
                 .ok_or_else(|| vortex_err!("Missing Vortex struct field {root_idx}"))?,
-            _ => arrow_field_to_vortex_dtype(arrow_field.as_ref(), &self.session)?,
+            _ => arrow_field_to_vortex_dtype(arrow_field.as_ref(), &self.shared.session)?,
         };
         if leaf_range.len() == 1 {
-            let parquet_schema = self.metadata.file_metadata().schema_descr();
+            let parquet_schema = self.shared.metadata.file_metadata().schema_descr();
             let col_descr = parquet_schema.column(leaf_range.start);
             if ParquetPageDecoder::supports_flat_column(&col_descr, &field_dtype) {
                 return self.get_or_lower_field(field_id);
@@ -1305,21 +1292,21 @@ impl ParquetRowGroupFieldTable {
     ) -> ShreddedPack {
         let has_all_offset_indexes = self.leaves_have_offset_index(&leaf_range);
         ShreddedPack::new(
-            self.object_id,
-            self.row_group_idx,
-            self.rg_rows,
+            self.shared.object_id,
+            self.shared.row_group_idx,
+            self.shared.rg_rows,
             self.window_range.clone(),
             field_id,
             leaf_range,
-            self.arrow_meta.clone(),
+            self.shared.arrow_meta.clone(),
             arrow_field,
             field_dtype,
             has_all_offset_indexes,
-            self.session.clone(),
+            self.shared.session.clone(),
         )
-        .with_metadata(Arc::clone(&self.metadata))
-        .with_file_len(self.file_len)
-        .with_shared_dicts(Arc::clone(&self.shared_dicts))
+        .with_metadata(Arc::clone(&self.shared.metadata))
+        .with_file_len(self.shared.file_len)
+        .with_shared_dicts(Arc::clone(&self.shared.shared_dicts))
     }
 
     fn get_or_init_root_dict(
@@ -1329,16 +1316,16 @@ impl ParquetRowGroupFieldTable {
         col_descr: &ColumnDescPtr,
         field_dtype: &DType,
     ) -> Option<CachedRootDict> {
-        if let Some(cached) = self.shared_dicts.dict_plans.read().get(&root_idx) {
+        if let Some(cached) = self.shared.shared_dicts.dict_plans.read().get(&root_idx) {
             return cached.clone();
         }
         let built = (|| {
-            let share_id = ShareId(self.next_share_id.fetch_add(1, Ordering::Relaxed));
+            let share_id = ShareId(self.shared.next_share_id.fetch_add(1, Ordering::Relaxed));
             // Dictionary values themselves are non-null entries; nullability lives on `codes`!
             let non_null_value_dtype = field_dtype.as_nonnullable();
             let leaf = ParquetDictValuesLeaf::try_new(
-                self.object_id,
-                self.file_len,
+                self.shared.object_id,
+                self.shared.file_len,
                 share_id,
                 col_meta.clone(),
                 Arc::clone(col_descr),
@@ -1352,7 +1339,7 @@ impl ParquetRowGroupFieldTable {
                 values_plan: Arc::new(Plan::Leaf(Arc::new(leaf))),
             })
         })();
-        let mut guard = self.shared_dicts.dict_plans.write();
+        let mut guard = self.shared.shared_dicts.dict_plans.write();
         guard.entry(root_idx).or_insert(built).clone()
     }
 
@@ -1361,10 +1348,10 @@ impl ParquetRowGroupFieldTable {
         leaf_idx: usize,
         chunk_bounds: &Range<u64>,
     ) -> Option<Arc<[PageLocation]>> {
-        let pi = self.metadata.page_index()?;
-        let oi = pi.offset_index(self.row_group_idx, leaf_idx)?;
+        let pi = self.shared.metadata.page_index()?;
+        let oi = pi.offset_index(self.shared.row_group_idx, leaf_idx)?;
         let locs = oi.page_locations();
-        if PageRangePlanner::offset_index_is_sound(locs, chunk_bounds, self.rg_rows) {
+        if PageRangePlanner::offset_index_is_sound(locs, chunk_bounds, self.shared.rg_rows) {
             Some(Arc::from(locs.as_slice()))
         } else {
             None
@@ -1372,22 +1359,22 @@ impl ParquetRowGroupFieldTable {
     }
 
     fn leaves_have_offset_index(&self, leaf_range: &Range<usize>) -> bool {
-        let Some(pi) = self.metadata.page_index() else {
+        let Some(pi) = self.shared.metadata.page_index() else {
             return false;
         };
         leaf_range.clone().all(|leaf_idx| {
-            pi.offset_index(self.row_group_idx, leaf_idx)
+            pi.offset_index(self.shared.row_group_idx, leaf_idx)
                 .is_some_and(|oi| !oi.page_locations().is_empty())
         })
     }
 
     /// Helper constructs projected `StructFields` when needed.
     pub fn projected_dtype(&self, cols: &ColMask) -> VortexResult<DType> {
-        let DType::Struct(sf, nullability) = self.schema_map.vortex_dtype() else {
-            return Ok(self.schema_map.vortex_dtype().clone());
+        let DType::Struct(sf, nullability) = self.shared.schema_map.vortex_dtype() else {
+            return Ok(self.shared.schema_map.vortex_dtype().clone());
         };
         let Some(ids) = cols.indices() else {
-            return Ok(self.schema_map.vortex_dtype().clone());
+            return Ok(self.shared.schema_map.vortex_dtype().clone());
         };
         let mut names = Vec::with_capacity(ids.len());
         let mut types = Vec::with_capacity(ids.len());
@@ -1412,13 +1399,13 @@ impl ParquetRowGroupFieldTable {
 
 impl FieldTable for ParquetRowGroupFieldTable {
     fn dtype(&self) -> &DType {
-        self.schema_map.vortex_dtype()
+        self.shared.schema_map.vortex_dtype()
     }
 
     fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let is_all = masks.iter().any(scandal::plan::FieldMask::matches_all);
         if is_all {
-            let n = self.schema_map.num_roots();
+            let n = self.shared.schema_map.num_roots();
             let mut out = Vec::with_capacity(n);
             for idx in 0..n {
                 out.push((idx, self.get_or_lower_field(FieldId(idx))?));
@@ -1426,12 +1413,12 @@ impl FieldTable for ParquetRowGroupFieldTable {
             return Ok(out);
         }
 
-        let dt = self.schema_map.vortex_dtype();
+        let dt = self.shared.schema_map.vortex_dtype();
         let sf_opt = dt.as_struct_fields_opt();
         let indices = scandal::plan::FieldMaskOps::resolve_struct_indices(dt, masks);
         let mut out = Vec::with_capacity(indices.len());
         for idx in indices {
-            if idx >= self.schema_map.num_roots() {
+            if idx >= self.shared.schema_map.num_roots() {
                 continue;
             }
             let fid = FieldId(idx);
@@ -1456,10 +1443,10 @@ impl FieldTable for ParquetRowGroupFieldTable {
     }
 
     fn cache_identity(&self) -> Option<PlanCacheIdentity> {
-        let object = self.object_identity.clone()?;
+        let object = self.shared.object_identity.clone()?;
         Some(
             PlanCacheIdentity::new("parquet", object, self.window_range.clone())
-                .with_extra(self.row_group_idx.to_le_bytes().to_vec()),
+                .with_extra(self.shared.row_group_idx.to_le_bytes().to_vec()),
         )
     }
 }
