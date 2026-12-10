@@ -32,6 +32,7 @@ use vortex_session::VortexSession;
 use vortex_temporal::initialize as init_temporal;
 use vortex_uuid::initialize as init_uuid;
 
+use scandal::ScanQuery;
 use scandal::compile::CompiledConjunct;
 use scandal::io::{
     ByteRead, IoRequest, IoScheduler, ObjectId, ObjectIdentity, PhysicalRead, ReadResult,
@@ -40,7 +41,7 @@ use scandal::io::{
 use scandal::kernel::{ProbeKey, SortOrder};
 use scandal::plan::{
     ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan,
-    ReadBuffers, RowSet, SeekGranularity,
+    PlanSequence, ReadBuffers, RowSet, SeekGranularity,
 };
 #[cfg(feature = "probe")]
 use scandal::probe::sorted::{SemiJoin, SemiJoinOrderMode};
@@ -526,15 +527,44 @@ impl ParquetPlanBuilder {
             Arc::clone(&metadata),
         ));
         let rg_indices: Vec<usize> = match self.surviving_row_groups {
-            Some(ref rgs) => rgs.clone(),
-            None => (0..metadata.num_row_groups()).collect(),
+            Some(ref rgs) => rgs
+                .iter()
+                .copied()
+                .filter(|&rg_idx| {
+                    rg_idx < metadata.num_row_groups()
+                        && metadata.row_group(rg_idx).num_rows() > 0
+                })
+                .collect(),
+            None => (0..metadata.num_row_groups())
+                .filter(|&rg_idx| metadata.row_group(rg_idx).num_rows() > 0)
+                .collect(),
         };
         let relevant_leaves = self.compute_relevant_zone_leaves(&metadata, &schema_map);
+        if rg_indices.len() > 1 {
+            let mut rg_row_offsets = Vec::with_capacity(rg_indices.len());
+            let mut total_rows = 0u64;
+            for &rg_idx in &rg_indices {
+                rg_row_offsets.push(total_rows);
+                let rg_rows = u64::try_from(metadata.row_group(rg_idx).num_rows()).unwrap_or(0);
+                total_rows = total_rows.saturating_add(rg_rows);
+            }
+            return Ok(Arc::new(Plan::Sequence(Arc::new(
+                ParquetRowGroupSequence {
+                    builder: self,
+                    metadata,
+                    schema_map: Arc::new(schema_map),
+                    bloom_store,
+                    rg_indices: rg_indices.into(),
+                    rg_row_offsets: rg_row_offsets.into(),
+                    total_rows,
+                    relevant_leaves,
+                    next_share_id: Arc::new(AtomicU64::new(1)),
+                },
+            ))));
+        }
+
         let mut live_per_rg = Vec::with_capacity(rg_indices.len());
         for rg_idx in rg_indices {
-            if rg_idx >= metadata.num_row_groups() {
-                continue;
-            }
             if self.conjuncts.is_empty() {
                 live_per_rg.push((rg_idx, None, None));
             } else {
@@ -625,24 +655,31 @@ impl ParquetPlanBuilder {
                 }
                 total_rows = total_rows.saturating_add(win_len);
 
-                let zones = Arc::new(
-                    ParquetZoneSource::new_for_windows_with_cache(
-                        rg_idx,
-                        slice::from_ref(&win),
-                        Arc::clone(&metadata),
-                        (*shared_schema_map).clone(),
-                        self.session.clone(),
-                        Arc::clone(&bloom_store),
-                        rg_zone_cache.clone(),
+                let need_zones =
+                    !self.skip_runtime_zone_index || !self.dynamic_zone_cols.is_empty();
+                let zones = need_zones.then(|| {
+                    Arc::new(
+                        ParquetZoneSource::new_for_windows_with_cache(
+                            rg_idx,
+                            slice::from_ref(&win),
+                            Arc::clone(&metadata),
+                            (*shared_schema_map).clone(),
+                            self.session.clone(),
+                            Arc::clone(&bloom_store),
+                            rg_zone_cache.clone(),
+                        )
+                        .with_relevant_leaves(relevant_leaves.clone()),
                     )
-                    .with_relevant_leaves(relevant_leaves.clone()),
-                );
+                });
 
                 let table = ParquetRowGroupFieldTable::from_shared(Arc::clone(&shared_rg), win)
                     .with_sorted_key_col(self.sorted_key_col)
                     .with_dict_pushdown_cols(self.dict_pushdown_cols.clone())
                     .with_dynamic_zone_source(
-                        (!self.dynamic_zone_cols.is_empty()).then(|| Arc::clone(&zones)),
+                        zones
+                            .as_ref()
+                            .filter(|_| !self.dynamic_zone_cols.is_empty())
+                            .map(Arc::clone),
                         self.dynamic_zone_cols.clone(),
                     );
 
@@ -651,13 +688,13 @@ impl ParquetPlanBuilder {
                     fields: Arc::new(table),
                 });
 
-                if self.skip_runtime_zone_index && self.dynamic_zone_cols.is_empty() {
-                    rg_plans.push(data_plan);
-                } else {
+                if let Some(evidence) = zones.filter(|_| !self.skip_runtime_zone_index) {
                     rg_plans.push(Arc::new(Plan::Indexed {
                         data: data_plan,
-                        evidence: zones,
+                        evidence,
                     }));
+                } else {
+                    rg_plans.push(data_plan);
                 }
             }
         }
@@ -820,6 +857,187 @@ impl ParquetPlanBuilder {
             }
         }
         windows
+    }
+}
+
+/// On-demand synchronous [`PlanSequence`] over surviving RowGroups of a Parquet file.
+///
+/// Materializes per-RowGroup `ColumnIndex` page pruning, `OffsetIndex` window splitting, and
+/// `ParquetRowGroupShared` / `ParquetZoneSource` construction lazily when a worker claims `idx`.
+#[derive(Debug)]
+struct ParquetRowGroupSequence {
+    builder: ParquetPlanBuilder,
+    metadata: Arc<ParquetMetaData>,
+    schema_map: Arc<ParquetSchemaMap>,
+    bloom_store: Arc<ParquetBloomStore>,
+    rg_indices: Arc<[usize]>,
+    rg_row_offsets: Arc<[u64]>,
+    total_rows: u64,
+    relevant_leaves: Option<Arc<[usize]>>,
+    next_share_id: Arc<AtomicU64>,
+}
+
+impl PlanSequence for ParquetRowGroupSequence {
+    fn len(&self) -> usize {
+        self.rg_indices.len()
+    }
+
+    fn row_count(&self) -> u64 {
+        self.total_rows
+    }
+
+    fn dtype(&self) -> &DType {
+        self.schema_map.vortex_dtype()
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        let start = self.rg_row_offsets[idx];
+        let rg_rows = u64::try_from(self.metadata.row_group(self.rg_indices[idx]).num_rows())
+            .unwrap_or(0);
+        start..start.saturating_add(rg_rows)
+    }
+
+    fn materialize(&self, idx: usize, _runtime_query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        let Some(&rg_idx) = self.rg_indices.get(idx) else {
+            return Err(vortex_err!(
+                "ParquetRowGroupSequence index {idx} out of bounds (len={})",
+                self.rg_indices.len()
+            ));
+        };
+        let rg_rows = u64::try_from(self.metadata.row_group(rg_idx).num_rows()).unwrap_or(0);
+        if rg_rows == 0 {
+            return Ok(Arc::new(Plan::Concat {
+                row_count: 0,
+                dtype: self.schema_map.vortex_dtype().clone(),
+                children: Vec::new(),
+            }));
+        }
+
+        let (live_opt, cache_opt) = if self.builder.conjuncts.is_empty() {
+            (None, None)
+        } else {
+            let zones = ParquetZoneSource::new(
+                rg_idx,
+                Arc::clone(&self.metadata),
+                (*self.schema_map).clone(),
+                self.builder.session.clone(),
+                Arc::clone(&self.bloom_store),
+            )
+            .with_relevant_leaves(self.relevant_leaves.clone());
+            let live = zones.prune_pages_sync(&self.builder.conjuncts)?;
+            if live.is_empty() {
+                return Ok(Arc::new(Plan::Concat {
+                    row_count: 0,
+                    dtype: self.schema_map.vortex_dtype().clone(),
+                    children: Vec::new(),
+                }));
+            }
+            (Some(live), Some(zones.shared_cache()))
+        };
+
+        let windows = self.builder.compute_row_group_windows(
+            &self.metadata,
+            &self.schema_map,
+            rg_idx,
+            rg_rows,
+            live_opt.as_ref(),
+            self.rg_indices.len(),
+            self.total_rows,
+        );
+        if windows.is_empty() {
+            return Ok(Arc::new(Plan::Concat {
+                row_count: 0,
+                dtype: self.schema_map.vortex_dtype().clone(),
+                children: Vec::new(),
+            }));
+        }
+
+        let effective_file_len = self.builder.file_len.unwrap_or(u64::MAX);
+        let shared_rg = Arc::new(ParquetRowGroupShared {
+            object_id: self.builder.object_id,
+            object_identity: self.builder.object_identity.clone(),
+            file_len: effective_file_len,
+            row_group_idx: rg_idx,
+            rg_rows,
+            metadata: Arc::clone(&self.metadata),
+            arrow_meta: self.schema_map.arrow_metadata().clone(),
+            schema_map: Arc::clone(&self.schema_map),
+            session: self.builder.session.clone(),
+            next_share_id: Arc::clone(&self.next_share_id),
+            shared_dicts: Arc::new(SharedRowGroupDictCache::new()),
+        });
+
+        let rg_zone_cache = cache_opt.unwrap_or_default();
+        let need_zones =
+            !self.builder.skip_runtime_zone_index || !self.builder.dynamic_zone_cols.is_empty();
+        let mut win_plans = Vec::with_capacity(windows.len());
+        let mut win_total_rows = 0u64;
+
+        for win in windows {
+            let win_len = win.end.saturating_sub(win.start);
+            if win_len == 0 {
+                continue;
+            }
+            win_total_rows = win_total_rows.saturating_add(win_len);
+
+            let zones = need_zones.then(|| {
+                Arc::new(
+                    ParquetZoneSource::new_for_windows_with_cache(
+                        rg_idx,
+                        slice::from_ref(&win),
+                        Arc::clone(&self.metadata),
+                        (*self.schema_map).clone(),
+                        self.builder.session.clone(),
+                        Arc::clone(&self.bloom_store),
+                        rg_zone_cache.clone(),
+                    )
+                    .with_relevant_leaves(self.relevant_leaves.clone()),
+                )
+            });
+
+            let table = ParquetRowGroupFieldTable::from_shared(Arc::clone(&shared_rg), win)
+                .with_sorted_key_col(self.builder.sorted_key_col)
+                .with_dict_pushdown_cols(self.builder.dict_pushdown_cols.clone())
+                .with_dynamic_zone_source(
+                    zones
+                        .as_ref()
+                        .filter(|_| !self.builder.dynamic_zone_cols.is_empty())
+                        .map(Arc::clone),
+                    self.builder.dynamic_zone_cols.clone(),
+                );
+
+            let data_plan = Arc::new(Plan::Struct {
+                row_count: win_len,
+                fields: Arc::new(table),
+            });
+
+            if let Some(evidence) = zones.filter(|_| !self.builder.skip_runtime_zone_index) {
+                win_plans.push(Arc::new(Plan::Indexed {
+                    data: data_plan,
+                    evidence,
+                }));
+            } else {
+                win_plans.push(data_plan);
+            }
+        }
+
+        if win_plans.is_empty() {
+            return Ok(Arc::new(Plan::Concat {
+                row_count: 0,
+                dtype: self.schema_map.vortex_dtype().clone(),
+                children: Vec::new(),
+            }));
+        }
+        if win_plans.len() == 1
+            && let Some(only) = win_plans.pop()
+        {
+            return Ok(only);
+        }
+        Ok(Arc::new(Plan::Concat {
+            row_count: win_total_rows,
+            dtype: self.schema_map.vortex_dtype().clone(),
+            children: win_plans,
+        }))
     }
 }
 
