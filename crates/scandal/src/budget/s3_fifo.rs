@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::hash::Hash;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use arc_swap::ArcSwap;
 use hashbrown::HashMap;
@@ -539,6 +539,18 @@ struct S3FifoShard<K, V> {
 ///
 /// Designed for Driver 4 (`Probe`) and point-lookup workloads where hot index/dictionary pages and
 /// Zipfian working-set data segments must survive interleaved cold scan/point-probe bursts.
+const PINNED_HIT_SLOTS: usize = 64;
+
+static NEXT_PINNED_HIT_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static PINNED_HIT_SLOT: usize =
+        NEXT_PINNED_HIT_SLOT.fetch_add(1, Ordering::Relaxed) & (PINNED_HIT_SLOTS - 1);
+}
+
+#[repr(align(128))]
+struct PaddedHitCounter(AtomicU64);
+
 pub struct S3FifoCache<K, V> {
     shards: Box<[S3FifoShard<K, V>]>,
     shard_mask: usize,
@@ -546,6 +558,7 @@ pub struct S3FifoCache<K, V> {
     pinned_cap_bytes: usize,
     pinned_snap: ArcSwap<HashMap<K, V, FxBuildHasher>>,
     pinned_write: Mutex<()>,
+    pinned_hits: Box<[PaddedHitCounter]>,
 }
 
 impl<K: fmt::Debug, V> fmt::Debug for S3FifoCache<K, V> {
@@ -644,6 +657,10 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let pinned_hits = (0..PINNED_HIT_SLOTS)
+            .map(|_| PaddedHitCounter(AtomicU64::new(0)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             shards,
             shard_mask: shards_pow2 - 1,
@@ -651,6 +668,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
             pinned_cap_bytes,
             pinned_snap: ArcSwap::from_pointee(HashMap::with_hasher(FxBuildHasher)),
             pinned_write: Mutex::new(()),
+            pinned_hits,
         }
     }
 
@@ -682,13 +700,15 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
 
     /// Looks up `key`, incrementing its 2-bit access frequency on hit.
     ///
-    /// Note: Lock-free `Pinned` hits served from `pinned_snap` intentionally bypass per-hit
-    /// `stats().hits` and `freq` atomic writes for 192-core scalability.
+    /// Lock-free `Pinned` hits are served from `pinned_snap` and counted in cache-line-padded
+    /// per-thread slots so `stats().hits` remains exact with zero cross-core contention.
     #[must_use]
     pub fn get(&self, key: &K) -> Option<V> {
         {
             let snap = self.pinned_snap.load();
             if let Some(val) = snap.get(key) {
+                let slot = PINNED_HIT_SLOT.with(|&s| s);
+                self.pinned_hits[slot].0.fetch_add(1, Ordering::Relaxed);
                 return Some(val.clone());
             }
         }
@@ -710,6 +730,8 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
         {
             let snap = self.pinned_snap.load();
             if let Some(val) = snap.get(key) {
+                let slot = PINNED_HIT_SLOT.with(|&s| s);
+                self.pinned_hits[slot].0.fetch_add(1, Ordering::Relaxed);
                 return Some(val.clone());
             }
         }
@@ -884,6 +906,9 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
             out.small_bytes += st.small_bytes;
             out.main_bytes += st.main_bytes;
             out.ghost_len += st.ghost_len;
+        }
+        for slot in &self.pinned_hits {
+            out.hits += slot.0.load(Ordering::Relaxed);
         }
         out
     }
