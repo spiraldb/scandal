@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -40,8 +41,8 @@ use scandal::io::{
 #[cfg(feature = "probe")]
 use scandal::kernel::{ProbeKey, SortOrder};
 use scandal::plan::{
-    ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan,
-    PlanSequence, ReadBuffers, RowSet, SeekGranularity,
+    ColMask, DeleteSource, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode,
+    Plan, PlanSequence, ReadBuffers, RowSet, SeekGranularity,
 };
 #[cfg(feature = "probe")]
 use scandal::probe::sorted::{SemiJoin, SemiJoinOrderMode};
@@ -473,15 +474,28 @@ impl ParquetPlanBuilder {
         if self.conjuncts.is_empty() {
             return self.build_with_schema_map(metadata, schema_map);
         }
-        let bloom_store = Arc::new(ParquetBloomStore::new(
-            self.object_id,
-            Arc::clone(&metadata),
-        ));
         let rg_indices: Vec<usize> = match self.surviving_row_groups {
             Some(ref rgs) => rgs.clone(),
             None => (0..metadata.num_row_groups()).collect(),
         };
         let relevant_leaves = self.compute_relevant_zone_leaves(&metadata, &schema_map);
+        let needs_bloom_io = rg_indices.iter().any(|&rg_idx| {
+            rg_idx < metadata.num_row_groups()
+                && relevant_leaves.iter().any(|&leaf_idx| {
+                    metadata
+                        .row_group(rg_idx)
+                        .column(leaf_idx)
+                        .bloom_filter_offset()
+                        .is_some()
+                })
+        });
+        if !needs_bloom_io {
+            return self.build_with_schema_map(metadata, schema_map);
+        }
+        let bloom_store = Arc::new(ParquetBloomStore::new(
+            self.object_id,
+            Arc::clone(&metadata),
+        ));
         let mut live_per_rg = Vec::with_capacity(rg_indices.len());
         for &rg_idx in &rg_indices {
             if rg_idx >= metadata.num_row_groups() {
@@ -877,6 +891,53 @@ struct ParquetRowGroupSequence {
     next_share_id: Arc<AtomicU64>,
 }
 
+#[derive(Debug)]
+struct EmptyPlanSequence {
+    dtype: DType,
+}
+
+impl PlanSequence for EmptyPlanSequence {
+    fn len(&self) -> usize {
+        0
+    }
+
+    fn row_count(&self) -> u64 {
+        0
+    }
+
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn child_row_range(&self, _idx: usize) -> Range<u64> {
+        0..0
+    }
+
+    fn materialize(&self, idx: usize, _runtime_query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        Err(vortex_err!("EmptyPlanSequence index {idx} out of bounds"))
+    }
+}
+
+#[derive(Debug)]
+struct StaticLiveRowsDeleteSource {
+    live: RowSet,
+}
+
+impl DeleteSource for StaticLiveRowsDeleteSource {
+    fn initial_keep(&self) -> Option<&RowSet> {
+        Some(&self.live)
+    }
+
+    fn fetch_deleted(
+        &self,
+        surviving: &RowSet,
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<RowSet>> {
+        let deleted = surviving.difference(&self.live);
+        Box::pin(async move { Ok(deleted) })
+    }
+}
+
 impl PlanSequence for ParquetRowGroupSequence {
     fn len(&self) -> usize {
         self.rg_indices.len()
@@ -906,14 +967,12 @@ impl PlanSequence for ParquetRowGroupSequence {
         };
         let rg_rows = u64::try_from(self.metadata.row_group(rg_idx).num_rows()).unwrap_or(0);
         if rg_rows == 0 {
-            return Ok(Arc::new(Plan::Concat {
-                row_count: 0,
+            return Ok(Arc::new(Plan::Sequence(Arc::new(EmptyPlanSequence {
                 dtype: self.schema_map.vortex_dtype().clone(),
-                children: Vec::new(),
-            }));
+            }))));
         }
 
-        let (live_opt, cache_opt) = if self.builder.conjuncts.is_empty() {
+        let (partial_live_opt, cache_opt) = if self.builder.conjuncts.is_empty() {
             (None, None)
         } else {
             let zones = ParquetZoneSource::new(
@@ -926,13 +985,16 @@ impl PlanSequence for ParquetRowGroupSequence {
             .with_relevant_leaves(self.relevant_leaves.clone());
             let live = zones.prune_pages_sync(&self.builder.conjuncts)?;
             if live.is_empty() {
-                return Ok(Arc::new(Plan::Concat {
-                    row_count: 0,
+                return Ok(Arc::new(Plan::Sequence(Arc::new(EmptyPlanSequence {
                     dtype: self.schema_map.vortex_dtype().clone(),
-                    children: Vec::new(),
-                }));
+                }))));
             }
-            (Some(live), Some(zones.shared_cache()))
+            let partial = if live.len() < rg_rows {
+                Some(live)
+            } else {
+                None
+            };
+            (partial, Some(zones.shared_cache()))
         };
 
         let windows = self.builder.compute_row_group_windows(
@@ -940,16 +1002,14 @@ impl PlanSequence for ParquetRowGroupSequence {
             &self.schema_map,
             rg_idx,
             rg_rows,
-            live_opt.as_ref(),
+            None,
             self.rg_indices.len(),
             self.total_rows,
         );
         if windows.is_empty() {
-            return Ok(Arc::new(Plan::Concat {
-                row_count: 0,
+            return Ok(Arc::new(Plan::Sequence(Arc::new(EmptyPlanSequence {
                 dtype: self.schema_map.vortex_dtype().clone(),
-                children: Vec::new(),
-            }));
+            }))));
         }
 
         let effective_file_len = self.builder.file_len.unwrap_or(u64::MAX);
@@ -1022,22 +1082,28 @@ impl PlanSequence for ParquetRowGroupSequence {
         }
 
         if win_plans.is_empty() {
-            return Ok(Arc::new(Plan::Concat {
-                row_count: 0,
+            return Ok(Arc::new(Plan::Sequence(Arc::new(EmptyPlanSequence {
                 dtype: self.schema_map.vortex_dtype().clone(),
-                children: Vec::new(),
-            }));
+            }))));
         }
-        if win_plans.len() == 1
+        let rg_plan = if win_plans.len() == 1
             && let Some(only) = win_plans.pop()
         {
-            return Ok(only);
+            only
+        } else {
+            Arc::new(Plan::Concat {
+                row_count: win_total_rows,
+                dtype: self.schema_map.vortex_dtype().clone(),
+                children: win_plans,
+            })
+        };
+        if let Some(live) = partial_live_opt {
+            return Ok(Arc::new(Plan::Deleted {
+                data: rg_plan,
+                deletes: Arc::new(StaticLiveRowsDeleteSource { live }),
+            }));
         }
-        Ok(Arc::new(Plan::Concat {
-            row_count: win_total_rows,
-            dtype: self.schema_map.vortex_dtype().clone(),
-            children: win_plans,
-        }))
+        Ok(rg_plan)
     }
 }
 

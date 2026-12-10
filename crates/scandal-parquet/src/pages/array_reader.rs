@@ -453,7 +453,7 @@ pub(crate) struct SingleColumnRowGroup<'a> {
     last_needed_row: u64,
     shared_dict_page: Option<Arc<OnceLock<Page>>>,
     fast_dict_ok: Option<Arc<AtomicBool>>,
-    synthetic_meta: ParquetMetaData,
+    synthetic_meta: Arc<ParquetMetaData>,
 }
 
 impl<'a> SingleColumnRowGroup<'a> {
@@ -469,7 +469,34 @@ impl<'a> SingleColumnRowGroup<'a> {
         last_needed_row: u64,
         shared_dict_page: Option<Arc<OnceLock<Page>>>,
         fast_dict_ok: Option<Arc<AtomicBool>>,
+        cached_meta: Option<&OnceLock<Arc<ParquetMetaData>>>,
     ) -> VortexResult<Self> {
+        let synthetic_meta = if let Some(slot) = cached_meta {
+            if let Some(meta) = slot.get() {
+                Arc::clone(meta)
+            } else {
+                let meta = Arc::new(Self::build_synthetic_meta(descr, rg_rows)?);
+                let _ = slot.set(Arc::clone(&meta));
+                meta
+            }
+        } else {
+            Arc::new(Self::build_synthetic_meta(descr, rg_rows)?)
+        };
+        Ok(Self {
+            reader,
+            col_meta,
+            file_len,
+            rg_rows,
+            sound_locs,
+            start_page_idx,
+            last_needed_row,
+            shared_dict_page,
+            fast_dict_ok,
+            synthetic_meta,
+        })
+    }
+
+    fn build_synthetic_meta(descr: &ColumnDescPtr, rg_rows: u64) -> VortexResult<ParquetMetaData> {
         let root = SchemaType::group_type_builder("schema")
             .with_fields(vec![descr.self_type_ptr()])
             .build()
@@ -483,18 +510,7 @@ impl<'a> SingleColumnRowGroup<'a> {
             schema_descr,
             None,
         );
-        Ok(Self {
-            reader,
-            col_meta,
-            file_len,
-            rg_rows,
-            sound_locs,
-            start_page_idx,
-            last_needed_row,
-            shared_dict_page,
-            fast_dict_ok,
-            synthetic_meta: ParquetMetaData::new(file_meta, Vec::new()),
-        })
+        Ok(ParquetMetaData::new(file_meta, Vec::new()))
     }
 }
 
@@ -844,6 +860,7 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
     eager_dict: bool,
     shared_dict_page: Option<Arc<OnceLock<Page>>>,
     fast_dict_ok: Option<Arc<AtomicBool>>,
+    cached_meta: Option<&OnceLock<Arc<ParquetMetaData>>>,
 ) -> VortexResult<Option<ArrayRef>> {
     if descr.max_rep_level() != 0 || descr.max_def_level() > 1 {
         return Ok(None);
@@ -900,6 +917,7 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
         last_needed_row,
         shared_dict_page,
         fast_dict_ok,
+        cached_meta,
     )?;
 
     let arrow_arr = drive_array_reader_over_runs(
