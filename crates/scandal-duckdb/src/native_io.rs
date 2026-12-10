@@ -47,6 +47,7 @@ use scandal::io::ReadResult;
 use scandal::scan::DriveStep;
 use scandal::scan::InlineExecutor;
 use scandal::scan::Worker;
+use scandal::sync::WaitQueue;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::buffer::BufferHandle;
@@ -268,11 +269,19 @@ pub(crate) struct WorkerWaitState {
 
 impl WorkerWaitState {
     fn park_waker(&mut self) -> (&Arc<ParkWaker>, &Waker) {
-        let (waker_inner, waker) = self.park_waker.get_or_insert_with(|| {
+        let needs_fresh = self
+            .park_waker
+            .as_ref()
+            .is_none_or(|(inner, _)| Arc::strong_count(inner) > 2);
+        if needs_fresh {
             let inner = Arc::new(ParkWaker::default());
             let waker = Waker::from(Arc::clone(&inner));
-            (inner, waker)
-        });
+            self.park_waker = Some((inner, waker));
+        }
+        let (waker_inner, waker) = self
+            .park_waker
+            .as_ref()
+            .vortex_expect("park_waker just initialized");
         waker_inner.reset();
         (waker_inner, waker)
     }
@@ -308,6 +317,7 @@ struct Inner {
     reader: Arc<dyn ObjectReader>,
     registered_refs: Mutex<HashMap<ObjectId, usize>>,
     has_remote_objects: AtomicBool,
+    io_progress: WaitQueue,
 }
 
 /// RAII lease on an [`ObjectId`] registered with [`DuckDbIo`]'s [`IoScheduler`].
@@ -372,6 +382,7 @@ impl DuckDbIo {
             reader,
             registered_refs: Mutex::default(),
             has_remote_objects: AtomicBool::new(false),
+            io_progress: WaitQueue::new(),
         }))
     }
 
@@ -412,6 +423,8 @@ impl DuckDbIo {
                 Ok(DriveStep::Done) => return Polled::Ready(None),
                 Err(err) => return Polled::Ready(Some(Err(err))),
                 Ok(DriveStep::Blocked(waiter)) => {
+                    let progress_waiter = self.0.io_progress.waiter();
+                    let budget_waiter = self.0.scheduler.budget().map(|b| b.waiter());
                     match self.try_drain_or_defer(worker.session_id()) {
                         DrainOutcome::PerformedInline => continue,
                         DrainOutcome::Blocked(polled) => return polled,
@@ -427,7 +440,12 @@ impl DuckDbIo {
                     match waiting {
                         Waiting::Park(task) => {
                             let (park_waker, waker) = wait_state.park_waker();
-                            if waiter.register(waker.clone()) {
+                            let woken = waiter.register(waker.clone())
+                                || progress_waiter.register(waker.clone())
+                                || budget_waiter
+                                    .as_ref()
+                                    .is_some_and(|bw| bw.register(waker.clone()));
+                            if woken {
                                 continue;
                             }
                             if !self.0.has_remote_objects.load(Ordering::Relaxed) {
@@ -444,7 +462,12 @@ impl DuckDbIo {
                         }
                         Waiting::Block => {
                             let (latch, waker) = wait_state.latch();
-                            if waiter.register(waker.clone()) {
+                            let woken = waiter.register(waker.clone())
+                                || progress_waiter.register(waker.clone())
+                                || budget_waiter
+                                    .as_ref()
+                                    .is_some_and(|bw| bw.register(waker.clone()));
+                            if woken {
                                 continue;
                             }
                             if !self.0.has_remote_objects.load(Ordering::Relaxed) {
@@ -584,6 +607,7 @@ impl DuckDbIo {
             ))
         });
         self.0.scheduler.complete(read.id, result.map_err(Arc::new));
+        let _ = self.0.io_progress.notify_all();
     }
 }
 
@@ -632,6 +656,7 @@ impl Drop for DuckDbReadTask {
                     "DuckDB dropped the read's task before running it"
                 ))),
             );
+            let _ = self.io.0.io_progress.notify_all();
         }
     }
 }
