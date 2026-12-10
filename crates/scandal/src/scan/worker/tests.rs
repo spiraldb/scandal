@@ -2555,7 +2555,8 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
         children: chunks,
     });
 
-    let dyn_rhs: Arc<Mutex<Option<ScalarValue>>> = Arc::new(Mutex::new(Some(ScalarValue::from(100_i64))));
+    let dyn_rhs: Arc<Mutex<Option<ScalarValue>>> =
+        Arc::new(Mutex::new(Some(ScalarValue::from(100_i64))));
     let dyn_reader = Arc::clone(&dyn_rhs);
     let dyn_pred = dynamic(
         CompareOperator::Lt,

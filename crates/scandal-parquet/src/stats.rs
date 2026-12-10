@@ -410,13 +410,12 @@ impl ParquetStatsExtractor {
             {
                 let raw_min = mins_vx.execute_scalar(p, &mut exec_ctx)?;
                 let raw_max = maxes_vx.execute_scalar(p, &mut exec_ctx)?;
-                let (rmin, rmax) = if ZoneStats::is_nan_scalar(&raw_min)
-                    || ZoneStats::is_nan_scalar(&raw_max)
-                {
-                    (None, None)
-                } else {
-                    (Some(raw_min), Some(raw_max))
-                };
+                let (rmin, rmax) =
+                    if ZoneStats::is_nan_scalar(&raw_min) || ZoneStats::is_nan_scalar(&raw_max) {
+                        (None, None)
+                    } else {
+                        (Some(raw_min), Some(raw_max))
+                    };
                 ZoneStats::from_raw_bounds(
                     rmin,
                     rmax,
@@ -1257,13 +1256,12 @@ impl ParquetZoneSource {
                 let mut exec_ctx = self.session.create_execution_ctx();
                 let raw_min = mins_vx.execute_scalar(0, &mut exec_ctx)?;
                 let raw_max = maxes_vx.execute_scalar(0, &mut exec_ctx)?;
-                let (rmin, rmax) = if ZoneStats::is_nan_scalar(&raw_min)
-                    || ZoneStats::is_nan_scalar(&raw_max)
-                {
-                    (None, None)
-                } else {
-                    (Some(raw_min), Some(raw_max))
-                };
+                let (rmin, rmax) =
+                    if ZoneStats::is_nan_scalar(&raw_min) || ZoneStats::is_nan_scalar(&raw_max) {
+                        (None, None)
+                    } else {
+                        (Some(raw_min), Some(raw_max))
+                    };
                 ZoneStats::from_raw_bounds(
                     rmin,
                     rmax,

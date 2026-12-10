@@ -521,9 +521,7 @@ impl Worker {
                     return Ok(());
                 }
                 let query = self.lazy_scan_query(lazy.dtype(), &satisfaction, false);
-                if query.is_empty()
-                    || lazy.prune(&query) == crate::plan::PruneDecision::Prune
-                {
+                if query.is_empty() || lazy.prune(&query) == crate::plan::PruneDecision::Prune {
                     self.output.mark_pruned(scout.row_range);
                     self.frontier.finish_scout();
                     return Ok(());

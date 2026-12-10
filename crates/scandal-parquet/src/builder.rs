@@ -916,8 +916,10 @@ impl ParquetPlanBuilder {
             if total_uncompressed_bytes > 0 && rg_rows > 0 {
                 const TARGET_MORSEL_BYTES: u64 = 8 * 1024 * 1024;
                 let bytes_per_row = (total_uncompressed_bytes / rg_rows).max(1);
-                (TARGET_MORSEL_BYTES / bytes_per_row)
-                    .clamp(Self::DEFAULT_MORSEL_ROWS, rg_rows.max(Self::DEFAULT_MORSEL_ROWS))
+                (TARGET_MORSEL_BYTES / bytes_per_row).clamp(
+                    Self::DEFAULT_MORSEL_ROWS,
+                    rg_rows.max(Self::DEFAULT_MORSEL_ROWS),
+                )
             } else {
                 configured_target
             }

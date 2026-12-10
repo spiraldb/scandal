@@ -589,19 +589,21 @@ impl<'a> IoCx<'a> {
         }
         let batch = self.session.submit_batch(builder, priority);
         self.flush();
-        let handles = std::future::poll_fn(|cx| loop {
-            match batch.poll() {
-                crate::io::ReadBatchStep::Ready(Ok(bufs)) => {
-                    return std::task::Poll::Ready(Ok(bufs));
-                }
-                crate::io::ReadBatchStep::Ready(Err(err)) => {
-                    return std::task::Poll::Ready(Err(vortex_err!("{err}")));
-                }
-                crate::io::ReadBatchStep::Blocked(waiter) => {
-                    if waiter.register(cx.waker().clone()) {
-                        continue;
+        let handles = std::future::poll_fn(|cx| {
+            loop {
+                match batch.poll() {
+                    crate::io::ReadBatchStep::Ready(Ok(bufs)) => {
+                        return std::task::Poll::Ready(Ok(bufs));
                     }
-                    return std::task::Poll::Pending;
+                    crate::io::ReadBatchStep::Ready(Err(err)) => {
+                        return std::task::Poll::Ready(Err(vortex_err!("{err}")));
+                    }
+                    crate::io::ReadBatchStep::Blocked(waiter) => {
+                        if waiter.register(cx.waker().clone()) {
+                            continue;
+                        }
+                        return std::task::Poll::Pending;
+                    }
                 }
             }
         })

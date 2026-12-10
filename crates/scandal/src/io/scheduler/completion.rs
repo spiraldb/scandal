@@ -191,9 +191,13 @@ impl IoScheduler {
                 // entries on Host if needed, with Detach-on-Retain already applied!).
                 // Skip when `retain_as_slab` will retain the Host buffer in `gap_slabs` below,
                 // avoiding double-reserving `SegmentBudget` for the same bytes.
-                let skip_held_for_slab =
-                    group.placement == MemoryPlacement::Host && !slab_scopes.is_empty() && retain_as_slab;
-                if retain_in_held && !skip_held_for_slab && let Ok(detached_buf) = member_result {
+                let skip_held_for_slab = group.placement == MemoryPlacement::Host
+                    && !slab_scopes.is_empty()
+                    && retain_as_slab;
+                if retain_in_held
+                    && !skip_held_for_slab
+                    && let Ok(detached_buf) = member_result
+                {
                     let buf_len = detached_buf.len();
                     let permit = match &self.budget {
                         Some(budget) => {

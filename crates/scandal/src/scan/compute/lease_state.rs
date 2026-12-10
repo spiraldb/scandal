@@ -425,8 +425,9 @@ impl LeaseState {
                                     .is_some_and(|s| self.col_cache.get(s, rows).is_some())
                         });
                     if !all_cached {
-                        let group_plan_path = plan_path
-                            .push(PlanStep::Field(u32::MAX - u32::try_from(g_idx).unwrap_or(0)));
+                        let group_plan_path = plan_path.push(PlanStep::Field(
+                            u32::MAX - u32::try_from(g_idx).unwrap_or(0),
+                        ));
                         self.collect_reads_at_plan_path(
                             blueprint,
                             &group.plan,
@@ -443,42 +444,45 @@ impl LeaseState {
                         .into_iter()
                         .all(|idx| grouped_indices.contains(&idx));
                 if !all_grouped {
-                for (idx, child) in fields.fields(masks)? {
-                    if grouped_indices.contains(&idx) {
-                        continue;
+                    for (idx, child) in fields.fields(masks)? {
+                        if grouped_indices.contains(&idx) {
+                            continue;
+                        }
+                        let name_opt = sf_opt.and_then(|sf| sf.field_name(idx));
+                        let child_masks = match name_opt {
+                            Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
+                            None => vec![FieldMask::All],
+                        };
+                        let child_path = match (cur_path, name_opt) {
+                            (Some(p), Some(name)) => {
+                                Some(p.clone().push(Field::Name(name.clone())))
+                            }
+                            _ => None,
+                        };
+                        let is_full_child = child_masks.iter().any(FieldMask::matches_all);
+                        let cached_slot = if is_root {
+                            Some(blueprint.slot_for_field_id(FieldId(idx)))
+                        } else {
+                            child_path
+                                .as_ref()
+                                .and_then(|cp| blueprint.slot_for_path(cp))
+                        };
+                        if !(is_full_child
+                            && cached_slot.is_some_and(|s| self.col_cache.has(s, rows)))
+                        {
+                            let next_plan_path = plan_path
+                                .push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
+                            self.collect_reads_at_plan_path(
+                                blueprint,
+                                &child,
+                                rows,
+                                &child_masks,
+                                &next_plan_path,
+                                child_path.as_ref(),
+                                out,
+                            )?;
+                        }
                     }
-                    let name_opt = sf_opt.and_then(|sf| sf.field_name(idx));
-                    let child_masks = match name_opt {
-                        Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
-                        None => vec![FieldMask::All],
-                    };
-                    let child_path = match (cur_path, name_opt) {
-                        (Some(p), Some(name)) => Some(p.clone().push(Field::Name(name.clone()))),
-                        _ => None,
-                    };
-                    let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                    let cached_slot = if is_root {
-                        Some(blueprint.slot_for_field_id(FieldId(idx)))
-                    } else {
-                        child_path
-                            .as_ref()
-                            .and_then(|cp| blueprint.slot_for_path(cp))
-                    };
-                    if !(is_full_child && cached_slot.is_some_and(|s| self.col_cache.has(s, rows)))
-                    {
-                        let next_plan_path =
-                            plan_path.push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
-                        self.collect_reads_at_plan_path(
-                            blueprint,
-                            &child,
-                            rows,
-                            &child_masks,
-                            &next_plan_path,
-                            child_path.as_ref(),
-                            out,
-                        )?;
-                    }
-                }
                 }
                 if let Some(val_plan) = fields.validity()? {
                     let val_plan_path = plan_path.push(PlanStep::StructValidity);

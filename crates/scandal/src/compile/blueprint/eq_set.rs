@@ -65,7 +65,8 @@ impl EqSet {
             let list_scalar = list_expr.as_opt::<Literal>()?;
             let list_val = list_scalar.as_list_opt()?;
             let elems = list_val.elements()?;
-            let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(elems.len(), Default::default());
+            let mut seen =
+                rustc_hash::FxHashSet::with_capacity_and_hasher(elems.len(), Default::default());
             let mut values = Vec::with_capacity(elems.len());
             for elem in elems {
                 if !elem.is_null() && seen.insert(elem.clone()) {
@@ -212,11 +213,21 @@ mod tests {
         );
         assert!(!st.is_exact, "signed-zero widening must clear is_exact");
         assert_eq!(
-            st.min.unwrap().as_primitive().as_::<f64>().unwrap().to_bits(),
+            st.min
+                .unwrap()
+                .as_primitive()
+                .as_::<f64>()
+                .unwrap()
+                .to_bits(),
             (-0.0f64).to_bits()
         );
         assert_eq!(
-            st.max.unwrap().as_primitive().as_::<f64>().unwrap().to_bits(),
+            st.max
+                .unwrap()
+                .as_primitive()
+                .as_::<f64>()
+                .unwrap()
+                .to_bits(),
             (0.0f64).to_bits()
         );
 
@@ -268,8 +279,13 @@ mod tests {
 
         let q = ScanQuery::default();
         assert!(q.compaction_allowed());
-        assert!(!q.clone().with_compaction_allowed(false).compaction_allowed());
-        let elem_q = q.narrow_list_elements(&DType::Primitive(PType::I32, Nullability::NonNullable));
+        assert!(
+            !q.clone()
+                .with_compaction_allowed(false)
+                .compaction_allowed()
+        );
+        let elem_q =
+            q.narrow_list_elements(&DType::Primitive(PType::I32, Nullability::NonNullable));
         assert!(!elem_q.compaction_allowed());
     }
 

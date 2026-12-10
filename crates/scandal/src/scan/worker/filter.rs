@@ -325,13 +325,10 @@ impl Worker {
                             && let Plan::Nested(nested_node) = resolved[0].1.as_ref()
                             && let Some((_, col_expr)) = &conjunct.single_col_expr
                         {
-                            let eval_rows = state
-                                .satisfaction
-                                .get(c_idx)
-                                .map_or_else(
-                                    || active_rows.clone(),
-                                    |s| s.unsatisfied_rows(&active_rows),
-                                );
+                            let eval_rows = state.satisfaction.get(c_idx).map_or_else(
+                                || active_rows.clone(),
+                                |s| s.unsatisfied_rows(&active_rows),
+                            );
                             let is_partial = eval_rows.len() < active_rows.len();
                             if let Some(task) = self.spawn_nested_filter_task(
                                 Arc::clone(nested_node),
@@ -360,10 +357,10 @@ impl Worker {
                     }
                 }
                 Plan::Nested(nested_node) => {
-                    let eval_rows = state.satisfaction.get(c_idx).map_or_else(
-                        || active_rows.clone(),
-                        |s| s.unsatisfied_rows(&active_rows),
-                    );
+                    let eval_rows = state
+                        .satisfaction
+                        .get(c_idx)
+                        .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(&active_rows));
                     let is_partial = eval_rows.len() < active_rows.len();
                     if let Some(task) = self.spawn_nested_filter_task(
                         Arc::clone(nested_node),

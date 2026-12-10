@@ -343,10 +343,7 @@ mod tests {
             }],
             None,
         );
-        assert!(
-            rt.block_on(bad_oob_snap.expand(&query, &mut io))
-                .is_err()
-        );
+        assert!(rt.block_on(bad_oob_snap.expand(&query, &mut io)).is_err());
 
         // Pre-compacted `data_plan` (`50 != entry.row_count 100`) beneath positional deletes must error!
         let bad_compacted_snap = IcebergSnapshotNode::new(

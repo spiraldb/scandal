@@ -28,6 +28,7 @@ use scandal::plan::{
     SeekGranularity, SortOrder,
 };
 
+use crate::DEFAULT_VORTEX_MORSEL_ROWS;
 use crate::query_plan::global_next_share_id;
 use crate::registry::{
     DecodedSegmentCache, DecodedZoneStatsCache, VortexLayoutLowerer, VortexLowerCx,
@@ -35,7 +36,6 @@ use crate::registry::{
 };
 use crate::splits::inspect_field_splits;
 use crate::stats::{VortexFileZoneSource, VortexZonePruner};
-use crate::DEFAULT_VORTEX_MORSEL_ROWS;
 
 /// Ergonomic public entry point for lowering a Vortex `LayoutRef` into a `scandal::Plan`.
 #[derive(Debug, Clone)]

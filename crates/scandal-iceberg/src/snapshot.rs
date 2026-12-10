@@ -368,9 +368,7 @@ impl IcebergSnapshotNode {
             }
 
             let data_plan = match (f.data_plan.as_ref(), &query) {
-                (Plan::Lazy(lazy), Some(q)) if !has_deletes => {
-                    lazy.expand(q, &mut sub_io).await?
-                }
+                (Plan::Lazy(lazy), Some(q)) if !has_deletes => lazy.expand(q, &mut sub_io).await?,
                 (Plan::Lazy(lazy), Some(q)) => {
                     // Positional deletes index into the uncompacted physical file domain `0..f.row_count`
                     // and act as an opaque row filter over file-level aggregates! Ensure we only

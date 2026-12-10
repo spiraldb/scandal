@@ -1740,8 +1740,7 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
         let mut sess = scheduler.session(&scope);
         let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
         let empty_q = ScanQuery::default();
-        let expanded =
-            scandal::plan::LazyNode::expand(&lazy_file, &empty_q, &mut io_cx).await?;
+        let expanded = scandal::plan::LazyNode::expand(&lazy_file, &empty_q, &mut io_cx).await?;
         assert_eq!(expanded.row_count(), 0);
         let mut extra_reads = Vec::new();
         assert_eq!(scheduler.take_reads(16, &mut extra_reads), 0);

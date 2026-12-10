@@ -72,11 +72,8 @@ impl Worker {
         uncached_nested
             .into_iter()
             .map(|(path, rows, masks, node)| {
-                let task = self.spawn_nested_task(
-                    Arc::clone(node.arc()),
-                    rows.clone(),
-                    masks.clone(),
-                );
+                let task =
+                    self.spawn_nested_task(Arc::clone(node.arc()), rows.clone(), masks.clone());
                 ((path, rows, masks), task)
             })
             .collect()
@@ -670,9 +667,7 @@ impl Worker {
                         &state.satisfaction,
                         has_row_restriction,
                     );
-                    if query.is_empty()
-                        || lazy.prune(&query) == crate::plan::PruneDecision::Prune
-                    {
+                    if query.is_empty() || lazy.prune(&query) == crate::plan::PruneDecision::Prune {
                         if let Some(guard) = state.span_guard.take() {
                             drop(guard);
                         } else {
