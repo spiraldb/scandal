@@ -122,7 +122,7 @@ impl WorkerDeque {
             },
         };
         if notify_now {
-            self.pool.notify_all();
+            self.pool.notify_one();
         }
     }
 
@@ -280,15 +280,11 @@ impl WorkerDeque {
     /// 3. Completed `PendingIo` (`batch.is_ready() == true`) — bytes already in RAM
     ///
     /// Never steals an in-flight `PendingIo` that is still waiting for I/O.
-    fn try_steal_ready(&self, blocking: bool) -> Option<StealableSlot> {
-        if self.len.load(Ordering::Acquire) == 0 {
+    fn try_steal_ready(&self) -> Option<StealableSlot> {
+        if self.len.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        let mut guard = if blocking {
-            self.slots.lock()
-        } else {
-            self.slots.try_lock()?
-        };
+        let mut guard = self.slots.try_lock()?;
         let mut best_idx: Option<usize> = None;
         let mut best_prio: u8 = u8::MAX;
         for (idx, slot) in guard.iter().enumerate() {
@@ -428,6 +424,12 @@ impl StealPool {
         self.wake_queue.waiter()
     }
 
+    /// Wakes one worker waiting on `StealPool` (e.g. on `push_back`).
+    #[inline]
+    pub(crate) fn notify_one(&self) {
+        let _ = self.wake_queue.notify_one();
+    }
+
     /// Wakes all workers waiting on `StealPool` (e.g. on cancellation or `total_len -> 0`).
     #[inline]
     pub(crate) fn notify_all(&self) {
@@ -442,8 +444,9 @@ impl StealPool {
         }
     }
 
-    /// Probes peer deques in round-robin starting at `*victim_hint` for the highest-priority ready
-    /// slot (`UnlockIo` > `EmitBatch` > completed `PendingIo`).
+    /// Probes up to `MAX_STEAL_PROBES` peer deques in round-robin starting at `*victim_hint`
+    /// using non-blocking `try_lock()` for the highest-priority ready slot (`UnlockIo` >
+    /// `EmitBatch` > completed `PendingIo`).
     ///
     /// Returns `None` in 1 atomic load when `total_len() == 0`.
     pub(crate) fn try_steal(
@@ -460,33 +463,33 @@ impl StealPool {
             return None;
         }
         let start = *victim_hint % n;
-        // Pass 1: non-blocking `try_lock` across peers so we never stall on a busy owner.
+        let mut saw_non_empty = false;
         for offset in 0..n {
             let idx = (start + offset) % n;
             let peer = &guard[idx];
-            if Arc::ptr_eq(peer, my_deque) {
+            if Arc::ptr_eq(peer, my_deque) || peer.len.load(Ordering::Relaxed) == 0 {
                 continue;
             }
-            if let Some(stolen) = peer.try_steal_ready(false) {
+            saw_non_empty = true;
+            if let Some(stolen) = peer.try_steal_ready() {
                 *victim_hint = (idx + 1) % n;
                 return Some(stolen);
             }
         }
-        // Pass 2: if total_len > 0 and a peer lock was momentarily contended, do a single blocking
-        // probe so an idle worker doesn't needlessly park when ready work is waiting.
-        if self.total_len.load(Ordering::Acquire) > 0 {
+        if saw_non_empty && self.total_len.load(Ordering::Acquire) > 0 {
             for offset in 0..n {
                 let idx = (start + offset) % n;
                 let peer = &guard[idx];
-                if Arc::ptr_eq(peer, my_deque) {
+                if Arc::ptr_eq(peer, my_deque) || peer.len.load(Ordering::Relaxed) == 0 {
                     continue;
                 }
-                if let Some(stolen) = peer.try_steal_ready(true) {
+                if let Some(stolen) = peer.try_steal_ready() {
                     *victim_hint = (idx + 1) % n;
                     return Some(stolen);
                 }
             }
         }
+        *victim_hint = (start + 1) % n;
         None
     }
 }

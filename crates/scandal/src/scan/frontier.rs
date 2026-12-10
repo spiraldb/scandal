@@ -340,7 +340,7 @@ impl Frontier {
             satisfaction,
             LeaseEvidenceVec::new(),
         ));
-        let _ = self.waiters.notify_all();
+        let _ = self.waiters.notify_one();
     }
 
     /// Pushes a `Scout` to the back.
@@ -363,7 +363,7 @@ impl Frontier {
             satisfaction,
             retained_evidence,
         ));
-        let _ = self.waiters.notify_all();
+        let _ = self.waiters.notify_one();
     }
 
     /// Registers a multi-child `ConcatRun` for lock-free `Cursor::claim_next` + `try_split` stealing.

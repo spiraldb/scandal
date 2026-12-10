@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 
 use std::fmt;
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash};
 #[cfg(all(loom, feature = "loom"))]
 use std::sync::PoisonError;
 
@@ -43,6 +43,16 @@ struct TableMap<K, V> {
     entries: HashMap<K, Arc<FlightSlot<K, V>>, FxBuildHasher>,
 }
 
+#[cfg(all(loom, feature = "loom"))]
+const FLIGHT_SHARDS: usize = 2;
+#[cfg(not(all(loom, feature = "loom")))]
+const FLIGHT_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct FlightShard<K, V> {
+    map: Mutex<TableMap<K, V>>,
+}
+
 /// Waiter-refcounted deduplication table for shared work (dictionary `values`, metadata, footers).
 ///
 /// Guarantees that if the initiating worker drops or aborts mid-flight (`FlightLeader::drop`),
@@ -50,7 +60,7 @@ struct TableMap<K, V> {
 /// leadership (when followers remain) or evict the dead slot (when zero followers remain) —
 /// never hanging any worker (`R1`, `S0`).
 pub struct FlightTable<K, V> {
-    map: Arc<Mutex<TableMap<K, V>>>,
+    shards: Arc<Vec<Arc<FlightShard<K, V>>>>,
 }
 
 impl<K: fmt::Debug, V> fmt::Debug for FlightTable<K, V> {
@@ -72,7 +82,7 @@ where
 impl<K, V> Clone for FlightTable<K, V> {
     fn clone(&self) -> Self {
         Self {
-            map: Arc::clone(&self.map),
+            shards: Arc::clone(&self.shards),
         }
     }
 }
@@ -107,17 +117,33 @@ where
     /// Creates an empty `FlightTable`.
     #[must_use]
     pub fn new() -> Self {
+        let shards: Vec<Arc<FlightShard<K, V>>> = (0..FLIGHT_SHARDS)
+            .map(|_| {
+                Arc::new(FlightShard {
+                    map: Mutex::new(TableMap {
+                        entries: HashMap::with_hasher(FxBuildHasher),
+                    }),
+                })
+            })
+            .collect();
         Self {
-            map: Arc::new(Mutex::new(TableMap {
-                entries: HashMap::with_hasher(FxBuildHasher),
-            })),
+            shards: Arc::new(shards),
         }
+    }
+
+    #[inline]
+    fn shard_for(&self, key: &K) -> &Arc<FlightShard<K, V>> {
+        let idx = (FxBuildHasher.hash_one(key) as usize) & (FLIGHT_SHARDS - 1);
+        &self.shards[idx]
     }
 
     /// Returns the number of tracked flight entries (in-flight or cached `Ready`).
     #[must_use]
     pub fn len(&self) -> usize {
-        Self::lock_map(&self.map).entries.len()
+        self.shards
+            .iter()
+            .map(|s| Self::lock_map(&s.map).entries.len())
+            .sum()
     }
 
     /// Returns `true` if no entries are present.
@@ -128,19 +154,23 @@ where
 
     /// Acquires `key`: returns cached `Hit`, elects caller as `Leader`, or joins as a refcounted `FlightTicket`.
     pub fn acquire(&self, key: K) -> FlightAcquire<K, V> {
-        let mut map_guard = Self::lock_map(&self.map);
+        let shard = self.shard_for(&key);
+        let mut map_guard = Self::lock_map(&shard.map);
 
         if let Some(existing) = map_guard.entries.get(&key).cloned() {
             let mut state = Self::lock_slot(&existing.state);
             match &mut *state {
-                FlightState::Ready(val) => return FlightAcquire::Hit(val.clone()),
+                FlightState::Ready(val) => {
+                    drop(map_guard);
+                    return FlightAcquire::Hit(val.clone());
+                }
                 FlightState::InFlight { waiters, queue } => {
                     *waiters += 1;
                     let _ = queue;
                     drop(state);
                     drop(map_guard);
                     return FlightAcquire::Joined(FlightTicket {
-                        map: Arc::clone(&self.map),
+                        shard: Arc::clone(shard),
                         slot: existing,
                         active: true,
                     });
@@ -156,7 +186,7 @@ where
                     drop(state);
                     drop(map_guard);
                     return FlightAcquire::Leader(FlightLeader {
-                        map: Arc::clone(&self.map),
+                        shard: Arc::clone(shard),
                         slot: existing,
                         resolved: false,
                     });
@@ -178,7 +208,7 @@ where
         drop(map_guard);
 
         FlightAcquire::Leader(FlightLeader {
-            map: Arc::clone(&self.map),
+            shard: Arc::clone(shard),
             slot,
             resolved: false,
         })
@@ -186,7 +216,8 @@ where
 
     /// Removes a cached key from the table if it is not currently `InFlight`.
     pub fn remove(&self, key: &K) -> Option<V> {
-        let mut map_guard = Self::lock_map(&self.map);
+        let shard = self.shard_for(key);
+        let mut map_guard = Self::lock_map(&shard.map);
         let slot = map_guard.entries.get(key)?;
         let state = Self::lock_slot(&slot.state);
         if matches!(&*state, FlightState::Ready(_)) {
@@ -227,7 +258,7 @@ where
 /// [`FlightState::Abandoned`] (or removes it if zero followers are waiting) and wakes all
 /// waiting followers so one promotes to leader without deadlock (`S0`).
 pub struct FlightLeader<K: Eq + Hash + Clone, V: Clone> {
-    map: Arc<Mutex<TableMap<K, V>>>,
+    shard: Arc<FlightShard<K, V>>,
     slot: Arc<FlightSlot<K, V>>,
     resolved: bool,
 }
@@ -266,7 +297,7 @@ impl<K: Eq + Hash + Clone, V: Clone> FlightLeader<K, V> {
     pub fn complete(mut self, result: SharedVortexResult<V>) {
         self.resolved = true;
         let queue_to_wake = {
-            let mut map_guard = FlightTable::<K, V>::lock_map(&self.map);
+            let mut map_guard = FlightTable::<K, V>::lock_map(&self.shard.map);
             let mut state = FlightTable::<K, V>::lock_slot(&self.slot.state);
             let prev_queue = match &*state {
                 FlightState::InFlight { queue, .. } | FlightState::Abandoned { queue, .. } => {
@@ -303,7 +334,7 @@ impl<K: Eq + Hash + Clone, V: Clone> Drop for FlightLeader<K, V> {
             return;
         }
         let queue_to_wake = {
-            let mut map_guard = FlightTable::<K, V>::lock_map(&self.map);
+            let mut map_guard = FlightTable::<K, V>::lock_map(&self.shard.map);
             let mut state = FlightTable::<K, V>::lock_slot(&self.slot.state);
             match &*state {
                 FlightState::InFlight { waiters, queue } => {
@@ -341,7 +372,7 @@ impl<K: Eq + Hash + Clone, V: Clone> Drop for FlightLeader<K, V> {
 
 /// RAII follower subscription to an in-flight computation in [`FlightTable`].
 pub struct FlightTicket<K: Eq + Hash + Clone, V: Clone> {
-    map: Arc<Mutex<TableMap<K, V>>>,
+    shard: Arc<FlightShard<K, V>>,
     slot: Arc<FlightSlot<K, V>>,
     active: bool,
 }
@@ -384,7 +415,7 @@ impl<K: Eq + Hash + Clone, V: Clone> FlightTicket<K, V> {
                 self.active = false;
                 drop(state);
                 FlightPoll::Promoted(FlightLeader {
-                    map: Arc::clone(&self.map),
+                    shard: Arc::clone(&self.shard),
                     slot: Arc::clone(&self.slot),
                     resolved: false,
                 })
@@ -398,7 +429,7 @@ impl<K: Eq + Hash + Clone, V: Clone> Drop for FlightTicket<K, V> {
         if !self.active {
             return;
         }
-        let mut map_guard = FlightTable::<K, V>::lock_map(&self.map);
+        let mut map_guard = FlightTable::<K, V>::lock_map(&self.shard.map);
         let mut state = FlightTable::<K, V>::lock_slot(&self.slot.state);
         match &mut *state {
             FlightState::InFlight { waiters, .. } => {

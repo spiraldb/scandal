@@ -11,9 +11,8 @@ impl Worker {
     ) -> Option<CachedDictFilter> {
         let values_key = DictValuesKey::from_values_plan(values_plan);
         let cur_gen = self.conjunct_dyn_gen(c_idx);
-        let guard = self.dict_filter_cache.read();
-        let entry = guard.get(&(share_id, values_key, c_idx))?;
-        (entry.dyn_gen == cur_gen).then(|| entry.cached.clone())
+        self.dict_filter_cache
+            .get(&(share_id, values_key, c_idx), cur_gen)
     }
 
     pub(super) fn insert_dict_filter_cache(
@@ -25,15 +24,8 @@ impl Worker {
         cached: CachedDictFilter,
     ) {
         let values_key = DictValuesKey::from_values_plan(values_plan);
-        let key = (share_id, values_key, c_idx);
-        let mut guard = self.dict_filter_cache.write();
-        if !guard.contains_key(&key)
-            && guard.len() >= MAX_DICT_FILTER_CACHE_ENTRIES
-            && let Some(evict_key) = guard.keys().next().cloned()
-        {
-            guard.remove(&evict_key);
-        }
-        guard.insert(key, CachedDictFilterEntry { dyn_gen, cached });
+        self.dict_filter_cache
+            .insert((share_id, values_key, c_idx), dyn_gen, cached);
     }
 
     #[inline]

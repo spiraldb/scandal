@@ -12,6 +12,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use arc_swap::ArcSwap;
 use hashbrown::HashMap;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
@@ -63,6 +64,7 @@ pub struct IoScheduler {
     limits: IoLimits,
     budget: Option<SegmentBudget>,
     registry: RwLock<Registry>,
+    shards: ArcSwap<Vec<Option<Arc<ObjectShard>>>>,
     formable: Mutex<VecDeque<Arc<ObjectShard>>>,
     formable_len: PaddedUsize,
     forming_reads: PaddedUsize,
@@ -109,6 +111,7 @@ impl IoScheduler {
                 by_identity: HashMap::with_hasher(FxBuildHasher),
                 next_id: 1,
             }),
+            shards: ArcSwap::from_pointee(Vec::new()),
             formable: Mutex::new(VecDeque::new()),
             formable_len: PaddedUsize(AtomicUsize::new(0)),
             forming_reads: PaddedUsize(AtomicUsize::new(0)),
@@ -177,15 +180,30 @@ impl IoScheduler {
             queued_in_formable: AtomicBool::new(false),
         });
         reg.by_identity.insert(spec.identity, id);
-        reg.by_id.insert(id, shard);
+        reg.by_id.insert(id, Arc::clone(&shard));
+        let idx = id.0 as usize;
+        let current = self.shards.load();
+        let mut next = (**current).clone();
+        if next.len() <= idx {
+            next.resize(idx + 1, None);
+        }
+        next[idx] = Some(shard);
+        self.shards.store(Arc::new(next));
         id
+    }
+
+    #[inline]
+    fn shard(&self, id: ObjectId) -> Option<Arc<ObjectShard>> {
+        self.shards
+            .load()
+            .get(id.0 as usize)
+            .and_then(|s| s.as_ref().map(Arc::clone))
     }
 
     /// Looks up the `ObjectSpec` for a registered `ObjectId`.
     #[must_use]
     pub fn registration(&self, id: ObjectId) -> Option<ObjectSpec> {
-        let reg = self.registry.read();
-        let shard = reg.by_id.get(&id)?;
+        let shard = self.shard(id)?;
         let mut spec = shard.spec.clone();
         let rtt = shard.latency_rtt_ns.load(Ordering::Relaxed);
         let bw = shard.latency_bw_bps.load(Ordering::Relaxed);
@@ -200,8 +218,7 @@ impl IoScheduler {
     /// for `id` in $O(1)$ without cloning `ObjectSpec`.
     #[must_use]
     pub fn latency_profile(&self, id: ObjectId) -> Option<ObjectLatencyProfile> {
-        let reg = self.registry.read();
-        let shard = reg.by_id.get(&id)?;
+        let shard = self.shard(id)?;
         Some(ObjectLatencyProfile::new(
             shard.latency_rtt_ns.load(Ordering::Relaxed),
             shard.latency_bw_bps.load(Ordering::Relaxed),
@@ -248,8 +265,7 @@ impl IoScheduler {
         complete_ns: u64,
         bytes_transferred: u64,
     ) {
-        let reg = self.registry.read();
-        let Some(shard) = reg.by_id.get(&id) else {
+        let Some(shard) = self.shard(id) else {
             return;
         };
         let prev = ObjectLatencyProfile::new(
@@ -291,6 +307,13 @@ impl IoScheduler {
             let mut reg = self.registry.write();
             if let Some(shard) = reg.by_id.remove(&id) {
                 let _ = reg.by_identity.remove(&shard.spec.identity);
+                let idx = id.0 as usize;
+                let current = self.shards.load();
+                if idx < current.len() {
+                    let mut next = (**current).clone();
+                    next[idx] = None;
+                    self.shards.store(Arc::new(next));
+                }
                 Some(shard)
             } else {
                 None
@@ -474,7 +497,7 @@ impl IoScheduler {
     /// Returns the known byte length of `object_id` if provided at registration or resolved via a `Suffix` read.
     #[must_use]
     pub fn object_len(&self, object_id: ObjectId) -> Option<u64> {
-        let shard = self.registry.read().by_id.get(&object_id).cloned()?;
+        let shard = self.shard(object_id)?;
         let demand = shard.demand.lock();
         demand.object_len
     }

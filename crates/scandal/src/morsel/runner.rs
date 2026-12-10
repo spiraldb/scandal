@@ -1,20 +1,6 @@
-//! `MorselRunner`: 5-stage adaptive execution loop with EWMA `(conjunct_id, plan_shape_hash)` ordering.
+//! Lock-free EWMA `(conjunct_id, plan_shape_hash)` ordering and advisory dynamic bailout.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-
-use parking_lot::{Mutex, RwLock};
-use rustc_hash::FxHashMap;
-
-use crate::compile::Blueprint;
-use crate::kernel::Evidence;
-use crate::plan::{Chunking, RowSet};
-
-use super::canonical_slots::CanonicalSlots;
-use super::col_cache::ColumnCache;
-use super::state::MorselState;
-
-/// Pass-rate threshold (`40.0%` = `400,000` ppm) at or above which an advisory dynamic conjunct
 /// is treated as unselective (since upstream operators already re-apply advisory dynamic filters,
 /// evaluating them inside the scan only pays off when low selectivity skips substantial payload work).
 pub const UNSELECTIVE_DYNAMIC_PPM: u64 = 400_000;
@@ -26,29 +12,102 @@ pub const UNSELECTIVE_DYNAMIC_WARMUP: u32 = 4;
 /// Maximum number of morsels skipped between periodic re-probes at an unchanged `dyn_gen`.
 pub const MAX_DYNAMIC_SKIP_BACKOFF: u32 = 32;
 
-#[derive(Clone, Copy, Debug, Default)]
-struct DynamicBailoutState {
-    initialized: bool,
-    dyn_gen: u64,
-    unselective_streak: u32,
-    current_backoff: u32,
-    remaining_skips: u32,
+const EWMA_SLOTS: usize = 256;
+const EWMA_PROBE_LEN: usize = 4;
+const MAX_TRACKED_CONJUNCTS: usize = 64;
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct EwmaSlot {
+    /// `0` = empty; otherwise `((conjunct_id + 1) << 48) | (shape_hash & 0x0000_FFFF_FFFF_FFFF)`.
+    tag: AtomicU64,
+    score: AtomicU64,
+    selectivity_ppm: AtomicU64,
 }
 
-/// Lock-free / RwLock-sharded EWMA cost-per-elimination and selectivity tracker keyed by
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct AtomicDynamicBailout {
+    /// `0` = uninitialized; otherwise `dyn_gen + 1`.
+    dyn_gen_plus_one: AtomicU64,
+    /// Packed `(unselective_streak: u16, current_backoff: u16, remaining_skips: u16)`.
+    counters: AtomicU64,
+}
+
+impl AtomicDynamicBailout {
+    #[inline]
+    fn pack(streak: u16, backoff: u16, skips: u16) -> u64 {
+        u64::from(streak) | (u64::from(backoff) << 16) | (u64::from(skips) << 32)
+    }
+
+    #[inline]
+    fn unpack(v: u64) -> (u16, u16, u16) {
+        (
+            (v & 0xFFFF) as u16,
+            ((v >> 16) & 0xFFFF) as u16,
+            ((v >> 32) & 0xFFFF) as u16,
+        )
+    }
+}
+
+const EMPTY_TAG: u64 = 0;
+const CLAIMING_TAG: u64 = u64::MAX;
+const TOMBSTONE_TAG: u64 = u64::MAX - 1;
+
+/// Lock-free cache-line-padded EWMA cost-per-elimination and selectivity tracker keyed by
 /// `(conjunct_id, plan_shape_hash)`, plus adaptive exponential backoff with periodic and
 /// `dyn_gen`-triggered re-probing for advisory dynamic conjuncts.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ConjunctEwmaTable {
-    entries: RwLock<FxHashMap<(usize, u64), (AtomicU64, AtomicU64)>>,
-    dynamic_bailout: Mutex<Vec<DynamicBailoutState>>,
+    entries: Box<[EwmaSlot; EWMA_SLOTS]>,
+    dynamic_bailout: Box<[AtomicDynamicBailout; MAX_TRACKED_CONJUNCTS]>,
+}
+
+impl Default for ConjunctEwmaTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ConjunctEwmaTable {
     /// Creates a new `ConjunctEwmaTable`.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            entries: Box::new(std::array::from_fn(|_| EwmaSlot::default())),
+            dynamic_bailout: Box::new(std::array::from_fn(|_| AtomicDynamicBailout::default())),
+        }
+    }
+
+    #[inline]
+    fn make_tag(conjunct_id: usize, shape_hash: u64) -> u64 {
+        let cid = ((conjunct_id as u64).saturating_add(1)).min(0xFFFE);
+        (cid << 48) | (shape_hash & 0x0000_FFFF_FFFF_FFFF)
+    }
+
+    #[inline]
+    fn bucket_start(conjunct_id: usize, shape_hash: u64) -> usize {
+        let mixed = shape_hash
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(conjunct_id as u64);
+        (mixed as usize) & (EWMA_SLOTS - 1)
+    }
+
+    #[inline]
+    fn find_slot(&self, conjunct_id: usize, shape_hash: u64) -> Option<&EwmaSlot> {
+        let tag = Self::make_tag(conjunct_id, shape_hash);
+        let start = Self::bucket_start(conjunct_id, shape_hash);
+        for probe in 0..EWMA_PROBE_LEN {
+            let slot = &self.entries[(start + probe) & (EWMA_SLOTS - 1)];
+            let cur = slot.tag.load(Ordering::Acquire);
+            if cur == tag {
+                return Some(slot);
+            }
+            if cur == EMPTY_TAG {
+                return None;
+            }
+        }
+        None
     }
 
     /// Updates the EWMA score (`cost_ns / elimination_rate`) and pass-rate (`selectivity_ppm`)
@@ -57,80 +116,105 @@ impl ConjunctEwmaTable {
         let elim_ppm = 1_000_000_u64.saturating_sub(selectivity_ppm).max(1);
         let sample = cost_ns.saturating_mul(1_000_000) / elim_ppm;
         let sel_clamped = selectivity_ppm.min(1_000_000);
-        if let Some((score_atom, sel_atom)) = self.entries.read().get(&(conjunct_id, shape_hash)) {
-            let prev = score_atom.load(Ordering::Relaxed);
-            score_atom.store((prev * 3 + sample) / 4, Ordering::Relaxed);
-            let prev_sel = sel_atom.load(Ordering::Relaxed);
-            sel_atom.store((prev_sel * 3 + sel_clamped) / 4, Ordering::Relaxed);
-            return;
+        let tag = Self::make_tag(conjunct_id, shape_hash);
+        let start = Self::bucket_start(conjunct_id, shape_hash);
+
+        for probe in 0..EWMA_PROBE_LEN {
+            let slot = &self.entries[(start + probe) & (EWMA_SLOTS - 1)];
+            let cur = slot.tag.load(Ordering::Acquire);
+            if cur == tag {
+                let prev = slot.score.load(Ordering::Relaxed);
+                slot.score.store((prev * 3 + sample) / 4, Ordering::Relaxed);
+                let prev_sel = slot.selectivity_ppm.load(Ordering::Relaxed);
+                slot.selectivity_ppm
+                    .store((prev_sel * 3 + sel_clamped) / 4, Ordering::Relaxed);
+                return;
+            }
+            if (cur == EMPTY_TAG || cur == TOMBSTONE_TAG)
+                && slot
+                    .tag
+                    .compare_exchange(cur, CLAIMING_TAG, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                slot.score.store(sample, Ordering::Relaxed);
+                slot.selectivity_ppm.store(sel_clamped, Ordering::Relaxed);
+                slot.tag.store(tag, Ordering::Release);
+                return;
+            }
         }
-        let mut guard = self.entries.write();
-        let (score_atom, sel_atom) = guard
-            .entry((conjunct_id, shape_hash))
-            .or_insert_with(|| (AtomicU64::new(sample), AtomicU64::new(sel_clamped)));
-        let prev = score_atom.load(Ordering::Relaxed);
-        score_atom.store((prev * 3 + sample) / 4, Ordering::Relaxed);
-        let prev_sel = sel_atom.load(Ordering::Relaxed);
-        sel_atom.store((prev_sel * 3 + sel_clamped) / 4, Ordering::Relaxed);
     }
 
     /// Clears EWMA cost/selectivity entries for `conjunct_id` (used when `dyn_gen` advances so
     /// newly tightened dynamic predicates immediately recover ordering priority).
     pub fn reset_conjunct(&self, conjunct_id: usize) {
-        self.entries
-            .write()
-            .retain(|&(cid, _), _| cid != conjunct_id);
+        let cid_prefix = ((conjunct_id as u64).saturating_add(1)).min(0xFFFE);
+        for slot in self.entries.iter() {
+            let cur = slot.tag.load(Ordering::Relaxed);
+            if cur != EMPTY_TAG
+                && cur != TOMBSTONE_TAG
+                && cur != CLAIMING_TAG
+                && (cur >> 48) == cid_prefix
+            {
+                slot.tag.store(TOMBSTONE_TAG, Ordering::Release);
+            }
+        }
     }
 
     /// Decides whether an **advisory** dynamic conjunct (`conjunct_id` at live `cur_dyn_gen`)
     /// should skip evaluation on the current morsel.
-    ///
-    /// - Immediately resets backoff + EWMA and returns `false` (evaluate) whenever `cur_dyn_gen`
-    ///   advances.
-    /// - Evaluates during warmup (`< UNSELECTIVE_DYNAMIC_WARMUP` consecutive unselective morsels).
-    /// - Once unselective, skips `1, 2, 4, 8, 16, 32` morsels exponentially, returning `false`
-    ///   (evaluate) on each periodic re-probe boundary so skewed data distributions recover
-    ///   without requiring a `dyn_gen` bump.
     pub fn should_skip_advisory_dynamic(&self, conjunct_id: usize, cur_dyn_gen: u64) -> bool {
-        let mut reset_ewma = false;
-        let skip = {
-            let mut guard = self.dynamic_bailout.lock();
-            if guard.len() <= conjunct_id {
-                guard.resize(conjunct_id + 1, DynamicBailoutState::default());
+        let Some(st) = self.dynamic_bailout.get(conjunct_id) else {
+            return false;
+        };
+        let target_gen = cur_dyn_gen.saturating_add(1);
+        let mut prev_gen = st.dyn_gen_plus_one.load(Ordering::Acquire);
+        while target_gen > prev_gen {
+            match st.dyn_gen_plus_one.compare_exchange_weak(
+                prev_gen,
+                target_gen,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    st.counters.store(0, Ordering::Relaxed);
+                    if prev_gen != 0 {
+                        self.reset_conjunct(conjunct_id);
+                    }
+                    return false;
+                }
+                Err(actual) => prev_gen = actual,
             }
-            let st = &mut guard[conjunct_id];
-            if !st.initialized || st.dyn_gen != cur_dyn_gen {
-                reset_ewma = st.initialized && st.dyn_gen != cur_dyn_gen;
-                *st = DynamicBailoutState {
-                    initialized: true,
-                    dyn_gen: cur_dyn_gen,
-                    unselective_streak: 0,
-                    current_backoff: 0,
-                    remaining_skips: 0,
-                };
-                false
-            } else if st.unselective_streak < UNSELECTIVE_DYNAMIC_WARMUP {
-                false
-            } else if st.remaining_skips > 0 {
-                st.remaining_skips -= 1;
-                true
+        }
+        if target_gen < prev_gen {
+            return false;
+        }
+
+        let mut cur = st.counters.load(Ordering::Relaxed);
+        loop {
+            let (streak, backoff, skips) = AtomicDynamicBailout::unpack(cur);
+            if u32::from(streak) < UNSELECTIVE_DYNAMIC_WARMUP {
+                return false;
+            }
+            let (next, should_skip) = if skips > 0 {
+                (AtomicDynamicBailout::pack(streak, backoff, skips - 1), true)
             } else {
-                // Periodic re-probe morsel: pre-arm the next doubled skip window (if the probe
-                // finds `< UNSELECTIVE_DYNAMIC_PPM`, `record_dynamic_selectivity` zeroes it!).
-                let next_backoff = st
-                    .current_backoff
+                let next_backoff = u32::from(backoff)
                     .max(1)
                     .saturating_mul(2)
-                    .min(MAX_DYNAMIC_SKIP_BACKOFF);
-                st.current_backoff = next_backoff;
-                st.remaining_skips = next_backoff;
-                false
+                    .min(MAX_DYNAMIC_SKIP_BACKOFF) as u16;
+                (
+                    AtomicDynamicBailout::pack(streak, next_backoff, next_backoff),
+                    false,
+                )
+            };
+            match st
+                .counters
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return should_skip,
+                Err(actual) => cur = actual,
             }
-        };
-        if reset_ewma {
-            self.reset_conjunct(conjunct_id);
         }
-        skip
     }
 
     /// Records the observed pass-rate (`selectivity_ppm` in `0..=1_000_000`) of evaluating a
@@ -141,46 +225,48 @@ impl ConjunctEwmaTable {
         observed_dyn_gen: u64,
         selectivity_ppm: u64,
     ) {
+        let Some(st) = self.dynamic_bailout.get(conjunct_id) else {
+            return;
+        };
+        let target_gen = observed_dyn_gen.saturating_add(1);
         let mut reset_ewma = false;
-        {
-            let mut guard = self.dynamic_bailout.lock();
-            if guard.len() <= conjunct_id {
-                guard.resize(conjunct_id + 1, DynamicBailoutState::default());
-            }
-            let st = &mut guard[conjunct_id];
-            if !st.initialized {
-                st.initialized = true;
-                st.dyn_gen = observed_dyn_gen;
-            } else if observed_dyn_gen < st.dyn_gen {
-                return;
-            } else if observed_dyn_gen > st.dyn_gen {
-                reset_ewma = true;
-                *st = DynamicBailoutState {
-                    initialized: true,
-                    dyn_gen: observed_dyn_gen,
-                    unselective_streak: 0,
-                    current_backoff: 0,
-                    remaining_skips: 0,
-                };
-            }
+        let prev_gen = st.dyn_gen_plus_one.load(Ordering::Acquire);
+        if prev_gen == 0 {
+            st.dyn_gen_plus_one.store(target_gen, Ordering::Release);
+        } else if target_gen < prev_gen {
+            return;
+        } else if target_gen > prev_gen {
+            reset_ewma = true;
+            st.counters.store(0, Ordering::Relaxed);
+            st.dyn_gen_plus_one.store(target_gen, Ordering::Release);
+        }
 
-            let ewma_unselective = reset_ewma
-                || self
-                    .selectivity_ppm(conjunct_id, 0)
-                    .is_none_or(|ewma_sel| ewma_sel >= UNSELECTIVE_DYNAMIC_PPM);
-            if selectivity_ppm >= UNSELECTIVE_DYNAMIC_PPM && ewma_unselective {
-                let prev_streak = st.unselective_streak;
-                st.unselective_streak = st.unselective_streak.saturating_add(1);
-                if prev_streak < UNSELECTIVE_DYNAMIC_WARMUP
-                    && st.unselective_streak >= UNSELECTIVE_DYNAMIC_WARMUP
+        let ewma_unselective = reset_ewma
+            || self
+                .selectivity_ppm(conjunct_id, 0)
+                .is_none_or(|ewma_sel| ewma_sel >= UNSELECTIVE_DYNAMIC_PPM);
+
+        let mut cur = st.counters.load(Ordering::Relaxed);
+        loop {
+            let (streak, backoff, skips) = AtomicDynamicBailout::unpack(cur);
+            let next = if selectivity_ppm >= UNSELECTIVE_DYNAMIC_PPM && ewma_unselective {
+                let next_streak = streak.saturating_add(1);
+                if u32::from(streak) < UNSELECTIVE_DYNAMIC_WARMUP
+                    && u32::from(next_streak) >= UNSELECTIVE_DYNAMIC_WARMUP
                 {
-                    st.current_backoff = 1;
-                    st.remaining_skips = 1;
+                    AtomicDynamicBailout::pack(next_streak, 1, 1)
+                } else {
+                    AtomicDynamicBailout::pack(next_streak, backoff, skips)
                 }
             } else {
-                st.unselective_streak = 0;
-                st.current_backoff = 0;
-                st.remaining_skips = 0;
+                AtomicDynamicBailout::pack(0, 0, 0)
+            };
+            match st
+                .counters
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
             }
         }
         if reset_ewma {
@@ -191,19 +277,15 @@ impl ConjunctEwmaTable {
     /// Returns the EWMA score for `(conjunct_id, shape_hash)`, or `u64::MAX` if unseen.
     #[must_use]
     pub fn score(&self, conjunct_id: usize, shape_hash: u64) -> u64 {
-        self.entries
-            .read()
-            .get(&(conjunct_id, shape_hash))
-            .map_or(u64::MAX, |(a, _)| a.load(Ordering::Relaxed))
+        self.find_slot(conjunct_id, shape_hash)
+            .map_or(u64::MAX, |s| s.score.load(Ordering::Relaxed))
     }
 
     /// Returns the EWMA pass-rate in parts-per-million `[0..=1_000_000]`, or `None` if unseen.
     #[must_use]
     pub fn selectivity_ppm(&self, conjunct_id: usize, shape_hash: u64) -> Option<u64> {
-        self.entries
-            .read()
-            .get(&(conjunct_id, shape_hash))
-            .map(|(_, s)| s.load(Ordering::Relaxed))
+        self.find_slot(conjunct_id, shape_hash)
+            .map(|s| s.selectivity_ppm.load(Ordering::Relaxed))
     }
 
     /// Returns conjunct indices sorted by ascending EWMA `cost / elimination_rate`.
@@ -215,152 +297,11 @@ impl ConjunctEwmaTable {
     pub fn ordered_conjuncts(&self, num_conjuncts: usize, shape_hash: u64) -> Vec<usize> {
         const UNSEEN_PRIOR_SCORE: u64 = 2_000;
         let mut indices: Vec<usize> = (0..num_conjuncts).collect();
-        let guard = self.entries.read();
         indices.sort_by_key(|&id| {
-            guard
-                .get(&(id, shape_hash))
-                .map_or(UNSEEN_PRIOR_SCORE, |(a, _)| a.load(Ordering::Relaxed))
+            self.find_slot(id, shape_hash)
+                .map_or(UNSEEN_PRIOR_SCORE, |s| s.score.load(Ordering::Relaxed))
         });
         indices
-    }
-}
-
-/// Adaptive 5-stage morsel execution runner.
-#[derive(Debug)]
-pub struct MorselRunner {
-    blueprint: Arc<Blueprint>,
-    canonical_slots: Arc<CanonicalSlots>,
-    col_cache: ColumnCache,
-    chunking: Chunking,
-    evidence: Evidence,
-    state: MorselState,
-}
-
-impl MorselRunner {
-    /// Creates a new `MorselRunner` for `initial_rows`.
-    #[must_use]
-    pub fn new(
-        blueprint: Arc<Blueprint>,
-        canonical_slots: Arc<CanonicalSlots>,
-        chunking: Chunking,
-        initial_rows: RowSet,
-    ) -> Self {
-        let evidence = Evidence::new(blueprint.conjuncts.len());
-        Self {
-            blueprint,
-            canonical_slots,
-            col_cache: ColumnCache::new(),
-            chunking,
-            evidence,
-            state: MorselState::Init {
-                live_rows: initial_rows,
-            },
-        }
-    }
-
-    /// Returns the current `MorselState`.
-    #[must_use]
-    pub fn state(&self) -> &MorselState {
-        &self.state
-    }
-
-    /// Returns the shared `CanonicalSlots`.
-    #[must_use]
-    pub fn canonical_slots(&self) -> &Arc<CanonicalSlots> {
-        &self.canonical_slots
-    }
-
-    /// Returns a mutable reference to the morsel-local `ColumnCache`.
-    pub fn col_cache_mut(&mut self) -> &mut ColumnCache {
-        &mut self.col_cache
-    }
-
-    /// Returns a mutable reference to the morsel `Evidence`.
-    pub fn evidence_mut(&mut self) -> &mut Evidence {
-        &mut self.evidence
-    }
-
-    /// Returns the `Blueprint`.
-    #[must_use]
-    pub fn blueprint(&self) -> &Arc<Blueprint> {
-        &self.blueprint
-    }
-
-    /// Returns the configured `Chunking`.
-    #[must_use]
-    pub fn chunking(&self) -> Chunking {
-        self.chunking
-    }
-
-    /// Advances the `MorselState` machine by one step.
-    pub fn step(&mut self) {
-        self.state = match &self.state {
-            MorselState::Init { live_rows } => {
-                if live_rows.is_empty() {
-                    MorselState::Done
-                } else {
-                    MorselState::CheckDeletes {
-                        live_rows: live_rows.clone(),
-                    }
-                }
-            }
-            MorselState::CheckDeletes { live_rows } => {
-                if live_rows.is_empty() {
-                    MorselState::Done
-                } else if self.blueprint.is_aggregate() && self.evidence.all_satisfied(live_rows) {
-                    MorselState::TryZoneAgg {
-                        live_rows: live_rows.clone(),
-                    }
-                } else if self.blueprint.conjuncts.is_empty() {
-                    MorselState::Sink {
-                        live_rows: live_rows.clone(),
-                    }
-                } else {
-                    MorselState::AwaitIo {
-                        live_rows: live_rows.clone(),
-                        conjunct_idx: 0,
-                    }
-                }
-            }
-            MorselState::TryZoneAgg { live_rows } => {
-                if self.blueprint.conjuncts.is_empty() {
-                    MorselState::Sink {
-                        live_rows: live_rows.clone(),
-                    }
-                } else {
-                    MorselState::AwaitIo {
-                        live_rows: live_rows.clone(),
-                        conjunct_idx: 0,
-                    }
-                }
-            }
-            MorselState::AwaitIo {
-                live_rows,
-                conjunct_idx,
-            } => MorselState::Eval {
-                live_rows: live_rows.clone(),
-                conjunct_idx: *conjunct_idx,
-            },
-            MorselState::Eval {
-                live_rows,
-                conjunct_idx,
-            } => {
-                let next_idx = conjunct_idx + 1;
-                if live_rows.is_empty() {
-                    MorselState::Done
-                } else if next_idx < self.blueprint.conjuncts.len() {
-                    MorselState::AwaitIo {
-                        live_rows: live_rows.clone(),
-                        conjunct_idx: next_idx,
-                    }
-                } else {
-                    MorselState::Sink {
-                        live_rows: live_rows.clone(),
-                    }
-                }
-            }
-            MorselState::Sink { .. } | MorselState::Done => MorselState::Done,
-        };
     }
 }
 

@@ -6,8 +6,6 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
 use vortex_array::ArrayRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -22,7 +20,7 @@ use crate::compile::Blueprint;
 use crate::host::HostScanTelemetry;
 use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{IoIntent, IoLimits, IoRequest, IoScheduler, IoScope};
-use crate::kernel::{DynamicFilter, LateMatCostGate, LateMaterializationMode};
+use crate::kernel::{LateMatCostGate, LateMaterializationMode};
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
 use crate::plan::{
     AggRequest, BoundExpression, Chunking, DynamicExprUpdates, Emit, NumericalAggregateOpts, Plan,
@@ -428,7 +426,6 @@ pub struct Scan {
     dict_filter_cache: SharedDictFilterCache,
     conjunct_dyn_updates: Arc<[Option<DynamicExprUpdates>]>,
     ewma: Arc<ConjunctEwmaTable>,
-    dynamic_filter: Arc<DynamicFilter>,
     telemetry: Arc<SharedScanTelemetry>,
     cancelled: Arc<AtomicBool>,
     active_workers: Arc<AtomicUsize>,
@@ -537,10 +534,9 @@ impl Scan {
             io_scope,
             session: super::worker::WORKER_SESSION.clone(),
             canonical_slots: Arc::new(CanonicalSlots::new()),
-            dict_filter_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            dict_filter_cache: Arc::new(super::compute::ShardedDictFilterCache::new()),
             conjunct_dyn_updates,
             ewma: Arc::new(ConjunctEwmaTable::new()),
-            dynamic_filter: Arc::new(DynamicFilter::new()),
             telemetry: Arc::new(SharedScanTelemetry::new()),
             cancelled: Arc::new(AtomicBool::new(false)),
             active_workers: Arc::new(AtomicUsize::new(0)),
@@ -849,7 +845,7 @@ impl Scan {
             ob.cancel();
         }
         self.canonical_slots.clear();
-        self.dict_filter_cache.write().clear();
+        self.dict_filter_cache.clear();
         self.frontier.notify_waiters();
         self.steal_pool.notify_all();
     }
@@ -903,12 +899,6 @@ impl Scan {
     #[must_use]
     pub fn scheduler(&self) -> &Arc<IoScheduler> {
         &self.scheduler
-    }
-
-    /// Returns the low-level row-set `Evidence` `DynamicFilter`.
-    #[must_use]
-    pub fn dynamic_filter(&self) -> &Arc<DynamicFilter> {
-        &self.dynamic_filter
     }
 
     /// Returns the `OrderMode`.

@@ -1,32 +1,7 @@
-//! Explicit state-machine enums for `MorselRunner` and `ListPack`.
+//! Explicit state-machine enums for list reading.
 
 use crate::budget::SegmentPermit;
 use crate::plan::RowSet;
-
-/// Execution phase of a single morsel inside `MorselRunner`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MorselState {
-    /// Initial state: check 0-I/O summary, `Evidence`, and `DynamicFilter` generation.
-    Init { live_rows: RowSet },
-    /// Evaluating or fetching `DeleteSource` mask.
-    CheckDeletes { live_rows: RowSet },
-    /// Attempting 0-I/O `EvidenceSource::eval_aggregate` fast path.
-    TryZoneAgg { live_rows: RowSet },
-    /// Staging and awaiting `ReadBatch` (`Fetch` + `Announce`) for next conjunct or projection.
-    AwaitIo {
-        live_rows: RowSet,
-        conjunct_idx: usize,
-    },
-    /// Evaluating decoded arrays via `CanonicalSlots` and `ColumnCache`.
-    Eval {
-        live_rows: RowSet,
-        conjunct_idx: usize,
-    },
-    /// Sinking surviving rows through `Chunking` or `AggAccumulator`.
-    Sink { live_rows: RowSet },
-    /// Morsel completed.
-    Done,
-}
 
 /// Execution phase of `ListPack` (`Plan::Nested`), ensuring offsets permit is dropped before `NeedElements`.
 #[derive(Debug)]

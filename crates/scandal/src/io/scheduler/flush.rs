@@ -36,7 +36,7 @@ impl IoScheduler {
 
         // 1. Process staged releases grouped by consecutive `ObjectId`.
         if !session.releasing.is_empty() {
-            let reg = self.registry.read();
+            let shards = self.shards.load();
             let mut r_idx = 0;
             while r_idx < session.releasing.len() {
                 let obj = session.releasing[r_idx].0.object;
@@ -44,7 +44,7 @@ impl IoScheduler {
                 while r_idx < session.releasing.len() && session.releasing[r_idx].0.object == obj {
                     r_idx += 1;
                 }
-                if let Some(shard) = reg.by_id.get(&obj) {
+                if let Some(shard) = shards.get(obj.0 as usize).and_then(|s| s.as_ref()) {
                     let mut demand = shard.demand.lock();
                     let mut released_held_bytes = 0usize;
                     let mut any_removed_held = false;
@@ -81,7 +81,7 @@ impl IoScheduler {
                     .flushed_fetches
                     .fetch_add(fetch_cnt, Ordering::Release);
             }
-            let reg = self.registry.read();
+            let shards = self.shards.load();
             let mut immediate_hits: SmallVec<[ImmediateHit; 4]> = SmallVec::new();
             let mut touched_this_flush: SmallVec<[ObjectId; 4]> = SmallVec::new();
             let mut idx = 0;
@@ -96,7 +96,7 @@ impl IoScheduler {
                 }
                 let run_end = idx;
 
-                let Some(shard) = reg.by_id.get(&obj_id) else {
+                let Some(shard) = shards.get(obj_id.0 as usize).and_then(|s| s.as_ref()) else {
                     for (req, batch_opt) in session.flushing[run_start..run_end].iter_mut() {
                         if req.intent.delivers_completion() {
                             immediate_hits.push((

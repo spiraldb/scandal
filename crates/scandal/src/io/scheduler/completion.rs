@@ -27,7 +27,7 @@ impl IoScheduler {
         let object_id = id.object();
         let read_seq = id.read_seq();
 
-        let Some(shard) = self.registry.read().by_id.get(&object_id).cloned() else {
+        let Some(shard) = self.shard(object_id) else {
             return;
         };
 
@@ -323,9 +323,9 @@ impl IoScheduler {
     ) -> usize {
         let (mut freed, mut freed_slabs) = current_demand.evict_held_host_bytes(target_bytes);
         if freed < target_bytes {
-            let reg = self.registry.read();
-            for (&id, shard) in &reg.by_id {
-                if id == current_id {
+            let shards = self.shards.load();
+            for shard in shards.iter().flatten() {
+                if shard.id == current_id {
                     continue;
                 }
                 if let Some(mut sibling) = shard.demand.try_lock() {
@@ -355,9 +355,8 @@ impl IoScheduler {
     pub(crate) fn drop_scope(&self, scope_id: ScopeId, objects: &[ObjectId]) {
         let mut released_held = false;
         {
-            let reg = self.registry.read();
             for &obj_id in objects {
-                let Some(shard) = reg.by_id.get(&obj_id) else {
+                let Some(shard) = self.shard(obj_id) else {
                     continue;
                 };
                 let mut demand = shard.demand.lock();

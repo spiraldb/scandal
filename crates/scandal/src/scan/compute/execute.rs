@@ -326,12 +326,9 @@ impl ComputeWork {
                 let bp = Arc::clone(&runtime.blueprint);
                 let c_idx = order[step];
                 let values_key = DictValuesKey::from_values_plan(&values_plan);
-                let cached_hit = {
-                    let guard = runtime.dict_filter_cache.read();
-                    guard.get(&(share_id, values_key, c_idx)).and_then(|entry| {
-                        (entry.dyn_gen == gen_before).then(|| entry.cached.clone())
-                    })
-                };
+                let cached_hit = runtime
+                    .dict_filter_cache
+                    .get(&(share_id, values_key, c_idx), gen_before);
                 let cached = if let Some(hit) = cached_hit {
                     hit
                 } else {
