@@ -357,6 +357,7 @@ impl SkippedPageDecoder {
             )?;
             let mut fused_codes = BufferMut::<u32>::with_capacity(total_sel_rows);
             let mut validity_buf: Option<vortex_buffer::BitBufferMut> = None;
+            let mut page_codes_scratch = BufferMut::<u32>::empty();
             for ((item, page), (local_span, page_offset, span_len)) in
                 work.iter().zip(pages.iter()).zip(page_spans.iter())
             {
@@ -440,54 +441,80 @@ impl SkippedPageDecoder {
                     }
                     vortex_mask::Mask::Values(vals) => {
                         let prior_len = fused_codes.len();
-                        let decoded = ParquetDictDecoder::decode_codes_only(
-                            page,
-                            descr,
-                            dict_len,
-                            nullable_codes,
-                        )?;
-                        let prim = decoded.as_opt::<Primitive>().ok_or_else(|| {
-                            vortex_err!("Expected PrimitiveArray from decode_codes_only")
-                        })?;
-                        let codes_slice = prim.as_slice::<u32>();
-                        let bit_buf = vals.bit_buffer();
-                        for idx in bit_buf.set_indices() {
-                            if let Some(&code) = codes_slice.get(page_offset + idx) {
-                                fused_codes.push(code);
-                            }
+                        let (encoded_codes, page_valid) =
+                            DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
+                        let present = page_valid.present_count();
+                        page_codes_scratch.clear();
+                        if present > 0 {
+                            let (&bit_width, code_stream) = encoded_codes.split_first().ok_or_else(|| {
+                                vortex_err!("Empty Parquet dictionary code stream")
+                            })?;
+                            HybridRleDecoder::decode_u32_append(
+                                code_stream,
+                                bit_width,
+                                present,
+                                dict_len,
+                                &mut page_codes_scratch,
+                            )?;
                         }
-                        let sel_len = fused_codes.len() - prior_len;
-                        let prim_val = prim.validity()?;
-                        match &prim_val {
-                            Validity::NonNullable | Validity::AllValid => {
-                                if let Some(b) = validity_buf.as_mut() {
-                                    b.append_n(true, sel_len);
+                        let bit_buf = vals.bit_buffer();
+                        if page_valid.is_all_present() {
+                            let codes_slice = page_codes_scratch.as_slice();
+                            for idx in bit_buf.set_indices() {
+                                if let Some(&code) = codes_slice.get(page_offset + idx) {
+                                    fused_codes.push(code);
                                 }
                             }
-                            Validity::AllInvalid => {
-                                let b = validity_buf.get_or_insert_with(|| {
-                                    let mut nb =
-                                        vortex_buffer::BitBufferMut::with_capacity(total_sel_rows);
-                                    nb.append_n(true, prior_len);
-                                    nb
-                                });
-                                b.append_n(false, sel_len);
+                            let sel_len = fused_codes.len() - prior_len;
+                            if let Some(b) = validity_buf.as_mut() {
+                                b.append_n(true, sel_len);
                             }
-                            Validity::Array(arr) => {
-                                let b = validity_buf.get_or_insert_with(|| {
-                                    let mut nb =
-                                        vortex_buffer::BitBufferMut::with_capacity(total_sel_rows);
-                                    nb.append_n(true, prior_len);
-                                    nb
-                                });
-                                let bool_arr = arr
-                                    .as_opt::<Bool>()
-                                    .ok_or_else(|| vortex_err!("Expected Bool validity array"))?;
-                                let v_bits = bool_arr.to_bit_buffer();
-                                for idx in bit_buf.set_indices() {
-                                    let page_idx = page_offset + idx;
-                                    if page_idx < codes_slice.len() {
-                                        b.append(v_bits.value(page_idx));
+                        } else {
+                            let prim_val = page_valid.to_vortex_validity(nullable_codes);
+                            let scattered = PlainDecoder::scatter_slice(
+                                page_codes_scratch.as_slice(),
+                                &page_valid,
+                            );
+                            let codes_slice = scattered.as_slice();
+                            for idx in bit_buf.set_indices() {
+                                if let Some(&code) = codes_slice.get(page_offset + idx) {
+                                    fused_codes.push(code);
+                                }
+                            }
+                            let sel_len = fused_codes.len() - prior_len;
+                            match &prim_val {
+                                Validity::NonNullable | Validity::AllValid => {
+                                    if let Some(b) = validity_buf.as_mut() {
+                                        b.append_n(true, sel_len);
+                                    }
+                                }
+                                Validity::AllInvalid => {
+                                    let b = validity_buf.get_or_insert_with(|| {
+                                        let mut nb = vortex_buffer::BitBufferMut::with_capacity(
+                                            total_sel_rows,
+                                        );
+                                        nb.append_n(true, prior_len);
+                                        nb
+                                    });
+                                    b.append_n(false, sel_len);
+                                }
+                                Validity::Array(arr) => {
+                                    let b = validity_buf.get_or_insert_with(|| {
+                                        let mut nb = vortex_buffer::BitBufferMut::with_capacity(
+                                            total_sel_rows,
+                                        );
+                                        nb.append_n(true, prior_len);
+                                        nb
+                                    });
+                                    let bool_arr = arr.as_opt::<Bool>().ok_or_else(|| {
+                                        vortex_err!("Expected Bool validity array")
+                                    })?;
+                                    let v_bits = bool_arr.to_bit_buffer();
+                                    for idx in bit_buf.set_indices() {
+                                        let page_idx = page_offset + idx;
+                                        if page_idx < codes_slice.len() {
+                                            b.append(v_bits.value(page_idx));
+                                        }
                                     }
                                 }
                             }
@@ -837,7 +864,7 @@ impl SkippedPageDecoder {
         let compression = col_meta.compression();
         let phys = col_meta.column_type();
         let mut resolved: Vec<Option<Page>> = Vec::with_capacity(work.len());
-        let mut fallback_misses: Vec<(usize, u64, Bytes, bool)> = Vec::new();
+        let mut fallback_misses: Vec<(usize, u64, usize, bool)> = Vec::new();
         let mut fallback_locs: Vec<PageLocation> = Vec::new();
 
         for (i, item) in work.iter().enumerate() {
@@ -850,18 +877,18 @@ impl SkippedPageDecoder {
             let raw = reader.slice_range(off, len)?;
             if straddles_window
                 && let Some(cached) =
-                    DecompressedPageCache::get(file_len, off, compression, phys, &raw)
+                    DecompressedPageCache::get(file_len, off, compression, phys, len)
             {
                 resolved.push(Some(cached));
             } else if let Some(page) = FastPageDecompressor::try_decode_page(&raw, col_meta)? {
                 if straddles_window {
-                    DecompressedPageCache::insert(file_len, off, compression, phys, raw, &page);
+                    DecompressedPageCache::insert(file_len, off, compression, phys, len, &page);
                 }
                 resolved.push(Some(page));
             } else {
                 resolved.push(None);
                 fallback_locs.push(item.loc.clone());
-                fallback_misses.push((i, off, raw, straddles_window));
+                fallback_misses.push((i, off, len, straddles_window));
             }
         }
 
@@ -873,12 +900,12 @@ impl SkippedPageDecoder {
             {
                 stream.skip_next()?;
             }
-            for (slot_idx, off, raw, is_partial) in fallback_misses {
+            for (slot_idx, off, len, is_partial) in fallback_misses {
                 let page = stream.next_page()?.ok_or_else(|| {
                     vortex_err!("Unexpected EOF reading indexed Parquet page at offset {off}")
                 })?;
                 if is_partial {
-                    DecompressedPageCache::insert(file_len, off, compression, phys, raw, &page);
+                    DecompressedPageCache::insert(file_len, off, compression, phys, len, &page);
                 }
                 resolved[slot_idx] = Some(page);
             }

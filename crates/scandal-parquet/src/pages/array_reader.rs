@@ -66,6 +66,7 @@ pub(crate) enum PooledColumnPageReader {
         start_page_idx: usize,
         next_page_idx: usize,
         last_needed_row: u64,
+        window_range: Range<u64>,
         is_flat: bool,
         cache_all_pages: bool,
     },
@@ -84,6 +85,37 @@ impl PooledColumnPageReader {
         sound_locs: Option<&[PageLocation]>,
         start_page_idx: usize,
         last_needed_row: u64,
+        shared_dict_page: Option<Arc<OnceLock<Page>>>,
+        fast_dict_ok: Option<Arc<AtomicBool>>,
+        is_flat: bool,
+        cache_all_pages: bool,
+    ) -> ParquetResult<Self> {
+        Self::try_new_with_window(
+            reader,
+            col_meta,
+            file_len,
+            rg_rows,
+            sound_locs,
+            start_page_idx,
+            last_needed_row,
+            0..rg_rows,
+            shared_dict_page,
+            fast_dict_ok,
+            is_flat,
+            cache_all_pages,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn try_new_with_window(
+        reader: Arc<SparseChunkReader>,
+        col_meta: &ColumnChunkMetaData,
+        file_len: u64,
+        rg_rows: u64,
+        sound_locs: Option<&[PageLocation]>,
+        start_page_idx: usize,
+        last_needed_row: u64,
+        window_range: Range<u64>,
         shared_dict_page: Option<Arc<OnceLock<Page>>>,
         fast_dict_ok: Option<Arc<AtomicBool>>,
         is_flat: bool,
@@ -120,6 +152,7 @@ impl PooledColumnPageReader {
                 start_page_idx,
                 next_page_idx: start_page_idx,
                 last_needed_row,
+                window_range,
                 is_flat,
                 cache_all_pages,
             })
@@ -194,14 +227,16 @@ impl PooledColumnPageReader {
             .slice_range(off, len)
             .map_err(|e| ParquetError::General(e.to_string()))?;
 
-        if let Some(cached) = DecompressedPageCache::get(file_len, off, compression, phys, &raw) {
+        if cache_page
+            && let Some(cached) = DecompressedPageCache::get(file_len, off, compression, phys, len)
+        {
             return Ok(cached);
         }
         if let Some(page) = FastPageDecompressor::try_decode_page(&raw, col_meta)
             .map_err(|e| ParquetError::General(e.to_string()))?
         {
             if cache_page {
-                DecompressedPageCache::insert(file_len, off, compression, phys, raw, &page);
+                DecompressedPageCache::insert(file_len, off, compression, phys, len, &page);
             }
             return Ok(page);
         }
@@ -227,7 +262,7 @@ impl PooledColumnPageReader {
             .map_err(|e| ParquetError::General(e.to_string()))?
             .ok_or_else(|| ParquetError::EOF(format!("Unexpected EOF at page offset {off}")))?;
         if cache_page {
-            DecompressedPageCache::insert(file_len, off, compression, phys, raw, &page);
+            DecompressedPageCache::insert(file_len, off, compression, phys, len, &page);
         }
         Ok(page)
     }
@@ -257,6 +292,7 @@ impl PageReader for PooledColumnPageReader {
                 start_page_idx,
                 next_page_idx,
                 last_needed_row,
+                window_range,
                 cache_all_pages,
                 ..
             } => {
@@ -302,8 +338,11 @@ impl PageReader for PooledColumnPageReader {
                     .and_then(|n| u64::try_from(n.first_row_index).ok())
                     .unwrap_or(*rg_rows);
                 *next_page_idx += 1;
-                let should_cache =
-                    *cache_all_pages || idx == *start_page_idx || page_end >= *last_needed_row;
+                let is_sub_rg_window = window_range.start > 0 || window_range.end < *rg_rows;
+                let should_cache = *cache_all_pages
+                    || (is_sub_rg_window
+                        && ((page_start < window_range.start && page_end > window_range.start)
+                            || (page_start < window_range.end && page_end > window_range.end)));
                 let page = Self::decode_indexed_data_page(
                     reader,
                     col_meta,
@@ -452,6 +491,7 @@ pub(crate) struct SingleColumnRowGroup<'a> {
     sound_locs: Option<&'a [PageLocation]>,
     start_page_idx: usize,
     last_needed_row: u64,
+    window_range: Range<u64>,
     shared_dict_page: Option<Arc<OnceLock<Page>>>,
     fast_dict_ok: Option<Arc<AtomicBool>>,
     synthetic_meta: Arc<ParquetMetaData>,
@@ -468,6 +508,7 @@ impl<'a> SingleColumnRowGroup<'a> {
         sound_locs: Option<&'a [PageLocation]>,
         start_page_idx: usize,
         last_needed_row: u64,
+        window_range: Range<u64>,
         shared_dict_page: Option<Arc<OnceLock<Page>>>,
         fast_dict_ok: Option<Arc<AtomicBool>>,
         cached_meta: Option<&OnceLock<Arc<ParquetMetaData>>>,
@@ -491,6 +532,7 @@ impl<'a> SingleColumnRowGroup<'a> {
             sound_locs,
             start_page_idx,
             last_needed_row,
+            window_range,
             shared_dict_page,
             fast_dict_ok,
             synthetic_meta,
@@ -526,7 +568,7 @@ impl RowGroups for SingleColumnRowGroup<'_> {
                 "SingleColumnRowGroup only holds column 0, requested {i}"
             )));
         }
-        let page_reader = PooledColumnPageReader::try_new(
+        let page_reader = PooledColumnPageReader::try_new_with_window(
             Arc::clone(&self.reader),
             self.col_meta,
             self.file_len,
@@ -534,6 +576,7 @@ impl RowGroups for SingleColumnRowGroup<'_> {
             self.sound_locs,
             self.start_page_idx,
             self.last_needed_row,
+            self.window_range.clone(),
             self.shared_dict_page.clone(),
             self.fast_dict_ok.clone(),
             true,
@@ -921,6 +964,7 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
             sound_locs,
             start_page_idx,
             last_needed_row,
+            window_range.clone(),
             shared_dict_page,
             fast_dict_ok,
             cached_meta,
@@ -993,6 +1037,7 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
         sound_locs,
         start_page_idx,
         last_needed_row,
+        window_range.clone(),
         shared_dict_page,
         fast_dict_ok,
         cached_meta,

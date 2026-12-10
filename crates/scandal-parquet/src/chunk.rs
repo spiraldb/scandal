@@ -593,14 +593,14 @@ impl ParquetColumnChunk {
         let raw = reader.slice_range(off, len)?;
 
         if let Some(cached) =
-            DecompressedPageCache::get(self.file_len, off, compression, phys, &raw)
+            DecompressedPageCache::get(self.file_len, off, compression, phys, len)
         {
             return Ok(cached);
         }
         if let Some(page) = FastPageDecompressor::try_decode_page(&raw, &self.col_meta)? {
             // Cache the decompressed page in thread-local LRU so if this key page matched AND is
             // projected in Stage 2, `SkippedPageDecoder` reuses `page` with 0 re-decompression!
-            DecompressedPageCache::insert(self.file_len, off, compression, phys, raw, &page);
+            DecompressedPageCache::insert(self.file_len, off, compression, phys, len, &page);
             return Ok(page);
         }
 
@@ -618,7 +618,7 @@ impl ParquetColumnChunk {
         let page = stream.next_page()?.ok_or_else(|| {
             vortex_err!("Unexpected EOF reading indexed Parquet page at offset {off}")
         })?;
-        DecompressedPageCache::insert(self.file_len, off, compression, phys, raw, &page);
+        DecompressedPageCache::insert(self.file_len, off, compression, phys, len, &page);
         Ok(page)
     }
 
