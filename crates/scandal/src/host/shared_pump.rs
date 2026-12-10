@@ -381,8 +381,9 @@ impl SharedIoPump {
         }
         let mut reads: Vec<PhysicalRead> =
             Vec::with_capacity(max_reads.min(INLINE_SYNC_TAKE_BATCH));
-        let mut woke_once = false;
         let mut executed = 0_usize;
+        let mut sync_bytes = 0_usize;
+        let mut async_dispatched = 0_usize;
         while executed < max_reads {
             reads.clear();
             let batch_limit = (max_reads - executed).min(INLINE_SYNC_TAKE_BATCH);
@@ -396,21 +397,21 @@ impl SharedIoPump {
             if reads.is_empty() {
                 break;
             }
-            if !woke_once {
-                woke_once = true;
-                self.telemetry.pump_wakes.fetch_add(1, Ordering::Relaxed);
-            }
-            self.telemetry.on_dispatch_batch(reads.len());
             let mut saw_async = false;
             for pr in reads.drain(..) {
                 executed += 1;
                 let id = pr.id;
                 if let Some(res) = self.io_driver.execute_read_sync(pr.clone()) {
-                    let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
-                    self.telemetry.on_complete_one(nbytes);
+                    sync_bytes += res.as_ref().map_or(0, |r| r.bytes.len());
                     self.scheduler.complete(id, res);
                 } else {
                     saw_async = true;
+                    async_dispatched += 1;
+                    let cur = self.telemetry.cur_in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                    let _ = self
+                        .telemetry
+                        .max_in_flight_reads
+                        .fetch_max(cur, Ordering::Relaxed);
                     self.dispatch_async_fallback(pr);
                 }
             }
@@ -419,6 +420,18 @@ impl SharedIoPump {
                 notify.notify_one();
                 break;
             }
+        }
+        if executed > 0 {
+            self.telemetry.pump_wakes.fetch_add(1, Ordering::Relaxed);
+            self.telemetry
+                .physical_gets
+                .fetch_add(u64::try_from(executed).unwrap_or(0), Ordering::Relaxed);
+            if sync_bytes > 0 {
+                self.telemetry
+                    .bytes_read
+                    .fetch_add(u64::try_from(sync_bytes).unwrap_or(0), Ordering::Relaxed);
+            }
+            let _ = async_dispatched;
         }
         executed
     }

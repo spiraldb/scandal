@@ -37,7 +37,7 @@ pub(crate) use self::decode::{
 };
 pub(crate) use self::filter::{
     apply_dict_codes_filter, apply_residual_filters_to_decoded, cache_remaining_filter_cols,
-    eval_conjunct_mask, eval_dict_values_mask,
+    compute_live_slots, eval_conjunct_mask, eval_dict_values_mask,
 };
 #[cfg(test)]
 pub(crate) use self::lease_state::MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES;

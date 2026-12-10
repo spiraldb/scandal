@@ -17,6 +17,8 @@ use vortex_array::arrays::{BoolArray, ConstantArray};
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_expr::ScalarFnExprExt;
@@ -29,7 +31,9 @@ use crate::plan::{
     FieldPath, SlotId, UnnestSpec,
 };
 
-use super::dict_pushdown::DictPushdownCompiler;
+use super::dict_pushdown::{
+    DictPathPushdownEligibility, DictPushdownCompiler, DictPushdownEligibility,
+};
 use super::evidence::EvidenceEvaluator;
 use super::mask::{QueryMasks, UnnestMaskSplit, apply_bound_rebound};
 use super::stats_expr::CompiledConjunct;
@@ -99,6 +103,8 @@ pub struct CompiledUnnest {
 pub struct Blueprint {
     raw_filter: Option<BoundExpression>,
     pub conjuncts: Vec<CompiledConjunct>,
+    /// Static prior cost (nanoseconds/row proxy) aligned 1-to-1 with `self.conjuncts`.
+    pub conjunct_priors: Vec<u64>,
     pub masks: QueryMasks,
     pub emit: Emit,
     /// Precompiled element conjuncts and mask split when `self.emit` is [`Emit::Unnest`].
@@ -264,6 +270,34 @@ impl Blueprint {
                 u8::from(QueryMasks::referenced_field_masks(&c.eval).len() > 1),
             )
         });
+        let conjunct_priors: Vec<u64> = conjuncts
+            .iter()
+            .map(|c| {
+                let is_dict = matches!(c.dict_pushdown, DictPushdownEligibility::Eligible(_))
+                    || matches!(
+                        c.dict_pushdown_path,
+                        DictPathPushdownEligibility::Eligible(_)
+                    );
+                let is_single = c.single_col_expr.is_some() || c.single_path_expr.is_some();
+                let is_tight = c.eval.as_scalar().is_some_and(|sf| {
+                    let id = sf.id();
+                    let fn_id = id.as_ref();
+                    fn_id == "vortex.between"
+                        || fn_id == "vortex.list_contains"
+                        || fn_id == "vortex.and"
+                        || sf
+                            .as_opt::<Compare>()
+                            .is_some_and(|opts| opts.operator() == CompareOperator::Eq)
+                });
+                if is_dict {
+                    if is_tight { 500 } else { 700 }
+                } else if is_single {
+                    if is_tight { 1_200 } else { 1_500 }
+                } else {
+                    2_500
+                }
+            })
+            .collect();
         masks.filter_cols = conjuncts.iter().map(|c| c.filter_cols.clone()).collect();
         let (dict_pushdown_only_paths, dict_pushdown_only_cols) =
             Self::compute_dict_pushdown_only_paths(&emit, &conjuncts);
@@ -313,6 +347,7 @@ impl Blueprint {
         Self {
             raw_filter: filter,
             conjuncts,
+            conjunct_priors,
             masks,
             emit,
             unnest,

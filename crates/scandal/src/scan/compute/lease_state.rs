@@ -122,7 +122,6 @@ impl DictValuesKey {
 pub(crate) struct CachedDictFilter {
     pub(crate) values_arr: ArrayRef,
     pub(crate) val_mask: Mask,
-    pub(crate) val_bools: ArrayRef,
     pub(crate) dyn_gen: u64,
 }
 

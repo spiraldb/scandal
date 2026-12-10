@@ -324,6 +324,20 @@ impl DictPushdownCompiler {
         {
             return Ok(());
         }
+        if scalar_fn.id().as_ref() == "vortex.between"
+            && node.children().len() == 3
+            && node
+                .child(1)
+                .as_opt::<Literal>()
+                .is_some_and(|l| !l.is_null())
+            && node
+                .child(2)
+                .as_opt::<Literal>()
+                .is_some_and(|l| !l.is_null())
+            && (!nullable_codes || Self::references_root(node.child(0)))
+        {
+            return Ok(());
+        }
 
         let signature = scalar_fn.signature();
         if nullable_codes && !signature.is_strict() {

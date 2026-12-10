@@ -18,9 +18,9 @@ use crate::scan::unnest::{eval_unnest_elem_filter, execute_unnest_decode, resolv
 use super::{
     CachedDictFilter, ComputeKind, ComputeOutcome, ComputeResult, ComputeWork, ComputeWorkInner,
     DecodedOutput, DictValuesKey, LeaseState, PlanPath, apply_dict_codes_filter,
-    cache_remaining_filter_cols, decode_column_plan, decode_plan_at_plan_path, eval_conjunct_mask,
-    eval_dict_values_mask, execute_decode_lease, narrow_active_rows, plan_dtype,
-    resolve_ready_lists, resolve_ready_lists_at_plan_path, subset_positional_mask,
+    cache_remaining_filter_cols, compute_live_slots, decode_column_plan, decode_plan_at_plan_path,
+    eval_conjunct_mask, eval_dict_values_mask, execute_decode_lease, narrow_active_rows,
+    plan_dtype, resolve_ready_lists, resolve_ready_lists_at_plan_path, subset_positional_mask,
 };
 
 impl ComputeWork {
@@ -200,9 +200,19 @@ impl ComputeWork {
                             let prev_rows = active_rows;
                             active_rows =
                                 narrow_active_rows(&prev_rows, &eval_mask, surv_eval_count);
-                            state
-                                .col_cache
-                                .narrow_rows(&prev_rows, &active_rows, &eval_mask);
+                            let live_slots = compute_live_slots(
+                                &bp,
+                                decode_cols,
+                                &order[step + 1..],
+                                &state.satisfaction,
+                                root_dtype.as_ref(),
+                            );
+                            state.col_cache.narrow_rows_live(
+                                &prev_rows,
+                                &active_rows,
+                                &eval_mask,
+                                |slot| live_slots.get(slot.0).copied().unwrap_or(false),
+                            );
                             cache_remaining_filter_cols(
                                 &mut state,
                                 &runtime,
@@ -243,9 +253,19 @@ impl ComputeWork {
                         false
                     } else {
                         let keep_mask = subset_positional_mask(&active_rows, &new_active);
-                        state
-                            .col_cache
-                            .narrow_rows(&active_rows, &new_active, &keep_mask);
+                        let live_slots = compute_live_slots(
+                            &bp,
+                            decode_cols,
+                            &order[step + 1..],
+                            &state.satisfaction,
+                            root_dtype.as_ref(),
+                        );
+                        state.col_cache.narrow_rows_live(
+                            &active_rows,
+                            &new_active,
+                            &keep_mask,
+                            |slot| live_slots.get(slot.0).copied().unwrap_or(false),
+                        );
                         if !full_decoded_cols.is_empty() {
                             cache_remaining_filter_cols(
                                 &mut state,
@@ -348,12 +368,9 @@ impl ComputeWork {
                     } else {
                         eval_dict_values_mask(conjunct, &target_path, &values_arr, exec_ctx)?
                     };
-                    let val_bools = BoolArray::new(val_mask.to_bit_buffer(), Validity::NonNullable)
-                        .into_array();
                     CachedDictFilter {
                         values_arr,
                         val_mask,
-                        val_bools,
                         dyn_gen: gen_before,
                     }
                 };

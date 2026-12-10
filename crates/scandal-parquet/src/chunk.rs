@@ -271,6 +271,7 @@ pub struct ParquetColumnChunk {
     shared_dict: Arc<OnceLock<Arc<DecodedDictValues>>>,
     shared_dict_page: Arc<OnceLock<Page>>,
     fast_dict_ok: Arc<AtomicBool>,
+    single_col_meta: Arc<OnceLock<Arc<ParquetMetaData>>>,
     eager_dict: bool,
 }
 
@@ -304,6 +305,7 @@ impl ParquetColumnChunk {
             shared_dict,
             shared_dict_page: Arc::new(OnceLock::new()),
             fast_dict_ok: Arc::new(AtomicBool::new(false)),
+            single_col_meta: Arc::new(OnceLock::new()),
             eager_dict: false,
         }
     }
@@ -321,6 +323,14 @@ impl ParquetColumnChunk {
     #[must_use]
     pub(crate) fn with_shared_dict_page(mut self, shared_dict_page: Arc<OnceLock<Page>>) -> Self {
         self.shared_dict_page = shared_dict_page;
+        self
+    }
+
+    pub(crate) fn with_single_col_meta(
+        mut self,
+        single_col_meta: Arc<OnceLock<Arc<ParquetMetaData>>>,
+    ) -> Self {
+        self.single_col_meta = single_col_meta;
         self
     }
 
@@ -416,6 +426,7 @@ impl LeafNode for ParquetColumnChunk {
             self.eager_dict,
             Some(Arc::clone(&self.shared_dict_page)),
             Some(Arc::clone(&self.fast_dict_ok)),
+            Some(&self.single_col_meta),
         )? {
             return Ok(arr);
         }
@@ -977,6 +988,7 @@ pub struct SharedRowGroupDictCache {
     fallback_dicts: RwLock<FxHashMap<usize, Arc<OnceLock<Arc<DecodedDictValues>>>>>,
     dict_pages: RwLock<FxHashMap<usize, Arc<OnceLock<Page>>>>,
     fast_dict_flags: RwLock<FxHashMap<usize, Arc<AtomicBool>>>,
+    single_col_metas: RwLock<FxHashMap<usize, Arc<OnceLock<Arc<ParquetMetaData>>>>>,
 }
 
 impl SharedRowGroupDictCache {
@@ -1006,6 +1018,21 @@ impl SharedRowGroupDictCache {
             return Arc::clone(existing);
         }
         let mut guard = self.dict_pages.write();
+        Arc::clone(
+            guard
+                .entry(leaf_idx)
+                .or_insert_with(|| Arc::new(OnceLock::new())),
+        )
+    }
+
+    pub(crate) fn single_col_meta_slot(
+        &self,
+        leaf_idx: usize,
+    ) -> Arc<OnceLock<Arc<ParquetMetaData>>> {
+        if let Some(existing) = self.single_col_metas.read().get(&leaf_idx) {
+            return Arc::clone(existing);
+        }
+        let mut guard = self.single_col_metas.write();
         Arc::clone(
             guard
                 .entry(leaf_idx)
@@ -1237,6 +1264,7 @@ impl ParquetRowGroupFieldTable {
                     self.shared.shared_dicts.fallback_slot(leaf_idx),
                 )
                 .with_shared_dict_page(self.shared.shared_dicts.dict_page_slot(leaf_idx))
+                .with_single_col_meta(self.shared.shared_dicts.single_col_meta_slot(leaf_idx))
                 .with_fast_dict_flag(self.shared.shared_dicts.fast_dict_flag(leaf_idx))
                 .with_eager_dict(true);
                 return Ok(Arc::new(Plan::Leaf(Arc::new(chunk))));

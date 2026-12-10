@@ -927,19 +927,37 @@ fn parquet_cache_identity_distinct_across_row_groups_windows_and_versions() -> V
             .map_err(pq_err)?,
     );
 
+    fn collect_window_plans(plan: &Arc<Plan>, out: &mut Vec<Arc<Plan>>) -> VortexResult<()> {
+        match plan.as_ref() {
+            Plan::Concat { children, .. } => {
+                for child in children {
+                    collect_window_plans(child, out)?;
+                }
+            }
+            Plan::Sequence(seq) => {
+                for idx in 0..seq.len() {
+                    let child = seq.materialize(idx, None)?;
+                    collect_window_plans(&child, out)?;
+                }
+            }
+            _ => out.push(Arc::clone(plan)),
+        }
+        Ok(())
+    }
+
     // 1. Omitted `object_identity` -> fail-closed (`None`).
     let unident_plan = ParquetPlanBuilder::with_default_session(scandal::io::ObjectId(1))
         .with_file_len(file_len)
         .with_target_morsel_rows(Some(200))
         .build(Arc::clone(&meta))?;
-    let Plan::Concat {
-        children: unident_children,
-        ..
-    } = unident_plan.as_ref()
-    else {
-        vortex_bail!("expected Plan::Concat, got {unident_plan:?}");
-    };
-    for child in unident_children {
+    let mut unident_children = Vec::new();
+    collect_window_plans(&unident_plan, &mut unident_children)?;
+    assert!(
+        unident_children.len() >= 4,
+        "expected >= 4 unident RowGroup/window slices, got {}",
+        unident_children.len()
+    );
+    for child in &unident_children {
         assert!(
             child.cache_identity().is_none(),
             "omitted object_identity must return None"
@@ -970,18 +988,10 @@ fn parquet_cache_identity_distinct_across_row_groups_windows_and_versions() -> V
         .with_object_identity(id_v2.clone())
         .build(Arc::clone(&meta))?;
 
-    let (
-        Plan::Concat {
-            children: c_v1_a, ..
-        },
-        Plan::Concat {
-            children: c_v1_b, ..
-        },
-        Plan::Concat { children: c_v2, .. },
-    ) = (plan_v1_a.as_ref(), plan_v1_b.as_ref(), plan_v2.as_ref())
-    else {
-        vortex_bail!("expected multi-window Plan::Concat");
-    };
+    let (mut c_v1_a, mut c_v1_b, mut c_v2) = (Vec::new(), Vec::new(), Vec::new());
+    collect_window_plans(&plan_v1_a, &mut c_v1_a)?;
+    collect_window_plans(&plan_v1_b, &mut c_v1_b)?;
+    collect_window_plans(&plan_v2, &mut c_v2)?;
     // 2 RowGroups, each split into multiple page-aligned windows (>= 4 children total).
     assert!(
         c_v1_a.len() >= 4,

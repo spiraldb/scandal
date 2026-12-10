@@ -288,6 +288,7 @@ pub(super) async fn build_vortex_from_cached(
     target_morsel_rows: Option<u64>,
     prefer_natural_chunks: bool,
     one_zone_per_morsel: bool,
+    expected_workers: usize,
     io: &mut IoCx<'_>,
 ) -> VortexResult<(Arc<Plan>, u64)> {
     if !dyn_cols.is_empty() {
@@ -391,7 +392,8 @@ pub(super) async fn build_vortex_from_cached(
         VortexSharedState::with_preloaded_segments(zone_segments.clone())
             .with_zone_stats_cache(zone_stats_cache)
             .with_skip_zone_evidence(skip_zone_evidence)
-            .with_defer_canonical(true),
+            .with_defer_canonical(true)
+            .with_expected_workers(expected_workers),
     );
     let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableVortexSegSource);
     let next_share_id = Arc::new(AtomicU64::new(1));

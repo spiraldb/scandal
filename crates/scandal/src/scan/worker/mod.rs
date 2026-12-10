@@ -2215,9 +2215,11 @@ impl Worker {
             }
             return Ok(());
         }
-        let order = self
-            .ewma
-            .ordered_conjuncts(self.blueprint.conjuncts.len(), 0);
+        let order = self.ewma.ordered_conjuncts_with_priors(
+            self.blueprint.conjuncts.len(),
+            0,
+            &self.blueprint.conjunct_priors,
+        );
         let active_rows = state.lease.live_rows.clone();
         self.advance_filter_step(state, order, 0, active_rows, bufs, false)
     }

@@ -575,57 +575,167 @@ fn try_translate_decimal_cast_comparison(
         )))
     };
 
-    let rewritten_phys: Arc<dyn PhysicalExpr> = match op {
-        Operator::Gt | Operator::GtEq => {
-            let k_lo = k_lo_opt?;
-            if k_lo <= min_k || k_lo > max_k {
-                return None;
+    let mut is_exact = false;
+    let rewritten_phys: Arc<dyn PhysicalExpr> = match (cast_dt, lit_val) {
+        (DataType::Float64, ScalarValue::Float64(Some(v)))
+            if v.is_finite() && col_p <= 15 && col_s <= 22 =>
+        {
+            let pow10 = 10_f64.powi(i32::from(col_s));
+            #[expect(clippy::cast_precision_loss)]
+            let cast_f64 = |k: i128| -> f64 { (k as f64) / pow10 };
+            let satisfies = |k: i128| -> bool {
+                let lhs = cast_f64(k);
+                match op {
+                    Operator::Gt => lhs > *v,
+                    Operator::GtEq => lhs >= *v,
+                    Operator::Lt => lhs < *v,
+                    Operator::LtEq => lhs <= *v,
+                    Operator::Eq => lhs == *v,
+                    _ => false,
+                }
+            };
+            match op {
+                Operator::Gt | Operator::GtEq => {
+                    let mut k = k_lo_opt?;
+                    for _ in 0..=8 {
+                        if k > max_k || satisfies(k) {
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if k <= min_k || k > max_k {
+                        return None;
+                    }
+                    is_exact = satisfies(k) && !satisfies(k - 1);
+                    Arc::new(PhysicalBinaryExpr::new(
+                        col_expr,
+                        Operator::GtEq,
+                        mk_dec_lit(k),
+                    ))
+                }
+                Operator::Lt | Operator::LtEq => {
+                    let mut k = k_hi_opt?;
+                    for _ in 0..=8 {
+                        if k < min_k || satisfies(k) {
+                            break;
+                        }
+                        k -= 1;
+                    }
+                    if k < min_k || k >= max_k {
+                        return None;
+                    }
+                    is_exact = satisfies(k) && !satisfies(k + 1);
+                    Arc::new(PhysicalBinaryExpr::new(
+                        col_expr,
+                        Operator::LtEq,
+                        mk_dec_lit(k),
+                    ))
+                }
+                Operator::Eq => {
+                    let lo = k_lo_opt?.max(min_k);
+                    let hi = k_hi_opt?.min(max_k);
+                    if lo > hi || (lo == min_k && hi == max_k) {
+                        return None;
+                    }
+                    let exact_k = (hi - lo <= 16)
+                        .then(|| {
+                            let mut found = None;
+                            for k in lo..=hi {
+                                if satisfies(k) {
+                                    if found.is_some() {
+                                        return None;
+                                    }
+                                    found = Some(k);
+                                }
+                            }
+                            found.filter(|&k| {
+                                (k == min_k || !satisfies(k - 1))
+                                    && (k == max_k || !satisfies(k + 1))
+                            })
+                        })
+                        .flatten();
+                    if let Some(k) = exact_k {
+                        is_exact = true;
+                        Arc::new(PhysicalBinaryExpr::new(
+                            col_expr,
+                            Operator::Eq,
+                            mk_dec_lit(k),
+                        ))
+                    } else if lo == hi {
+                        Arc::new(PhysicalBinaryExpr::new(
+                            col_expr,
+                            Operator::Eq,
+                            mk_dec_lit(lo),
+                        ))
+                    } else {
+                        let ge: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+                            Arc::clone(&col_expr),
+                            Operator::GtEq,
+                            mk_dec_lit(lo),
+                        ));
+                        let le: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+                            col_expr,
+                            Operator::LtEq,
+                            mk_dec_lit(hi),
+                        ));
+                        Arc::new(PhysicalBinaryExpr::new(ge, Operator::And, le))
+                    }
+                }
+                _ => return None,
             }
-            Arc::new(PhysicalBinaryExpr::new(
-                col_expr,
-                Operator::GtEq,
-                mk_dec_lit(k_lo),
-            ))
         }
-        Operator::Lt | Operator::LtEq => {
-            let k_hi = k_hi_opt?;
-            if k_hi < min_k || k_hi >= max_k {
-                return None;
-            }
-            Arc::new(PhysicalBinaryExpr::new(
-                col_expr,
-                Operator::LtEq,
-                mk_dec_lit(k_hi),
-            ))
-        }
-        Operator::Eq => {
-            let (k_lo, k_hi) = (k_lo_opt?, k_hi_opt?);
-            let lo_clamped = k_lo.max(min_k);
-            let hi_clamped = k_hi.min(max_k);
-            if lo_clamped > hi_clamped || (lo_clamped == min_k && hi_clamped == max_k) {
-                return None;
-            }
-            if lo_clamped == hi_clamped {
+        _ => match op {
+            Operator::Gt | Operator::GtEq => {
+                let k_lo = k_lo_opt?;
+                if k_lo <= min_k || k_lo > max_k {
+                    return None;
+                }
                 Arc::new(PhysicalBinaryExpr::new(
                     col_expr,
-                    Operator::Eq,
-                    mk_dec_lit(lo_clamped),
-                ))
-            } else {
-                let ge: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
-                    Arc::clone(&col_expr),
                     Operator::GtEq,
-                    mk_dec_lit(lo_clamped),
-                ));
-                let le: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+                    mk_dec_lit(k_lo),
+                ))
+            }
+            Operator::Lt | Operator::LtEq => {
+                let k_hi = k_hi_opt?;
+                if k_hi < min_k || k_hi >= max_k {
+                    return None;
+                }
+                Arc::new(PhysicalBinaryExpr::new(
                     col_expr,
                     Operator::LtEq,
-                    mk_dec_lit(hi_clamped),
-                ));
-                Arc::new(PhysicalBinaryExpr::new(ge, Operator::And, le))
+                    mk_dec_lit(k_hi),
+                ))
             }
-        }
-        _ => return None,
+            Operator::Eq => {
+                let (k_lo, k_hi) = (k_lo_opt?, k_hi_opt?);
+                let lo_clamped = k_lo.max(min_k);
+                let hi_clamped = k_hi.min(max_k);
+                if lo_clamped > hi_clamped || (lo_clamped == min_k && hi_clamped == max_k) {
+                    return None;
+                }
+                if lo_clamped == hi_clamped {
+                    Arc::new(PhysicalBinaryExpr::new(
+                        col_expr,
+                        Operator::Eq,
+                        mk_dec_lit(lo_clamped),
+                    ))
+                } else {
+                    let ge: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+                        Arc::clone(&col_expr),
+                        Operator::GtEq,
+                        mk_dec_lit(lo_clamped),
+                    ));
+                    let le: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+                        col_expr,
+                        Operator::LtEq,
+                        mk_dec_lit(hi_clamped),
+                    ));
+                    Arc::new(PhysicalBinaryExpr::new(ge, Operator::And, le))
+                }
+            }
+            _ => return None,
+        },
     };
 
     let vx_expr = converter
@@ -635,10 +745,12 @@ fn try_translate_decimal_cast_comparison(
     if !matches!(bound.dtype(), DType::Bool(_)) {
         return None;
     }
-    Some(TranslatedFilter::Inexact(PushedPredicate::new(
-        vx_expr,
-        vec![FieldId(col_idx)],
-    )))
+    let pred = PushedPredicate::new(vx_expr, vec![FieldId(col_idx)]);
+    Some(if is_exact {
+        TranslatedFilter::Exact(pred)
+    } else {
+        TranslatedFilter::Inexact(pred)
+    })
 }
 
 fn decimal_float_outer_bounds(
@@ -1500,10 +1612,10 @@ mod tests {
             Operator::LtEq,
             ScalarValue::Float64(Some(-0.06)),
         );
-        let TranslatedFilter::Inexact(neg_pred) =
+        let TranslatedFilter::Exact(neg_pred) =
             translate_physical_expr(&neg_le, &proj, &schema, &session)
         else {
-            vortex_bail!("Expected Inexact pushdown for negative Float64 cast");
+            vortex_bail!("Expected Exact pushdown for negative Float64 cast");
         };
         assert_eq!(
             eval_decimal4_2_filter(&neg_pred, &schema, &session, &[-7, -6, -5, 0, 6])?,
@@ -1541,6 +1653,59 @@ mod tests {
             eval_decimal4_2_filter(&wide_pred, &schema, &session, &[6, 7, 8])?,
             vec![false, true, true]
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_cast_float64_exact_and_inexact_verification() -> VortexResult<()> {
+        let session = VortexSession::default();
+        let schema_15 = Arc::new(Schema::new(vec![Field::new(
+            "l_discount",
+            DataType::Decimal128(15, 2),
+            false,
+        )]));
+        let proj = vec![0];
+        let mk_cmp = |op: Operator, val: f64| -> Arc<dyn PhysicalExpr> {
+            let col: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new("l_discount", 0));
+            let cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(col, DataType::Float64, None));
+            let lit: Arc<dyn PhysicalExpr> =
+                Arc::new(PhysicalLiteral::new(ScalarValue::Float64(Some(val))));
+            Arc::new(PhysicalBinaryExpr::new(cast, op, lit))
+        };
+
+        for (op, val) in [
+            (Operator::GtEq, 0.05),
+            (Operator::LtEq, 0.07),
+            (Operator::Eq, 0.06),
+        ] {
+            let expr = mk_cmp(op, val);
+            assert!(
+                matches!(
+                    translate_physical_expr(&expr, &proj, &schema_15, &session),
+                    TranslatedFilter::Exact(_)
+                ),
+                "expected Exact for Decimal128(15, 2) {op} {val}"
+            );
+        }
+
+        // High-precision Decimal128(38, 2) near 1e20 exceeds f64 exact integer range (p > 15).
+        let schema_38 = Arc::new(Schema::new(vec![Field::new(
+            "d_hi",
+            DataType::Decimal128(38, 2),
+            false,
+        )]));
+        let col_38: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new("d_hi", 0));
+        let cast_38: Arc<dyn PhysicalExpr> =
+            Arc::new(CastExpr::new(col_38, DataType::Float64, None));
+        let lit_38: Arc<dyn PhysicalExpr> =
+            Arc::new(PhysicalLiteral::new(ScalarValue::Float64(Some(1e20))));
+        let expr_38: Arc<dyn PhysicalExpr> =
+            Arc::new(PhysicalBinaryExpr::new(cast_38, Operator::GtEq, lit_38));
+        assert!(matches!(
+            translate_physical_expr(&expr_38, &proj, &schema_38, &session),
+            TranslatedFilter::Inexact(_)
+        ));
 
         Ok(())
     }

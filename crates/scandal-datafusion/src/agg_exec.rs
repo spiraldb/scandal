@@ -1025,6 +1025,13 @@ fn flatten_concat_units(plan: &Arc<Plan>, out: &mut Vec<Arc<Plan>>) {
                 flatten_concat_units(c, out);
             }
         }
+        Plan::Sequence(seq) => {
+            for idx in 0..seq.len() {
+                if let Ok(child) = seq.materialize(idx, None) {
+                    flatten_concat_units(&child, out);
+                }
+            }
+        }
         _ => out.push(Arc::clone(plan)),
     }
 }

@@ -1096,6 +1096,13 @@ pub(super) async fn reorder_plan_zones_for_topk(
                     collect_leaf_plans(c, out);
                 }
             }
+            Plan::Sequence(seq) => {
+                for idx in 0..seq.len() {
+                    if let Ok(child) = seq.materialize(idx, None) {
+                        collect_leaf_plans(&child, out);
+                    }
+                }
+            }
             _ => out.push(Arc::clone(p)),
         }
     }
