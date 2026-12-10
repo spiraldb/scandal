@@ -53,6 +53,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
+use scandal::cache::CanonicalFingerprint;
 use scandal::compile::{
     Blueprint, DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason,
     ZoneStats,
@@ -1331,5 +1332,30 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         "Total-order merge of -0.0 and +0.0 must pick +0.0!"
     );
 
+    Ok(())
+}
+
+/// A host function whose options serialize is still refused as a cache-key component: nothing
+/// declares it free of clocks, randomness or I/O, so sharing its results could serve stale or
+/// another caller's values. Wrapping it in a deterministic built-in must not launder it.
+#[test]
+fn host_scalar_fns_are_never_cache_key_components() -> VortexResult<()> {
+    let struct_dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["denom"]),
+            vec![DType::Primitive(PType::I64, Nullability::Nullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let host = CoalesceZeroEq
+        .new_expr(ScalarEmptyOptions, [col("denom")])
+        .bind(&struct_dtype)?;
+    let wrapped = not(CoalesceZeroEq.new_expr(ScalarEmptyOptions, [col("denom")]))
+        .bind(&struct_dtype)?;
+    let builtin = eq(col("denom"), lit(0_i64)).bind(&struct_dtype)?;
+
+    assert!(!CanonicalFingerprint::is_cacheable_expr(&host));
+    assert!(!CanonicalFingerprint::is_cacheable_expr(&wrapped));
+    assert!(CanonicalFingerprint::is_cacheable_expr(&builtin));
     Ok(())
 }
