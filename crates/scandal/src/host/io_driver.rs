@@ -495,6 +495,41 @@ impl HostIoDriver for LocalFileDriver {
         let mut reads = Vec::new();
         scheduler.take_reads(max_batch, &mut reads);
         let count = reads.len();
+        if count >= 4 {
+            let total_bytes: u64 = reads
+                .iter()
+                .map(|pr| match pr.read {
+                    ByteRead::Range { len, .. } | ByteRead::Suffix { len } => u64::from(len),
+                })
+                .sum();
+            if total_bytes >= 512 * 1024 {
+                let n_workers = count.min(16);
+                let next_idx = AtomicUsize::new(0);
+                type CompletedRead = (crate::io::PhysicalReadId, SharedVortexResult<ReadResult>);
+                let results: parking_lot::Mutex<Vec<Option<CompletedRead>>> =
+                    parking_lot::Mutex::new((0..count).map(|_| None).collect());
+                std::thread::scope(|scope| {
+                    for _ in 0..n_workers {
+                        let next_ref = &next_idx;
+                        let reads_ref = &reads;
+                        let res_ref = &results;
+                        scope.spawn(move || loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= reads_ref.len() {
+                                break;
+                            }
+                            let pr = &reads_ref[idx];
+                            let res = self.pread_one(pr);
+                            res_ref.lock()[idx] = Some((pr.id, res));
+                        });
+                    }
+                });
+                for (id, res) in results.into_inner().into_iter().flatten() {
+                    scheduler.complete(id, res);
+                }
+                return count;
+            }
+        }
         for pr in reads {
             let id = pr.id;
             let res = self.pread_one(&pr);

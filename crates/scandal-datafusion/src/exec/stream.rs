@@ -370,6 +370,7 @@ pub(super) async fn build_vortex_from_cached(
     expected_workers: usize,
     allowed_ranges: Option<&[Range<u64>]>,
     deleted_rows: Option<&RowSet>,
+    row_address_file_id: Option<u32>,
     io: &mut IoCx<'_>,
 ) -> VortexResult<(Arc<Plan>, u64)> {
     if !dyn_cols.is_empty() {
@@ -391,6 +392,7 @@ pub(super) async fn build_vortex_from_cached(
             one_zone_per_morsel,
             allowed_ranges,
             deleted_rows,
+            row_address_file_id,
             io,
         )
         .await;
@@ -461,12 +463,15 @@ pub(super) async fn build_vortex_from_cached(
     };
 
     if surviving_windows.is_empty() {
-        return Ok((
-            Arc::new(Plan::Leaf(Arc::new(EmptyVortexLeaf {
-                dtype: root.dtype().clone(),
-            }))),
-            dyn_pruned,
-        ));
+        let empty = Arc::new(Plan::Leaf(Arc::new(EmptyVortexLeaf {
+            dtype: root.dtype().clone(),
+        })));
+        let empty = if let Some(fid) = row_address_file_id {
+            crate::rules::topk_probe::wrap_plan_at_offset(empty, fid, 0)?
+        } else {
+            empty
+        };
+        return Ok((empty, dyn_pruned));
     }
 
     let skip_zone_evidence =
@@ -506,11 +511,10 @@ pub(super) async fn build_vortex_from_cached(
     if surviving_windows.len() == 1 && surviving_windows[0] == (0..full_rows) {
         let data_plan = registry.lower(root, &base_cx)?;
         let data_plan = attach_window_deletes(data_plan, 0..full_rows, deleted_rows);
-        if one_zone_per_morsel && static_conjuncts.is_empty() {
+        let full_plan = if one_zone_per_morsel && static_conjuncts.is_empty() {
             if matches!(*data_plan, Plan::Indexed { .. }) {
-                return Ok((data_plan, dyn_pruned));
-            }
-            return Ok((
+                data_plan
+            } else {
                 Arc::new(Plan::Indexed {
                     data: data_plan,
                     evidence: Arc::new(VortexFileZoneSource::new(
@@ -518,11 +522,17 @@ pub(super) async fn build_vortex_from_cached(
                         footer.statistics().cloned().map(Arc::new),
                         root.dtype().clone(),
                     )),
-                }),
-                dyn_pruned,
-            ));
-        }
-        return Ok((data_plan, dyn_pruned));
+                })
+            }
+        } else {
+            data_plan
+        };
+        let full_plan = if let Some(fid) = row_address_file_id {
+            crate::rules::topk_probe::wrap_plan_at_offset(full_plan, fid, 0)?
+        } else {
+            full_plan
+        };
+        return Ok((full_plan, dyn_pruned));
     }
 
     let nat_chunks = if prefer_natural_chunks && !one_zone_per_morsel {
@@ -564,9 +574,13 @@ pub(super) async fn build_vortex_from_cached(
         if allowed_ranges.is_some() {
             for (_c_idx, win, mut gaps) in per_chunk {
                 if let Some((last_win, last_gaps)) = grouped.last_mut()
-                    && last_win.end == win.start
+                    && win.start >= last_win.end
+                    && win.start.saturating_sub(last_win.end) <= 65_536
                     && win.end.saturating_sub(last_win.start) <= MACRO_MORSEL_ROWS
                 {
+                    if win.start > last_win.end {
+                        last_gaps.push(last_win.end..win.start);
+                    }
                     last_win.end = win.end;
                     last_gaps.append(&mut gaps);
                 } else {
@@ -605,7 +619,7 @@ pub(super) async fn build_vortex_from_cached(
         total_surv_rows = total_surv_rows.saturating_add(win.end.saturating_sub(win.start));
         let child = base_cx.with_row_window(Some(win.clone())).lower(root)?;
         let child = if gap_deletes.is_empty() {
-            attach_window_deletes(child, win, deleted_rows)
+            attach_window_deletes(child, win.clone(), deleted_rows)
         } else {
             // Combine intra-chunk gap deletes with any existing table delete mask.
             let mut merged_runs = Vec::with_capacity(gap_deletes.len());
@@ -645,6 +659,11 @@ pub(super) async fn build_vortex_from_cached(
                 ))),
             })
         };
+        let child = if let Some(fid) = row_address_file_id {
+            crate::rules::topk_probe::wrap_plan_at_offset(child, fid, win.start)?
+        } else {
+            child
+        };
         children.push(child);
     }
     if children.len() == 1
@@ -652,10 +671,15 @@ pub(super) async fn build_vortex_from_cached(
     {
         return Ok((only, dyn_pruned));
     }
+    let out_dtype = if row_address_file_id.is_some() {
+        crate::rules::topk_probe::extend_dtype_with_row_address(root.dtype())
+    } else {
+        root.dtype().clone()
+    };
     Ok((
         Arc::new(Plan::Concat {
             row_count: total_surv_rows,
-            dtype: root.dtype().clone(),
+            dtype: out_dtype,
             children,
         }),
         dyn_pruned,

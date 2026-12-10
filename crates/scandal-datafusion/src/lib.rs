@@ -23,6 +23,7 @@ pub mod agg_pushdown;
 pub mod date_trunc_agg;
 #[cfg(feature = "duckdb")]
 pub mod duckdb;
+pub mod exact_index;
 pub mod exec;
 pub mod expr;
 pub mod fused_agg;
@@ -45,6 +46,7 @@ pub use agg_exec::{ScandalAggExec, ScandalAggExpr, ScandalAggTelemetry};
 #[cfg(feature = "duckdb")]
 pub use duckdb::{DuckDbPartitionEntry, IntoDuckDbObjects};
 pub use date_trunc_agg::ScandalDateTruncAggExec;
+pub use exact_index::{ExactRowIndexProvider, FileManifestBounds, LazyFooterLoader};
 pub use exec::{ScandalExec, ScandalExecTelemetry};
 pub use expr::{
     PushedPredicate, TranslatedFilter, contains_dynamic_filter, extract_dynamic_field_ids,
@@ -75,7 +77,8 @@ pub use provider::{
 };
 pub use rules::{
     ReverseScanRule, RuntimeBloomAttachment, RuntimeBloomFilterPushdown, RuntimeBloomTelemetry,
-    ScandalProbeHydrateExec, ScandalProbeHydrateTelemetry, TopKLateMaterializeProbeRule,
+    ScandalProbeHydrateExec, ScandalProbeHydrateTelemetry, ScandalWaveTopKExec,
+    TopKLateMaterializeProbeRule, WaveTopKRule,
     VortexZoneBloomIndex, ZonemapSortEliminationRule, register_scandal_new_rules,
     scandal_new_rules,
 };

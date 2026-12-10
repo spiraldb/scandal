@@ -159,6 +159,80 @@ impl ScandalDateTruncAggExec {
     }
 
     async fn evaluate_buckets(&self) -> DFResult<RecordBatch> {
+        // 0-footer fast path: when every file's manifest `[min(ts), max(ts)]` lies inside a single
+        // `date_trunc` bucket and there are no residual predicates, answer directly via
+        // `ExactRowIndexProvider::eval_counts` (or manifest row counts) with 0 Vortex footer I/O.
+        if self.source.pushed_predicates().is_empty()
+            && self.source.dynamic_filters().is_empty()
+            && !self.source.has_deletes()
+            && !self.source.has_file_row_ranges()
+            && let Some(bounds) = self.source.file_manifest_bounds()
+        {
+            let n_files = bounds.per_file_i64.len();
+            let mut file_buckets = Vec::with_capacity(n_files);
+            let mut all_single = n_files > 0;
+            for i in 0..n_files {
+                if let Some(&(mn, mx)) = bounds.per_file_i64[i].get(&self.ts_col) {
+                    let b_mn = self.granularity.trunc_value(mn, self.ts_unit);
+                    let b_mx = self.granularity.trunc_value(mx, self.ts_unit);
+                    if b_mn == b_mx {
+                        file_buckets.push(b_mn);
+                        continue;
+                    }
+                }
+                all_single = false;
+                break;
+            }
+            if all_single {
+                let counts: Option<Vec<u64>> = if let Some(exact_idx) = self.source.exact_row_index() {
+                    if exact_idx.num_files() == n_files {
+                        let all_files: Vec<usize> = (0..n_files).collect();
+                        Some(exact_idx.eval_counts(&all_files).await?)
+                    } else {
+                        None
+                    }
+                } else if bounds.per_file_rows.len() == n_files {
+                    Some(bounds.per_file_rows.to_vec())
+                } else {
+                    None
+                };
+                if let Some(counts) = counts {
+                    let mut final_counts: BTreeMap<i64, i64> = BTreeMap::new();
+                    for (b, c) in file_buckets.into_iter().zip(counts) {
+                        if c > 0 {
+                            *final_counts.entry(b).or_insert(0) +=
+                                i64::try_from(c).unwrap_or(i64::MAX);
+                        }
+                    }
+                    let keys: Vec<i64> = final_counts.keys().copied().collect();
+                    let vals: Vec<i64> = final_counts.values().copied().collect();
+                    let key_col: ArrowArrayRef = match self.ts_unit {
+                        TimeUnit::Second => Arc::new(
+                            PrimitiveArray::<TimestampSecondType>::from(keys)
+                                .with_timezone_opt(self.ts_tz.clone()),
+                        ),
+                        TimeUnit::Millisecond => Arc::new(
+                            PrimitiveArray::<TimestampMillisecondType>::from(keys)
+                                .with_timezone_opt(self.ts_tz.clone()),
+                        ),
+                        TimeUnit::Microsecond => Arc::new(
+                            PrimitiveArray::<TimestampMicrosecondType>::from(keys)
+                                .with_timezone_opt(self.ts_tz.clone()),
+                        ),
+                        TimeUnit::Nanosecond => Arc::new(
+                            PrimitiveArray::<TimestampNanosecondType>::from(keys)
+                                .with_timezone_opt(self.ts_tz.clone()),
+                        ),
+                    };
+                    let cnt_col: ArrowArrayRef = Arc::new(Int64Array::from(vals));
+                    return Ok(RecordBatch::try_new(
+                        Arc::clone(&self.output_schema),
+                        vec![key_col, cnt_col],
+                    )?);
+                }
+            }
+        }
+
         let pushed_preds = self.source.pushed_predicates();
         let mut zone_cols: Vec<FieldId> = vec![self.ts_col];
         for pred in pushed_preds {

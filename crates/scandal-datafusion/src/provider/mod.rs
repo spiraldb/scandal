@@ -65,6 +65,8 @@ pub struct VortexZoneStatEntry {
     pub has_nan: bool,
     /// Pre-built [`ZoneStats`] (with IEEE-754 signed-zero widening and `is_exact` truncation tracking).
     pub zone_stats: ZoneStats,
+    /// True if physical rows inside this zone are proven sorted ascending (`IsSorted` or `IsStrictSorted`).
+    pub is_sorted_asc: bool,
 }
 
 /// Cached per-column Vortex `(zone_len, [VortexZoneStatEntry])` bounds for 0-overhead dynamic-filter
@@ -90,9 +92,16 @@ impl CachedFileMetadata {
     /// Constructs a cached Vortex entry with an empty `zone_segments` map so callers can
     /// incrementally prefetch only the `FileStats` and zone-map segments needed by a query.
     pub fn empty_vortex(footer: vortex_file::Footer) -> Self {
+        Self::vortex_with_zones(footer, Arc::new(FxHashMap::default()))
+    }
+
+    pub fn vortex_with_zones(
+        footer: vortex_file::Footer,
+        zone_segments: Arc<FxHashMap<u32, vortex_array::buffer::BufferHandle>>,
+    ) -> Self {
         Self::Vortex {
             footer,
-            zone_segments: Arc::new(FxHashMap::default()),
+            zone_segments,
             decoded_zone_bounds: Arc::new(parking_lot::RwLock::new(FxHashMap::default())),
             decoded_zone_stats: Arc::new(scandal_vortex::DecodedZoneStatsCache::new()),
         }

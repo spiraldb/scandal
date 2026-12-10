@@ -222,7 +222,21 @@ impl VortexFieldTable {
                 field_idx + 1
             );
         };
-        let child_subtree = self.narrow_field_scan_query(field_idx, child.dtype());
+        let skip_leaf_query = (self.skip_zone_evidence || self.shared_state.skip_zone_evidence())
+            && matches!(
+                child.dtype(),
+                DType::Null
+                    | DType::Bool(_)
+                    | DType::Primitive(..)
+                    | DType::Decimal(..)
+                    | DType::Utf8(_)
+                    | DType::Binary(_)
+            );
+        let child_subtree = if skip_leaf_query {
+            None
+        } else {
+            self.narrow_field_scan_query(field_idx, child.dtype())
+        };
         let mut cx = VortexLowerCx::new(
             &self.registry,
             Arc::clone(&self.segments),

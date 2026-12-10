@@ -801,28 +801,35 @@ pub async fn prefetch_vortex_segments_batch(
         return Ok(vec![FxHashMap::default(); footers.len()]);
     }
     let coalesce = config.effective_coalesce(storage);
-    let scheduler = Arc::new(IoScheduler::new(config.io_limits, config.build_budget()));
+    let scheduler = Arc::new(IoScheduler::new(
+        config.io_limits.unwrap_or_default(),
+        config.build_budget(),
+    ));
     let (io_driver, specs) =
         register_storage_objects(storage, &scheduler, coalesce).map_err(vortex_to_df_err)?;
     let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
 
-    let futs = footers
+    let handles: Vec<_> = footers
         .iter()
         .zip(seg_ids_per_file.iter())
         .zip(specs)
         .map(|((footer, seg_ids), (obj_id, _, _))| {
             let sched = Arc::clone(&scheduler);
             let pmp = Arc::clone(&pump);
-            async move {
+            let footer = footer.clone();
+            let seg_ids = seg_ids.clone();
+            tokio::spawn(async move {
                 if seg_ids.is_empty() {
-                    return Ok::<FxHashMap<u32, BufferHandle>, DataFusionError>(FxHashMap::default());
+                    return Ok::<FxHashMap<u32, BufferHandle>, DataFusionError>(
+                        FxHashMap::default(),
+                    );
                 }
                 let io_scope = sched.scope();
                 let mut io_session = sched.session(&io_scope);
                 let segs = drive_with_pump(
                     fetch_vortex_segments_by_id(
-                        footer,
-                        seg_ids,
+                        &footer,
+                        &seg_ids,
                         obj_id,
                         &sched,
                         &mut io_session,
@@ -833,9 +840,17 @@ pub async fn prefetch_vortex_segments_batch(
                 .await
                 .map_err(vortex_to_df_err)?;
                 Ok(segs)
-            }
-        });
-    try_join_all(futs).await
+            })
+        })
+        .collect();
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        let segs = h.await.map_err(|e| {
+            DataFusionError::Execution(format!("segment prefetch task failed: {e}"))
+        })??;
+        out.push(segs);
+    }
+    Ok(out)
 }
 
 pub(super) async fn prefetch_vortex_zone_segments(
@@ -959,31 +974,43 @@ pub async fn prefetch_vortex_cached_metadata(
         )));
     }
     let coalesce = config.effective_coalesce(storage);
-    let scheduler = Arc::new(IoScheduler::new(config.io_limits, config.build_budget()));
+    let scheduler = Arc::new(IoScheduler::new(
+        config.io_limits.unwrap_or_default(),
+        config.build_budget(),
+    ));
     let (io_driver, specs) =
         register_storage_objects(storage, &scheduler, coalesce).map_err(vortex_to_df_err)?;
     let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
 
-    let futs = footers.into_iter().zip(specs).map(|(footer, (obj_id, _, _))| {
-        let sched = Arc::clone(&scheduler);
-        let pmp = Arc::clone(&pump);
-        async move {
-            let io_scope = sched.scope();
-            let mut io_session = sched.session(&io_scope);
-            let zone_segs = drive_with_pump(
-                prefetch_vortex_zone_segments(&footer, obj_id, &sched, &mut io_session, &io_scope),
-                &pmp,
-            )
-            .await
-            .map_err(vortex_to_df_err)?;
-            Ok::<CachedFileMetadata, DataFusionError>(CachedFileMetadata::Vortex {
-                footer,
-                zone_segments: Arc::new(zone_segs),
-                decoded_zone_bounds: Arc::new(RwLock::new(FxHashMap::default())),
-                decoded_zone_stats: Arc::new(scandal_vortex::DecodedZoneStatsCache::new()),
-            })
-        }
-    });
+    let futs = footers
+        .into_iter()
+        .zip(specs)
+        .map(|(footer, (obj_id, _, _))| {
+            let sched = Arc::clone(&scheduler);
+            let pmp = Arc::clone(&pump);
+            async move {
+                let io_scope = sched.scope();
+                let mut io_session = sched.session(&io_scope);
+                let zone_segs = drive_with_pump(
+                    prefetch_vortex_zone_segments(
+                        &footer,
+                        obj_id,
+                        &sched,
+                        &mut io_session,
+                        &io_scope,
+                    ),
+                    &pmp,
+                )
+                .await
+                .map_err(vortex_to_df_err)?;
+                Ok::<CachedFileMetadata, DataFusionError>(CachedFileMetadata::Vortex {
+                    footer,
+                    zone_segments: Arc::new(zone_segs),
+                    decoded_zone_bounds: Arc::new(RwLock::new(FxHashMap::default())),
+                    decoded_zone_stats: Arc::new(scandal_vortex::DecodedZoneStatsCache::new()),
+                })
+            }
+        });
     try_join_all(futs).await
 }
 

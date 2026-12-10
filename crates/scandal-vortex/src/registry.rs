@@ -1062,7 +1062,7 @@ impl VortexSharedState {
     #[must_use]
     #[allow(clippy::mutable_key_type)]
     pub fn is_zone_prunable_filter(&self, expr: &BoundExpression, session: &VortexSession) -> bool {
-        if DynamicExprUpdates::new(expr).is_some() {
+        if DynamicExprUpdates::new(expr).is_some() || is_fast_zone_prunable_expr(expr) {
             return true;
         }
         let key = ExactBoundExpr(expr.clone());
@@ -1664,4 +1664,54 @@ mod tests {
         );
         Ok(())
     }
+}
+
+/// Fast O(1) structural check for expressions that are always zone-map prunable (`Compare`,
+/// `Between`, `IsNull`, `Not`, `Boolean`, `Cast`, `Literal` over pure column/literal operands),
+/// avoiding repeated `Optimizer::optimize` + `stats::rewrite` calls when TopK dynamic filters
+/// change literals across hundreds of generations.
+fn is_fast_zone_prunable_expr(expr: &BoundExpression) -> bool {
+    use vortex_array::scalar_fn::builtin::boolean::Boolean;
+    use vortex_array::scalar_fn::builtin::cast::Cast;
+    use vortex_array::scalar_fn::builtin::compare::Compare;
+    use vortex_array::scalar_fn::builtin::get_item::GetItem;
+    use vortex_array::scalar_fn::builtin::literal::Literal;
+    use vortex_array::scalar_fn::builtin::not::Not;
+
+    fn is_col_or_lit(e: &BoundExpression) -> bool {
+        if e.is::<Literal>() || e.is_root() {
+            return true;
+        }
+        if (e.is::<GetItem>() || e.is::<Cast>()) && e.children().len() == 1 {
+            return is_col_or_lit(e.child(0));
+        }
+        false
+    }
+
+    if expr.is::<Literal>() {
+        return true;
+    }
+    if (expr.is::<Not>() || expr.is::<Cast>()) && expr.children().len() == 1 {
+        return is_fast_zone_prunable_expr(expr.child(0));
+    }
+    if expr.children().len() == 1
+        && expr.as_scalar().is_some_and(|s| s.id().as_ref() == "vortex.is_null")
+    {
+        return is_col_or_lit(expr.child(0));
+    }
+    if expr.is::<Compare>() && expr.children().len() == 2 {
+        return is_col_or_lit(expr.child(0)) && is_col_or_lit(expr.child(1));
+    }
+    if expr.children().len() == 3
+        && expr.as_scalar().is_some_and(|s| s.id().as_ref() == "vortex.between")
+    {
+        return is_col_or_lit(expr.child(0))
+            && is_col_or_lit(expr.child(1))
+            && is_col_or_lit(expr.child(2));
+    }
+    if expr.is::<Boolean>() && expr.children().len() == 2 {
+        return is_fast_zone_prunable_expr(expr.child(0))
+            && is_fast_zone_prunable_expr(expr.child(1));
+    }
+    false
 }

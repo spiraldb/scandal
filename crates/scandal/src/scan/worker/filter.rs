@@ -46,11 +46,29 @@ impl Worker {
         state: LeaseState,
         is_lookahead: bool,
     ) -> VortexResult<()> {
-        let order = self.ewma.ordered_conjuncts_with_priors(
-            self.blueprint.conjuncts.len(),
-            0,
-            &self.blueprint.conjunct_priors,
-        );
+        let priors: SmallVec<[u64; 8]> = self
+            .blueprint
+            .conjuncts
+            .iter()
+            .enumerate()
+            .map(|(c_idx, c)| {
+                let is_dyn = self
+                    .conjunct_dyn_updates
+                    .get(c_idx)
+                    .and_then(Option::as_ref)
+                    .is_some();
+                if expr_contains_text_search(&c.eval) {
+                    5_000_000
+                } else if c.single_path_expr.is_some() {
+                    if is_dyn { 1_500 } else { 2_000 }
+                } else {
+                    50_000
+                }
+            })
+            .collect();
+        let order = self
+            .ewma
+            .ordered_conjuncts_with_priors(priors.len(), 0, &priors);
         let active_rows = state.lease.live_rows.clone();
         if order.len() > 1 && matches!(state.lease.plan.as_ref(), Plan::Struct { .. }) {
             return self.start_prefilter_evidence_wave(state, order, active_rows, is_lookahead);
@@ -109,7 +127,15 @@ impl Worker {
                 .and_then(Option::as_ref)
                 .is_some()
             {
-                let live_eval = Blueprint::snapshot_dynamic_expr(&conjunct.eval);
+                let live_eval = self
+                    .conjunct_dyn_proofs
+                    .get(c_idx)
+                    .and_then(Option::as_ref)
+                    .filter(|p| p.dyn_gen == self.conjunct_dyn_gen(c_idx))
+                    .map_or_else(
+                        || Blueprint::snapshot_dynamic_expr(&conjunct.eval),
+                        |p| p.snap_eval.clone(),
+                    );
                 if live_eval
                     .as_opt::<Literal>()
                     .and_then(|s| s.as_bool_opt())
@@ -291,7 +317,15 @@ impl Worker {
                 .and_then(Option::as_ref)
                 .is_some()
             {
-                let live_eval = Blueprint::snapshot_dynamic_expr(&conjunct.eval);
+                let live_eval = self
+                    .conjunct_dyn_proofs
+                    .get(c_idx)
+                    .and_then(Option::as_ref)
+                    .filter(|p| p.dyn_gen == self.conjunct_dyn_gen(c_idx))
+                    .map_or_else(
+                        || Blueprint::snapshot_dynamic_expr(&conjunct.eval),
+                        |p| p.snap_eval.clone(),
+                    );
                 if live_eval
                     .as_opt::<Literal>()
                     .and_then(|s| s.as_bool_opt())
@@ -1510,4 +1544,14 @@ impl Worker {
             Ok(false)
         }
     }
+}
+
+fn expr_contains_text_search(expr: &BoundExpression) -> bool {
+    if expr.is::<vortex_functions::like::Like>()
+        || expr.is::<vortex_functions::like::LikeAny>()
+        || expr.is::<vortex_functions::regexp_like::RegexpLike>()
+    {
+        return true;
+    }
+    expr.children().iter().any(expr_contains_text_search)
 }

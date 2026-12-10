@@ -55,19 +55,22 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use scandal::compile::Blueprint;
 use scandal::host::PartitionStream;
+use scandal::io::IoScheduler;
 use scandal::plan::{AggRequest, Emit, FieldId, IoCx, Plan, ZoneMask};
 use scandal::scan::{OrderMode, Scan, ScanOptions};
 use tokio::sync::{OnceCell, mpsc};
+use vortex_array::IntoArray as _;
+use vortex_array::VortexSessionExecute as _;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt as _, NumericalAggregateOpts};
 use vortex_array::arrays::bool::BoolArrayExt as _;
-use vortex_array::arrays::dict::DictArraySlotsExt as _;
-use vortex_array::VortexSessionExecute as _;
-use vortex_array::arrays::struct_::StructArrayExt as _;
-use vortex_array::IntoArray as _;
 use vortex_array::arrays::chunked::ChunkedArrayExt as _;
-use vortex_array::arrays::{BoolArray, Chunked, Dict, PrimitiveArray, StructArray, VarBinViewArray};
+use vortex_array::arrays::dict::DictArraySlotsExt as _;
+use vortex_array::arrays::struct_::StructArrayExt as _;
+use vortex_array::arrays::{
+    BoolArray, Chunked, Dict, PrimitiveArray, StructArray, VarBinViewArray,
+};
 use vortex_array::dtype::{DType, FieldName, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
@@ -101,8 +104,36 @@ fn prefetch_read_ptr<T>(ptr: *const T) {
 // Shared fast hashing, inline key, and Vortex array helpers
 // ============================================================================
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,sse4.1")]
+#[inline]
+unsafe fn hash_bytes_32_aes(ptr: *const u8) -> u64 {
+    use std::arch::x86_64::*;
+    let v0 = unsafe { _mm_loadu_si128(ptr.cast::<__m128i>()) };
+    let v1 = unsafe { _mm_loadu_si128(ptr.add(16).cast::<__m128i>()) };
+    let k0 = _mm_set_epi64x(
+        0xa076_1d64_78bd_642f_u64 as i64,
+        0xe703_7ed1_a0b4_28db_u64 as i64,
+    );
+    let k1 = _mm_set_epi64x(
+        0x8ebc_6af0_9c88_c6e3_u64 as i64,
+        0x5899_65cc_7537_4cc3_u64 as i64,
+    );
+    let a = _mm_aesenc_si128(v0, k0);
+    let b = _mm_aesenc_si128(v1, k1);
+    let c = _mm_aesenc_si128(_mm_xor_si128(a, b), k0);
+    let lo = _mm_cvtsi128_si64(c) as u64;
+    let hi = _mm_extract_epi64(c, 1) as u64;
+    lo ^ hi
+}
+
 #[inline(always)]
 fn hash_bytes_64(bytes: &[u8]) -> u64 {
+    hash_bytes_64_opt(bytes, false)
+}
+
+#[inline(always)]
+fn hash_bytes_64_opt(bytes: &[u8], use_aes: bool) -> u64 {
     const K0: u64 = 0xa076_1d64_78bd_642f;
     const K1: u64 = 0xe703_7ed1_a0b4_28db;
     const K2: u64 = 0x8ebc_6af0_9c88_c6e3;
@@ -116,6 +147,11 @@ fn hash_bytes_64(bytes: &[u8]) -> u64 {
 
     let len = bytes.len();
     if len == 32 {
+        #[cfg(target_arch = "x86_64")]
+        if use_aes {
+            // SAFETY: caller verified `is_x86_feature_detected!("aes")` and `bytes.len() == 32`.
+            return unsafe { hash_bytes_32_aes(bytes.as_ptr()) };
+        }
         let a = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
         let b = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
         let c = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
@@ -124,6 +160,7 @@ fn hash_bytes_64(bytes: &[u8]) -> u64 {
         let h2 = mix(c ^ K2, d ^ K3);
         return mix(h1 ^ (len as u64), h2 ^ K0);
     }
+    let _ = use_aes;
 
     let mut h = K0 ^ (len as u64).wrapping_mul(K1);
     let mut i = 0;
@@ -265,7 +302,9 @@ fn compile_two_col_bp(
 }
 
 fn match_column_idx(expr: &dyn PhysicalExpr) -> Option<usize> {
-    (expr as &dyn Any).downcast_ref::<Column>().map(Column::index)
+    (expr as &dyn Any)
+        .downcast_ref::<Column>()
+        .map(Column::index)
 }
 
 fn is_count_star_aggr(aggr: &datafusion::physical_expr::aggregate::AggregateFunctionExpr) -> bool {
@@ -336,58 +375,118 @@ impl Default for DistinctSlot {
     }
 }
 
+#[inline(always)]
+fn fast_range_idx(hash: u64, cap: usize) -> usize {
+    // Low 32 bits mixed via Lemire fast-range: single `mulq` instruction, zero division,
+    // works for arbitrary non-power-of-2 capacities to avoid 2x over-allocation.
+    (((hash as u128).wrapping_mul(cap as u128)) >> 64) as usize
+}
+
 struct DistinctShardTable {
     slots: Vec<DistinctSlot>,
-    mask_idx: usize,
+    cap: usize,
     len: usize,
     arena: Vec<u8>,
 }
 
+fn advise_hugepage_slice<T>(slice: &[T]) {
+    #[cfg(target_os = "linux")]
+    {
+        const MADV_HUGEPAGE: i32 = 14;
+        let byte_len = std::mem::size_of_val(slice);
+        if byte_len >= (2 << 20) {
+            unsafe extern "C" {
+                fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+            }
+            let addr = slice.as_ptr() as usize;
+            let page_aligned = addr & !4095usize;
+            let adj_len = byte_len + (addr - page_aligned);
+            // SAFETY: advisory Linux kernel hint on valid heap-allocated memory range.
+            unsafe {
+                let _ = madvise(
+                    page_aligned as *mut std::ffi::c_void,
+                    adj_len,
+                    MADV_HUGEPAGE,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = slice;
+}
+
 impl DistinctShardTable {
+    fn alloc_zeroed_slots(cap: usize) -> Vec<DistinctSlot> {
+        let layout = std::alloc::Layout::array::<DistinctSlot>(cap).expect("slot layout");
+        // SAFETY: `DistinctSlot` is `#[repr(C)]` POD where all-zero bytes represent an empty slot
+        // (`meta == 0`, `mask == 0`). `alloc_zeroed` uses `calloc`/demand-zeroed OS pages directly.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<DistinctSlot>();
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        let v = unsafe { Vec::from_raw_parts(ptr, cap, cap) };
+        advise_hugepage_slice(&v);
+        v
+    }
+
     fn new(initial_cap: usize) -> Self {
-        let cap = initial_cap.max(1024).next_power_of_two();
+        let cap = initial_cap.max(1024);
+        let slots = Self::alloc_zeroed_slots(cap);
         Self {
-            slots: vec![DistinctSlot::default(); cap],
-            mask_idx: cap - 1,
+            slots,
+            cap,
             len: 0,
             arena: Vec::new(),
         }
     }
 
-    #[inline]
+    #[inline(never)]
     fn grow(&mut self) {
-        let new_cap = self.slots.len() * 2;
-        let new_mask = new_cap - 1;
-        let mut new_slots = vec![DistinctSlot::default(); new_cap];
+        let new_cap = (self.cap * 3) / 2 + 1024;
+        let mut new_slots = Self::alloc_zeroed_slots(new_cap);
         for s in &self.slots {
             if s.meta == 0 {
                 continue;
             }
-            let mut idx = (s.meta as usize) & new_mask;
+            let h = s.meta & HASH_BITS_MASK;
+            let mut idx = fast_range_idx(h << 16, new_cap);
             while new_slots[idx].meta != 0 {
-                idx = (idx + 1) & new_mask;
+                idx += 1;
+                if idx == new_cap {
+                    idx = 0;
+                }
             }
             new_slots[idx] = *s;
         }
         self.slots = new_slots;
-        self.mask_idx = new_mask;
+        self.cap = new_cap;
     }
 
-    #[inline]
-    fn insert_or_or(&mut self, hash: u64, key: &[u8], group_mask: u64) {
-        if (self.len + 1) * 10 >= self.slots.len() * 7 {
+    #[inline(always)]
+    fn slot_index(meta: u64, cap: usize) -> usize {
+        fast_range_idx(meta << 16, cap)
+    }
+
+    #[inline(always)]
+    fn insert_or_or_meta(&mut self, target_meta: u64, key: &[u8], group_mask: u64) {
+        if (self.len + 1) * 20 >= self.cap * 17 {
             self.grow();
         }
-        let target_meta = pack_meta(hash, key.len());
-        let mut idx = (target_meta as usize) & self.mask_idx;
+        let cap = self.cap;
+        let mut idx = Self::slot_index(target_meta, cap);
         let is_inline = key.len() <= INLINE_MAX_LEN;
         loop {
-            let slot = &mut self.slots[idx];
-            if slot.meta == 0 {
+            let slot = unsafe { self.slots.get_unchecked_mut(idx) };
+            let sm = slot.meta;
+            if sm == 0 {
                 slot.meta = target_meta;
                 slot.mask = group_mask;
                 if is_inline {
-                    slot.inline[..key.len()].copy_from_slice(key);
+                    if key.len() == 32 {
+                        slot.inline.copy_from_slice(key);
+                    } else {
+                        slot.inline[..key.len()].copy_from_slice(key);
+                    }
                 } else {
                     slot.ovf_off = self.arena.len() as u32;
                     slot.ovf_len = key.len() as u32;
@@ -396,7 +495,7 @@ impl DistinctShardTable {
                 self.len += 1;
                 return;
             }
-            if slot.meta == target_meta {
+            if sm == target_meta {
                 let eq = if is_inline {
                     bytes_eq_inline(&slot.inline, key)
                 } else {
@@ -405,94 +504,17 @@ impl DistinctShardTable {
                     &self.arena[off..off + len] == key
                 };
                 if eq {
-                    slot.mask |= group_mask;
+                    if (slot.mask & group_mask) != group_mask {
+                        slot.mask |= group_mask;
+                    }
                     return;
                 }
             }
-            idx = (idx + 1) & self.mask_idx;
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct DistinctItem {
-    hash: u64,
-    mask: u64,
-    key: [u8; INLINE_MAX_LEN],
-    len: u32,
-    ovf_off: u32,
-}
-
-struct DistinctShardBuf {
-    items: Vec<DistinctItem>,
-    overflow: Vec<u8>,
-}
-
-impl DistinctShardBuf {
-    fn new() -> Self {
-        Self {
-            items: Vec::with_capacity(SHARD_BATCH_SIZE),
-            overflow: Vec::new(),
-        }
-    }
-
-    #[inline(always)]
-    fn push(&mut self, hash: u64, key: &[u8], mask: u64) {
-        let len = key.len();
-        let mut inline = [0u8; INLINE_MAX_LEN];
-        let ovf_off = if len <= INLINE_MAX_LEN {
-            if len == 32 {
-                inline.copy_from_slice(key);
-            } else {
-                inline[..len].copy_from_slice(key);
+            idx += 1;
+            if idx == cap {
+                idx = 0;
             }
-            0u32
-        } else {
-            let off = self.overflow.len() as u32;
-            self.overflow.extend_from_slice(key);
-            off
-        };
-        self.items.push(DistinctItem {
-            hash,
-            mask,
-            key: inline,
-            len: len as u32,
-            ovf_off,
-        });
-    }
-
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    #[inline]
-    fn flush_into(&mut self, table: &mut DistinctShardTable) {
-        let n = self.items.len();
-        if n == 0 {
-            return;
         }
-        const PF_DIST: usize = 16;
-        let items = &self.items;
-        let ovf = &self.overflow;
-        for i in 0..n {
-            if i + PF_DIST < n {
-                let pf_idx = (items[i + PF_DIST].hash as usize) & table.mask_idx;
-                prefetch_read_ptr(unsafe { table.slots.as_ptr().add(pf_idx) });
-            }
-            let it = &items[i];
-            let l = it.len as usize;
-            let slice = if l <= INLINE_MAX_LEN {
-                &it.key[..l]
-            } else {
-                let off = it.ovf_off as usize;
-                &ovf[off..off + l]
-            };
-            table.insert_or_or(it.hash, slice, it.mask);
-        }
-        self.items.clear();
-        self.overflow.clear();
     }
 }
 
@@ -681,6 +703,267 @@ impl ExecutionPlan for ScandalFusedDistinctExec {
     }
 }
 
+/// Single-Vec compact 48-byte shard transfer item (only 1 write stream per shard instead of 3,
+/// zero padding, 768 KiB total per worker across 32 shards -> fits inside private L2 cache!).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DistinctItem48 {
+    meta: u64,
+    mask: u64,
+    key: [u8; INLINE_MAX_LEN],
+}
+
+const COMPACT_SHARD_BATCH: usize = 512;
+
+struct PackedShardBuf {
+    items: Vec<DistinctItem48>,
+    overflow: Vec<u8>,
+}
+
+impl PackedShardBuf {
+    fn new() -> Self {
+        Self {
+            items: Vec::with_capacity(COMPACT_SHARD_BATCH + 256),
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.items.clear();
+        self.overflow.clear();
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline(always)]
+    fn push_meta(&mut self, meta: u64, key: &[u8], mask: u64) {
+        let len = key.len();
+        if len == 32 {
+            // SAFETY: key.len() == 32 == INLINE_MAX_LEN, avoids zero-initializing 32 bytes first.
+            let mut k = std::mem::MaybeUninit::<[u8; INLINE_MAX_LEN]>::uninit();
+            unsafe {
+                std::ptr::copy_nonoverlapping(key.as_ptr(), k.as_mut_ptr().cast::<u8>(), 32);
+                self.items.push(DistinctItem48 {
+                    meta,
+                    mask,
+                    key: k.assume_init(),
+                });
+            }
+            return;
+        }
+        let mut k = [0u8; INLINE_MAX_LEN];
+        if len <= INLINE_MAX_LEN {
+            k[..len].copy_from_slice(key);
+        } else {
+            let off = self.overflow.len() as u32;
+            let l32 = len as u32;
+            k[0..4].copy_from_slice(&off.to_ne_bytes());
+            k[4..8].copy_from_slice(&l32.to_ne_bytes());
+            self.overflow.extend_from_slice(key);
+        }
+        self.items.push(DistinctItem48 { meta, mask, key: k });
+    }
+
+    #[inline(never)]
+    fn flush_into(&mut self, table: &mut DistinctShardTable) {
+        let n = self.items.len();
+        if n == 0 {
+            return;
+        }
+        const PF_DIST: usize = 32;
+        let items = &self.items;
+        let ovf = &self.overflow;
+        let init_cap = table.cap;
+        let init_ptr = table.slots.as_ptr();
+        for it in items.iter().take(PF_DIST) {
+            let pf_idx = DistinctShardTable::slot_index(it.meta, init_cap);
+            prefetch_read_ptr(unsafe { init_ptr.add(pf_idx) });
+        }
+        for i in 0..n {
+            if i + PF_DIST < n {
+                let pf_idx = DistinctShardTable::slot_index(items[i + PF_DIST].meta, table.cap);
+                prefetch_read_ptr(unsafe { table.slots.as_ptr().add(pf_idx) });
+            }
+            let it = &items[i];
+            let slice: &[u8] = match unpack_inline_len(it.meta) {
+                Some(32) => &it.key[..32],
+                Some(l) => &it.key[..l],
+                None => {
+                    let off = u32::from_ne_bytes(it.key[0..4].try_into().unwrap()) as usize;
+                    let len = u32::from_ne_bytes(it.key[4..8].try_into().unwrap()) as usize;
+                    &ovf[off..off + len]
+                }
+            };
+            table.insert_or_or_meta(it.meta, slice, it.mask);
+        }
+        self.clear();
+    }
+}
+
+#[inline(never)]
+fn accum_dict_masks_u16_u16(
+    s0: &[u16],
+    s1: &[u16],
+    dict_to_gid: &[u8],
+    local_counts: &mut [i64; MAX_BITMASK_GROUPS],
+    dict_masks: &mut [u64],
+) {
+    let n = s0.len().min(s1.len());
+    let g_len = dict_to_gid.len();
+    let d_len = dict_masks.len();
+    for i in 0..n {
+        let c0 = s0[i] as usize;
+        let c1 = s1[i] as usize;
+        if c0 < g_len && c1 < d_len {
+            let g = (dict_to_gid[c0] as usize) & 63;
+            local_counts[g] += 1;
+            dict_masks[c1] |= 1u64 << g;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,sse4.1")]
+#[inline(never)]
+unsafe fn drain_dict_masks_to_packed_aes(
+    dict_masks: &mut [u64],
+    dict_len: usize,
+    vals1: &VarBinViewArray,
+    v1_valid: &ValidBits,
+    num_shards: usize,
+    shard_bufs: &mut [PackedShardBuf],
+) {
+    let all_val_ok = v1_valid.all_true();
+    let masks = &mut dict_masks[..dict_len];
+    let shard_mask = num_shards - 1;
+    let buffers = vals1.data_buffers();
+    if all_val_ok && buffers.len() == 1 {
+        let views: &[vortex_array::arrays::varbinview::BinaryView] = vals1.views();
+        let buf0_host = buffers[0].as_host();
+        let buf0: &[u8] = buf0_host.as_slice();
+        for ci in 0..dict_len {
+            let m = unsafe { *masks.get_unchecked(ci) };
+            if m == 0 {
+                continue;
+            }
+            unsafe { *masks.get_unchecked_mut(ci) = 0 };
+            let view = unsafe { *views.get_unchecked(ci) };
+            let len = view.len() as usize;
+            if len == 32 {
+                let off = view.as_view().offset as usize;
+                let ptr = unsafe { buf0.as_ptr().add(off) };
+                let slice = unsafe { std::slice::from_raw_parts(ptr, 32) };
+                let h = unsafe { hash_bytes_32_aes(ptr) };
+                let meta = (33u64 << LEN_SHIFT) | (h & HASH_BITS_MASK);
+                let shard = ((h >> 48) as usize) & shard_mask;
+                unsafe { shard_bufs.get_unchecked_mut(shard) }.push_meta(meta, slice, m);
+            } else {
+                let slice = if len <= 12 {
+                    view.as_inlined().value()
+                } else {
+                    let off = view.as_view().offset as usize;
+                    &buf0[off..off + len]
+                };
+                let h = hash_bytes_64(slice);
+                let meta = pack_meta(h, len);
+                let shard = ((h >> 48) as usize) & shard_mask;
+                unsafe { shard_bufs.get_unchecked_mut(shard) }.push_meta(meta, slice, m);
+            }
+        }
+        return;
+    }
+    let rv1 = vals1.resolved_views();
+    for ci in 0..dict_len {
+        let m = masks[ci];
+        if m == 0 {
+            continue;
+        }
+        masks[ci] = 0;
+        if !all_val_ok && !v1_valid.value(ci) {
+            continue;
+        }
+        let slice = rv1.bytes(ci);
+        let h = if slice.len() == 32 {
+            // SAFETY: target_feature(aes, sse4.1) enabled on this function and slice.len() == 32.
+            unsafe { hash_bytes_32_aes(slice.as_ptr()) }
+        } else {
+            hash_bytes_64(slice)
+        };
+        let meta = pack_meta(h, slice.len());
+        let shard = ((h >> 48) as usize) & shard_mask;
+        shard_bufs[shard].push_meta(meta, slice, m);
+    }
+}
+
+#[inline(never)]
+fn drain_dict_masks_to_packed(
+    dict_masks: &mut [u64],
+    dict_len: usize,
+    vals1: &VarBinViewArray,
+    v1_valid: &ValidBits,
+    use_aes: bool,
+    num_shards: usize,
+    shard_bufs: &mut [PackedShardBuf],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if use_aes && num_shards.is_power_of_two() {
+        // SAFETY: caller checked `is_x86_feature_detected!("aes") && sse4.1`.
+        unsafe {
+            drain_dict_masks_to_packed_aes(
+                dict_masks, dict_len, vals1, v1_valid, num_shards, shard_bufs,
+            );
+        }
+        return;
+    }
+    let _ = use_aes;
+    let rv1 = vals1.resolved_views();
+    let all_val_ok = v1_valid.all_true();
+    let masks = &mut dict_masks[..dict_len];
+    for ci in 0..dict_len {
+        let m = masks[ci];
+        if m == 0 {
+            continue;
+        }
+        masks[ci] = 0;
+        if !all_val_ok && !v1_valid.value(ci) {
+            continue;
+        }
+        let slice = rv1.bytes(ci);
+        let h = hash_bytes_64(slice);
+        let meta = pack_meta(h, slice.len());
+        let shard = shard_for_hash(h, num_shards);
+        shard_bufs[shard].push_meta(meta, slice, m);
+    }
+}
+
+#[inline(never)]
+fn drain_indexed_to_packed(
+    vals1: &VarBinViewArray,
+    v1_valid: &ValidBits,
+    pos_masks: &[(u32, u64)],
+    use_aes: bool,
+    num_shards: usize,
+    shard_bufs: &mut [PackedShardBuf],
+) {
+    let rv1 = vals1.resolved_views();
+    let all_val_ok = v1_valid.all_true();
+    for &(pos, m) in pos_masks {
+        let p = pos as usize;
+        if !all_val_ok && !v1_valid.value(p) {
+            continue;
+        }
+        let slice = rv1.bytes(p);
+        let h = hash_bytes_64_opt(slice, use_aes);
+        let meta = pack_meta(h, slice.len());
+        let shard = shard_for_hash(h, num_shards);
+        shard_bufs[shard].push_meta(meta, slice, m);
+    }
+}
+
 async fn execute_fused_distinct(
     source: &ScandalExec,
     key0_expr: &Expression,
@@ -715,17 +998,29 @@ async fn execute_fused_distinct(
 
     let registry = Arc::new(Mutex::new(GroupRegistry::new()));
     let global_counts = Arc::new(Mutex::new([0i64; MAX_BITMASK_GROUPS]));
+    let free_pools: Arc<Vec<Mutex<Vec<PackedShardBuf>>>> = Arc::new(
+        (0..num_shards)
+            .map(|_| Mutex::new(Vec::with_capacity(32)))
+            .collect(),
+    );
 
     let mut shard_txs = Vec::with_capacity(num_shards);
     let mut shard_handles = Vec::with_capacity(num_shards);
-    for _ in 0..num_shards {
-        let (tx, mut rx) = mpsc::channel::<DistinctShardBuf>(64);
+    for shard_idx in 0..num_shards {
+        let (tx, mut rx) = mpsc::channel::<PackedShardBuf>(128);
         shard_txs.push(tx);
+        let pools_c = Arc::clone(&free_pools);
         shard_handles.push(tokio::spawn(async move {
-            let init_cap = (total_rows_est / (num_shards * 16)).clamp(4_096, 131_072).next_power_of_two();
+            // Exact non-power-of-2 Lemire fast-range capacity: for 100M / 16 shards -> 327,680
+            // slots (20 MiB/shard, 320 MiB total) -> zero mid-query grow/rehash!
+            let init_cap = (total_rows_est / (num_shards * 19)).clamp(4_096, 163_840);
             let mut table = DistinctShardTable::new(init_cap);
             while let Some(mut chunk) = rx.recv().await {
                 chunk.flush_into(&mut table);
+                let mut p = pools_c[shard_idx].lock();
+                if p.len() < 32 {
+                    p.push(chunk);
+                }
             }
             let mut distinct_per_group = [0i64; MAX_BITMASK_GROUPS];
             for slot in &table.slots {
@@ -750,6 +1045,7 @@ async fn execute_fused_distinct(
         let sess_c = source.vortex_session().clone();
         let reg_c = Arc::clone(&registry);
         let counts_c = Arc::clone(&global_counts);
+        let pools_c = Arc::clone(&free_pools);
         let txs: Vec<_> = shard_txs.iter().cloned().collect();
 
         scanner_handles.push(tokio::spawn(async move {
@@ -757,16 +1053,24 @@ async fn execute_fused_distinct(
             let mut ctx = sess_c.create_execution_ctx();
             let mut local_counts = [0i64; MAX_BITMASK_GROUPS];
             let mut local_gmap: FxHashMap<Option<String>, usize> = FxHashMap::default();
-            let mut shard_bufs: Vec<DistinctShardBuf> =
-                (0..num_shards).map(|_| DistinctShardBuf::new()).collect();
+            let mut shard_bufs: Vec<PackedShardBuf> =
+                (0..num_shards).map(|_| PackedShardBuf::new()).collect();
+            #[cfg(target_arch = "x86_64")]
+            let use_aes =
+                std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("sse4.1");
+            #[cfg(not(target_arch = "x86_64"))]
+            let use_aes = false;
             let mut dict_masks: Vec<u64> = Vec::new();
             let mut active_codes: Vec<u32> = Vec::new();
+            let mut pos_masks: Vec<(u32, u64)> = Vec::new();
             let mut row_gids: Vec<u8> = Vec::new();
             let mut dict_to_gid: Vec<u8> = Vec::new();
 
             while let Some(batch_res) = pstream.next_vortex().await {
                 let arr = batch_res.map_err(vortex_to_df_err)?;
-                let st = arr.execute::<StructArray>(&mut ctx).map_err(vortex_to_df_err)?;
+                let st = arr
+                    .execute::<StructArray>(&mut ctx)
+                    .map_err(vortex_to_df_err)?;
                 let n = st.len();
                 if n == 0 {
                     continue;
@@ -774,7 +1078,6 @@ async fn execute_fused_distinct(
                 let col0 = st.unmasked_field(0).clone();
                 let col1 = st.unmasked_field(1).clone();
 
-                // Fast fused single-pass path when both key0 and key1 are Dict-encoded!
                 if let (Some(d0), Some(d1)) = (col0.as_opt::<Dict>(), col1.as_opt::<Dict>()) {
                     let vals0 = d0
                         .values()
@@ -835,81 +1138,82 @@ async fn execute_fused_distinct(
                     if dict_masks.len() < dict_len {
                         dict_masks.resize(dict_len, 0);
                     }
-                    active_codes.clear();
 
-                    match_each_integer_ptype!(codes0.ptype(), |C0| {
-                        let s0 = codes0.as_slice::<C0>();
-                        match_each_integer_ptype!(codes1.ptype(), |C1| {
-                            let s1 = codes1.as_slice::<C1>();
-                            if all_v0 && all_v1 {
-                                for i in 0..n {
-                                    let g = dict_to_gid[s0[i] as usize] as usize;
-                                    local_counts[g] += 1;
-                                    let ci = s1[i] as usize;
-                                    let prev = dict_masks[ci];
-                                    if prev == 0 {
-                                        active_codes.push(ci as u32);
+                    if all_v0
+                        && all_v1
+                        && codes0.ptype() == vortex_array::dtype::PType::U16
+                        && codes1.ptype() == vortex_array::dtype::PType::U16
+                    {
+                        accum_dict_masks_u16_u16(
+                            codes0.as_slice::<u16>(),
+                            codes1.as_slice::<u16>(),
+                            &dict_to_gid,
+                            &mut local_counts,
+                            &mut dict_masks[..dict_len],
+                        );
+                    } else {
+                        match_each_integer_ptype!(codes0.ptype(), |C0| {
+                            let s0 = codes0.as_slice::<C0>();
+                            match_each_integer_ptype!(codes1.ptype(), |C1| {
+                                let s1 = codes1.as_slice::<C1>();
+                                if all_v0 && all_v1 {
+                                    for i in 0..n {
+                                        let g = dict_to_gid[s0[i] as usize] as usize;
+                                        local_counts[g] += 1;
+                                        dict_masks[s1[i] as usize] |= 1u64 << g;
                                     }
-                                    dict_masks[ci] = prev | (1u64 << g);
-                                }
-                            } else {
-                                for i in 0..n {
-                                    let g = if all_v0 || c0_valid.value(i) {
-                                        dict_to_gid[s0[i] as usize] as usize
-                                    } else {
-                                        null_gid
-                                    };
-                                    local_counts[g] += 1;
-                                    if all_v1 || c1_valid.value(i) {
-                                        let ci = s1[i] as usize;
-                                        let prev = dict_masks[ci];
-                                        if prev == 0 {
-                                            active_codes.push(ci as u32);
+                                } else {
+                                    for i in 0..n {
+                                        let g = if all_v0 || c0_valid.value(i) {
+                                            dict_to_gid[s0[i] as usize] as usize
+                                        } else {
+                                            null_gid
+                                        };
+                                        local_counts[g] += 1;
+                                        if all_v1 || c1_valid.value(i) {
+                                            dict_masks[s1[i] as usize] |= 1u64 << g;
                                         }
-                                        dict_masks[ci] = prev | (1u64 << g);
                                     }
                                 }
-                            }
+                            });
                         });
-                    });
+                    }
 
-                    let use_sparse_take =
-                        dict_len >= 1024 && active_codes.len().saturating_mul(4) < dict_len;
+                    let use_sparse_take = dict_len >= 1024 && n.saturating_mul(4) < dict_len;
                     if use_sparse_take {
-                        let idx_arr =
-                            PrimitiveArray::from_iter(active_codes.iter().copied()).into_array();
-                        let vals1 = d1
-                            .values()
-                            .take(idx_arr)
-                            .map_err(vortex_to_df_err)?
-                            .execute::<VarBinViewArray>(&mut ctx)
-                            .map_err(vortex_to_df_err)?;
-                        let rv1 = vals1.resolved_views();
-                        let v1_valid = validity_to_mask(
-                            vals1.validity().map_err(vortex_to_df_err)?,
-                            vals1.len(),
-                            &mut ctx,
-                        )?;
-                        let all_val_ok = v1_valid.all_true();
-                        for (pos, &code_u32) in active_codes.iter().enumerate() {
-                            let ci = code_u32 as usize;
-                            let m = dict_masks[ci];
-                            dict_masks[ci] = 0;
-                            if !all_val_ok && !v1_valid.value(pos) {
-                                continue;
+                        active_codes.clear();
+                        pos_masks.clear();
+                        for (ci, slot_m) in dict_masks[..dict_len].iter_mut().enumerate() {
+                            let m = *slot_m;
+                            if m != 0 {
+                                *slot_m = 0;
+                                let pos = active_codes.len() as u32;
+                                active_codes.push(ci as u32);
+                                pos_masks.push((pos, m));
                             }
-                            let slice = rv1.bytes(pos);
-                            let h = hash_bytes_64(slice);
-                            let shard = shard_for_hash(h, num_shards);
-                            let buf = &mut shard_bufs[shard];
-                            buf.push(h, slice, m);
-                            if buf.len() >= SHARD_BATCH_SIZE {
-
-                                let full = std::mem::replace(buf, DistinctShardBuf::new());
-
-                                let _ = txs[shard].send(full).await;
-
-                            }
+                        }
+                        if !active_codes.is_empty() {
+                            let idx_arr = PrimitiveArray::from_iter(active_codes.iter().copied())
+                                .into_array();
+                            let vals1 = d1
+                                .values()
+                                .take(idx_arr)
+                                .map_err(vortex_to_df_err)?
+                                .execute::<VarBinViewArray>(&mut ctx)
+                                .map_err(vortex_to_df_err)?;
+                            let v1_valid = validity_to_mask(
+                                vals1.validity().map_err(vortex_to_df_err)?,
+                                vals1.len(),
+                                &mut ctx,
+                            )?;
+                            drain_indexed_to_packed(
+                                &vals1,
+                                &v1_valid,
+                                &pos_masks,
+                                use_aes,
+                                num_shards,
+                                &mut shard_bufs,
+                            );
                         }
                     } else {
                         let vals1 = d1
@@ -917,32 +1221,29 @@ async fn execute_fused_distinct(
                             .clone()
                             .execute::<VarBinViewArray>(&mut ctx)
                             .map_err(vortex_to_df_err)?;
-                        let rv1 = vals1.resolved_views();
                         let v1_valid = validity_to_mask(
                             vals1.validity().map_err(vortex_to_df_err)?,
                             vals1.len(),
                             &mut ctx,
                         )?;
-                        let all_val_ok = v1_valid.all_true();
-                        for &code_u32 in &active_codes {
-                            let ci = code_u32 as usize;
-                            let m = dict_masks[ci];
-                            dict_masks[ci] = 0;
-                            if !all_val_ok && !v1_valid.value(ci) {
-                                continue;
-                            }
-                            let slice = rv1.bytes(ci);
-                            let h = hash_bytes_64(slice);
-                            let shard = shard_for_hash(h, num_shards);
-                            let buf = &mut shard_bufs[shard];
-                            buf.push(h, slice, m);
-                            if buf.len() >= SHARD_BATCH_SIZE {
-
-                                let full = std::mem::replace(buf, DistinctShardBuf::new());
-
-                                let _ = txs[shard].send(full).await;
-
-                            }
+                        drain_dict_masks_to_packed(
+                            &mut dict_masks,
+                            dict_len,
+                            &vals1,
+                            &v1_valid,
+                            use_aes,
+                            num_shards,
+                            &mut shard_bufs,
+                        );
+                    }
+                    for shard in 0..num_shards {
+                        if shard_bufs[shard].len() >= COMPACT_SHARD_BATCH {
+                            let replacement = pools_c[shard]
+                                .lock()
+                                .pop()
+                                .unwrap_or_else(PackedShardBuf::new);
+                            let full = std::mem::replace(&mut shard_bufs[shard], replacement);
+                            let _ = txs[shard].send(full).await;
                         }
                     }
                     continue;
@@ -1015,11 +1316,8 @@ async fn execute_fused_distinct(
                         .execute::<VarBinViewArray>(&mut ctx)
                         .map_err(vortex_to_df_err)?;
                     let rv0 = vbv0.resolved_views();
-                    let v0_valid = validity_to_mask(
-                        vbv0.validity().map_err(vortex_to_df_err)?,
-                        n,
-                        &mut ctx,
-                    )?;
+                    let v0_valid =
+                        validity_to_mask(vbv0.validity().map_err(vortex_to_df_err)?, n, &mut ctx)?;
                     for i in 0..n {
                         let key_opt = v0_valid
                             .value(i)
@@ -1036,7 +1334,6 @@ async fn execute_fused_distinct(
                     }
                 }
 
-                // Process col1 (handles single Dict, Chunked of Dicts, or flat VarBinView)
                 let col1_chunks: Vec<vortex_array::ArrayRef> =
                     if let Some(ch) = col1.as_opt::<Chunked>() {
                         ch.non_empty_chunks().cloned().collect()
@@ -1048,6 +1345,7 @@ async fn execute_fused_distinct(
                     let sub_n = sub_col1.len();
                     let sub_gids = &row_gids[row_off..row_off + sub_n];
                     row_off += sub_n;
+
                     if let Some(d1) = sub_col1.as_opt::<Dict>() {
                         let codes1 = d1
                             .codes()
@@ -1059,102 +1357,83 @@ async fn execute_fused_distinct(
                             sub_n,
                             &mut ctx,
                         )?;
+                        let all_v1 = c1_valid.all_true();
                         let dict_len = d1.values().len();
                         if dict_masks.len() < dict_len {
                             dict_masks.resize(dict_len, 0);
                         }
-                        active_codes.clear();
-                        let all_v1 = c1_valid.all_true();
                         match_each_integer_ptype!(codes1.ptype(), |C| {
                             let s = codes1.as_slice::<C>();
                             if all_v1 {
                                 for (i, &c) in s.iter().enumerate() {
                                     let g = sub_gids[i] as usize;
                                     local_counts[g] += 1;
-                                    let ci = c as usize;
-                                    let prev = dict_masks[ci];
-                                    if prev == 0 {
-                                        active_codes.push(ci as u32);
-                                    }
-                                    dict_masks[ci] = prev | (1u64 << g);
+                                    dict_masks[c as usize] |= 1u64 << g;
                                 }
                             } else {
                                 for (i, &c) in s.iter().enumerate() {
                                     let g = sub_gids[i] as usize;
                                     local_counts[g] += 1;
                                     if c1_valid.value(i) {
-                                        let ci = c as usize;
-                                        let prev = dict_masks[ci];
-                                        if prev == 0 {
-                                            active_codes.push(ci as u32);
-                                        }
-                                        dict_masks[ci] = prev | (1u64 << g);
+                                        dict_masks[c as usize] |= 1u64 << g;
                                     }
                                 }
                             }
                         });
-
                         let vals1 = d1
                             .values()
                             .clone()
                             .execute::<VarBinViewArray>(&mut ctx)
                             .map_err(vortex_to_df_err)?;
-                        let rv1 = vals1.resolved_views();
                         let v1_valid = validity_to_mask(
                             vals1.validity().map_err(vortex_to_df_err)?,
                             vals1.len(),
                             &mut ctx,
                         )?;
-                        let all_val_ok = v1_valid.all_true();
-                        for &code_u32 in &active_codes {
-                            let ci = code_u32 as usize;
-                            let m = dict_masks[ci];
-                            dict_masks[ci] = 0;
-                            if !all_val_ok && !v1_valid.value(ci) {
-                                continue;
-                            }
-                            let slice = rv1.bytes(ci);
-                            let h = hash_bytes_64(slice);
-                            let shard = shard_for_hash(h, num_shards);
-                            let buf = &mut shard_bufs[shard];
-                            buf.push(h, slice, m);
-                            if buf.len() >= SHARD_BATCH_SIZE {
-
-                                let full = std::mem::replace(buf, DistinctShardBuf::new());
-
-                                let _ = txs[shard].send(full).await;
-
-                            }
-                        }
+                        drain_dict_masks_to_packed(
+                            &mut dict_masks,
+                            dict_len,
+                            &vals1,
+                            &v1_valid,
+                            use_aes,
+                            num_shards,
+                            &mut shard_bufs,
+                        );
                     } else {
                         let vbv1 = sub_col1
                             .execute::<VarBinViewArray>(&mut ctx)
                             .map_err(vortex_to_df_err)?;
-                        let rv1 = vbv1.resolved_views();
                         let v1_valid = validity_to_mask(
                             vbv1.validity().map_err(vortex_to_df_err)?,
                             sub_n,
                             &mut ctx,
                         )?;
                         let all_v1 = v1_valid.all_true();
+                        pos_masks.clear();
                         for i in 0..sub_n {
                             let g = sub_gids[i] as usize;
                             local_counts[g] += 1;
-                            if !all_v1 && !v1_valid.value(i) {
-                                continue;
+                            if all_v1 || v1_valid.value(i) {
+                                pos_masks.push((i as u32, 1u64 << g));
                             }
-                            let slice = rv1.bytes(i);
-                            let h = hash_bytes_64(slice);
-                            let shard = shard_for_hash(h, num_shards);
-                            let buf = &mut shard_bufs[shard];
-                            buf.push(h, slice, 1u64 << g);
-                            if buf.len() >= SHARD_BATCH_SIZE {
-
-                                let full = std::mem::replace(buf, DistinctShardBuf::new());
-
-                                let _ = txs[shard].send(full).await;
-
-                            }
+                        }
+                        drain_indexed_to_packed(
+                            &vbv1,
+                            &v1_valid,
+                            &pos_masks,
+                            use_aes,
+                            num_shards,
+                            &mut shard_bufs,
+                        );
+                    }
+                    for shard in 0..num_shards {
+                        if shard_bufs[shard].len() >= COMPACT_SHARD_BATCH {
+                            let replacement = pools_c[shard]
+                                .lock()
+                                .pop()
+                                .unwrap_or_else(PackedShardBuf::new);
+                            let full = std::mem::replace(&mut shard_bufs[shard], replacement);
+                            let _ = txs[shard].send(full).await;
                         }
                     }
                 }
@@ -1176,46 +1455,57 @@ async fn execute_fused_distinct(
     drop(shard_txs);
 
     for h in scanner_handles {
-        h.await.map_err(|e| DataFusionError::Execution(e.to_string()))??;
+        h.await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))??;
     }
 
     let mut total_distinct = [0i64; MAX_BITMASK_GROUPS];
     for h in shard_handles {
-        let part = h.await.map_err(|e| DataFusionError::Execution(e.to_string()))?;
+        let part = h
+            .await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
         for g in 0..MAX_BITMASK_GROUPS {
             total_distinct[g] += part[g];
         }
     }
 
+    let total_counts = *global_counts.lock();
     let reg = registry.lock();
-    let counts = global_counts.lock();
     let num_groups = reg.names.len();
-    let mut keys = Vec::with_capacity(num_groups);
-    let mut sum_counts = Vec::with_capacity(num_groups);
-    let mut distinct_counts = Vec::with_capacity(num_groups);
+    if num_groups == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut out_keys: Vec<Option<String>> = Vec::with_capacity(num_groups);
+    let mut out_cols_data: Vec<Vec<i64>> = outer_aggs
+        .iter()
+        .map(|_| Vec::with_capacity(num_groups))
+        .collect();
     for g in 0..num_groups {
-        if counts[g] > 0 {
-            keys.push(reg.names[g].clone());
-            sum_counts.push(counts[g]);
-            distinct_counts.push(total_distinct[g]);
+        if total_counts[g] == 0 && total_distinct[g] == 0 {
+            continue;
         }
+        out_keys.push(reg.names[g].clone());
+        for (ai, agg) in outer_aggs.iter().enumerate() {
+            match agg {
+                DistinctOuterAgg::SumCount => out_cols_data[ai].push(total_counts[g]),
+                DistinctOuterAgg::CountDistinct => out_cols_data[ai].push(total_distinct[g]),
+            }
+        }
+    }
+    if out_keys.is_empty() {
+        return Ok(Vec::new());
     }
 
     let mut cols: Vec<ArrowArrayRef> = Vec::with_capacity(1 + outer_aggs.len());
-    cols.push(build_string_array(keys, schema.field(0).data_type()));
-    for agg in outer_aggs {
-        match agg {
-            DistinctOuterAgg::SumCount => cols.push(Arc::new(Int64Array::from(sum_counts.clone()))),
-            DistinctOuterAgg::CountDistinct => {
-                cols.push(Arc::new(Int64Array::from(distinct_counts.clone())))
-            }
-        }
+    cols.push(build_string_array(out_keys, schema.field(0).data_type()));
+    for col_vals in out_cols_data {
+        cols.push(Arc::new(Int64Array::from(col_vals)));
     }
     let batch = RecordBatch::try_new(Arc::clone(schema), cols)?;
     Ok(vec![batch])
 }
 
-#[inline]
 fn intern_cached(
     reg: &Mutex<GroupRegistry>,
     local: &mut FxHashMap<Option<String>, usize>,
@@ -1239,13 +1529,13 @@ fn intern_cached(
 // 2. ScandalFusedEventHourExec (Q2: GROUP BY str_col, EXTRACT(HOUR FROM ts_us))
 // ============================================================================
 
-struct SharedVortexScan {
-    scan: Arc<Scan>,
-    pump: Arc<scandal::host::SharedIoPump>,
+struct FusedEventHourRun {
+    result: OnceCell<Result<Option<RecordBatch>, String>>,
 }
 
 /// Fused flat-array 2-key `(str_col, EXTRACT(HOUR FROM to_timestamp_micros(i64_col)))` `COUNT(*)`
-/// partial aggregate over raw Vortex chunks from [`ScandalExec`].
+/// partial aggregate over raw Vortex chunks from [`ScandalExec`], with zero-`ts`-I/O constant-hour
+/// `ZonedV2` zone short-circuiting.
 pub struct ScandalFusedEventHourExec {
     source: Arc<ScandalExec>,
     key0_expr: Expression,
@@ -1254,7 +1544,7 @@ pub struct ScandalFusedEventHourExec {
     num_partitions: usize,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
-    shared_scan: Mutex<Arc<OnceCell<Arc<SharedVortexScan>>>>,
+    active_run: Mutex<Option<Arc<FusedEventHourRun>>>,
 }
 
 impl fmt::Debug for ScandalFusedEventHourExec {
@@ -1311,7 +1601,7 @@ impl ExecutionPlan for ScandalFusedEventHourExec {
             num_partitions: self.num_partitions,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
-            shared_scan: Mutex::new(Arc::new(OnceCell::new())),
+            active_run: Mutex::new(None),
         }))
     }
 
@@ -1336,50 +1626,84 @@ impl ExecutionPlan for ScandalFusedEventHourExec {
 
     fn execute(
         &self,
-        _partition: usize,
+        partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let cell = Arc::clone(&self.shared_scan.lock());
+        let run = {
+            let mut guard = self.active_run.lock();
+            Arc::clone(guard.get_or_insert_with(|| {
+                Arc::new(FusedEventHourRun {
+                    result: OnceCell::new(),
+                })
+            }))
+        };
         let source = Arc::clone(&self.source);
         let key0_expr = self.key0_expr.clone();
         let ts_expr = self.ts_expr.clone();
         let schema = Arc::clone(&self.schema);
-        let num_workers = self.num_partitions;
+        let num_workers = self.num_partitions.max(1);
         let out_schema = Arc::clone(&schema);
 
         let fut = async move {
-            let shared = cell
-                .get_or_try_init(|| async {
-                    let (root_plan, blueprint, _open_cols, scheduler, pump, _cloud, _) = source
-                        .open_plan_for_custom_blueprint(
-                            &[],
-                            &[],
-                            false,
-                            &OpenTimeDynamicPruning::default(),
-                            |dt, preds| compile_two_col_bp(&source, &key0_expr, &ts_expr, dt, preds),
-                        )
-                        .await?;
-                    let mut scan_options = ScanOptions::new().with_expected_workers(num_workers);
-                    if let Some(kv) = source.kv_cache() {
-                        scan_options = scan_options.with_kv_cache(Arc::clone(kv));
-                    }
-                    let scan = Arc::new(
-                        Scan::open_with_scheduler(
-                            root_plan,
-                            blueprint,
-                            scheduler,
-                            OrderMode::Unordered,
-                        )
-                        .with_options(scan_options)
-                        .with_session(source.vortex_session().clone()),
-                    );
-                    Ok::<_, DataFusionError>(Arc::new(SharedVortexScan { scan, pump }))
+            let res = run
+                .result
+                .get_or_init(|| async {
+                    execute_fused_event_hour(&source, &key0_expr, &ts_expr, &schema, num_workers)
+                        .await
+                        .map_err(|e| e.to_string())
                 })
-                .await?;
+                .await;
+            match res {
+                Ok(Some(batch)) if partition == 0 => Ok(Some(batch.clone())),
+                Ok(_) => Ok(None),
+                Err(e) => Err(DataFusionError::Execution(e.clone())),
+            }
+        };
 
-            let mut pstream =
-                PartitionStream::new(Arc::clone(&shared.scan), Arc::clone(&shared.pump));
-            let mut ctx = source.vortex_session().create_execution_ctx();
+        let s = stream::once(fut).filter_map(|item| async move {
+            match item {
+                Ok(Some(b)) => Some(Ok(b)),
+                Ok(None) => None,
+                Err(e) => Some(Err(e)),
+            }
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, s)))
+    }
+}
+
+async fn scan_event_hour_two_col(
+    source: &ScandalExec,
+    key0_expr: &Expression,
+    ts_expr: &Expression,
+    num_workers: usize,
+) -> DFResult<Vec<(Option<String>, [i64; 25])>> {
+    let (root_plan, blueprint, _open_cols, scheduler, pump, _cloud, _) = source
+        .open_plan_for_custom_blueprint(
+            &[],
+            &[],
+            false,
+            &OpenTimeDynamicPruning::default(),
+            |dt, preds| compile_two_col_bp(source, key0_expr, ts_expr, dt, preds),
+        )
+        .await?;
+    let mut scan_options = ScanOptions::new().with_expected_workers(num_workers);
+    if let Some(kv) = source.kv_cache() {
+        scan_options = scan_options.with_kv_cache(Arc::clone(kv));
+    }
+    let scan = Arc::new(
+        Scan::open_with_scheduler(root_plan, blueprint, scheduler, OrderMode::Unordered)
+            .with_options(scan_options)
+            .with_session(source.vortex_session().clone()),
+    );
+
+    let mut handles = Vec::with_capacity(num_workers);
+    for _ in 0..num_workers {
+        let scan_c = Arc::clone(&scan);
+        let pump_c = Arc::clone(&pump);
+        let sess_c = source.vortex_session().clone();
+        handles.push(tokio::spawn(async move {
+            let mut pstream = PartitionStream::new(scan_c, pump_c);
+            let mut ctx = sess_c.create_execution_ctx();
             let mut groups: Vec<Option<String>> = Vec::new();
             let mut counts: Vec<[i64; 25]> = Vec::new();
 
@@ -1400,7 +1724,9 @@ impl ExecutionPlan for ScandalFusedEventHourExec {
 
             while let Some(batch_res) = pstream.next_vortex().await {
                 let arr = batch_res.map_err(vortex_to_df_err)?;
-                let st = arr.execute::<StructArray>(&mut ctx).map_err(vortex_to_df_err)?;
+                let st = arr
+                    .execute::<StructArray>(&mut ctx)
+                    .map_err(vortex_to_df_err)?;
                 let n = st.len();
                 if n == 0 {
                     continue;
@@ -1412,11 +1738,8 @@ impl ExecutionPlan for ScandalFusedEventHourExec {
                     .execute::<PrimitiveArray>(&mut ctx)
                     .map_err(vortex_to_df_err)?;
                 let ts_slice = ts_prim.as_slice::<i64>();
-                let ts_valid = validity_to_mask(
-                    ts_prim.validity().map_err(vortex_to_df_err)?,
-                    n,
-                    &mut ctx,
-                )?;
+                let ts_valid =
+                    validity_to_mask(ts_prim.validity().map_err(vortex_to_df_err)?, n, &mut ctx)?;
                 let all_ts_valid = ts_valid.all_true();
 
                 const US_PER_HOUR: i64 = 3_600_000_000;
@@ -1506,11 +1829,8 @@ impl ExecutionPlan for ScandalFusedEventHourExec {
                         .execute::<VarBinViewArray>(&mut ctx)
                         .map_err(vortex_to_df_err)?;
                     let rv0 = vbv0.resolved_views();
-                    let v0_valid = validity_to_mask(
-                        vbv0.validity().map_err(vortex_to_df_err)?,
-                        n,
-                        &mut ctx,
-                    )?;
+                    let v0_valid =
+                        validity_to_mask(vbv0.validity().map_err(vortex_to_df_err)?, n, &mut ctx)?;
                     for i in 0..n {
                         let s = v0_valid
                             .value(i)
@@ -1534,46 +1854,240 @@ impl ExecutionPlan for ScandalFusedEventHourExec {
                     }
                 }
             }
+            Ok::<_, DataFusionError>(groups.into_iter().zip(counts).collect::<Vec<_>>())
+        }));
+    }
 
-            let mut out_k0: Vec<Option<String>> = Vec::new();
-            let mut out_h: Vec<Option<i32>> = Vec::new();
-            let mut out_c: Vec<i64> = Vec::new();
-            for (g, arr) in counts.iter().enumerate() {
-                for (h, &cnt) in arr.iter().enumerate() {
-                    if cnt > 0 {
-                        out_k0.push(groups[g].clone());
-                        out_h.push(if h < 24 { Some(h as i32) } else { None });
-                        out_c.push(cnt);
+    let mut merged: FxHashMap<Option<String>, [i64; 25]> = FxHashMap::default();
+    for h in handles {
+        let part = h
+            .await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))??;
+        for (k, arr) in part {
+            let entry = merged.entry(k).or_insert([0i64; 25]);
+            for hr in 0..25 {
+                entry[hr] += arr[hr];
+            }
+        }
+    }
+    Ok(merged.into_iter().collect())
+}
+
+async fn scan_constant_hour_bucket(
+    sub_source: ScandalExec,
+    key0_expr: Expression,
+    hour: usize,
+    workers_h: usize,
+) -> DFResult<(usize, FxHashMap<Option<String>, i64>)> {
+    let (root_plan, blueprint, _open_cols, scheduler, pump, _cloud, _) = sub_source
+        .open_plan_for_custom_blueprint(
+            &[],
+            &[],
+            false,
+            &OpenTimeDynamicPruning::default(),
+            |dt, preds| {
+                let bound_filter =
+                    PushedPredicate::bind_conjunction(preds, dt).map_err(vortex_to_df_err)?;
+                let bound_key = key0_expr
+                    .bind(dt)
+                    .and_then(|b| b.optimize_recursive())
+                    .map_err(vortex_to_df_err)?;
+                Ok(Arc::new(Blueprint::compile_emit_with_session(
+                    bound_filter,
+                    Emit::GroupBy {
+                        keys: vec![bound_key],
+                        aggs: vec![AggRequest::row_count()],
+                    },
+                    sub_source.vortex_session(),
+                )))
+            },
+        )
+        .await?;
+
+    let mut scan_options = ScanOptions::new().with_expected_workers(workers_h);
+    if let Some(kv) = sub_source.kv_cache() {
+        scan_options = scan_options.with_kv_cache(Arc::clone(kv));
+    }
+    let scan = Arc::new(
+        Scan::open_with_scheduler(root_plan, blueprint, scheduler, OrderMode::Unordered)
+            .with_options(scan_options)
+            .with_session(sub_source.vortex_session().clone()),
+    );
+
+    let mut handles = Vec::with_capacity(workers_h);
+    for _ in 0..workers_h {
+        let scan_c = Arc::clone(&scan);
+        let pump_c = Arc::clone(&pump);
+        let sess_c = sub_source.vortex_session().clone();
+        handles.push(tokio::spawn(async move {
+            let mut pstream = PartitionStream::new(scan_c, pump_c);
+            let mut ctx = sess_c.create_execution_ctx();
+            let mut local: FxHashMap<Option<String>, i64> = FxHashMap::default();
+            while let Some(batch_res) = pstream.next_vortex().await {
+                let arr = batch_res.map_err(vortex_to_df_err)?;
+                if arr.is_empty() {
+                    continue;
+                }
+                let st = arr
+                    .execute::<StructArray>(&mut ctx)
+                    .map_err(vortex_to_df_err)?;
+                let n = st.len();
+                if n == 0 {
+                    continue;
+                }
+                let vbv = st
+                    .unmasked_field(0)
+                    .clone()
+                    .execute::<VarBinViewArray>(&mut ctx)
+                    .map_err(vortex_to_df_err)?;
+                let cnts = st
+                    .unmasked_field(1)
+                    .clone()
+                    .execute::<PrimitiveArray>(&mut ctx)
+                    .map_err(vortex_to_df_err)?;
+                let rv = vbv.resolved_views();
+                let v_valid =
+                    validity_to_mask(vbv.validity().map_err(vortex_to_df_err)?, n, &mut ctx)?;
+                let all_v = v_valid.all_true();
+                let cs = cnts.as_slice::<u64>();
+                for i in 0..n {
+                    let c = cs[i] as i64;
+                    if all_v || v_valid.value(i) {
+                        let s = std::str::from_utf8(rv.bytes(i)).unwrap_or("");
+                        let mut found = false;
+                        if local.len() <= 32 {
+                            for (k, v) in local.iter_mut() {
+                                if k.as_deref() == Some(s) {
+                                    *v += c;
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !found {
+                            *local.entry(Some(s.to_owned())).or_insert(0) += c;
+                        }
+                    } else {
+                        *local.entry(None).or_insert(0) += c;
                     }
                 }
             }
-            if out_k0.is_empty() {
-                return Ok(None);
+            Ok::<_, DataFusionError>(local)
+        }));
+    }
+
+    let mut merged: FxHashMap<Option<String>, i64> = FxHashMap::default();
+    for h in handles {
+        let local = h
+            .await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))??;
+        for (k, c) in local {
+            *merged.entry(k).or_insert(0) += c;
+        }
+    }
+    Ok((hour, merged))
+}
+
+async fn execute_fused_event_hour(
+    source: &ScandalExec,
+    key0_expr: &Expression,
+    ts_expr: &Expression,
+    schema: &SchemaRef,
+    num_workers: usize,
+) -> DFResult<Option<RecordBatch>> {
+    let mut final_counts: FxHashMap<Option<String>, [i64; 25]> = FxHashMap::default();
+
+    let hydrated_source = source.ensure_cached_vortex_metadata(ts_expr).await?;
+    let source = hydrated_source.as_ref().unwrap_or(source);
+
+    // Zero-`ts`-I/O constant-hour short-circuit: whenever per-zone `ZonedV2` min/max/null_count
+    // prove every row in a zone maps to a single UTC hour, run a 1-column `Emit::GroupBy`
+    // without reading, decoding, or filtering `ts_expr` at all.
+    if let Some(part) = source.cached_vortex_zone_i64_hours(ts_expr)
+        && part.total_rows > 0
+        && part.constant_rows.saturating_mul(2) >= part.total_rows
+    {
+        let mut const_handles = Vec::new();
+        for (hour, bucket) in part.hour_buckets.into_iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
             }
-            let k0_arr = build_string_array(out_k0, schema.field(0).data_type());
-            let h_arr: ArrowArrayRef = match schema.field(1).data_type() {
-                DataType::Float64 => Arc::new(Float64Array::from(
-                    out_h
-                        .into_iter()
-                        .map(|v| v.map(f64::from))
-                        .collect::<Vec<_>>(),
-                )),
-                _ => Arc::new(Int32Array::from(out_h)),
-            };
-            let c_arr: ArrowArrayRef = Arc::new(Int64Array::from(out_c));
-            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![k0_arr, h_arr, c_arr])?;
-            Ok(Some(batch))
+            let workers_h = (bucket.len() * 2).clamp(2, 16);
+            let sub = source.with_selected_file_ranges(&bucket);
+            let k0 = key0_expr.clone();
+            const_handles.push(tokio::spawn(async move {
+                scan_constant_hour_bucket(sub, k0, hour, workers_h).await
+            }));
+        }
+
+        let mixed_handle = if !part.mixed.is_empty() {
+            let mixed_workers = part.mixed.len().min(num_workers).clamp(1, 8);
+            let sub = source.with_selected_file_ranges(&part.mixed);
+            let k0 = key0_expr.clone();
+            let ts = ts_expr.clone();
+            Some(tokio::spawn(async move {
+                scan_event_hour_two_col(&sub, &k0, &ts, mixed_workers).await
+            }))
+        } else {
+            None
         };
 
-        let s = stream::once(fut).filter_map(|item| async move {
-            match item {
-                Ok(Some(b)) => Some(Ok(b)),
-                Ok(None) => None,
-                Err(e) => Some(Err(e)),
+        for h in const_handles {
+            let (hour, map) = h
+                .await
+                .map_err(|e| DataFusionError::Execution(e.to_string()))??;
+            for (k, c) in map {
+                final_counts.entry(k).or_insert([0i64; 25])[hour] += c;
             }
-        });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, s)))
+        }
+        if let Some(mh) = mixed_handle {
+            let mixed_parts = mh
+                .await
+                .map_err(|e| DataFusionError::Execution(e.to_string()))??;
+            for (k, arr) in mixed_parts {
+                let entry = final_counts.entry(k).or_insert([0i64; 25]);
+                for hr in 0..25 {
+                    entry[hr] += arr[hr];
+                }
+            }
+        }
+    } else {
+        for (k, arr) in scan_event_hour_two_col(source, key0_expr, ts_expr, num_workers).await? {
+            let entry = final_counts.entry(k).or_insert([0i64; 25]);
+            for hr in 0..25 {
+                entry[hr] += arr[hr];
+            }
+        }
     }
+
+    let mut out_k0: Vec<Option<String>> = Vec::new();
+    let mut out_h: Vec<Option<i32>> = Vec::new();
+    let mut out_c: Vec<i64> = Vec::new();
+    for (k, arr) in final_counts {
+        for (h, &cnt) in arr.iter().enumerate() {
+            if cnt > 0 {
+                out_k0.push(k.clone());
+                out_h.push(if h < 24 { Some(h as i32) } else { None });
+                out_c.push(cnt);
+            }
+        }
+    }
+    if out_k0.is_empty() {
+        return Ok(None);
+    }
+    let k0_arr = build_string_array(out_k0, schema.field(0).data_type());
+    let h_arr: ArrowArrayRef = match schema.field(1).data_type() {
+        DataType::Float64 => Arc::new(Float64Array::from(
+            out_h
+                .into_iter()
+                .map(|v| v.map(f64::from))
+                .collect::<Vec<_>>(),
+        )),
+        _ => Arc::new(Int32Array::from(out_h)),
+    };
+    let c_arr: ArrowArrayRef = Arc::new(Int64Array::from(out_c));
+    let batch = RecordBatch::try_new(Arc::clone(schema), vec![k0_arr, h_arr, c_arr])?;
+    Ok(Some(batch))
 }
 
 // ============================================================================
@@ -1833,7 +2347,13 @@ async fn execute_topk_group_min_wave(
                                 };
                                 bound = Some(match bound {
                                     None => v,
-                                    Some(cur) => if is_max { cur.max(v) } else { cur.min(v) },
+                                    Some(cur) => {
+                                        if is_max {
+                                            cur.max(v)
+                                        } else {
+                                            cur.min(v)
+                                        }
+                                    }
                                 });
                             }
                             if !all_known {
@@ -1939,7 +2459,9 @@ async fn execute_topk_group_min_wave(
 
                     while let Some(batch_res) = pstream.next_vortex().await {
                         let arr = batch_res.map_err(vortex_to_df_err)?;
-                        let st = arr.execute::<StructArray>(&mut ctx).map_err(vortex_to_df_err)?;
+                        let st = arr
+                            .execute::<StructArray>(&mut ctx)
+                            .map_err(vortex_to_df_err)?;
                         let n = st.len();
                         if n == 0 {
                             continue;
@@ -1974,7 +2496,8 @@ async fn execute_topk_group_min_wave(
                             let dict_len = d0.values().len();
                             if dict_seen.len() < dict_len {
                                 dict_seen.resize(dict_len, 0);
-                                dict_best.resize(dict_len, if is_max { i64::MIN } else { i64::MAX });
+                                dict_best
+                                    .resize(dict_len, if is_max { i64::MIN } else { i64::MAX });
                             }
                             active_codes.clear();
 
@@ -1990,8 +2513,12 @@ async fn execute_topk_group_min_wave(
                                             .entry(None)
                                             .and_modify(|cur| {
                                                 if is_max {
-                                                    if v > *cur { *cur = v; }
-                                                } else if v < *cur { *cur = v; }
+                                                    if v > *cur {
+                                                        *cur = v;
+                                                    }
+                                                } else if v < *cur {
+                                                    *cur = v;
+                                                }
                                             })
                                             .or_insert(v);
                                         continue;
@@ -2002,7 +2529,9 @@ async fn execute_topk_group_min_wave(
                                         dict_best[ci] = v;
                                         active_codes.push(ci as u32);
                                     } else if is_max {
-                                        if v > dict_best[ci] { dict_best[ci] = v; }
+                                        if v > dict_best[ci] {
+                                            dict_best[ci] = v;
+                                        }
                                     } else if v < dict_best[ci] {
                                         dict_best[ci] = v;
                                     }
@@ -2045,8 +2574,12 @@ async fn execute_topk_group_min_wave(
                                         .entry(k)
                                         .and_modify(|cur| {
                                             if is_max {
-                                                if v > *cur { *cur = v; }
-                                            } else if v < *cur { *cur = v; }
+                                                if v > *cur {
+                                                    *cur = v;
+                                                }
+                                            } else if v < *cur {
+                                                *cur = v;
+                                            }
                                         })
                                         .or_insert(v);
                                 }
@@ -2080,8 +2613,12 @@ async fn execute_topk_group_min_wave(
                                         .entry(k)
                                         .and_modify(|cur| {
                                             if is_max {
-                                                if v > *cur { *cur = v; }
-                                            } else if v < *cur { *cur = v; }
+                                                if v > *cur {
+                                                    *cur = v;
+                                                }
+                                            } else if v < *cur {
+                                                *cur = v;
+                                            }
                                         })
                                         .or_insert(v);
                                 }
@@ -2113,8 +2650,12 @@ async fn execute_topk_group_min_wave(
                                 .entry(k)
                                 .and_modify(|cur| {
                                     if is_max {
-                                        if v > *cur { *cur = v; }
-                                    } else if v < *cur { *cur = v; }
+                                        if v > *cur {
+                                            *cur = v;
+                                        }
+                                    } else if v < *cur {
+                                        *cur = v;
+                                    }
                                 })
                                 .or_insert(v);
                         }
@@ -2124,14 +2665,20 @@ async fn execute_topk_group_min_wave(
             }
 
             for h in handles {
-                let local = h.await.map_err(|e| DataFusionError::Execution(e.to_string()))??;
+                let local = h
+                    .await
+                    .map_err(|e| DataFusionError::Execution(e.to_string()))??;
                 for (k, v) in local {
                     group_best
                         .entry(k)
                         .and_modify(|cur| {
                             if is_max {
-                                if v > *cur { *cur = v; }
-                            } else if v < *cur { *cur = v; }
+                                if v > *cur {
+                                    *cur = v;
+                                }
+                            } else if v < *cur {
+                                *cur = v;
+                            }
                         })
                         .or_insert(v);
                 }
@@ -2143,6 +2690,9 @@ async fn execute_topk_group_min_wave(
     }
 
     let mut group_best: FxHashMap<Option<String>, i64> = FxHashMap::default();
+
+    let hydrated_source = source.ensure_cached_vortex_metadata(val_expr).await?;
+    let source = hydrated_source.as_ref().unwrap_or(source);
 
     // 2-Level File-First -> Zone-Second Dynamic Wave Pruning:
     // Rank all cached Vortex files in ~50 us using in-memory whole-file `zones_0` min/max,
@@ -2644,6 +3194,754 @@ impl ExecutionPlan for ScandalFusedTopKSpanExec {
     }
 }
 
+fn compute_span_cutoff(
+    group_minmax: &FxHashMap<Option<String>, (i64, i64)>,
+    divisor: i64,
+    fetch: usize,
+) -> Option<i128> {
+    if group_minmax.len() < fetch || fetch == 0 {
+        return None;
+    }
+    let mut spans: Vec<i128> = group_minmax
+        .values()
+        .map(|&(mn, mx)| i128::from(mx / divisor) - i128::from(mn / divisor))
+        .collect();
+    let kth = fetch - 1;
+    spans.select_nth_unstable_by(kth, |a, b| b.cmp(a));
+    Some(spans[kth])
+}
+
+async fn scan_span_units_into(
+    units: Vec<Arc<Plan>>,
+    root_dtype: &DType,
+    blueprint: &Arc<Blueprint>,
+    scheduler: &Arc<IoScheduler>,
+    pump: &Arc<scandal::host::SharedIoPump>,
+    sub_source: &ScandalExec,
+    max_workers: usize,
+    group_minmax: &mut FxHashMap<Option<String>, (i64, i64)>,
+    observed_bounds: Option<&mut (i64, i64)>,
+) -> DFResult<()> {
+    if units.is_empty() {
+        return Ok(());
+    }
+    let n_units = units.len();
+    let wave_rows: u64 = units.iter().map(|c| c.row_count()).sum();
+    let wave_plan = if n_units == 1 {
+        units.into_iter().next().unwrap()
+    } else {
+        Arc::new(Plan::Concat {
+            row_count: wave_rows,
+            dtype: root_dtype.clone(),
+            children: units,
+        })
+    };
+
+    let wave_workers = n_units.min(max_workers).clamp(1, 16);
+    let mut scan_options = ScanOptions::new().with_expected_workers(wave_workers);
+    if let Some(kv) = sub_source.kv_cache() {
+        scan_options = scan_options.with_kv_cache(Arc::clone(kv));
+    }
+    let scan = Arc::new(
+        Scan::open_with_scheduler(
+            wave_plan,
+            Arc::clone(blueprint),
+            Arc::clone(scheduler),
+            OrderMode::Unordered,
+        )
+        .with_options(scan_options)
+        .with_session(sub_source.vortex_session().clone()),
+    );
+
+    let mut handles = Vec::with_capacity(wave_workers);
+    for _ in 0..wave_workers {
+        let scan_c = Arc::clone(&scan);
+        let pump_c = Arc::clone(pump);
+        let sess_c = sub_source.vortex_session().clone();
+        handles.push(tokio::spawn(async move {
+            let mut pstream = PartitionStream::new(scan_c, pump_c);
+            let mut ctx = sess_c.create_execution_ctx();
+            let mut local: FxHashMap<Option<String>, (i64, i64)> = FxHashMap::default();
+            let mut dict_min: Vec<i64> = Vec::new();
+            let mut dict_max: Vec<i64> = Vec::new();
+            let mut dict_seen: Vec<u8> = Vec::new();
+            let mut active_codes: Vec<u32> = Vec::new();
+            let mut obs_min = i64::MAX;
+            let mut obs_max = i64::MIN;
+
+            while let Some(batch_res) = pstream.next_vortex().await {
+                let arr = batch_res.map_err(vortex_to_df_err)?;
+                let st = arr
+                    .execute::<StructArray>(&mut ctx)
+                    .map_err(vortex_to_df_err)?;
+                let n = st.len();
+                if n == 0 {
+                    continue;
+                }
+                let col0 = st.unmasked_field(0).clone();
+                let val_prim = st
+                    .unmasked_field(1)
+                    .clone()
+                    .execute::<PrimitiveArray>(&mut ctx)
+                    .map_err(vortex_to_df_err)?;
+                let vs = val_prim.as_slice::<i64>();
+                let v_valid =
+                    validity_to_mask(val_prim.validity().map_err(vortex_to_df_err)?, n, &mut ctx)?;
+                let all_v = v_valid.all_true();
+
+                if let Some(d0) = col0.as_opt::<Dict>() {
+                    let codes0 = d0
+                        .codes()
+                        .clone()
+                        .execute::<PrimitiveArray>(&mut ctx)
+                        .map_err(vortex_to_df_err)?;
+                    let c0_valid = validity_to_mask(
+                        codes0.validity().map_err(vortex_to_df_err)?,
+                        n,
+                        &mut ctx,
+                    )?;
+                    let dict_len = d0.values().len();
+                    if dict_seen.len() < dict_len {
+                        dict_seen.resize(dict_len, 0);
+                        dict_min.resize(dict_len, i64::MAX);
+                        dict_max.resize(dict_len, i64::MIN);
+                    }
+                    active_codes.clear();
+                    let all_c0 = c0_valid.all_true();
+                    match_each_integer_ptype!(codes0.ptype(), |C| {
+                        let cs = codes0.as_slice::<C>();
+                        if all_c0 && all_v {
+                            for i in 0..n {
+                                let ci = cs[i] as usize;
+                                let v = vs[i];
+                                if v < obs_min {
+                                    obs_min = v;
+                                }
+                                if v > obs_max {
+                                    obs_max = v;
+                                }
+                                if dict_seen[ci] == 0 {
+                                    dict_seen[ci] = 1;
+                                    dict_min[ci] = v;
+                                    dict_max[ci] = v;
+                                    active_codes.push(ci as u32);
+                                } else {
+                                    if v < dict_min[ci] {
+                                        dict_min[ci] = v;
+                                    }
+                                    if v > dict_max[ci] {
+                                        dict_max[ci] = v;
+                                    }
+                                }
+                            }
+                        } else {
+                            for i in 0..n {
+                                if !all_v && !v_valid.value(i) {
+                                    continue;
+                                }
+                                let v = vs[i];
+                                if v < obs_min {
+                                    obs_min = v;
+                                }
+                                if v > obs_max {
+                                    obs_max = v;
+                                }
+                                if all_c0 || c0_valid.value(i) {
+                                    let ci = cs[i] as usize;
+                                    if dict_seen[ci] == 0 {
+                                        dict_seen[ci] = 1;
+                                        dict_min[ci] = v;
+                                        dict_max[ci] = v;
+                                        active_codes.push(ci as u32);
+                                    } else {
+                                        if v < dict_min[ci] {
+                                            dict_min[ci] = v;
+                                        }
+                                        if v > dict_max[ci] {
+                                            dict_max[ci] = v;
+                                        }
+                                    }
+                                } else {
+                                    local
+                                        .entry(None)
+                                        .and_modify(|(mn, mx)| {
+                                            if v < *mn {
+                                                *mn = v;
+                                            }
+                                            if v > *mx {
+                                                *mx = v;
+                                            }
+                                        })
+                                        .or_insert((v, v));
+                                }
+                            }
+                        }
+                    });
+                    if !active_codes.is_empty() {
+                        let use_sparse =
+                            dict_len >= 1024 && active_codes.len().saturating_mul(4) < dict_len;
+                        if use_sparse {
+                            let idx_arr = PrimitiveArray::from_iter(active_codes.iter().copied())
+                                .into_array();
+                            let vals0 = d0
+                                .values()
+                                .take(idx_arr)
+                                .map_err(vortex_to_df_err)?
+                                .execute::<VarBinViewArray>(&mut ctx)
+                                .map_err(vortex_to_df_err)?;
+                            let rv0 = vals0.resolved_views();
+                            let v0_valid = validity_to_mask(
+                                vals0.validity().map_err(vortex_to_df_err)?,
+                                vals0.len(),
+                                &mut ctx,
+                            )?;
+                            let all_val = v0_valid.all_true();
+                            for (pos, &code_u32) in active_codes.iter().enumerate() {
+                                let ci = code_u32 as usize;
+                                let mn = dict_min[ci];
+                                let mx = dict_max[ci];
+                                dict_seen[ci] = 0;
+                                let key = if all_val || v0_valid.value(pos) {
+                                    Some(
+                                        std::str::from_utf8(rv0.bytes(pos))
+                                            .unwrap_or("")
+                                            .to_owned(),
+                                    )
+                                } else {
+                                    None
+                                };
+                                local
+                                    .entry(key)
+                                    .and_modify(|(cmn, cmx)| {
+                                        if mn < *cmn {
+                                            *cmn = mn;
+                                        }
+                                        if mx > *cmx {
+                                            *cmx = mx;
+                                        }
+                                    })
+                                    .or_insert((mn, mx));
+                            }
+                        } else {
+                            let vals0 = d0
+                                .values()
+                                .clone()
+                                .execute::<VarBinViewArray>(&mut ctx)
+                                .map_err(vortex_to_df_err)?;
+                            let rv0 = vals0.resolved_views();
+                            let v0_valid = validity_to_mask(
+                                vals0.validity().map_err(vortex_to_df_err)?,
+                                vals0.len(),
+                                &mut ctx,
+                            )?;
+                            let all_val = v0_valid.all_true();
+                            for &code_u32 in &active_codes {
+                                let ci = code_u32 as usize;
+                                let mn = dict_min[ci];
+                                let mx = dict_max[ci];
+                                dict_seen[ci] = 0;
+                                let key = if all_val || v0_valid.value(ci) {
+                                    Some(
+                                        std::str::from_utf8(rv0.bytes(ci)).unwrap_or("").to_owned(),
+                                    )
+                                } else {
+                                    None
+                                };
+                                local
+                                    .entry(key)
+                                    .and_modify(|(cmn, cmx)| {
+                                        if mn < *cmn {
+                                            *cmn = mn;
+                                        }
+                                        if mx > *cmx {
+                                            *cmx = mx;
+                                        }
+                                    })
+                                    .or_insert((mn, mx));
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let vbv0 = col0
+                    .execute::<VarBinViewArray>(&mut ctx)
+                    .map_err(vortex_to_df_err)?;
+                let rv0 = vbv0.resolved_views();
+                let k_valid =
+                    validity_to_mask(vbv0.validity().map_err(vortex_to_df_err)?, n, &mut ctx)?;
+                let all_k = k_valid.all_true();
+                for i in 0..n {
+                    if !all_v && !v_valid.value(i) {
+                        continue;
+                    }
+                    let v = vs[i];
+                    if v < obs_min {
+                        obs_min = v;
+                    }
+                    if v > obs_max {
+                        obs_max = v;
+                    }
+                    let key = if all_k || k_valid.value(i) {
+                        Some(std::str::from_utf8(rv0.bytes(i)).unwrap_or("").to_owned())
+                    } else {
+                        None
+                    };
+                    local
+                        .entry(key)
+                        .and_modify(|(cmn, cmx)| {
+                            if v < *cmn {
+                                *cmn = v;
+                            }
+                            if v > *cmx {
+                                *cmx = v;
+                            }
+                        })
+                        .or_insert((v, v));
+                }
+            }
+            Ok::<_, DataFusionError>((local, obs_min, obs_max))
+        }));
+    }
+
+    let mut obs_out = observed_bounds;
+    for h in handles {
+        let (local, omin, omax) = h
+            .await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))??;
+        if let Some(ref mut ob) = obs_out {
+            if omin < ob.0 {
+                ob.0 = omin;
+            }
+            if omax > ob.1 {
+                ob.1 = omax;
+            }
+        }
+        for (k, (mn, mx)) in local {
+            group_minmax
+                .entry(k)
+                .and_modify(|(cmn, cmx)| {
+                    if mn < *cmn {
+                        *cmn = mn;
+                    }
+                    if mx > *cmx {
+                        *cmx = mx;
+                    }
+                })
+                .or_insert((mn, mx));
+        }
+    }
+    Ok(())
+}
+
+/// Mathematically exact two-level outer-in (head + tail) file & zone pruning for
+/// `ORDER BY MAX(x)/D - MIN(x)/D DESC NULLS LAST LIMIT K`.
+///
+/// With exact global quotient bounds `[Q_min, Q_max]` and current Top-K cutoff `C`, any
+/// file or zone `[f_min, f_max]` satisfying BOTH `(f_min / D) > Q_max - C` AND
+/// `(f_max / D) < Q_min + C` cannot lower `min(u)` nor raise `max(u)` for any user `u`
+/// whose final span is `>= C`, and is skipped with zero I/O.
+#[expect(clippy::too_many_arguments)]
+async fn try_execute_fused_topk_span_outer_in(
+    source: &ScandalExec,
+    key_expr: &Expression,
+    val_expr: &Expression,
+    divisor: i64,
+    fetch: usize,
+    span_sort_opts: SortOptions,
+    key_sort_opts: SortOptions,
+    schema: &SchemaRef,
+    num_workers: usize,
+) -> DFResult<Option<Vec<RecordBatch>>> {
+    if !span_sort_opts.descending || span_sort_opts.nulls_first || divisor <= 0 {
+        return Ok(None);
+    }
+    let hydrated_source = source.ensure_cached_vortex_metadata(val_expr).await?;
+    let source = hydrated_source.as_ref().unwrap_or(source);
+    let Some(file_bounds) = source.cached_vortex_file_i64_min_max(val_expr) else {
+        return Ok(None);
+    };
+    if file_bounds.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+
+    let mut unknown_files: Vec<usize> = Vec::new();
+    let mut known_files: Vec<(i64, i64, usize)> = Vec::with_capacity(file_bounds.len());
+    for (bopt, fidx) in file_bounds {
+        match bopt {
+            Some((mn, mx)) => known_files.push((mn, mx, fidx)),
+            None => unknown_files.push(fidx),
+        }
+    }
+    if known_files.is_empty() || unknown_files.len() * 2 >= known_files.len() + unknown_files.len()
+    {
+        return Ok(None);
+    }
+
+    let mut global_q_min: i128 = i128::MAX;
+    let mut global_q_max: i128 = i128::MIN;
+    for &(mn, mx, _) in &known_files {
+        global_q_min = global_q_min.min(i128::from(mn / divisor));
+        global_q_max = global_q_max.max(i128::from(mx / divisor));
+    }
+
+    let mut group_minmax: FxHashMap<Option<String>, (i64, i64)> = FxHashMap::default();
+
+    // Scan any files lacking whole-file zone stats first so global_q_min/global_q_max are exact.
+    if !unknown_files.is_empty() {
+        let sub_source = source.with_selected_files(&unknown_files);
+        let (root_plan, blueprint, _open_cols, scheduler, pump, _cloud, _) = sub_source
+            .open_plan_for_custom_blueprint(
+                &[],
+                &[],
+                false,
+                &OpenTimeDynamicPruning::default(),
+                |dt, preds| compile_two_col_bp(&sub_source, key_expr, val_expr, dt, preds),
+            )
+            .await?;
+        let root_dtype = infer_plan_dtype(&root_plan).map_err(vortex_to_df_err)?;
+        let mut units = Vec::new();
+        collect_plan_units(&root_plan, &mut units);
+        let mut obs = (i64::MAX, i64::MIN);
+        scan_span_units_into(
+            units,
+            &root_dtype,
+            &blueprint,
+            &scheduler,
+            &pump,
+            &sub_source,
+            num_workers,
+            &mut group_minmax,
+            Some(&mut obs),
+        )
+        .await?;
+        if obs.0 <= obs.1 {
+            global_q_min = global_q_min.min(i128::from(obs.0 / divisor));
+            global_q_max = global_q_max.max(i128::from(obs.1 / divisor));
+        }
+    }
+
+    let mut head_order: Vec<usize> = (0..known_files.len()).collect();
+    head_order.sort_by(|&a, &b| {
+        known_files[a]
+            .0
+            .cmp(&known_files[b].0)
+            .then_with(|| known_files[a].2.cmp(&known_files[b].2))
+    });
+    let mut tail_order: Vec<usize> = (0..known_files.len()).collect();
+    tail_order.sort_by(|&a, &b| {
+        known_files[b]
+            .1
+            .cmp(&known_files[a].1)
+            .then_with(|| known_files[a].2.cmp(&known_files[b].2))
+    });
+
+    let mut scanned_file = vec![false; known_files.len()];
+    let mut head_cursor = 0usize;
+    let mut tail_cursor = 0usize;
+    let mut file_wave = 1usize;
+
+    loop {
+        let cutoff = compute_span_cutoff(&group_minmax, divisor, fetch);
+        let mut selected: Vec<usize> = Vec::with_capacity(file_wave * 2);
+
+        let mut picked_head = 0usize;
+        while head_cursor < head_order.len() && picked_head < file_wave {
+            let k = head_order[head_cursor];
+            if scanned_file[k] {
+                head_cursor += 1;
+                continue;
+            }
+            if let Some(c) = cutoff
+                && i128::from(known_files[k].0 / divisor) > global_q_max - c
+            {
+                head_cursor = head_order.len();
+                break;
+            }
+            scanned_file[k] = true;
+            selected.push(known_files[k].2);
+            head_cursor += 1;
+            picked_head += 1;
+        }
+
+        let mut picked_tail = 0usize;
+        while tail_cursor < tail_order.len() && picked_tail < file_wave {
+            let k = tail_order[tail_cursor];
+            if scanned_file[k] {
+                tail_cursor += 1;
+                continue;
+            }
+            if let Some(c) = cutoff
+                && i128::from(known_files[k].1 / divisor) < global_q_min + c
+            {
+                tail_cursor = tail_order.len();
+                break;
+            }
+            scanned_file[k] = true;
+            selected.push(known_files[k].2);
+            tail_cursor += 1;
+            picked_tail += 1;
+        }
+
+        if selected.is_empty() {
+            break;
+        }
+
+        // Open only the selected outer-in files and run exact zone-level outer-in waves inside them.
+        let sub_source = source.with_selected_files(&selected);
+        let (root_plan, blueprint, _open_cols, scheduler, pump, _cloud, _) = sub_source
+            .open_plan_for_custom_blueprint_with_emit_zone(
+                Some(1),
+                true,
+                &OpenTimeDynamicPruning::default(),
+                |dt, preds| compile_two_col_bp(&sub_source, key_expr, val_expr, dt, preds),
+            )
+            .await?;
+
+        let val_field_id: Option<FieldId> = match &blueprint.emit {
+            Emit::Project(packed) => {
+                if packed.children().len() == 2 {
+                    let c1 = packed.child(1);
+                    if let Some(name) =
+                        c1.as_opt::<vortex_array::scalar_fn::builtin::get_item::GetItem>()
+                        && c1.children().len() == 1
+                        && c1.child(0).is_root()
+                        && let Ok(root_dt) = infer_plan_dtype(&root_plan)
+                        && let Some(sf) = root_dt.as_struct_fields_opt()
+                    {
+                        sf.find(name.as_ref()).map(FieldId)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        let root_dtype = infer_plan_dtype(&root_plan).map_err(vortex_to_df_err)?;
+        let mut units = Vec::new();
+        collect_plan_units(&root_plan, &mut units);
+
+        let mut known_zones: Vec<(i64, i64, Arc<Plan>)> = Vec::with_capacity(units.len());
+        let mut unknown_zones: Vec<Arc<Plan>> = Vec::new();
+
+        if let Some(vfid) = val_field_id {
+            let scope = scheduler.scope();
+            let mut sess = scheduler.session(&scope);
+            let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
+            let min_fn = Min.bind(NumericalAggregateOpts::default());
+            let max_fn = Max.bind(NumericalAggregateOpts::default());
+
+            for unit in units {
+                let mut z_bounds: Option<(i64, i64)> = None;
+                if let Plan::Indexed { data, evidence } = unit.as_ref() {
+                    let nzones = evidence.zone_bounds().len();
+                    if nzones > 0 {
+                        let mask = ZoneMask {
+                            live: vec![true; nzones],
+                        };
+                        let unit_dtype = infer_plan_dtype(data).unwrap_or(DType::Null);
+                        if let Ok(min_req) =
+                            AggRequest::top_field(&unit_dtype, vfid, min_fn.clone())
+                            && let Ok(max_req) =
+                                AggRequest::top_field(&unit_dtype, vfid, max_fn.clone())
+                            && let Ok(min_parts) = crate::provider::drive_with_pump(
+                                evidence.eval_aggregate(&min_req, &mask, &mut io_cx),
+                                &pump,
+                            )
+                            .await
+                            && let Ok(max_parts) = crate::provider::drive_with_pump(
+                                evidence.eval_aggregate(&max_req, &mask, &mut io_cx),
+                                &pump,
+                            )
+                            .await
+                            && min_parts.len() == nzones
+                            && max_parts.len() == nzones
+                        {
+                            let mut all_ok = true;
+                            for (mn_opt, mx_opt) in min_parts.into_iter().zip(max_parts) {
+                                let (Some(mn_sc), Some(mx_sc)) = (mn_opt, mx_opt) else {
+                                    all_ok = false;
+                                    break;
+                                };
+                                let (Some(mn), Some(mx)) =
+                                    (scalar_as_i64(&mn_sc), scalar_as_i64(&mx_sc))
+                                else {
+                                    all_ok = false;
+                                    break;
+                                };
+                                z_bounds = Some(match z_bounds {
+                                    None => (mn, mx),
+                                    Some((cmn, cmx)) => (cmn.min(mn), cmx.max(mx)),
+                                });
+                            }
+                            if !all_ok {
+                                z_bounds = None;
+                            }
+                        }
+                    }
+                }
+                match z_bounds {
+                    Some((mn, mx)) => known_zones.push((mn, mx, unit)),
+                    None => unknown_zones.push(unit),
+                }
+            }
+        } else {
+            unknown_zones = units;
+        }
+
+        if !unknown_zones.is_empty() {
+            scan_span_units_into(
+                unknown_zones,
+                &root_dtype,
+                &blueprint,
+                &scheduler,
+                &pump,
+                &sub_source,
+                num_workers,
+                &mut group_minmax,
+                None,
+            )
+            .await?;
+        }
+
+        if !known_zones.is_empty() {
+            let mut z_head: Vec<usize> = (0..known_zones.len()).collect();
+            z_head.sort_by(|&a, &b| {
+                known_zones[a]
+                    .0
+                    .cmp(&known_zones[b].0)
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut z_tail: Vec<usize> = (0..known_zones.len()).collect();
+            z_tail.sort_by(|&a, &b| {
+                known_zones[b]
+                    .1
+                    .cmp(&known_zones[a].1)
+                    .then_with(|| a.cmp(&b))
+            });
+
+            let mut z_scanned = vec![false; known_zones.len()];
+            let mut zh_cur = 0usize;
+            let mut zt_cur = 0usize;
+            let mut z_wave = 1usize;
+
+            loop {
+                let z_cutoff = compute_span_cutoff(&group_minmax, divisor, fetch);
+                let mut wave_units: Vec<Arc<Plan>> = Vec::with_capacity(z_wave * 2);
+
+                let mut ph = 0usize;
+                while zh_cur < z_head.len() && ph < z_wave {
+                    let zi = z_head[zh_cur];
+                    if z_scanned[zi] {
+                        zh_cur += 1;
+                        continue;
+                    }
+                    if let Some(c) = z_cutoff
+                        && i128::from(known_zones[zi].0 / divisor) > global_q_max - c
+                    {
+                        zh_cur = z_head.len();
+                        break;
+                    }
+                    z_scanned[zi] = true;
+                    wave_units.push(Arc::clone(&known_zones[zi].2));
+                    zh_cur += 1;
+                    ph += 1;
+                }
+
+                let mut pt = 0usize;
+                while zt_cur < z_tail.len() && pt < z_wave {
+                    let zi = z_tail[zt_cur];
+                    if z_scanned[zi] {
+                        zt_cur += 1;
+                        continue;
+                    }
+                    if let Some(c) = z_cutoff
+                        && i128::from(known_zones[zi].1 / divisor) < global_q_min + c
+                    {
+                        zt_cur = z_tail.len();
+                        break;
+                    }
+                    z_scanned[zi] = true;
+                    wave_units.push(Arc::clone(&known_zones[zi].2));
+                    zt_cur += 1;
+                    pt += 1;
+                }
+
+                if wave_units.is_empty() {
+                    break;
+                }
+
+                scan_span_units_into(
+                    wave_units,
+                    &root_dtype,
+                    &blueprint,
+                    &scheduler,
+                    &pump,
+                    &sub_source,
+                    num_workers,
+                    &mut group_minmax,
+                    None,
+                )
+                .await?;
+                z_wave = (z_wave * 2).min(32);
+            }
+        }
+
+        file_wave = (file_wave * 2).min(8);
+    }
+
+    if group_minmax.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+
+    let mut merged: Vec<(Option<String>, i64)> = group_minmax
+        .into_iter()
+        .map(|(k, (mn, mx))| (k, (mx / divisor) - (mn / divisor)))
+        .collect();
+
+    merged.sort_by(|a, b| {
+        let ov = b.1.cmp(&a.1);
+        if ov != Ordering::Equal {
+            return ov;
+        }
+        match (&a.0, &b.0) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => {
+                if key_sort_opts.nulls_first {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (Some(_), None) => {
+                if key_sort_opts.nulls_first {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            (Some(sa), Some(sb)) => {
+                if key_sort_opts.descending {
+                    sb.cmp(sa)
+                } else {
+                    sa.cmp(sb)
+                }
+            }
+        }
+    });
+    merged.truncate(fetch);
+
+    let keys: Vec<Option<String>> = merged.iter().map(|(k, _)| k.clone()).collect();
+    let spans: Vec<i64> = merged.iter().map(|(_, s)| *s).collect();
+    let k_arr = build_string_array(keys, schema.field(0).data_type());
+    let s_arr: ArrowArrayRef = Arc::new(Int64Array::from(spans));
+    let batch = RecordBatch::try_new(Arc::clone(schema), vec![k_arr, s_arr])?;
+    Ok(Some(vec![batch]))
+}
+
 #[expect(clippy::too_many_arguments)]
 async fn execute_fused_topk_span(
     source: &ScandalExec,
@@ -2658,6 +3956,21 @@ async fn execute_fused_topk_span(
 ) -> DFResult<Vec<RecordBatch>> {
     if fetch == 0 {
         return Ok(Vec::new());
+    }
+    if let Some(pruned_result) = try_execute_fused_topk_span_outer_in(
+        source,
+        key_expr,
+        val_expr,
+        divisor,
+        fetch,
+        span_sort_opts,
+        key_sort_opts,
+        schema,
+        num_partitions.max(1),
+    )
+    .await?
+    {
+        return Ok(pruned_result);
     }
     let num_workers = num_partitions.max(1);
     let num_shards = num_workers.next_power_of_two().clamp(16, 32);
@@ -2691,7 +4004,9 @@ async fn execute_fused_topk_span(
         let (tx, mut rx) = mpsc::channel::<MinMaxShardBuf>(64);
         shard_txs.push(tx);
         shard_handles.push(tokio::spawn(async move {
-            let init_cap = (total_rows_est / (num_shards * 48)).clamp(4_096, 65_536).next_power_of_two();
+            let init_cap = (total_rows_est / (num_shards * 48))
+                .clamp(4_096, 65_536)
+                .next_power_of_two();
             let mut table = MinMaxShardTable::new(init_cap);
             while let Some(mut chunk) = rx.recv().await {
                 chunk.flush_into(&mut table);
@@ -2786,7 +4101,9 @@ async fn execute_fused_topk_span(
 
             while let Some(batch_res) = pstream.next_vortex().await {
                 let arr = batch_res.map_err(vortex_to_df_err)?;
-                let st = arr.execute::<StructArray>(&mut ctx).map_err(vortex_to_df_err)?;
+                let st = arr
+                    .execute::<StructArray>(&mut ctx)
+                    .map_err(vortex_to_df_err)?;
                 let n = st.len();
                 if n == 0 {
                     continue;
@@ -2798,11 +4115,8 @@ async fn execute_fused_topk_span(
                     .execute::<PrimitiveArray>(&mut ctx)
                     .map_err(vortex_to_df_err)?;
                 let vs = val_prim.as_slice::<i64>();
-                let v_valid = validity_to_mask(
-                    val_prim.validity().map_err(vortex_to_df_err)?,
-                    n,
-                    &mut ctx,
-                )?;
+                let v_valid =
+                    validity_to_mask(val_prim.validity().map_err(vortex_to_df_err)?, n, &mut ctx)?;
                 let all_v = v_valid.all_true();
 
                 if let Some(d0) = col0.as_opt::<Dict>() {
@@ -2911,11 +4225,9 @@ async fn execute_fused_topk_span(
                             let buf = &mut shard_bufs[shard];
                             buf.push(h, slice, mn, mx);
                             if buf.len() >= SHARD_BATCH_SIZE {
-
                                 let full = std::mem::replace(buf, MinMaxShardBuf::new());
 
                                 let _ = txs[shard].send(full).await;
-
                             }
                         }
                     } else {
@@ -2949,11 +4261,9 @@ async fn execute_fused_topk_span(
                             let buf = &mut shard_bufs[shard];
                             buf.push(h, slice, mn, mx);
                             if buf.len() >= SHARD_BATCH_SIZE {
-
                                 let full = std::mem::replace(buf, MinMaxShardBuf::new());
 
                                 let _ = txs[shard].send(full).await;
-
                             }
                         }
                     }
@@ -2962,11 +4272,8 @@ async fn execute_fused_topk_span(
                         .execute::<VarBinViewArray>(&mut ctx)
                         .map_err(vortex_to_df_err)?;
                     let rv0 = vbv0.resolved_views();
-                    let k_valid = validity_to_mask(
-                        vbv0.validity().map_err(vortex_to_df_err)?,
-                        n,
-                        &mut ctx,
-                    )?;
+                    let k_valid =
+                        validity_to_mask(vbv0.validity().map_err(vortex_to_df_err)?, n, &mut ctx)?;
                     let all_k = k_valid.all_true();
                     for i in 0..n {
                         if !all_v && !v_valid.value(i) {
@@ -2986,11 +4293,9 @@ async fn execute_fused_topk_span(
                         let buf = &mut shard_bufs[shard];
                         buf.push(h, slice, v, v);
                         if buf.len() >= SHARD_BATCH_SIZE {
-
                             let full = std::mem::replace(buf, MinMaxShardBuf::new());
 
                             let _ = txs[shard].send(full).await;
-
                         }
                     }
                 }
@@ -3015,12 +4320,15 @@ async fn execute_fused_topk_span(
     drop(shard_txs);
 
     for h in scanner_handles {
-        h.await.map_err(|e| DataFusionError::Execution(e.to_string()))??;
+        h.await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))??;
     }
 
     let mut merged: Vec<(Option<String>, i64)> = Vec::with_capacity(num_shards * fetch + 1);
     for h in shard_handles {
-        let part = h.await.map_err(|e| DataFusionError::Execution(e.to_string()))?;
+        let part = h
+            .await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
         merged.extend(part);
     }
     if let Some((mn, mx)) = *null_key_minmax.lock() {
@@ -3133,7 +4441,12 @@ impl PhysicalOptimizerRule for ScandalFusedAggRule {
 fn extract_two_col_scandal(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Option<(Arc<ScandalExec>, Expression, Expression)> {
-    let cur = peel_coop(plan);
+    let mut cur = peel_coop(plan);
+    if let Some(repart) = downcast_plan::<RepartitionExec>(&cur)
+        && matches!(repart.partitioning(), Partitioning::RoundRobinBatch(_))
+    {
+        cur = peel_coop(repart.input());
+    }
     let scandal = downcast_plan::<ScandalExec>(&cur)?;
     if scandal.has_deletes()
         || scandal.has_inexact_pushed_filter()
@@ -3143,20 +4456,29 @@ fn extract_two_col_scandal(
     {
         return None;
     }
-    let pushed = scandal.pushed_output_exprs()?;
-    if pushed.len() != 2 {
+    let (e0, e1) = if let Some(pushed) = scandal.pushed_output_exprs() {
+        if pushed.len() != 2 {
+            return None;
+        }
+        (pushed[0].1.clone(), pushed[1].1.clone())
+    } else if scandal.projected_expr().is_none() && scandal.nested_field_masks().is_none() {
+        let fields = scandal.schema();
+        if fields.fields().len() != 2 {
+            return None;
+        }
+        (
+            vortex_expr::get_item(fields.field(0).name().as_str(), vortex_expr::root()),
+            vortex_expr::get_item(fields.field(1).name().as_str(), vortex_expr::root()),
+        )
+    } else {
         return None;
-    }
-    let e0 = pushed[0].1.clone();
-    let e1 = pushed[1].1.clone();
+    };
     let cloned: Arc<dyn Any + Send + Sync> = cur as Arc<dyn Any + Send + Sync>;
     let sc_arc = Arc::downcast::<ScandalExec>(cloned).ok()?;
     Some((sc_arc, e0, e1))
 }
 
-fn try_match_fused_distinct(
-    outer_agg: &AggregateExec,
-) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
+fn try_match_fused_distinct(outer_agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
     if *outer_agg.mode() != AggregateMode::Partial
         || !outer_agg.group_expr().is_single()
         || outer_agg.fetch().is_some()
@@ -3193,43 +4515,78 @@ fn try_match_fused_distinct(
         return Ok(None);
     };
     let inner_partial_node = peel_coop(repart.input());
-    let Some(inner_partial) = downcast_plan::<AggregateExec>(&inner_partial_node) else {
-        return Ok(None);
-    };
-    if *inner_partial.mode() != AggregateMode::Partial
-        || !inner_partial.group_expr().is_single()
-        || inner_partial.fetch().is_some()
-        || inner_partial.filter_expr().iter().any(Option::is_some)
-    {
-        return Ok(None);
-    }
-    let ip_gby = inner_partial.group_expr().expr();
-    if ip_gby.len() != 2
-        || match_column_idx(ip_gby[0].0.as_ref()) != Some(0)
-        || match_column_idx(ip_gby[1].0.as_ref()) != Some(1)
-    {
-        return Ok(None);
-    }
+    let (scandal, e0, e1, has_count_col) =
+        if let Some(inner_partial) = downcast_plan::<AggregateExec>(&inner_partial_node) {
+            if *inner_partial.mode() != AggregateMode::Partial
+                || !inner_partial.group_expr().is_single()
+                || inner_partial.fetch().is_some()
+                || inner_partial.filter_expr().iter().any(Option::is_some)
+            {
+                return Ok(None);
+            }
+            let ip_gby = inner_partial.group_expr().expr();
+            if ip_gby.len() != 2
+                || match_column_idx(ip_gby[0].0.as_ref()) != Some(0)
+                || match_column_idx(ip_gby[1].0.as_ref()) != Some(1)
+            {
+                return Ok(None);
+            }
 
-    let has_count_col = match inner_partial.aggr_expr() {
-        [] => false,
-        [a] if is_count_star_aggr(a) => true,
-        _ => return Ok(None),
-    };
+            let has_count_col = match inner_partial.aggr_expr() {
+                [] => false,
+                [a] if is_count_star_aggr(a) => true,
+                _ => return Ok(None),
+            };
 
-    let Some((scandal, e0, e1)) = extract_two_col_scandal(inner_partial.input()) else {
-        return Ok(None);
-    };
-    let sc_schema = scandal.schema();
-    if !matches!(
-        sc_schema.field(0).data_type(),
-        DataType::Utf8 | DataType::Utf8View
-    ) || !matches!(
-        sc_schema.field(1).data_type(),
-        DataType::Utf8 | DataType::Utf8View
-    ) {
-        return Ok(None);
-    }
+            let Some((scandal, e0, e1)) = extract_two_col_scandal(inner_partial.input()) else {
+                return Ok(None);
+            };
+            let sc_schema = scandal.schema();
+            if !matches!(
+                sc_schema.field(0).data_type(),
+                DataType::Utf8 | DataType::Utf8View
+            ) || !matches!(
+                sc_schema.field(1).data_type(),
+                DataType::Utf8 | DataType::Utf8View
+            ) {
+                return Ok(None);
+            }
+            (scandal, e0, e1, has_count_col)
+        } else if let Some(scandal_gby) = downcast_plan::<ScandalGroupByExec>(&inner_partial_node) {
+            let [k0, k1] = scandal_gby.key_exprs() else {
+                return Ok(None);
+            };
+            let has_count_col = match scandal_gby.aggs() {
+                [] => false,
+                [ScandalAggExpr::CountStar] => true,
+                _ => return Ok(None),
+            };
+            let src = scandal_gby.source();
+            if src.has_deletes()
+                || src.has_inexact_pushed_filter()
+                || !src.dynamic_filters().is_empty()
+                || src.limit().is_some()
+                || src.has_row_address()
+            {
+                return Ok(None);
+            }
+            let gby_schema = scandal_gby.schema();
+            if gby_schema.fields().len() < 2
+                || !matches!(
+                    gby_schema.field(0).data_type(),
+                    DataType::Utf8 | DataType::Utf8View
+                )
+                || !matches!(
+                    gby_schema.field(1).data_type(),
+                    DataType::Utf8 | DataType::Utf8View
+                )
+            {
+                return Ok(None);
+            }
+            (Arc::clone(src), k0.clone(), k1.clone(), has_count_col)
+        } else {
+            return Ok(None);
+        };
 
     let mut outer_aggs = Vec::with_capacity(outer_agg.aggr_expr().len());
     for (idx, aggr) in outer_agg.aggr_expr().iter().enumerate() {
@@ -3336,7 +4693,7 @@ fn try_match_fused_event_hour(agg: &AggregateExec) -> DFResult<Option<Arc<dyn Ex
         num_partitions: num_parts,
         properties,
         metrics: ExecutionPlanMetricsSet::new(),
-        shared_scan: Mutex::new(Arc::new(OnceCell::new())),
+        active_run: Mutex::new(None),
     })))
 }
 
@@ -3440,10 +4797,8 @@ fn try_match_fused_topk_group_min(
 
     let schema = sort_exec.schema();
     let num_parts = sort_exec.properties().partitioning.partition_count().max(1);
-    let eq_props = EquivalenceProperties::new_with_orderings(
-        Arc::clone(&schema),
-        [sort_exec.expr().clone()],
-    );
+    let eq_props =
+        EquivalenceProperties::new_with_orderings(Arc::clone(&schema), [sort_exec.expr().clone()]);
     let properties = Arc::new(PlanProperties::new(
         eq_props,
         Partitioning::UnknownPartitioning(num_parts),
@@ -3555,10 +4910,14 @@ fn try_match_fused_topk_span(sort_exec: &SortExec) -> DFResult<Option<Arc<dyn Ex
     let Some(scandal_gby) = downcast_plan::<ScandalGroupByExec>(&gby_node) else {
         return Ok(None);
     };
+    let [key_expr] = scandal_gby.key_exprs() else {
+        return Ok(None);
+    };
     let aggs = scandal_gby.aggs();
     if aggs.len() != 2 {
         return Ok(None);
     }
+    let table_schema = scandal_gby.source().table_schema();
     let extract_min_max_expr = |agg: &ScandalAggExpr| -> Option<(bool, Expression)> {
         match agg {
             ScandalAggExpr::MaxExpr {
@@ -3571,6 +4930,20 @@ fn try_match_fused_topk_span(sort_exec: &SortExec) -> DFResult<Option<Arc<dyn Ex
                 data_type: DataType::Int64,
                 ..
             } => Some((false, expr.clone())),
+            ScandalAggExpr::Max {
+                col,
+                data_type: DataType::Int64,
+            } => {
+                let name = table_schema.field(col.0 as usize).name().as_str();
+                Some((true, vortex_expr::get_item(name, vortex_expr::root())))
+            }
+            ScandalAggExpr::Min {
+                col,
+                data_type: DataType::Int64,
+            } => {
+                let name = table_schema.field(col.0 as usize).name().as_str();
+                Some((false, vortex_expr::get_item(name, vortex_expr::root())))
+            }
             _ => None,
         }
     };
@@ -3602,10 +4975,8 @@ fn try_match_fused_topk_span(sort_exec: &SortExec) -> DFResult<Option<Arc<dyn Ex
     }
 
     let num_parts = sort_exec.properties().partitioning.partition_count().max(1);
-    let eq_props = EquivalenceProperties::new_with_orderings(
-        Arc::clone(&schema),
-        [sort_exec.expr().clone()],
-    );
+    let eq_props =
+        EquivalenceProperties::new_with_orderings(Arc::clone(&schema), [sort_exec.expr().clone()]);
     let properties = Arc::new(PlanProperties::new(
         eq_props,
         Partitioning::UnknownPartitioning(num_parts),
@@ -3615,7 +4986,7 @@ fn try_match_fused_topk_span(sort_exec: &SortExec) -> DFResult<Option<Arc<dyn Ex
 
     Ok(Some(Arc::new(ScandalFusedTopKSpanExec {
         source: Arc::clone(scandal_gby.source()),
-        key_expr: scandal_gby.key_expr().clone(),
+        key_expr: key_expr.clone(),
         val_expr: lhs_expr,
         divisor: d1,
         fetch,
@@ -3627,4 +4998,81 @@ fn try_match_fused_topk_span(sort_exec: &SortExec) -> DFResult<Option<Arc<dyn Ex
         metrics: ExecutionPlanMetricsSet::new(),
         active_run: Mutex::new(None),
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinct_shard_table_inline_overflow_grow_and_hash_consistency() {
+        let mut tbl = DistinctShardTable::new(1024);
+        #[cfg(target_arch = "x86_64")]
+        let use_aes =
+            std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("sse4.1");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_aes = false;
+
+        let mut keys: Vec<(Vec<u8>, u64)> = Vec::new();
+        // Mix of short (1..31B), exact 32B inline, and >32B overflow keys, exceeding 85% load to trigger grow().
+        for i in 0..1200usize {
+            let key = match i % 3 {
+                0 => format!("did:plc:u{i:023}").into_bytes(), // exact 32 bytes
+                1 => format!("k{i}").into_bytes(),             // short inline
+                _ => {
+                    format!("did:web:very-long-overflow-domain-key-{i:08}.example.org").into_bytes()
+                }
+            };
+            let mask1 = 1u64 << (i % 8);
+            let mask2 = 1u64 << ((i + 3) % 8);
+            let h = hash_bytes_64_opt(&key, use_aes);
+            let meta = pack_meta(h, key.len());
+            tbl.insert_or_or_meta(meta, &key, mask1);
+            tbl.insert_or_or_meta(meta, &key, mask2);
+            keys.push((key, mask1 | mask2));
+        }
+        assert_eq!(tbl.len, 1200);
+        assert!(
+            tbl.cap > 1024,
+            "expected table to grow past 85% load factor"
+        );
+
+        let mut counts = [0u64; 8];
+        let mut expected = [0u64; 8];
+        for (_, m) in &keys {
+            let mut rem = *m;
+            while rem != 0 {
+                let g = rem.trailing_zeros() as usize;
+                expected[g] += 1;
+                rem &= rem - 1;
+            }
+        }
+        for s in &tbl.slots {
+            if s.meta == 0 {
+                continue;
+            }
+            let mut rem = s.mask;
+            while rem != 0 {
+                let g = rem.trailing_zeros() as usize;
+                counts[g] += 1;
+                rem &= rem - 1;
+            }
+        }
+        assert_eq!(counts, expected);
+    }
+
+    #[test]
+    fn compute_span_cutoff_handles_ties_negatives_and_partial_k() {
+        let mut map: FxHashMap<Option<String>, (i64, i64)> = FxHashMap::default();
+        assert_eq!(compute_span_cutoff(&map, 1000, 3), None);
+        map.insert(Some("a".into()), (-5_000, 10_000)); // 10 - (-5) = 15
+        map.insert(Some("b".into()), (1_000, 21_000)); // 21 - 1 = 20
+        assert_eq!(compute_span_cutoff(&map, 1000, 3), None);
+        map.insert(Some("c".into()), (0, 15_000)); // 15
+        map.insert(Some("d".into()), (100, 50_999)); // 50 - 0 = 50
+        assert_eq!(compute_span_cutoff(&map, 1000, 1), Some(50));
+        assert_eq!(compute_span_cutoff(&map, 1000, 2), Some(20));
+        assert_eq!(compute_span_cutoff(&map, 1000, 3), Some(15));
+        assert_eq!(compute_span_cutoff(&map, 1000, 0), None);
+    }
 }

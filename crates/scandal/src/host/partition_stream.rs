@@ -274,7 +274,10 @@ impl PartitionStream {
                 return Poll::Ready(None);
             };
 
-            let mut exec = PumpExecutor(&self.pump);
+            let mut exec = PumpExecutor {
+                pump: &self.pump,
+                session_id: worker.session_id(),
+            };
             match worker.drive(&mut self.exec_ctx, &mut exec) {
                 Ok(DriveStep::Batch(arr)) => {
                     if arr.is_empty() {

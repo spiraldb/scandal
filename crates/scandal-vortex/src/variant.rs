@@ -20,7 +20,8 @@ use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::pack::{Pack, PackOptions};
-use vortex_array::{ArrayRef, Canonical, IntoArray};
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::{ArrayRef, Canonical, IntoArray, VortexSessionExecute};
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_expr::{Expression, get_item, root};
 use vortex_functions::variant_get::{
@@ -526,6 +527,73 @@ impl NestedNode for VortexVariantNestedNode {
             sub_io.set_late_mat_gate(late_mat_gate);
 
             let all_masks = [FieldMask::All];
+            // Sparse point-hydration fast path (`rows.len() <= 64`): when `self.shredded` is a
+            // nullable `Plan::Struct`, fetch ONLY `self.core` + `shredded.validity` first. If the
+            // probed rows are all-null in `shredded`, skip reading all shredded child columns!
+            if rows.len() <= 64
+                && let Some(shredded_plan) = &self.shredded
+                && let Some(val_plan) = extract_shredded_validity_plan(shredded_plan)
+            {
+                let mut phase1_reqs = Vec::new();
+                if let Some(core_plan) = &self.core {
+                    collect_subplan_leaf_reads(core_plan, &rows, &all_masks, false, &mut phase1_reqs)?;
+                }
+                collect_subplan_leaf_reads(&val_plan, &rows, &all_masks, false, &mut phase1_reqs)?;
+                let p1_bufs = fetch_leaf_buffers(&phase1_reqs, &mut sub_io).await?;
+                let val_arr = execute_subplan_with_bufs(
+                    &val_plan,
+                    &rows,
+                    &all_masks,
+                    &self.session,
+                    &p1_bufs,
+                    &mut sub_io,
+                )
+                .await?;
+                let mut exec_ctx = self.session.create_execution_ctx();
+                let val_mask = val_arr
+                    .execute::<vortex_array::arrays::BoolArray>(&mut exec_ctx)?
+                    .to_mask_fill_null_false(&mut exec_ctx)?;
+                let core_arr = match &self.core {
+                    Some(core_plan) => execute_subplan_with_bufs(
+                        core_plan,
+                        &rows,
+                        &all_masks,
+                        &self.session,
+                        &p1_bufs,
+                        &mut sub_io,
+                    )
+                    .await?,
+                    None => {
+                        let out_len = usize::try_from(rows.len()).unwrap_or(0);
+                        let placeholder =
+                            Scalar::variant(Scalar::null(DType::Null)).cast(&self.dtype)?;
+                        ConstantArray::new(placeholder, out_len).into_array()
+                    }
+                };
+                let shredded_arr = if val_mask.true_count() == 0 {
+                    let out_len = usize::try_from(rows.len()).unwrap_or(0);
+                    let proj_dt = scandal::plan::FieldMaskOps::project_dtype(
+                        shredded_plan.dtype(),
+                        &self.shredded_masks,
+                    );
+                    Some(ConstantArray::new(Scalar::null(proj_dt), out_len).into_array())
+                } else {
+                    Some(
+                        execute_subplan_with_bufs(
+                            shredded_plan,
+                            &rows,
+                            &self.shredded_masks,
+                            &self.session,
+                            &p1_bufs,
+                            &mut sub_io,
+                        )
+                        .await?,
+                    )
+                };
+                let core_arr = unwrap_bare_variant(core_arr);
+                return VariantArray::try_new(core_arr, shredded_arr).map(IntoArray::into_array);
+            }
+
             let mut reqs = Vec::new();
             if let Some(core_plan) = &self.core {
                 collect_subplan_leaf_reads(core_plan, &rows, &all_masks, false, &mut reqs)?;
@@ -651,6 +719,25 @@ impl NestedNode for VortexVariantNestedNode {
         Ok(Some(
             VariantArray::try_new(core_arr, shredded_arr)?.into_array(),
         ))
+    }
+
+    fn prefer_sparse_execute(&self, rows: &RowSet) -> bool {
+        rows.len() <= 64
+            && self
+                .shredded
+                .as_ref()
+                .and_then(|p| extract_shredded_validity_plan(p))
+                .is_some()
+    }
+}
+
+fn extract_shredded_validity_plan(mut plan: &Plan) -> Option<Arc<Plan>> {
+    loop {
+        match plan {
+            Plan::Indexed { data, .. } => plan = data.as_ref(),
+            Plan::Struct { fields, .. } => return fields.validity().ok().flatten(),
+            _ => return None,
+        }
     }
 }
 

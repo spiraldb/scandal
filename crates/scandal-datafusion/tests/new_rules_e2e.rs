@@ -1661,3 +1661,176 @@ async fn unsorted_parquet_without_sbbf_skips_runtime_bloom_and_topk_preserves_pa
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_topk_span_event_hour_and_distinct_multifile_vortex_parity() -> VortexResult<()> {
+    let dir = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
+    let vx_session = make_vortex_writer_session();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("kind", DataType::Utf8, false),
+        Field::new("op", DataType::Utf8, false),
+        Field::new("collection", DataType::Utf8, true),
+        Field::new("did", DataType::Utf8, false),
+        Field::new("time_us", DataType::Int64, true),
+    ]));
+
+    // 6 multi-zone Vortex files across 6 distinct UTC hours + one boundary-crossing mixed file
+    // + NULL timestamps/collections + >32B overflow did keys + ties on span.
+    let hour_us: i64 = 3_600_000_000;
+    let base_us: i64 = 1_730_000_000_000_000 - (1_730_000_000_000_000 % hour_us);
+    let mut all_batches = Vec::new();
+    let mut file_paths = Vec::new();
+    for f_idx in 0..6i64 {
+        let mut kinds = Vec::new();
+        let mut ops = Vec::new();
+        let mut colls: Vec<Option<&str>> = Vec::new();
+        let mut dids = Vec::new();
+        let mut times: Vec<Option<i64>> = Vec::new();
+        for r in 0..400i64 {
+            kinds.push(if r % 19 == 0 { "identity" } else { "commit" });
+            ops.push(if r % 13 == 0 { "delete" } else { "create" });
+            let coll = if r % 19 == 0 {
+                None
+            } else {
+                Some(match r % 4 {
+                    0 => "app.bsky.feed.post",
+                    1 => "app.bsky.feed.like",
+                    2 => "app.bsky.feed.repost",
+                    _ => "app.bsky.graph.follow",
+                })
+            };
+            colls.push(coll);
+            let did = match r % 10 {
+                0 => "did:plc:winner_tie_a_00000000000".to_owned(), // exact 32B
+                1 => "did:plc:winner_tie_b_00000000000".to_owned(), // exact 32B tie with a
+                2 => "did:web:overflow-user-exceeding-32-bytes-identifier.example".to_owned(),
+                k => format!("did:plc:u{f_idx}_{k:022}"),
+            };
+            dids.push(did);
+            // File 3 deliberately crosses an hour boundary and includes NULL time_us.
+            let ts = if f_idx == 3 && r % 25 == 0 {
+                None
+            } else if f_idx == 3 && r >= 200 {
+                Some(base_us + (f_idx + 1) * hour_us + r * 1000)
+            } else {
+                Some(base_us + f_idx * hour_us + r * 1000)
+            };
+            times.push(ts);
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(kinds)),
+                Arc::new(StringArray::from(ops)),
+                Arc::new(StringArray::from(colls)),
+                Arc::new(StringArray::from(dids)),
+                Arc::new(Int64Array::from(times)),
+            ],
+        )
+        .map_err(|e| vortex_err!("{e}"))?;
+        let bytes = write_vortex_bytes(&vx_session, &batch, 100)?;
+        let fp = dir.path().join(format!("part_{f_idx:02}.vortex"));
+        std::fs::write(&fp, &bytes).map_err(|e| vortex_err!("{e}"))?;
+        file_paths.push(fp);
+        all_batches.push(batch);
+    }
+
+    let ref_ctx = SessionContext::new();
+    let mem = MemTable::try_new(Arc::clone(&schema), vec![all_batches])
+        .map_err(|e| vortex_err!("{e}"))?;
+    ref_ctx
+        .register_table("t", Arc::new(mem))
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    let cfg = ScandalTableConfig {
+        target_morsel_rows: Some(200),
+        ..ScandalTableConfig::default()
+    };
+    let provider =
+        ScandalTableProvider::try_from_local_paths(ScandalFormat::Vortex, file_paths, cfg)
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+    let state = register_scandal_rules(
+        SessionStateBuilder::new()
+            .with_config(SessionConfig::new().with_target_partitions(4))
+            .with_default_features(),
+    )
+    .build();
+    let sc_ctx = SessionContext::new_with_state(state);
+    sc_ctx
+        .register_table("t", Arc::new(provider))
+        .map_err(|e| vortex_err!("{e}"))?;
+
+    async fn collect_rows_text(ctx: &SessionContext, sql: &str) -> VortexResult<Vec<String>> {
+        let batches = ctx
+            .sql(sql)
+            .await
+            .map_err(|e| vortex_err!("{e}"))?
+            .collect()
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        let mut out = Vec::new();
+        for b in batches {
+            for r in 0..b.num_rows() {
+                let cols: Vec<String> = (0..b.num_columns())
+                    .map(|c| {
+                        datafusion::arrow::util::display::array_value_to_string(
+                            b.column(c).as_ref(),
+                            r,
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                out.push(cols.join("|"));
+            }
+        }
+        Ok(out)
+    }
+
+    let queries = [
+        // Q0: low-cardinality GroupBy COUNT(*) with NULLs
+        (
+            "ScandalGroupByExec",
+            "SELECT collection, COUNT(*) AS cnt FROM t GROUP BY collection ORDER BY cnt DESC, collection ASC NULLS LAST",
+        ),
+        // Q1: FusedDistinctExec with 32B & >32B keys
+        (
+            "ScandalFusedDistinctExec",
+            "SELECT collection, COUNT(*) AS cnt, COUNT(DISTINCT did) AS users              FROM t WHERE kind = 'commit' AND op = 'create'              GROUP BY collection ORDER BY cnt DESC, collection ASC",
+        ),
+        // Q2: FusedEventHourExec with constant-hour + mixed-hour + NULL ts files
+        (
+            "ScandalFusedEventHourExec",
+            "SELECT collection, EXTRACT(HOUR FROM to_timestamp_micros(time_us)) AS hr, COUNT(*) AS cnt              FROM t WHERE kind = 'commit' AND op = 'create'                AND collection IN ('app.bsky.feed.post', 'app.bsky.feed.repost', 'app.bsky.feed.like')              GROUP BY collection, hr ORDER BY hr ASC NULLS LAST, collection ASC",
+        ),
+        // Q4: FusedTopKSpanExec outer-in pruning with ties and NULL ts
+        (
+            "ScandalFusedTopKSpanExec",
+            "SELECT did, MAX(time_us) / 1000 - MIN(time_us) / 1000 AS span              FROM t WHERE kind = 'commit' AND op = 'create' AND collection = 'app.bsky.feed.post'              GROUP BY did ORDER BY span DESC NULLS LAST, did ASC NULLS FIRST LIMIT 3",
+        ),
+    ];
+
+    for (expected_node, sql) in queries {
+        let plan = sc_ctx
+            .sql(sql)
+            .await
+            .map_err(|e| vortex_err!("{e}"))?
+            .create_physical_plan()
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        let plan_str = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string();
+        vortex_ensure!(
+            plan_str.contains(expected_node),
+            "expected {expected_node} in plan:\n{plan_str}"
+        );
+        let expected = collect_rows_text(&ref_ctx, sql).await?;
+        let actual = collect_rows_text(&sc_ctx, sql).await?;
+        assert_eq!(
+            actual, expected,
+            "parity mismatch for {expected_node}: {sql}"
+        );
+    }
+    Ok(())
+}

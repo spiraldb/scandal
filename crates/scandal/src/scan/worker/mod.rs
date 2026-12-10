@@ -26,7 +26,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll, Wake, Waker};
 
-use rustc_hash::FxHashSet;
+use parking_lot::RwLock;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::{Chunked, ChunkedArray, PrimitiveArray};
@@ -125,7 +126,7 @@ struct ResolvedEvidence {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct CachedDynamicProofs {
+pub(crate) struct CachedDynamicProofs {
     pub(super) dyn_gen: u64,
     pub(super) snap_eval: BoundExpression,
     pub(super) falsify_proof: Option<BoundExpression>,
@@ -442,7 +443,8 @@ pub struct Worker {
     slots: Vec<PipelineSlot>,
     dict_filter_cache: SharedDictFilterCache,
     conjunct_dyn_updates: Arc<[Option<DynamicExprUpdates>]>,
-    conjunct_dyn_proofs: Vec<Option<CachedDynamicProofs>>,
+    shared_dyn_proofs: Arc<[RwLock<Option<Arc<CachedDynamicProofs>>>]>,
+    conjunct_dyn_proofs: Vec<Option<Arc<CachedDynamicProofs>>>,
     cached_dynamic_zone_falsify:
         FxHashMap<PinnedArcKey<dyn EvidenceSource>, (SmallVec<[u64; 4]>, Mask)>,
     wake_queue: WaitQueue,
@@ -520,7 +522,10 @@ impl Worker {
             Arc::new(SharedScanTelemetry::new()),
             Arc::new(AtomicBool::new(false)),
             Arc::new(super::compute::ShardedDictFilterCache::new()),
-            conjunct_dyn_updates,
+            conjunct_dyn_updates.clone(),
+            (0..conjunct_dyn_updates.len())
+                .map(|_| RwLock::new(None))
+                .collect(),
             None,
             0,
             super::Scan::DEFAULT_CHUNKING,
@@ -547,6 +552,7 @@ impl Worker {
         cancelled: Arc<AtomicBool>,
         dict_filter_cache: SharedDictFilterCache,
         conjunct_dyn_updates: Arc<[Option<DynamicExprUpdates>]>,
+        shared_dyn_proofs: Arc<[RwLock<Option<Arc<CachedDynamicProofs>>>]>,
         priority_order: Option<PriorityOrder>,
         row_idx_offset: u64,
         chunking: Chunking,
@@ -560,38 +566,19 @@ impl Worker {
         let wake_bridge = Arc::new(WorkerWakeBridge {
             queue: wake_queue.clone(),
         });
-        let mut conjunct_dyn_proofs = vec![None; conjunct_dyn_updates.len()];
+        let mut conjunct_dyn_proofs: Vec<Option<Arc<CachedDynamicProofs>>> =
+            vec![None; conjunct_dyn_updates.len()];
         let mut init_exec_ctx = ExecutionCtx::new(session.clone());
         for (c_idx, upd_opt) in conjunct_dyn_updates.iter().enumerate() {
             if let Some(upd) = upd_opt.as_ref() {
                 let cur_gen = upd.version();
-                let conj = &blueprint.conjuncts[c_idx];
-                let snap_eval = Blueprint::snapshot_dynamic_expr(&conj.eval);
-                let falsify_proof =
-                    EvidenceEvaluator::compile_falsify_with_session(&snap_eval, &session);
-                let (single_path_snap_eval, single_path_falsify, single_path_null_can_satisfy) =
-                    match &conj.single_path_expr {
-                        Some((_, path_expr)) => {
-                            let path_snap = Blueprint::snapshot_dynamic_expr(path_expr);
-                            let path_falsify = EvidenceEvaluator::compile_falsify_with_session(
-                                &path_snap, &session,
-                            );
-                            let null_sat = Blueprint::leaf_expr_null_can_satisfy(
-                                &path_snap,
-                                &mut init_exec_ctx,
-                            );
-                            (Some(path_snap), path_falsify, null_sat)
-                        }
-                        None => (None, None, true),
-                    };
-                conjunct_dyn_proofs[c_idx] = Some(CachedDynamicProofs {
-                    dyn_gen: cur_gen,
-                    snap_eval,
-                    falsify_proof,
-                    single_path_snap_eval,
-                    single_path_falsify,
-                    single_path_null_can_satisfy,
-                });
+                conjunct_dyn_proofs[c_idx] = Some(Self::get_or_compile_shared_dyn_proof(
+                    &shared_dyn_proofs[c_idx],
+                    &blueprint.conjuncts[c_idx],
+                    cur_gen,
+                    &session,
+                    &mut init_exec_ctx,
+                ));
             }
         }
         Self {
@@ -623,6 +610,7 @@ impl Worker {
             slots: Vec::with_capacity(4),
             dict_filter_cache,
             conjunct_dyn_updates,
+            shared_dyn_proofs,
             conjunct_dyn_proofs,
             cached_dynamic_zone_falsify: FxHashMap::default(),
             wake_queue,
@@ -665,17 +653,6 @@ impl Worker {
         if !self.has_any_dynamic_conjunct() {
             return;
         }
-        let compile_falsify = |expr: &BoundExpression, session: &VortexSession| {
-            if let Some(sc) = expr.as_opt::<Literal>()
-                && let Some(b) = sc.as_bool_opt()
-            {
-                return match b.value() {
-                    Some(true) => None,
-                    Some(false) | None => Some(bound_lit(true)),
-                };
-            }
-            EvidenceEvaluator::compile_falsify_with_session(expr, session)
-        };
         for (c_idx, upd_opt) in self.conjunct_dyn_updates.iter().enumerate() {
             let Some(upd) = upd_opt.as_ref() else {
                 continue;
@@ -689,29 +666,68 @@ impl Worker {
             {
                 continue;
             }
-            let conj = &self.blueprint.conjuncts[c_idx];
-            let snap_eval = Blueprint::snapshot_dynamic_expr(&conj.eval);
-            let falsify_proof = compile_falsify(&snap_eval, &self.session);
-            let (single_path_snap_eval, single_path_falsify, single_path_null_can_satisfy) =
-                match &conj.single_path_expr {
-                    Some((_, path_expr)) => {
-                        let path_snap = Blueprint::snapshot_dynamic_expr(path_expr);
-                        let path_falsify = compile_falsify(&path_snap, &self.session);
-                        let null_sat =
-                            Blueprint::leaf_expr_null_can_satisfy(&path_snap, &mut self.exec_ctx);
-                        (Some(path_snap), path_falsify, null_sat)
-                    }
-                    None => (None, None, true),
-                };
-            self.conjunct_dyn_proofs[c_idx] = Some(CachedDynamicProofs {
-                dyn_gen: cur_gen,
-                snap_eval,
-                falsify_proof,
-                single_path_snap_eval,
-                single_path_falsify,
-                single_path_null_can_satisfy,
-            });
+            let compiled = Self::get_or_compile_shared_dyn_proof(
+                &self.shared_dyn_proofs[c_idx],
+                &self.blueprint.conjuncts[c_idx],
+                cur_gen,
+                &self.session,
+                &mut self.exec_ctx,
+            );
+            self.conjunct_dyn_proofs[c_idx] = Some(compiled);
         }
+    }
+
+    fn get_or_compile_shared_dyn_proof(
+        slot: &RwLock<Option<Arc<CachedDynamicProofs>>>,
+        conj: &crate::compile::CompiledConjunct,
+        cur_gen: u64,
+        session: &VortexSession,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> Arc<CachedDynamicProofs> {
+        if let Some(existing) = slot.read().as_ref()
+            && existing.dyn_gen == cur_gen
+        {
+            return Arc::clone(existing);
+        }
+        let mut guard = slot.write();
+        if let Some(existing) = guard.as_ref()
+            && existing.dyn_gen == cur_gen
+        {
+            return Arc::clone(existing);
+        }
+        let compile_falsify = |expr: &BoundExpression| {
+            if let Some(sc) = expr.as_opt::<Literal>()
+                && let Some(b) = sc.as_bool_opt()
+            {
+                return match b.value() {
+                    Some(true) => None,
+                    Some(false) | None => Some(bound_lit(true)),
+                };
+            }
+            EvidenceEvaluator::compile_falsify_with_session(expr, session)
+        };
+        let snap_eval = Blueprint::snapshot_dynamic_expr(&conj.eval);
+        let falsify_proof = compile_falsify(&snap_eval);
+        let (single_path_snap_eval, single_path_falsify, single_path_null_can_satisfy) =
+            match &conj.single_path_expr {
+                Some((_, path_expr)) => {
+                    let path_snap = Blueprint::snapshot_dynamic_expr(path_expr);
+                    let path_falsify = compile_falsify(&path_snap);
+                    let null_sat = Blueprint::leaf_expr_null_can_satisfy(&path_snap, exec_ctx);
+                    (Some(path_snap), path_falsify, null_sat)
+                }
+                None => (None, None, true),
+            };
+        let compiled = Arc::new(CachedDynamicProofs {
+            dyn_gen: cur_gen,
+            snap_eval,
+            falsify_proof,
+            single_path_snap_eval,
+            single_path_falsify,
+            single_path_null_can_satisfy,
+        });
+        *guard = Some(Arc::clone(&compiled));
+        compiled
     }
 
     pub(super) fn lazy_scan_query(

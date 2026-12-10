@@ -1717,6 +1717,11 @@ pub trait PlanSequence: Send + Sync + fmt::Debug + 'static {
 }
 
 pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
+    /// Optional downcast hook for in-crate zero-allocation zone-stat fast paths.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     /// Supports both fixed Vortex `zone_len` and ragged Parquet `ColumnIndex` page spans.
     fn zone_bounds(&self) -> ZoneBounds;
 
@@ -1846,6 +1851,12 @@ pub trait NestedNode: Send + Sync + fmt::Debug + 'static {
         _bufs: &ReadBuffers,
     ) -> VortexResult<Option<ArrayRef>> {
         Ok(None)
+    }
+
+    /// Returns `true` when multi-phase `execute()` can prune substantial child I/O on sparse
+    /// probes (e.g. validity-gated shredded Variants) instead of eagerly fetching all children.
+    fn prefer_sparse_execute(&self, _rows: &RowSet) -> bool {
+        false
     }
 }
 

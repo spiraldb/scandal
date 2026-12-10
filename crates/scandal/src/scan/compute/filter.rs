@@ -682,6 +682,24 @@ fn try_eval_grouped_or_mask(
                     matched_count = vals.true_count();
                 }
             }
+        } else if matched_count.saturating_mul(4) < len.saturating_mul(3) {
+            // Fewer than 25% of rows are already matched: avoid copying >75% of the column (e.g.
+            // OnPair codes) through `filter(rem_mask)` and evaluate in-place, OR-ing into `acc`.
+            let m = eval_slice(col_arr.clone(), exec_ctx)?;
+            match m {
+                Mask::AllTrue(_) => {
+                    return Ok(Some(Mask::new_true(len)));
+                }
+                Mask::AllFalse(_) => {}
+                Mask::Values(vals) => {
+                    for &idx in vals.indices() {
+                        if !acc.value(idx) {
+                            acc.set(idx);
+                            matched_count += 1;
+                        }
+                    }
+                }
+            }
         } else {
             // Short-circuit: evaluate this column ONLY on rows not yet matched by earlier columns!
             let mut rem_indices = Vec::with_capacity(len - matched_count);

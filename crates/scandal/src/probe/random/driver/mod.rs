@@ -217,9 +217,18 @@ pub struct Probe {
     pub(super) col_cache: ColumnCache,
     pub(super) exec_ctx: ExecutionCtx,
     pub(super) stats: PointProbeStats,
+    pub(super) sync_io_driver: Option<Arc<dyn crate::host::HostIoDriver>>,
 }
 
 impl Probe {
+    /// Attaches a synchronous [`HostIoDriver`](crate::host::HostIoDriver) so sparse multi-phase
+    /// `NestedNode`s (e.g. shredded Variants) can drive validity-gated child I/O waves inline.
+    #[must_use]
+    pub fn with_sync_io_driver(mut self, driver: Arc<dyn crate::host::HostIoDriver>) -> Self {
+        self.sync_io_driver = Some(driver);
+        self
+    }
+
     /// Opens a single-file / unified-plan `Probe` driver with a dedicated `S3FifoCache`
     /// (`32 MiB` Small+Main data cache + `8 MiB` pinned metadata/dictionary tier).
     #[must_use]
@@ -275,6 +284,7 @@ impl Probe {
             col_cache: ColumnCache::new(),
             exec_ctx: ExecutionCtx::new(WORKER_SESSION.clone()),
             stats: PointProbeStats::default(),
+            sync_io_driver: None,
         }
     }
 

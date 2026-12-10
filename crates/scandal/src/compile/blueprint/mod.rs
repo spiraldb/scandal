@@ -1085,7 +1085,9 @@ fn optimize_text_predicates(expr: &BoundExpression) -> BoundExpression {
                 let mut final_terms = others;
                 for (col, group) in col_groups {
                     if group.len() == 1 {
-                        final_terms.push(group.into_iter().next().unwrap());
+                        if let Some(only) = group.into_iter().next() {
+                            final_terms.push(only);
+                        }
                     } else if let Some(combined) = make_bound_and(group) {
                         let mut tc = None;
                         let mut lvs = Vec::new();

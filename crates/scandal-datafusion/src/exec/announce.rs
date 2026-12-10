@@ -313,9 +313,226 @@ impl TriBool {
 }
 
 impl VortexWindowZoneStats {
+    #[inline]
+    fn resolve_fast_col_idx(&self, col_expr: &BoundExpression) -> Option<usize> {
+        use vortex_array::scalar_fn::builtin::get_item::GetItem;
+        if col_expr.is_root() {
+            return (!self.struct_dtype.is_struct()).then_some(0);
+        }
+        if let Some(name) = col_expr.as_opt::<GetItem>()
+            && col_expr.children().len() == 1
+            && col_expr.child(0).is_root()
+        {
+            return self
+                .struct_dtype
+                .as_struct_fields_opt()
+                .and_then(|sf| sf.find(name));
+        }
+        let fp = FieldMaskOps::pure_field_path(col_expr)?;
+        match fp.parts() {
+            [Field::Name(name)] => self
+                .struct_dtype
+                .as_struct_fields_opt()
+                .and_then(|sf| sf.find(name)),
+            [] if !self.struct_dtype.is_struct() => Some(0),
+            _ => None,
+        }
+    }
+
     /// Fast sound 3-valued scalar evaluation for `min`/`max`/`null_count` zone proofs (e.g. TopK
     /// dynamic comparisons across 1,280+ single-zone windows) without invoking `Optimizer::optimize`.
+    fn eval_proof_fast_single(&self, expr: &BoundExpression) -> Option<TriBool> {
+        if expr.is::<Cast>() && expr.children().len() == 1 {
+            return self.eval_proof_fast_single(expr.child(0));
+        }
+        if let Some(lit) = expr.as_opt::<Literal>() {
+            return Some(match lit.as_bool_opt().and_then(|b| b.value()) {
+                Some(b) => TriBool::from_bool(b),
+                None => TriBool::Unknown,
+            });
+        }
+        if expr.is::<Not>() && expr.children().len() == 1 {
+            return Some(self.eval_proof_fast_single(expr.child(0))?.not());
+        }
+        if let Some(st_fn) = expr.as_opt::<StatFn>()
+            && expr.children().len() == 1
+        {
+            let col_idx = self.resolve_fast_col_idx(expr.child(0));
+            let Some(entries) = col_idx.and_then(|idx| self.cols.get(&FieldId(idx))) else {
+                return Some(TriBool::Unknown);
+            };
+            let agg = st_fn.aggregate_fn();
+            if agg.is::<AllNonNull>() {
+                return Some(match entries.get(self.zone_offset).and_then(|e| e.null_count) {
+                    Some(0) => TriBool::True,
+                    Some(_) => TriBool::False,
+                    None => TriBool::Unknown,
+                });
+            }
+            if agg.is::<AllNull>() {
+                let zr = self.bounds.range(0)?;
+                let zlen = zr.end.saturating_sub(zr.start);
+                return Some(match entries.get(self.zone_offset).and_then(|e| e.null_count) {
+                    Some(nc) if nc == zlen => TriBool::True,
+                    Some(_) => TriBool::False,
+                    None => TriBool::Unknown,
+                });
+            }
+            if agg.is::<AllNonNan>() {
+                return Some(match entries.get(self.zone_offset) {
+                    Some(e) if !e.has_nan => TriBool::True,
+                    _ => TriBool::Unknown,
+                });
+            }
+            if agg.is::<AllNan>() {
+                return Some(match entries.get(self.zone_offset) {
+                    Some(e) if !e.has_nan => TriBool::False,
+                    _ => TriBool::Unknown,
+                });
+            }
+            return None;
+        }
+        if let Some(op) = expr.as_opt::<Boolean>()
+            && expr.children().len() == 2
+        {
+            return match op {
+                BooleanOperator::Or => {
+                    let lhs = self.eval_proof_fast_single(expr.child(0))?;
+                    if lhs == TriBool::True {
+                        return Some(TriBool::True);
+                    }
+                    let rhs = self.eval_proof_fast_single(expr.child(1))?;
+                    Some(lhs.or(rhs))
+                }
+                BooleanOperator::And => {
+                    let lhs = self.eval_proof_fast_single(expr.child(0))?;
+                    if lhs == TriBool::False {
+                        return Some(TriBool::False);
+                    }
+                    let rhs = self.eval_proof_fast_single(expr.child(1))?;
+                    Some(lhs.and(rhs))
+                }
+            };
+        }
+        if let Some(cmp) = expr.as_opt::<Compare>()
+            && expr.children().len() == 2
+        {
+            if let (Some(l_lit), Some(r_lit)) = (
+                expr.child(0).as_opt::<Literal>(),
+                expr.child(1).as_opt::<Literal>(),
+            ) {
+                if l_lit.is_null() || r_lit.is_null() {
+                    return Some(TriBool::Unknown);
+                }
+                let r_cast = if l_lit.dtype() == r_lit.dtype() {
+                    r_lit.clone()
+                } else {
+                    r_lit.cast(l_lit.dtype()).ok()?
+                };
+                let ord = l_lit.partial_cmp(&r_cast)?;
+                let res = match cmp.operator() {
+                    CompareOperator::Eq => ord == std::cmp::Ordering::Equal,
+                    CompareOperator::NotEq => ord != std::cmp::Ordering::Equal,
+                    CompareOperator::Lt => ord == std::cmp::Ordering::Less,
+                    CompareOperator::Lte => ord != std::cmp::Ordering::Greater,
+                    CompareOperator::Gt => ord == std::cmp::Ordering::Greater,
+                    CompareOperator::Gte => ord != std::cmp::Ordering::Less,
+                };
+                return Some(TriBool::from_bool(res));
+            }
+            let (stat_node, lit_scalar, op) = if let (Some(_st), Some(lit)) = (
+                expr.child(0).as_opt::<StatFn>(),
+                expr.child(1).as_opt::<Literal>(),
+            ) {
+                (expr.child(0), lit, cmp.operator())
+            } else if let (Some(lit), Some(_st)) = (
+                expr.child(0).as_opt::<Literal>(),
+                expr.child(1).as_opt::<StatFn>(),
+            ) {
+                let flipped = match cmp.operator() {
+                    CompareOperator::Lt => CompareOperator::Gt,
+                    CompareOperator::Lte => CompareOperator::Gte,
+                    CompareOperator::Gt => CompareOperator::Lt,
+                    CompareOperator::Gte => CompareOperator::Lte,
+                    CompareOperator::Eq => CompareOperator::Eq,
+                    CompareOperator::NotEq => CompareOperator::NotEq,
+                };
+                (expr.child(1), lit, flipped)
+            } else {
+                return None;
+            };
+            if lit_scalar.is_null() {
+                return Some(TriBool::Unknown);
+            }
+            let st_fn = stat_node.as_opt::<StatFn>()?;
+            if stat_node.children().len() != 1 {
+                return None;
+            }
+            let col_idx = self.resolve_fast_col_idx(stat_node.child(0));
+            let Some(entries) = col_idx.and_then(|idx| self.cols.get(&FieldId(idx))) else {
+                return Some(TriBool::Unknown);
+            };
+            let agg = st_fn.aggregate_fn();
+            let is_min = agg.is::<Min>();
+            let is_max = agg.is::<Max>();
+            let is_nc = agg.is::<NullCount>();
+            if !is_min && !is_max && !is_nc {
+                return None;
+            }
+            let Some(entry) = entries.get(self.zone_offset) else {
+                return Some(TriBool::Unknown);
+            };
+            if is_nc {
+                let Some(nc) = entry.null_count else {
+                    return Some(TriBool::Unknown);
+                };
+                let rhs_u64 = scalar_to_u64_opt(lit_scalar)?;
+                let res = match op {
+                    CompareOperator::Eq => nc == rhs_u64,
+                    CompareOperator::NotEq => nc != rhs_u64,
+                    CompareOperator::Lt => nc < rhs_u64,
+                    CompareOperator::Lte => nc <= rhs_u64,
+                    CompareOperator::Gt => nc > rhs_u64,
+                    CompareOperator::Gte => nc >= rhs_u64,
+                };
+                return Some(TriBool::from_bool(res));
+            }
+            if entry.has_nan {
+                return Some(TriBool::Unknown);
+            }
+            let stat_sc = if is_min {
+                entry.zone_stats.min.as_ref()
+            } else {
+                entry.zone_stats.max.as_ref()
+            };
+            let Some(lhs_sc) = stat_sc else {
+                return Some(TriBool::Unknown);
+            };
+            let rhs_cast = if lhs_sc.dtype() == lit_scalar.dtype() {
+                lit_scalar.clone()
+            } else {
+                lit_scalar.cast(lhs_sc.dtype()).ok()?
+            };
+            let Some(ord) = lhs_sc.partial_cmp(&rhs_cast) else {
+                return Some(TriBool::Unknown);
+            };
+            let res = match op {
+                CompareOperator::Eq => ord == std::cmp::Ordering::Equal,
+                CompareOperator::NotEq => ord != std::cmp::Ordering::Equal,
+                CompareOperator::Lt => ord == std::cmp::Ordering::Less,
+                CompareOperator::Lte => ord != std::cmp::Ordering::Greater,
+                CompareOperator::Gt => ord == std::cmp::Ordering::Greater,
+                CompareOperator::Gte => ord != std::cmp::Ordering::Less,
+            };
+            return Some(TriBool::from_bool(res));
+        }
+        None
+    }
+
     fn eval_proof_fast(&self, expr: &BoundExpression, nzones: usize) -> Option<Vec<TriBool>> {
+        if nzones == 1 {
+            return Some(vec![self.eval_proof_fast_single(expr)?]);
+        }
         if expr.is::<Cast>() && expr.children().len() == 1 {
             return self.eval_proof_fast(expr.child(0), nzones);
         }
@@ -364,9 +581,7 @@ impl VortexWindowZoneStats {
             if agg.is::<AllNull>() {
                 let mut out = Vec::with_capacity(nzones);
                 for z in 0..nzones {
-                    let Some(zr) = self.bounds.range(z) else {
-                        return None;
-                    };
+                    let zr = self.bounds.range(z)?;
                     let zlen = zr.end.saturating_sub(zr.start);
                     let v = match entries.get(self.zone_offset + z).and_then(|e| e.null_count) {
                         Some(nc) if nc == zlen => TriBool::True,
@@ -563,6 +778,10 @@ impl VortexWindowZoneStats {
 }
 
 impl EvidenceSource for VortexWindowZoneStats {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
     }
@@ -693,6 +912,7 @@ pub(super) async fn wrap_vortex_dynamic_zones(
     one_zone_per_morsel: bool,
     allowed_ranges: Option<&[Range<u64>]>,
     deleted_rows: Option<&scandal::kernel::RowSet>,
+    row_address_file_id: Option<u32>,
     io: &mut IoCx<'_>,
 ) -> VortexResult<(Arc<Plan>, u64)> {
     let root = footer.layout();
@@ -760,12 +980,15 @@ pub(super) async fn wrap_vortex_dynamic_zones(
     };
 
     if surviving_windows.is_empty() {
-        return Ok((
-            Arc::new(Plan::Leaf(Arc::new(EmptyVortexLeaf {
-                dtype: root.dtype().clone(),
-            }))),
-            dyn_pruned,
-        ));
+        let empty = Arc::new(Plan::Leaf(Arc::new(EmptyVortexLeaf {
+            dtype: root.dtype().clone(),
+        })));
+        let empty = if let Some(fid) = row_address_file_id {
+            crate::rules::topk_probe::wrap_plan_at_offset(empty, fid, 0)?
+        } else {
+            empty
+        };
+        return Ok((empty, dyn_pruned));
     }
 
     let mut finest_zone_len: Option<u64> = None;
@@ -882,6 +1105,8 @@ pub(super) async fn wrap_vortex_dynamic_zones(
         let sum_c = canon_stat_field(&st, Stat::Sum, &mut ctx)?;
         let nc_c = canon_stat_field(&st, Stat::NullCount, &mut ctx)?;
         let nan_c = canon_stat_field(&st, Stat::NaNCount, &mut ctx)?;
+        let is_sorted_c = canon_stat_field(&st, Stat::IsSorted, &mut ctx)?;
+        let is_strict_c = canon_stat_field(&st, Stat::IsStrictSorted, &mut ctx)?;
         let min_trunc_c = canon_named_field(&st, MIN_IS_TRUNCATED, &mut ctx)?;
         let max_trunc_c = canon_named_field(&st, MAX_IS_TRUNCATED, &mut ctx)?;
         let is_float_col = field_layout.dtype().is_float();
@@ -951,6 +1176,16 @@ pub(super) async fn wrap_vortex_dynamic_zones(
                     && lo.is_some()
                     && hi.is_some(),
             };
+            let is_sorted_asc = is_sorted_c
+                .as_ref()
+                .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
+                .and_then(|s| s.as_bool_opt()?.value())
+                .unwrap_or(false)
+                || is_strict_c
+                    .as_ref()
+                    .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
+                    .and_then(|s| s.as_bool_opt()?.value())
+                    .unwrap_or(false);
             bounds_vec.push(VortexZoneStatEntry {
                 min: lo,
                 max: hi,
@@ -958,6 +1193,7 @@ pub(super) async fn wrap_vortex_dynamic_zones(
                 null_count,
                 has_nan,
                 zone_stats,
+                is_sorted_asc,
             });
         }
         let arc_bounds: Arc<[VortexZoneStatEntry]> = Arc::from(bounds_vec);
@@ -1088,14 +1324,14 @@ pub(super) async fn wrap_vortex_dynamic_zones(
             base_cx.with_row_window(Some(win.clone())).lower(root)?
         };
         let child_data = super::stream::attach_window_deletes(child_data, win, deleted_rows);
-        if decoded_cols.is_empty() {
-            children.push(child_data);
+        let child_node = if decoded_cols.is_empty() {
+            child_data
         } else if let Some(ref shared_map) = shared_uniform_cols
             && pos.is_multiple_of(base_zl)
             && win_rows >= base_zl
         {
             let z_off = usize::try_from(pos / base_zl).unwrap_or(0);
-            children.push(Arc::new(Plan::Indexed {
+            Arc::new(Plan::Indexed {
                 data: child_data,
                 evidence: Arc::new(VortexWindowZoneStats {
                     bounds: ZoneBounds::Fixed {
@@ -1106,7 +1342,7 @@ pub(super) async fn wrap_vortex_dynamic_zones(
                     struct_dtype: root.dtype().clone(),
                     cols: Arc::clone(shared_map),
                 }),
-            }));
+            })
         } else {
             let mut sub_ranges: Vec<Range<u64>> = Vec::new();
             let mut per_col: FxHashMap<FieldId, Vec<VortexZoneStatEntry>> = FxHashMap::default();
@@ -1133,6 +1369,7 @@ pub(super) async fn wrap_vortex_dynamic_zones(
                                 nan_count: None,
                                 is_exact: false,
                             },
+                            is_sorted_asc: false,
                         });
                     per_col.entry(col).or_default().push(entry);
                 }
@@ -1151,7 +1388,7 @@ pub(super) async fn wrap_vortex_dynamic_zones(
             for (col, vec_entries) in per_col {
                 col_map.insert(col, Arc::from(vec_entries));
             }
-            children.push(Arc::new(Plan::Indexed {
+            Arc::new(Plan::Indexed {
                 data: child_data,
                 evidence: Arc::new(VortexWindowZoneStats {
                     bounds,
@@ -1159,8 +1396,14 @@ pub(super) async fn wrap_vortex_dynamic_zones(
                     struct_dtype: root.dtype().clone(),
                     cols: Arc::new(col_map),
                 }),
-            }));
-        }
+            })
+        };
+        let child_node = if let Some(fid) = row_address_file_id {
+            crate::rules::topk_probe::wrap_plan_at_offset(child_node, fid, pos)?
+        } else {
+            child_node
+        };
+        children.push(child_node);
     }
 
     if children.len() == 1
@@ -1168,10 +1411,15 @@ pub(super) async fn wrap_vortex_dynamic_zones(
     {
         return Ok((only, dyn_pruned));
     }
+    let out_dtype = if row_address_file_id.is_some() {
+        crate::rules::topk_probe::extend_dtype_with_row_address(root.dtype())
+    } else {
+        root.dtype().clone()
+    };
     Ok((
         Arc::new(Plan::Concat {
             row_count: total_surv_rows,
-            dtype: root.dtype().clone(),
+            dtype: out_dtype,
             children,
         }),
         dyn_pruned,
@@ -1360,6 +1608,7 @@ pub(super) async fn expand_single_lazy_file(
                         one_zone,
                         None,
                         None,
+                        None,
                         &mut io_cx,
                     ),
                     pump,
@@ -1494,99 +1743,146 @@ pub(super) async fn reorder_plan_zones_for_topk(
         let mut extreme: Option<TopKZoneBound> = None;
         let mut may_have_null = false;
         if let Plan::Indexed { data, evidence } = unit.as_ref() {
-            let nzones = evidence.zone_bounds().len();
-            if nzones > 0 {
-                let mask = ZoneMask {
-                    live: vec![true; nzones],
-                };
-                let unit_dtype_opt = (cached_bound_req.is_none()
-                    || (opts.nulls_first && sort_col_nullable && cached_nc_req.is_none()))
-                .then(|| infer_plan_dtype(data).unwrap_or(DType::Null));
-                let bound_req_owned = if cached_bound_req.is_some() {
-                    None
-                } else {
-                    unit_dtype_opt
-                        .as_ref()
-                        .and_then(|dt| AggRequest::top_field(dt, sort_col, bound_fn.clone()).ok())
-                };
-                if let Some(req) = cached_bound_req.as_ref().or(bound_req_owned.as_ref()) {
-                    let mut fut = evidence.eval_aggregate(req, &mask, &mut io_cx);
-                    let first_poll = {
-                        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-                        fut.as_mut().poll(&mut cx)
-                    };
-                    let partials_res = match first_poll {
-                        std::task::Poll::Ready(res) => res,
-                        std::task::Poll::Pending => drive_with_pump(fut, pump).await,
-                    };
-                    if let Ok(partials) = partials_res {
-                        let mut all_zones_known = partials.len() == nzones;
-                        for part_opt in partials {
-                            let Some(sc) = part_opt else {
-                                all_zones_known = false;
-                                break;
-                            };
-                            let Some(cand) = topk_bound_from_scalar(&sc) else {
-                                all_zones_known = false;
-                                break;
-                            };
-                            extreme = Some(match extreme {
-                                None => cand,
-                                Some(cur) => {
-                                    if cmp_topk_zone_bound(&cand, &cur, opts)
-                                        == std::cmp::Ordering::Less
-                                    {
-                                        cand
-                                    } else {
-                                        cur
-                                    }
+            if let Some(vz) = evidence
+                .as_any()
+                .and_then(|a| a.downcast_ref::<VortexWindowZoneStats>())
+            {
+                let nzones = vz.bounds.len();
+                if let Some(col_entries) = vz.cols.get(&sort_col) {
+                    let mut all_zones_known = nzones > 0;
+                    for z in 0..nzones {
+                        let Some(entry) = col_entries.get(vz.zone_offset + z) else {
+                            all_zones_known = false;
+                            may_have_null = true;
+                            break;
+                        };
+                        if opts.nulls_first && sort_col_nullable && entry.null_count != Some(0) {
+                            may_have_null = true;
+                        }
+                        let bound_sc = if opts.descending {
+                            entry.max.as_ref()
+                        } else {
+                            entry.min.as_ref()
+                        };
+                        let Some(cand) = bound_sc.and_then(topk_bound_from_scalar) else {
+                            all_zones_known = false;
+                            continue;
+                        };
+                        extreme = Some(match extreme {
+                            None => cand,
+                            Some(cur) => {
+                                if cmp_topk_zone_bound(&cand, &cur, opts)
+                                    == std::cmp::Ordering::Less
+                                {
+                                    cand
+                                } else {
+                                    cur
                                 }
-                            });
-                        }
-                        if !all_zones_known {
-                            extreme = None;
-                        }
+                            }
+                        });
                     }
+                    if !all_zones_known {
+                        extreme = None;
+                    }
+                } else if opts.nulls_first && sort_col_nullable {
+                    may_have_null = true;
                 }
-                if opts.nulls_first && sort_col_nullable {
-                    let nc_req_owned = if cached_nc_req.is_some() {
+            } else {
+                let nzones = evidence.zone_bounds().len();
+                if nzones > 0 {
+                    let mask = ZoneMask {
+                        live: vec![true; nzones],
+                    };
+                    let unit_dtype_opt = (cached_bound_req.is_none()
+                        || (opts.nulls_first && sort_col_nullable && cached_nc_req.is_none()))
+                    .then(|| infer_plan_dtype(data).unwrap_or(DType::Null));
+                    let bound_req_owned = if cached_bound_req.is_some() {
                         None
                     } else {
-                        unit_dtype_opt.as_ref().and_then(|dt| {
-                            AggRequest::top_field(
-                                dt,
-                                sort_col,
-                                NullCount.bind(AggregateEmptyOptions),
-                            )
-                            .ok()
-                        })
+                        unit_dtype_opt
+                            .as_ref()
+                            .and_then(|dt| AggRequest::top_field(dt, sort_col, bound_fn.clone()).ok())
                     };
-                    if let Some(nc_req) = cached_nc_req.as_ref().or(nc_req_owned.as_ref()) {
-                        let mut fut = evidence.eval_aggregate(nc_req, &mask, &mut io_cx);
+                    if let Some(req) = cached_bound_req.as_ref().or(bound_req_owned.as_ref()) {
+                        let mut fut = evidence.eval_aggregate(req, &mask, &mut io_cx);
                         let first_poll = {
                             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                             fut.as_mut().poll(&mut cx)
                         };
-                        let cnts_res = match first_poll {
+                        let partials_res = match first_poll {
                             std::task::Poll::Ready(res) => res,
                             std::task::Poll::Pending => drive_with_pump(fut, pump).await,
                         };
-                        if let Ok(cnts) = cnts_res {
-                            for cs in &cnts {
-                                match cs {
-                                    Some(sc) => {
-                                        if scalar_to_u64_opt(sc) != Some(0) {
-                                            may_have_null = true;
+                        if let Ok(partials) = partials_res {
+                            let mut all_zones_known = partials.len() == nzones;
+                            for part_opt in partials {
+                                let Some(sc) = part_opt else {
+                                    all_zones_known = false;
+                                    break;
+                                };
+                                let Some(cand) = topk_bound_from_scalar(&sc) else {
+                                    all_zones_known = false;
+                                    break;
+                                };
+                                extreme = Some(match extreme {
+                                    None => cand,
+                                    Some(cur) => {
+                                        if cmp_topk_zone_bound(&cand, &cur, opts)
+                                            == std::cmp::Ordering::Less
+                                        {
+                                            cand
+                                        } else {
+                                            cur
                                         }
                                     }
-                                    None => may_have_null = true,
+                                });
+                            }
+                            if !all_zones_known {
+                                extreme = None;
+                            }
+                        }
+                    }
+                    if opts.nulls_first && sort_col_nullable {
+                        let nc_req_owned = if cached_nc_req.is_some() {
+                            None
+                        } else {
+                            unit_dtype_opt.as_ref().and_then(|dt| {
+                                AggRequest::top_field(
+                                    dt,
+                                    sort_col,
+                                    NullCount.bind(AggregateEmptyOptions),
+                                )
+                                .ok()
+                            })
+                        };
+                        if let Some(nc_req) = cached_nc_req.as_ref().or(nc_req_owned.as_ref()) {
+                            let mut fut = evidence.eval_aggregate(nc_req, &mask, &mut io_cx);
+                            let first_poll = {
+                                let mut cx =
+                                    std::task::Context::from_waker(std::task::Waker::noop());
+                                fut.as_mut().poll(&mut cx)
+                            };
+                            let cnts_res = match first_poll {
+                                std::task::Poll::Ready(res) => res,
+                                std::task::Poll::Pending => drive_with_pump(fut, pump).await,
+                            };
+                            if let Ok(cnts) = cnts_res {
+                                for cs in &cnts {
+                                    match cs {
+                                        Some(sc) => {
+                                            if scalar_to_u64_opt(sc) != Some(0) {
+                                                may_have_null = true;
+                                            }
+                                        }
+                                        None => may_have_null = true,
+                                    }
                                 }
+                            } else {
+                                may_have_null = true;
                             }
                         } else {
                             may_have_null = true;
                         }
-                    } else {
-                        may_have_null = true;
                     }
                 }
             }
@@ -1612,12 +1908,110 @@ pub(super) async fn reorder_plan_zones_for_topk(
     });
 
     let sorted_children: Vec<Arc<Plan>> = keyed.into_iter().map(|(_, _, _, u)| u).collect();
-    let total_rows: u64 = sorted_children.iter().map(|c| c.row_count()).sum();
     let dtype = infer_plan_dtype(&plan).unwrap_or(DType::Null);
+
+    // Group large sorted zone lists into a 2-level hierarchical super-zone tree (32 zones per
+    // super-zone) whose outer `VortexWindowZoneStats` holds the exact union `[min, max, null_count]`
+    // on `sort_col`. Once TopK tightens its dynamic threshold, dead tail super-zones prune 32 zones
+    // at once in O(1) instead of expanding every individual zone.
+    const SUPER_ZONE_FANOUT: usize = 32;
+    let final_children: Vec<Arc<Plan>> = if sorted_children.len() >= SUPER_ZONE_FANOUT * 2 {
+        let mut grouped = Vec::with_capacity(sorted_children.len().div_ceil(SUPER_ZONE_FANOUT));
+        let mut iter = sorted_children.into_iter();
+        loop {
+            let mut batch: Vec<Arc<Plan>> = Vec::with_capacity(SUPER_ZONE_FANOUT);
+            for _ in 0..SUPER_ZONE_FANOUT {
+                if let Some(u) = iter.next() {
+                    batch.push(u);
+                } else {
+                    break;
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            if batch.len() < 4 {
+                grouped.extend(batch);
+                continue;
+            }
+            let mut group_entries: Vec<VortexZoneStatEntry> = Vec::with_capacity(batch.len());
+            let mut struct_dtype_opt: Option<DType> = None;
+            let mut can_wrap = true;
+            for child in &batch {
+                let Plan::Indexed { evidence, .. } = child.as_ref() else {
+                    can_wrap = false;
+                    break;
+                };
+                let Some(vz) = evidence
+                    .as_any()
+                    .and_then(|a| a.downcast_ref::<VortexWindowZoneStats>())
+                else {
+                    can_wrap = false;
+                    break;
+                };
+                let nzones = vz.bounds.len();
+                let Some(col_entries) = vz.cols.get(&sort_col) else {
+                    can_wrap = false;
+                    break;
+                };
+                if nzones == 0 || vz.zone_offset + nzones > col_entries.len() {
+                    can_wrap = false;
+                    break;
+                }
+                let Some(merged_child) = union_vortex_zone_bounds(
+                    col_entries,
+                    vz.zone_offset,
+                    vz.zone_offset + nzones - 1,
+                ) else {
+                    can_wrap = false;
+                    break;
+                };
+                if struct_dtype_opt.is_none() {
+                    struct_dtype_opt = Some(vz.struct_dtype.clone());
+                }
+                group_entries.push(merged_child);
+            }
+            if can_wrap
+                && let Some(sdtype) = struct_dtype_opt
+                && let Some(super_entry) =
+                    union_vortex_zone_bounds(&group_entries, 0, group_entries.len() - 1)
+            {
+                let grp_rows: u64 = batch.iter().map(|c| c.row_count()).sum();
+                let mut cols_map: FxHashMap<FieldId, Arc<[VortexZoneStatEntry]>> =
+                    FxHashMap::with_capacity_and_hasher(1, Default::default());
+                cols_map.insert(sort_col, Arc::from([super_entry]));
+                let super_ev = VortexWindowZoneStats {
+                    bounds: ZoneBounds::Fixed {
+                        zone_len: grp_rows.max(1),
+                        row_count: grp_rows,
+                    },
+                    zone_offset: 0,
+                    struct_dtype: sdtype,
+                    cols: Arc::new(cols_map),
+                };
+                let inner_concat = Arc::new(Plan::Concat {
+                    row_count: grp_rows,
+                    dtype: dtype.clone(),
+                    children: batch,
+                });
+                grouped.push(Arc::new(Plan::Indexed {
+                    data: inner_concat,
+                    evidence: Arc::new(super_ev),
+                }));
+            } else {
+                grouped.extend(batch);
+            }
+        }
+        grouped
+    } else {
+        sorted_children
+    };
+
+    let total_rows: u64 = final_children.iter().map(|c| c.row_count()).sum();
     Arc::new(Plan::Concat {
         row_count: total_rows,
         dtype,
-        children: sorted_children,
+        children: final_children,
     })
 }
 
@@ -1719,6 +2113,7 @@ pub(super) fn union_vortex_zone_bounds(
         null_count: total_nc,
         has_nan: any_nan,
         zone_stats,
+        is_sorted_asc: false,
     })
 }
 
@@ -1810,4 +2205,246 @@ impl LazyNode for LazyVortexWindowNode {
             cx.lower(&shared.root)
         })
     }
+}
+
+/// Lazily lowers a single cached Vortex file into its per-zone `Plan` tree on demand when
+/// `TopKZoneOrderRule` (`zone_sort_order`) orders multi-file scans best-first. Combined with a
+/// file-level `Plan::Indexed(VortexWindowZoneStats)` wrapper on `sort_col`, dead tail files are
+/// pruned in O(1) without ever constructing their per-zone Vortex plan trees.
+#[derive(Debug)]
+struct VortexTopKLazyFileNode {
+    row_count: u64,
+    dtype: DType,
+    footer: Footer,
+    zone_segments: Arc<FxHashMap<u32, BufferHandle>>,
+    decoded_zone_bounds: Arc<parking_lot::RwLock<CachedVortexZoneBounds>>,
+    decoded_zone_stats: Arc<scandal_vortex::DecodedZoneStatsCache>,
+    object_id: ObjectId,
+    object_identity: ObjectIdentity,
+    session: VortexSession,
+    dyn_cols: Arc<[FieldId]>,
+    scan_query: Option<Arc<ScanQuery>>,
+    target_rows: Option<u64>,
+    allowed_ranges: Option<Vec<Range<u64>>>,
+    deleted_rows: Option<scandal::plan::RowSet>,
+    with_row_addr: bool,
+    file_idx: u32,
+    sort_col: FieldId,
+    sort_opts: SortOptions,
+}
+
+impl scandal::plan::LazyNode for VortexTopKLazyFileNode {
+    fn row_count(&self) -> u64 {
+        self.row_count
+    }
+
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn expand(
+        &self,
+        _masks: &[scandal::plan::FieldMask],
+        io: &mut IoCx<'_>,
+    ) -> futures::future::BoxFuture<'_, VortexResult<Arc<Plan>>> {
+        let scheduler = Arc::clone(io.scheduler());
+        Box::pin(async move {
+            let scope = scheduler.scope();
+            let mut owned_sess = scheduler.session(&scope);
+            let mut sub_io = IoCx::new(&scheduler, &mut owned_sess, Some(&scope));
+            let (addressed, _) = build_vortex_from_cached(
+                &self.footer,
+                &self.zone_segments,
+                Some(&self.decoded_zone_bounds),
+                Some(&self.decoded_zone_stats),
+                self.object_id,
+                self.object_identity.clone(),
+                &self.session,
+                &[],
+                &[],
+                false,
+                &self.dyn_cols,
+                self.scan_query.clone(),
+                self.target_rows,
+                false,
+                true,
+                1,
+                self.allowed_ranges.as_deref(),
+                self.deleted_rows.as_ref(),
+                self.with_row_addr.then_some(self.file_idx),
+                &mut sub_io,
+            )
+            .await?;
+            Ok(reorder_vortex_zones_sync(addressed, self.sort_col, self.sort_opts))
+        })
+    }
+}
+
+fn reorder_vortex_zones_sync(
+    plan: Arc<Plan>,
+    sort_col: FieldId,
+    opts: SortOptions,
+) -> Arc<Plan> {
+    fn collect_leaves(p: &Arc<Plan>, out: &mut Vec<Arc<Plan>>) {
+        match p.as_ref() {
+            Plan::Concat { children, .. } => {
+                for c in children {
+                    collect_leaves(c, out);
+                }
+            }
+            _ => out.push(Arc::clone(p)),
+        }
+    }
+    let mut units = Vec::new();
+    collect_leaves(&plan, &mut units);
+    if units.len() <= 1 {
+        return plan;
+    }
+    let mut keyed: Vec<(Option<TopKZoneBound>, bool, usize, Arc<Plan>)> =
+        Vec::with_capacity(units.len());
+    for (orig_idx, unit) in units.into_iter().enumerate() {
+        let mut extreme: Option<TopKZoneBound> = None;
+        let mut may_have_null = false;
+        if let Plan::Indexed { evidence, .. } = unit.as_ref()
+            && let Some(vz) = evidence
+                .as_any()
+                .and_then(|a| a.downcast_ref::<VortexWindowZoneStats>())
+        {
+            let nzones = vz.bounds.len();
+            if let Some(col_entries) = vz.cols.get(&sort_col) {
+                let mut all_known = nzones > 0;
+                for z in 0..nzones {
+                    let Some(entry) = col_entries.get(vz.zone_offset + z) else {
+                        all_known = false;
+                        may_have_null = true;
+                        break;
+                    };
+                    if opts.nulls_first && entry.null_count != Some(0) {
+                        may_have_null = true;
+                    }
+                    let sc = if opts.descending {
+                        entry.max.as_ref()
+                    } else {
+                        entry.min.as_ref()
+                    };
+                    let Some(cand) = sc.and_then(topk_bound_from_scalar) else {
+                        all_known = false;
+                        continue;
+                    };
+                    extreme = Some(match extreme {
+                        None => cand,
+                        Some(cur) => {
+                            if cmp_topk_zone_bound(&cand, &cur, opts) == std::cmp::Ordering::Less {
+                                cand
+                            } else {
+                                cur
+                            }
+                        }
+                    });
+                }
+                if !all_known {
+                    extreme = None;
+                }
+            } else if opts.nulls_first {
+                may_have_null = true;
+            }
+        }
+        keyed.push((extreme, may_have_null, orig_idx, unit));
+    }
+    keyed.sort_by(|a, b| {
+        if opts.nulls_first && a.1 != b.1 {
+            return if a.1 {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            };
+        }
+        match (&a.0, &b.0) {
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (None, None) => a.2.cmp(&b.2),
+            (Some(va), Some(vb)) => cmp_topk_zone_bound(va, vb, opts).then_with(|| a.2.cmp(&b.2)),
+        }
+    });
+    let sorted_children: Vec<Arc<Plan>> = keyed.into_iter().map(|(_, _, _, u)| u).collect();
+    let total_rows: u64 = sorted_children.iter().map(|c| c.row_count()).sum();
+    let dtype = infer_plan_dtype(&plan).unwrap_or(DType::Null);
+    Arc::new(Plan::Concat {
+        row_count: total_rows,
+        dtype,
+        children: sorted_children,
+    })
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(super) fn try_build_lazy_topk_vortex_file(
+    footer: &Footer,
+    zone_segments: &Arc<FxHashMap<u32, BufferHandle>>,
+    decoded_zone_bounds: &Arc<parking_lot::RwLock<CachedVortexZoneBounds>>,
+    decoded_zone_stats: &Arc<scandal_vortex::DecodedZoneStatsCache>,
+    object_id: ObjectId,
+    object_identity: ObjectIdentity,
+    session: &VortexSession,
+    dyn_cols: &[FieldId],
+    scan_query: Option<Arc<ScanQuery>>,
+    target_rows: Option<u64>,
+    allowed_ranges: Option<Vec<Range<u64>>>,
+    deleted_rows: Option<scandal::plan::RowSet>,
+    with_row_addr: bool,
+    file_idx: u32,
+    sort_col: FieldId,
+    sort_opts: SortOptions,
+) -> Option<Arc<Plan>> {
+    let row_count = footer.layout().row_count();
+    if row_count == 0 {
+        return None;
+    }
+    let cached_opt = decoded_zone_bounds.read().get(&sort_col).cloned()?;
+    let (_zl, entries) = cached_opt?;
+    if entries.is_empty() {
+        return None;
+    }
+    let file_entry = union_vortex_zone_bounds(&entries, 0, entries.len() - 1)?;
+    let base_dtype = footer.layout().dtype().clone();
+    let eff_dtype = if with_row_addr {
+        crate::rules::topk_probe::extend_dtype_with_row_address(&base_dtype)
+    } else {
+        base_dtype
+    };
+    let mut cols_map: FxHashMap<FieldId, Arc<[VortexZoneStatEntry]>> =
+        FxHashMap::with_capacity_and_hasher(1, Default::default());
+    cols_map.insert(sort_col, Arc::from([file_entry]));
+    let file_ev = VortexWindowZoneStats {
+        bounds: ZoneBounds::Fixed {
+            zone_len: row_count.max(1),
+            row_count,
+        },
+        zone_offset: 0,
+        struct_dtype: eff_dtype.clone(),
+        cols: Arc::new(cols_map),
+    };
+    let lazy_node = VortexTopKLazyFileNode {
+        row_count,
+        dtype: eff_dtype,
+        footer: footer.clone(),
+        zone_segments: Arc::clone(zone_segments),
+        decoded_zone_bounds: Arc::clone(decoded_zone_bounds),
+        decoded_zone_stats: Arc::clone(decoded_zone_stats),
+        object_id,
+        object_identity,
+        session: session.clone(),
+        dyn_cols: Arc::from(dyn_cols),
+        scan_query,
+        target_rows,
+        allowed_ranges,
+        deleted_rows,
+        with_row_addr,
+        file_idx,
+        sort_col,
+        sort_opts,
+    };
+    Some(Arc::new(Plan::Indexed {
+        data: Arc::new(Plan::Lazy(Arc::new(lazy_node))),
+        evidence: Arc::new(file_ev),
+    }))
 }

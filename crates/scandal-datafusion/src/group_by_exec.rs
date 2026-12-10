@@ -8,9 +8,10 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arrow_array::{
-    Array, ArrayRef as ArrowArrayRef, Int64Array, RecordBatch, RecordBatchOptions, UInt64Array,
+    Array, ArrayRef as ArrowArrayRef, Int64Array, RecordBatch, RecordBatchOptions, StringArray,
+    StringViewArray, UInt64Array,
 };
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
 use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result as DFResult, Statistics};
@@ -23,14 +24,20 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::{Stream, TryStreamExt};
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use scandal::compile::Blueprint;
 use scandal::host::PartitionStream;
 use scandal::plan::{Emit, FieldId};
 use scandal::scan::{OrderMode, Scan, ScanOptions};
 use tokio::sync::OnceCell;
+use vortex_array::VortexSessionExecute as _;
+use vortex_array::arrays::struct_::StructArrayExt as _;
+use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
 use vortex_array::dtype::DType;
+use vortex_array::validity::Validity;
 use vortex_arrow::ArrowSessionExt;
 use vortex_expr::Expression;
+use vortex_session::VortexSession;
 
 use crate::agg_exec::ScandalAggExpr;
 use crate::exec::{
@@ -51,8 +58,8 @@ use crate::provider::vortex_to_df_err;
 #[derive(Debug)]
 pub struct ScandalGroupByExec {
     source: Arc<ScandalExec>,
-    key_expr: Expression,
-    key_col: Option<FieldId>,
+    key_exprs: Vec<Expression>,
+    key_cols: Vec<FieldId>,
     key_referenced_cols: Arc<[FieldId]>,
     aggs: Vec<ScandalAggExpr>,
     output_schema: SchemaRef,
@@ -70,8 +77,8 @@ impl ScandalGroupByExec {
     #[must_use]
     pub fn new(
         source: Arc<ScandalExec>,
-        key_expr: Expression,
-        key_col: Option<FieldId>,
+        key_exprs: Vec<Expression>,
+        key_cols: Vec<FieldId>,
         key_referenced_cols: Arc<[FieldId]>,
         aggs: Vec<ScandalAggExpr>,
         output_schema: SchemaRef,
@@ -83,8 +90,8 @@ impl ScandalGroupByExec {
         let global_counters = Arc::new(GlobalScanCounters::new(&metrics));
         Self {
             source,
-            key_expr,
-            key_col,
+            key_exprs,
+            key_cols,
             key_referenced_cols,
             aggs,
             output_schema,
@@ -104,10 +111,10 @@ impl ScandalGroupByExec {
         &self.source
     }
 
-    /// Group-by key expression in `table_schema` coordinates.
+    /// Group-by key expressions in `table_schema` coordinates.
     #[must_use]
-    pub const fn key_expr(&self) -> &Expression {
-        &self.key_expr
+    pub fn key_exprs(&self) -> &[Expression] {
+        &self.key_exprs
     }
 
     /// Lowered partial aggregate expressions (empty for `DISTINCT`).
@@ -136,8 +143,8 @@ impl ScandalGroupByExec {
     fn fresh_clone(&self) -> Self {
         Self::new(
             Arc::clone(&self.source),
-            self.key_expr.clone(),
-            self.key_col,
+            self.key_exprs.clone(),
+            self.key_cols.clone(),
             Arc::clone(&self.key_referenced_cols),
             self.aggs.clone(),
             Arc::clone(&self.output_schema),
@@ -152,11 +159,15 @@ impl ScandalGroupByExec {
     ) -> DFResult<Arc<Blueprint>> {
         let bound_filter =
             PushedPredicate::bind_conjunction(preds, dtype).map_err(vortex_to_df_err)?;
-        let bound_key = self
-            .key_expr
-            .bind(dtype)
-            .and_then(|b| b.optimize_recursive())
-            .map_err(vortex_to_df_err)?;
+        let bound_keys: Vec<_> = self
+            .key_exprs
+            .iter()
+            .map(|k| {
+                k.bind(dtype)
+                    .and_then(|b| b.optimize_recursive())
+                    .map_err(vortex_to_df_err)
+            })
+            .collect::<DFResult<_>>()?;
         let mut requests = Vec::with_capacity(self.aggs.len() * 2);
         for agg in &self.aggs {
             agg.push_agg_requests(dtype, &mut requests)?;
@@ -164,7 +175,7 @@ impl ScandalGroupByExec {
         Ok(Arc::new(Blueprint::compile_emit_with_session(
             bound_filter,
             Emit::GroupBy {
-                keys: vec![bound_key],
+                keys: bound_keys,
                 aggs: requests,
             },
             self.source.vortex_session(),
@@ -188,14 +199,16 @@ impl ScandalGroupByExec {
                     | ScandalAggExpr::Sum { .. }
             )
         });
-        let key_is_fixed_width = self
-            .key_col
-            .and_then(|col| {
-                fallback_schema_dtype
-                    .as_struct_fields_opt()
-                    .and_then(|sf| sf.field_by_index(col.0))
-            })
-            .is_some_and(|dt| !matches!(dt, DType::Utf8(_) | DType::Binary(_)));
+        let key_is_fixed_width = self.key_cols.len() == 1
+            && self
+                .key_cols
+                .first()
+                .and_then(|col| {
+                    fallback_schema_dtype
+                        .as_struct_fields_opt()
+                        .and_then(|sf| sf.field_by_index(col.0))
+                })
+                .is_some_and(|dt| !matches!(dt, DType::Utf8(_) | DType::Binary(_)));
         let mut zone_cols = Vec::new();
         if key_is_fixed_width
             && all_aggs_zone_foldable
@@ -209,7 +222,7 @@ impl ScandalGroupByExec {
             zone_cols.dedup();
         }
 
-        let extra_dict_cols: Vec<FieldId> = self.key_col.into_iter().collect();
+        let extra_dict_cols: Vec<FieldId> = self.key_cols.clone();
 
         let (root_plan, blueprint, _open_cols, scheduler, pump, _cloud, _) = self
             .source
@@ -245,9 +258,9 @@ impl DisplayAs for ScandalGroupByExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "ScandalGroupByExec: format={:?}, key={}, aggs={}, partitions={}",
+            "ScandalGroupByExec: format={:?}, keys={}, aggs={}, partitions={}",
             self.source.format(),
-            self.key_expr,
+            self.key_exprs.len(),
             self.aggs.len(),
             self.output_partitions,
         )?;
@@ -348,8 +361,8 @@ impl ExecutionPlan for ScandalGroupByExec {
 
         let exec_clone = Self {
             source: Arc::clone(&self.source),
-            key_expr: self.key_expr.clone(),
-            key_col: self.key_col,
+            key_exprs: self.key_exprs.clone(),
+            key_cols: self.key_cols.clone(),
             key_referenced_cols: Arc::clone(&self.key_referenced_cols),
             aggs: self.aggs.clone(),
             output_schema: Arc::clone(&self.output_schema),
@@ -373,11 +386,22 @@ impl ExecutionPlan for ScandalGroupByExec {
             let maybe_scan = state.scan.lock().clone();
             let inner = maybe_scan.map(|scan| PartitionStream::new(scan, Arc::clone(&state.pump)));
             let done = inner.is_none();
+            let can_merge_count_star = exec_clone.key_exprs.len() == 1
+                && exec_clone.aggs.len() == 1
+                && matches!(exec_clone.aggs[0], ScandalAggExpr::CountStar)
+                && exec_clone.output_schema.fields().len() == 2
+                && matches!(
+                    exec_clone.output_schema.field(0).data_type(),
+                    DataType::Utf8 | DataType::Utf8View
+                );
             Ok::<ScandalGroupByPartitionStream, DataFusionError>(ScandalGroupByPartitionStream {
                 inner,
                 ticket,
+                num_keys: exec_clone.key_exprs.len(),
                 aggs: Arc::from(exec_clone.aggs),
                 output_schema: Arc::clone(&exec_clone.output_schema),
+                vortex_session: exec_clone.source.vortex_session().clone(),
+                local_utf8_counts: can_merge_count_star.then(FxHashMap::default),
                 baseline,
                 counters,
                 done,
@@ -394,11 +418,50 @@ impl ExecutionPlan for ScandalGroupByExec {
 struct ScandalGroupByPartitionStream {
     inner: Option<PartitionStream>,
     ticket: ExecStreamTicket,
+    num_keys: usize,
     aggs: Arc<[ScandalAggExpr]>,
     output_schema: SchemaRef,
+    vortex_session: VortexSession,
+    local_utf8_counts: Option<FxHashMap<Option<String>, u64>>,
     baseline: BaselineMetrics,
     counters: Arc<GlobalScanCounters>,
     done: bool,
+}
+
+fn flush_utf8_counts_batch(
+    map: FxHashMap<Option<String>, u64>,
+    output_schema: &SchemaRef,
+) -> DFResult<Option<RecordBatch>> {
+    if map.is_empty() {
+        return Ok(None);
+    }
+    let mut keys: Vec<Option<String>> = Vec::with_capacity(map.len());
+    let mut counts: Vec<u64> = Vec::with_capacity(map.len());
+    for (k, c) in map {
+        keys.push(k);
+        counts.push(c);
+    }
+    let key_arr: ArrowArrayRef = match output_schema.field(0).data_type() {
+        DataType::Utf8View => Arc::new(StringViewArray::from(keys)),
+        _ => Arc::new(StringArray::from(keys)),
+    };
+    let cnt_arr: ArrowArrayRef = match output_schema.field(1).data_type() {
+        DataType::UInt64 => Arc::new(UInt64Array::from(counts)),
+        _ => {
+            let vals: Vec<i64> = counts
+                .into_iter()
+                .map(|v| i64::try_from(v).unwrap_or(i64::MAX))
+                .collect();
+            Arc::new(Int64Array::from(vals))
+        }
+    };
+    let row_count = key_arr.len();
+    let batch = RecordBatch::try_new_with_options(
+        Arc::clone(output_schema),
+        vec![key_arr, cnt_arr],
+        &RecordBatchOptions::new().with_row_count(Some(row_count)),
+    )?;
+    Ok(Some(batch))
 }
 
 impl Stream for ScandalGroupByPartitionStream {
@@ -417,6 +480,151 @@ impl Stream for ScandalGroupByPartitionStream {
                 this.ticket.release(false);
                 return Poll::Ready(None);
             };
+            if this.local_utf8_counts.is_some() {
+                match inner.poll_next_vortex(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => {
+                        this.done = true;
+                        this.counters
+                            .sync_from(&inner.telemetry(), &inner.pump_metrics());
+                        this.inner = None;
+                        this.ticket.release(false);
+                        let map = this.local_utf8_counts.take().unwrap_or_default();
+                        match flush_utf8_counts_batch(map, &this.output_schema) {
+                            Ok(Some(rb)) => {
+                                this.baseline.output_rows().add(rb.num_rows());
+                                this.baseline.done();
+                                return Poll::Ready(Some(Ok(rb)));
+                            }
+                            Ok(None) => {
+                                this.baseline.done();
+                                return Poll::Ready(None);
+                            }
+                            Err(e) => return Poll::Ready(Some(Err(e))),
+                        }
+                    }
+                    Poll::Ready(Some(Err(err))) => {
+                        this.done = true;
+                        this.counters
+                            .sync_from(&inner.telemetry(), &inner.pump_metrics());
+                        this.inner = None;
+                        this.local_utf8_counts = None;
+                        this.ticket.release(true);
+                        return Poll::Ready(Some(Err(vortex_to_df_err(err))));
+                    }
+                    Poll::Ready(Some(Ok(arr))) => {
+                        if arr.is_empty() {
+                            continue;
+                        }
+                        let mut ctx = this.vortex_session.create_execution_ctx();
+                        let st = match arr.execute::<StructArray>(&mut ctx) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                this.done = true;
+                                this.local_utf8_counts = None;
+                                this.ticket.release(true);
+                                return Poll::Ready(Some(Err(vortex_to_df_err(e))));
+                            }
+                        };
+                        let n = st.len();
+                        if n == 0 {
+                            continue;
+                        }
+                        let vbv = match st
+                            .unmasked_field(0)
+                            .clone()
+                            .execute::<VarBinViewArray>(&mut ctx)
+                        {
+                            Ok(v) => v,
+                            Err(e) => {
+                                this.done = true;
+                                this.local_utf8_counts = None;
+                                this.ticket.release(true);
+                                return Poll::Ready(Some(Err(vortex_to_df_err(e))));
+                            }
+                        };
+                        let cnts = match st
+                            .unmasked_field(1)
+                            .clone()
+                            .execute::<PrimitiveArray>(&mut ctx)
+                        {
+                            Ok(c) => c,
+                            Err(e) => {
+                                this.done = true;
+                                this.local_utf8_counts = None;
+                                this.ticket.release(true);
+                                return Poll::Ready(Some(Err(vortex_to_df_err(e))));
+                            }
+                        };
+                        let rv = vbv.resolved_views();
+                        let val_bits = match vbv.validity() {
+                            Ok(Validity::NonNullable | Validity::AllValid) => None,
+                            Ok(Validity::AllInvalid) => Some(Vec::new()),
+                            Ok(Validity::Array(a)) => {
+                                match a.execute::<vortex_array::arrays::BoolArray>(&mut ctx) {
+                                    Ok(b) => {
+                                        let bb = b.into_bit_buffer();
+                                        Some((0..n).map(|i| bb.value(i)).collect::<Vec<bool>>())
+                                    }
+                                    Err(e) => {
+                                        this.done = true;
+                                        this.local_utf8_counts = None;
+                                        this.ticket.release(true);
+                                        return Poll::Ready(Some(Err(vortex_to_df_err(e))));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                this.done = true;
+                                this.local_utf8_counts = None;
+                                this.ticket.release(true);
+                                return Poll::Ready(Some(Err(vortex_to_df_err(e))));
+                            }
+                        };
+                        let cnt_slice = cnts.as_slice::<u64>();
+                        let map = this.local_utf8_counts.as_mut().unwrap();
+                        for i in 0..n {
+                            let is_valid = match &val_bits {
+                                None => true,
+                                Some(v) if v.is_empty() => false,
+                                Some(v) => v[i],
+                            };
+                            let c = cnt_slice[i];
+                            if is_valid {
+                                let s = std::str::from_utf8(rv.bytes(i)).unwrap_or("");
+                                let mut found = false;
+                                if map.len() <= 64 {
+                                    for (k, v) in map.iter_mut() {
+                                        if k.as_deref() == Some(s) {
+                                            *v += c;
+                                            found = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !found {
+                                    *map.entry(Some(s.to_owned())).or_insert(0) += c;
+                                }
+                            } else {
+                                *map.entry(None).or_insert(0) += c;
+                            }
+                        }
+                        if map.len() > 4096 {
+                            let spilled = this.local_utf8_counts.take().unwrap_or_default();
+                            match flush_utf8_counts_batch(spilled, &this.output_schema) {
+                                Ok(Some(rb)) => {
+                                    this.baseline.output_rows().add(rb.num_rows());
+                                    return Poll::Ready(Some(Ok(rb)));
+                                }
+                                Ok(None) => continue,
+                                Err(e) => return Poll::Ready(Some(Err(e))),
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
             match Pin::new(&mut *inner).poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
@@ -442,6 +650,7 @@ impl Stream for ScandalGroupByPartitionStream {
                     }
                     let converted = convert_raw_group_by_record_batch(
                         &raw_batch,
+                        this.num_keys,
                         &this.aggs,
                         &this.output_schema,
                     );
@@ -474,6 +683,7 @@ impl Drop for ScandalGroupByPartitionStream {
 
 fn convert_raw_group_by_record_batch(
     raw_batch: &RecordBatch,
+    num_keys: usize,
     aggs: &[ScandalAggExpr],
     output_schema: &SchemaRef,
 ) -> DFResult<RecordBatch> {
@@ -481,20 +691,23 @@ fn convert_raw_group_by_record_batch(
     if num_rows == 0 {
         return Ok(RecordBatch::new_empty(Arc::clone(output_schema)));
     }
-    if raw_batch.num_columns() == 0 {
-        return Err(DataFusionError::Internal(
-            "Emit::GroupBy produced 0-column RecordBatch".to_string(),
-        ));
+    if raw_batch.num_columns() < num_keys {
+        return Err(DataFusionError::Internal(format!(
+            "Emit::GroupBy produced {} columns, expected at least {num_keys} keys",
+            raw_batch.num_columns()
+        )));
     }
 
     let mut columns: Vec<ArrowArrayRef> = Vec::with_capacity(output_schema.fields().len());
-    columns.push(reconcile_column_array(
-        raw_batch.column(0),
-        output_schema.field(0),
-    )?);
+    for k_idx in 0..num_keys {
+        columns.push(reconcile_column_array(
+            raw_batch.column(k_idx),
+            output_schema.field(k_idx),
+        )?);
+    }
 
-    let mut raw_idx = 1usize;
-    let mut out_idx = 1usize;
+    let mut raw_idx = num_keys;
+    let mut out_idx = num_keys;
     for agg in aggs {
         match agg {
             ScandalAggExpr::CountStar

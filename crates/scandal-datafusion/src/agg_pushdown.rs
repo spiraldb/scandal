@@ -344,7 +344,9 @@ fn try_rewrite_grouped_aggregate(agg: &AggregateExec) -> DFResult<Option<Arc<dyn
     };
 
     let gby = agg.group_expr();
-    if gby.expr().len() != 1
+    let num_keys = gby.expr().len();
+    if num_keys == 0
+        || num_keys > 4
         || !gby.null_expr().is_empty()
         || gby.groups().len() > 1
         || gby
@@ -360,38 +362,57 @@ fn try_rewrite_grouped_aggregate(agg: &AggregateExec) -> DFResult<Option<Arc<dyn
     };
     let table_schema = scandal_exec.table_schema().as_ref();
 
-    let (key_input_expr, key_name) = &gby.expr()[0];
-    let Some(key_table_expr) =
-        inline_expr_to_table_schema(key_input_expr, proj_exprs.as_deref(), &scandal_exec)
-    else {
-        return Ok(None);
-    };
-    let Some(key_field) = agg.schema().fields().first().cloned() else {
-        return Ok(None);
-    };
-    // Special fast path: `GROUP BY date_trunc('minute'|'second'|'hour'|'day', ts_col)` + `COUNT(*)`!
-    if let Some(dt_plan) = try_rewrite_date_trunc_count(
-        agg,
-        wrap_in_final,
-        &key_table_expr,
-        key_name,
-        &key_field,
-        &scandal_exec,
-        proj_exprs.as_deref(),
-    )? {
-        return Ok(Some(dt_plan));
-    }
-    if !is_supported_group_key_type(key_field.data_type())
-        || key_table_expr.data_type(table_schema)? != *key_field.data_type()
-    {
-        return Ok(None);
-    }
     let converter = DefaultExpressionConverter::new(scandal_exec.vortex_session().clone());
-    let Some(key_vx_expr) = converter.try_convert(&key_table_expr, table_schema)? else {
-        return Ok(None);
-    };
-    let key_col = direct_table_col(&key_table_expr, table_schema);
-    let key_ref_cols = collect_table_cols(&key_table_expr, table_schema);
+    let mut key_vx_exprs = Vec::with_capacity(num_keys);
+    let mut key_cols = Vec::with_capacity(num_keys);
+    let mut key_ref_cols_vec: Vec<FieldId> = Vec::new();
+    let mut key_fields = Vec::with_capacity(num_keys);
+    let mut key_names = Vec::with_capacity(num_keys);
+
+    for (k_idx, (key_input_expr, key_name)) in gby.expr().iter().enumerate() {
+        let Some(key_table_expr) =
+            inline_expr_to_table_schema(key_input_expr, proj_exprs.as_deref(), &scandal_exec)
+        else {
+            return Ok(None);
+        };
+        let Some(key_field) = agg.schema().fields().get(k_idx).cloned() else {
+            return Ok(None);
+        };
+        if num_keys == 1 {
+            // Special fast path: `GROUP BY date_trunc('minute'|'second'|'hour'|'day', ts_col)` + `COUNT(*)`!
+            if let Some(dt_plan) = try_rewrite_date_trunc_count(
+                agg,
+                wrap_in_final,
+                &key_table_expr,
+                key_name,
+                &key_field,
+                &scandal_exec,
+                proj_exprs.as_deref(),
+            )? {
+                return Ok(Some(dt_plan));
+            }
+        }
+        if !is_supported_group_key_type(key_field.data_type())
+            || key_table_expr.data_type(table_schema)? != *key_field.data_type()
+        {
+            return Ok(None);
+        }
+        let Some(key_vx_expr) = converter.try_convert(&key_table_expr, table_schema)? else {
+            return Ok(None);
+        };
+        if let Some(col) = direct_table_col(&key_table_expr, table_schema) {
+            key_cols.push(col);
+        }
+        key_ref_cols_vec.extend_from_slice(&collect_table_cols(&key_table_expr, table_schema));
+        key_vx_exprs.push(key_vx_expr);
+        key_fields.push(key_field);
+        key_names.push(key_name.clone());
+    }
+    key_cols.sort_unstable();
+    key_cols.dedup();
+    key_ref_cols_vec.sort_unstable();
+    key_ref_cols_vec.dedup();
+    let key_ref_cols: Arc<[FieldId]> = Arc::from(key_ref_cols_vec);
 
     let Some(lowered_aggs) =
         try_lower_aggs_full(agg.aggr_expr(), true, &scandal_exec, proj_exprs.as_deref())?
@@ -400,8 +421,8 @@ fn try_rewrite_grouped_aggregate(agg: &AggregateExec) -> DFResult<Option<Arc<dyn
     };
 
     let partial_schema = if wrap_in_final {
-        let mut fields: Vec<FieldRef> = Vec::with_capacity(1 + lowered_aggs.len() * 2);
-        fields.push(key_field);
+        let mut fields: Vec<FieldRef> = Vec::with_capacity(num_keys + lowered_aggs.len() * 2);
+        fields.extend(key_fields);
         for aggr_expr in agg.aggr_expr() {
             fields.extend(aggr_expr.state_fields()?);
         }
@@ -413,13 +434,14 @@ fn try_rewrite_grouped_aggregate(agg: &AggregateExec) -> DFResult<Option<Arc<dyn
         agg.schema()
     };
 
-    let expected_cols = 1 + lowered_aggs
-        .iter()
-        .map(|s| match s {
-            ScandalAggExpr::AvgPartial { .. } => 2usize,
-            _ => 1usize,
-        })
-        .sum::<usize>();
+    let expected_cols = num_keys
+        + lowered_aggs
+            .iter()
+            .map(|s| match s {
+                ScandalAggExpr::AvgPartial { .. } => 2usize,
+                _ => 1usize,
+            })
+            .sum::<usize>();
     if partial_schema.fields().len() != expected_cols {
         return Ok(None);
     }
@@ -432,8 +454,8 @@ fn try_rewrite_grouped_aggregate(agg: &AggregateExec) -> DFResult<Option<Arc<dyn
 
     let group_by_exec: Arc<dyn ExecutionPlan> = Arc::new(ScandalGroupByExec::new(
         scandal_exec,
-        key_vx_expr,
-        key_col,
+        key_vx_exprs,
+        key_cols,
         key_ref_cols,
         lowered_aggs,
         partial_schema,
@@ -441,10 +463,18 @@ fn try_rewrite_grouped_aggregate(agg: &AggregateExec) -> DFResult<Option<Arc<dyn
     ));
 
     if wrap_in_final {
-        let final_gby = PhysicalGroupBy::new_single(vec![(
-            Arc::new(Column::new(key_name, 0)) as PhysicalExprRef,
-            key_name.clone(),
-        )]);
+        let final_gby = PhysicalGroupBy::new_single(
+            key_names
+                .iter()
+                .enumerate()
+                .map(|(idx, name)| {
+                    (
+                        Arc::new(Column::new(name, idx)) as PhysicalExprRef,
+                        name.clone(),
+                    )
+                })
+                .collect(),
+        );
         let final_agg = AggregateExec::try_new(
             AggregateMode::Final,
             final_gby,

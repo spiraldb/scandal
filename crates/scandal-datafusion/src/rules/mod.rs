@@ -17,6 +17,7 @@
 pub mod runtime_bloom;
 pub mod sort_elim;
 pub mod topk_probe;
+pub mod wave_topk;
 
 use std::sync::Arc;
 
@@ -32,6 +33,7 @@ pub use topk_probe::{
     DEFAULT_TOPK_PROBE_MAX_FETCH, DEFAULT_TOPK_PROBE_MIN_PAYLOAD_COLS, ScandalProbeHydrateExec,
     ScandalProbeHydrateTelemetry, TopKLateMaterializeProbeRule,
 };
+pub use wave_topk::{ScandalWaveTopKExec, WAVE_TOPK_MAX_FETCH, WaveTopKRule};
 
 /// Returns the new DataFusion physical optimizer rules in canonical execution order:
 /// 1. [`ZonemapSortEliminationRule`] (includes reverse-scan `OrderMode::Reverse` elimination first
@@ -45,6 +47,7 @@ pub use topk_probe::{
 #[must_use]
 pub fn scandal_new_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     vec![
+        Arc::new(WaveTopKRule::new()),
         Arc::new(ZonemapSortEliminationRule::new()),
         Arc::new(ReverseScanRule::new()),
         Arc::new(TopKLateMaterializeProbeRule::new()),
@@ -79,6 +82,7 @@ pub fn register_scandal_new_rules(mut builder: SessionStateBuilder) -> SessionSt
         .unwrap_or(base.rules.len());
 
     let pre_sort_rules: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> = vec![
+        Arc::new(WaveTopKRule::new()),
         Arc::new(ZonemapSortEliminationRule::new()),
         Arc::new(ReverseScanRule::new()),
         Arc::new(TopKLateMaterializeProbeRule::new()),

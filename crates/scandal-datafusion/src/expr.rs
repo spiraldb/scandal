@@ -1157,25 +1157,74 @@ fn extract_simple_col_cmp(
     None
 }
 
+fn split_physical_disjunction<'a>(expr: &'a Arc<dyn PhysicalExpr>) -> Vec<&'a Arc<dyn PhysicalExpr>> {
+    let mut out = Vec::new();
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        if let Some(bin) = expr_any(cur).downcast_ref::<PhysicalBinaryExpr>()
+            && *bin.op() == Operator::Or
+        {
+            stack.push(bin.right());
+            stack.push(bin.left());
+        } else {
+            out.push(cur);
+        }
+    }
+    out
+}
+
 fn extract_topk_lex_prefix_bound(
-    or_bin: &PhysicalBinaryExpr,
+    expr: &Arc<dyn PhysicalExpr>,
     projection: &[usize],
     table_schema: &Schema,
-) -> Option<(FieldId, usize, Operator, ScalarValue)> {
-    let (col, proj_idx, strict_op, sv) =
-        extract_simple_col_cmp(or_bin.left(), projection, table_schema)?;
-    let relaxed_op = match strict_op {
-        Operator::Gt | Operator::GtEq => Operator::GtEq,
-        Operator::Lt | Operator::LtEq => Operator::LtEq,
-        _ => return None,
-    };
-    let right_conjuncts = split_physical_conjunction(or_bin.right());
-    let has_matching_eq = right_conjuncts.iter().any(|c| {
-        extract_simple_col_cmp(c, projection, table_schema).is_some_and(|(r_col, _, r_op, r_sv)| {
-            r_col == col && r_op == Operator::Eq && r_sv == sv
-        })
-    });
-    has_matching_eq.then_some((col, proj_idx, relaxed_op, sv))
+) -> Option<(FieldId, usize, Operator, ScalarValue, bool)> {
+    let disjuncts = split_physical_disjunction(expr);
+    if disjuncts.len() < 2 {
+        return None;
+    }
+    let mut bound: Option<(FieldId, usize, Operator, ScalarValue)> = None;
+    for d in &disjuncts {
+        if let Some((col, proj_idx, op, sv)) = extract_simple_col_cmp(d, projection, table_schema) {
+            let relaxed_op = match op {
+                Operator::Gt | Operator::GtEq => Operator::GtEq,
+                Operator::Lt | Operator::LtEq => Operator::LtEq,
+                _ => continue,
+            };
+            bound = Some((col, proj_idx, relaxed_op, sv));
+            break;
+        }
+    }
+    let (col, proj_idx, relaxed_op, sv) = bound?;
+    let mut allows_null = false;
+    let mut matched_eq = false;
+    for d in &disjuncts {
+        if let Some(is_null_expr) = expr_any(d).downcast_ref::<IsNullExpr>()
+            && extract_physical_col(is_null_expr.arg(), projection, table_schema)
+                .is_some_and(|(nc, _)| nc == col)
+        {
+            allows_null = true;
+            continue;
+        }
+        if let Some((dc, _, dop, dsv)) = extract_simple_col_cmp(d, projection, table_schema)
+            && dc == col
+            && dsv == sv
+            && matches!(dop, Operator::Gt | Operator::GtEq | Operator::Lt | Operator::LtEq)
+        {
+            continue;
+        }
+        let conj_parts = split_physical_conjunction(d);
+        let has_eq = conj_parts.iter().any(|c| {
+            extract_simple_col_cmp(c, projection, table_schema).is_some_and(|(rc, _, rop, rsv)| {
+                rc == col && rop == Operator::Eq && rsv == sv
+            })
+        });
+        if has_eq {
+            matched_eq = true;
+        } else {
+            return None;
+        }
+    }
+    (matched_eq || allows_null).then_some((col, proj_idx, relaxed_op, sv, allows_null))
 }
 
 #[derive(Clone)]
@@ -1334,13 +1383,17 @@ struct ScandalDynamicFilterSource {
     expression: Arc<dyn PhysicalExpr>,
     projection: Arc<[usize]>,
     table_schema: SchemaRef,
-    /// Precomputed compact schema of ONLY the `cols.len()` referenced columns (nullable).
+    /// Schema of the `0..cols.len()` remapped columns passed to opaque DF evaluation.
     opaque_eval_schema: SchemaRef,
     /// Table [`FieldId`]s passed as inputs (`input_0`, `input_1`, ...).
     cols: Arc<[FieldId]>,
     /// Projected schema index corresponding to each entry in `cols`.
     input_proj_indices: Arc<[usize]>,
     session: VortexSession,
+    /// When a companion 1-column `PrefixGuard` is also pushed for the same TopK filter, throttle
+    /// full multi-column proof recompilation so tie-breaker bumps do not thrash `Optimizer::optimize`.
+    has_companion_prefix: bool,
+    cached: parking_lot::RwLock<(u64, Vec<(DType, BoundExpression)>)>,
 }
 
 impl fmt::Debug for ScandalDynamicFilterSource {
@@ -1357,17 +1410,42 @@ impl fmt::Display for ScandalDynamicFilterSource {
 
 impl DynamicExpressionSource for ScandalDynamicFilterSource {
     fn generation(&self) -> u64 {
-        snapshot_generation(&self.expression)
+        let raw = snapshot_generation(&self.expression);
+        if !self.has_companion_prefix || raw <= 1 {
+            raw
+        } else {
+            1 + (raw / 64)
+        }
     }
 
     fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
+        let cur_gen = self.generation();
+        {
+            let guard = self.cached.read();
+            if guard.0 == cur_gen
+                && let Some((_, expr)) = guard.1.iter().find(|(dt, _)| dt == scope)
+            {
+                return Ok(expr.clone());
+            }
+        }
+        let store_cache = |bound: BoundExpression| -> VortexResult<BoundExpression> {
+            let mut guard = self.cached.write();
+            if guard.0 != cur_gen {
+                guard.0 = cur_gen;
+                guard.1.clear();
+            }
+            if !guard.1.iter().any(|(dt, _)| dt == scope) {
+                guard.1.push((scope.clone(), bound.clone()));
+            }
+            Ok(bound)
+        };
         let Ok(snapshot) = snapshot_physical_expr(Arc::clone(&self.expression)) else {
-            return lit(true).bind(scope);
+            return store_cache(lit(true).bind(scope)?);
         };
         if let Some(l) = expr_any(&snapshot).downcast_ref::<PhysicalLiteral>()
             && matches!(l.value(), ScalarValue::Boolean(Some(false) | None))
         {
-            return lit(false).bind(scope);
+            return store_cache(lit(false).bind(scope)?);
         }
 
         let mut scope_override_schema: Option<Schema> = None;
@@ -1407,7 +1485,9 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
             if let Some(l) = expr_any(conj).downcast_ref::<PhysicalLiteral>() {
                 match l.value() {
                     ScalarValue::Boolean(Some(true)) => continue,
-                    ScalarValue::Boolean(Some(false) | None) => return lit(false).bind(scope),
+                    ScalarValue::Boolean(Some(false) | None) => {
+                        return store_cache(lit(false).bind(scope)?);
+                    }
                     _ => {}
                 }
             }
@@ -1418,20 +1498,30 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
                 }
                 TranslatedFilter::Unsupported => {}
             }
-            if let Some(or_bin) = expr_any(conj).downcast_ref::<PhysicalBinaryExpr>()
-                && *or_bin.op() == Operator::Or
-                && let Some((col, proj_idx, relaxed_op, sv)) = extract_topk_lex_prefix_bound(
-                    or_bin,
+            if let Some((col, proj_idx, relaxed_op, sv, allows_null)) =
+                extract_topk_lex_prefix_bound(
+                    conj,
                     &self.projection,
                     self.table_schema.as_ref(),
                 )
             {
                 let col_name = self.table_schema.field(col.0).name();
-                let synthetic: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
-                    Arc::new(PhysicalColumn::new(col_name, proj_idx)),
+                let col_expr: Arc<dyn PhysicalExpr> =
+                    Arc::new(PhysicalColumn::new(col_name, proj_idx));
+                let cmp_expr: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+                    Arc::clone(&col_expr),
                     relaxed_op,
                     Arc::new(PhysicalLiteral::new(sv)),
                 ));
+                let synthetic: Arc<dyn PhysicalExpr> = if allows_null {
+                    Arc::new(PhysicalBinaryExpr::new(
+                        Arc::new(IsNullExpr::new(col_expr)),
+                        Operator::Or,
+                        cmp_expr,
+                    ))
+                } else {
+                    cmp_expr
+                };
                 if let TranslatedFilter::Exact(pred) | TranslatedFilter::Inexact(pred) =
                     translate_physical_expr(
                         &synthetic,
@@ -1445,8 +1535,6 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
                 }
             }
 
-            // Opaque runtime filter conjunct (e.g. DataFusion `HashTableLookupExpr`): evaluate
-            // directly against the remapped `0..k` input columns inside the scan filter loop!
             if !self.input_proj_indices.is_empty()
                 && let Some(opts) = build_opaque_filter_opts(
                     conj,
@@ -1474,7 +1562,8 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
             }
             combined
         };
-        find_between(expr.bind(scope)?)
+        let bound = find_between(expr.bind(scope)?)?;
+        store_cache(bound)
     }
 }
 
@@ -1482,12 +1571,31 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
 /// [`PushedPredicate`] supporting live zone pruning (TopK / HashJoin bounds) and row-level
 /// evaluation (including opaque `HashTableLookupExpr` runtime probes).
 #[must_use]
-pub(crate) fn convert_dynamic_filter_to_vortex(
+pub(crate) fn convert_dynamic_filter_to_vortex_with_prefix_flag(
     dyn_expr: &Arc<dyn PhysicalExpr>,
     projection: &[usize],
     table_schema: &SchemaRef,
     projected_schema: &SchemaRef,
     session: &VortexSession,
+    has_companion_prefix: bool,
+) -> Option<PushedPredicate> {
+    convert_dynamic_filter_to_vortex_inner(
+        dyn_expr,
+        projection,
+        table_schema,
+        projected_schema,
+        session,
+        has_companion_prefix,
+    )
+}
+
+fn convert_dynamic_filter_to_vortex_inner(
+    dyn_expr: &Arc<dyn PhysicalExpr>,
+    projection: &[usize],
+    table_schema: &SchemaRef,
+    projected_schema: &SchemaRef,
+    session: &VortexSession,
+    has_companion_prefix: bool,
 ) -> Option<PushedPredicate> {
     let cols = extract_dynamic_field_ids(
         std::slice::from_ref(dyn_expr),
@@ -1518,9 +1626,235 @@ pub(crate) fn convert_dynamic_filter_to_vortex(
         cols: Arc::from(cols.as_slice()),
         input_proj_indices: Arc::from(input_proj_indices.as_slice()),
         session: session.clone(),
+        has_companion_prefix,
+        cached: parking_lot::RwLock::new((u64::MAX, Vec::new())),
     };
     let vx_expr = dynamic_expression(Arc::new(source), inputs);
     Some(PushedPredicate::new(vx_expr, cols))
+}
+
+#[derive(PartialEq, Eq)]
+enum PrefixBoundSig {
+    True,
+    False,
+    Bounds(Vec<(Operator, ScalarValue, bool)>),
+}
+
+struct PrefixFilterState {
+    last_raw_gen: u64,
+    effective_gen: u64,
+    sig: PrefixBoundSig,
+    cached_expr: Expression,
+    bound_cache: Vec<(DType, BoundExpression)>,
+}
+
+struct ScandalDynamicPrefixFilterSource {
+    expression: Arc<dyn PhysicalExpr>,
+    projection: Arc<[usize]>,
+    table_schema: SchemaRef,
+    lead_col: FieldId,
+    session: VortexSession,
+    state: parking_lot::RwLock<PrefixFilterState>,
+}
+
+impl fmt::Debug for ScandalDynamicPrefixFilterSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PrefixGuard({} -> {})",
+            self.table_schema.field(self.lead_col.0).name(),
+            self.expression
+        )
+    }
+}
+
+impl fmt::Display for ScandalDynamicPrefixFilterSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+impl ScandalDynamicPrefixFilterSource {
+    fn refresh_if_needed(&self) -> u64 {
+        let raw_gen = snapshot_generation(&self.expression);
+        {
+            let guard = self.state.read();
+            if guard.last_raw_gen == raw_gen {
+                return guard.effective_gen;
+            }
+        }
+        let mut guard = self.state.write();
+        if guard.last_raw_gen == raw_gen {
+            return guard.effective_gen;
+        }
+        guard.last_raw_gen = raw_gen;
+
+        let Ok(snapshot) = snapshot_physical_expr(Arc::clone(&self.expression)) else {
+            if guard.sig != PrefixBoundSig::True {
+                guard.sig = PrefixBoundSig::True;
+                guard.cached_expr = lit(true);
+                guard.effective_gen = guard.effective_gen.wrapping_add(1);
+                guard.bound_cache.clear();
+            }
+            return guard.effective_gen;
+        };
+        if let Some(l) = expr_any(&snapshot).downcast_ref::<PhysicalLiteral>()
+            && matches!(l.value(), ScalarValue::Boolean(Some(false) | None))
+        {
+            if guard.sig != PrefixBoundSig::False {
+                guard.sig = PrefixBoundSig::False;
+                guard.cached_expr = lit(false);
+                guard.effective_gen = guard.effective_gen.wrapping_add(1);
+                guard.bound_cache.clear();
+            }
+            return guard.effective_gen;
+        }
+        let mut sig_bounds: Vec<(Operator, ScalarValue, bool)> = Vec::new();
+        let mut parts: Vec<Expression> = Vec::new();
+        for conj in split_physical_conjunction(&snapshot) {
+            if contains_dynamic_filter(conj) {
+                continue;
+            }
+            if let Some(l) = expr_any(conj).downcast_ref::<PhysicalLiteral>() {
+                match l.value() {
+                    ScalarValue::Boolean(Some(true)) => continue,
+                    ScalarValue::Boolean(Some(false) | None) => {
+                        if guard.sig != PrefixBoundSig::False {
+                            guard.sig = PrefixBoundSig::False;
+                            guard.cached_expr = lit(false);
+                            guard.effective_gen = guard.effective_gen.wrapping_add(1);
+                            guard.bound_cache.clear();
+                        }
+                        return guard.effective_gen;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((col, proj_idx, relaxed_op, sv, allows_null)) =
+                extract_topk_lex_prefix_bound(conj, &self.projection, self.table_schema.as_ref())
+                && col == self.lead_col
+            {
+                sig_bounds.push((relaxed_op, sv.clone(), allows_null));
+                let col_name = self.table_schema.field(col.0).name();
+                let col_expr: Arc<dyn PhysicalExpr> =
+                    Arc::new(PhysicalColumn::new(col_name, proj_idx));
+                let cmp_expr: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+                    Arc::clone(&col_expr),
+                    relaxed_op,
+                    Arc::new(PhysicalLiteral::new(sv)),
+                ));
+                let synthetic: Arc<dyn PhysicalExpr> = if allows_null {
+                    Arc::new(PhysicalBinaryExpr::new(
+                        Arc::new(IsNullExpr::new(col_expr)),
+                        Operator::Or,
+                        cmp_expr,
+                    ))
+                } else {
+                    cmp_expr
+                };
+                if let TranslatedFilter::Exact(pred) | TranslatedFilter::Inexact(pred) =
+                    translate_physical_expr(
+                        &synthetic,
+                        &self.projection,
+                        self.table_schema.as_ref(),
+                        &self.session,
+                    )
+                {
+                    parts.push(pred.expr().clone());
+                }
+            }
+        }
+        let new_sig = if parts.is_empty() {
+            PrefixBoundSig::True
+        } else {
+            PrefixBoundSig::Bounds(sig_bounds)
+        };
+        if guard.sig == new_sig {
+            return guard.effective_gen;
+        }
+        let expr = if parts.is_empty() {
+            lit(true)
+        } else {
+            let combined = and_collect(parts).unwrap_or_else(|| lit(true));
+            let col_expr =
+                get_item(self.table_schema.field(self.lead_col.0).name().as_str(), root());
+            let input_expr = get_item(input_field_name(0), root());
+            replace_expr(combined, &col_expr, input_expr)
+        };
+        guard.sig = new_sig;
+        guard.cached_expr = expr;
+        guard.effective_gen = guard.effective_gen.wrapping_add(1);
+        guard.bound_cache.clear();
+        guard.effective_gen
+    }
+}
+
+impl DynamicExpressionSource for ScandalDynamicPrefixFilterSource {
+    fn generation(&self) -> u64 {
+        self.refresh_if_needed()
+    }
+
+    fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
+        let _ = self.refresh_if_needed();
+        {
+            let guard = self.state.read();
+            if let Some((_, bound)) = guard.bound_cache.iter().find(|(dt, _)| dt == scope) {
+                return Ok(bound.clone());
+            }
+        }
+        let expr = self.state.read().cached_expr.clone();
+        let bound = find_between(expr.bind(scope)?)?;
+        let mut guard = self.state.write();
+        if !guard.bound_cache.iter().any(|(dt, _)| dt == scope) {
+            guard.bound_cache.push((scope.clone(), bound.clone()));
+        }
+        Ok(bound)
+    }
+}
+
+/// Emits a 1-column implied leading-key dynamic guard (`lead_col >= X` or `lead_col IS NULL OR ...`)
+/// for multi-column TopK dynamic filters so `Scandal` can prune chunks and skip expensive string
+/// tie-breaker/text-search columns using ONLY the leading sort column.
+#[must_use]
+pub(crate) fn convert_dynamic_filter_prefix_to_vortex(
+    dyn_expr: &Arc<dyn PhysicalExpr>,
+    projection: &[usize],
+    table_schema: &SchemaRef,
+    session: &VortexSession,
+) -> Option<PushedPredicate> {
+    let cols = extract_dynamic_field_ids(
+        std::slice::from_ref(dyn_expr),
+        projection,
+        table_schema.as_ref(),
+    );
+    if cols.len() <= 1 {
+        return None;
+    }
+    let mut lead_col: Option<FieldId> = None;
+    for child in dyn_expr.children() {
+        if let Some((c, _)) = extract_physical_col(child, projection, table_schema.as_ref()) {
+            lead_col = Some(c);
+            break;
+        }
+    }
+    let lead_col = lead_col?;
+    let input = get_item(table_schema.field(lead_col.0).name().as_str(), root());
+    let source = ScandalDynamicPrefixFilterSource {
+        expression: Arc::clone(dyn_expr),
+        projection: Arc::from(projection),
+        table_schema: Arc::clone(table_schema),
+        lead_col,
+        session: session.clone(),
+        state: parking_lot::RwLock::new(PrefixFilterState {
+            last_raw_gen: u64::MAX,
+            effective_gen: 0,
+            sig: PrefixBoundSig::True,
+            cached_expr: lit(true),
+            bound_cache: Vec::new(),
+        }),
+    };
+    let vx_expr = dynamic_expression(Arc::new(source), vec![input]);
+    Some(PushedPredicate::new(vx_expr, vec![lead_col]))
 }
 
 #[cfg(test)]

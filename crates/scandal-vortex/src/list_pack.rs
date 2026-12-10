@@ -2,6 +2,7 @@
 //! `ListView` (`vortex.listview`) layouts into `scandal::Plan`.
 
 use std::future::poll_fn;
+use vortex_array::arrays::bool::BoolArrayExt;
 use std::ops::Range;
 use std::sync::Arc;
 use std::task::Poll;
@@ -1305,6 +1306,60 @@ pub(crate) fn decode_subplan_sync(
             else {
                 return Ok(None);
             };
+            let clipped_len = usize::try_from(clipped.len()).unwrap_or(0);
+            if clipped_len <= 64 && values.row_count() > (clipped_len as u64).saturating_mul(4) {
+                let mut exec_ctx = session.create_execution_ctx();
+                let prim = codes_arr.clone().execute::<vortex_array::arrays::PrimitiveArray>(&mut exec_ctx)?;
+                let valid_mask = prim.as_ref().validity()?.execute_mask(prim.len(), &mut exec_ctx)?;
+                let mut unique_codes: Vec<u64> = Vec::with_capacity(clipped_len);
+                let mut row_codes: Vec<Option<u64>> = Vec::with_capacity(clipped_len);
+                vortex_array::match_each_integer_ptype!(prim.ptype(), |T| {
+                    let sl = prim.as_slice::<T>();
+                    for (i, &raw) in sl.iter().enumerate().take(clipped_len) {
+                        if valid_mask.value(i) {
+                            #[expect(clippy::unnecessary_cast)]
+                            let c = raw as u64;
+                            row_codes.push(Some(c));
+                            unique_codes.push(c);
+                        } else {
+                            row_codes.push(None);
+                        }
+                    }
+                });
+                unique_codes.sort_unstable();
+                unique_codes.dedup();
+                if unique_codes.is_empty() {
+                    let null_scalar = vortex_array::scalar::Scalar::null(projected_dt.clone());
+                    return Ok(Some(
+                        vortex_array::arrays::ConstantArray::new(null_scalar, clipped_len)
+                            .into_array(),
+                    ));
+                }
+                let val_rows = RowSet::from_sorted_unique_indices(unique_codes.clone());
+                let Some(compact_vals) =
+                    decode_subplan_sync(values, &val_rows, masks, session, preloaded)?
+                else {
+                    return Ok(None);
+                };
+                let mut new_codes: Vec<u32> = Vec::with_capacity(clipped_len);
+                for rc in &row_codes {
+                    match rc {
+                        Some(c) => {
+                            let pos = unique_codes.binary_search(c).unwrap_or(0);
+                            new_codes.push(u32::try_from(pos).unwrap_or(0));
+                        }
+                        None => new_codes.push(0),
+                    }
+                }
+                let new_codes_arr = vortex_array::arrays::PrimitiveArray::new(
+                    vortex_buffer::Buffer::from(new_codes),
+                    prim.validity()?.clone(),
+                )
+                .into_array();
+                return Ok(Some(
+                    DictArray::try_new(new_codes_arr, compact_vals)?.into_array(),
+                ));
+            }
             let all_vals = RowSet::from_range(0..values.row_count());
             let Some(vals_arr) =
                 decode_subplan_sync(values, &all_vals, masks, session, preloaded)?
@@ -1353,6 +1408,37 @@ pub(crate) fn decode_subplan_sync(
             let DType::Struct(proj_sf, struct_nullability) = &projected_dt else {
                 vortex_bail!("Plan::Struct projected to non-struct dtype {projected_dt}");
             };
+            let out_len = usize::try_from(clipped.len())
+                .map_err(|e| vortex_err!("Struct row count overflow: {e}"))?;
+            let validity = match (struct_nullability, fields.validity()?) {
+                (Nullability::NonNullable, _) => Validity::NonNullable,
+                (Nullability::Nullable, None) => Validity::AllValid,
+                (Nullability::Nullable, Some(v_plan)) => {
+                    let all_masks = [FieldMask::All];
+                    let Some(v_arr) =
+                        decode_subplan_sync(&v_plan, &clipped, &all_masks, session, preloaded)?
+                    else {
+                        return Ok(None);
+                    };
+                    if out_len <= 64 {
+                        let mut exec_ctx = session.create_execution_ctx();
+                        let v_mask = v_arr
+                            .clone()
+                            .execute::<vortex_array::arrays::BoolArray>(&mut exec_ctx)?
+                            .to_mask_fill_null_false(&mut exec_ctx)?;
+                        if v_mask.all_false() {
+                            return Ok(Some(
+                                vortex_array::arrays::ConstantArray::new(
+                                    vortex_array::scalar::Scalar::null(projected_dt.clone()),
+                                    out_len,
+                                )
+                                .into_array(),
+                            ));
+                        }
+                    }
+                    Validity::Array(v_arr)
+                }
+            };
             let orig_sf = fields
                 .dtype()
                 .as_struct_fields_opt()
@@ -1386,21 +1472,6 @@ pub(crate) fn decode_subplan_sync(
                 names.push(fname);
                 cols.push(col_arr);
             }
-            let out_len = usize::try_from(clipped.len())
-                .map_err(|e| vortex_err!("Struct row count overflow: {e}"))?;
-            let validity = match (struct_nullability, fields.validity()?) {
-                (Nullability::NonNullable, _) => Validity::NonNullable,
-                (Nullability::Nullable, None) => Validity::AllValid,
-                (Nullability::Nullable, Some(v_plan)) => {
-                    let all_masks = [FieldMask::All];
-                    let Some(v_arr) =
-                        decode_subplan_sync(&v_plan, &clipped, &all_masks, session, preloaded)?
-                    else {
-                        return Ok(None);
-                    };
-                    Validity::Array(v_arr)
-                }
-            };
             Ok(Some(
                 StructArray::try_new(names.into_iter().collect(), cols, out_len, validity)?
                     .into_array(),

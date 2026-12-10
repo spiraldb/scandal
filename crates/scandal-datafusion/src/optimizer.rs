@@ -428,7 +428,7 @@ impl PhysicalOptimizerRule for SortedProbeJoinRule {
                 scandal_exec.format(),
                 ScandalFormat::Vortex | ScandalFormat::Parquet
             ) || scandal_exec.has_deletes()
-                || scandal_exec.has_file_row_ranges()
+                || scandal_exec.has_file_row_ranges() || scandal_exec.exact_row_index().is_some()
                 || scandal_exec.is_lazy_files()
                 || !scandal_exec.pushed_predicates().is_empty()
                 || scandal_exec.limit().is_some()

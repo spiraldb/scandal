@@ -536,6 +536,49 @@ async fn hydrate_deferred_columns_via_random_probe(
         probe_source.table_schema().metadata().clone(),
     ));
 
+    // Subset storage + metadata strictly to the distinct file_ids touched by `addrs`.
+    let mut touched_orig_files: Vec<usize> = addrs.iter().map(|a| a.file_idx as usize).collect();
+    touched_orig_files.sort_unstable();
+    touched_orig_files.dedup();
+    let mut orig_to_compact: FxHashMap<usize, u32> = FxHashMap::default();
+    for (compact_idx, &orig_idx) in touched_orig_files.iter().enumerate() {
+        orig_to_compact.insert(orig_idx, u32::try_from(compact_idx).unwrap_or(0));
+    }
+    let remapped_addrs: Vec<RowAddress> = addrs
+        .iter()
+        .map(|a| RowAddress::new(orig_to_compact[&(a.file_idx as usize)], a.local_row))
+        .collect();
+
+    let sub_storage = match probe_source.storage() {
+        crate::provider::ScandalStorage::LocalFiles { files } => {
+            let sub: Vec<_> = touched_orig_files
+                .iter()
+                .filter_map(|&idx| files.get(idx).cloned())
+                .collect();
+            crate::provider::ScandalStorage::LocalFiles { files: Arc::from(sub) }
+        }
+        crate::provider::ScandalStorage::ObjectStore { store, objects } => {
+            let sub: Vec<_> = touched_orig_files
+                .iter()
+                .filter_map(|&idx| objects.get(idx).cloned())
+                .collect();
+            crate::provider::ScandalStorage::ObjectStore {
+                store: Arc::clone(store),
+                objects: Arc::from(sub),
+            }
+        }
+        crate::provider::ScandalStorage::Mixed { store, partitions } => {
+            let sub: Vec<_> = touched_orig_files
+                .iter()
+                .filter_map(|&idx| partitions.get(idx).cloned())
+                .collect();
+            crate::provider::ScandalStorage::Mixed {
+                store: Arc::clone(store),
+                partitions: Arc::from(sub),
+            }
+        }
+    };
+
     // Use a dedicated `IoScheduler` + `SharedIoPump` with tight `point_probe()` coalescing so
     // `Probe::Random` reads strictly the touched chunks/pages and records exact hydration I/O metrics.
     let coalesce = probe_source
@@ -544,25 +587,30 @@ async fn hydrate_deferred_columns_via_random_probe(
         .unwrap_or_else(CoalesceConfig::point_probe);
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let (io_driver, obj_specs) =
-        register_storage_objects(probe_source.storage(), &scheduler, Some(coalesce))
+        register_storage_objects(&sub_storage, &scheduler, Some(coalesce))
             .map_err(vortex_to_df_err)?;
+    let io_driver_sync = Arc::clone(&io_driver);
     let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
 
     let fmt = probe_source.format();
     let sess = probe_source.vortex_session().clone();
     let cached_files = probe_source.cached_metadata().cloned();
+    let proj_mask =
+        ColMask::from_indices(deferred_table_cols.iter().copied().map(FieldId).collect());
 
     let open_futs =
         obj_specs
             .into_iter()
             .enumerate()
-            .map(|(file_idx, (obj_id, file_len, obj_ident))| {
+            .map(|(compact_idx, (obj_id, file_len, obj_ident))| {
+                let orig_file_idx = touched_orig_files[compact_idx];
                 let sched = Arc::clone(&scheduler);
                 let pmp = Arc::clone(&pump);
                 let s = sess.clone();
                 let cached_item = cached_files
                     .as_ref()
-                    .and_then(|arr| arr.get(file_idx).cloned());
+                    .and_then(|arr| arr.get(orig_file_idx).cloned());
+                let pmask = proj_mask.clone();
                 async move {
                     match fmt {
                         ScandalFormat::Parquet => {
@@ -613,6 +661,10 @@ async fn hydrate_deferred_columns_via_random_probe(
                                 );
                                 let segments: Arc<dyn SegmentSource> =
                                     Arc::new(UnreachableVortexSegSource);
+                                let field_masks = pmask.to_field_masks(footer.dtype());
+                                let scan_q = Arc::new(scandal::plan::ScanQuery::from_field_masks(
+                                    field_masks,
+                                ));
                                 let cx = VortexLowerCx::new(
                                     &registry,
                                     segments,
@@ -622,7 +674,10 @@ async fn hydrate_deferred_columns_via_random_probe(
                                     Arc::new(AtomicU64::new(1)),
                                 )
                                 .with_object_identity(Some(obj_ident))
-                                .with_window_and_state(None, shared_state);
+                                .with_window_and_state(None, shared_state)
+                                .with_skip_zone_evidence(true)
+                                .with_uses_zone_aggregates(false)
+                                .with_scan_query(Some(scan_q));
                                 registry
                                     .lower(footer.layout(), &cx)
                                     .map_err(vortex_to_df_err)
@@ -649,19 +704,142 @@ async fn hydrate_deferred_columns_via_random_probe(
             });
     let file_plans = try_join_all(open_futs).await?;
 
+    let has_variant_col = deferred_schema.fields().iter().any(|f| {
+        matches!(
+            f.extension_type_name(),
+            Some("arrow.parquet.variant" | "parquet.variant")
+        )
+    });
+    if has_variant_col && file_plans.len() >= 4 && io_driver_sync.is_synchronous() {
+        let mut by_file: Vec<Vec<(usize, u64)>> = vec![Vec::new(); file_plans.len()];
+        for (out_idx, addr) in remapped_addrs.iter().enumerate() {
+            if let Some(bucket) = by_file.get_mut(addr.file_idx as usize) {
+                bucket.push((out_idx, addr.local_row));
+            }
+        }
+        let n_files = file_plans.len();
+        let n_workers = n_files.min(16);
+        let chunk_sz = n_files.div_ceil(n_workers);
+        let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
+        type PartialHydrateResult = DFResult<(Vec<usize>, RecordBatch)>;
+        let partial_batches: parking_lot::Mutex<Vec<PartialHydrateResult>> =
+            parking_lot::Mutex::new(Vec::with_capacity(n_files));
+        let file_plans_ref = &file_plans;
+        let by_file_ref = &by_file;
+        let proj_mask_ref = &proj_mask;
+        let io_drv_ref = &io_driver_sync;
+        let sched_ref = &scheduler;
+        let sess_ref = &sess;
+        let def_schema_ref = &deferred_schema;
+        let export_opts_ref = &export_opts;
+
+        std::thread::scope(|scope| {
+            for start_f in (0..n_files).step_by(chunk_sz) {
+                let end_f = (start_f + chunk_sz).min(n_files);
+                let out_mtx = &partial_batches;
+                scope.spawn(move || {
+                    let mut worker_ctx = sess_ref.create_execution_ctx();
+                    for fi in start_f..end_f {
+                        let reqs = &by_file_ref[fi];
+                        if reqs.is_empty() {
+                            continue;
+                        }
+                        let local_addrs: Vec<RowAddress> = reqs
+                            .iter()
+                            .map(|&(_, ridx)| RowAddress {
+                                file_idx: 0,
+                                local_row: ridx,
+                            })
+                            .collect();
+                        let out_positions: Vec<usize> = reqs.iter().map(|&(pos, _)| pos).collect();
+                        let cache = Arc::new(S3FifoCache::<ReadTarget, BufferHandle>::new(0, 0));
+                        let mut p: RandomProbe = Probe::open_files_with_cache(
+                            vec![Arc::clone(&file_plans_ref[fi])],
+                            proj_mask_ref.clone(),
+                            None,
+                            Arc::clone(sched_ref),
+                            cache,
+                        )
+                        .with_session(sess_ref.clone())
+                        .with_sync_io_driver(Arc::clone(io_drv_ref));
+                        let res: DFResult<(Vec<usize>, RecordBatch)> = (|| {
+                            p.push_wave(ProbeWave::from_row_ids(local_addrs))
+                                .map_err(vortex_to_df_err)?;
+                            p.finish();
+                            let pb = loop {
+                                match p.step().map_err(vortex_to_df_err)? {
+                                    PointProbeProgress::Batch(b) => break b,
+                                    PointProbeProgress::Yield => continue,
+                                    PointProbeProgress::Blocked(_) => {
+                                        let done = io_drv_ref.drive_sync(sched_ref, 4096);
+                                        if done == 0 {
+                                            std::thread::yield_now();
+                                        }
+                                    }
+                                    PointProbeProgress::Done | PointProbeProgress::NeedWave => {
+                                        return Err(DataFusionError::Internal(
+                                            "sparse parallel probe finished without batch"
+                                                .to_string(),
+                                        ));
+                                    }
+                                }
+                            };
+                            let raw_rb = export_probe_batch_to_record_batch(
+                                pb.batch,
+                                def_schema_ref,
+                                export_opts_ref,
+                                &mut worker_ctx,
+                            )?;
+                            Ok((out_positions, raw_rb))
+                        })();
+                        out_mtx.lock().push(res);
+                    }
+                });
+            }
+        });
+
+        let mut gathered_batches = Vec::with_capacity(n_files);
+        let mut gathered_positions: Vec<usize> = Vec::with_capacity(num_requests);
+        for item in partial_batches.into_inner() {
+            let (positions, rb) = item?;
+            gathered_positions.extend(positions);
+            gathered_batches.push(rb);
+        }
+        let first_schema = gathered_batches
+            .first()
+            .map(RecordBatch::schema)
+            .unwrap_or_else(|| Arc::clone(&deferred_schema));
+        let combined = concat_batches(&first_schema, &gathered_batches)
+            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+        let mut inv = vec![0u32; num_requests];
+        for (cur_idx, &orig_pos) in gathered_positions.iter().enumerate() {
+            if let Some(slot) = inv.get_mut(orig_pos) {
+                *slot = u32::try_from(cur_idx).unwrap_or(0);
+            }
+        }
+        let take_idx = arrow_array::UInt32Array::from(inv);
+        let ordered_cols: Vec<arrow_array::ArrayRef> = combined
+            .columns()
+            .iter()
+            .map(|c| arrow_select::take::take(c.as_ref(), &take_idx, None))
+            .collect::<Result<_, _>>()
+            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+        let ordered_rb = RecordBatch::try_new(combined.schema(), ordered_cols)?;
+        let identity_perm: Vec<usize> = (0..deferred_table_cols.len()).collect();
+        return reconcile_batch(ordered_rb, &deferred_schema, &identity_perm, true);
+    }
+
     let pre_open_metrics = pump.metrics();
-    let proj_mask =
-        ColMask::from_indices(deferred_table_cols.iter().copied().map(FieldId).collect());
-    let cache = Arc::new(S3FifoCache::<ReadTarget, BufferHandle>::new(
-        16 * 1024 * 1024,
-        4 * 1024 * 1024,
-    ));
+    let cache = Arc::new(S3FifoCache::<ReadTarget, BufferHandle>::new(0, 0));
     let mut probe: RandomProbe =
         Probe::open_files_with_cache(file_plans, proj_mask, None, Arc::clone(&scheduler), cache)
             .with_session(sess.clone());
+    if io_driver_sync.is_synchronous() {
+        probe = probe.with_sync_io_driver(Arc::clone(&io_driver_sync));
+    }
 
     probe
-        .push_wave(ProbeWave::from_row_ids(addrs))
+        .push_wave(ProbeWave::from_row_ids(remapped_addrs))
         .map_err(vortex_to_df_err)?;
     probe.finish();
 
@@ -671,6 +849,12 @@ async fn hydrate_deferred_columns_via_random_probe(
                 Ok(PointProbeProgress::Batch(b)) => return Poll::Ready(Ok(b)),
                 Ok(PointProbeProgress::Yield) => continue,
                 Ok(PointProbeProgress::Blocked(waiter)) => {
+                    if io_driver_sync.is_synchronous() {
+                        let done = io_driver_sync.drive_sync(&scheduler, 4096);
+                        if done > 0 {
+                            continue;
+                        }
+                    }
                     pump.kick();
                     if waiter.register(cx.waker().clone()) {
                         continue;
@@ -701,14 +885,67 @@ async fn hydrate_deferred_columns_via_random_probe(
             .saturating_sub(pre_open_metrics.bytes_read),
     );
 
-    let mut exec_ctx = sess.create_execution_ctx();
     let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
-    let raw_rb = export_probe_batch_to_record_batch(
-        probe_batch.batch,
-        &deferred_schema,
-        &export_opts,
-        &mut exec_ctx,
-    )?;
+    let has_variant_col = deferred_schema.fields().iter().any(|f| {
+        matches!(
+            f.extension_type_name(),
+            Some("arrow.parquet.variant" | "parquet.variant")
+        )
+    });
+    let raw_rb = if has_variant_col && num_requests >= 4 {
+        let batch_arr = probe_batch.batch;
+        let n_workers = num_requests.min(16);
+        let chunk_sz = num_requests.div_ceil(n_workers);
+        let ranges: Vec<std::ops::Range<usize>> = (0..num_requests)
+            .step_by(chunk_sz)
+            .map(|start| start..(start + chunk_sz).min(num_requests))
+            .collect();
+        let results: parking_lot::Mutex<Vec<Option<DFResult<RecordBatch>>>> =
+            parking_lot::Mutex::new((0..ranges.len()).map(|_| None).collect());
+        std::thread::scope(|scope| {
+            for (slot_idx, range) in ranges.iter().cloned().enumerate() {
+                let s_clone = sess.clone();
+                let schema_clone = Arc::clone(&deferred_schema);
+                let opts_clone = export_opts.clone();
+                let arr_clone = batch_arr.clone();
+                let res_ref = &results;
+                scope.spawn(move || {
+                    let out = (|| -> DFResult<RecordBatch> {
+                        let sliced = arr_clone.slice(range).map_err(vortex_to_df_err)?;
+                        let mut local_ctx = s_clone.create_execution_ctx();
+                        export_probe_batch_to_record_batch(
+                            sliced,
+                            &schema_clone,
+                            &opts_clone,
+                            &mut local_ctx,
+                        )
+                    })();
+                    res_ref.lock()[slot_idx] = Some(out);
+                });
+            }
+        });
+        let mut parts = Vec::with_capacity(ranges.len());
+        for slot in results.into_inner() {
+            if let Some(res) = slot {
+                parts.push(res?);
+            }
+        }
+        if parts.len() == 1 {
+            parts.into_iter().next().unwrap_or_else(|| RecordBatch::new_empty(Arc::clone(&deferred_schema)))
+        } else {
+            let schema_for_concat = parts[0].schema();
+            concat_batches(&schema_for_concat, &parts)
+                .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?
+        }
+    } else {
+        let mut exec_ctx = sess.create_execution_ctx();
+        export_probe_batch_to_record_batch(
+            probe_batch.batch,
+            &deferred_schema,
+            &export_opts,
+            &mut exec_ctx,
+        )?
+    };
     let identity_perm: Vec<usize> = (0..deferred_table_cols.len()).collect();
     reconcile_batch(raw_rb, &deferred_schema, &identity_perm, true)
 }
@@ -797,7 +1034,7 @@ fn try_rewrite_topk_probe(
         Option<Arc<ProjectionExec>>,
         Arc<dyn ExecutionPlan>,
         Vec<PhysicalSortExpr>,
-    ) = if let Some(inner_proj) = downcast_arc::<ProjectionExec>(sort_exec.input()) {
+    ) = if let Some(inner_proj) = downcast_arc::<ProjectionExec>(&peel_transparent(sort_exec.input())) {
         // Verify every expression in `inner_proj` is either a `Column` or a `Literal`.
         let mut proj_map: Vec<Option<usize>> = Vec::with_capacity(inner_proj.expr().len());
         let mut all_simple = true;
@@ -856,7 +1093,7 @@ fn try_rewrite_topk_probe(
         || scandal.order_mode() != OrderMode::Unordered
         || scandal.is_lazy_files()
         || scandal.has_deletes()
-        || scandal.has_file_row_ranges()
+        || scandal.has_file_row_ranges() || scandal.exact_row_index().is_some()
         || scandal.nested_field_masks().is_some()
         || scandal.projected_expr().is_some()
         || scandal.limit().is_some()
@@ -950,7 +1187,14 @@ fn try_rewrite_topk_probe(
                 )
             })
     });
-    if deferred_table_cols.len() < min_payload_cols && !deferred_has_heavy_col {
+    let has_text_search_filter = scandal
+        .pushed_predicates()
+        .iter()
+        .any(|p| expr_has_text_search(p.expr()));
+    if deferred_table_cols.len() < min_payload_cols
+        && !deferred_has_heavy_col
+        && !(has_text_search_filter && !deferred_table_cols.is_empty())
+    {
         return Ok(None);
     }
 
@@ -976,17 +1220,18 @@ fn try_rewrite_topk_probe(
         && let Some(&lead_tbl_idx) = orig_proj.get(lead_col_expr.index())
         && let Some(lead_field) = scandal.table_schema().fields().get(lead_tbl_idx)
         && supports_zone_order_type(lead_field.data_type())
-        && crate::rules::sort_elim::has_beneficial_topk_zone_separation(
+    {
+        if crate::rules::sort_elim::has_beneficial_topk_zone_separation(
             &narrow_scandal,
             FieldId(lead_tbl_idx),
             primary_sort.options,
-        )
-    {
-        narrow_scandal = narrow_scandal.clone_with_zone_sort_and_partitions(
-            FieldId(lead_tbl_idx),
-            primary_sort.options,
-            1,
-        );
+        ) {
+            narrow_scandal = narrow_scandal.clone_with_zone_sort_and_partitions(
+                FieldId(lead_tbl_idx),
+                primary_sort.options,
+                1,
+            );
+        }
     }
 
     let narrow_schema = narrow_scandal.schema();
@@ -1179,7 +1424,7 @@ pub(crate) fn wrap_file_plan_with_row_address(
     wrap_plan_at_offset(plan, file_id, 0)
 }
 
-fn wrap_plan_at_offset(plan: Arc<Plan>, file_id: u32, base_row: u64) -> VortexResult<Arc<Plan>> {
+pub(crate) fn wrap_plan_at_offset(plan: Arc<Plan>, file_id: u32, base_row: u64) -> VortexResult<Arc<Plan>> {
     match plan.as_ref() {
         Plan::Concat {
             row_count,
@@ -1637,4 +1882,16 @@ fn export_probe_batch_to_record_batch(
     }
     let schema = Arc::new(Schema::new(arrow_fields));
     Ok(RecordBatch::try_new(schema, arrow_cols)?)
+}
+
+fn expr_has_text_search(expr: &vortex_expr::Expression) -> bool {
+    if expr.as_scalar().is_some_and(|s| {
+        matches!(
+            s.id().as_ref(),
+            "vortex.like" | "vortex.like_any" | "vortex.regexp_like" | "vortex.regexp_like_set"
+        )
+    }) {
+        return true;
+    }
+    expr.children().iter().any(expr_has_text_search)
 }

@@ -21,8 +21,10 @@ use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::dict::{DictArrayExt, DictArraySlotsExt};
+use vortex_array::arrays::masked::MaskedArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{
+use vortex_array::arrays::extension::ExtensionArraySlotsExt;
+use vortex_array::arrays::{ExtensionArray, 
     BoolArray, ChunkedArray, Constant, ConstantArray, Dict, PrimitiveArray, Struct, StructArray,
     VarBinViewArray,
 };
@@ -82,8 +84,19 @@ impl FastAggKind {
                 _ => None,
             };
         }
+        let eff_ext_storage = match input_dtype {
+            DType::Extension(ext)
+                if matches!(
+                    ext.id().as_ref(),
+                    "vortex.timestamp" | "vortex.date" | "vortex.time"
+                ) =>
+            {
+                ext.storage_dtype()
+            }
+            other => other,
+        };
         if let Some(opts) = req.func.as_opt::<Min>() {
-            return match input_dtype {
+            return match eff_ext_storage {
                 DType::Primitive(PType::I8 | PType::I16 | PType::I32 | PType::I64, _) => {
                     Some(Self::MinI64)
                 }
@@ -97,7 +110,7 @@ impl FastAggKind {
             };
         }
         if let Some(opts) = req.func.as_opt::<Max>() {
-            return match input_dtype {
+            return match eff_ext_storage {
                 DType::Primitive(PType::I8 | PType::I16 | PType::I32 | PType::I64, _) => {
                     Some(Self::MaxI64)
                 }
@@ -262,6 +275,20 @@ pub fn eval_group_by_chunk(
         {
             return Ok(out);
         }
+        if let Some(chunked) = key_arr.as_opt::<vortex_array::arrays::Chunked>()
+            && let Some(out) =
+                try_eval_chunked_row_count_group_by(chunked, key_arr.dtype(), aggs, ctx)?
+        {
+            return Ok(out);
+        }
+        if let Some(masked) = key_arr.as_opt::<vortex_array::arrays::Masked>()
+            && let Some(dict_key) = masked.child().as_opt::<Dict>()
+            && aggs.iter().all(|req| req.input.is_none())
+            && let Some(out) =
+                try_eval_masked_dict_row_count(masked, dict_key, key_arr.dtype(), aggs.len(), ctx)?
+        {
+            return Ok(out);
+        }
         if matches!(key_arr.dtype(), DType::Primitive(..))
             && let Some(out) = try_eval_primitive_key_group_by(batch, key_arr, aggs, ctx)?
         {
@@ -272,6 +299,14 @@ pub fn eval_group_by_chunk(
         {
             return Ok(out);
         }
+    }
+
+    // Fast path for 2..=4 compressed `DictArray` / `ConstantArray` keys (zero string hashing:
+    // flat direct-indexed table when cartesian product <= 65_536, packed u64 code hash map otherwise).
+    if (2..=4).contains(&key_arrays.len())
+        && let Some(out) = try_eval_multi_dict_key_group_by(batch, &key_arrays, aggs, ctx)?
+    {
+        return Ok(out);
     }
 
     // Exact residual streaming-partial fallback (1 partial row per input row).
@@ -360,6 +395,168 @@ fn eval_constant_key_group_by(
         cols.push(ConstantArray::new(result, 1).into_array());
     }
     Ok(StructArray::try_new(names, cols, 1, Validity::NonNullable)?.into_array())
+}
+
+fn try_eval_masked_dict_row_count(
+    masked: ArrayView<'_, vortex_array::arrays::Masked>,
+    dict: ArrayView<'_, Dict>,
+    out_key_dtype: &DType,
+    num_row_count_aggs: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let values = dict.values().clone();
+    let dict_len = values.len();
+    if dict_len > 262_144 || num_row_count_aggs == 0 {
+        return Ok(None);
+    }
+    let codes_prim = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
+    let n = codes_prim.len();
+    let c_valid = array_validity_mask(codes_prim.validity()?, n, ctx)?;
+    let m_valid = array_validity_mask(masked.validity()?, n, ctx)?;
+    let combined = c_valid & &m_valid;
+    let num_slots = dict_len + 1;
+    let mut group_counts = vec![0u64; num_slots];
+    let all_valid = combined.all_true();
+    match_each_integer_ptype!(codes_prim.ptype(), |C| {
+        let slice = codes_prim.as_slice::<C>();
+        if all_valid {
+            for &c in slice {
+                group_counts[(c as usize).min(dict_len)] += 1;
+            }
+        } else {
+            let bits = combined.to_bit_buffer();
+            let mut valid_n = 0u64;
+            for idx in bits.set_indices() {
+                group_counts[(slice[idx] as usize).min(dict_len)] += 1;
+                valid_n += 1;
+            }
+            group_counts[dict_len] += (n as u64).saturating_sub(valid_n);
+        }
+    });
+    let hit_codes: Vec<u32> = (0..dict_len)
+        .filter(|&i| group_counts[i] > 0)
+        .map(|i| i as u32)
+        .collect();
+    let saw_null = group_counts[dict_len] > 0;
+    let mut active_slots: Vec<usize> = hit_codes.iter().map(|&c| c as usize).collect();
+    if saw_null {
+        active_slots.push(dict_len);
+    }
+    let key_col = materialize_dict_hit_keys(&values, &hit_codes, saw_null, out_key_dtype)?;
+    let out_len = active_slots.len();
+    let cnts: Vec<u64> = active_slots.iter().map(|&s| group_counts[s]).collect();
+    let cnt_arr = PrimitiveArray::from_iter(cnts).into_array();
+    let mut cols = Vec::with_capacity(1 + num_row_count_aggs);
+    cols.push(key_col);
+    for _ in 0..num_row_count_aggs {
+        cols.push(cnt_arr.clone());
+    }
+    let names = group_by_field_names(1, num_row_count_aggs);
+    Ok(Some(
+        StructArray::try_new(names, cols, out_len, Validity::NonNullable)?.into_array(),
+    ))
+}
+
+fn try_eval_chunked_row_count_group_by(
+    chunked: ArrayView<'_, vortex_array::arrays::Chunked>,
+    out_key_dtype: &DType,
+    aggs: &[AggRequest],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    use vortex_array::arrays::chunked::ChunkedArrayExt as _;
+    if aggs.is_empty()
+        || !aggs.iter().all(|req| req.input.is_none())
+        || !matches!(out_key_dtype, DType::Utf8(..))
+    {
+        return Ok(None);
+    }
+    let chunks: Vec<ArrayRef> = chunked.non_empty_chunks().cloned().collect();
+    if chunks.is_empty() {
+        return Ok(None);
+    }
+    // Only take this fast path if at least one chunk is Dict/Constant/Masked(Dict).
+    let has_dict_like = chunks.iter().any(|c| {
+        c.is::<Dict>()
+            || c.is::<Constant>()
+            || c.as_opt::<vortex_array::arrays::Masked>()
+                .is_some_and(|m| m.child().is::<Dict>())
+    });
+    if !has_dict_like {
+        return Ok(None);
+    }
+
+    let mut merged: rustc_hash::FxHashMap<Option<String>, u64> = rustc_hash::FxHashMap::default();
+    for ch in chunks {
+        let sub_batch = StructArray::try_new(
+            FieldNames::from(["k"]),
+            vec![ch.clone()],
+            ch.len(),
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let sub_res = if let Some(c) = ch.as_opt::<Constant>() {
+            Some(eval_constant_key_group_by(&sub_batch, c, aggs, ctx)?)
+        } else if let Some(d) = ch.as_opt::<Dict>() {
+            try_eval_dict_key_group_by(&sub_batch, d, aggs, ctx)?
+        } else if let Some(m) = ch.as_opt::<vortex_array::arrays::Masked>()
+            && let Some(d) = m.child().as_opt::<Dict>()
+        {
+            try_eval_masked_dict_row_count(m, d, out_key_dtype, aggs.len(), ctx)?
+        } else {
+            try_eval_utf8_key_group_by(&sub_batch, &ch, aggs, ctx)?
+        };
+        let Some(part) = sub_res else {
+            return Ok(None);
+        };
+        let st = part.execute::<StructArray>(ctx)?;
+        let n = st.len();
+        if n == 0 {
+            continue;
+        }
+        let vbv = st
+            .unmasked_field(0)
+            .clone()
+            .execute::<VarBinViewArray>(ctx)?;
+        let cnts = st
+            .unmasked_field(1)
+            .clone()
+            .execute::<PrimitiveArray>(ctx)?;
+        let rv = vbv.resolved_views();
+        let vm = array_validity_mask(vbv.validity()?, n, ctx)?;
+        let all_v = vm.all_true();
+        let cs = cnts.as_slice::<u64>();
+        for (i, &c) in cs.iter().enumerate().take(n) {
+            let k = if all_v || vm.value(i) {
+                Some(std::str::from_utf8(rv.bytes(i)).unwrap_or("").to_owned())
+            } else {
+                None
+            };
+            *merged.entry(k).or_insert(0) += c;
+        }
+    }
+
+    let out_len = merged.len();
+    let mut keys: Vec<Option<String>> = Vec::with_capacity(out_len);
+    let mut vals: Vec<u64> = Vec::with_capacity(out_len);
+    for (k, c) in merged {
+        keys.push(k);
+        vals.push(c);
+    }
+    let key_arr = if out_key_dtype.is_nullable() {
+        VarBinViewArray::from_iter_nullable_str(keys.iter().map(|k| k.as_deref())).into_array()
+    } else {
+        VarBinViewArray::from_iter_str(keys.iter().map(|k| k.as_deref().unwrap_or(""))).into_array()
+    };
+    let cnt_arr = PrimitiveArray::from_iter(vals).into_array();
+    let mut cols = Vec::with_capacity(1 + aggs.len());
+    cols.push(key_arr);
+    for _ in 0..aggs.len() {
+        cols.push(cnt_arr.clone());
+    }
+    let names = group_by_field_names(1, aggs.len());
+    Ok(Some(
+        StructArray::try_new(names, cols, out_len, Validity::NonNullable)?.into_array(),
+    ))
 }
 
 fn try_eval_dict_key_group_by(
@@ -455,29 +652,246 @@ fn try_eval_dict_key_group_by(
     let num_slots = dict_len + 1;
     let mut group_counts = vec![0u64; num_slots];
     let all_valid = codes_valid.all_true();
+    let row_count_only = agg_inputs
+        .iter()
+        .all(|(kind, _, _)| matches!(kind, FastAggKind::RowCount));
 
-    // First pass: map each row to its dense slot index (`0..=dict_len`) and count rows per slot.
-    let mut row_slots = Vec::with_capacity(n);
-    match_each_integer_ptype!(codes_prim.ptype(), |C| {
-        let slice = codes_prim.as_slice::<C>();
-        if all_valid {
-            for &c in slice {
-                let s = (c as usize).min(dict_len);
-                group_counts[s] += 1;
-                row_slots.push(s as u32);
+    let mut row_slots = if row_count_only {
+        Vec::new()
+    } else {
+        Vec::with_capacity(n)
+    };
+
+    if row_count_only {
+        #[inline(never)]
+        fn hist_small_u8(slice: &[u8], dict_len: usize, out: &mut [u64]) {
+            let mut c0 = [0u64; 256];
+            let mut c1 = [0u64; 256];
+            let mut c2 = [0u64; 256];
+            let mut c3 = [0u64; 256];
+            let dl = dict_len as u8;
+            let (chunks, rem) = slice.as_chunks::<4>();
+            for ch in chunks {
+                c0[ch[0].min(dl) as usize] += 1;
+                c1[ch[1].min(dl) as usize] += 1;
+                c2[ch[2].min(dl) as usize] += 1;
+                c3[ch[3].min(dl) as usize] += 1;
             }
-        } else {
-            for (row, &c) in slice.iter().enumerate() {
-                let s = if codes_valid.value(row) {
-                    (c as usize).min(dict_len)
-                } else {
-                    dict_len
-                };
-                group_counts[s] += 1;
-                row_slots.push(s as u32);
+            for &v in rem {
+                c0[v.min(dl) as usize] += 1;
+            }
+            for i in 0..=dict_len {
+                out[i] += c0[i] + c1[i] + c2[i] + c3[i];
             }
         }
-    });
+
+        #[inline(never)]
+        fn hist_tiny_u16(slice: &[u16], dict_len: usize, out: &mut [u64]) {
+            let mut c0 = [0u32; 32];
+            let mut c1 = [0u32; 32];
+            let mut c2 = [0u32; 32];
+            let mut c3 = [0u32; 32];
+            let dl = dict_len as u16;
+            let (chunks, rem) = slice.as_chunks::<4>();
+            for ch in chunks {
+                c0[(ch[0].min(dl) as usize) & 31] += 1;
+                c1[(ch[1].min(dl) as usize) & 31] += 1;
+                c2[(ch[2].min(dl) as usize) & 31] += 1;
+                c3[(ch[3].min(dl) as usize) & 31] += 1;
+            }
+            for &v in rem {
+                c0[(v.min(dl) as usize) & 31] += 1;
+            }
+            for i in 0..=dict_len {
+                out[i] += u64::from(c0[i]) + u64::from(c1[i]) + u64::from(c2[i]) + u64::from(c3[i]);
+            }
+        }
+
+        #[inline(never)]
+        fn hist_small_u16(slice: &[u16], dict_len: usize, out: &mut [u64]) {
+            let mut c0 = [0u32; 256];
+            let mut c1 = [0u32; 256];
+            let mut c2 = [0u32; 256];
+            let mut c3 = [0u32; 256];
+            let dl = dict_len as u16;
+            let (chunks, rem) = slice.as_chunks::<4>();
+            for ch in chunks {
+                c0[(ch[0].min(dl) as usize) & 0xff] += 1;
+                c1[(ch[1].min(dl) as usize) & 0xff] += 1;
+                c2[(ch[2].min(dl) as usize) & 0xff] += 1;
+                c3[(ch[3].min(dl) as usize) & 0xff] += 1;
+            }
+            for &v in rem {
+                c0[(v.min(dl) as usize) & 0xff] += 1;
+            }
+            for i in 0..=dict_len {
+                out[i] += u64::from(c0[i]) + u64::from(c1[i]) + u64::from(c2[i]) + u64::from(c3[i]);
+            }
+        }
+
+        #[inline(never)]
+        fn hist_tiny_u16_nullable(
+            slice: &[u16],
+            valid: &vortex_buffer::BitBuffer,
+            dict_len: usize,
+            out: &mut [u64],
+        ) {
+            let mut c0 = [0u32; 32];
+            let mut c1 = [0u32; 32];
+            let mut c2 = [0u32; 32];
+            let mut c3 = [0u32; 32];
+            let dl = dict_len as u16;
+            let n = slice.len();
+            let mut nulls = 0u64;
+            let mut base = 0usize;
+            for chunk in valid.chunks().iter_padded() {
+                let rem = n - base;
+                if rem >= 64 {
+                    if chunk == u64::MAX {
+                        let s = &slice[base..base + 64];
+                        let mut i = 0;
+                        while i < 64 {
+                            c0[(s[i].min(dl) as usize) & 31] += 1;
+                            c1[(s[i + 1].min(dl) as usize) & 31] += 1;
+                            c2[(s[i + 2].min(dl) as usize) & 31] += 1;
+                            c3[(s[i + 3].min(dl) as usize) & 31] += 1;
+                            i += 4;
+                        }
+                    } else if chunk == 0 {
+                        nulls += 64;
+                    } else {
+                        nulls += u64::from(64 - chunk.count_ones());
+                        let mut w = chunk;
+                        while w != 0 {
+                            let b = w.trailing_zeros() as usize;
+                            c0[(slice[base + b].min(dl) as usize) & 31] += 1;
+                            w &= w - 1;
+                        }
+                    }
+                    base += 64;
+                } else {
+                    let mask = if rem == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << rem) - 1
+                    };
+                    let mut w = chunk & mask;
+                    nulls += (rem as u64) - u64::from(w.count_ones());
+                    while w != 0 {
+                        let b = w.trailing_zeros() as usize;
+                        c0[(slice[base + b].min(dl) as usize) & 31] += 1;
+                        w &= w - 1;
+                    }
+                    break;
+                }
+            }
+            for i in 0..=dict_len {
+                out[i] += u64::from(c0[i]) + u64::from(c1[i]) + u64::from(c2[i]) + u64::from(c3[i]);
+            }
+            out[dict_len] += nulls;
+        }
+
+        #[inline(never)]
+        fn hist_small_u16_nullable(
+            slice: &[u16],
+            valid: &vortex_buffer::BitBuffer,
+            dict_len: usize,
+            out: &mut [u64],
+        ) {
+            let mut c0 = [0u32; 256];
+            let dl = dict_len as u16;
+            let mut valid_count = 0u64;
+            for idx in valid.set_indices() {
+                c0[(slice[idx].min(dl) as usize) & 0xff] += 1;
+                valid_count += 1;
+            }
+            for i in 0..=dict_len {
+                out[i] += u64::from(c0[i]);
+            }
+            out[dict_len] += (slice.len() as u64).saturating_sub(valid_count);
+        }
+
+        if all_valid && dict_len < 256 && codes_prim.ptype() == PType::U8 {
+            hist_small_u8(codes_prim.as_slice::<u8>(), dict_len, &mut group_counts);
+        } else if all_valid
+            && dict_len < 32
+            && codes_prim.ptype() == PType::U16
+            && n < (u32::MAX as usize)
+        {
+            hist_tiny_u16(codes_prim.as_slice::<u16>(), dict_len, &mut group_counts);
+        } else if all_valid
+            && dict_len < 256
+            && codes_prim.ptype() == PType::U16
+            && n < (u32::MAX as usize)
+        {
+            hist_small_u16(codes_prim.as_slice::<u16>(), dict_len, &mut group_counts);
+        } else if !all_valid
+            && dict_len < 32
+            && codes_prim.ptype() == PType::U16
+            && n < (u32::MAX as usize)
+        {
+            let bits = codes_valid.to_bit_buffer();
+            hist_tiny_u16_nullable(
+                codes_prim.as_slice::<u16>(),
+                &bits,
+                dict_len,
+                &mut group_counts,
+            );
+        } else if !all_valid
+            && dict_len < 256
+            && codes_prim.ptype() == PType::U16
+            && n < (u32::MAX as usize)
+        {
+            let bits = codes_valid.to_bit_buffer();
+            hist_small_u16_nullable(
+                codes_prim.as_slice::<u16>(),
+                &bits,
+                dict_len,
+                &mut group_counts,
+            );
+        } else {
+            match_each_integer_ptype!(codes_prim.ptype(), |C| {
+                let slice = codes_prim.as_slice::<C>();
+                if all_valid {
+                    for &c in slice {
+                        let s = (c as usize).min(dict_len);
+                        group_counts[s] += 1;
+                    }
+                } else {
+                    for (row, &c) in slice.iter().enumerate() {
+                        let s = if codes_valid.value(row) {
+                            (c as usize).min(dict_len)
+                        } else {
+                            dict_len
+                        };
+                        group_counts[s] += 1;
+                    }
+                }
+            });
+        }
+    } else {
+        // First pass: map each row to its dense slot index (`0..=dict_len`) and count rows per slot.
+        match_each_integer_ptype!(codes_prim.ptype(), |C| {
+            let slice = codes_prim.as_slice::<C>();
+            if all_valid {
+                for &c in slice {
+                    let s = (c as usize).min(dict_len);
+                    group_counts[s] += 1;
+                    row_slots.push(s as u32);
+                }
+            } else {
+                for (row, &c) in slice.iter().enumerate() {
+                    let s = if codes_valid.value(row) {
+                        (c as usize).min(dict_len)
+                    } else {
+                        dict_len
+                    };
+                    group_counts[s] += 1;
+                    row_slots.push(s as u32);
+                }
+            }
+        });
+    }
 
     let hit_codes: Vec<u32> = (0..dict_len)
         .filter(|&i| group_counts[i] > 0)
@@ -489,7 +903,15 @@ fn try_eval_dict_key_group_by(
         active_slots.push(dict_len);
     }
 
-    let key_col = materialize_dict_hit_keys(&values, &hit_codes, saw_null, dict.dtype())?;
+    let key_col = if hit_codes.len() == dict_len && !saw_null {
+        if values.dtype() == dict.dtype() {
+            values
+        } else {
+            values.cast(dict.dtype().clone())?
+        }
+    } else {
+        materialize_dict_hit_keys(&values, &hit_codes, saw_null, dict.dtype())?
+    };
     let out_len = active_slots.len();
     let mut cols = Vec::with_capacity(1 + aggs.len());
     cols.push(key_col);
@@ -635,7 +1057,6 @@ fn try_eval_primitive_key_group_by(
     ))
 }
 
-
 fn try_eval_utf8_key_group_by(
     batch: &ArrayRef,
     key_arr: &ArrayRef,
@@ -665,37 +1086,68 @@ fn try_eval_utf8_key_group_by(
     let all_valid = valid.all_true();
     let resolved = views_arr.resolved_views();
 
+    let row_count_only = agg_inputs
+        .iter()
+        .all(|(kind, _, _)| matches!(kind, FastAggKind::RowCount));
     let mut map: FxHashMap<&[u8], u32> = FxHashMap::default();
     let mut key_first_row: Vec<u32> = Vec::new();
     let mut group_counts: Vec<u64> = Vec::new();
     let mut null_slot: Option<u32> = None;
-    let mut row_slots: Vec<u32> = Vec::with_capacity(n);
+    let mut row_slots: Vec<u32> = if row_count_only {
+        Vec::new()
+    } else {
+        Vec::with_capacity(n)
+    };
 
     let bailout_check = 1024usize;
     let max_groups = 4096usize;
     let mut bailed = false;
 
-    for row in 0..n {
-        if row == bailout_check && map.len() > (bailout_check * 3 / 4) {
-            bailed = true;
-            break;
-        }
-        let slot = if !all_valid && !valid.value(row) {
-            if let Some(s) = null_slot {
-                group_counts[s as usize] += 1;
-                s
-            } else {
-                let s = group_counts.len() as u32;
-                null_slot = Some(s);
-                key_first_row.push(row as u32);
-                group_counts.push(1);
-                s
-            }
-        } else {
+    if row_count_only && all_valid {
+        // Fast zero-hash, zero-row_slots path for very low-cardinality VarBinView GROUP BY
+        // (e.g., <= 8 distinct keys per chunk); spills seamlessly into FxHashMap if > 8 keys.
+        const INLINE_CAP: usize = 8;
+        let mut small_keys: [&[u8]; INLINE_CAP] = [&[]; INLINE_CAP];
+        let mut small_cnts: [u64; INLINE_CAP] = [0; INLINE_CAP];
+        let mut small_first: [u32; INLINE_CAP] = [0; INLINE_CAP];
+        let mut small_len: usize = 0;
+        let mut use_map = false;
+
+        for row in 0..n {
             let bytes = resolved.bytes(row);
+            if !use_map {
+                let mut hit = usize::MAX;
+                for (k, &sk) in small_keys.iter().enumerate().take(small_len) {
+                    if sk == bytes {
+                        hit = k;
+                        break;
+                    }
+                }
+                if hit != usize::MAX {
+                    small_cnts[hit] += 1;
+                    continue;
+                }
+                if small_len < INLINE_CAP {
+                    small_keys[small_len] = bytes;
+                    small_cnts[small_len] = 1;
+                    small_first[small_len] = row as u32;
+                    small_len += 1;
+                    continue;
+                }
+                // Spill inline table into FxHashMap.
+                for k in 0..small_len {
+                    map.insert(small_keys[k], k as u32);
+                    key_first_row.push(small_first[k]);
+                    group_counts.push(small_cnts[k]);
+                }
+                use_map = true;
+            }
+            if row == bailout_check && map.len() > (bailout_check * 3 / 4) {
+                bailed = true;
+                break;
+            }
             if let Some(&s) = map.get(bytes) {
                 group_counts[s as usize] += 1;
-                s
             } else {
                 if group_counts.len() >= max_groups {
                     bailed = true;
@@ -705,10 +1157,52 @@ fn try_eval_utf8_key_group_by(
                 map.insert(bytes, s);
                 key_first_row.push(row as u32);
                 group_counts.push(1);
-                s
             }
-        };
-        row_slots.push(slot);
+        }
+        if !use_map && !bailed {
+            for k in 0..small_len {
+                key_first_row.push(small_first[k]);
+                group_counts.push(small_cnts[k]);
+            }
+        }
+    } else {
+        for row in 0..n {
+            if row == bailout_check && map.len() > (bailout_check * 3 / 4) {
+                bailed = true;
+                break;
+            }
+            let slot = if !all_valid && !valid.value(row) {
+                if let Some(s) = null_slot {
+                    group_counts[s as usize] += 1;
+                    s
+                } else {
+                    let s = group_counts.len() as u32;
+                    null_slot = Some(s);
+                    key_first_row.push(row as u32);
+                    group_counts.push(1);
+                    s
+                }
+            } else {
+                let bytes = resolved.bytes(row);
+                if let Some(&s) = map.get(bytes) {
+                    group_counts[s as usize] += 1;
+                    s
+                } else {
+                    if group_counts.len() >= max_groups {
+                        bailed = true;
+                        break;
+                    }
+                    let s = group_counts.len() as u32;
+                    map.insert(bytes, s);
+                    key_first_row.push(row as u32);
+                    group_counts.push(1);
+                    s
+                }
+            };
+            if !row_count_only {
+                row_slots.push(slot);
+            }
+        }
     }
 
     if bailed {
@@ -943,9 +1437,14 @@ fn accumulate_slots(
         }
         FastAggKind::MinI64 | FastAggKind::MaxI64 => {
             let is_min = matches!(kind, FastAggKind::MinI64);
-            let prim = input_arr
-                .ok_or_else(|| vortex_error::vortex_err!("MinMaxI64 requires input_arr"))?
-                .execute::<PrimitiveArray>(ctx)?;
+            let raw_in = input_arr
+                .ok_or_else(|| vortex_error::vortex_err!("MinMaxI64 requires input_arr"))?;
+            let storage_in = if matches!(raw_in.dtype(), DType::Extension(_)) {
+                raw_in.execute::<ExtensionArray>(ctx)?.storage().clone()
+            } else {
+                raw_in
+            };
+            let prim = storage_in.execute::<PrimitiveArray>(ctx)?;
             let vmask = array_validity_mask(prim.validity()?, prim.len(), ctx)?;
             let all_valid = vmask.all_true();
             let init = if is_min { i64::MAX } else { i64::MIN };
@@ -978,7 +1477,14 @@ fn accumulate_slots(
                 .map(|&s| has_val[s].then_some(ext[s]))
                 .collect();
             let arr = PrimitiveArray::from_option_iter(vals).into_array();
-            if arr.dtype() == out_dt {
+            if let DType::Extension(ext_dt) = out_dt {
+                let s_arr = if arr.dtype() == ext_dt.storage_dtype() {
+                    arr
+                } else {
+                    arr.cast(ext_dt.storage_dtype().clone())?
+                };
+                Ok(ExtensionArray::new(ext_dt.clone(), s_arr).into_array())
+            } else if arr.dtype() == out_dt {
                 Ok(arr)
             } else {
                 arr.cast(out_dt.clone())
@@ -986,9 +1492,14 @@ fn accumulate_slots(
         }
         FastAggKind::MinU64 | FastAggKind::MaxU64 => {
             let is_min = matches!(kind, FastAggKind::MinU64);
-            let prim = input_arr
-                .ok_or_else(|| vortex_error::vortex_err!("MinMaxU64 requires input_arr"))?
-                .execute::<PrimitiveArray>(ctx)?;
+            let raw_in = input_arr
+                .ok_or_else(|| vortex_error::vortex_err!("MinMaxU64 requires input_arr"))?;
+            let storage_in = if matches!(raw_in.dtype(), DType::Extension(_)) {
+                raw_in.execute::<ExtensionArray>(ctx)?.storage().clone()
+            } else {
+                raw_in
+            };
+            let prim = storage_in.execute::<PrimitiveArray>(ctx)?;
             let vmask = array_validity_mask(prim.validity()?, prim.len(), ctx)?;
             let all_valid = vmask.all_true();
             let init = if is_min { u64::MAX } else { u64::MIN };
@@ -1021,7 +1532,14 @@ fn accumulate_slots(
                 .map(|&s| has_val[s].then_some(ext[s]))
                 .collect();
             let arr = PrimitiveArray::from_option_iter(vals).into_array();
-            if arr.dtype() == out_dt {
+            if let DType::Extension(ext_dt) = out_dt {
+                let s_arr = if arr.dtype() == ext_dt.storage_dtype() {
+                    arr
+                } else {
+                    arr.cast(ext_dt.storage_dtype().clone())?
+                };
+                Ok(ExtensionArray::new(ext_dt.clone(), s_arr).into_array())
+            } else if arr.dtype() == out_dt {
                 Ok(arr)
             } else {
                 arr.cast(out_dt.clone())
@@ -1904,4 +2422,464 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn dict_u16_nullable_chunked_and_low_card_varbinview_count_star() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+
+        // 1. Nullable u16 DictArray (> 64 rows to exercise 64-bit word loop + tail, with NULLs
+        //    and an unreferenced dictionary entry).
+        let values =
+            VarBinViewArray::from_iter_str(["alpha", "beta", "unused", "gamma"]).into_array();
+        let mut code_vec: Vec<Option<u16>> = Vec::with_capacity(140);
+        let mut expected: std::collections::BTreeMap<Option<String>, u64> = Default::default();
+        for i in 0..140usize {
+            let entry = if i % 7 == 0 {
+                None
+            } else {
+                let c = match i % 3 {
+                    0 => 0u16,
+                    1 => 1u16,
+                    _ => 3u16,
+                };
+                Some(c)
+            };
+            code_vec.push(entry);
+            let key = entry.map(|c| match c {
+                0 => "alpha".to_owned(),
+                1 => "beta".to_owned(),
+                _ => "gamma".to_owned(),
+            });
+            *expected.entry(key).or_insert(0) += 1;
+        }
+        let codes = PrimitiveArray::from_option_iter(code_vec).into_array();
+        let dict = DictArray::try_new(codes, values)?.into_array();
+        let batch = StructArray::from_fields(&[("k", dict.clone())])?.into_array();
+        let k_expr = get_item("k", root()).bind(batch.dtype())?;
+        let aggs = vec![AggRequest::row_count()];
+
+        let out = eval_group_by_chunk(&batch, std::slice::from_ref(&k_expr), &aggs, &mut ctx)?
+            .execute::<StructArray>(&mut ctx)?;
+        let out_keys = out
+            .unmasked_field(0)
+            .clone()
+            .execute::<VarBinViewArray>(&mut ctx)?;
+        let out_cnts = out
+            .unmasked_field(1)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        let mut actual: std::collections::BTreeMap<Option<String>, u64> = Default::default();
+        let vm = array_validity_mask(out_keys.validity()?, out.len(), &mut ctx)?;
+        let rv = out_keys.resolved_views();
+        for (i, &c) in out_cnts.as_slice::<u64>().iter().enumerate() {
+            let k = if vm.value(i) {
+                Some(std::str::from_utf8(rv.bytes(i)).unwrap().to_owned())
+            } else {
+                None
+            };
+            actual.insert(k, c);
+        }
+        assert_eq!(actual, expected);
+
+        // 2. ChunkedArray of DictArrays (2 chunks -> doubles every count).
+        let chunked = ChunkedArray::try_new(
+            vec![dict.clone(), dict],
+            batch
+                .dtype()
+                .as_struct_fields_opt()
+                .unwrap()
+                .field("k")
+                .unwrap(),
+        )?
+        .into_array();
+        let chunked_batch = StructArray::from_fields(&[("k", chunked)])?.into_array();
+        let k_expr2 = get_item("k", root()).bind(chunked_batch.dtype())?;
+        let out2 = eval_group_by_chunk(
+            &chunked_batch,
+            std::slice::from_ref(&k_expr2),
+            &aggs,
+            &mut ctx,
+        )?
+        .execute::<StructArray>(&mut ctx)?;
+        let out2_keys = out2
+            .unmasked_field(0)
+            .clone()
+            .execute::<VarBinViewArray>(&mut ctx)?;
+        let out2_cnts = out2
+            .unmasked_field(1)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        let mut actual2: std::collections::BTreeMap<Option<String>, u64> = Default::default();
+        let vm2 = array_validity_mask(out2_keys.validity()?, out2.len(), &mut ctx)?;
+        let rv2 = out2_keys.resolved_views();
+        for (i, &c) in out2_cnts.as_slice::<u64>().iter().enumerate() {
+            let k = if vm2.value(i) {
+                Some(std::str::from_utf8(rv2.bytes(i)).unwrap().to_owned())
+            } else {
+                None
+            };
+            actual2.insert(k, c);
+        }
+        let expected2: std::collections::BTreeMap<Option<String>, u64> =
+            expected.iter().map(|(k, &v)| (k.clone(), v * 2)).collect();
+        assert_eq!(actual2, expected2);
+
+        // 3. Low-cardinality VarBinView inline path (<= 8 keys) and spill (> 8 keys).
+        for n_distinct in [3usize, 12usize] {
+            let strs: Vec<String> = (0..100)
+                .map(|i| format!("key_{}", i % n_distinct))
+                .collect();
+            let vbv = VarBinViewArray::from_iter_str(strs.iter().map(String::as_str)).into_array();
+            let vbv_batch = StructArray::from_fields(&[("k", vbv)])?.into_array();
+            let k_expr3 = get_item("k", root()).bind(vbv_batch.dtype())?;
+            let out3 =
+                eval_group_by_chunk(&vbv_batch, std::slice::from_ref(&k_expr3), &aggs, &mut ctx)?
+                    .execute::<StructArray>(&mut ctx)?;
+            assert_eq!(out3.len(), n_distinct);
+            let total: u64 = out3
+                .unmasked_field(1)
+                .clone()
+                .execute::<PrimitiveArray>(&mut ctx)?
+                .as_slice::<u64>()
+                .iter()
+                .sum();
+            assert_eq!(total, 100);
+        }
+        Ok(())
+    }
+}
+
+enum ExtractedDictKey {
+    Constant {
+        scalar: Scalar,
+    },
+    Bool {
+        codes: Vec<u8>,
+        dtype: DType,
+    },
+    Dict {
+        codes: Vec<u32>,
+        values: ArrayRef,
+        dict_len: usize,
+        dtype: DType,
+    },
+}
+
+fn extract_multi_dict_key(
+    arr: &ArrayRef,
+    n: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ExtractedDictKey>> {
+    if let Some(c) = arr.as_opt::<Constant>() {
+        return Ok(Some(ExtractedDictKey::Constant {
+            scalar: c.scalar().clone(),
+        }));
+    }
+    if matches!(arr.dtype(), DType::Bool(_)) {
+        let bool_arr = arr.clone().execute::<BoolArray>(ctx)?;
+        let valid = array_validity_mask(bool_arr.validity()?, n, ctx)?;
+        let all_valid = valid.all_true();
+        let bits = bool_arr.to_bit_buffer();
+        let mut codes = Vec::with_capacity(n);
+        if all_valid {
+            for row in 0..n {
+                codes.push(u8::from(bits.value(row)));
+            }
+        } else {
+            for row in 0..n {
+                if valid.value(row) {
+                    codes.push(u8::from(bits.value(row)));
+                } else {
+                    codes.push(2);
+                }
+            }
+        }
+        return Ok(Some(ExtractedDictKey::Bool {
+            codes,
+            dtype: arr.dtype().clone(),
+        }));
+    }
+    if let Some(d) = arr.as_opt::<Dict>() {
+        let values = d.values().clone();
+        let dict_len = values.len();
+        // Ensure code + NULL sentinel fits in 21 bits (`<= 2_097_150`) and reasonable dict size.
+        if dict_len > 262_144 {
+            return Ok(None);
+        }
+        let codes_prim = d.codes().clone().execute::<PrimitiveArray>(ctx)?;
+        let codes_valid = array_validity_mask(codes_prim.validity()?, n, ctx)?;
+        let vals_valid = array_validity_mask(values.validity()?, dict_len, ctx)?;
+        let all_codes_valid = codes_valid.all_true();
+        let all_vals_valid = vals_valid.all_true();
+        let null_slot = u32::try_from(dict_len).unwrap_or(u32::MAX);
+        let mut codes = Vec::with_capacity(n);
+        match_each_integer_ptype!(codes_prim.ptype(), |C| {
+            let slice = codes_prim.as_slice::<C>();
+            if all_codes_valid && all_vals_valid {
+                for &c in slice {
+                    codes.push((c as usize).min(dict_len) as u32);
+                }
+            } else {
+                for (row, &c) in slice.iter().enumerate() {
+                    if !all_codes_valid && !codes_valid.value(row) {
+                        codes.push(null_slot);
+                    } else {
+                        let idx = c as usize;
+                        if idx < dict_len && (all_vals_valid || vals_valid.value(idx)) {
+                            codes.push(idx as u32);
+                        } else {
+                            codes.push(null_slot);
+                        }
+                    }
+                }
+            }
+        });
+        return Ok(Some(ExtractedDictKey::Dict {
+            codes,
+            values,
+            dict_len,
+            dtype: arr.dtype().clone(),
+        }));
+    }
+    Ok(None)
+}
+
+fn materialize_multi_dict_key_col(
+    key: &ExtractedDictKey,
+    slot_codes: &[u32],
+    out_len: usize,
+) -> VortexResult<ArrayRef> {
+    match key {
+        ExtractedDictKey::Constant { scalar } => {
+            Ok(ConstantArray::new(scalar.clone(), out_len).into_array())
+        }
+        ExtractedDictKey::Bool { dtype, .. } => {
+            let any_null = slot_codes.iter().any(|&c| c >= 2);
+            let mut bits = vortex_buffer::BitBufferMut::new_unset(out_len);
+            let validity = if any_null {
+                let mut vbits = vortex_buffer::BitBufferMut::new_unset(out_len);
+                for (i, &c) in slot_codes.iter().enumerate() {
+                    if c < 2 {
+                        vbits.set(i);
+                        if c == 1 {
+                            bits.set(i);
+                        }
+                    }
+                }
+                Validity::from(vbits.freeze())
+            } else {
+                for (i, &c) in slot_codes.iter().enumerate() {
+                    if c == 1 {
+                        bits.set(i);
+                    }
+                }
+                if dtype.is_nullable() {
+                    Validity::AllValid
+                } else {
+                    Validity::NonNullable
+                }
+            };
+            Ok(BoolArray::new(bits.freeze(), validity).into_array())
+        }
+        ExtractedDictKey::Dict {
+            values,
+            dict_len,
+            dtype,
+            ..
+        } => {
+            let null_sentinel = u32::try_from(*dict_len).unwrap_or(u32::MAX);
+            let any_null = slot_codes.contains(&null_sentinel);
+            let lookup_values = if any_null {
+                let nullable_dt = dtype.as_nullable();
+                let left = if values.dtype() == &nullable_dt {
+                    values.clone()
+                } else {
+                    values.cast(nullable_dt.clone())?
+                };
+                let right = ConstantArray::new(Scalar::null(nullable_dt.clone()), 1).into_array();
+                ChunkedArray::try_new(vec![left, right], nullable_dt)?.into_array()
+            } else {
+                values.clone()
+            };
+            let idx = PrimitiveArray::from_iter(slot_codes.iter().copied()).into_array();
+            let taken = lookup_values.take(idx)?;
+            if taken.dtype() == dtype {
+                Ok(taken)
+            } else {
+                taken.cast(dtype.clone())
+            }
+        }
+    }
+}
+
+fn try_eval_multi_dict_key_group_by(
+    batch: &ArrayRef,
+    key_arrays: &[ArrayRef],
+    aggs: &[AggRequest],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let n = batch.len();
+    let num_keys = key_arrays.len();
+    let mut extracted = Vec::with_capacity(num_keys);
+    let mut total_flat_slots: usize = 1;
+    let mut flat_fits = true;
+    let mut strides = Vec::with_capacity(num_keys);
+    for ka in key_arrays {
+        let Some(k) = extract_multi_dict_key(ka, n, ctx)? else {
+            return Ok(None);
+        };
+        let card = match &k {
+            ExtractedDictKey::Constant { .. } => 1usize,
+            ExtractedDictKey::Bool { .. } => 3usize,
+            ExtractedDictKey::Dict { dict_len, .. } => dict_len + 1,
+        };
+        strides.push(card);
+        if let Some(prod) = total_flat_slots.checked_mul(card)
+            && prod <= 65_536
+        {
+            total_flat_slots = prod;
+        } else {
+            flat_fits = false;
+        }
+        extracted.push(k);
+    }
+
+    let mut agg_inputs: Vec<(FastAggKind, Option<ArrayRef>, DType)> =
+        Vec::with_capacity(aggs.len());
+    for req in aggs {
+        let input_arr = match &req.input {
+            None => None,
+            Some(inp) => Some(eval_expr_preserving_encoding(batch, inp)?),
+        };
+        let input_dt = input_arr
+            .as_ref()
+            .map_or_else(|| req.input_dtype(), |a| a.dtype().clone());
+        let Some(kind) = FastAggKind::classify(req, &input_dt) else {
+            return Ok(None);
+        };
+        let out_dt = kind.output_dtype(req, &input_dt);
+        agg_inputs.push((kind, input_arr, out_dt));
+    }
+
+    let (row_slots, group_counts, active_slots, num_slots, per_key_codes) = if flat_fits {
+        let mut group_counts = vec![0u64; total_flat_slots];
+        let mut row_slots = Vec::with_capacity(n);
+        for row in 0..n {
+            let mut slot = 0usize;
+            for (k_idx, key) in extracted.iter().enumerate() {
+                let code = match key {
+                    ExtractedDictKey::Constant { .. } => 0usize,
+                    ExtractedDictKey::Bool { codes, .. } => codes[row] as usize,
+                    ExtractedDictKey::Dict { codes, .. } => codes[row] as usize,
+                };
+                slot = slot * strides[k_idx] + code;
+            }
+            group_counts[slot] += 1;
+            row_slots.push(slot as u32);
+        }
+        let active_slots: Vec<usize> = (0..total_flat_slots)
+            .filter(|&s| group_counts[s] > 0)
+            .collect();
+        let out_len = active_slots.len();
+        let mut per_key_codes: Vec<Vec<u32>> =
+            (0..num_keys).map(|_| Vec::with_capacity(out_len)).collect();
+        for &slot in &active_slots {
+            let mut rem = slot;
+            for k_idx in (0..num_keys).rev() {
+                let st = strides[k_idx];
+                let code = (rem % st) as u32;
+                rem /= st;
+                per_key_codes[k_idx].push(code);
+            }
+        }
+        (
+            row_slots,
+            group_counts,
+            active_slots,
+            total_flat_slots,
+            per_key_codes,
+        )
+    } else {
+        // High-cardinality dict combination (e.g. `(low_card_a, low_card_b, trace_id)`):
+        // pack 2..=3 dict codes into a single `u64` (21 bits each) or 4 codes (16 bits each)
+        // for zero-string-hash partial aggregation!
+        let shift = if num_keys <= 3 { 21u32 } else { 16u32 };
+        let max_code_allowed = (1usize << shift) - 1;
+        if strides.iter().any(|&st| st > max_code_allowed) {
+            return Ok(None);
+        }
+        let mut map: FxHashMap<u64, u32> = FxHashMap::with_capacity_and_hasher(
+            (n / 4).min(32_768),
+            Default::default(),
+        );
+        let mut group_counts: Vec<u64> = Vec::with_capacity((n / 4).min(32_768));
+        let mut packed_keys: Vec<u64> = Vec::with_capacity((n / 4).min(32_768));
+        let mut row_slots: Vec<u32> = Vec::with_capacity(n);
+        for row in 0..n {
+            let mut packed = 0u64;
+            for key in &extracted {
+                let code = match key {
+                    ExtractedDictKey::Constant { .. } => 0u64,
+                    ExtractedDictKey::Bool { codes, .. } => u64::from(codes[row]),
+                    ExtractedDictKey::Dict { codes, .. } => u64::from(codes[row]),
+                };
+                packed = (packed << shift) | code;
+            }
+            let slot = match map.entry(packed) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    let s = *e.get();
+                    group_counts[s as usize] += 1;
+                    s
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let s = group_counts.len() as u32;
+                    e.insert(s);
+                    group_counts.push(1);
+                    packed_keys.push(packed);
+                    s
+                }
+            };
+            row_slots.push(slot);
+        }
+        let out_len = group_counts.len();
+        let active_slots: Vec<usize> = (0..out_len).collect();
+        let mask = (1u64 << shift) - 1;
+        let mut per_key_codes: Vec<Vec<u32>> =
+            (0..num_keys).map(|_| Vec::with_capacity(out_len)).collect();
+        for &pk in &packed_keys {
+            let mut rem = pk;
+            for k_idx in (0..num_keys).rev() {
+                per_key_codes[k_idx].push((rem & mask) as u32);
+                rem >>= shift;
+            }
+        }
+        (row_slots, group_counts, active_slots, out_len, per_key_codes)
+    };
+
+    let out_len = active_slots.len();
+    let mut cols = Vec::with_capacity(num_keys + aggs.len());
+    for (k_idx, key) in extracted.iter().enumerate() {
+        cols.push(materialize_multi_dict_key_col(
+            key,
+            &per_key_codes[k_idx],
+            out_len,
+        )?);
+    }
+    for (kind, input_arr, out_dt) in agg_inputs {
+        let col = accumulate_slots(
+            &kind,
+            input_arr,
+            &row_slots,
+            &group_counts,
+            &active_slots,
+            num_slots,
+            &out_dt,
+            ctx,
+        )?;
+        cols.push(col);
+    }
+    let names = group_by_field_names(num_keys, aggs.len());
+    Ok(Some(
+        StructArray::try_new(names, cols, out_len, Validity::NonNullable)?.into_array(),
+    ))
 }

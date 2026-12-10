@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use parking_lot::RwLock;
 use vortex_array::ArrayRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -425,6 +426,7 @@ pub struct Scan {
     canonical_slots: Arc<CanonicalSlots>,
     dict_filter_cache: SharedDictFilterCache,
     conjunct_dyn_updates: Arc<[Option<DynamicExprUpdates>]>,
+    shared_dyn_proofs: Arc<[RwLock<Option<Arc<super::worker::CachedDynamicProofs>>>]>,
     ewma: Arc<ConjunctEwmaTable>,
     telemetry: Arc<SharedScanTelemetry>,
     cancelled: Arc<AtomicBool>,
@@ -525,6 +527,10 @@ impl Scan {
             .iter()
             .map(|c| DynamicExprUpdates::new(&c.eval))
             .collect();
+        let shared_dyn_proofs: Arc<[RwLock<Option<Arc<super::worker::CachedDynamicProofs>>>]> =
+            (0..conjunct_dyn_updates.len())
+                .map(|_| RwLock::new(None))
+                .collect();
         Self {
             plan,
             blueprint,
@@ -536,6 +542,7 @@ impl Scan {
             canonical_slots: Arc::new(CanonicalSlots::new()),
             dict_filter_cache: Arc::new(super::compute::ShardedDictFilterCache::new()),
             conjunct_dyn_updates,
+            shared_dyn_proofs,
             ewma: Arc::new(ConjunctEwmaTable::new()),
             telemetry: Arc::new(SharedScanTelemetry::new()),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -640,6 +647,12 @@ impl Scan {
             .conjuncts
             .iter()
             .map(|c| DynamicExprUpdates::new(&c.eval))
+            .collect();
+        self.shared_dyn_proofs = (0..self.conjunct_dyn_updates.len())
+            .map(|_| RwLock::new(None))
+            .collect();
+        self.shared_dyn_proofs = (0..self.conjunct_dyn_updates.len())
+            .map(|_| RwLock::new(None))
             .collect();
         self
     }
@@ -830,6 +843,7 @@ impl Scan {
             Arc::clone(&self.cancelled),
             Arc::clone(&self.dict_filter_cache),
             Arc::clone(&self.conjunct_dyn_updates),
+            Arc::clone(&self.shared_dyn_proofs),
             self.priority_order.clone(),
             self.row_idx_offset,
             self.chunking,

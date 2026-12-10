@@ -723,6 +723,35 @@ impl ScandalAggExec {
         partition: usize,
         ticket: AggStreamTicket,
     ) -> DFResult<Option<RecordBatch>> {
+        // 0-footer fast path: pure `COUNT(*)` answered directly by an attached exact row index
+        // (e.g. a column-scoped token postings sidecar using O(1) `doc_freq` or exact RunSet count)
+        // without opening a single Vortex file footer or reading any payload column.
+        if self.aggs.len() == 1
+            && matches!(self.aggs[0], ScandalAggExpr::CountStar)
+            && self.source.pushed_predicates().is_empty()
+            && self.source.dynamic_filters().is_empty()
+            && !self.source.has_deletes()
+            && !self.source.has_file_row_ranges()
+            && let Some(exact_idx) = self.source.exact_row_index()
+        {
+            if partition > 0 {
+                return Ok(None);
+            }
+            let all_files: Vec<usize> = (0..exact_idx.num_files()).collect();
+            let counts = exact_idx.eval_counts(&all_files).await?;
+            let total: u64 = counts.into_iter().sum();
+            let col: ArrowArrayRef = match self.output_schema.field(0).data_type() {
+                DataType::UInt64 => Arc::new(UInt64Array::from(vec![total])),
+                _ => Arc::new(Int64Array::from(vec![
+                    i64::try_from(total).unwrap_or(i64::MAX),
+                ])),
+            };
+            return Ok(Some(RecordBatch::try_new(
+                Arc::clone(&self.output_schema),
+                vec![col],
+            )?));
+        }
+
         let shared = ticket
             .slot
             .cell

@@ -40,13 +40,17 @@ use scandal_parquet::ParquetPlanBuilder;
 use scandal_vortex::{DEFAULT_VORTEX_MORSEL_ROWS, VortexPlanBuilder};
 use tokio::sync::OnceCell;
 use vortex_array::dtype::DType;
-use vortex_expr::Expression;
 use vortex_arrow::ArrowSessionExt;
+use vortex_expr::Expression;
 use vortex_session::VortexSession;
 
+use crate::exact_index::{
+    ExactRowIndexProvider, FileManifestBounds, LazyFooterLoader, SubsetExactRowIndex,
+    SubsetLazyFooterLoader, intersect_range_slices, truncate_ranges_to_limit,
+};
 use crate::expr::{
     OpenTimeDynamicPruning, PushedPredicate, TranslatedFilter, contains_dynamic_filter,
-    convert_dynamic_filter_to_vortex, extract_dynamic_field_ids,
+    convert_dynamic_filter_prefix_to_vortex, convert_dynamic_filter_to_vortex_with_prefix_flag, extract_dynamic_field_ids,
     extract_open_time_dynamic_pruning_opts, remap_physical_expr_to_table, translate_physical_expr,
 };
 use crate::provider::{
@@ -111,6 +115,9 @@ pub struct ScandalExec {
     cached_files: Option<Arc<[CachedFileMetadata]>>,
     file_row_ranges: Option<Arc<[Option<Vec<Range<u64>>>]>>,
     file_deleted_rows: Option<Arc<[Option<RowSet>]>>,
+    exact_row_index: Option<Arc<dyn ExactRowIndexProvider>>,
+    lazy_footer_loader: Option<Arc<dyn LazyFooterLoader>>,
+    file_manifest_bounds: Option<Arc<FileManifestBounds>>,
     kv_cache: Option<Arc<ScanKvCache>>,
     config: ScandalTableConfig,
     vortex_session: VortexSession,
@@ -220,6 +227,9 @@ impl ScandalExec {
             cached_files: None,
             file_row_ranges: None,
             file_deleted_rows: None,
+            exact_row_index: None,
+            lazy_footer_loader: None,
+            file_manifest_bounds: None,
             kv_cache,
             config,
             vortex_session,
@@ -275,6 +285,67 @@ impl ScandalExec {
         file_deleted_rows: Option<Arc<[Option<RowSet>]>>,
     ) -> Self {
         self.file_deleted_rows = file_deleted_rows;
+        self
+    }
+
+    /// Attaches a format-agnostic exact secondary row index (e.g. compact token postings).
+    #[must_use]
+    pub fn with_exact_row_index(
+        mut self,
+        exact_row_index: Option<Arc<dyn ExactRowIndexProvider>>,
+    ) -> Self {
+        self.exact_row_index = exact_row_index;
+        self
+    }
+
+    /// Attaches an on-demand file footer loader so scans open only the files they actually touch.
+    #[must_use]
+    pub fn with_lazy_footer_loader(
+        mut self,
+        lazy_footer_loader: Option<Arc<dyn LazyFooterLoader>>,
+    ) -> Self {
+        self.lazy_footer_loader = lazy_footer_loader;
+        self
+    }
+
+    /// Attaches per-file manifest `[min, max]` bounds known without opening file footers.
+    #[must_use]
+    pub fn with_file_manifest_bounds(
+        mut self,
+        file_manifest_bounds: Option<Arc<FileManifestBounds>>,
+    ) -> Self {
+        self.file_manifest_bounds = file_manifest_bounds;
+        self
+    }
+
+    /// Returns the attached exact secondary row index, if any.
+    #[must_use]
+    pub fn exact_row_index(&self) -> Option<&Arc<dyn ExactRowIndexProvider>> {
+        self.exact_row_index.as_ref()
+    }
+
+    /// Returns the attached lazy footer loader, if any.
+    #[must_use]
+    pub fn lazy_footer_loader(&self) -> Option<&Arc<dyn LazyFooterLoader>> {
+        self.lazy_footer_loader.as_ref()
+    }
+
+    /// Returns per-file manifest bounds, if any.
+    #[must_use]
+    pub fn file_manifest_bounds(&self) -> Option<&Arc<FileManifestBounds>> {
+        self.file_manifest_bounds.as_ref()
+    }
+
+    /// Returns per-file surviving row ranges, if any.
+    #[must_use]
+    pub fn file_row_ranges(&self) -> Option<&Arc<[Option<Vec<Range<u64>>>]>> {
+        self.file_row_ranges.as_ref()
+    }
+
+    /// Clones this `ScandalExec` with additional runtime dynamic filters.
+    #[must_use]
+    pub fn with_dynamic_filters_vec(mut self, dynamic_filters: Vec<Arc<dyn PhysicalExpr>>) -> Self {
+        self.dynamic_filters = dynamic_filters;
         self
     }
 
@@ -635,7 +706,10 @@ impl ScandalExec {
         next.col_perm = Arc::from((0..n).collect::<Vec<_>>());
         next.is_identity_perm = true;
         next.nested_field_masks = None;
-        next.cache = Arc::new(build_plan_properties(&output_schema, self.output_partitions));
+        next.cache = Arc::new(build_plan_properties(
+            &output_schema,
+            self.output_partitions,
+        ));
         next
     }
 
@@ -658,7 +732,10 @@ impl ScandalExec {
         next.sorted_projected_schema = Arc::clone(&output_schema);
         next.col_perm = Arc::from(identity.as_slice());
         next.is_identity_perm = true;
-        next.cache = Arc::new(build_plan_properties(&output_schema, self.output_partitions));
+        next.cache = Arc::new(build_plan_properties(
+            &output_schema,
+            self.output_partitions,
+        ));
         next
     }
 
@@ -768,6 +845,9 @@ impl ScandalExec {
             cached_files: self.cached_files.as_ref().map(Arc::clone),
             file_row_ranges: self.file_row_ranges.as_ref().map(Arc::clone),
             file_deleted_rows: self.file_deleted_rows.as_ref().map(Arc::clone),
+            exact_row_index: self.exact_row_index.as_ref().map(Arc::clone),
+            lazy_footer_loader: self.lazy_footer_loader.as_ref().map(Arc::clone),
+            file_manifest_bounds: self.file_manifest_bounds.as_ref().map(Arc::clone),
             kv_cache: self.kv_cache.as_ref().map(Arc::clone),
             config: self.config.clone(),
             vortex_session: self.vortex_session.clone(),
@@ -782,27 +862,134 @@ impl ScandalExec {
         }
     }
 
+    #[expect(dead_code)]
     pub(crate) fn cached_file_count(&self) -> usize {
         self.cached_files.as_ref().map_or(0, |c| c.len())
     }
 
-    pub(crate) fn with_selected_files(&self, selected: &[usize]) -> Self {
-        let mut clone = self.fresh_clone();
-        let n = self.cached_file_count();
-        if n > 0 {
-            let mut ranges: Vec<Option<Vec<Range<u64>>>> = vec![Some(Vec::new()); n];
-            for &idx in selected {
-                if idx < n {
-                    ranges[idx] = self
-                        .file_row_ranges
-                        .as_ref()
-                        .and_then(|arr| arr.get(idx).cloned())
-                        .flatten();
+    fn subset_storage_by_indices(&self, indices: &[usize]) -> ScandalStorage {
+        match &self.storage {
+            ScandalStorage::LocalFiles { files } => {
+                let sub: Vec<_> = indices
+                    .iter()
+                    .filter_map(|&i| files.get(i).cloned())
+                    .collect();
+                ScandalStorage::LocalFiles {
+                    files: Arc::from(sub),
                 }
             }
-            clone.file_row_ranges = Some(Arc::from(ranges));
+            ScandalStorage::ObjectStore { store, objects } => {
+                let sub: Vec<_> = indices
+                    .iter()
+                    .filter_map(|&i| objects.get(i).cloned())
+                    .collect();
+                ScandalStorage::ObjectStore {
+                    store: Arc::clone(store),
+                    objects: Arc::from(sub),
+                }
+            }
+            ScandalStorage::Mixed { store, partitions } => {
+                let sub: Vec<_> = indices
+                    .iter()
+                    .filter_map(|&i| partitions.get(i).cloned())
+                    .collect();
+                ScandalStorage::Mixed {
+                    store: Arc::clone(store),
+                    partitions: Arc::from(sub),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn with_selected_files(&self, selected: &[usize]) -> Self {
+        let mut clone = self.fresh_clone();
+        let n = self.storage.num_files();
+        if n == 0 {
+            return clone;
+        }
+        let valid: Vec<usize> = selected.iter().copied().filter(|&i| i < n).collect();
+        clone.storage = self.subset_storage_by_indices(&valid);
+        if let Some(ref cf) = self.cached_files {
+            let sub_cf: Vec<_> = valid.iter().filter_map(|&i| cf.get(i).cloned()).collect();
+            clone.cached_files = Some(Arc::from(sub_cf));
+        }
+        if let Some(ref fr) = self.file_row_ranges {
+            let sub_fr: Vec<_> = valid
+                .iter()
+                .map(|&i| fr.get(i).cloned().flatten())
+                .collect();
+            clone.file_row_ranges = Some(Arc::from(sub_fr));
+        }
+        if let Some(ref fd) = self.file_deleted_rows {
+            let sub_fd: Vec<_> = valid
+                .iter()
+                .map(|&i| fd.get(i).cloned().flatten())
+                .collect();
+            clone.file_deleted_rows = Some(Arc::from(sub_fd));
+        }
+        if let Some(ref bounds) = self.file_manifest_bounds {
+            clone.file_manifest_bounds = Some(Arc::new(bounds.subset(&valid)));
+        }
+        if let Some(ref idx) = self.exact_row_index {
+            clone.exact_row_index = Some(Arc::new(SubsetExactRowIndex::new(
+                Arc::clone(idx),
+                valid.clone(),
+            )));
+        }
+        if let Some(ref loader) = self.lazy_footer_loader {
+            clone.lazy_footer_loader = Some(Arc::new(SubsetLazyFooterLoader::new(
+                Arc::clone(loader),
+                valid,
+            )));
         }
         clone
+    }
+
+    /// On-demand hydration of cached Vortex footers and `ZonedV2` segments for `expr` via
+    /// [`LazyFooterLoader`] when `cached_files` was left `None` for zero-eager-footer planning.
+    pub(crate) async fn ensure_cached_vortex_metadata(
+        &self,
+        expr: &vortex_expr::Expression,
+    ) -> DFResult<Option<Self>> {
+        if self.cached_files.is_some()
+            || self.format != ScandalFormat::Vortex
+            || self.with_row_address
+            || self.exact_row_index.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(loader) = self.lazy_footer_loader.as_ref() else {
+            return Ok(None);
+        };
+        let n = self.storage.num_files();
+        if n == 0 {
+            return Ok(None);
+        }
+        let mut needed_cols: Vec<FieldId> = Vec::new();
+        let mut variant_targets = Vec::new();
+        scandal_vortex::collect_promoted_variant_targets_unbound(expr, &mut variant_targets);
+        for t in &variant_targets {
+            if let Ok(idx) = self.table_schema.index_of(t.0.as_ref()) {
+                let fid = FieldId(idx);
+                if !needed_cols.contains(&fid) {
+                    needed_cols.push(fid);
+                }
+            }
+        }
+        if needed_cols.is_empty()
+            && let Some(col_name) = expr
+                .as_opt::<vortex_array::scalar_fn::builtin::get_item::GetItem>()
+                .filter(|_| expr.children().len() == 1 && expr.child(0).is_root())
+            && let Ok(idx) = self.table_schema.index_of(col_name.as_ref())
+        {
+            needed_cols.push(FieldId(idx));
+        }
+        let all_files: Vec<usize> = (0..n).collect();
+        let loaded = loader.load_files(&all_files, &needed_cols).await?;
+        Ok(Some(
+            self.fresh_clone()
+                .with_cached_metadata(Some(Arc::from(loaded))),
+        ))
     }
 
     /// Reads whole-file `min` (or `max`) `i64` bounds for `val_expr` directly from cached Vortex
@@ -821,7 +1008,10 @@ impl ScandalExec {
         use vortex_layout::layouts::flat::Flat;
         use vortex_layout::layouts::zoned::Zoned;
 
-        if self.format != ScandalFormat::Vortex || self.with_row_address {
+        if self.format != ScandalFormat::Vortex
+            || self.with_row_address
+            || self.exact_row_index.is_some()
+        {
             return None;
         }
         let cached = self.cached_files.as_ref()?;
@@ -933,7 +1123,8 @@ impl ScandalExec {
                             && let Ok(st) = arr.execute::<StructArray>(&mut ctx)
                             && let Ok(Some(stat_col)) = canon_stat_field(&st, stat, &mut ctx)
                         {
-                            let trunc_col = canon_named_field(&st, trunc_name, &mut ctx).ok().flatten();
+                            let trunc_col =
+                                canon_named_field(&st, trunc_name, &mut ctx).ok().flatten();
                             let mut all_known = true;
                             for z in 0..nzones {
                                 let is_trunc = trunc_col
@@ -955,7 +1146,13 @@ impl ScandalExec {
                                 };
                                 bound = Some(match bound {
                                     None => v,
-                                    Some(cur) => if is_max { cur.max(v) } else { cur.min(v) },
+                                    Some(cur) => {
+                                        if is_max {
+                                            cur.max(v)
+                                        } else {
+                                            cur.min(v)
+                                        }
+                                    }
                                 });
                             }
                             if !all_known {
@@ -966,6 +1163,497 @@ impl ScandalExec {
                 }
             }
             out.push((bound, file_idx));
+        }
+
+        Some(out)
+    }
+
+    /// Clones this [`ScandalExec`] narrowing scanning strictly to the specified `(file_idx, ranges)`
+    /// pairs (all other files receive empty row ranges and are skipped with zero I/O).
+    pub(crate) fn with_selected_file_ranges(&self, selected: &[(usize, Vec<Range<u64>>)]) -> Self {
+        let mut clone = self.fresh_clone();
+        let n = self.storage.num_files();
+        if n == 0 {
+            return clone;
+        }
+        let mut indices = Vec::with_capacity(selected.len());
+        let mut ranges = Vec::with_capacity(selected.len());
+        for (idx, rs) in selected {
+            if *idx < n && !rs.is_empty() {
+                indices.push(*idx);
+                ranges.push(Some(rs.clone()));
+            }
+        }
+        clone.storage = self.subset_storage_by_indices(&indices);
+        if let Some(ref cf) = self.cached_files {
+            let sub_cf: Vec<_> = indices.iter().filter_map(|&i| cf.get(i).cloned()).collect();
+            clone.cached_files = Some(Arc::from(sub_cf));
+        }
+        clone.file_row_ranges = Some(Arc::from(ranges));
+        if let Some(ref fd) = self.file_deleted_rows {
+            let sub_fd: Vec<_> = indices
+                .iter()
+                .map(|&i| fd.get(i).cloned().flatten())
+                .collect();
+            clone.file_deleted_rows = Some(Arc::from(sub_fd));
+        }
+        if let Some(ref bounds) = self.file_manifest_bounds {
+            clone.file_manifest_bounds = Some(Arc::new(bounds.subset(&indices)));
+        }
+        if let Some(ref idx) = self.exact_row_index {
+            clone.exact_row_index = Some(Arc::new(SubsetExactRowIndex::new(
+                Arc::clone(idx),
+                indices.clone(),
+            )));
+        }
+        if let Some(ref loader) = self.lazy_footer_loader {
+            clone.lazy_footer_loader = Some(Arc::new(SubsetLazyFooterLoader::new(
+                Arc::clone(loader),
+                indices,
+            )));
+        }
+        clone
+    }
+
+    /// Partitions all rows of cached Vortex files using finest-granularity `ZonedV2` per-zone
+    /// `(min, max, null_count)` stats for a microsecond-timestamp `i64` expression into:
+    /// - 24 constant-hour buckets (`hour_buckets[h]`: `(file_idx, coalesced_ranges)` where every
+    ///   row is provably non-null and maps to UTC hour `h`), and
+    /// - `mixed`: boundary/nullable/unknown zones requiring the timestamp column to be read.
+    pub(crate) fn cached_vortex_zone_i64_hours(
+        &self,
+        ts_expr: &vortex_expr::Expression,
+    ) -> Option<ZoneHourPartition> {
+        use vortex_array::VortexSessionExecute as _;
+        use vortex_array::arrays::StructArray;
+        use vortex_array::serde::SerializedArray;
+        use vortex_array::stats::Stat;
+        use vortex_layout::layouts::file_stats::FileStats;
+        use vortex_layout::layouts::flat::Flat;
+        use vortex_layout::layouts::zoned::Zoned;
+
+        const US_PER_HOUR: i64 = 3_600_000_000;
+
+        if self.format != ScandalFormat::Vortex
+            || self.with_row_address
+            || self.exact_row_index.is_some()
+        {
+            return None;
+        }
+        let cached = self.cached_files.as_ref()?;
+        if cached.is_empty() {
+            return None;
+        }
+
+        let mut variant_targets = Vec::new();
+        scandal_vortex::collect_promoted_variant_targets_unbound(ts_expr, &mut variant_targets);
+        let direct_col: Option<String> = if variant_targets.is_empty() {
+            ts_expr
+                .as_opt::<vortex_array::scalar_fn::builtin::get_item::GetItem>()
+                .filter(|_| ts_expr.children().len() == 1 && ts_expr.child(0).is_root())
+                .map(|n| n.as_ref().to_string())
+        } else {
+            None
+        };
+        if variant_targets.len() != 1 && direct_col.is_none() {
+            return None;
+        }
+
+        fn push_coalesced(out: &mut Vec<Range<u64>>, r: Range<u64>) {
+            if r.start >= r.end {
+                return;
+            }
+            if let Some(last) = out.last_mut()
+                && last.end == r.start
+            {
+                last.end = r.end;
+            } else {
+                out.push(r);
+            }
+        }
+
+        fn intersect_with_existing(
+            r: Range<u64>,
+            existing: Option<&[Range<u64>]>,
+            out: &mut Vec<Range<u64>>,
+        ) {
+            let Some(ex) = existing else {
+                push_coalesced(out, r);
+                return;
+            };
+            for er in ex {
+                let s = r.start.max(er.start);
+                let e = r.end.min(er.end);
+                if s < e {
+                    push_coalesced(out, s..e);
+                }
+            }
+        }
+
+        let mut ctx = self.vortex_session.create_execution_ctx();
+        let mut hour_buckets: [Vec<(usize, Vec<Range<u64>>)>; 24] =
+            std::array::from_fn(|_| Vec::new());
+        let mut mixed: Vec<(usize, Vec<Range<u64>>)> = Vec::new();
+        let mut constant_rows = 0u64;
+        let mut total_rows = 0u64;
+
+        for (file_idx, item) in cached.iter().enumerate() {
+            let existing_ranges: Option<&[Range<u64>]> = self
+                .file_row_ranges
+                .as_ref()
+                .and_then(|fr| fr.get(file_idx))
+                .and_then(|opt| opt.as_deref());
+            if let Some(ex) = existing_ranges
+                && ex.is_empty()
+            {
+                continue;
+            }
+            let CachedFileMetadata::Vortex {
+                footer,
+                zone_segments,
+                ..
+            } = item
+            else {
+                return None;
+            };
+
+            let file_rows = footer.layout().row_count();
+            if file_rows == 0 {
+                continue;
+            }
+
+            let field_layout_opt = if let Some((src_col, path, dt)) = variant_targets.first() {
+                scandal_vortex::resolve_complete_shredded_leaf(footer.layout(), src_col, path, dt)
+                    .ok()
+                    .flatten()
+            } else if let Some(ref col_name) = direct_col {
+                let mut root = Arc::clone(footer.layout());
+                while let Some(fs) = root.as_opt::<FileStats>() {
+                    root = match fs.child() {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    };
+                }
+                root.dtype()
+                    .as_struct_fields_opt()
+                    .and_then(|sf| sf.find(col_name.as_str()))
+                    .and_then(|idx| root.slot(idx + 1).ok().flatten())
+            } else {
+                None
+            };
+
+            let mut file_hours: [Vec<Range<u64>>; 24] = std::array::from_fn(|_| Vec::new());
+            let mut file_mixed: Vec<Range<u64>> = Vec::new();
+            let mut handled = false;
+
+            if let Some(mut fl) = field_layout_opt {
+                while let Some(fs) = fl.as_opt::<FileStats>() {
+                    fl = match fs.child() {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    };
+                }
+                if let Some(zoned) = fl.as_opt::<Zoned>()
+                    && let Some((slot_idx, zone_len)) = zoned
+                        .zone_maps()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, zm)| !zm.aggregate_fns().is_empty())
+                        .filter_map(|(idx, zm)| {
+                            let zl = u64::try_from(zm.zone_len()).ok()?;
+                            (zl > 0).then_some((idx + 1, zl))
+                        })
+                        .min_by_key(|&(_, zl)| zl)
+                    && let Ok(Some(stats_layout)) = fl.slot(slot_idx)
+                    && let Some(flat) = stats_layout.as_opt::<Flat>()
+                    && let Some(&seg_id) = stats_layout.segment_ids().first()
+                    && let Some(handle) = zone_segments.get(&(*seg_id))
+                {
+                    let nzones = usize::try_from(stats_layout.row_count()).unwrap_or(0);
+                    if nzones > 0
+                        && let Ok(parts) = match flat.array_tree() {
+                            Some(tree) => SerializedArray::from_flatbuffer_and_segment(
+                                tree.clone(),
+                                handle.clone(),
+                            ),
+                            None => SerializedArray::try_from(handle.clone()),
+                        }
+                        && let Ok(arr) = parts.decode(
+                            stats_layout.dtype(),
+                            nzones,
+                            flat.array_ctx(),
+                            &self.vortex_session,
+                        )
+                        && let Ok(st) = arr.execute::<StructArray>(&mut ctx)
+                        && let Ok(Some(min_col)) = canon_stat_field(&st, Stat::Min, &mut ctx)
+                        && let Ok(Some(max_col)) = canon_stat_field(&st, Stat::Max, &mut ctx)
+                        && let Ok(Some(nc_col)) = canon_stat_field(&st, Stat::NullCount, &mut ctx)
+                    {
+                        let min_trunc = canon_named_field(&st, "min_is_truncated", &mut ctx)
+                            .ok()
+                            .flatten();
+                        let max_trunc = canon_named_field(&st, "max_is_truncated", &mut ctx)
+                            .ok()
+                            .flatten();
+
+                        let mut covered_end = 0u64;
+                        for z in 0..nzones {
+                            let start = (z as u64).saturating_mul(zone_len);
+                            if start >= file_rows {
+                                break;
+                            }
+                            let end = start.saturating_add(zone_len).min(file_rows);
+                            covered_end = end;
+
+                            let is_mt = min_trunc
+                                .as_ref()
+                                .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
+                                .and_then(|s| s.as_bool_opt()?.value())
+                                .unwrap_or(false);
+                            let is_xt = max_trunc
+                                .as_ref()
+                                .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
+                                .and_then(|s| s.as_bool_opt()?.value())
+                                .unwrap_or(false);
+                            let nc_opt = nc_col
+                                .execute_scalar(z, &mut ctx)
+                                .ok()
+                                .and_then(|s| s.as_primitive_opt()?.as_::<u64>());
+                            let mn_opt = min_col
+                                .execute_scalar(z, &mut ctx)
+                                .ok()
+                                .and_then(|s| s.as_primitive_opt()?.as_::<i64>());
+                            let mx_opt = max_col
+                                .execute_scalar(z, &mut ctx)
+                                .ok()
+                                .and_then(|s| s.as_primitive_opt()?.as_::<i64>());
+
+                            if !is_mt
+                                && !is_xt
+                                && nc_opt == Some(0)
+                                && let (Some(mn), Some(mx)) = (mn_opt, mx_opt)
+                            {
+                                let h_min = mn.div_euclid(US_PER_HOUR);
+                                let h_max = mx.div_euclid(US_PER_HOUR);
+                                if h_min == h_max {
+                                    let h = h_min.rem_euclid(24) as usize;
+                                    intersect_with_existing(
+                                        start..end,
+                                        existing_ranges,
+                                        &mut file_hours[h],
+                                    );
+                                    continue;
+                                }
+                            }
+                            intersect_with_existing(start..end, existing_ranges, &mut file_mixed);
+                        }
+                        if covered_end < file_rows {
+                            intersect_with_existing(
+                                covered_end..file_rows,
+                                existing_ranges,
+                                &mut file_mixed,
+                            );
+                        }
+                        handled = true;
+                    }
+                }
+            }
+
+            if !handled {
+                intersect_with_existing(0..file_rows, existing_ranges, &mut file_mixed);
+            }
+
+            for h in 0..24 {
+                if !file_hours[h].is_empty() {
+                    let rows_h: u64 = file_hours[h].iter().map(|r| r.end - r.start).sum();
+                    constant_rows += rows_h;
+                    total_rows += rows_h;
+                    hour_buckets[h].push((file_idx, std::mem::take(&mut file_hours[h])));
+                }
+            }
+            if !file_mixed.is_empty() {
+                let rows_m: u64 = file_mixed.iter().map(|r| r.end - r.start).sum();
+                total_rows += rows_m;
+                mixed.push((file_idx, file_mixed));
+            }
+        }
+
+        Some(ZoneHourPartition {
+            hour_buckets,
+            mixed,
+            constant_rows,
+            total_rows,
+        })
+    }
+
+    /// Fast in-memory extraction of per-file whole-column `i64` `(min, max)` bounds from cached
+    /// Vortex `ZonedV2` `zones_0` segments (zero disk I/O), returning `(Option<(min, max)>, file_idx)`
+    /// for every active file.
+    pub(crate) fn cached_vortex_file_i64_min_max(
+        &self,
+        val_expr: &vortex_expr::Expression,
+    ) -> Option<Vec<(Option<(i64, i64)>, usize)>> {
+        use vortex_array::VortexSessionExecute as _;
+        use vortex_array::arrays::StructArray;
+        use vortex_array::serde::SerializedArray;
+        use vortex_array::stats::Stat;
+        use vortex_layout::layouts::file_stats::FileStats;
+        use vortex_layout::layouts::flat::Flat;
+        use vortex_layout::layouts::zoned::Zoned;
+
+        if self.format != ScandalFormat::Vortex
+            || self.with_row_address
+            || self.exact_row_index.is_some()
+        {
+            return None;
+        }
+        let cached = self.cached_files.as_ref()?;
+        if cached.is_empty() {
+            return None;
+        }
+
+        let mut variant_targets = Vec::new();
+        scandal_vortex::collect_promoted_variant_targets_unbound(val_expr, &mut variant_targets);
+        let direct_col: Option<String> = if variant_targets.is_empty() {
+            val_expr
+                .as_opt::<vortex_array::scalar_fn::builtin::get_item::GetItem>()
+                .filter(|_| val_expr.children().len() == 1 && val_expr.child(0).is_root())
+                .map(|n| n.as_ref().to_string())
+        } else {
+            None
+        };
+        if variant_targets.len() != 1 && direct_col.is_none() {
+            return None;
+        }
+
+        let mut ctx = self.vortex_session.create_execution_ctx();
+        let mut out = Vec::with_capacity(cached.len());
+
+        for (file_idx, item) in cached.iter().enumerate() {
+            if let Some(ref fr) = self.file_row_ranges
+                && let Some(Some(ranges)) = fr.get(file_idx)
+                && ranges.is_empty()
+            {
+                continue;
+            }
+            let CachedFileMetadata::Vortex {
+                footer,
+                zone_segments,
+                ..
+            } = item
+            else {
+                return None;
+            };
+
+            let field_layout_opt = if let Some((src_col, path, dt)) = variant_targets.first() {
+                scandal_vortex::resolve_complete_shredded_leaf(footer.layout(), src_col, path, dt)
+                    .ok()
+                    .flatten()
+            } else if let Some(ref col_name) = direct_col {
+                let mut root = Arc::clone(footer.layout());
+                while let Some(fs) = root.as_opt::<FileStats>() {
+                    root = match fs.child() {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    };
+                }
+                root.dtype()
+                    .as_struct_fields_opt()
+                    .and_then(|sf| sf.find(col_name.as_str()))
+                    .and_then(|idx| root.slot(idx + 1).ok().flatten())
+            } else {
+                None
+            };
+
+            let mut bounds: Option<(i64, i64)> = None;
+            if let Some(mut fl) = field_layout_opt {
+                while let Some(fs) = fl.as_opt::<FileStats>() {
+                    fl = match fs.child() {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    };
+                }
+                if let Some(zoned) = fl.as_opt::<Zoned>()
+                    && let Some((slot_idx, _)) = zoned
+                        .zone_maps()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, zm)| !zm.aggregate_fns().is_empty())
+                        .filter_map(|(idx, zm)| {
+                            let zl = u64::try_from(zm.zone_len()).ok()?;
+                            (zl > 0).then_some((idx + 1, zl))
+                        })
+                        .max_by_key(|&(_, zl)| zl)
+                    && let Ok(Some(stats_layout)) = fl.slot(slot_idx)
+                    && let Some(flat) = stats_layout.as_opt::<Flat>()
+                    && let Some(&seg_id) = stats_layout.segment_ids().first()
+                    && let Some(handle) = zone_segments.get(&(*seg_id))
+                {
+                    let nzones = usize::try_from(stats_layout.row_count()).unwrap_or(0);
+                    if nzones > 0
+                        && let Ok(parts) = match flat.array_tree() {
+                            Some(tree) => SerializedArray::from_flatbuffer_and_segment(
+                                tree.clone(),
+                                handle.clone(),
+                            ),
+                            None => SerializedArray::try_from(handle.clone()),
+                        }
+                        && let Ok(arr) = parts.decode(
+                            stats_layout.dtype(),
+                            nzones,
+                            flat.array_ctx(),
+                            &self.vortex_session,
+                        )
+                        && let Ok(st) = arr.execute::<StructArray>(&mut ctx)
+                        && let Ok(Some(min_col)) = canon_stat_field(&st, Stat::Min, &mut ctx)
+                        && let Ok(Some(max_col)) = canon_stat_field(&st, Stat::Max, &mut ctx)
+                    {
+                        let min_trunc = canon_named_field(&st, "min_is_truncated", &mut ctx)
+                            .ok()
+                            .flatten();
+                        let max_trunc = canon_named_field(&st, "max_is_truncated", &mut ctx)
+                            .ok()
+                            .flatten();
+                        let mut all_known = true;
+                        for z in 0..nzones {
+                            let is_mt = min_trunc
+                                .as_ref()
+                                .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
+                                .and_then(|s| s.as_bool_opt()?.value())
+                                .unwrap_or(false);
+                            let is_xt = max_trunc
+                                .as_ref()
+                                .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
+                                .and_then(|s| s.as_bool_opt()?.value())
+                                .unwrap_or(false);
+                            if is_mt || is_xt {
+                                all_known = false;
+                                break;
+                            }
+                            let mn_opt = min_col
+                                .execute_scalar(z, &mut ctx)
+                                .ok()
+                                .and_then(|s| s.as_primitive_opt()?.as_::<i64>());
+                            let mx_opt = max_col
+                                .execute_scalar(z, &mut ctx)
+                                .ok()
+                                .and_then(|s| s.as_primitive_opt()?.as_::<i64>());
+                            let (Some(mn), Some(mx)) = (mn_opt, mx_opt) else {
+                                all_known = false;
+                                break;
+                            };
+                            bounds = Some(match bounds {
+                                None => (mn, mx),
+                                Some((cmn, cmx)) => (cmn.min(mn), cmx.max(mx)),
+                            });
+                        }
+                        if !all_known {
+                            bounds = None;
+                        }
+                    }
+                }
+            }
+            out.push((bounds, file_idx));
         }
 
         Some(out)
@@ -1111,7 +1799,9 @@ impl ScandalExec {
         zone_cols.sort_unstable();
         zone_cols.dedup();
 
-        let is_topk_zone_order = self.zone_sort_order.is_some();
+        let zone_sort_order_opt = self.zone_sort_order;
+        let is_topk_zone_order = zone_sort_order_opt.is_some();
+        let output_partitions_val = self.output_partitions;
         let is_ordered_scan = self.ordered_sort_spec.is_some();
         let ordered_lead_col = self.ordered_sort_spec.as_ref().map(|s| s.lead_col);
         let ordered_page_pq = self
@@ -1137,12 +1827,24 @@ impl ScandalExec {
 
         let mut all_preds = self.pushed_predicates.clone();
         for dyn_expr in &self.dynamic_filters {
-            if let Some(pred) = convert_dynamic_filter_to_vortex(
+            let has_prefix = if let Some(prefix_pred) = convert_dynamic_filter_prefix_to_vortex(
+                dyn_expr,
+                &self.projection,
+                &self.table_schema,
+                &self.vortex_session,
+            ) {
+                all_preds.push(prefix_pred);
+                true
+            } else {
+                false
+            };
+            if let Some(pred) = convert_dynamic_filter_to_vortex_with_prefix_flag(
                 dyn_expr,
                 &self.projection,
                 &self.table_schema,
                 &self.projected_schema,
                 &self.vortex_session,
+                has_prefix,
             ) {
                 all_preds.push(pred);
             }
@@ -1166,9 +1868,9 @@ impl ScandalExec {
             let f = PushedPredicate::bind_conjunction(preds, dt).map_err(vortex_to_df_err)?;
             if let Some(ref out_exprs) = self.pushed_output_exprs {
                 let packed = vortex_expr::pack(
-                    out_exprs
-                        .iter()
-                        .map(|(n, e)| (vortex_array::dtype::FieldName::from(n.as_str()), e.clone())),
+                    out_exprs.iter().map(|(n, e)| {
+                        (vortex_array::dtype::FieldName::from(n.as_str()), e.clone())
+                    }),
                     vortex_array::dtype::Nullability::NonNullable,
                 )
                 .bind(dt)
@@ -1505,7 +2207,7 @@ impl ScandalExec {
                                         .with_object_identity(object_identity)
                                         .with_dict_pushdown_cols(f_mask)
                                         .with_projected_cols(cols_for_open.clone())
-                                        .with_expected_workers(self.output_partitions)
+                                        .with_expected_workers(output_partitions_val)
                                         .with_target_morsel_rows(if one_zone {
                                             Some(1)
                                         } else {
@@ -1530,7 +2232,7 @@ impl ScandalExec {
                                 } => {
                                     let builder = VortexPlanBuilder::new(sess, object_id)
                                         .with_object_identity(object_identity)
-                                        .with_expected_workers(self.output_partitions)
+                                        .with_expected_workers(output_partitions_val)
                                         .with_target_morsel_rows(target_rows)
                                         .with_scan_query(sq);
                                     let (_, plan) = drive_with_pump(
@@ -1641,8 +2343,41 @@ impl ScandalExec {
                     };
                     let is_cloud_storage = !self.storage.is_local();
                     let _ = is_cloud_storage;
-                    let open_futs =
-                        obj_specs
+                    let all_file_indices: Vec<usize> = (0..obj_specs.len()).collect();
+                        let mut lazy_zone_cols = zone_cols.clone();
+                        for pred in &all_preds {
+                            for &c in pred.referenced_cols() {
+                                if !lazy_zone_cols.contains(&c) {
+                                    lazy_zone_cols.push(c);
+                                }
+                            }
+                        }
+                        let (lazy_runs_all, lazy_footers_all) = if self.exact_row_index.is_some()
+                            || (self.cached_files.is_none() && self.lazy_footer_loader.is_some())
+                        {
+                            let r_fut = async {
+                                if let Some(ref idx) = self.exact_row_index {
+                                    Ok(Some(idx.eval_runs(&all_file_indices).await?))
+                                } else {
+                                    Ok::<_, DataFusionError>(None)
+                                }
+                            };
+                            let f_fut = async {
+                                if self.cached_files.is_none()
+                                    && let Some(ref loader) = self.lazy_footer_loader
+                                {
+                                    Ok(Some(loader.load_files(&all_file_indices, &lazy_zone_cols).await?))
+                                } else {
+                                    Ok::<_, DataFusionError>(None)
+                                }
+                            };
+                            futures::future::try_join(r_fut, f_fut).await?
+                        } else {
+                            (None, None)
+                        };
+                        let lazy_runs_ref = lazy_runs_all.as_deref();
+                        let lazy_footers_ref = lazy_footers_all.as_deref();
+                    let open_futs = obj_specs
                             .iter()
                             .enumerate()
                             .map(|(file_idx, &(obj_id, file_len, ref obj_ident))| {
@@ -1667,21 +2402,52 @@ impl ScandalExec {
                                 let cached_item = self
                                     .cached_files
                                     .as_ref()
-                                    .and_then(|arr| arr.get(file_idx).cloned());
+                                    .and_then(|arr| arr.get(file_idx).cloned())
+                                    .or_else(|| lazy_footers_ref.and_then(|arr| arr.get(file_idx).cloned()));
                                 let promoted_footer_item = promoted_footers
                                     .as_ref()
                                     .and_then(|arr| arr.get(file_idx).cloned());
-                                let allowed_ranges_item = self
+                                let base_ranges = self
                                     .file_row_ranges
                                     .as_ref()
                                     .and_then(|arr| arr.get(file_idx).cloned())
                                     .flatten();
+                                let idx_ranges = lazy_runs_ref.and_then(|arr| arr.get(file_idx).cloned());
+                                let (allowed_ranges_item, empty_by_exact_index) = match (base_ranges, idx_ranges) {
+                                    (None, None) => (None, false),
+                                    (Some(r), None) => {
+                                        let empty = r.is_empty();
+                                        (Some(r), empty)
+                                    }
+                                    (None, Some(r)) => {
+                                        let empty = r.is_empty();
+                                        (Some(r), empty)
+                                    }
+                                    (Some(a), Some(b)) => {
+                                        let inter = intersect_range_slices(&a, &b);
+                                        let empty = inter.is_empty();
+                                        (Some(inter), empty)
+                                    }
+                                };
                                 let deleted_rows_item = self
                                     .file_deleted_rows
                                     .as_ref()
                                     .and_then(|arr| arr.get(file_idx).cloned())
                                     .flatten();
+                                let empty_dtype = schema_fallback_dtype.clone();
                                 async move {
+                                    if empty_by_exact_index {
+                                        let dtype = if with_row_addr {
+                                            crate::rules::topk_probe::extend_dtype_with_row_address(
+                                                &empty_dtype,
+                                            )
+                                        } else {
+                                            empty_dtype
+                                        };
+                                        return Ok::<_, DataFusionError>(Arc::new(Plan::Leaf(
+                                            Arc::new(EmptyVortexLeaf { dtype }),
+                                        )));
+                                    }
                                     let io_scope = sched.scope();
                                     let mut io_session = sched.session(&io_scope);
                                     let mut io_cx =
@@ -1699,7 +2465,7 @@ impl ScandalExec {
                                                 ParquetPlanBuilder::new(sess.clone(), obj_id)
                                                     .with_object_identity(obj_ident)
                                                     .with_projected_cols(cols_for_open.clone())
-                                                    .with_expected_workers(self.output_partitions)
+                                                    .with_expected_workers(output_partitions_val)
                                                     .with_dict_pushdown_cols(
                                                         eligible_dict_pushdown_cols_with_extra(
                                                             &bp.conjuncts,
@@ -1840,6 +2606,16 @@ impl ScandalExec {
                                                 || is_ordered_scan
                                                 || rb_for_file.is_some()
                                                 || vx_idx_for_file.is_some();
+                                            let vx_row_addr_fid: Option<u32> = if with_row_addr {
+                                                Some(u32::try_from(file_idx).map_err(|_| {
+                                                    DataFusionError::Execution(
+                                                        "file_idx exceeds u32".to_string(),
+                                                    )
+                                                })?)
+                                            } else {
+                                                None
+                                            };
+                                            let mut vx_row_addr_applied = false;
                                             let raw_plan = if allowed_ranges_item
                                                 .as_ref()
                                                 .is_some_and(Vec::is_empty)
@@ -1884,6 +2660,33 @@ impl ScandalExec {
                                                         &open_bp.conjuncts
                                                     };
                                                 let active_footer = promoted_footer_item.as_ref().unwrap_or(&footer);
+                                                if let Some((sort_col, sort_opts)) = zone_sort_order_opt
+                                                    && output_partitions_val <= 1
+                                                    && vx_idx_for_file.is_none()
+                                                    && rb_for_file.is_none()
+                                                    && let Ok(fid_u32) = u32::try_from(file_idx)
+                                                    && let Some(lazy_plan) =
+                                                        try_build_lazy_topk_vortex_file(
+                                                            active_footer,
+                                                            &zone_segments,
+                                                            &decoded_zone_bounds,
+                                                            &decoded_zone_stats,
+                                                            obj_id,
+                                                            obj_ident.clone(),
+                                                            &sess,
+                                                            &dyn_cols,
+                                                            sq.clone(),
+                                                            target_rows,
+                                                            allowed_ranges_item.clone(),
+                                                            deleted_rows_item.clone(),
+                                                            with_row_addr,
+                                                            fid_u32,
+                                                            sort_col,
+                                                            sort_opts,
+                                                        )
+                                                {
+                                                    return Ok(lazy_plan);
+                                                }
                                                 let (plan, dyn_pruned) = drive_with_pump(
                                                     build_vortex_from_cached(
                                                         active_footer,
@@ -1901,9 +2704,10 @@ impl ScandalExec {
                                                         target_rows,
                                                         cfg_morsel.is_none() && !want_one_zone_vx,
                                                         want_one_zone_vx,
-                                                        self.output_partitions,
+                                                        output_partitions_val,
                                                         allowed_ranges_item.as_deref(),
                                                         deleted_rows_item.as_ref(),
+                                                        vx_row_addr_fid,
                                                         &mut io_cx,
                                                     ),
                                                     &pmp,
@@ -1914,12 +2718,13 @@ impl ScandalExec {
                                                     dyn_counter
                                                         .fetch_add(dyn_pruned, Ordering::Relaxed);
                                                 }
+                                                vx_row_addr_applied = vx_row_addr_fid.is_some();
                                                 plan
                                             } else {
                                                 let builder =
                                                     VortexPlanBuilder::new(sess.clone(), obj_id)
                                                         .with_object_identity(obj_ident.clone())
-                                                        .with_expected_workers(self.output_partitions)
+                                                        .with_expected_workers(output_partitions_val)
                                                         .with_target_morsel_rows(target_rows)
                                                         .with_scan_query(sq.clone());
                                                 let init_conj: &[scandal::compile::CompiledConjunct] =
@@ -1983,15 +2788,17 @@ impl ScandalExec {
                                                             target_rows,
                                                             cfg_morsel.is_none(),
                                                             false,
-                                                            self.output_partitions,
+                                                            output_partitions_val,
                                                             allowed_ranges_item.as_deref(),
                                                             deleted_rows_item.as_ref(),
+                                                            vx_row_addr_fid,
                                                             &mut io_cx,
                                                         ),
                                                         &pmp,
                                                     )
                                                     .await
                                                     .map_err(vortex_to_df_err)?;
+                                                    vx_row_addr_applied = vx_row_addr_fid.is_some();
                                                     plan
                                                 } else {
                                                     let wrap_conj: &[scandal::compile::CompiledConjunct] =
@@ -2020,12 +2827,14 @@ impl ScandalExec {
                                                             want_one_zone_vx,
                                                             allowed_ranges_item.as_deref(),
                                                             deleted_rows_item.as_ref(),
+                                                            vx_row_addr_fid,
                                                             &mut io_cx,
                                                         ),
                                                         &pmp,
                                                     )
                                                     .await
                                                     .map_err(vortex_to_df_err)?;
+                                                    vx_row_addr_applied = vx_row_addr_fid.is_some();
                                                     plan
                                                 }
                                             };
@@ -2041,7 +2850,7 @@ impl ScandalExec {
                                             } else {
                                                 raw_plan
                                             };
-                                            if with_row_addr {
+                                            if with_row_addr && !vx_row_addr_applied {
                                                 let fid = u32::try_from(file_idx).map_err(|_| {
                                                     DataFusionError::Execution(
                                                         "file_idx exceeds u32".to_string(),
@@ -2129,7 +2938,19 @@ impl ScandalExec {
                                     }
                                 }
                             });
-                    let plans = try_join_all(open_futs).await?;
+                    let plans = if obj_specs.len() >= 4 {
+                        let handles: Vec<_> = open_futs.map(tokio::spawn).collect();
+                        let mut out = Vec::with_capacity(handles.len());
+                        for h in handles {
+                            let plan = h.await.map_err(|e| {
+                                DataFusionError::Execution(format!("file open task failed: {e}"))
+                            })??;
+                            out.push(plan);
+                        }
+                        out
+                    } else {
+                        try_join_all(open_futs).await?
+                    };
                     (pump, plans)
                 }
             }
@@ -2466,7 +3287,14 @@ impl ScandalExec {
             is_cloud_coalesced,
             open_dyn_pruned_zones,
         ) = self
-            .open_plan_with_zone_cols_and_dyn_pruning(&dyn_field_ids, &[], false, &open_dyn, None, None)
+            .open_plan_with_zone_cols_and_dyn_pruning(
+                &dyn_field_ids,
+                &[],
+                false,
+                &open_dyn,
+                None,
+                None,
+            )
             .await?;
 
         let should_announce = is_cloud_coalesced
@@ -2835,7 +3663,7 @@ impl ExecutionPlan for ScandalExec {
             return Ok(Arc::new(Statistics::new_unknown(&self.projected_schema)));
         }
 
-        let has_del = self.has_deletes() || self.has_file_row_ranges();
+        let has_del = self.has_deletes() || self.has_file_row_ranges() || self.exact_row_index.is_some();
         let is_inexact =
             !self.pushed_predicates.is_empty() || !self.dynamic_filters.is_empty() || has_del;
         let mut stats = build_schema_statistics(
@@ -2864,7 +3692,7 @@ impl ExecutionPlan for ScandalExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
         if partition >= self.output_partitions {
             return Err(DataFusionError::Internal(format!(
@@ -2905,6 +3733,148 @@ impl ExecutionPlan for ScandalExec {
             .map(|s| s.output_ordering.clone());
         let baseline = BaselineMetrics::new(&self.metrics, partition);
         let counters = Arc::clone(&self.global_counters);
+
+        // Wave-lazy LIMIT fast path: for small unordered LIMIT K (<= 1024) over lazy-footer /
+        // exact-row-indexed scans, probe 1 file at a time (opening 0 other files!) and stop the
+        // instant K rows are gathered.
+        if let Some(limit_k) = self.limit
+            && limit_k <= 1_024
+            && self.order_mode == OrderMode::Unordered
+            && !self.with_row_address
+            && !self.has_deletes()
+            && !self.has_inexact_pushed_filter
+            && self.dynamic_filters.is_empty()
+            && matches!(self.format, ScandalFormat::Vortex)
+            && self.storage.num_files() > 1
+            && (self.exact_row_index.is_some() || (self.cached_files.is_none() && self.lazy_footer_loader.is_some()))
+        {
+            if partition > 0 {
+                return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    out_schema,
+                    futures::stream::empty(),
+                )));
+            }
+            let exec_clone = self.fresh_clone();
+            let wave_ctx = Arc::clone(&context);
+            let wave_schema = Arc::clone(&out_schema);
+            let wave_fut = async move {
+                let n_files = exec_clone.storage.num_files();
+                let mut collected_batches: Vec<arrow_array::RecordBatch> = Vec::new();
+                let mut remaining = limit_k;
+                let mut zone_cols = Vec::new();
+                for pred in &exec_clone.pushed_predicates {
+                    for &c in pred.referenced_cols() {
+                        if !zone_cols.contains(&c) {
+                            zone_cols.push(c);
+                        }
+                    }
+                }
+                for f_idx in 0..n_files {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let r_fut = async {
+                        if let Some(ref idx) = exec_clone.exact_row_index {
+                            Ok(Some(idx.eval_runs(&[f_idx]).await?))
+                        } else {
+                            Ok::<_, DataFusionError>(None)
+                        }
+                    };
+                    let f_fut = async {
+                        if let Some(ref loader) = exec_clone.lazy_footer_loader {
+                            Ok(Some(loader.load_files(&[f_idx], &zone_cols).await?))
+                        } else if let Some(ref cached) = exec_clone.cached_files {
+                            Ok(Some(vec![cached[f_idx].clone()]))
+                        } else {
+                            Ok::<_, DataFusionError>(None)
+                        }
+                    };
+                    let (runs_opt, footers_opt) = futures::future::try_join(r_fut, f_fut).await?;
+                    let mut merged_ranges = exec_clone
+                        .file_row_ranges
+                        .as_ref()
+                        .and_then(|arr| arr.get(f_idx).cloned())
+                        .flatten();
+                    if let Some(mut wr) = runs_opt {
+                        let r = wr.pop().unwrap_or_default();
+                        if r.is_empty() {
+                            continue;
+                        }
+                        merged_ranges = match merged_ranges {
+                            None => Some(r),
+                            Some(prev) => {
+                                let inter = intersect_range_slices(&prev, &r);
+                                if inter.is_empty() {
+                                    continue;
+                                }
+                                Some(inter)
+                            }
+                        };
+                    }
+                    // When there are no residual predicates, truncate the exact index runs right
+                    // here to `remaining` rows so we gather strictly `<= remaining` rows!
+                    if exec_clone.pushed_predicates.is_empty()
+                        && let Some(ref r) = merged_ranges
+                    {
+                        merged_ranges = Some(truncate_ranges_to_limit(r, remaining));
+                    }
+                    let sub_storage =
+                        crate::rules::wave_topk::subset_storage(&exec_clone.storage, &[f_idx])?;
+                    let sub_exec = ScandalExec::try_new(
+                        exec_clone.format,
+                        sub_storage,
+                        Arc::clone(&exec_clone.table_schema),
+                        exec_clone.projection.clone(),
+                        exec_clone.pushed_predicates.clone(),
+                        Some(remaining),
+                        1,
+                        exec_clone.total_rows,
+                        exec_clone.total_bytes,
+                        exec_clone.config.clone(),
+                        exec_clone.vortex_session.clone(),
+                    )?
+                    .with_file_row_ranges(merged_ranges.map(|r| Arc::from(vec![Some(r)])))
+                    .with_cached_metadata(footers_opt.map(Arc::from));
+
+                    let mut sub_stream = sub_exec.execute(0, Arc::clone(&wave_ctx))?;
+                    while let Some(batch) = sub_stream.try_next().await? {
+                        let nr = batch.num_rows();
+                        if nr == 0 {
+                            continue;
+                        }
+                        if nr >= remaining {
+                            let sliced = if nr > remaining {
+                                batch.slice(0, remaining)
+                            } else {
+                                batch
+                            };
+                            baseline.record_output(sliced.num_rows());
+                            collected_batches.push(sliced);
+                            remaining = 0;
+                            break;
+                        }
+                        baseline.record_output(nr);
+                        remaining -= nr;
+                        collected_batches.push(batch);
+                    }
+                }
+                baseline.done();
+                if collected_batches.is_empty() {
+                    Ok(arrow_array::RecordBatch::new_empty(wave_schema))
+                } else if collected_batches.len() == 1 {
+                    Ok(collected_batches.pop().unwrap_or_else(|| arrow_array::RecordBatch::new_empty(wave_schema)))
+                } else {
+                    Ok(datafusion::common::arrow::compute::concat_batches(
+                        &wave_schema,
+                        &collected_batches,
+                    )?)
+                }
+            };
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                out_schema,
+                futures::stream::once(wave_fut),
+            )));
+        }
 
         let stream_fut = async move {
             let state = shared_state
@@ -2949,10 +3919,7 @@ impl ExecutionPlan for ScandalExec {
     }
 }
 
-fn collect_bp_variant_targets(
-    bp: &Blueprint,
-    out: &mut Vec<scandal_vortex::VariantGetTarget>,
-) {
+fn collect_bp_variant_targets(bp: &Blueprint, out: &mut Vec<scandal_vortex::VariantGetTarget>) {
     for c in &bp.conjuncts {
         scandal_vortex::collect_promoted_variant_targets(&c.eval, out);
     }
@@ -2994,10 +3961,9 @@ fn rewrite_bp_with_promoted_variants(
 
     let mut new_filter: Option<vortex_array::expr::BoundExpression> = None;
     for c in &bp.conjuncts {
-        let rw = scandal_vortex::rewrite_bound_expr_with_promoted_variants(
-            &c.eval, promoted, aug_dt,
-        )?
-        .optimize_recursive()?;
+        let rw =
+            scandal_vortex::rewrite_bound_expr_with_promoted_variants(&c.eval, promoted, aug_dt)?
+                .optimize_recursive()?;
         new_filter = Some(match new_filter {
             None => rw,
             Some(prev) => vortex_array::expr::BoundExpression::try_new(
@@ -3009,10 +3975,9 @@ fn rewrite_bp_with_promoted_variants(
 
     let new_emit = match &bp.emit {
         scandal::plan::Emit::Project(expr) => {
-            let rw = scandal_vortex::rewrite_bound_expr_with_promoted_variants(
-                expr, promoted, aug_dt,
-            )?
-            .optimize_recursive()?;
+            let rw =
+                scandal_vortex::rewrite_bound_expr_with_promoted_variants(expr, promoted, aug_dt)?
+                    .optimize_recursive()?;
             scandal::plan::Emit::Project(rw)
         }
         scandal::plan::Emit::Aggregate(reqs) => {
@@ -3071,4 +4036,12 @@ fn rewrite_bp_with_promoted_variants(
         compiled = compiled.with_skip_unselective_dynamic(true);
     }
     Ok(Arc::new(compiled))
+}
+
+/// Per-zone UTC hour partition computed from in-memory `ZonedV2` statistics.
+pub(crate) struct ZoneHourPartition {
+    pub(crate) hour_buckets: [Vec<(usize, Vec<Range<u64>>)>; 24],
+    pub(crate) mixed: Vec<(usize, Vec<Range<u64>>)>,
+    pub(crate) constant_rows: u64,
+    pub(crate) total_rows: u64,
 }

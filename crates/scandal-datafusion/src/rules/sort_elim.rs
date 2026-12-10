@@ -243,7 +243,7 @@ fn try_eliminate_sort(
     if scandal.order_mode() != OrderMode::Unordered
         || scandal.is_lazy_files()
         || scandal.has_deletes()
-        || scandal.has_file_row_ranges()
+        || scandal.has_file_row_ranges() || scandal.exact_row_index().is_some()
         || scandal.limit().is_some()
         || !matches!(
             scandal.format(),
@@ -676,19 +676,42 @@ pub(crate) fn extract_all_table_zones(
             CachedFileMetadata::Vortex {
                 footer,
                 zone_segments,
+                decoded_zone_bounds,
                 ..
             } => {
                 all_parquet_page_granular = false;
-                let file_zones = extract_vortex_file_zones(
-                    footer,
-                    zone_segments,
-                    col,
-                    is_nullable,
-                    is_float,
-                    declared_dir_opt,
-                    session,
-                )?;
-                all_zones.extend(file_zones);
+                if let Some(cached_opt) = decoded_zone_bounds.read().get(&col).cloned() {
+                    let (zl, entries) = cached_opt?;
+                    let full_rows = footer.layout().row_count();
+                    for (z, entry) in entries.iter().enumerate() {
+                        let z_start = (z as u64).saturating_mul(zl);
+                        if z_start >= full_rows {
+                            break;
+                        }
+                        let z_rows = (z_start.saturating_add(zl)).min(full_rows) - z_start;
+                        let intra_dir = declared_dir_opt
+                            .or_else(|| entry.is_sorted_asc.then_some(false));
+                        all_zones.push(zone_stats_to_summary(
+                            &entry.zone_stats,
+                            z_rows,
+                            is_nullable,
+                            is_float,
+                            intra_dir,
+                        )?);
+                    }
+                } else {
+                    let file_zones = extract_vortex_file_zones(
+                        footer,
+                        zone_segments,
+                        Some(decoded_zone_bounds),
+                        col,
+                        is_nullable,
+                        is_float,
+                        declared_dir_opt,
+                        session,
+                    )?;
+                    all_zones.extend(file_zones);
+                }
             }
             #[cfg(feature = "duckdb")]
             CachedFileMetadata::DuckDb { .. } => return None,
@@ -797,6 +820,7 @@ fn extract_parquet_file_zones(
 fn extract_vortex_file_zones(
     footer: &Footer,
     zone_segments: &FxHashMap<u32, BufferHandle>,
+    decoded_cache: Option<&parking_lot::RwLock<crate::provider::CachedVortexZoneBounds>>,
     col: FieldId,
     is_nullable: bool,
     is_float: bool,
@@ -875,6 +899,7 @@ fn extract_vortex_file_zones(
 
         let min_c = canon_vortex_stat(&st, Stat::Min, &mut ctx)?;
         let max_c = canon_vortex_stat(&st, Stat::Max, &mut ctx)?;
+        let sum_c = canon_vortex_stat(&st, Stat::Sum, &mut ctx)?;
         let nc_c = canon_vortex_stat(&st, Stat::NullCount, &mut ctx)?;
         let nan_c = canon_vortex_stat(&st, Stat::NaNCount, &mut ctx)?;
         let is_sorted_c = canon_vortex_stat(&st, Stat::IsSorted, &mut ctx)?;
@@ -883,6 +908,7 @@ fn extract_vortex_file_zones(
         let max_trunc_c = canon_vortex_named(&st, MAX_IS_TRUNCATED, &mut ctx)?;
 
         let mut out = Vec::with_capacity(nzones);
+        let mut cache_entries = decoded_cache.map(|_| Vec::with_capacity(nzones));
         for z in 0..nzones {
             let z_start = (z as u64).saturating_mul(zl);
             if z_start >= full_rows {
@@ -907,6 +933,10 @@ fn extract_vortex_file_zones(
                     .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
                     .filter(|s| !s.is_null() && !s.dtype().is_struct())
             };
+            let sum = sum_c
+                .as_ref()
+                .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
+                .filter(|s| !s.is_null() && !s.dtype().is_struct());
             let null_count = if !is_nullable {
                 Some(0)
             } else {
@@ -922,19 +952,39 @@ fn extract_vortex_file_zones(
                     .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
                     .and_then(|s| scalar_u64(&s))
             };
-            let zone_is_sorted_asc = bool_at(is_sorted_c.as_ref(), z, &mut ctx).unwrap_or(false)
+            let zone_is_sorted_asc = file_is_sorted.is_some()
+                || bool_at(is_sorted_c.as_ref(), z, &mut ctx).unwrap_or(false)
                 || bool_at(is_strict_c.as_ref(), z, &mut ctx).unwrap_or(false);
             let intra_dir = declared_dir_opt
                 .or(file_is_sorted)
                 .or_else(|| zone_is_sorted_asc.then_some(false));
 
+            let min_widened = lo.as_ref().map(ZoneStats::widen_min_zero);
+            let max_widened = hi.as_ref().map(ZoneStats::widen_max_zero);
+            let float_zero_widened = is_float && (min_widened != lo || max_widened != hi);
+            let has_nan = is_float && nan_count != Some(0);
             let zs = ZoneStats {
-                min: lo.as_ref().map(ZoneStats::widen_min_zero),
-                max: hi.as_ref().map(ZoneStats::widen_max_zero),
+                min: min_widened,
+                max: max_widened,
                 null_count,
                 nan_count,
-                is_exact: !min_trunc && !max_trunc && lo.is_some() && hi.is_some(),
+                is_exact: !min_trunc
+                    && !max_trunc
+                    && !float_zero_widened
+                    && lo.is_some()
+                    && hi.is_some(),
             };
+            if let Some(entries) = cache_entries.as_mut() {
+                entries.push(crate::provider::VortexZoneStatEntry {
+                    min: lo,
+                    max: hi,
+                    sum,
+                    null_count,
+                    has_nan,
+                    zone_stats: zs.clone(),
+                    is_sorted_asc: zone_is_sorted_asc,
+                });
+            }
             out.push(zone_stats_to_summary(
                 &zs,
                 z_rows,
@@ -942,6 +992,11 @@ fn extract_vortex_file_zones(
                 is_float,
                 intra_dir,
             )?);
+        }
+        if let (Some(cache), Some(entries)) = (decoded_cache, cache_entries)
+            && entries.len() == nzones
+        {
+            cache.write().insert(col, Some((zl, Arc::from(entries))));
         }
         return Some(out);
     }
@@ -1278,18 +1333,39 @@ fn extract_topk_reorderable_zones(
             CachedFileMetadata::Vortex {
                 footer,
                 zone_segments,
+                decoded_zone_bounds,
                 ..
             } => {
-                let file_zones = extract_vortex_file_zones(
-                    footer,
-                    zone_segments,
-                    col,
-                    is_nullable,
-                    is_float,
-                    None,
-                    session,
-                )?;
-                all_zones.extend(file_zones);
+                if let Some(cached_opt) = decoded_zone_bounds.read().get(&col).cloned() {
+                    let (zl, entries) = cached_opt?;
+                    let full_rows = footer.layout().row_count();
+                    for (z, entry) in entries.iter().enumerate() {
+                        let z_start = (z as u64).saturating_mul(zl);
+                        if z_start >= full_rows {
+                            break;
+                        }
+                        let z_rows = (z_start.saturating_add(zl)).min(full_rows) - z_start;
+                        all_zones.push(zone_stats_to_summary(
+                            &entry.zone_stats,
+                            z_rows,
+                            is_nullable,
+                            is_float,
+                            None,
+                        )?);
+                    }
+                } else {
+                    let file_zones = extract_vortex_file_zones(
+                        footer,
+                        zone_segments,
+                        Some(decoded_zone_bounds),
+                        col,
+                        is_nullable,
+                        is_float,
+                        None,
+                        session,
+                    )?;
+                    all_zones.extend(file_zones);
+                }
             }
             #[cfg(feature = "duckdb")]
             CachedFileMetadata::DuckDb { .. } => return None,

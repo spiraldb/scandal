@@ -125,19 +125,20 @@ impl Probe {
         if let Some(cps) = &chunk.cached_proj_struct {
             let all = ColMask::all();
             if let Some(vp) = &cps.validity_plan {
-                collect_tiered_reads(vp, rows, &all, true, out)?;
+                collect_tiered_reads_opts(vp, rows, &all, true, self.sync_io_driver.is_some(), out)?;
             }
             for fp in &cps.field_plans {
-                collect_tiered_reads(fp, rows, &all, true, out)?;
+                collect_tiered_reads_opts(fp, rows, &all, true, self.sync_io_driver.is_some(), out)?;
             }
             return Ok(());
         }
-        collect_tiered_reads(&chunk.plan, rows, &self.proj_cols, true, out)
+        collect_tiered_reads_opts(&chunk.plan, rows, &self.proj_cols, true, self.sync_io_driver.is_some(), out)
     }
 
 
     /// Thread-safe synchronous decode of a single chunk using pre-fetched `bufs` and caller-owned
     /// `col_cache` / `exec_ctx`. Returns `Ok(None)` if a `Plan::Nested` node requires async I/O.
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn decode_chunk_projected_sync(
         files: &[super::FileEntry],
         proj_cols: &ColMask,
@@ -289,7 +290,11 @@ impl Probe {
             }
             Plan::Nested(nested) => {
                 let masks = self.proj_cols.to_field_masks(nested.dtype());
-                if let Some(arr) = nested.decode_preloaded(rows, &masks, bufs)? {
+                let use_sparse =
+                    self.sync_io_driver.is_some() && nested.prefer_sparse_execute(rows);
+                if !use_sparse
+                    && let Some(arr) = nested.decode_preloaded(rows, &masks, bufs)?
+                {
                     return Ok(arr);
                 }
                 let mut io_cx =
@@ -297,10 +302,27 @@ impl Probe {
                 let waker = Waker::noop();
                 let mut cx = Context::from_waker(waker);
                 let mut fut = nested.execute(rows, &masks, &mut io_cx);
-                match fut.as_mut().poll(&mut cx) {
-                    Poll::Ready(res) => res,
-                    Poll::Pending => {
-                        vortex_bail!("NestedNode::execute yielded Pending inside Probe decode")
+                let mut zero_spins = 0usize;
+                loop {
+                    match fut.as_mut().poll(&mut cx) {
+                        Poll::Ready(res) => return res,
+                        Poll::Pending => {
+                            if let Some(ref drv) = self.sync_io_driver {
+                                let completed = drv.drive_sync(&self.scheduler, 4096);
+                                if completed > 0 {
+                                    zero_spins = 0;
+                                    continue;
+                                }
+                                zero_spins += 1;
+                                if zero_spins <= 10_000 {
+                                    std::thread::yield_now();
+                                    continue;
+                                }
+                            }
+                            vortex_bail!(
+                                "NestedNode::execute yielded Pending inside Probe decode"
+                            );
+                        }
                     }
                 }
             }
@@ -574,6 +596,17 @@ pub(super) fn collect_tiered_reads(
     include_struct_validity: bool,
     out: &mut Vec<(IoRequest, CacheTier)>,
 ) -> VortexResult<()> {
+    collect_tiered_reads_opts(plan, rows, cols, include_struct_validity, false, out)
+}
+
+fn collect_tiered_reads_opts(
+    plan: &Plan,
+    rows: &RowSet,
+    cols: &ColMask,
+    include_struct_validity: bool,
+    skip_sparse_nested: bool,
+    out: &mut Vec<(IoRequest, CacheTier)>,
+) -> VortexResult<()> {
     match plan {
         Plan::Leaf(leaf) => {
             let mut tmp = Vec::new();
@@ -583,27 +616,28 @@ pub(super) fn collect_tiered_reads(
             }
         }
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
-            collect_tiered_reads(data, rows, cols, include_struct_validity, out)?;
+            collect_tiered_reads_opts(data, rows, cols, include_struct_validity, skip_sparse_nested, out)?;
         }
         Plan::Struct { fields, .. } => {
             let all = ColMask::all();
             if include_struct_validity && let Some(val_plan) = fields.validity()? {
-                collect_tiered_reads(&val_plan, rows, &all, true, out)?;
+                collect_tiered_reads_opts(&val_plan, rows, &all, true, skip_sparse_nested, out)?;
             }
             let masks = cols.to_field_masks(fields.dtype());
             for (_, child) in fields.fields(&masks)? {
-                collect_tiered_reads(&child, rows, &all, true, out)?;
+                collect_tiered_reads_opts(&child, rows, &all, true, skip_sparse_nested, out)?;
             }
         }
         Plan::Dict { codes, values, .. } => {
-            collect_tiered_reads(codes, rows, cols, include_struct_validity, out)?;
+            collect_tiered_reads_opts(codes, rows, cols, include_struct_validity, skip_sparse_nested, out)?;
             let val_rows = RowSet::from_range(0..values.row_count());
             let mut val_reqs = Vec::new();
-            collect_tiered_reads(
+            collect_tiered_reads_opts(
                 values,
                 &val_rows,
                 cols,
                 include_struct_validity,
+                skip_sparse_nested,
                 &mut val_reqs,
             )?;
             for (r, _) in val_reqs {
@@ -622,7 +656,7 @@ pub(super) fn collect_tiered_reads(
                     if !local.is_empty() {
                         let shifted = shift_row_set_left(&local, cr.start);
                         let child = seq.materialize(i, None)?;
-                        collect_tiered_reads(&child, &shifted, cols, include_struct_validity, out)?;
+                        collect_tiered_reads_opts(&child, &shifted, cols, include_struct_validity, skip_sparse_nested, out)?;
                     }
                 }
             }
@@ -635,12 +669,15 @@ pub(super) fn collect_tiered_reads(
                 let local = rows.intersect(&RowSet::from_range(offset..end));
                 if !local.is_empty() {
                     let shifted = shift_row_set_left(&local, offset);
-                    collect_tiered_reads(child, &shifted, cols, include_struct_validity, out)?;
+                    collect_tiered_reads_opts(child, &shifted, cols, include_struct_validity, skip_sparse_nested, out)?;
                 }
                 offset = end;
             }
         }
         Plan::Nested(nested) => {
+            if skip_sparse_nested && nested.prefer_sparse_execute(rows) {
+                return Ok(());
+            }
             let masks = cols.to_field_masks(nested.dtype());
             let mut tmp = Vec::new();
             if nested.collect_reads(rows, &masks, &mut tmp)? {
