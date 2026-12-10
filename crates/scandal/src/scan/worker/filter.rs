@@ -1144,9 +1144,17 @@ impl Worker {
             observed_ppms.push(self.ewma.selectivity_ppm(c_idx, 0));
         }
         let row_sel_ppm = self.late_mat_gate.combined_selectivity_ppm(&observed_ppms);
+        let remaining_conjuncts = order.get((step + 1)..).map_or(0, |s| s.len() as u64).max(1);
+        let remaining_bytes = (state.lease.live_rows.len() as u64)
+            .saturating_mul(8)
+            .saturating_mul(remaining_conjuncts);
         if self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::Adaptive
             && profile.rtt_ns < self.late_mat_gate.min_rtt_ns_for_fusion
-            && row_sel_ppm < crate::kernel::LateMatCostGate::HIGH_SELECTIVITY_NVME_FUSION_PPM
+            && self.late_mat_gate.should_short_circuit_nvme(
+                profile,
+                remaining_bytes,
+                row_sel_ppm,
+            )
         {
             state.late_mat_recorded = true;
             self.stats.late_mat_morsels += 1;
