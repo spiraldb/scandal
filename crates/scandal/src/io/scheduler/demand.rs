@@ -244,6 +244,7 @@ impl Demand {
         seed_len: u32,
         seed_align: Alignment,
         cfg: Option<CoalesceConfig>,
+        session_filter: Option<SessionId>,
     ) -> (ByteRead, Vec<DemandKey>) {
         self.ensure_wanted_sorted();
 
@@ -278,6 +279,16 @@ impl Demand {
             for &(_, off, len, align) in &plc_slice[seed_pos..] {
                 if off == seed_offset && len == seed_len {
                     continue;
+                }
+                if let Some(sid) = session_filter {
+                    let key = (ByteRead::range_aligned(off, len, align), seed_placement);
+                    if !self
+                        .entries
+                        .get(&key)
+                        .is_some_and(|e| e.fetches.iter().any(|f| f.session_id == sid))
+                    {
+                        continue;
+                    }
                 }
                 let gap = off.saturating_sub(end);
                 if gap > config.distance {
@@ -318,6 +329,16 @@ impl Demand {
 
             // Grow left across offsets < seed_offset in reverse order within `seed_placement`.
             for &(_, off, len, align) in plc_slice[..seed_pos].iter().rev() {
+                if let Some(sid) = session_filter {
+                    let key = (ByteRead::range_aligned(off, len, align), seed_placement);
+                    if !self
+                        .entries
+                        .get(&key)
+                        .is_some_and(|e| e.fetches.iter().any(|f| f.session_id == sid))
+                    {
+                        continue;
+                    }
+                }
                 let cand_right = off.saturating_add(u64::from(len));
                 let gap = start.saturating_sub(cand_right);
                 if gap > config.distance {

@@ -56,9 +56,24 @@ impl IoScheduler {
         let _forming = FormingGuard(&self.forming_reads.0);
 
         let start_len = out.len();
-        let mut spins_remaining = self.formable_len.0.load(Ordering::Acquire);
         let mut rejected_inboxes: SessionDeliveries = SmallVec::new();
         let mut rejected_batches: BatchDeliveries = SmallVec::new();
+
+        // For session-scoped drains (`take_reads_for_session`), snapshot the formable shards
+        // instead of popping them so a sibling worker's concurrent drain never observes a
+        // transient `formable_len == 0` while its own seeds remain queued on the same shard.
+        let mut scoped_shards: SmallVec<[Arc<super::ObjectShard>; 8]> = if session_filter.is_some()
+        {
+            self.snapshot_formable()
+        } else {
+            SmallVec::new()
+        };
+        let mut scoped_idx = 0usize;
+        let mut spins_remaining = if session_filter.is_some() {
+            scoped_shards.len()
+        } else {
+            self.formable_len.0.load(Ordering::Acquire)
+        };
 
         while out.len() - start_len < max && spins_remaining > 0 {
             spins_remaining -= 1;
@@ -67,9 +82,20 @@ impl IoScheduler {
                 break;
             }
 
-            let Some(shard) = self.pop_formable() else {
-                break;
+            let shard = if session_filter.is_some() {
+                if scoped_idx >= scoped_shards.len() {
+                    break;
+                }
+                let s = Arc::clone(&scoped_shards[scoped_idx]);
+                scoped_idx += 1;
+                s
+            } else {
+                let Some(s) = self.pop_formable() else {
+                    break;
+                };
+                s
             };
+            let _ = &mut scoped_shards;
 
             let mut requeue = false;
             {
@@ -271,6 +297,7 @@ impl IoScheduler {
                             len,
                             seed_align,
                             coalesce_for_read,
+                            session_filter,
                         ),
                         ByteRead::Suffix { len } => (ByteRead::Suffix { len }, vec![seed_key]),
                     };
@@ -451,12 +478,16 @@ impl IoScheduler {
                     });
                 }
 
-                if demand.has_seeds() && demand.in_flight_count < shard.spec.concurrency {
+                if session_filter.is_some() {
+                    if !demand.has_seeds() {
+                        self.remove_formable_if_present(&shard);
+                    }
+                } else if demand.has_seeds() && demand.in_flight_count < shard.spec.concurrency {
                     requeue = true;
                 }
             }
 
-            if requeue {
+            if session_filter.is_none() && requeue {
                 self.enqueue_formable(&shard);
             }
         }

@@ -36,10 +36,11 @@ impl DuckDbAllocator {
 // SAFETY: `duckdb_malloc` and `duckdb_free` are thread-safe global allocation entry points in
 // DuckDB; allocations of `size == 0` return a well-aligned dangling pointer and are ignored on
 // deallocate. Alignments `<= DIRECT_ALIGN_MAX` use `duckdb_malloc`/`duckdb_free` directly.
-// Alignments `> DIRECT_ALIGN_MAX` route through `std::alloc::alloc`/`std::alloc::dealloc` with the
-// exact `Layout` so power-of-two SIMD/Arrow buffers (e.g. 64 KiB, 256 KiB, 2 MiB at 16/32/64B
-// alignment) never over-allocate into the next slab size class. `deallocate` receives the same
-// `Layout` as `allocate`, so `duckdb_free` and `std::alloc::dealloc` always pair 1:1.
+// Alignments `> DIRECT_ALIGN_MAX` (16/32/64B SIMD/Arrow buffers) intentionally route through
+// `std::alloc::alloc`/`std::alloc::dealloc` with the exact `Layout` to avoid `size + align + 8`
+// power-of-two slab fragmentation, and therefore bypass `duckdb_malloc` memory tracking.
+// `deallocate` receives the same `Layout` as `allocate`, so `duckdb_free` and `std::alloc::dealloc`
+// always pair 1:1.
 unsafe impl Allocator for DuckDbAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let size = layout.size();

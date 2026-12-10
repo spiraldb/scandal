@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use parquet::file::metadata::ParquetMetaData;
-use scandal::compile::CompiledConjunct;
 use scandal::io::ObjectId;
 use scandal::plan::IoCx;
 use scandal::plan::Plan;
@@ -84,18 +83,24 @@ impl BoundTable for ParquetTable {
     ) -> VortexResult<Arc<Plan>> {
         query.ensure_whole_files("Parquet")?;
         let conjuncts = query.plan.blueprint().conjuncts.clone();
-        if path.as_ref() == self.first_path.as_ref() {
-            return ParquetPlanBuilder::new(SESSION.clone(), object_id)
-                .with_file_len(self.first_file_len)
-                .with_conjuncts(conjuncts)
-                .build(Arc::clone(&self.first_metadata));
-        }
-        let file = ParquetLazyFileNode::with_unknown_len(
-            object_id,
-            self.dtype.clone(),
-            conjuncts.into(),
-            SESSION.clone(),
-        );
+        let file = if path.as_ref() == self.first_path.as_ref() {
+            ParquetLazyFileNode::with_preloaded_footer(
+                object_id,
+                self.first_file_len,
+                Arc::clone(&self.first_metadata),
+                self.first_file_row_count,
+                self.dtype.clone(),
+                conjuncts.into(),
+                SESSION.clone(),
+            )
+        } else {
+            ParquetLazyFileNode::with_unknown_len(
+                object_id,
+                self.dtype.clone(),
+                conjuncts.into(),
+                SESSION.clone(),
+            )
+        };
         Ok(Arc::new(Plan::Lazy(Arc::new(file))))
     }
 }

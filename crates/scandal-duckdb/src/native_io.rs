@@ -26,6 +26,7 @@ use std::pin::pin;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::task::Context;
@@ -126,6 +127,8 @@ pub(crate) fn read_with(
 pub(crate) struct NativeIoStats {
     /// Reads performed.
     pub reads: AtomicU64,
+    /// Local reads executed synchronously inline on the calling DuckDB worker thread.
+    pub inline_reads: AtomicU64,
     /// Reads performed on a thread other than the one that stepped the worker.
     pub reads_elsewhere: AtomicU64,
     /// Scans that returned `BLOCKED` with read tasks.
@@ -304,6 +307,7 @@ struct Inner {
     scheduler: Arc<IoScheduler>,
     reader: Arc<dyn ObjectReader>,
     registered_refs: Mutex<HashMap<ObjectId, usize>>,
+    has_remote_objects: AtomicBool,
 }
 
 /// RAII lease on an [`ObjectId`] registered with [`DuckDbIo`]'s [`IoScheduler`].
@@ -367,6 +371,7 @@ impl DuckDbIo {
             scheduler,
             reader,
             registered_refs: Mutex::default(),
+            has_remote_objects: AtomicBool::new(false),
         }))
     }
 
@@ -378,6 +383,9 @@ impl DuckDbIo {
     /// Registers `spec` with the query's [`IoScheduler`], returning an RAII [`RegisteredObject`]
     /// that unregisters the object once all scans referencing it have dropped.
     pub(crate) fn register_object(&self, spec: ObjectSpec) -> RegisteredObject {
+        if !is_local_location(&spec.identity.location) {
+            self.0.has_remote_objects.store(true, Ordering::Relaxed);
+        }
         let object_id = self.0.scheduler.register(spec);
         let mut refs = self.0.registered_refs.lock();
         *refs.entry(object_id).or_insert(0) += 1;
@@ -394,12 +402,12 @@ impl DuckDbIo {
     pub(crate) fn step_worker(
         &self,
         worker: &mut Worker,
+        exec_ctx: &mut ExecutionCtx,
         wait_state: &mut WorkerWaitState,
         waiting: Waiting<'_>,
     ) -> Polled<VortexResult<ArrayRef>> {
-        let mut exec_ctx = ExecutionCtx::new(crate::SESSION.clone());
         loop {
-            match worker.drive(&mut exec_ctx, &mut InlineExecutor) {
+            match worker.drive(exec_ctx, &mut InlineExecutor) {
                 Ok(DriveStep::Batch(array)) => return Polled::Ready(Some(Ok(array))),
                 Ok(DriveStep::Done) => return Polled::Ready(None),
                 Err(err) => return Polled::Ready(Some(Err(err))),
@@ -409,7 +417,11 @@ impl DuckDbIo {
                         DrainOutcome::Blocked(polled) => return polled,
                         DrainOutcome::Empty => {}
                     }
-                    if let Some(reads) = self.blocked_on_reads() {
+                    if !self.0.has_remote_objects.load(Ordering::Relaxed) {
+                        if self.perform_next() {
+                            continue;
+                        }
+                    } else if let Some(reads) = self.blocked_on_reads() {
                         return reads;
                     }
                     match waiting {
@@ -418,7 +430,11 @@ impl DuckDbIo {
                             if waiter.register(waker.clone()) {
                                 continue;
                             }
-                            if let Some(reads) = self.blocked_on_reads() {
+                            if !self.0.has_remote_objects.load(Ordering::Relaxed) {
+                                if self.perform_next() {
+                                    continue;
+                                }
+                            } else if let Some(reads) = self.blocked_on_reads() {
                                 return reads;
                             }
                             if park_waker.park(task) {
@@ -431,7 +447,11 @@ impl DuckDbIo {
                             if waiter.register(waker.clone()) {
                                 continue;
                             }
-                            if let Some(reads) = self.blocked_on_reads() {
+                            if !self.0.has_remote_objects.load(Ordering::Relaxed) {
+                                if self.perform_next() {
+                                    continue;
+                                }
+                            } else if let Some(reads) = self.blocked_on_reads() {
                                 return reads;
                             }
                             NATIVE_IO_STATS
@@ -466,6 +486,9 @@ impl DuckDbIo {
             .iter()
             .all(|r| is_local_location(&r.identity.location))
         {
+            NATIVE_IO_STATS
+                .inline_reads
+                .fetch_add(reads.len() as u64, Ordering::Relaxed);
             for read in reads {
                 self.perform(read);
             }
@@ -488,6 +511,9 @@ impl DuckDbIo {
 
     /// The read tasks of a blocked worker, if the scheduler can form any.
     fn blocked_on_reads<T>(&self) -> Option<Polled<T>> {
+        if !self.0.has_remote_objects.load(Ordering::Relaxed) {
+            return None;
+        }
         let reads = self.take_tasks(MAX_READ_TASKS);
         if reads.is_empty() {
             return None;

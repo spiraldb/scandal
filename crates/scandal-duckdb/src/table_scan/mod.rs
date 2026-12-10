@@ -162,10 +162,12 @@ pub(crate) fn table_scan_init_global(
         .bind
         .first_file_row_count
         .saturating_mul(table.file_count());
-    let projected_cols = table
-        .bind
-        .dtype
-        .as_struct_opt()
+    let projected_dtype = query_plan
+        .blueprint()
+        .projection()
+        .map_or(&table.bind.dtype, |expr| expr.dtype());
+    let projected_cols = projected_dtype
+        .as_struct_fields_opt()
         .map_or(1, |s| s.nfields().max(1)) as u64;
     let rows_per_thread = (BASE_ROWS_PER_THREAD / projected_cols).max(MIN_ROWS_PER_THREAD);
     let max_threads = rows
@@ -243,10 +245,8 @@ pub(crate) fn table_scan_scan(
 
     let exporter = local.exporter.as_mut().vortex_expect("no exporter");
     let has_more_data = exporter.export(chunk, global.global.file_row_number_column_pos)?;
-    if !has_more_data {
-        if let Some(exporter) = local.exporter.take() {
-            local.ctx = Some(exporter.into_ctx());
-        }
+    if !has_more_data && let Some(exporter) = local.exporter.take() {
+        local.ctx = Some(exporter.into_ctx());
     }
     Ok(ReaderScan::HaveMoreOutput)
 }

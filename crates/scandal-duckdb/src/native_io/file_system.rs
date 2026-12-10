@@ -25,6 +25,7 @@ use crate::duckdb::check_vx_error;
 
 /// The most exclusive non-local handles a query keeps open between reads.
 const MAX_IDLE_FILES: usize = 2048;
+const MAX_LOCAL_SHARED_FILES: usize = 1024;
 
 /// Reads objects through the file system of one query's client context, which outlives every
 /// read of the query.
@@ -37,10 +38,12 @@ const MAX_IDLE_FILES: usize = 2048;
 /// - **All other handles** (remote URLs, custom virtual filesystems, compressed streams, pipes):
 ///   checked out exclusively per read from `idle` (up to [`MAX_IDLE_FILES`] LRU entries) so
 ///   stateful handles are never shared concurrently across threads.
+type LocalSharedSlots = Vec<Option<(ObjectId, Arc<SharedLocalFsFile>)>>;
+
 pub(crate) struct DuckDbFileSystem {
     client_context: ClientContextPtr,
     /// Lock-free `ObjectId`-indexed dense slab of parallel-safe local handles (`pread` / `OVERLAPPED`).
-    local_shared: ArcSwap<Vec<Option<Arc<SharedLocalFsFile>>>>,
+    local_shared: ArcSwap<LocalSharedSlots>,
     /// Serializes rare first-open / error-eviction updates to `local_shared`.
     local_shared_write: Mutex<()>,
     /// Idle exclusive handles for non-parallel-safe filesystems, keyed by `ObjectId`.
@@ -71,9 +74,13 @@ impl DuckDbFileSystem {
 
     #[inline]
     fn lookup_local_shared(&self, object_id: ObjectId) -> Option<Arc<SharedLocalFsFile>> {
-        let idx = usize::try_from(object_id.raw()).ok()?;
+        let idx = usize::try_from(object_id.0).ok()? % MAX_LOCAL_SHARED_FILES;
         let slab = self.local_shared.load();
-        slab.get(idx).and_then(|slot| slot.as_ref().map(Arc::clone))
+        slab.get(idx).and_then(|slot| {
+            slot.as_ref()
+                .filter(|(id, _)| *id == object_id)
+                .map(|(_, f)| Arc::clone(f))
+        })
     }
 
     fn insert_local_shared(
@@ -81,37 +88,42 @@ impl DuckDbFileSystem {
         object_id: ObjectId,
         shared: SharedLocalFsFile,
     ) -> Arc<SharedLocalFsFile> {
-        let Ok(idx) = usize::try_from(object_id.raw()) else {
+        let Ok(raw_idx) = usize::try_from(object_id.0) else {
             return Arc::new(shared);
         };
-        let (handle, duplicate) = {
+        let idx = raw_idx % MAX_LOCAL_SHARED_FILES;
+        let (handle, replaced) = {
             let _guard = self.local_shared_write.lock();
             let current = self.local_shared.load();
-            if let Some(Some(existing)) = current.get(idx) {
-                (Arc::clone(existing), Some(shared))
+            if let Some(Some((id, existing))) = current.get(idx)
+                && *id == object_id
+            {
+                (Arc::clone(existing), None)
             } else {
                 let shared = Arc::new(shared);
                 let mut next = (**current).clone();
                 if next.len() <= idx {
                     next.resize(idx + 1, None);
                 }
-                next[idx] = Some(Arc::clone(&shared));
+                let old = next[idx].replace((object_id, Arc::clone(&shared)));
                 self.local_shared.store(Arc::new(next));
-                (shared, None)
+                (shared, old)
             }
         };
-        drop(duplicate);
+        drop(replaced);
         handle
     }
 
     fn evict_local_on_err(&self, object_id: ObjectId, broken: &Arc<SharedLocalFsFile>) {
-        let Ok(idx) = usize::try_from(object_id.raw()) else {
+        let Ok(raw_idx) = usize::try_from(object_id.0) else {
             return;
         };
+        let idx = raw_idx % MAX_LOCAL_SHARED_FILES;
         let removed = {
             let _guard = self.local_shared_write.lock();
             let current = self.local_shared.load();
-            if let Some(Some(existing)) = current.get(idx)
+            if let Some(Some((id, existing))) = current.get(idx)
+                && *id == object_id
                 && Arc::ptr_eq(existing, broken)
             {
                 let mut next = (**current).clone();
@@ -128,6 +140,9 @@ impl DuckDbFileSystem {
     fn take_idle_exclusive(&self, object_id: ObjectId) -> Option<FsFile> {
         let mut idle = self.idle.lock();
         let file = idle.by_id.get_mut(&object_id).and_then(Vec::pop)?;
+        if idle.by_id.get(&object_id).is_some_and(Vec::is_empty) {
+            idle.by_id.remove(&object_id);
+        }
         idle.total = idle.total.saturating_sub(1);
         Some(file)
     }
@@ -138,6 +153,16 @@ impl DuckDbFileSystem {
             idle.by_id.entry(object_id).or_default().push(file);
             idle.lru.push_back(object_id);
             idle.total += 1;
+            if idle.lru.len() > MAX_IDLE_FILES * 2 {
+                let by_id = &idle.by_id;
+                let mut compacted = VecDeque::with_capacity(idle.total);
+                for id in idle.lru.iter().copied() {
+                    if by_id.contains_key(&id) {
+                        compacted.push_back(id);
+                    }
+                }
+                idle.lru = compacted;
+            }
             let mut evicted = None;
             while idle.total > MAX_IDLE_FILES {
                 let Some(evict_id) = idle.lru.pop_front() else {

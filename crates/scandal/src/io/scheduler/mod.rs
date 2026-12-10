@@ -480,16 +480,36 @@ impl IoScheduler {
     }
 
     fn enqueue_formable(&self, shard: &Arc<ObjectShard>) {
-        if !shard.queued_in_formable.swap(true, Ordering::AcqRel) {
-            self.formable.lock().push_back(Arc::clone(shard));
-            self.formable_len.0.fetch_add(1, Ordering::Release);
+        if !shard.queued_in_formable.load(Ordering::Acquire) {
+            let mut q = self.formable.lock();
+            if !shard.queued_in_formable.swap(true, Ordering::AcqRel) {
+                q.push_back(Arc::clone(shard));
+                self.formable_len.0.fetch_add(1, Ordering::Release);
+            }
         }
     }
 
     fn pop_formable(&self) -> Option<Arc<ObjectShard>> {
-        let shard = self.formable.lock().pop_front()?;
+        let mut q = self.formable.lock();
+        let shard = q.pop_front()?;
         self.formable_len.0.fetch_sub(1, Ordering::AcqRel);
         shard.queued_in_formable.store(false, Ordering::Release);
         Some(shard)
+    }
+
+    fn snapshot_formable(&self) -> smallvec::SmallVec<[Arc<ObjectShard>; 8]> {
+        self.formable.lock().iter().cloned().collect()
+    }
+
+    fn remove_formable_if_present(&self, shard: &Arc<ObjectShard>) {
+        if shard.queued_in_formable.load(Ordering::Acquire) {
+            let mut q = self.formable.lock();
+            if shard.queued_in_formable.swap(false, Ordering::AcqRel)
+                && let Some(pos) = q.iter().position(|s| Arc::ptr_eq(s, shard))
+            {
+                q.remove(pos);
+                self.formable_len.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
     }
 }
