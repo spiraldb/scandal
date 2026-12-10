@@ -2,11 +2,23 @@
 
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use vortex_array::ArrayRef;
+use vortex_array::arrays::dict::{Dict, DictArraySlotsExt};
+use vortex_array::arrays::DictArray;
+use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
 use crate::plan::{RowSet, SlotId};
+
+/// Applies `mask` to `array`, preserving top-level `DictArray` encoding by filtering `codes`
+/// directly so downstream dict projection pushdown (e.g. `byte_length(dict)`) stays dictionary-encoded.
+fn filter_preserving_dict(array: &ArrayRef, mask: Mask) -> VortexResult<ArrayRef> {
+    if let Some(dict) = array.as_opt::<Dict>() {
+        let filtered_codes = dict.codes().filter(mask)?;
+        return Ok(DictArray::try_new(filtered_codes, dict.values().clone())?.into_array());
+    }
+    array.filter(mask)
+}
 
 /// Alignment state for a cached column array in [`ColumnCache`].
 #[derive(Debug, Clone)]
@@ -130,7 +142,7 @@ impl ColumnCache {
                         let mask = target_rows.slice_to_mask(0..*morsel_rows).unwrap_or_else(|| {
                             Mask::new_false(usize::try_from(*morsel_rows).unwrap_or(usize::MAX))
                         });
-                        let filtered = array.filter(mask)?;
+                        let filtered = filter_preserving_dict(array, mask)?;
                         return Ok(Some(filtered));
                     }
                 }
@@ -146,7 +158,7 @@ impl ColumnCache {
                     let mut iter = pending.drain(..);
                     if let Some(first) = iter.next() {
                         let composed = iter.fold(first, |acc, m| acc.intersect_by_rank(&m));
-                        let filtered = base_array.filter(composed)?;
+                        let filtered = filter_preserving_dict(base_array, composed)?;
                         *base_array = filtered.clone();
                         *base_rows = cur_rows.clone();
                         return Ok(Some(filtered));

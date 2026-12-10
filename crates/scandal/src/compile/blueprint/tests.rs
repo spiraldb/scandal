@@ -335,8 +335,22 @@ fn conjunct_priors_rank_q6_and_q12_tight_before_open_and_multicolumn() -> Vortex
     .bind(&st_dt)?;
     let bp_q6 = Blueprint::compile(&st_dt, Some(q6_filter), ColMask::all())?;
     assert_eq!(bp_q6.conjuncts.len(), 3);
-    assert!(bp_q6.conjunct_priors[0] < bp_q6.conjunct_priors[2]);
-    assert!(bp_q6.conjunct_priors[1] < bp_q6.conjunct_priors[2]);
+    let open_idx = bp_q6
+        .conjuncts
+        .iter()
+        .position(|c| !c.eval.is::<Between>())
+        .unwrap_or(usize::MAX);
+    assert!(open_idx < 3, "expected one open range conjunct in Q6");
+    for (i, c) in bp_q6.conjuncts.iter().enumerate() {
+        if c.eval.is::<Between>() {
+            assert!(
+                bp_q6.conjunct_priors[i] < bp_q6.conjunct_priors[open_idx],
+                "Between conjunct {i} prior {} must beat open range {open_idx} prior {}",
+                bp_q6.conjunct_priors[i],
+                bp_q6.conjunct_priors[open_idx]
+            );
+        }
+    }
 
     // Q12: (l_shipmode = 'MAIL' OR l_shipmode = 'SHIP') AND l_receiptdate >= 8766 AND l_receiptdate < 9131
     //      AND l_commitdate < l_receiptdate AND l_shipdate < l_commitdate

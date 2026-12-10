@@ -1614,7 +1614,7 @@ fn decode_parent_plan_with_orig_cache(
                 && let Some(cached_surv) =
                     state
                         .col_cache
-                        .get_or_materialize(slot, surviving_parent_rows, exec_ctx)?
+                        .get_or_materialize(slot, surviving_parent_rows)?
             {
                 cols.push(cached_surv);
             } else if is_full_child
@@ -1622,7 +1622,7 @@ fn decode_parent_plan_with_orig_cache(
                 && let Some(cached_orig) =
                     state
                         .col_cache
-                        .get_or_materialize(slot, orig_parent_rows, exec_ctx)?
+                        .get_or_materialize(slot, orig_parent_rows)?
             {
                 let sub_mask = subset_positional_mask(orig_parent_rows, surviving_parent_rows);
                 let sub_arr = materialize_filter_preserving_encodings(

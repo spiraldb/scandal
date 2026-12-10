@@ -375,19 +375,32 @@ pub(crate) fn compute_struct_morsel_windows(
     let mut max_fanout = 1u64;
     let mut has_list_col = false;
     let mut chunk_ends: Vec<u64> = Vec::new();
+    let mut field_end_counts: rustc_hash::FxHashMap<u64, usize> =
+        rustc_hash::FxHashMap::default();
+    let mut chunked_fields = 0usize;
 
     let top_fields = resolve_top_split_fields(layout.dtype(), num_fields, split_cols, field_masks);
     for idx in top_fields {
         if let Some(field_layout) = shared_state.get_or_try_slot(layout, idx + 1)? {
             let sub_masks = step_top_field_masks(layout.dtype(), idx, field_masks);
+            let mut field_ends = Vec::new();
             inspect_field_splits(
                 &field_layout,
                 full_rows,
                 &sub_masks,
                 &mut max_fanout,
                 &mut has_list_col,
-                &mut chunk_ends,
+                &mut field_ends,
             )?;
+            if !field_ends.is_empty() {
+                field_ends.sort_unstable();
+                field_ends.dedup();
+                chunked_fields += 1;
+                for &end in &field_ends {
+                    *field_end_counts.entry(end).or_insert(0) += 1;
+                }
+                chunk_ends.extend(field_ends);
+            }
         }
     }
 
@@ -411,16 +424,23 @@ pub(crate) fn compute_struct_morsel_windows(
         chunk_ends.dedup();
         if max_fanout == 1 {
             let mut boundaries = Vec::with_capacity(chunk_ends.len() + 2);
+            let mut soft = Vec::new();
             boundaries.push(0);
             for &end in &chunk_ends {
                 if end > *boundaries.last().unwrap_or(&0) && end <= full_rows {
                     boundaries.push(end);
+                    if chunked_fields > 1
+                        && end < full_rows
+                        && field_end_counts.get(&end).copied().unwrap_or(0) < chunked_fields
+                    {
+                        soft.push(end);
+                    }
                 }
             }
             if boundaries.last().copied() != Some(full_rows) {
                 boundaries.push(full_rows);
             }
-            let merged = merge_small_spans(boundaries, &chunk_ends, DEFAULT_MIN_MORSEL_ROWS, None);
+            let merged = merge_small_spans(boundaries, &soft, DEFAULT_MIN_MORSEL_ROWS, None);
             let natural_windows: Vec<Range<u64>> = merged
                 .windows(2)
                 .filter_map(|w| (w[0] < w[1]).then_some(w[0]..w[1]))
