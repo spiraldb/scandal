@@ -772,11 +772,13 @@ fn run_contention_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
                 let my_deque = &deques[tid];
                 while !stop.load(Ordering::Relaxed) {
                     if tid == 0 {
-                        my_deque.push_dummy_ready();
-                        my_deque.push_dummy_ready();
                         if t == 1 {
-                            let _ = my_deque.try_steal(&mut hint);
+                            my_deque.push_dummy_ready();
+                            let _ = my_deque.pop_ready();
                         } else {
+                            if my_deque.len() < 8 {
+                                my_deque.push_dummy_ready();
+                            }
                             let _ = my_deque.pop_ready();
                         }
                     } else {

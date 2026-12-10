@@ -241,6 +241,39 @@ impl WorkerDeque {
         Some(work)
     }
 
+    pub(crate) fn pop_bench_ready(&self) -> bool {
+        if self.len.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let popped = {
+            let mut guard = self.slots.lock();
+            let idx = guard.iter().position(|slot| {
+                matches!(
+                    slot,
+                    StealableSlot::ReadyCompute { .. } | StealableSlot::BenchDummy { .. }
+                )
+            });
+            let Some(idx) = idx else {
+                return false;
+            };
+            let Some(slot) = guard.remove(idx) else {
+                return false;
+            };
+            let est_bytes = match &slot {
+                StealableSlot::ReadyCompute { est_bytes, .. }
+                | StealableSlot::BenchDummy { est_bytes } => *est_bytes,
+                _ => 0,
+            };
+            self.len.fetch_sub(1, Ordering::Release);
+            self.est_bytes.fetch_sub(est_bytes, Ordering::Relaxed);
+            true
+        };
+        if popped {
+            self.pool.dec_total(1);
+        }
+        popped
+    }
+
     /// Attempts to steal the highest-priority ready item from the FIFO (oldest) end:
     /// 1. `ReadyCompute` with `unlocks_io == true`
     /// 2. `ReadyCompute` (`EmitBatch`) — earliest `row_start`, already in RAM
@@ -502,7 +535,17 @@ impl BenchWorkerDeque {
     }
 
     pub fn pop_ready(&self) -> bool {
-        self.deque.pop_best_ready_compute(None).is_some()
+        self.deque.pop_bench_ready()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.deque.len.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     pub fn try_steal(&self, victim_hint: &mut usize) -> bool {
