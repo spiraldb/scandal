@@ -241,7 +241,12 @@ impl V3FileScan {
         let registered_object = io.register_object(spec);
         let object_id = registered_object.id();
 
-        let shared_state = Arc::new(VortexSharedState::new().with_defer_canonical(true));
+        let max_workers = max_threads.max(1);
+        let shared_state = Arc::new(
+            VortexSharedState::new()
+                .with_defer_canonical(true)
+                .with_expected_workers(max_workers),
+        );
         let canonical_slots = Arc::clone(shared_state.canonical_slots());
         let row_idx_offset = active_range.start;
         let is_full_file = active_range.start == 0
@@ -271,7 +276,6 @@ impl V3FileScan {
         }
 
         let has_lazy = contains_lazy(&plan);
-        let max_workers = max_threads.max(1);
         let initial_unit_hint = if total_rows == 0 {
             0
         } else {
@@ -424,6 +428,7 @@ impl V3FileScan {
             }
             Polled::Ready(None) => {
                 self.exhausted.store(true, Ordering::Release);
+                scandal_parquet::pages::trim_thread_local_page_caches();
             }
             Polled::Ready(Some(Err(_))) | Polled::Blocked(_) => {}
         }

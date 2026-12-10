@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::time::SystemTime;
 
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
@@ -35,7 +36,21 @@ const TARGET_MORSEL_UNCOMPRESSED_BYTES: i64 = 8 * 1024 * 1024;
 static PARQUET_FOOTER_CACHE: LazyLock<DashMap<Arc<str>, CachedParquetFooter>> =
     LazyLock::new(DashMap::default);
 
-/// Parquet files. Each file's footer is read when the scan reaches it; files must share the
+fn file_mtime(path: &str) -> Option<SystemTime> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+fn insert_parquet_footer_cache(path: Arc<str>, entry: CachedParquetFooter) {
+    if PARQUET_FOOTER_CACHE.len() >= MAX_CACHED_PARQUET_FOOTERS
+        && let Some(evict_key) = PARQUET_FOOTER_CACHE
+            .iter()
+            .next()
+            .map(|e| Arc::clone(e.key()))
+    {
+        PARQUET_FOOTER_CACHE.remove(&evict_key);
+    }
+    PARQUET_FOOTER_CACHE.insert(path, entry);
+}
 /// first file's schema.
 pub(crate) struct ParquetFormat;
 
@@ -57,9 +72,11 @@ impl TableFormat for ParquetFormat {
         let mut cx = IoCx::new(&scheduler, &mut session, Some(&scope));
         let loader = io.block_on(ParquetMetadataLoader::resolve(object.id(), &mut cx))?;
         let file_len = loader.file_len();
+        let mtime = file_mtime(first_path);
 
         let cached = if let Some(entry) = PARQUET_FOOTER_CACHE.get(first_path)
             && entry.file_len == file_len
+            && entry.mtime == mtime
         {
             entry.value().clone()
         } else {
@@ -69,14 +86,12 @@ impl TableFormat for ParquetFormat {
             let row_count = u64::try_from(metadata.file_metadata().num_rows()).unwrap_or(0);
             let entry = CachedParquetFooter {
                 file_len,
+                mtime,
                 row_count,
                 metadata,
                 schema_map,
             };
-            if PARQUET_FOOTER_CACHE.len() >= MAX_CACHED_PARQUET_FOOTERS {
-                PARQUET_FOOTER_CACHE.clear();
-            }
-            PARQUET_FOOTER_CACHE.insert(Arc::from(first_path), entry.clone());
+            insert_parquet_footer_cache(Arc::from(first_path), entry.clone());
             entry
         };
 
@@ -92,6 +107,7 @@ impl TableFormat for ParquetFormat {
 #[derive(Clone)]
 struct CachedParquetFooter {
     file_len: u64,
+    mtime: Option<SystemTime>,
     row_count: u64,
     metadata: Arc<ParquetMetaData>,
     schema_map: ParquetSchemaMap,
@@ -121,6 +137,11 @@ impl BoundTable for ParquetTable {
         let conjuncts = query.plan.blueprint().conjuncts.clone();
         if let Some(entry) = PARQUET_FOOTER_CACHE.get(path.as_ref()) {
             let cached = entry.value();
+            let valid = match std::fs::metadata(path.as_ref()) {
+                Ok(meta) => cached.file_len == meta.len() && cached.mtime == meta.modified().ok(),
+                Err(_) => true,
+            };
+            if valid {
             if conjuncts.is_empty() {
                 let referenced_cols = query.plan.blueprint().referenced_field_ids(&self.dtype);
                 let is_aggregate = query.plan.blueprint().is_aggregate();
@@ -165,6 +186,7 @@ impl BoundTable for ParquetTable {
             )
             .with_expected_workers(query.expected_workers);
             return Ok(Arc::new(Plan::Lazy(Arc::new(file))));
+            }
         }
 
         let file = ParquetLazyFileNode::with_unknown_len(

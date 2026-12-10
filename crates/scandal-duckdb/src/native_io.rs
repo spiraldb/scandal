@@ -423,8 +423,6 @@ impl DuckDbIo {
                 Ok(DriveStep::Done) => return Polled::Ready(None),
                 Err(err) => return Polled::Ready(Some(Err(err))),
                 Ok(DriveStep::Blocked(waiter)) => {
-                    let progress_waiter = self.0.io_progress.waiter();
-                    let budget_waiter = self.0.scheduler.budget().map(|b| b.waiter());
                     match self.try_drain_or_defer(worker.session_id()) {
                         DrainOutcome::PerformedInline => continue,
                         DrainOutcome::Blocked(polled) => return polled,
@@ -437,6 +435,8 @@ impl DuckDbIo {
                     } else if let Some(reads) = self.blocked_on_reads() {
                         return reads;
                     }
+                    let progress_waiter = self.0.io_progress.waiter();
+                    let budget_waiter = self.0.scheduler.budget().map(|b| b.waiter());
                     match waiting {
                         Waiting::Park(task) => {
                             let (park_waker, waker) = wait_state.park_waker();
@@ -509,9 +509,11 @@ impl DuckDbIo {
             .iter()
             .all(|r| is_local_location(&r.identity.location))
         {
-            NATIVE_IO_STATS
-                .inline_reads
-                .fetch_add(reads.len() as u64, Ordering::Relaxed);
+            if cfg!(test) {
+                NATIVE_IO_STATS
+                    .inline_reads
+                    .fetch_add(reads.len() as u64, Ordering::Relaxed);
+            }
             for read in reads {
                 self.perform(read);
             }
@@ -595,7 +597,9 @@ impl DuckDbIo {
 
     /// Performs `read` and completes it. A reader that panics fails the read.
     fn perform(&self, read: PhysicalRead) {
-        NATIVE_IO_STATS.reads.fetch_add(1, Ordering::Relaxed);
+        if cfg!(test) {
+            NATIVE_IO_STATS.reads.fetch_add(1, Ordering::Relaxed);
+        }
         let location = &read.identity.location;
         let result = catch_unwind(AssertUnwindSafe(|| {
             self.0.reader.read(read.object, location, read.read)
@@ -607,7 +611,9 @@ impl DuckDbIo {
             ))
         });
         self.0.scheduler.complete(read.id, result.map_err(Arc::new));
-        let _ = self.0.io_progress.notify_all();
+        if self.0.io_progress.waiter_count() > 0 {
+            let _ = self.0.io_progress.notify_all();
+        }
     }
 }
 
