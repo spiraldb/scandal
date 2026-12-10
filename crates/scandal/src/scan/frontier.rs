@@ -551,7 +551,7 @@ mod tests {
     use vortex_error::VortexResult;
 
     use super::{ConcatRun, Frontier};
-    use crate::plan::{FieldMask, IoCx, LazyNode, Plan, SeekGranularity};
+    use crate::plan::{IoCx, LazyNode, Plan, SeekGranularity};
 
     #[derive(Debug)]
     struct DummyLazyFile {
@@ -567,11 +567,11 @@ mod tests {
             &self.dtype
         }
 
-        fn expand(
-            &self,
-            _masks: &[FieldMask],
-            _io: &mut IoCx<'_>,
-        ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+        fn expand<'a>(
+            &'a self,
+            _query: &'a crate::plan::ScanQuery,
+            _io: &'a mut IoCx<'_>,
+        ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             let dt = self.dtype.clone();
             Box::pin(async move {
                 Ok(Arc::new(Plan::Concat {

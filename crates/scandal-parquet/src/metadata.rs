@@ -659,32 +659,22 @@ impl ParquetMetadataLoader {
         if let Some(len) = io.scheduler().object_len(object_id) {
             return Ok(Self::new(object_id, len));
         }
-        let tail_len = u32::try_from(Self::DEFAULT_TAIL_PREFETCH).unwrap_or(u32::MAX);
-        let mut builder = ReadBatchBuilder::with_capacity(1);
-        let _ = builder.add_fetch(ReadTarget::new(object_id, ByteRead::suffix(tail_len)));
-        let batch = io.session_mut().submit_batch(builder, Priority::Pioneer);
-        let scheduler = Arc::clone(io.scheduler());
-        scheduler.flush(io.session_mut(), None);
-        let mut handles = std::future::poll_fn(|cx| {
-            loop {
-                match batch.poll() {
-                    ReadBatchStep::Ready(res) => return std::task::Poll::Ready(res),
-                    ReadBatchStep::Blocked(waiter) => {
-                        if !waiter.register(cx.waker().clone()) {
-                            return std::task::Poll::Pending;
-                        }
-                    }
-                }
-            }
-        })
-        .await
-        .map_err(|e| vortex_err!("{e}"))?;
-        let file_len = scheduler
+        let tail_len = io
+            .scheduler()
+            .recommended_footer_tail_bytes(object_id, None);
+        let target = ReadTarget::new(object_id, ByteRead::suffix(tail_len));
+        let handles = io
+            .fetch_with_options([target], Priority::Pioneer, false)
+            .await?;
+        let file_len = io
+            .scheduler()
             .object_len(object_id)
             .ok_or_else(|| vortex_err!("Parquet suffix read did not resolve the object length"))?;
         let tail = handles
-            .pop()
-            .and_then(|handle| handle.as_host_opt().cloned())
+            .into_entries()
+            .into_iter()
+            .next()
+            .and_then(|(_, handle)| handle.as_host_opt().cloned())
             .ok_or_else(|| vortex_err!("expected a host buffer for the Parquet footer tail"))?;
         let tail = tail.into_bytes();
         let start = file_len.saturating_sub(tail.len() as u64);
@@ -1217,11 +1207,12 @@ impl LazyNode for ParquetLazyFileNode {
         )
     }
 
-    fn expand(
-        &self,
-        masks: &[scandal::plan::FieldMask],
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+    fn expand<'a>(
+        &'a self,
+        query: &'a scandal::plan::ScanQuery,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        let masks = &query.field_masks;
         let (cols, dynamic_zone_cols) = if masks.iter().any(scandal::plan::FieldMask::matches_all) {
             (ColMask::all(), Vec::new())
         } else {

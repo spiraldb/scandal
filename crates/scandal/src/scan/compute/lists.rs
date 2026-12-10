@@ -52,7 +52,7 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
         return Ok(false);
     }
     match plan {
-        Plan::Leaf(_) | Plan::Nested(_) | Plan::Lazy(_) => Ok(false),
+        Plan::Leaf(_) | Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(false),
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             resolve_ready_lists_at_plan_path(
                 state, runtime, data, rows, masks, plan_path, is_root, bufs, exec_ctx,

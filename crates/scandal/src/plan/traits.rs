@@ -529,6 +529,12 @@ impl<'a> IoCx<'a> {
         self.scheduler
     }
 
+    /// Returns the format-agnostic scan-global [`crate::io::MetadataCache`].
+    #[must_use]
+    pub fn metadata_cache(&self) -> &Arc<crate::io::MetadataCache> {
+        self.scheduler.metadata_cache()
+    }
+
     /// Returns a mutable reference to the worker's `IoSession`.
     pub fn session_mut(&mut self) -> &mut IoSession {
         self.session
@@ -543,6 +549,82 @@ impl<'a> IoCx<'a> {
     /// Flushes staged submits and releases on `self.session` into `self.scheduler` (retaining under `self.scope`).
     pub fn flush(&mut self) {
         self.scheduler.flush(self.session, self.scope);
+    }
+
+    /// Submits `targets` as `Demand` fetches, flushes on `self.session` under `self.scope`,
+    /// and awaits all buffers via `ReadBatch` without spawning sub-scopes or sub-sessions.
+    pub async fn fetch(
+        &mut self,
+        targets: impl IntoIterator<Item = ReadTarget>,
+    ) -> VortexResult<ReadBuffers> {
+        self.fetch_with_options(targets, crate::io::Priority::Demand, false)
+            .await
+    }
+
+    /// Submits `targets` as `Demand` fetches with `scope_retain = true` (retaining completed
+    /// buffers / tail slabs under `self.scope`), flushes, and awaits all buffers.
+    pub async fn fetch_retained(
+        &mut self,
+        targets: impl IntoIterator<Item = ReadTarget>,
+    ) -> VortexResult<ReadBuffers> {
+        self.fetch_with_options(targets, crate::io::Priority::Demand, true)
+            .await
+    }
+
+    /// Submits `targets` with explicit `priority` and `retain_in_scope`, flushes under
+    /// `self.scope`, and awaits all buffers.
+    pub async fn fetch_with_options(
+        &mut self,
+        targets: impl IntoIterator<Item = ReadTarget>,
+        priority: crate::io::Priority,
+        retain_in_scope: bool,
+    ) -> VortexResult<ReadBuffers> {
+        let targets: Vec<ReadTarget> = targets.into_iter().collect();
+        if targets.is_empty() {
+            return Ok(ReadBuffers::empty());
+        }
+        let mut builder = crate::io::ReadBatchBuilder::with_capacity(targets.len());
+        for &target in &targets {
+            builder.add_fetch_retained(target, retain_in_scope);
+        }
+        let batch = self.session.submit_batch(builder, priority);
+        self.flush();
+        let handles = std::future::poll_fn(|cx| {
+            loop {
+                match batch.poll() {
+                    crate::io::ReadBatchStep::Ready(Ok(bufs)) => {
+                        return std::task::Poll::Ready(Ok(bufs));
+                    }
+                    crate::io::ReadBatchStep::Ready(Err(err)) => {
+                        return std::task::Poll::Ready(Err(vortex_err!("{err}")));
+                    }
+                    crate::io::ReadBatchStep::Blocked(waiter) => {
+                        if waiter.register(cx.waker().clone()) {
+                            continue;
+                        }
+                        return std::task::Poll::Pending;
+                    }
+                }
+            }
+        })
+        .await?;
+        let entries = targets
+            .into_iter()
+            .zip(handles)
+            .map(|(mut target, handle)| {
+                if let crate::io::ByteRead::Suffix { len } = target.read
+                    && let Some(total_len) = self.scheduler.object_len(target.object)
+                {
+                    let actual_len = u64::from(len).min(total_len);
+                    let offset = total_len - actual_len;
+                    if let Ok(actual_len_u32) = u32::try_from(actual_len) {
+                        target.read = crate::io::ByteRead::range(offset, actual_len_u32);
+                    }
+                }
+                (target, handle)
+            })
+            .collect();
+        Ok(ReadBuffers::from_entries(entries))
     }
 }
 
@@ -832,6 +914,56 @@ impl ReadBuffers {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Zero-copy slices `range` from any buffered host `ByteRead::Range` entry covering it on `object_id`.
+    #[must_use]
+    pub fn slice_range(
+        &self,
+        object_id: crate::io::ObjectId,
+        range: Range<u64>,
+    ) -> Option<bytes::Bytes> {
+        if range.start > range.end {
+            return None;
+        }
+        if range.is_empty() {
+            return Some(bytes::Bytes::new());
+        }
+        let len = range.end - range.start;
+        if let Ok(len_u32) = u32::try_from(len) {
+            let exact =
+                ReadTarget::new(object_id, crate::io::ByteRead::range(range.start, len_u32));
+            if let Some(host) = self.get(&exact).and_then(BufferHandle::as_host_opt) {
+                let needed = len as usize;
+                if host.len() >= needed {
+                    return Some(if host.len() == needed {
+                        host.clone().into_bytes()
+                    } else {
+                        host.slice(0..needed).into_bytes()
+                    });
+                }
+            }
+        }
+        for ((target, placement), handle) in &self.entries {
+            if target.object != object_id || !placement.is_host() {
+                continue;
+            }
+            let crate::io::ByteRead::Range { offset, .. } = target.read else {
+                continue;
+            };
+            let Some(host) = handle.as_host_opt() else {
+                continue;
+            };
+            let Some(end) = offset.checked_add(host.len() as u64) else {
+                continue;
+            };
+            if offset <= range.start && range.end <= end {
+                let rel_start = usize::try_from(range.start - offset).ok()?;
+                let rel_end = usize::try_from(range.end - offset).ok()?;
+                return Some(host.slice(rel_start..rel_end).into_bytes());
+            }
+        }
+        None
     }
 }
 
@@ -1633,30 +1765,37 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     }
 }
 
+/// Pre-expansion pruning decision returned by [`LazyNode::prune`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PruneDecision {
+    /// Fragment may contain matching rows and must be expanded.
+    #[default]
+    Keep,
+    /// Fragment is provably falsified by the query and can be skipped without calling `expand`.
+    Prune,
+}
+
 pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     fn row_count(&self) -> u64;
     fn dtype(&self) -> &DType;
     fn summarize(&self, _req: &AggRequest) -> Option<Scalar> {
         None
     }
-    fn expand(
-        &self,
-        masks: &[FieldMask],
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>>;
+    /// Lightweight synchronous pre-expansion prune hook checked before calling [`Self::expand`].
+    /// Returning [`PruneDecision::Prune`] skips the entire fragment without performing I/O or
+    /// constructing field tables/schema maps.
+    fn prune(&self, _query: &super::ScanQuery) -> PruneDecision {
+        PruneDecision::Keep
+    }
 
     /// Expands this lazy node with the full runtime [`super::ScanQuery`] (unsatisfied filters,
     /// output/emit, field masks, and `has_opaque_filters`), enabling late query pushdown into
     /// I/O-bearing table manifests, lazy files, and external sub-layouts.
-    ///
-    /// Defaults to delegating to [`Self::expand`] with `&query.field_masks`.
-    fn expand_query<'a>(
+    fn expand<'a>(
         &'a self,
         query: &'a super::ScanQuery,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        self.expand(&query.field_masks, io)
-    }
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>>;
 
     /// Optional physical storage identity for KV caching (`None` disables KV cache on this lazy node).
     fn cache_identity(&self) -> Option<crate::cache::PlanCacheIdentity> {
@@ -1716,20 +1855,63 @@ pub trait PlanSequence: Send + Sync + fmt::Debug + 'static {
     }
 }
 
+/// Stateful, pre-prepared secondary-index probe bound to a single [`crate::compile::CompiledConjunct`].
+///
+/// Created once per `(EvidenceSource, CompiledConjunct)` via [`EvidenceSource::prepare_index`],
+/// allowing bloom filters, roaring bitmaps, or inverted indexes to hash `EqSet` / `IN`-list keys
+/// once instead of re-parsing the expression and re-hashing on every row group or morsel.
+pub trait PreparedIndex: Send + Sync + fmt::Debug + 'static {
+    /// Evaluates the prepared index over `row_range`.
+    fn eval<'a>(
+        &'a self,
+        row_range: Range<u64>,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<IndexEvidence>>;
+}
+
+/// Batched zone-stat request passed to [`EvidenceSource::bind_zone_stats`].
+#[derive(Copy, Clone, Debug)]
+pub struct ZoneStatRequest<'a> {
+    pub input: &'a BoundExpression,
+    pub agg: &'a AggregateFnRef,
+    pub stat_dtype: &'a DType,
+}
+
 pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
     /// Supports both fixed Vortex `zone_len` and ragged Parquet `ColumnIndex` page spans.
     fn zone_bounds(&self) -> ZoneBounds;
 
     /// Binds an abstract `StatFn(input, agg)` request to an `N_zones`-length `ArrayRef`
     /// (`Ok(None)` when this statistic is unavailable, which safely binds to typed `NULL`).
-    fn bind_zone_stat(
-        &self,
-        _input: &BoundExpression,
-        _agg: &AggregateFnRef,
-        _stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+    fn bind_zone_stat<'a>(
+        &'a self,
+        _input: &'a BoundExpression,
+        _agg: &'a AggregateFnRef,
+        _stat_dtype: &'a DType,
+        _io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// Batched variant of [`Self::bind_zone_stat`] that resolves all stat requests for a proof
+    /// wave in one call, enabling formats to coalesce metadata/column-index reads.
+    ///
+    /// Defaults to delegating sequentially to [`Self::bind_zone_stat`].
+    fn bind_zone_stats<'a>(
+        &'a self,
+        requests: &'a [ZoneStatRequest<'a>],
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(requests.len());
+            for req in requests {
+                out.push(
+                    self.bind_zone_stat(req.input, req.agg, req.stat_dtype, io)
+                        .await?,
+                );
+            }
+            Ok(out)
+        })
     }
 
     /// Synchronous cache probe for a static zone proof (`falsify_proof` / `satisfy_proof`)
@@ -1756,14 +1938,33 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
     }
 
     /// Evaluates 0-I/O per-zone partial aggregate scalars over `live_zones` (`None` triggers per-zone leaf fallback).
-    fn eval_aggregate(
-        &self,
-        _req: &AggRequest,
-        live_zones: &ZoneMask,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+    fn eval_aggregate<'a>(
+        &'a self,
+        _req: &'a AggRequest,
+        live_zones: &'a ZoneMask,
+        _io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let n = live_zones.live.len();
         Box::pin(async move { Ok(vec![None; n]) })
+    }
+
+    /// Batched variant of [`Self::eval_aggregate`] that evaluates multiple aggregate requests over
+    /// `live_zones` in one call.
+    ///
+    /// Defaults to delegating sequentially to [`Self::eval_aggregate`].
+    fn eval_aggregates<'a>(
+        &'a self,
+        reqs: &'a [AggRequest],
+        live_zones: &'a ZoneMask,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(reqs.len());
+            for req in reqs {
+                out.push(self.eval_aggregate(req, live_zones, io).await?);
+            }
+            Ok(out)
+        })
     }
 
     /// Cost model for [`Self::eval_index`] (defaults to [`EvidenceCost::InMemory`]).
@@ -1791,23 +1992,64 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
 
     /// Optional secondary-index lookup (`Bloom`, `Roaring` bitmap, `Tantivy` inverted index, etc.)
     /// gated by `Worker`'s two-factor ROI check (`idx_bytes / est_leaf_bytes <= 0.20` and `>= 1 MiB` on S3).
-    fn eval_index(
-        &self,
-        _conjunct: &BoundExpression,
+    fn eval_index<'a>(
+        &'a self,
+        _conjunct: &'a BoundExpression,
         _row_range: Range<u64>,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
+        _io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async { Ok(IndexEvidence::Unknown) })
     }
+
+    /// Prepares a stateful [`PreparedIndex`] once for `conjunct` (including its pre-normalized
+    /// [`crate::compile::EqSet`]), returning `Some((cost, prepared))` when an index applies.
+    ///
+    /// Returning `None` (the default) falls back to [`Self::index_cost`] + [`Self::eval_index`].
+    fn prepare_index(
+        &self,
+        _conjunct: &crate::compile::CompiledConjunct,
+    ) -> Option<(EvidenceCost, Box<dyn PreparedIndex>)> {
+        None
+    }
+}
+
+/// A declarative group of colocated fields in a [`FieldTable`] that share physical storage
+/// and can be fetched and decoded together in a single pass.
+#[derive(Clone, Debug)]
+pub struct FieldGroup {
+    /// Top-level field indices within the parent [`FieldTable`] covered by this group.
+    pub field_indices: Vec<usize>,
+    /// A single [`Plan`] whose output is a `StructArray` containing the fields in
+    /// `field_indices` (in the same order, matching the parent table's field names/dtypes).
+    pub plan: Arc<Plan>,
 }
 
 pub trait FieldTable: Send + Sync + fmt::Debug + 'static {
     fn dtype(&self) -> &DType;
     /// Build ONLY projected field plans lazily (strictly O(K), never O(N) on 10,000-column tables).
     fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>>;
+    /// Optional declarative colocated field groups for the requested `masks`.
+    ///
+    /// Formats with packed or colocated scalar fields can return one [`FieldGroup`] per physical
+    /// group covering a subset of the requested fields so the scan engine fetches and decodes
+    /// each group once instead of once per column. Fields not covered by any returned
+    /// [`FieldGroup`] are resolved normally via [`FieldTable::fields`].
+    fn field_groups(&self, _masks: &[FieldMask]) -> VortexResult<Vec<FieldGroup>> {
+        Ok(Vec::new())
+    }
     /// Optional struct-level validity plan (e.g. Vortex `StructLayout` `slot(0)`).
     fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
         Ok(None)
+    }
+    /// Optional cheap hint reporting the backing [`crate::io::ObjectId`]s for this table without
+    /// calling [`FieldTable::fields`] on unprojected columns.
+    fn object_ids(&self) -> Option<Vec<crate::io::ObjectId>> {
+        None
+    }
+    /// Optional cheap hint reporting the [`SeekGranularity`] of this table without calling
+    /// [`FieldTable::fields`] on `FieldId(0)`.
+    fn seek_granularity(&self) -> Option<SeekGranularity> {
+        None
     }
     /// Optional physical storage identity for KV caching (`None` disables KV cache on this struct).
     fn cache_identity(&self) -> Option<crate::cache::PlanCacheIdentity> {
@@ -1818,12 +2060,29 @@ pub trait FieldTable: Send + Sync + fmt::Debug + 'static {
 pub trait NestedNode: Send + Sync + fmt::Debug + 'static {
     fn row_count(&self) -> u64;
     fn dtype(&self) -> &DType;
-    fn execute(
-        &self,
-        rows: &RowSet,
-        masks: &[FieldMask],
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<ArrayRef>>;
+    fn execute<'a>(
+        &'a self,
+        rows: &'a RowSet,
+        masks: &'a [FieldMask],
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<ArrayRef>>;
+
+    /// Optional early payload filtering hook for nested formats.
+    ///
+    /// When a filter conjunct references only this `NestedNode`, returning `Some(future)` allows
+    /// the scan worker to evaluate `predicate` (bound to `self.dtype()`) against `rows` during
+    /// Wave-1 filtering and return the surviving [`RowSet`] *before* decoding projected sibling
+    /// columns.
+    ///
+    /// Returning `None` (the default) falls back to residual filtering during the project phase.
+    fn eval_filter<'a>(
+        &'a self,
+        _rows: &'a RowSet,
+        _predicate: &'a BoundExpression,
+        _io: &'a mut IoCx<'_>,
+    ) -> Option<BoxFuture<'a, VortexResult<RowSet>>> {
+        None
+    }
 }
 
 /// Pre-loaded 0-I/O delete representation exposed synchronously by a [`DeleteSource`].
@@ -1862,11 +2121,11 @@ pub trait DeleteSource: Send + Sync + fmt::Debug + 'static {
             PreloadedDeletes::Lazy
         }
     }
-    fn fetch_deleted(
-        &self,
-        surviving: &RowSet,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<RowSet>>;
+    fn fetch_deleted<'a>(
+        &'a self,
+        surviving: &'a RowSet,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<RowSet>>;
     /// Optional 32-byte digest identifying this deletion vector / selection for KV cache keys.
     ///
     /// Returning `None` (the default) fails closed on `Plan::Deleted::cache_identity()`, preventing

@@ -771,6 +771,7 @@ fn collect_subplan_leaf_reads(
         return Ok(());
     }
     match plan {
+        Plan::Empty { .. } => Ok(()),
         Plan::Leaf(leaf) => {
             leaf.reads(&clipped, out);
             Ok(())
@@ -905,6 +906,7 @@ fn collect_subplan_leaf_reads(
 
 fn is_single_segment_subplan(plan: &Plan, rows: &RowSet, masks: &[FieldMask]) -> bool {
     match plan {
+        Plan::Empty { .. } => true,
         Plan::Leaf(leaf) => {
             let mut probe = Vec::new();
             leaf.reads(rows, &mut probe);
@@ -982,6 +984,7 @@ fn execute_subplan_with_bufs<'a>(
         }
 
         match plan {
+            Plan::Empty { dtype } => Canonical::try_empty(dtype).map(IntoArray::into_array),
             Plan::Leaf(leaf) => {
                 let mut reqs = Vec::new();
                 leaf.reads(&clipped, &mut reqs);
@@ -1027,7 +1030,8 @@ fn execute_subplan_with_bufs<'a>(
                 execute_subplan_with_bufs(data, &live, masks, session, preloaded, io).await
             }
             Plan::Lazy(lazy) => {
-                let expanded = lazy.expand(masks, io).await?;
+                let query = scandal::plan::ScanQuery::from_field_masks(masks.to_vec());
+                let expanded = lazy.expand(&query, io).await?;
                 execute_subplan_with_bufs(&expanded, &clipped, masks, session, preloaded, io).await
             }
             Plan::Nested(nested) => nested.execute(&clipped, masks, io).await,

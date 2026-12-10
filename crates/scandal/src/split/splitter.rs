@@ -114,7 +114,7 @@ enum FrontierSlot {
     Unresolved(PlanSegment),
     ExpandingLazy {
         seg: PlanSegment,
-        task: PinnedNodeFuture<dyn LazyNode, Vec<crate::plan::FieldMask>, VortexResult<Arc<Plan>>>,
+        task: PinnedNodeFuture<dyn LazyNode, crate::plan::ScanQuery, VortexResult<Arc<Plan>>>,
     },
     PruningIndexed {
         seg: PlanSegment,
@@ -518,6 +518,11 @@ impl Splitter {
 
                 let plan_ref = Arc::clone(&seg.plan);
                 match plan_ref.as_ref() {
+                    Plan::Empty { .. } => {
+                        changed = true;
+                        stats.segments_pruned += 1;
+                        continue;
+                    }
                     Plan::Lazy(lazy) => {
                         if lazy
                             .summarize(&AggRequest::row_count())
@@ -530,18 +535,46 @@ impl Splitter {
                                 stats.pruned_rows.saturating_add(seg.estimated_rows);
                             continue;
                         }
+                        if let Some(bp) = blueprint {
+                            let mut lazy_query =
+                                crate::plan::ScanQuery::from_blueprint(bp, lazy.dtype());
+                            if seg.pending_deletes.is_some() {
+                                lazy_query = lazy_query
+                                    .with_compaction_allowed(false)
+                                    .with_has_opaque_filters(true);
+                            }
+                            if lazy.prune(&lazy_query) == crate::plan::PruneDecision::Prune {
+                                changed = true;
+                                stats.segments_pruned += 1;
+                                stats.pruned_rows =
+                                    stats.pruned_rows.saturating_add(seg.estimated_rows);
+                                continue;
+                            }
+                        }
                         if can_stop_lazy && seg.pending_deletes.is_none() {
                             next.push(FrontierSlot::Ready(seg));
                         } else {
                             changed = true;
                             stats.lazy_expansions += 1;
                             let lazy_arc = Arc::clone(lazy);
-                            let masks_owned = expand_cols.to_field_masks(lazy.dtype());
+                            let mut query = match blueprint {
+                                Some(bp) => {
+                                    crate::plan::ScanQuery::from_blueprint(bp, lazy.dtype())
+                                }
+                                None => crate::plan::ScanQuery::from_field_masks(
+                                    expand_cols.to_field_masks(lazy.dtype()),
+                                ),
+                            };
+                            if seg.pending_deletes.is_some() {
+                                query = query
+                                    .with_compaction_allowed(false)
+                                    .with_has_opaque_filters(true);
+                            }
                             let task = PinnedNodeFuture::new(
                                 lazy_arc,
-                                masks_owned,
+                                query,
                                 scheduler,
-                                |node, masks, io_cx| node.expand(masks, io_cx),
+                                |node, q, io_cx| node.expand(q, io_cx),
                             );
                             next.push(FrontierSlot::ExpandingLazy { seg, task });
                         }

@@ -24,17 +24,18 @@ pub use traits::{
     BoundExpression, ChildName, ColMask, CompareOperator, ConjunctSatisfaction, DeleteSource,
     DynAccumulator, DynamicExprUpdates, DynamicExpression, DynamicExpressionOptions,
     DynamicExpressionSource, Emit, EvalCx, EvidenceCost, EvidenceSource, ExecutionArgs, Expression,
-    Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet, FieldTable,
-    FloatOrder, IndexEvidence, IoCx, IoRequest, KeySlice, Lambda, LazyNode, LeafNode, LowerBound,
-    NestedNode, NumericOperator, NumericalAggregateOpts, PlanSequence, PreloadedDeletes,
-    ReadBuffers, RowSet, ScalarCompareMode, ScalarEmptyOptions, ScalarFnExecutionResult,
-    ScalarFnExprExt, ScalarFnId, ScalarFnVTable, ScalarFnVTableExt, SeekGranularity, ShareId,
-    SlotId, SortOrder, StrictComparison, TotalOrderFloatExtremum, TotalOrderFloatOpts,
-    TotalOrderFloatPartial, UpperBound, ZoneBounds, ZoneMask, and, and_collect, between, bound,
-    case_when, cast, checked_add, col, compare, compare_with_mode, dynamic, dynamic_expression, eq,
-    get_item, gt, gt_eq, ilike, in_list, in_list_of, is_nan, is_not_null, is_null, like,
-    list_contains, list_transform, lit, lt, lt_eq, mask, not, not_eq, not_ilike, not_like, numeric,
-    or, or_collect, pack, root, select, select_exclude, var,
+    Field, FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet,
+    FieldTable, FloatOrder, IndexEvidence, IoCx, IoRequest, KeySlice, Lambda, LazyNode, LeafNode,
+    LowerBound, NestedNode, NumericOperator, NumericalAggregateOpts, PlanSequence,
+    PreloadedDeletes, PreparedIndex, PruneDecision, ReadBuffers, RowSet, ScalarCompareMode,
+    ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
+    ScalarFnVTableExt, SeekGranularity, ShareId, SlotId, SortOrder, StrictComparison,
+    TotalOrderFloatExtremum, TotalOrderFloatOpts, TotalOrderFloatPartial, UpperBound, ZoneBounds,
+    ZoneMask, ZoneStatRequest, and, and_collect, between, bound, case_when, cast, checked_add, col,
+    compare, compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt, gt_eq, ilike,
+    in_list, in_list_of, is_nan, is_not_null, is_null, like, list_contains, list_transform, lit,
+    lt, lt_eq, mask, not, not_eq, not_ilike, not_like, numeric, or, or_collect, pack, root, select,
+    select_exclude, var,
 };
 pub use unnest::{UnnestNullHandling, UnnestSpec};
 
@@ -181,6 +182,10 @@ pub enum Plan {
     Nested(Arc<dyn NestedNode>),
     Lazy(Arc<dyn LazyNode>),
     Leaf(Arc<dyn LeafNode>),
+    /// Zero-row plan node with a known output [`DType`] (eliminates per-format empty leaf boilerplate).
+    Empty {
+        dtype: DType,
+    },
 }
 
 impl Plan {
@@ -218,6 +223,7 @@ impl Plan {
             Self::Nested(node) => node.row_count(),
             Self::Lazy(node) => node.row_count(),
             Self::Leaf(node) => node.row_count(),
+            Self::Empty { .. } => 0,
         }
     }
 
@@ -234,6 +240,7 @@ impl Plan {
             Self::Nested(node) => node.dtype(),
             Self::Lazy(node) => node.dtype(),
             Self::Leaf(node) => node.dtype(),
+            Self::Empty { dtype } => dtype,
         }
     }
 
@@ -260,7 +267,8 @@ impl Plan {
             | Self::Sequence(_)
             | Self::Dict { .. }
             | Self::List { .. }
-            | Self::Nested(_) => None,
+            | Self::Nested(_)
+            | Self::Empty { .. } => None,
         }
     }
 }

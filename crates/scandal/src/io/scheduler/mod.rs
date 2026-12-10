@@ -175,6 +175,7 @@ pub struct IoScheduler {
     next_scope_id: AtomicU32,
     active_sessions: Arc<AtomicUsize>,
     driver_queue: WaitQueue,
+    metadata_cache: Arc<crate::io::MetadataCache>,
 }
 
 impl fmt::Debug for IoScheduler {
@@ -225,7 +226,26 @@ impl IoScheduler {
             next_scope_id: AtomicU32::new(1),
             active_sessions: Arc::new(AtomicUsize::new(0)),
             driver_queue: WaitQueue::new(),
+            metadata_cache: Arc::new(crate::io::MetadataCache::new()),
         }
+    }
+
+    /// Replaces the scheduler's scan-global [`crate::io::MetadataCache`].
+    #[must_use]
+    pub fn with_metadata_cache(mut self, cache: Arc<crate::io::MetadataCache>) -> Self {
+        self.metadata_cache = cache;
+        self
+    }
+
+    pub(crate) fn set_metadata_cache(&mut self, cache: Arc<crate::io::MetadataCache>) {
+        self.metadata_cache = cache;
+    }
+
+    /// Returns the format-agnostic scan-global [`crate::io::MetadataCache`].
+    #[inline]
+    #[must_use]
+    pub const fn metadata_cache(&self) -> &Arc<crate::io::MetadataCache> {
+        &self.metadata_cache
     }
 
     /// Configured [`IoLimits`] on this scheduler.
@@ -357,6 +377,43 @@ impl IoScheduler {
             .map(|shard| shard.latency_rtt_ns.load(Ordering::Relaxed))
             .max()
             .unwrap_or(0)
+    }
+
+    /// Recommends an initial footer / tail prefetch size in bytes for `object_id`, derived from
+    /// its live [`ObjectLatencyProfile`] (`rtt_ns`, `bandwidth_bytes_per_sec`) and [`CoalesceConfig`],
+    /// clamped to `file_len` (or the object's known length) when available.
+    #[must_use]
+    pub fn recommended_footer_tail_bytes(&self, object_id: ObjectId, file_len: Option<u64>) -> u32 {
+        const MIN_TAIL_BYTES: u64 = 64 * 1024;
+        const DEFAULT_MAX_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+        const HARD_MAX_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+
+        let (rtt_ns, bw_bps, coalesce, known_len) = {
+            let reg = self.registry.read();
+            match reg.by_id.get(&object_id) {
+                Some(shard) => {
+                    let len = file_len.or_else(|| shard.object_len()).or(shard.spec.len);
+                    (
+                        shard.latency_rtt_ns.load(Ordering::Relaxed),
+                        shard.latency_bw_bps.load(Ordering::Relaxed),
+                        shard.spec.coalesce,
+                        len,
+                    )
+                }
+                None => (0, 0, None, file_len),
+            }
+        };
+
+        let bdp_bytes = u64::try_from((u128::from(rtt_ns) * u128::from(bw_bps)) / 1_000_000_000)
+            .unwrap_or(HARD_MAX_TAIL_BYTES);
+        let max_tail = coalesce.map_or(DEFAULT_MAX_TAIL_BYTES, |c| {
+            c.distance.clamp(MIN_TAIL_BYTES, HARD_MAX_TAIL_BYTES)
+        });
+        let mut target = bdp_bytes.clamp(MIN_TAIL_BYTES, max_tail);
+        if let Some(len) = known_len {
+            target = target.min(len);
+        }
+        u32::try_from(target).unwrap_or(u32::MAX)
     }
 
     /// Updates the sans-IO [`ObjectLatencyProfile`] for `id` using explicit `now_ns: u64`

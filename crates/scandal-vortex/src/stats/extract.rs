@@ -178,25 +178,14 @@ pub(super) fn extract_zone_stats_from_struct(
         let min_trunc = !min_exact_fn || is_trunc_at(min_trunc_col.as_ref(), z, ctx)?;
         let max_trunc = !max_exact_fn || is_trunc_at(max_trunc_col.as_ref(), z, ctx)?;
 
-        let mut float_widened = false;
-        let mut decode_bound = |col: Option<&ArrayRef>,
-                                widen: fn(&Scalar) -> Scalar|
-         -> VortexResult<Option<Scalar>> {
-            let Some(c) = col else {
-                return Ok(None);
-            };
-            let s = c.execute_scalar(z, ctx)?;
-            if s.is_null() || ZoneStats::is_nan_scalar(&s) {
-                return Ok(None);
-            }
-            let widened = widen(&s);
-            if col_dtype.is_float() && widened != s {
-                float_widened = true;
-            }
-            Ok(Some(widened))
-        };
-        let raw_min = decode_bound(min_col.as_ref(), ZoneStats::widen_min_zero)?;
-        let raw_max = decode_bound(max_col.as_ref(), ZoneStats::widen_max_zero)?;
+        let raw_min = min_col
+            .as_ref()
+            .map(|c| c.execute_scalar(z, ctx))
+            .transpose()?;
+        let raw_max = max_col
+            .as_ref()
+            .map(|c| c.execute_scalar(z, ctx))
+            .transpose()?;
 
         let null_count = match nc_col.as_ref() {
             Some(c) => scalar_as_u64(&c.execute_scalar(z, ctx)?),
@@ -211,17 +200,14 @@ pub(super) fn extract_zone_stats_from_struct(
             }
         };
 
-        out.push(ZoneStats {
-            is_exact: !min_trunc
-                && !max_trunc
-                && !float_widened
-                && raw_min.is_some()
-                && raw_max.is_some(),
-            min: raw_min,
-            max: raw_max,
+        out.push(ZoneStats::from_raw_bounds(
+            raw_min,
+            raw_max,
             null_count,
             nan_count,
-        });
+            !min_trunc && !max_trunc,
+            col_dtype,
+        ));
     }
     Ok(out)
 }

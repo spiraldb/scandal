@@ -105,11 +105,11 @@ impl WindowedDeleteSource {
 }
 
 impl DeleteSource for WindowedDeleteSource {
-    fn fetch_deleted(
-        &self,
-        surviving: &RowSet,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<RowSet>> {
+    fn fetch_deleted<'a>(
+        &'a self,
+        surviving: &'a RowSet,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<RowSet>> {
         let win_len = self.window.end.saturating_sub(self.window.start);
         let bounded = surviving.intersect(&RowSet::from_range(0..win_len));
         if bounded.is_empty() {
@@ -127,9 +127,8 @@ impl DeleteSource for WindowedDeleteSource {
             RowSet::from_ranges(runs)
         };
         let window = self.window.clone();
-        let fut = self.inner.fetch_deleted(&shifted, io);
         Box::pin(async move {
-            let del_in_parent = fut.await?;
+            let del_in_parent = self.inner.fetch_deleted(&shifted, io).await?;
             Ok(WindowedPlan::slice_row_set(&del_in_parent, &window))
         })
     }
@@ -258,6 +257,25 @@ impl FieldTable for WindowedFieldTable {
         let opt = self.inner.validity()?;
         Ok(opt.map(|p| WindowedPlan::slice(&p, self.window.clone())))
     }
+
+    fn field_groups(&self, masks: &[FieldMask]) -> VortexResult<Vec<crate::plan::FieldGroup>> {
+        let groups = self.inner.field_groups(masks)?;
+        Ok(groups
+            .into_iter()
+            .map(|g| crate::plan::FieldGroup {
+                field_indices: g.field_indices,
+                plan: WindowedPlan::slice(&g.plan, self.window.clone()),
+            })
+            .collect())
+    }
+
+    fn object_ids(&self) -> Option<Vec<crate::io::ObjectId>> {
+        self.inner.object_ids()
+    }
+
+    fn seek_granularity(&self) -> Option<crate::plan::SeekGranularity> {
+        self.inner.seek_granularity()
+    }
 }
 
 /// Structural `Plan` slicing, `DType` extraction, `SeekGranularity` inspection, and `ObjectId` discovery.
@@ -279,6 +297,9 @@ impl WindowedPlan {
         let win_len = clamped.end - clamped.start;
 
         match plan.as_ref() {
+            Plan::Empty { dtype } => Arc::new(Plan::Empty {
+                dtype: dtype.clone(),
+            }),
             Plan::Struct { fields, .. } => Arc::new(Plan::Struct {
                 row_count: win_len,
                 fields: Arc::new(WindowedFieldTable::new(Arc::clone(fields), clamped)),
@@ -433,9 +454,10 @@ impl WindowedPlan {
     #[must_use]
     pub fn dtype(plan: &Plan) -> DType {
         match plan {
-            Plan::Concat { dtype, .. } | Plan::Dict { dtype, .. } | Plan::List { dtype, .. } => {
-                dtype.clone()
-            }
+            Plan::Concat { dtype, .. }
+            | Plan::Dict { dtype, .. }
+            | Plan::List { dtype, .. }
+            | Plan::Empty { dtype } => dtype.clone(),
             Plan::Sequence(seq) => seq.dtype().clone(),
             Plan::Struct { fields, .. } => fields.dtype().clone(),
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::dtype(data),
@@ -451,6 +473,9 @@ impl WindowedPlan {
         match plan {
             Plan::Leaf(leaf) => leaf.seekable_granularity(),
             Plan::Struct { fields, .. } => {
+                if let Some(hint) = fields.seek_granularity() {
+                    return hint;
+                }
                 let masks = FieldMaskOps::from_field_indices(fields.dtype(), &[0]);
                 if let Ok(cols) = fields.fields(&masks)
                     && let Some((_, first)) = cols.first()
@@ -481,6 +506,7 @@ impl WindowedPlan {
             }
             Plan::List { offsets, .. } => Self::seek_granularity(offsets),
             Plan::Lazy(_) | Plan::Nested(_) => SeekGranularity::RowGroup,
+            Plan::Empty { .. } => SeekGranularity::Row,
         }
     }
 
@@ -499,6 +525,7 @@ impl WindowedPlan {
 
     fn visit_objects(plan: &Plan, found: &mut Option<ObjectId>) -> bool {
         match plan {
+            Plan::Empty { .. } => true,
             Plan::Leaf(leaf) => {
                 let n = leaf.row_count();
                 if n == 0 {
@@ -520,6 +547,16 @@ impl WindowedPlan {
             }
             Plan::Struct { fields, row_count } => {
                 if *row_count == 0 {
+                    return true;
+                }
+                if let Some(ids) = fields.object_ids() {
+                    for id in ids {
+                        match *found {
+                            None => *found = Some(id),
+                            Some(existing) if existing != id => return false,
+                            Some(_) => {}
+                        }
+                    }
                     return true;
                 }
                 // Check `[0, 1]` first, then `[2..8]` if leading fields are preloaded/cached in RAM!

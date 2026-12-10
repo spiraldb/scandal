@@ -33,12 +33,12 @@ impl EvidenceSource for PerColumnStructZoneSource {
         self.bounds.clone()
     }
 
-    fn eval_aggregate(
-        &self,
-        req: &AggRequest,
-        mask: &ZoneMask,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+    fn eval_aggregate<'a>(
+        &'a self,
+        req: &'a AggRequest,
+        mask: &'a ZoneMask,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let Some(col_id) = req.top_field_id() else {
             return Box::pin(async { Ok(Vec::new()) });
         };
@@ -46,7 +46,7 @@ impl EvidenceSource for PerColumnStructZoneSource {
             return Box::pin(async { Ok(Vec::new()) });
         };
         let root_req = AggRequest::root(col_dtype.clone(), req.func.clone());
-        ev.eval_aggregate(&root_req, mask, io)
+        Box::pin(async move { ev.eval_aggregate(&root_req, mask, io).await })
     }
 }
 

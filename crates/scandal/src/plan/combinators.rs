@@ -641,4 +641,12 @@ impl FieldTable for RemapFieldTable {
     fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
         self.inner.validity()
     }
+
+    fn object_ids(&self) -> Option<Vec<crate::io::ObjectId>> {
+        self.inner.object_ids()
+    }
+
+    fn seek_granularity(&self) -> Option<SeekGranularity> {
+        self.inner.seek_granularity()
+    }
 }

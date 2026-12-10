@@ -83,15 +83,14 @@ impl DeleteSource for ValidatedDeleteSource {
         self.inner.initial_keep()
     }
 
-    fn fetch_deleted(
-        &self,
-        surviving: &RowSet,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<RowSet>> {
+    fn fetch_deleted<'a>(
+        &'a self,
+        surviving: &'a RowSet,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<RowSet>> {
         let data_row_count = self.data_row_count;
-        let fut = self.inner.fetch_deleted(surviving, io);
         Box::pin(async move {
-            let deleted = fut.await?;
+            let deleted = self.inner.fetch_deleted(surviving, io).await?;
             Self::validate_row_set(&deleted, data_row_count, "fetch_deleted")?;
             Ok(deleted)
         })
@@ -369,9 +368,7 @@ impl IcebergSnapshotNode {
             }
 
             let data_plan = match (f.data_plan.as_ref(), &query) {
-                (Plan::Lazy(lazy), Some(q)) if !has_deletes => {
-                    lazy.expand_query(q, &mut sub_io).await?
-                }
+                (Plan::Lazy(lazy), Some(q)) if !has_deletes => lazy.expand(q, &mut sub_io).await?,
                 (Plan::Lazy(lazy), Some(q)) => {
                     // Positional deletes index into the uncompacted physical file domain `0..f.row_count`
                     // and act as an opaque row filter over file-level aggregates! Ensure we only
@@ -379,7 +376,7 @@ impl IcebergSnapshotNode {
                     // short-circuits) beneath `Plan::Deleted`.
                     let proj_only = ScanQuery::from_field_masks(q.field_masks.clone())
                         .with_has_opaque_filters(true);
-                    let expanded = lazy.expand_query(&proj_only, &mut sub_io).await?;
+                    let expanded = lazy.expand(&proj_only, &mut sub_io).await?;
                     vortex_ensure!(
                         expanded.row_count() == f.row_count,
                         "Iceberg lazy data_plan expanded to {} rows (expected uncompacted {} rows for positional deletes)",
@@ -389,10 +386,12 @@ impl IcebergSnapshotNode {
                     expanded
                 }
                 (Plan::Lazy(lazy), None) if !has_deletes => {
-                    lazy.expand(&masks, &mut sub_io).await?
+                    let q = ScanQuery::from_field_masks(masks.clone());
+                    lazy.expand(&q, &mut sub_io).await?
                 }
                 (Plan::Lazy(lazy), None) => {
-                    let expanded = lazy.expand(&masks, &mut sub_io).await?;
+                    let q = ScanQuery::from_field_masks(masks.clone());
+                    let expanded = lazy.expand(&q, &mut sub_io).await?;
                     vortex_ensure!(
                         expanded.row_count() == f.row_count,
                         "Iceberg lazy data_plan expanded to {} rows (expected uncompacted {} rows for positional deletes)",
@@ -440,17 +439,7 @@ impl LazyNode for IcebergSnapshotNode {
         &self.dtype
     }
 
-    fn expand(
-        &self,
-        masks: &[FieldMask],
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
-        let masks_owned = masks.to_vec();
-        let scheduler = Arc::clone(io.scheduler());
-        Box::pin(self.expand_inner(masks_owned, None, scheduler))
-    }
-
-    fn expand_query<'a>(
+    fn expand<'a>(
         &'a self,
         query: &'a ScanQuery,
         io: &'a mut IoCx<'_>,

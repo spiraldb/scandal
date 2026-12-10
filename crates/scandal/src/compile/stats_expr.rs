@@ -39,6 +39,119 @@ pub struct ZoneStats {
 }
 
 impl ZoneStats {
+    /// Canonical sanitizer for raw format-supplied zone bounds (`min`, `max`, `null_count`,
+    /// `nan_count`, `is_exact`, `dtype`).
+    ///
+    /// - Discards null or `NaN` min/max scalars (clearing `is_exact` if either bound is dropped
+    ///   or missing).
+    /// - For floating-point `dtype`s: widens `+0.0` min to `-0.0` and `-0.0` max to `+0.0`
+    ///   (preserving IEEE-754 signed-zero soundness) and clears `is_exact` when widening occurs or
+    ///   when `nan_count` is not known to be `Some(0)`.
+    /// - For non-float `dtype`s: initializes `nan_count = Some(0)` when omitted.
+    #[must_use]
+    pub fn from_raw_bounds(
+        min: Option<Scalar>,
+        max: Option<Scalar>,
+        null_count: Option<u64>,
+        nan_count: Option<u64>,
+        mut is_exact: bool,
+        dtype: &DType,
+    ) -> Self {
+        let is_float = dtype.is_float();
+        let sanitize_bound =
+            |bound: Option<Scalar>, is_min: bool, exact: &mut bool| -> Option<Scalar> {
+                let s = bound?;
+                if s.is_null() {
+                    *exact = false;
+                    return None;
+                }
+                if is_float
+                    && let Some(prim) = s.as_primitive_opt()
+                    && let Some(pv) = prim.pvalue()
+                {
+                    match pv {
+                        PValue::F16(v) => {
+                            if v.is_nan() {
+                                *exact = false;
+                                return None;
+                            }
+                            if is_min
+                                && v == vortex_array::dtype::half::f16::from_f32(0.0)
+                                && v.is_sign_positive()
+                            {
+                                *exact = false;
+                                return Some(Scalar::primitive(
+                                    vortex_array::dtype::half::f16::from_f32(-0.0),
+                                    s.dtype().nullability(),
+                                ));
+                            }
+                            if !is_min
+                                && v == vortex_array::dtype::half::f16::from_f32(0.0)
+                                && v.is_sign_negative()
+                            {
+                                *exact = false;
+                                return Some(Scalar::primitive(
+                                    vortex_array::dtype::half::f16::from_f32(0.0),
+                                    s.dtype().nullability(),
+                                ));
+                            }
+                        }
+                        PValue::F32(v) => {
+                            if v.is_nan() {
+                                *exact = false;
+                                return None;
+                            }
+                            if is_min && v == 0.0 && v.is_sign_positive() {
+                                *exact = false;
+                                return Some(Scalar::primitive(-0.0f32, s.dtype().nullability()));
+                            }
+                            if !is_min && v == 0.0 && v.is_sign_negative() {
+                                *exact = false;
+                                return Some(Scalar::primitive(0.0f32, s.dtype().nullability()));
+                            }
+                        }
+                        PValue::F64(v) => {
+                            if v.is_nan() {
+                                *exact = false;
+                                return None;
+                            }
+                            if is_min && v == 0.0 && v.is_sign_positive() {
+                                *exact = false;
+                                return Some(Scalar::primitive(-0.0f64, s.dtype().nullability()));
+                            }
+                            if !is_min && v == 0.0 && v.is_sign_negative() {
+                                *exact = false;
+                                return Some(Scalar::primitive(0.0f64, s.dtype().nullability()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Some(s)
+            };
+
+        let min = sanitize_bound(min, true, &mut is_exact);
+        let max = sanitize_bound(max, false, &mut is_exact);
+        if min.is_none() || max.is_none() {
+            is_exact = false;
+        }
+        let nan_count = if !is_float && nan_count.is_none() {
+            Some(0)
+        } else {
+            nan_count
+        };
+        if is_float && nan_count != Some(0) {
+            is_exact = false;
+        }
+        Self {
+            min,
+            max,
+            null_count,
+            nan_count,
+            is_exact,
+        }
+    }
+
     /// Constructs [`ZoneStats`] from explicit directional [`LowerBound`] and [`UpperBound`]s.
     ///
     /// - Sets `is_exact = true` only when **both** bounds are present and [`LowerBound::Exact`] /
@@ -133,7 +246,14 @@ impl ZoneStats {
     /// which indicates an unincremented truncated prefix that is NOT a valid upper bound).
     #[must_use]
     pub fn upper_bound(&self) -> Option<UpperBound> {
-        if !self.is_exact && self.min.is_some() && self.min == self.max {
+        if !self.is_exact
+            && self.min.is_some()
+            && self.min == self.max
+            && matches!(
+                self.max.as_ref().map(Scalar::dtype),
+                Some(DType::Utf8(_) | DType::Binary(_))
+            )
+        {
             return None;
         }
         self.max.clone().map(|s| {
@@ -445,6 +565,9 @@ pub struct CompiledConjunct {
     /// `DynamicExpression` / `DynamicComparison`) whose producer re-applies the predicate upstream,
     /// allowing adaptive unselective backoff with periodic and `dyn_gen` re-probing.
     pub advisory_dynamic: bool,
+    /// Normalized single-column equality / `IN` / `OR`-of-`Eq` / `ListContains` membership set,
+    /// consumed by [`crate::plan::EvidenceSource::prepare_index`].
+    pub eq_set: Option<super::blueprint::EqSet>,
     /// `true` iff every scalar operator inside `eval` is infallible (safe to evaluate on dead rows
     /// without risking division-by-zero, cast, or overflow errors).
     pub is_infallible: bool,

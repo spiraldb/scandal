@@ -12,14 +12,16 @@ use vortex_mask::Mask;
 
 use crate::compile::{Blueprint, EvidenceEvaluator};
 use crate::io::{IoScheduler, IoScope, IoSession};
-use crate::plan::{EvidenceCost, EvidenceSource, IndexEvidence, IoCx, RowSet, ZoneBounds};
+use crate::plan::{
+    EvidenceCost, EvidenceSource, IndexEvidence, IoCx, PreparedIndex, RowSet, ZoneBounds,
+};
 
 struct TaskStorage<T: ?Sized + 'static, Arg> {
     owner: Arc<T>,
     arg: Arg,
-    scheduler: Arc<IoScheduler>,
-    scope: IoScope,
     session: IoSession,
+    scope: Arc<IoScope>,
+    scheduler: Arc<IoScheduler>,
 }
 
 struct InitAbortGuard<T: ?Sized + 'static, Arg> {
@@ -89,8 +91,60 @@ impl<T: Send + Sync + ?Sized + 'static, Arg: Send + Sync + 'static, Out: Send + 
     where
         F: FnOnce(&'static T, &'static Arg, &'static mut IoCx<'static>) -> BoxFuture<'static, Out>,
     {
-        let scope = scheduler.scope();
-        let session = scheduler.session(&scope);
+        let scope = Arc::new(scheduler.scope());
+        Self::new_in_scope(owner, arg, scheduler, scope, make_fut)
+    }
+
+    pub(crate) fn new_in_scope<F>(
+        owner: Arc<T>,
+        arg: Arg,
+        scheduler: &Arc<IoScheduler>,
+        scope: Arc<IoScope>,
+        make_fut: F,
+    ) -> Self
+    where
+        F: FnOnce(&'static T, &'static Arg, &'static mut IoCx<'static>) -> BoxFuture<'static, Out>,
+    {
+        match Self::try_new_in_scope(owner, arg, scheduler, scope, |o, a, io| {
+            Some(make_fut(o, a, io))
+        }) {
+            Some(this) => this,
+            None => unreachable!("infallible make_fut always returns Some"),
+        }
+    }
+
+    pub(crate) fn try_new<F>(
+        owner: Arc<T>,
+        arg: Arg,
+        scheduler: &Arc<IoScheduler>,
+        make_fut: F,
+    ) -> Option<Self>
+    where
+        F: FnOnce(
+            &'static T,
+            &'static Arg,
+            &'static mut IoCx<'static>,
+        ) -> Option<BoxFuture<'static, Out>>,
+    {
+        let scope = Arc::new(scheduler.scope());
+        Self::try_new_in_scope(owner, arg, scheduler, scope, make_fut)
+    }
+
+    pub(crate) fn try_new_in_scope<F>(
+        owner: Arc<T>,
+        arg: Arg,
+        scheduler: &Arc<IoScheduler>,
+        scope: Arc<IoScope>,
+        make_fut: F,
+    ) -> Option<Self>
+    where
+        F: FnOnce(
+            &'static T,
+            &'static Arg,
+            &'static mut IoCx<'static>,
+        ) -> Option<BoxFuture<'static, Out>>,
+    {
+        let session = scheduler.session(scope.as_ref());
         let flushed_fetches = session.flushed_fetches_counter();
         let storage_ptr = Box::into_raw(Box::new(TaskStorage {
             owner,
@@ -113,7 +167,7 @@ impl<T: Send + Sync + ?Sized + 'static, Arg: Send + Sync + 'static, Out: Send + 
                 &(*storage_ptr).arg,
                 &(*storage_ptr).scheduler,
                 &mut (*storage_ptr).session,
-                &(*storage_ptr).scope,
+                (*storage_ptr).scope.as_ref(),
             )
         };
 
@@ -122,18 +176,18 @@ impl<T: Send + Sync + ?Sized + 'static, Arg: Send + Sync + 'static, Out: Send + 
 
         // SAFETY: `io_cx_ptr` is uniquely owned on the heap and outlives `fut`.
         let io_cx_mut: &'static mut IoCx<'static> = unsafe { &mut *io_cx_ptr };
-        let fut = make_fut(owner_ref, arg_ref, io_cx_mut);
+        let fut = make_fut(owner_ref, arg_ref, io_cx_mut)?;
 
         // Disarm panic guard now that `Self` takes ownership of all three allocations.
         guard.io_cx = std::ptr::null_mut();
         guard.storage = std::ptr::null_mut();
 
-        Self {
+        Some(Self {
             fut: Some(fut),
             io_cx: io_cx_ptr,
             storage: storage_ptr,
             flushed_fetches,
-        }
+        })
     }
 
     #[inline]
@@ -194,9 +248,10 @@ enum PrunePhase {
     },
     EvalIndex {
         c_idx: usize,
+        #[allow(clippy::type_complexity)]
         task: PinnedNodeFuture<
             dyn EvidenceSource,
-            (BoundExpression, Range<u64>),
+            (Option<Arc<dyn PreparedIndex>>, BoundExpression, Range<u64>),
             VortexResult<IndexEvidence>,
         >,
     },
@@ -336,13 +391,24 @@ impl IndexedPruneDriver {
         let Some(conj) = self.blueprint.conjuncts.get(c_idx) else {
             return false;
         };
-        if self.evidence.index_cost(&conj.eval) != Some(EvidenceCost::InMemory) {
-            return false;
-        }
+        let prepared: Option<Arc<dyn PreparedIndex>> = match self.evidence.prepare_index(conj) {
+            Some((EvidenceCost::InMemory, idx)) => Some(Arc::from(idx)),
+            Some(_) => return false,
+            None => {
+                if self.evidence.index_cost(&conj.eval) != Some(EvidenceCost::InMemory) {
+                    return false;
+                }
+                None
+            }
+        };
         let ev = Arc::clone(&self.evidence);
-        let arg = (conj.eval.clone(), 0..self.total_rows);
-        let task = PinnedNodeFuture::new(ev, arg, scheduler, |src, (ce, rr), io_cx| {
-            src.eval_index(ce, rr.clone(), io_cx)
+        let arg = (prepared, conj.eval.clone(), 0..self.total_rows);
+        let task = PinnedNodeFuture::new(ev, arg, scheduler, |src, (prep, ce, rr), io_cx| {
+            if let Some(idx) = prep {
+                idx.eval(rr.clone(), io_cx)
+            } else {
+                src.eval_index(ce, rr.clone(), io_cx)
+            }
         });
         self.phase = Some(PrunePhase::EvalIndex { c_idx, task });
         true

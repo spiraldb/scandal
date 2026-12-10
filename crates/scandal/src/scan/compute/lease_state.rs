@@ -399,37 +399,89 @@ impl LeaseState {
             }
             Plan::Struct { fields, .. } => {
                 let sf_opt = fields.dtype().as_struct_fields_opt();
-                for (idx, child) in fields.fields(masks)? {
-                    let name_opt = sf_opt.and_then(|sf| sf.field_name(idx));
-                    let child_masks = match name_opt {
-                        Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
-                        None => vec![FieldMask::All],
-                    };
-                    let child_path = match (cur_path, name_opt) {
-                        (Some(p), Some(name)) => Some(p.clone().push(Field::Name(name.clone()))),
-                        _ => None,
-                    };
-                    let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                    let cached_slot = if is_root {
-                        Some(blueprint.slot_for_field_id(FieldId(idx)))
-                    } else {
-                        child_path
-                            .as_ref()
-                            .and_then(|cp| blueprint.slot_for_path(cp))
-                    };
-                    if !(is_full_child && cached_slot.is_some_and(|s| self.col_cache.has(s, rows)))
-                    {
-                        let next_plan_path =
-                            plan_path.push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
+                let groups = fields.field_groups(masks)?;
+                let mut grouped_indices = Vec::new();
+                for (g_idx, group) in groups.iter().enumerate() {
+                    grouped_indices.extend_from_slice(&group.field_indices);
+                    let all_cached = !group.field_indices.is_empty()
+                        && group.field_indices.iter().all(|&idx| {
+                            let name_opt = sf_opt.and_then(|sf| sf.field_name(idx));
+                            let child_masks = match name_opt {
+                                Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
+                                None => vec![FieldMask::All],
+                            };
+                            let is_full_child = child_masks.iter().any(FieldMask::matches_all);
+                            let cached_slot = if is_root {
+                                Some(blueprint.slot_for_field_id(FieldId(idx)))
+                            } else {
+                                match (cur_path, name_opt) {
+                                    (Some(p), Some(name)) => blueprint
+                                        .slot_for_path(&p.clone().push(Field::Name(name.clone()))),
+                                    _ => None,
+                                }
+                            };
+                            is_full_child
+                                && cached_slot
+                                    .is_some_and(|s| self.col_cache.get(s, rows).is_some())
+                        });
+                    if !all_cached {
+                        let group_plan_path = plan_path.push(PlanStep::Field(
+                            u32::MAX - u32::try_from(g_idx).unwrap_or(0),
+                        ));
                         self.collect_reads_at_plan_path(
                             blueprint,
-                            &child,
+                            &group.plan,
                             rows,
-                            &child_masks,
-                            &next_plan_path,
-                            child_path.as_ref(),
+                            &[FieldMask::All],
+                            &group_plan_path,
+                            None,
                             out,
                         )?;
+                    }
+                }
+                let all_grouped = !grouped_indices.is_empty()
+                    && FieldMaskOps::resolve_struct_indices(fields.dtype(), masks)
+                        .into_iter()
+                        .all(|idx| grouped_indices.contains(&idx));
+                if !all_grouped {
+                    for (idx, child) in fields.fields(masks)? {
+                        if grouped_indices.contains(&idx) {
+                            continue;
+                        }
+                        let name_opt = sf_opt.and_then(|sf| sf.field_name(idx));
+                        let child_masks = match name_opt {
+                            Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
+                            None => vec![FieldMask::All],
+                        };
+                        let child_path = match (cur_path, name_opt) {
+                            (Some(p), Some(name)) => {
+                                Some(p.clone().push(Field::Name(name.clone())))
+                            }
+                            _ => None,
+                        };
+                        let is_full_child = child_masks.iter().any(FieldMask::matches_all);
+                        let cached_slot = if is_root {
+                            Some(blueprint.slot_for_field_id(FieldId(idx)))
+                        } else {
+                            child_path
+                                .as_ref()
+                                .and_then(|cp| blueprint.slot_for_path(cp))
+                        };
+                        if !(is_full_child
+                            && cached_slot.is_some_and(|s| self.col_cache.has(s, rows)))
+                        {
+                            let next_plan_path = plan_path
+                                .push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
+                            self.collect_reads_at_plan_path(
+                                blueprint,
+                                &child,
+                                rows,
+                                &child_masks,
+                                &next_plan_path,
+                                child_path.as_ref(),
+                                out,
+                            )?;
+                        }
                     }
                 }
                 if let Some(val_plan) = fields.validity()? {
@@ -836,7 +888,7 @@ impl LeaseState {
         out: &mut Vec<PendingNestedNode>,
     ) -> VortexResult<()> {
         match plan {
-            Plan::Leaf(_) => Ok(()),
+            Plan::Leaf(_) | Plan::Empty { .. } => Ok(()),
             Plan::Struct { fields, .. } => {
                 let sf_opt = fields.dtype().as_struct_fields_opt();
                 for (idx, child) in fields.fields(masks)? {
@@ -1055,7 +1107,7 @@ impl LeaseState {
             return Ok(false);
         }
         match plan {
-            Plan::Leaf(_) | Plan::Nested(_) | Plan::Lazy(_) => Ok(false),
+            Plan::Leaf(_) | Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(false),
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => self
                 .has_ready_unresolved_lists_at_plan_path(
                     blueprint, data, rows, masks, plan_path, is_root, bufs,
@@ -1268,6 +1320,7 @@ fn collect_all_nested_leaf_reads(
         return Ok(());
     }
     match plan {
+        Plan::Empty { .. } => Ok(()),
         Plan::Leaf(leaf) => {
             leaf.reads(rows, out);
             Ok(())
@@ -1374,6 +1427,7 @@ fn collect_all_nested_leaf_reads(
 /// meaning any non-empty parent selection must read the entire element segment (`0` wasted bytes).
 fn is_single_segment_plan(plan: &Plan, rows: &RowSet, masks: &[FieldMask]) -> bool {
     match plan {
+        Plan::Empty { .. } => true,
         Plan::Leaf(leaf) => {
             let mut probe = Vec::new();
             leaf.reads(rows, &mut probe);

@@ -235,23 +235,39 @@ fn main() -> BenchResult {
         let ctx_df_pq = make_df_parquet_ctx(&tables, partitions).await?;
         let ctx_vx_v1 = make_vortex_v1_ctx(&tables, &vx_session, partitions).await?;
         let ctx_sc_pq =
-            make_scandal_ctx(ScandalFormat::Parquet, &tables, partitions, with_rules).await?;
+            make_scandal_ctx(ScandalFormat::Parquet, &tables, partitions, false).await?;
+        let ctx_sc_pq_opt =
+            make_scandal_ctx(ScandalFormat::Parquet, &tables, partitions, true).await?;
         let ctx_sc_vx =
-            make_scandal_ctx(ScandalFormat::Vortex, &tables, partitions, with_rules).await?;
+            make_scandal_ctx(ScandalFormat::Vortex, &tables, partitions, false).await?;
+        let ctx_sc_vx_opt =
+            make_scandal_ctx(ScandalFormat::Vortex, &tables, partitions, true).await?;
+        let _ = with_rules;
 
         println!(
-            "=== TPC-H tpchgen-arrow SF={sf} (Local NVMe, partitions={partitions}, rg_rows={rg_rows}, iters={iters}, rules={with_rules}) ==="
+            "=== TPC-H tpchgen-arrow SF={sf} (Local NVMe, partitions={partitions}, rg_rows={rg_rows}, iters={iters}) ==="
         );
         println!(
-            "{:<4} | {:>9} | {:>9} | {:>9} | {:>9} | {:>8} | {:>8} | {:>6}",
-            "Q", "df-pq", "vx-v1", "sc-pq", "sc-vx", "df/sc-pq", "v1/sc-vx", "rows"
+            "{:<4} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>6}",
+            "Q",
+            "df-pq",
+            "vx-v1",
+            "sc-pq",
+            "sc-pq+opt",
+            "sc-vx",
+            "sc-vx+opt",
+            "df/sc-pq+",
+            "v1/sc-vx+",
+            "rows"
         );
-        println!("{}", "-".repeat(82));
+        println!("{}", "-".repeat(108));
 
         let mut df_pq_all = Vec::new();
         let mut vx_v1_all = Vec::new();
         let mut sc_pq_all = Vec::new();
+        let mut sc_pq_opt_all = Vec::new();
         let mut sc_vx_all = Vec::new();
+        let mut sc_vx_opt_all = Vec::new();
 
         for (qname, sql) in tpch_queries() {
             if let Some(ref flt) = query_filter
@@ -262,55 +278,71 @@ fn main() -> BenchResult {
             let (t_df_pq, r0) = bench_query(&ctx_df_pq, sql, iters).await?;
             let (t_vx_v1, r1) = bench_query(&ctx_vx_v1, sql, iters).await?;
             let (t_sc_pq, r2) = bench_query(&ctx_sc_pq, sql, iters).await?;
-            let (t_sc_vx, r3) = bench_query(&ctx_sc_vx, sql, iters).await?;
+            let (t_sc_pq_opt, r3) = bench_query(&ctx_sc_pq_opt, sql, iters).await?;
+            let (t_sc_vx, r4) = bench_query(&ctx_sc_vx, sql, iters).await?;
+            let (t_sc_vx_opt, r5) = bench_query(&ctx_sc_vx_opt, sql, iters).await?;
             assert_eq!(r0, r1, "{qname}: vx-v1 row mismatch");
             assert_eq!(r0, r2, "{qname}: sc-pq row mismatch");
-            assert_eq!(r0, r3, "{qname}: sc-vx row mismatch");
+            assert_eq!(r0, r3, "{qname}: sc-pq+opt row mismatch");
+            assert_eq!(r0, r4, "{qname}: sc-vx row mismatch");
+            assert_eq!(r0, r5, "{qname}: sc-vx+opt row mismatch");
             println!(
-                "{:<4} | {:>8.2}m | {:>8.2}m | {:>8.2}m | {:>8.2}m | {:>7.2}x | {:>7.2}x | {:>6}",
+                "{:<4} | {:>8.2}m | {:>8.2}m | {:>8.2}m | {:>8.2}m | {:>8.2}m | {:>8.2}m | {:>8.2}x | {:>8.2}x | {:>6}",
                 qname,
                 t_df_pq,
                 t_vx_v1,
                 t_sc_pq,
+                t_sc_pq_opt,
                 t_sc_vx,
-                t_df_pq / t_sc_pq,
-                t_vx_v1 / t_sc_vx,
+                t_sc_vx_opt,
+                t_df_pq / t_sc_pq_opt,
+                t_vx_v1 / t_sc_vx_opt,
                 r0
             );
             df_pq_all.push(t_df_pq);
             vx_v1_all.push(t_vx_v1);
             sc_pq_all.push(t_sc_pq);
+            sc_pq_opt_all.push(t_sc_pq_opt);
             sc_vx_all.push(t_sc_vx);
+            sc_vx_opt_all.push(t_sc_vx_opt);
         }
 
         let s_df_pq: f64 = df_pq_all.iter().sum();
         let s_vx_v1: f64 = vx_v1_all.iter().sum();
         let s_sc_pq: f64 = sc_pq_all.iter().sum();
+        let s_sc_pq_opt: f64 = sc_pq_opt_all.iter().sum();
         let s_sc_vx: f64 = sc_vx_all.iter().sum();
+        let s_sc_vx_opt: f64 = sc_vx_opt_all.iter().sum();
         let g_df_pq = geomean(&df_pq_all);
         let g_vx_v1 = geomean(&vx_v1_all);
         let g_sc_pq = geomean(&sc_pq_all);
+        let g_sc_pq_opt = geomean(&sc_pq_opt_all);
         let g_sc_vx = geomean(&sc_vx_all);
-        println!("{}", "-".repeat(82));
+        let g_sc_vx_opt = geomean(&sc_vx_opt_all);
+        println!("{}", "-".repeat(108));
         println!(
-            "{:<4} | {:>8.2}m | {:>8.2}m | {:>8.2}m | {:>8.2}m | {:>7.2}x | {:>7.2}x |",
+            "{:<4} | {:>8.2}m | {:>8.2}m | {:>8.2}m | {:>8.2}m | {:>8.2}m | {:>8.2}m | {:>8.2}x | {:>8.2}x |",
             "SUM",
             s_df_pq,
             s_vx_v1,
             s_sc_pq,
+            s_sc_pq_opt,
             s_sc_vx,
-            s_df_pq / s_sc_pq,
-            s_vx_v1 / s_sc_vx
+            s_sc_vx_opt,
+            s_df_pq / s_sc_pq_opt,
+            s_vx_v1 / s_sc_vx_opt
         );
         println!(
-            "{:<4} | {:>8.2}m | {:>8.2}m | {:>8.2}m | {:>8.2}m | {:>7.2}x | {:>7.2}x |",
+            "{:<4} | {:>8.2}m | {:>8.2}m | {:>8.2}m | {:>8.2}m | {:>8.2}m | {:>8.2}m | {:>8.2}x | {:>8.2}x |",
             "GM",
             g_df_pq,
             g_vx_v1,
             g_sc_pq,
+            g_sc_pq_opt,
             g_sc_vx,
-            g_df_pq / g_sc_pq,
-            g_vx_v1 / g_sc_vx
+            g_sc_vx_opt,
+            g_df_pq / g_sc_pq_opt,
+            g_vx_v1 / g_sc_vx_opt
         );
         Ok(())
     })

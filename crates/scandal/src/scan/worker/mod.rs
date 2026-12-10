@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll, Wake, Waker};
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::{Chunked, ChunkedArray, PrimitiveArray};
@@ -141,6 +141,7 @@ pub(super) struct EvidenceConjunctSpec {
     pub(super) satisfy_opt: Option<BoundExpression>,
     pub(super) skip: bool,
     pub(super) run_idx: bool,
+    pub(super) prepared_idx: Option<Arc<dyn crate::plan::PreparedIndex>>,
     pub(super) downgrade_exact_index: bool,
     pub(super) is_dynamic: bool,
 }
@@ -243,10 +244,22 @@ enum PendingNode {
     LeaseNested {
         state: LeaseState,
         carried_bufs: ReadBuffers,
-        remaining: Vec<PendingNestedNode>,
-        current_key: NestedCacheKey,
-        task: PinnedNodeFuture<dyn NestedNode, (RowSet, Vec<FieldMask>), VortexResult<ArrayRef>>,
+        tasks: Vec<(
+            NestedCacheKey,
+            PinnedNodeFuture<dyn NestedNode, (RowSet, Vec<FieldMask>), VortexResult<ArrayRef>>,
+        )>,
         continuation: LeaseNestedContinuation,
+    },
+    NestedFilter {
+        state: LeaseState,
+        order: Vec<usize>,
+        step: usize,
+        active_rows: RowSet,
+        eval_rows: RowSet,
+        is_partial: bool,
+        carried_bufs: ReadBuffers,
+        is_lookahead: bool,
+        task: PinnedNodeFuture<dyn NestedNode, (RowSet, BoundExpression), VortexResult<RowSet>>,
     },
     UnnestElemZones {
         state: LeaseState,
@@ -461,7 +474,17 @@ pub struct Worker {
     chunking: Chunking,
     late_mat_gate: LateMatCostGate,
     kv_cache: Option<Arc<ScanKvCache>>,
+    max_concurrent_lazy_scouts: usize,
     cached_lazy_query: Option<(DType, Vec<Option<u64>>, Arc<ScanQuery>)>,
+    /// Per-worker cache of prepared secondary indexes keyed by `(EvidenceSource, conjunct_idx, dyn_gen)`.
+    prepared_indexes: FxHashMap<
+        (
+            crate::plan::PinnedArcKey<dyn EvidenceSource>,
+            usize,
+            Option<u64>,
+        ),
+        Option<(EvidenceCost, Arc<dyn crate::plan::PreparedIndex>)>,
+    >,
 }
 
 impl fmt::Debug for Worker {
@@ -526,6 +549,7 @@ impl Worker {
             super::Scan::DEFAULT_CHUNKING,
             LateMatCostGate::new(),
             None,
+            1,
         )
     }
 
@@ -552,6 +576,7 @@ impl Worker {
         chunking: Chunking,
         late_mat_gate: LateMatCostGate,
         kv_cache: Option<Arc<ScanKvCache>>,
+        max_concurrent_lazy_scouts: usize,
     ) -> Self {
         let worker_idx = active_workers.fetch_add(1, Ordering::AcqRel);
         let deque = steal_pool.register();
@@ -638,7 +663,9 @@ impl Worker {
             chunking,
             late_mat_gate,
             kv_cache,
+            max_concurrent_lazy_scouts: max_concurrent_lazy_scouts.max(1),
             cached_lazy_query: None,
+            prepared_indexes: FxHashMap::default(),
         }
     }
 
@@ -714,6 +741,30 @@ impl Worker {
         }
     }
 
+    pub(super) fn get_or_prepare_index(
+        &mut self,
+        evidence: &Arc<dyn EvidenceSource>,
+        c_idx: usize,
+    ) -> Option<(EvidenceCost, Arc<dyn crate::plan::PreparedIndex>)> {
+        let dyn_gen = self.current_dyn_gens_vec().get(c_idx).copied().flatten();
+        let key = (
+            crate::plan::PinnedArcKey::new(Arc::clone(evidence)),
+            c_idx,
+            dyn_gen,
+        );
+        if let Some(cached) = self.prepared_indexes.get(&key) {
+            return cached.clone();
+        }
+        let prepared = self
+            .blueprint
+            .conjuncts
+            .get(c_idx)
+            .and_then(|conj| evidence.prepare_index(conj))
+            .map(|(cost, idx)| (cost, Arc::from(idx)));
+        self.prepared_indexes.insert(key, prepared.clone());
+        prepared
+    }
+
     pub(super) fn lazy_scan_query(
         &mut self,
         lazy_dtype: &DType,
@@ -735,7 +786,9 @@ impl Worker {
             built
         };
         let any_satisfied = satisfaction.iter().any(ConjunctSatisfaction::is_all);
-        if !any_satisfied && (!has_row_restriction || base.has_opaque_filters) {
+        if !any_satisfied
+            && (!has_row_restriction || (base.has_opaque_filters && !base.compaction_allowed()))
+        {
             return base;
         }
         // Drop conjuncts already proved `AllTrue` by enclosing `Plan::Indexed` / manifest pruning
@@ -755,7 +808,9 @@ impl Worker {
             q = q.with_filters(remaining_filters);
         }
         if has_row_restriction {
-            q = q.with_has_opaque_filters(true);
+            q = q
+                .with_has_opaque_filters(true)
+                .with_compaction_allowed(false);
         }
         Arc::new(q)
     }
@@ -2351,7 +2406,13 @@ impl Worker {
     /// (`64 KiB`) with zero magic constants and zero probes on unpruned future chunks.
     #[inline]
     fn current_coalesce_max_size(&self) -> usize {
-        self.last_coalesce_max_size.unwrap_or(0)
+        match self.last_coalesce_max_size {
+            Some(cap) => cap,
+            None if self.max_concurrent_lazy_scouts > 1 => {
+                MIN_RUNAHEAD_FLOOR_BYTES.saturating_mul(self.max_concurrent_lazy_scouts)
+            }
+            None => 0,
+        }
     }
 
     /// Unified budget-driven double-buffered AIMD planner (= lookahead):
@@ -2478,7 +2539,7 @@ impl Worker {
                 // chunk run, the current run has `<= 1` unclaimed chunk left, and no `ScoutLazy`
                 // is already in flight, open the next lazy child from the immediate non-empty
                 // parent (guarding against `RowOrdered` `LIMIT` cutoffs!).
-                if active_lazy_scouts == 0
+                if active_lazy_scouts < self.max_concurrent_lazy_scouts
                     && in_flight_bytes < fair_share
                     && self.local_runs.len() >= 2
                     && self
@@ -2542,7 +2603,8 @@ impl Worker {
                     && !self.has_any_dynamic_conjunct()
                     && let Some((work, satisfaction, retained_evidence)) =
                         self.frontier.pop_front_if(|front_rs, is_lazy_scout| {
-                            let lazy_ok = active_lazy_scouts == 0 || !is_lazy_scout;
+                            let lazy_ok = active_lazy_scouts < self.max_concurrent_lazy_scouts
+                                || !is_lazy_scout;
                             let ob_ok = self
                                 .output
                                 .order_buffer()
@@ -2627,9 +2689,11 @@ impl Worker {
                 {
                     break;
                 }
-                // Cap concurrent `Plan::Lazy` scouts to 1 per worker so a worker doesn't open
-                // many files' footers simultaneously before scanning the first one.
-                if active_lazy_scouts >= 1 && top_run.is_lazy_child(next_i) {
+                // Cap concurrent `Plan::Lazy` scouts per worker according to `ScanOptions`
+                // (default `1`, configurable higher for high-RTT object stores).
+                if active_lazy_scouts >= self.max_concurrent_lazy_scouts
+                    && top_run.is_lazy_child(next_i)
+                {
                     break;
                 }
 

@@ -27,7 +27,7 @@ use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::expr::{BoundExpression, ExactBoundExpr};
-use vortex_array::scalar::{PValue, Scalar};
+use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_err};
@@ -247,26 +247,36 @@ impl ParquetStatsExtractor {
             let null_count = array_u64_opt(&null_counts, rg_idx);
             let nan_count = Self::effective_nan_count(col_descr.as_ref(), &nan_counts, rg_idx);
 
-            let (min, max, is_exact) =
+            let stats_entry =
                 if bounds_allowed && !mins_arrow.is_null(rg_idx) && !maxes_arrow.is_null(rg_idx) {
                     let raw_min = mins_vx.execute_scalar(rg_idx, &mut exec_ctx)?;
                     let raw_max = maxes_vx.execute_scalar(rg_idx, &mut exec_ctx)?;
-                    Self::sanitize_min_max(
-                        raw_min,
-                        raw_max,
+                    let (rmin, rmax) = if ZoneStats::is_nan_scalar(&raw_min)
+                        || ZoneStats::is_nan_scalar(&raw_max)
+                    {
+                        (None, None)
+                    } else {
+                        (Some(raw_min), Some(raw_max))
+                    };
+                    ZoneStats::from_raw_bounds(
+                        rmin,
+                        rmax,
+                        null_count,
+                        nan_count,
                         bool_opt(&min_exact, rg_idx) && bool_opt(&max_exact, rg_idx),
+                        mins_vx.dtype(),
                     )
                 } else {
-                    (None, None, false)
+                    ZoneStats {
+                        min: None,
+                        max: None,
+                        null_count,
+                        nan_count,
+                        is_exact: false,
+                    }
                 };
 
-            out.push(ZoneStats {
-                min,
-                max,
-                null_count,
-                nan_count,
-                is_exact,
-            });
+            out.push(stats_entry);
         }
 
         Ok(Some(out))
@@ -393,25 +403,38 @@ impl ParquetStatsExtractor {
             };
             let nan_count = Self::effective_nan_count(col_descr.as_ref(), &nan_counts, p);
 
-            let (min, max, is_exact) = if order_sound
+            let stats_entry = if order_sound
                 && !is_all_null_page
                 && !mins_arrow.is_null(p)
                 && !maxes_arrow.is_null(p)
             {
                 let raw_min = mins_vx.execute_scalar(p, &mut exec_ctx)?;
                 let raw_max = maxes_vx.execute_scalar(p, &mut exec_ctx)?;
-                Self::sanitize_min_max(raw_min, raw_max, page_type_untruncated)
+                let (rmin, rmax) =
+                    if ZoneStats::is_nan_scalar(&raw_min) || ZoneStats::is_nan_scalar(&raw_max) {
+                        (None, None)
+                    } else {
+                        (Some(raw_min), Some(raw_max))
+                    };
+                ZoneStats::from_raw_bounds(
+                    rmin,
+                    rmax,
+                    null_count,
+                    nan_count,
+                    page_type_untruncated,
+                    mins_vx.dtype(),
+                )
             } else {
-                (None, None, false)
+                ZoneStats {
+                    min: None,
+                    max: None,
+                    null_count,
+                    nan_count,
+                    is_exact: false,
+                }
             };
 
-            stats.push(ZoneStats {
-                min,
-                max,
-                null_count,
-                nan_count,
-                is_exact,
-            });
+            stats.push(stats_entry);
         }
 
         Ok(Some((page_ranges, stats)))
@@ -492,21 +515,30 @@ impl ParquetStatsExtractor {
             path_stats,
         };
 
-        let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let scope = sched.scope();
-        let mut io_sess = sched.session(&scope);
-        let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
         let mut exec_ctx = EvidenceEvaluator::pruning_execution_ctx();
 
         let nzones = non_empty_rgs.len();
         let mut falsified = vec![false; nzones];
         for c in conjuncts {
             if let Some(ref proof) = c.falsify_proof
-                && let Some(Ok(mask)) = EvidenceEvaluator::eval_proof_now(
+                && let Ok(mask) = EvidenceEvaluator::eval_proof_in_memory(
                     proof,
-                    &rg_evidence,
                     &rg_evidence.bounds,
-                    &mut io_cx,
+                    |input, agg, stat_dtype| {
+                        let Some(path) = FieldMaskOps::pure_field_path(input) else {
+                            return Ok(None);
+                        };
+                        let Some(zones) = rg_evidence.path_stats.get(&path) else {
+                            return Ok(None);
+                        };
+                        ZoneStats::bind_stat_array(
+                            zones,
+                            &rg_evidence.bounds,
+                            input.dtype(),
+                            agg,
+                            stat_dtype,
+                        )
+                    },
                     &mut exec_ctx,
                 )
             {
@@ -660,27 +692,6 @@ impl ParquetStatsExtractor {
             Some(0)
         }
     }
-
-    fn sanitize_min_max(
-        raw_min: Scalar,
-        raw_max: Scalar,
-        exact_candidate: bool,
-    ) -> (Option<Scalar>, Option<Scalar>, bool) {
-        if raw_min.is_null()
-            || raw_max.is_null()
-            || is_nan_scalar(&raw_min)
-            || is_nan_scalar(&raw_max)
-        {
-            return (None, None, false);
-        }
-        let widened_min = ZoneStats::widen_min_zero(&raw_min);
-        let widened_max = ZoneStats::widen_max_zero(&raw_max);
-        // If widening `-0.0` / `+0.0` changed either bound, the zone is NOT a single bit-identical
-        // float constant unless `widened_min == widened_max` (which is never true for `-0.0` vs `+0.0`).
-        let is_exact = exact_candidate && widened_min == raw_min && widened_max == raw_max
-            || (exact_candidate && !is_float_scalar(&raw_min));
-        (Some(widened_min), Some(widened_max), is_exact)
-    }
 }
 
 fn array_u64_opt(arr: &UInt64Array, idx: usize) -> Option<u64> {
@@ -689,28 +700,6 @@ fn array_u64_opt(arr: &UInt64Array, idx: usize) -> Option<u64> {
 
 fn bool_opt(arr: &BooleanArray, idx: usize) -> bool {
     idx < arr.len() && !arr.is_null(idx) && arr.value(idx)
-}
-
-fn is_nan_scalar(s: &Scalar) -> bool {
-    let Some(prim) = s.as_primitive_opt() else {
-        return false;
-    };
-    match prim.pvalue() {
-        Some(PValue::F16(v)) => v.is_nan(),
-        Some(PValue::F32(v)) => v.is_nan(),
-        Some(PValue::F64(v)) => v.is_nan(),
-        _ => false,
-    }
-}
-
-fn is_float_scalar(s: &Scalar) -> bool {
-    let Some(prim) = s.as_primitive_opt() else {
-        return false;
-    };
-    matches!(
-        prim.pvalue(),
-        Some(PValue::F16(_) | PValue::F32(_) | PValue::F64(_))
-    )
 }
 
 #[derive(Clone, Debug)]
@@ -1252,7 +1241,7 @@ impl ParquetZoneSource {
         let nan_count =
             ParquetStatsExtractor::effective_nan_count(col_descr.as_ref(), &nan_counts, 0);
 
-        let (min, max, is_exact) =
+        let stats_entry =
             if order_sound && !deprecated && !mins_arrow.is_null(0) && !maxes_arrow.is_null(0) {
                 let mins_vx = ParquetStatsExtractor::import_stat_bounds_array(
                     Arc::clone(&mins_arrow),
@@ -1267,22 +1256,31 @@ impl ParquetZoneSource {
                 let mut exec_ctx = self.session.create_execution_ctx();
                 let raw_min = mins_vx.execute_scalar(0, &mut exec_ctx)?;
                 let raw_max = maxes_vx.execute_scalar(0, &mut exec_ctx)?;
-                ParquetStatsExtractor::sanitize_min_max(
-                    raw_min,
-                    raw_max,
+                let (rmin, rmax) =
+                    if ZoneStats::is_nan_scalar(&raw_min) || ZoneStats::is_nan_scalar(&raw_max) {
+                        (None, None)
+                    } else {
+                        (Some(raw_min), Some(raw_max))
+                    };
+                ZoneStats::from_raw_bounds(
+                    rmin,
+                    rmax,
+                    null_count,
+                    nan_count,
                     bool_opt(&min_exact, 0) && bool_opt(&max_exact, 0),
+                    mins_vx.dtype(),
                 )
             } else {
-                (None, None, false)
+                ZoneStats {
+                    min: None,
+                    max: None,
+                    null_count,
+                    nan_count,
+                    is_exact: false,
+                }
             };
 
-        Ok(Some(ZoneStats {
-            min,
-            max,
-            null_count,
-            nan_count,
-            is_exact,
-        }))
+        Ok(Some(stats_entry))
     }
 
     /// Resolves hardened `ZoneStats` for `col` on a sub-range `sub` (`sub` lies inside a single

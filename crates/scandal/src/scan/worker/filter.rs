@@ -149,7 +149,7 @@ impl Worker {
             let col_span = 0..col_data.row_count();
             if col_ev.zone_stat_cost() == EvidenceCost::InMemory
                 && let Some(sync_res) = self.try_eval_evidence_sync(
-                    col_ev.as_ref(),
+                    col_ev,
                     col_data,
                     &bounds,
                     col_span,
@@ -315,10 +315,73 @@ impl Worker {
                             .iter()
                             .any(|(_, p, m)| Self::contains_nested_plan_masked(p, m))
                     {
+                        // If this conjunct targets a single `Plan::Nested` column (with no
+                        // struct-level validity) and the `NestedNode` implements `eval_filter`,
+                        // evaluate it early during Wave-1 filtering so rejected rows never
+                        // trigger decoding of projected sibling columns.
+                        if val_plan.is_none()
+                            && resolved.len() == 1
+                            && let Plan::Nested(nested_node) = resolved[0].1.as_ref()
+                            && let Some((_, col_expr)) = &conjunct.single_col_expr
+                        {
+                            let eval_rows = state.satisfaction.get(c_idx).map_or_else(
+                                || active_rows.clone(),
+                                |s| s.unsatisfied_rows(&active_rows),
+                            );
+                            let is_partial = eval_rows.len() < active_rows.len();
+                            if let Some(task) = self.spawn_nested_filter_task(
+                                Arc::clone(nested_node),
+                                eval_rows.clone(),
+                                col_expr.clone(),
+                            ) {
+                                let est_bytes = bufs.total_bytes();
+                                let pending = PendingNode::NestedFilter {
+                                    state,
+                                    order,
+                                    step,
+                                    active_rows,
+                                    eval_rows,
+                                    is_partial,
+                                    carried_bufs: bufs.clone(),
+                                    is_lookahead,
+                                    task,
+                                };
+                                self.poll_pending_node_slot(pending, est_bytes)?;
+                                return Ok(());
+                            }
+                        }
                         (None, None)
                     } else {
                         (Some(resolved), val_plan)
                     }
+                }
+                Plan::Nested(nested_node) => {
+                    let eval_rows = state
+                        .satisfaction
+                        .get(c_idx)
+                        .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(&active_rows));
+                    let is_partial = eval_rows.len() < active_rows.len();
+                    if let Some(task) = self.spawn_nested_filter_task(
+                        Arc::clone(nested_node),
+                        eval_rows.clone(),
+                        conjunct.eval.clone(),
+                    ) {
+                        let est_bytes = bufs.total_bytes();
+                        let pending = PendingNode::NestedFilter {
+                            state,
+                            order,
+                            step,
+                            active_rows,
+                            eval_rows,
+                            is_partial,
+                            carried_bufs: bufs.clone(),
+                            is_lookahead,
+                            task,
+                        };
+                        self.poll_pending_node_slot(pending, est_bytes)?;
+                        return Ok(());
+                    }
+                    (None, None)
                 }
                 Plan::Leaf(_) => {
                     let cols = if conjunct.filter_cols.is_empty() {
@@ -368,7 +431,7 @@ impl Worker {
                         let col_span = 0..col_data.row_count();
                         if col_ev.zone_stat_cost() == EvidenceCost::InMemory
                             && let Some(sync_res) = self.try_eval_evidence_sync(
-                                col_ev.as_ref(),
+                                col_ev,
                                 col_data,
                                 &bounds,
                                 col_span.clone(),
@@ -1059,7 +1122,7 @@ impl Worker {
                         .flatten()
                         .is_some_and(|v| Self::contains_nested_plan_masked(&v, &[FieldMask::All]))
             }
-            Plan::Lazy(_) => false,
+            Plan::Lazy(_) | Plan::Empty { .. } => false,
         }
     }
 
@@ -1069,7 +1132,7 @@ impl Worker {
         }
         match plan {
             Plan::Nested(_) | Plan::List { .. } => true,
-            Plan::Leaf(_) | Plan::Sequence(_) | Plan::Lazy(_) => false,
+            Plan::Leaf(_) | Plan::Sequence(_) | Plan::Lazy(_) | Plan::Empty { .. } => false,
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 Self::contains_nested_or_list_plan_masked(data, masks)
             }

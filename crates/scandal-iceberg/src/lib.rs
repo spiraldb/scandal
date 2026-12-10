@@ -111,7 +111,7 @@ mod tests {
             }],
             Some(999),
         );
-        let expanded = rt.block_on(snap.expand(&[FieldMask::All], &mut io))?;
+        let expanded = rt.block_on(snap.expand(&ScanQuery::default(), &mut io))?;
         assert_eq!(expanded.row_count(), 0);
         assert_eq!(pruned_calls.load(Ordering::Relaxed), 0);
 
@@ -123,7 +123,7 @@ mod tests {
             None,
         );
         assert!(
-            rt.block_on(eq_snap.expand(&[FieldMask::All], &mut io))
+            rt.block_on(eq_snap.expand(&ScanQuery::default(), &mut io))
                 .is_err()
         );
         Ok(())
@@ -217,23 +217,7 @@ mod tests {
                 &self.dtype
             }
 
-            fn expand(
-                &self,
-                _masks: &[FieldMask],
-                _io: &mut IoCx<'_>,
-            ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
-                let rows = self.rows;
-                let dtype = self.dtype.clone();
-                Box::pin(async move {
-                    Ok(Arc::new(Plan::Concat {
-                        row_count: rows,
-                        dtype,
-                        children: Vec::new(),
-                    }))
-                })
-            }
-
-            fn expand_query<'a>(
+            fn expand<'a>(
                 &'a self,
                 query: &'a ScanQuery,
                 _io: &'a mut IoCx<'_>,
@@ -331,7 +315,7 @@ mod tests {
             None,
         );
 
-        let expanded = rt.block_on(snap.expand_query(&query, &mut io))?;
+        let expanded = rt.block_on(snap.expand(&query, &mut io))?;
         assert_eq!(expanded.row_count(), 200);
         assert_eq!(pruned_del_calls.load(Ordering::Relaxed), 0);
         assert_eq!(f0_filters.load(Ordering::Relaxed), 99); // never expanded!
@@ -359,10 +343,7 @@ mod tests {
             }],
             None,
         );
-        assert!(
-            rt.block_on(bad_oob_snap.expand_query(&query, &mut io))
-                .is_err()
-        );
+        assert!(rt.block_on(bad_oob_snap.expand(&query, &mut io)).is_err());
 
         // Pre-compacted `data_plan` (`50 != entry.row_count 100`) beneath positional deletes must error!
         let bad_compacted_snap = IcebergSnapshotNode::new(
@@ -384,7 +365,7 @@ mod tests {
             None,
         );
         assert!(
-            rt.block_on(bad_compacted_snap.expand_query(&query, &mut io))
+            rt.block_on(bad_compacted_snap.expand(&query, &mut io))
                 .is_err()
         );
         Ok(())
@@ -521,7 +502,8 @@ mod tests {
             }],
             None,
         );
-        let exp_ok = rt.block_on(snap_identified.expand(&[FieldMask::All], &mut io))?;
+        let q_all = ScanQuery::new(vec![], None, vec![FieldMask::All]);
+        let exp_ok = rt.block_on(snap_identified.expand(&q_all, &mut io))?;
         let Plan::Concat { children: c_ok, .. } = exp_ok.as_ref() else {
             vortex_bail!("expected Plan::Concat");
         };
@@ -539,7 +521,7 @@ mod tests {
             }],
             None,
         );
-        let exp_unident = rt.block_on(snap_unident.expand(&[FieldMask::All], &mut io))?;
+        let exp_unident = rt.block_on(snap_unident.expand(&q_all, &mut io))?;
         let Plan::Concat {
             children: c_unident,
             ..
