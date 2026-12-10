@@ -205,10 +205,10 @@ impl WaitQueue {
     pub fn notify_all(&self) -> u64 {
         let prev = self.inner.epoch.fetch_add(1, Ordering::AcqRel);
         let next_epoch = prev.wrapping_add(1);
+        fence(Ordering::SeqCst);
         if self.inner.waiters_len.load(Ordering::Acquire) == 0 {
             return next_epoch;
         }
-        fence(Ordering::SeqCst);
 
         let drained = {
             let mut guard = self.inner.lock_wakers();
@@ -225,10 +225,10 @@ impl WaitQueue {
     pub fn notify_one(&self) -> u64 {
         let prev = self.inner.epoch.fetch_add(1, Ordering::AcqRel);
         let next_epoch = prev.wrapping_add(1);
+        fence(Ordering::SeqCst);
         if self.inner.waiters_len.load(Ordering::Acquire) == 0 {
             return next_epoch;
         }
-        fence(Ordering::SeqCst);
 
         let one = {
             let mut guard = self.inner.lock_wakers();
