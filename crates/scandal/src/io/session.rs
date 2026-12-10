@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 use vortex_array::buffer::BufferHandle;
 use vortex_error::SharedVortexResult;
 
@@ -13,7 +14,7 @@ use crate::sync::{WaitQueue, Waiter};
 use super::read_batch::{BatchSlotId, ReadBatch, ReadBatchBuilder};
 use super::scope::ScopeId;
 use super::types::{
-    Completion, IoIntent, IoRequest, IoRequestId, MemoryPlacement, Priority, ReadTarget,
+    Completion, IoIntent, IoRequest, IoRequestId, MemoryPlacement, ObjectId, Priority, ReadTarget,
 };
 
 /// Direct target for a `Fetch` request: either a standalone session inbox or a slot in a [`ReadBatch`].
@@ -75,6 +76,7 @@ pub struct IoSession {
     pub(crate) releases: Vec<(ReadTarget, MemoryPlacement)>,
     pub(crate) releasing: Vec<(ReadTarget, MemoryPlacement)>,
     pub(crate) local_ready: Vec<Completion>,
+    pub(crate) dirty_shards: SmallVec<[(ObjectId, u8); 4]>,
     bytes_held: Arc<AtomicUsize>,
     pub(crate) flushed_fetches: Arc<AtomicUsize>,
     active_sessions: Arc<AtomicUsize>,
@@ -111,6 +113,7 @@ impl IoSession {
             releases: Vec::with_capacity(32),
             releasing: Vec::with_capacity(32),
             local_ready: Vec::new(),
+            dirty_shards: SmallVec::new(),
             bytes_held: Arc::new(AtomicUsize::new(0)),
             flushed_fetches: Arc::new(AtomicUsize::new(0)),
             active_sessions,
@@ -127,6 +130,19 @@ impl IoSession {
     #[must_use]
     pub const fn id(&self) -> SessionId {
         self.id
+    }
+
+    /// `(ObjectId, sub_shard_idx)` pairs dirtied by this session's most recent `flush`.
+    #[inline]
+    #[must_use]
+    pub fn dirty_shards(&self) -> &[(ObjectId, u8)] {
+        &self.dirty_shards
+    }
+
+    /// Clears the recorded dirty `(ObjectId, sub_shard_idx)` pairs after draining.
+    #[inline]
+    pub fn clear_dirty_shards(&mut self) {
+        self.dirty_shards.clear();
     }
 
     /// Owning `ScopeId` for RAII interest cleanup.

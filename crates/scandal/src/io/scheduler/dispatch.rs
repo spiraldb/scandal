@@ -10,7 +10,8 @@ use vortex_error::SharedVortexResult;
 use crate::budget::SegmentBudget;
 use crate::io::session::{CompletionSink, SessionId};
 use crate::io::types::{
-    ByteRead, CoalesceConfig, Completion, MemoryPlacement, PhysicalRead, PhysicalReadId, Priority,
+    ByteRead, CoalesceConfig, Completion, MemoryPlacement, ObjectId, PhysicalRead, PhysicalReadId,
+    Priority,
 };
 
 use super::IoScheduler;
@@ -21,7 +22,7 @@ impl IoScheduler {
     /// concurrency, global `IoLimits::concurrency`, and `IoLimits::in_flight_bytes` (with Pioneer
     /// priority ordering `(Priority::{Pioneer, Demand, Prefetch}, seq)`).
     pub fn take_reads(&self, max: usize, out: &mut Vec<PhysicalRead>) -> usize {
-        self.take_reads_inner(None, max, out)
+        self.take_reads_inner(None, None, max, out)
     }
 
     /// Pulls up to `max` coalesced [`PhysicalRead`]s whose seed belongs to `session_id`.
@@ -34,12 +35,29 @@ impl IoScheduler {
         max: usize,
         out: &mut Vec<PhysicalRead>,
     ) -> usize {
-        self.take_reads_inner(Some(session_id), max, out)
+        self.take_reads_inner(Some(session_id), None, max, out)
+    }
+
+    /// Pulls up to `max` coalesced [`PhysicalRead`]s whose seed belongs to `session_id`,
+    /// probing only the `(ObjectId, sub_idx)` pairs in `dirty_shards` instead of
+    /// snapshotting all global `formable` queues.
+    pub fn take_reads_for_session_shards(
+        &self,
+        session_id: SessionId,
+        dirty_shards: &[(ObjectId, u8)],
+        max: usize,
+        out: &mut Vec<PhysicalRead>,
+    ) -> usize {
+        if dirty_shards.is_empty() {
+            return 0;
+        }
+        self.take_reads_inner(Some(session_id), Some(dirty_shards), max, out)
     }
 
     fn take_reads_inner(
         &self,
         session_filter: Option<SessionId>,
+        explicit_shards: Option<&[(ObjectId, u8)]>,
         max: usize,
         out: &mut Vec<PhysicalRead>,
     ) -> usize {
@@ -63,7 +81,15 @@ impl IoScheduler {
         // instead of popping them so a sibling worker's concurrent drain never observes a
         // transient `formable_len == 0` while its own seeds remain queued on the same shard.
         let mut scoped_shards: SmallVec<[(Arc<super::ObjectShard>, usize); 8]> =
-            if session_filter.is_some() {
+            if let Some(dirty) = explicit_shards {
+                let mut v = SmallVec::with_capacity(dirty.len());
+                for &(obj_id, sub_idx) in dirty {
+                    if let Some(shard) = self.shard(obj_id) {
+                        v.push((shard, sub_idx as usize));
+                    }
+                }
+                v
+            } else if session_filter.is_some() {
                 self.snapshot_formable()
             } else {
                 SmallVec::new()

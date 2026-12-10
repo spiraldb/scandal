@@ -31,7 +31,7 @@ use crate::sync::{WaitQueue, Waiter};
 use self::demand::{BatchDeliveries, Demand, EntryState, SessionDeliveries};
 
 pub(super) const NUM_SUB_SHARDS: usize = 16;
-const STRIPE_SHIFT: u32 = 24; // 16 MiB stripes (larger than any max_coalesce_bytes)
+const STRIPE_SHIFT: u32 = 20; // 1 MiB stripes so <= 16 MiB files spread across all sub-shards
 
 #[inline]
 pub(super) fn sub_shard_for_read(read: ByteRead) -> usize {
@@ -69,15 +69,26 @@ impl SubShard {
     }
 }
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 struct ObjectShard {
     id: ObjectId,
     spec: ObjectSpec,
-    latency_rtt_ns: AtomicU64,
-    latency_bw_bps: AtomicU64,
-    in_flight_count: AtomicUsize,
-    seeded_mask: AtomicU16,
-    pioneer_mask: AtomicU16,
-    object_len: AtomicU64,
+    latency_rtt_ns: CachePadded<AtomicU64>,
+    latency_bw_bps: CachePadded<AtomicU64>,
+    in_flight_count: CachePadded<AtomicUsize>,
+    seeded_mask: CachePadded<AtomicU16>,
+    pioneer_mask: CachePadded<AtomicU16>,
+    object_len: CachePadded<AtomicU64>,
     sub_shards: [SubShard; NUM_SUB_SHARDS],
 }
 
@@ -254,12 +265,12 @@ impl IoScheduler {
             id,
             sub_shards: std::array::from_fn(|_| SubShard::new(spec.len)),
             spec: spec.clone(),
-            latency_rtt_ns: AtomicU64::new(profile.rtt_ns),
-            latency_bw_bps: AtomicU64::new(profile.bandwidth_bytes_per_sec),
-            in_flight_count: AtomicUsize::new(0),
-            seeded_mask: AtomicU16::new(0),
-            pioneer_mask: AtomicU16::new(0),
-            object_len: AtomicU64::new(spec.len.unwrap_or(u64::MAX)),
+            latency_rtt_ns: CachePadded(AtomicU64::new(profile.rtt_ns)),
+            latency_bw_bps: CachePadded(AtomicU64::new(profile.bandwidth_bytes_per_sec)),
+            in_flight_count: CachePadded(AtomicUsize::new(0)),
+            seeded_mask: CachePadded(AtomicU16::new(0)),
+            pioneer_mask: CachePadded(AtomicU16::new(0)),
+            object_len: CachePadded(AtomicU64::new(spec.len.unwrap_or(u64::MAX))),
         });
         reg.by_identity.insert(spec.identity, id);
         reg.by_id.insert(id, Arc::clone(&shard));

@@ -372,6 +372,10 @@ impl IoScheduler {
                 if shard_has_seeds {
                     self.enqueue_formable(shard, sub_idx);
                     newly_formable = true;
+                    let key = (obj_id, sub_idx as u8);
+                    if !session.dirty_shards.contains(&key) {
+                        session.dirty_shards.push(key);
+                    }
                 }
             }
 
