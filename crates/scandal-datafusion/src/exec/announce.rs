@@ -1200,8 +1200,12 @@ pub(super) async fn reorder_plan_zones_for_topk(
                         None
                     } else {
                         unit_dtype_opt.as_ref().and_then(|dt| {
-                            AggRequest::top_field(dt, sort_col, NullCount.bind(AggregateEmptyOptions))
-                                .ok()
+                            AggRequest::top_field(
+                                dt,
+                                sort_col,
+                                NullCount.bind(AggregateEmptyOptions),
+                            )
+                            .ok()
                         })
                     };
                     if let Some(nc_req) = cached_nc_req.as_ref().or(nc_req_owned.as_ref()) {

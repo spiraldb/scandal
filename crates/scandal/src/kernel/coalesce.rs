@@ -371,6 +371,7 @@ impl Coalescer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn admit_with_skipped(
         wanted: &[CoalesceCandidate],
         members: &mut Vec<usize>,

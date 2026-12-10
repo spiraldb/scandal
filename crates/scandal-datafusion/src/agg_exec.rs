@@ -27,7 +27,6 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use parking_lot::Mutex;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
-use tokio::sync::OnceCell;
 use scandal::host::SharedIoPump;
 use scandal::io::IoScheduler;
 use scandal::plan::{
@@ -35,6 +34,7 @@ use scandal::plan::{
     TotalOrderFloatExtremum, TotalOrderFloatOpts,
 };
 use scandal::scan::{OrderMode, Scan, ScanAggState, ScanOptions};
+use tokio::sync::OnceCell;
 use vortex_array::aggregate_fn::fns::{count::Count as VxCount, max::Max, min::Min, sum_v2::SumV2};
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
@@ -740,11 +740,7 @@ impl ScandalAggExec {
         }
 
         if partition == 0 {
-            let mut groups = shared
-                .folded_groups
-                .lock()
-                .take()
-                .unwrap_or_default();
+            let mut groups = shared.folded_groups.lock().take().unwrap_or_default();
             for (group_idx, missing_slots_opt, mut state) in local_results {
                 if let Some(group) = groups.get_mut(group_idx) {
                     if let Some(missing_slots) = missing_slots_opt {

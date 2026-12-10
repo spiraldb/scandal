@@ -153,8 +153,8 @@ fn eval_unsigned_codes<T: Copy>(
         for (i, slot) in lut.iter_mut().take(val_len).enumerate() {
             *slot = u8::from(val_bits.value(i));
         }
-        let mut chunks = codes.chunks_exact(64);
-        for chunk in &mut chunks {
+        let (chunks, rem) = codes.as_chunks::<64>();
+        for chunk in chunks {
             let mut w = 0u64;
             for g in 0..8 {
                 let base = g * 8;
@@ -168,7 +168,6 @@ fn eval_unsigned_codes<T: Copy>(
             }
             words.push(w);
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             let mut w = 0u64;
             for (bit_idx, code) in rem.iter().enumerate() {
@@ -193,8 +192,8 @@ fn eval_unsigned_codes<T: Copy>(
             }
             *word = w;
         }
-        let mut chunks = codes.chunks_exact(64);
-        for chunk in &mut chunks {
+        let (chunks, rem) = codes.as_chunks::<64>();
+        for chunk in chunks {
             let mut w = 0u64;
             for g in 0..8 {
                 let base = g * 8;
@@ -212,7 +211,6 @@ fn eval_unsigned_codes<T: Copy>(
             }
             words.push(w);
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             let mut w = 0u64;
             for (bit_idx, code) in rem.iter().enumerate() {

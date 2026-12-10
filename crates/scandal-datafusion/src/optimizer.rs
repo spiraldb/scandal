@@ -292,7 +292,9 @@ impl PhysicalOptimizerRule for TopKZoneOrderRule {
                                 let new_sort = Arc::new(
                                     SortExec::new(sort_exec.expr().clone(), updated_input)
                                         .with_fetch(Some(sort_fetch))
-                                        .with_preserve_partitioning(sort_exec.preserve_partitioning()),
+                                        .with_preserve_partitioning(
+                                            sort_exec.preserve_partitioning(),
+                                        ),
                                 );
                                 let updated_spm = node.replace_children(
                                     vec![new_sort],
@@ -661,11 +663,8 @@ fn try_attach_zone_sort(
         let Some(inner_col) = (proj_expr.expr.as_ref() as &dyn Any).downcast_ref::<Column>() else {
             return Ok(None);
         };
-        let Some(new_child) = try_attach_zone_sort(
-            Arc::clone(proj.input()),
-            inner_col.index(),
-            options,
-        )?
+        let Some(new_child) =
+            try_attach_zone_sort(Arc::clone(proj.input()), inner_col.index(), options)?
         else {
             return Ok(None);
         };
