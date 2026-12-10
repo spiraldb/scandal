@@ -35,10 +35,10 @@ pub(super) const NUM_SUB_SHARDS: usize = 16;
 #[inline]
 pub(super) fn stripe_shift_for_coalesce(max_size: u64) -> u32 {
     max_size
-        .max(1 << 20)
+        .max(1 << 22)
         .next_power_of_two()
         .trailing_zeros()
-        .clamp(20, 24)
+        .clamp(22, 24)
 }
 
 #[inline]

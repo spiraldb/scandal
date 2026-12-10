@@ -172,7 +172,10 @@ impl VortexPlanBuilder {
         if cur < full_rows {
             windows.push(cur..full_rows);
         }
-        let min_windows = expected_workers.max(1).saturating_mul(2).max(16);
+        let effective_workers = expected_workers
+            .min(usize::try_from((full_rows / 65_536).max(1)).unwrap_or(usize::MAX))
+            .max(1);
+        let min_windows = effective_workers.saturating_mul(2).clamp(16, 64);
         if windows.len() >= min_windows
             || (windows.len() >= 2 && full_rows <= MAX_NATURAL_CHUNK_ROWS)
         {
