@@ -70,6 +70,16 @@ impl VortexPlanBuilder {
         root: &LayoutRef,
         cols: Option<&ColMask>,
     ) -> VortexResult<Option<Vec<Range<u64>>>> {
+        Self::natural_chunk_windows_for_cols_with_workers(root, cols, 16)
+    }
+
+    /// Like [`Self::natural_chunk_windows_for_cols`], scaling the minimum window count
+    /// threshold by `expected_workers`.
+    pub fn natural_chunk_windows_for_cols_with_workers(
+        root: &LayoutRef,
+        cols: Option<&ColMask>,
+        expected_workers: usize,
+    ) -> VortexResult<Option<Vec<Range<u64>>>> {
         const MAX_NATURAL_CHUNK_ROWS: u64 = 131_072;
 
         let full_rows = root.row_count();
@@ -162,7 +172,7 @@ impl VortexPlanBuilder {
         if cur < full_rows {
             windows.push(cur..full_rows);
         }
-        let min_windows = self.expected_workers.max(1).saturating_mul(2).max(16);
+        let min_windows = expected_workers.max(1).saturating_mul(2).max(16);
         if windows.len() >= min_windows
             || (windows.len() >= 2 && full_rows <= MAX_NATURAL_CHUNK_ROWS)
         {
@@ -299,9 +309,8 @@ impl VortexPlanBuilder {
             );
             cx = cx.with_window_and_state(None, state);
         } else {
-            let state = Arc::new(
-                VortexSharedState::new().with_expected_workers(self.expected_workers),
-            );
+            let state =
+                Arc::new(VortexSharedState::new().with_expected_workers(self.expected_workers));
             cx = cx.with_window_and_state(None, state);
         }
         self.registry.lower(layout, &cx)

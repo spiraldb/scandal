@@ -68,13 +68,17 @@ impl SharedScanTelemetry {
             .zones_pruned_static
             .saturating_sub(prev.zones_pruned_static);
         if d_zs > 0 {
-            self.zones_pruned_static.0.fetch_add(d_zs, Ordering::Relaxed);
+            self.zones_pruned_static
+                .0
+                .fetch_add(d_zs, Ordering::Relaxed);
         }
         let d_zd = cur
             .zones_pruned_dynamic
             .saturating_sub(prev.zones_pruned_dynamic);
         if d_zd > 0 {
-            self.zones_pruned_dynamic.0.fetch_add(d_zd, Ordering::Relaxed);
+            self.zones_pruned_dynamic
+                .0
+                .fetch_add(d_zd, Ordering::Relaxed);
         }
         let d_rows = cur.rows_emitted.saturating_sub(prev.rows_emitted);
         if d_rows > 0 {
@@ -96,7 +100,9 @@ impl SharedScanTelemetry {
             .zones_folded_zero_io
             .saturating_sub(prev.zones_folded_zero_io);
         if d_zf > 0 {
-            self.zones_folded_zero_io.0.fetch_add(d_zf, Ordering::Relaxed);
+            self.zones_folded_zero_io
+                .0
+                .fetch_add(d_zf, Ordering::Relaxed);
         }
         let d_zfb = cur
             .zones_scanned_fallback

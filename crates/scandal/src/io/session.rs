@@ -11,10 +11,11 @@ use vortex_error::SharedVortexResult;
 
 use crate::sync::{WaitQueue, Waiter};
 
+use super::object::ObjectId;
 use super::read_batch::{BatchSlotId, ReadBatch, ReadBatchBuilder};
 use super::scope::ScopeId;
 use super::types::{
-    Completion, IoIntent, IoRequest, IoRequestId, MemoryPlacement, ObjectId, Priority, ReadTarget,
+    Completion, IoIntent, IoRequest, IoRequestId, MemoryPlacement, Priority, ReadTarget,
 };
 
 /// Direct target for a `Fetch` request: either a standalone session inbox or a slot in a [`ReadBatch`].

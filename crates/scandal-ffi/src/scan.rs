@@ -234,7 +234,8 @@ pub extern "C" fn scandal_scan_open(
         let tbl = unsafe { &*table };
         // FFI host boundary (not sans-IO core): query host CPU count for sync pull worker pool sizing.
         #[allow(clippy::disallowed_methods)]
-        let num_workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let num_workers =
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         open_scan_stream(
             rt,
             tbl,

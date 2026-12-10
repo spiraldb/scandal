@@ -8,10 +8,10 @@ use vortex_array::buffer::BufferHandle;
 use vortex_error::SharedVortexResult;
 
 use crate::budget::SegmentBudget;
+use crate::io::object::ObjectId;
 use crate::io::session::{CompletionSink, SessionId};
 use crate::io::types::{
-    ByteRead, CoalesceConfig, Completion, MemoryPlacement, ObjectId, PhysicalRead, PhysicalReadId,
-    Priority,
+    ByteRead, CoalesceConfig, Completion, MemoryPlacement, PhysicalRead, PhysicalReadId, Priority,
 };
 
 use super::IoScheduler;
