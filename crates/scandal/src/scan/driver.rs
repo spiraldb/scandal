@@ -169,6 +169,11 @@ pub struct ScanOptions {
     pub late_mat_gate: LateMatCostGate,
     /// Optional shared sans-IO KV cache (`None` default, zero overhead when disabled).
     pub kv_cache: Option<Arc<ScanKvCache>>,
+    /// Maximum number of concurrent `Plan::Lazy` scouts per worker (`1` default).
+    ///
+    /// Increasing this value allows high-RTT object stores to overlap metadata opens across
+    /// multiple lazy files/partitions simultaneously.
+    pub max_concurrent_lazy_scouts: usize,
 }
 
 impl PartialEq for ScanOptions {
@@ -182,6 +187,7 @@ impl PartialEq for ScanOptions {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 _ => false,
             }
+            && self.max_concurrent_lazy_scouts == other.max_concurrent_lazy_scouts
     }
 }
 
@@ -203,6 +209,7 @@ impl ScanOptions {
             row_idx_offset: 0,
             late_mat_gate: LateMatCostGate::new(),
             kv_cache: None,
+            max_concurrent_lazy_scouts: 1,
         }
     }
 
@@ -250,6 +257,13 @@ impl ScanOptions {
     #[must_use]
     pub fn with_kv_cache(mut self, kv_cache: Arc<ScanKvCache>) -> Self {
         self.kv_cache = Some(kv_cache);
+        self
+    }
+
+    /// Sets the maximum number of concurrent `Plan::Lazy` scouts per worker (`>= 1`, default `1`).
+    #[must_use]
+    pub const fn with_max_concurrent_lazy_scouts(mut self, max_scouts: usize) -> Self {
+        self.max_concurrent_lazy_scouts = if max_scouts == 0 { 1 } else { max_scouts };
         self
     }
 }
@@ -441,6 +455,7 @@ pub struct Scan {
     chunking: Chunking,
     late_mat_gate: LateMatCostGate,
     kv_cache: Option<Arc<ScanKvCache>>,
+    max_concurrent_lazy_scouts: usize,
 }
 
 impl fmt::Debug for Scan {
@@ -553,6 +568,7 @@ impl Scan {
             chunking: Self::DEFAULT_CHUNKING,
             late_mat_gate: LateMatCostGate::new(),
             kv_cache: None,
+            max_concurrent_lazy_scouts: 1,
         }
     }
 
@@ -695,6 +711,7 @@ impl Scan {
         self.row_idx_offset = options.row_idx_offset;
         self.late_mat_gate = options.late_mat_gate;
         self.kv_cache = options.kv_cache;
+        self.max_concurrent_lazy_scouts = options.max_concurrent_lazy_scouts.max(1);
         self
     }
 
@@ -707,6 +724,7 @@ impl Scan {
             row_idx_offset: self.row_idx_offset,
             late_mat_gate: self.late_mat_gate,
             kv_cache: self.kv_cache.clone(),
+            max_concurrent_lazy_scouts: self.max_concurrent_lazy_scouts,
         }
     }
 
@@ -814,6 +832,7 @@ impl Scan {
             self.chunking,
             self.late_mat_gate,
             self.kv_cache.clone(),
+            self.max_concurrent_lazy_scouts,
         )
     }
 

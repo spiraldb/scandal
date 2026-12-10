@@ -451,6 +451,9 @@ impl WindowedPlan {
         match plan {
             Plan::Leaf(leaf) => leaf.seekable_granularity(),
             Plan::Struct { fields, .. } => {
+                if let Some(hint) = fields.seek_granularity() {
+                    return hint;
+                }
                 let masks = FieldMaskOps::from_field_indices(fields.dtype(), &[0]);
                 if let Ok(cols) = fields.fields(&masks)
                     && let Some((_, first)) = cols.first()
@@ -520,6 +523,16 @@ impl WindowedPlan {
             }
             Plan::Struct { fields, row_count } => {
                 if *row_count == 0 {
+                    return true;
+                }
+                if let Some(ids) = fields.object_ids() {
+                    for id in ids {
+                        match *found {
+                            None => *found = Some(id),
+                            Some(existing) if existing != id => return false,
+                            Some(_) => {}
+                        }
+                    }
                     return true;
                 }
                 // Check `[0, 1]` first, then `[2..8]` if leading fields are preloaded/cached in RAM!

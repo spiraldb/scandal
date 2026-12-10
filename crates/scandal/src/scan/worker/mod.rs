@@ -243,10 +243,22 @@ enum PendingNode {
     LeaseNested {
         state: LeaseState,
         carried_bufs: ReadBuffers,
-        remaining: Vec<PendingNestedNode>,
-        current_key: NestedCacheKey,
-        task: PinnedNodeFuture<dyn NestedNode, (RowSet, Vec<FieldMask>), VortexResult<ArrayRef>>,
+        tasks: Vec<(
+            NestedCacheKey,
+            PinnedNodeFuture<dyn NestedNode, (RowSet, Vec<FieldMask>), VortexResult<ArrayRef>>,
+        )>,
         continuation: LeaseNestedContinuation,
+    },
+    NestedFilter {
+        state: LeaseState,
+        order: Vec<usize>,
+        step: usize,
+        active_rows: RowSet,
+        eval_rows: RowSet,
+        is_partial: bool,
+        carried_bufs: ReadBuffers,
+        is_lookahead: bool,
+        task: PinnedNodeFuture<dyn NestedNode, (RowSet, BoundExpression), VortexResult<RowSet>>,
     },
     UnnestElemZones {
         state: LeaseState,
@@ -461,6 +473,7 @@ pub struct Worker {
     chunking: Chunking,
     late_mat_gate: LateMatCostGate,
     kv_cache: Option<Arc<ScanKvCache>>,
+    max_concurrent_lazy_scouts: usize,
     cached_lazy_query: Option<(DType, Vec<Option<u64>>, Arc<ScanQuery>)>,
 }
 
@@ -526,6 +539,7 @@ impl Worker {
             super::Scan::DEFAULT_CHUNKING,
             LateMatCostGate::new(),
             None,
+            1,
         )
     }
 
@@ -552,6 +566,7 @@ impl Worker {
         chunking: Chunking,
         late_mat_gate: LateMatCostGate,
         kv_cache: Option<Arc<ScanKvCache>>,
+        max_concurrent_lazy_scouts: usize,
     ) -> Self {
         let worker_idx = active_workers.fetch_add(1, Ordering::AcqRel);
         let deque = steal_pool.register();
@@ -638,6 +653,7 @@ impl Worker {
             chunking,
             late_mat_gate,
             kv_cache,
+            max_concurrent_lazy_scouts: max_concurrent_lazy_scouts.max(1),
             cached_lazy_query: None,
         }
     }
@@ -2338,7 +2354,13 @@ impl Worker {
     /// (`64 KiB`) with zero magic constants and zero probes on unpruned future chunks.
     #[inline]
     fn current_coalesce_max_size(&self) -> usize {
-        self.last_coalesce_max_size.unwrap_or(0)
+        match self.last_coalesce_max_size {
+            Some(cap) => cap,
+            None if self.max_concurrent_lazy_scouts > 1 => {
+                MIN_RUNAHEAD_FLOOR_BYTES.saturating_mul(self.max_concurrent_lazy_scouts)
+            }
+            None => 0,
+        }
     }
 
     /// Unified budget-driven double-buffered AIMD planner (= lookahead):
@@ -2466,7 +2488,7 @@ impl Worker {
                 // chunk run, the current run has `<= 1` unclaimed chunk left, and no `ScoutLazy`
                 // is already in flight, open the next lazy child from the immediate non-empty
                 // parent (guarding against `RowOrdered` `LIMIT` cutoffs!).
-                if active_lazy_scouts == 0
+                if active_lazy_scouts < self.max_concurrent_lazy_scouts
                     && in_flight_bytes < fair_share
                     && self.local_runs.len() >= 2
                     && self
@@ -2530,7 +2552,9 @@ impl Worker {
                     && !self.has_any_dynamic_conjunct()
                     && let Some((work, satisfaction, retained_evidence)) =
                         self.frontier.pop_front_if(|front_rs, is_lazy_scout| {
-                            let lazy_ok = active_lazy_scouts == 0 || !is_lazy_scout;
+                            let lazy_ok =
+                                active_lazy_scouts < self.max_concurrent_lazy_scouts
+                                    || !is_lazy_scout;
                             let ob_ok = self
                                 .output
                                 .order_buffer()
@@ -2608,9 +2632,11 @@ impl Worker {
                 {
                     break;
                 }
-                // Cap concurrent `Plan::Lazy` scouts to 1 per worker so a worker doesn't open
-                // many files' footers simultaneously before scanning the first one.
-                if active_lazy_scouts >= 1 && top_run.is_lazy_child(next_i) {
+                // Cap concurrent `Plan::Lazy` scouts per worker according to `ScanOptions`
+                // (default `1`, configurable higher for high-RTT object stores).
+                if active_lazy_scouts >= self.max_concurrent_lazy_scouts
+                    && top_run.is_lazy_child(next_i)
+                {
                     break;
                 }
 

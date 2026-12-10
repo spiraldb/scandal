@@ -1680,13 +1680,43 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
     }
 }
 
+/// A declarative group of colocated fields in a [`FieldTable`] that share physical storage
+/// and can be fetched and decoded together in a single pass.
+#[derive(Clone, Debug)]
+pub struct FieldGroup {
+    /// Top-level field indices within the parent [`FieldTable`] covered by this group.
+    pub field_indices: Vec<usize>,
+    /// A single [`Plan`] whose output is a `StructArray` containing the fields in
+    /// `field_indices` (in the same order, matching the parent table's field names/dtypes).
+    pub plan: Arc<Plan>,
+}
+
 pub trait FieldTable: Send + Sync + fmt::Debug + 'static {
     fn dtype(&self) -> &DType;
     /// Build ONLY projected field plans lazily (strictly O(K), never O(N) on 10,000-column tables).
     fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>>;
+    /// Optional declarative colocated field groups for the requested `masks`.
+    ///
+    /// Formats with packed or colocated scalar fields can return one [`FieldGroup`] per physical
+    /// group covering a subset of the requested fields so the scan engine fetches and decodes
+    /// each group once instead of once per column. Fields not covered by any returned
+    /// [`FieldGroup`] are resolved normally via [`FieldTable::fields`].
+    fn field_groups(&self, _masks: &[FieldMask]) -> VortexResult<Vec<FieldGroup>> {
+        Ok(Vec::new())
+    }
     /// Optional struct-level validity plan (e.g. Vortex `StructLayout` `slot(0)`).
     fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
         Ok(None)
+    }
+    /// Optional cheap hint reporting the backing [`crate::io::ObjectId`]s for this table without
+    /// calling [`FieldTable::fields`] on unprojected columns.
+    fn object_ids(&self) -> Option<Vec<crate::io::ObjectId>> {
+        None
+    }
+    /// Optional cheap hint reporting the [`SeekGranularity`] of this table without calling
+    /// [`FieldTable::fields`] on `FieldId(0)`.
+    fn seek_granularity(&self) -> Option<SeekGranularity> {
+        None
     }
     /// Optional physical storage identity for KV caching (`None` disables KV cache on this struct).
     fn cache_identity(&self) -> Option<crate::cache::PlanCacheIdentity> {
@@ -1703,6 +1733,23 @@ pub trait NestedNode: Send + Sync + fmt::Debug + 'static {
         masks: &[FieldMask],
         io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<ArrayRef>>;
+
+    /// Optional early payload filtering hook for nested formats.
+    ///
+    /// When a filter conjunct references only this `NestedNode`, returning `Some(future)` allows
+    /// the scan worker to evaluate `predicate` (bound to `self.dtype()`) against `rows` during
+    /// Wave-1 filtering and return the surviving [`RowSet`] *before* decoding projected sibling
+    /// columns.
+    ///
+    /// Returning `None` (the default) falls back to residual filtering during the project phase.
+    fn eval_filter<'a>(
+        &'a self,
+        _rows: &'a RowSet,
+        _predicate: &'a BoundExpression,
+        _io: &'a mut IoCx<'_>,
+    ) -> Option<BoxFuture<'a, VortexResult<RowSet>>> {
+        None
+    }
 }
 
 /// Pre-loaded 0-I/O delete representation exposed synchronously by a [`DeleteSource`].
