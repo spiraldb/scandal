@@ -288,6 +288,7 @@ pub(super) async fn build_vortex_from_cached(
     target_morsel_rows: Option<u64>,
     prefer_natural_chunks: bool,
     one_zone_per_morsel: bool,
+    expected_workers: usize,
     io: &mut IoCx<'_>,
 ) -> VortexResult<(Arc<Plan>, u64)> {
     if !dyn_cols.is_empty() {
@@ -409,6 +410,7 @@ pub(super) async fn build_vortex_from_cached(
     )
     .with_object_identity(Some(object_identity))
     .with_target_morsel_rows(target_morsel_rows)
+    .with_expected_workers(expected_workers)
     .with_scan_query(scan_query)
     .with_window_and_state(None, shared_state);
 

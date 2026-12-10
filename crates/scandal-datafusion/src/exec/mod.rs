@@ -854,7 +854,9 @@ impl ScandalExec {
             }
         };
 
-        let static_bp = if let Some(compile_fn) = custom_compile_bp {
+        let static_bp = if open_dyn.predicates.is_empty() && self.nested_field_masks.is_none() {
+            Arc::clone(&blueprint)
+        } else if let Some(compile_fn) = custom_compile_bp {
             compile_fn(&schema_fallback_dtype, &self.pushed_predicates)?
         } else {
             let static_filter =
@@ -1418,6 +1420,7 @@ impl ScandalExec {
                                                         target_rows,
                                                         cfg_morsel.is_none() && !want_one_zone_vx,
                                                         want_one_zone_vx,
+                                                        self.output_partitions,
                                                         &mut io_cx,
                                                     ),
                                                     &pmp,
