@@ -288,7 +288,8 @@ impl Stream for PartitionStream {
                     }
                     this.pending_rows += arr.len();
                     this.pending_batches.push(arr);
-                    if (this.pending_rows >= this.target_batch_rows || this.yield_interval.is_zero())
+                    if (this.pending_rows >= this.target_batch_rows
+                        || this.yield_interval.is_zero())
                         && let Some(res) = this.flush_pending()
                     {
                         return Poll::Ready(Some(res));

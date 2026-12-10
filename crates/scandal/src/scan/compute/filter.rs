@@ -12,12 +12,65 @@ use vortex_mask::Mask;
 
 use crate::compile::{Blueprint, CompiledConjunct, apply_bound_rebound};
 use crate::morsel::CanonicalSlots;
-use crate::plan::{ColMask, ConjunctSatisfaction, FieldId, Plan, ReadBuffers, RowSet, ShareId};
+use crate::plan::{
+    ColMask, ConjunctSatisfaction, FieldId, FieldMaskOps, Plan, ReadBuffers, RowSet, ShareId,
+};
 
 use super::{
     CachedDictFilter, LeaseRuntime, LeaseState, col_mask_contains_path, decode_column_plan,
     narrow_active_rows, subset_positional_mask,
 };
+
+pub(crate) fn compute_live_slots(
+    bp: &Blueprint,
+    decode_cols: &ColMask,
+    remaining_order: &[usize],
+    satisfaction: &[ConjunctSatisfaction],
+    root_dtype: Option<&DType>,
+) -> Vec<bool> {
+    let num_root = root_dtype
+        .and_then(DType::as_struct_fields_opt)
+        .map_or(0, |sf| sf.nfields());
+    let max_slot = bp.slots.len() + num_root + 16;
+    let mut live = vec![false; max_slot];
+
+    let mark_mask = |mask: &ColMask, live: &mut Vec<bool>| {
+        for (slot_idx, path) in bp.slots.iter().enumerate() {
+            if col_mask_contains_path(mask, path, root_dtype) {
+                if slot_idx >= live.len() {
+                    live.resize(slot_idx + 1, false);
+                }
+                live[slot_idx] = true;
+            }
+        }
+        if let Some(dt) = root_dtype {
+            let fmasks = mask.to_field_masks(dt);
+            for fid in FieldMaskOps::resolve_struct_indices(dt, &fmasks) {
+                let slot = bp.slot_for_field_id(FieldId(fid)).0;
+                if slot >= live.len() {
+                    live.resize(slot + 1, false);
+                }
+                live[slot] = true;
+            }
+        } else if let Some(indices) = mask.indices() {
+            for &fid in indices {
+                let slot = bp.slot_for_field_id(fid).0;
+                if slot >= live.len() {
+                    live.resize(slot + 1, false);
+                }
+                live[slot] = true;
+            }
+        }
+    };
+
+    mark_mask(decode_cols, &mut live);
+    for &next_c in remaining_order {
+        if satisfaction.get(next_c).is_none_or(|s| !s.is_all()) {
+            mark_mask(&bp.conjuncts[next_c].filter_cols, &mut live);
+        }
+    }
+    live
+}
 
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn cache_remaining_filter_cols(
@@ -123,29 +176,6 @@ pub(crate) fn eval_conjunct_mask(
         .to_mask_fill_null_false(exec_ctx)
 }
 
-pub(crate) fn compute_live_slots(
-    bp: &Blueprint,
-    live_cols: &ColMask,
-    root_dtype: Option<&DType>,
-) -> Vec<bool> {
-    let mut live_slots = vec![false; bp.slots.len()];
-    for (slot_idx, path) in bp.slots.iter().enumerate() {
-        if col_mask_contains_path(live_cols, path, root_dtype) {
-            live_slots[slot_idx] = true;
-        }
-    }
-    if let Some(dt) = root_dtype {
-        let masks = live_cols.to_field_masks(dt);
-        for idx in crate::plan::FieldMaskOps::resolve_struct_indices(dt, &masks) {
-            let slot = bp.slot_for_field_id(FieldId(idx));
-            if let Some(entry) = live_slots.get_mut(slot.0) {
-                *entry = true;
-            }
-        }
-    }
-    live_slots
-}
-
 pub(crate) fn eval_dict_values_mask(
     conjunct: &CompiledConjunct,
     target_path: &FieldPath,
@@ -237,20 +267,18 @@ pub(crate) fn apply_dict_codes_filter(
     if surv < len {
         let prev_rows = active_rows.clone();
         *active_rows = narrow_active_rows(&prev_rows, &mask, surv);
-        let decode_cols_mask = bp.masks.decode_cols(bp.is_aggregate());
-        let mut live_cols = decode_cols_mask.clone();
-        for &next_c in &order[step + 1..] {
-            if state.satisfaction.get(next_c).is_none_or(|s| !s.is_all()) {
-                live_cols = live_cols.union(&bp.conjuncts[next_c].filter_cols);
-            }
-        }
-        let live_slots = compute_live_slots(bp, &live_cols, root_dtype);
-        state.col_cache.narrow_rows_live(
-            &prev_rows,
-            active_rows,
-            &mask,
-            |slot| live_slots.get(slot.0).copied().unwrap_or(false),
+        let live_slots = compute_live_slots(
+            bp,
+            decode_cols,
+            &order[step + 1..],
+            &state.satisfaction,
+            root_dtype,
         );
+        state
+            .col_cache
+            .narrow_rows_live(&prev_rows, active_rows, &mask, |slot| {
+                live_slots.get(slot.0).copied().unwrap_or(false)
+            });
         if still_needed && let Some(target_slot) = target_slot_opt {
             let filtered_codes = codes_arr.filter(mask)?;
             let mut values_arr = cached.values_arr;

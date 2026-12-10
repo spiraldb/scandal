@@ -27,7 +27,7 @@ pub fn eval_codes_mask(
     }
     let val_buf = match val_mask {
         Mask::AllFalse(_) => return Ok(Mask::new_false(len)),
-        Mask::AllTrue(_) => return codes.validity_mask(exec_ctx),
+        Mask::AllTrue(_) => return codes.validity()?.execute_mask(len, exec_ctx),
         Mask::Values(v) => v.bit_buffer(),
     };
     let val_len = val_mask.len();
@@ -37,11 +37,11 @@ pub fn eval_codes_mask(
         Some(p) => p,
         None => {
             prim_owned = codes.clone().execute::<PrimitiveArray>(exec_ctx)?;
-            &prim_owned
+            prim_owned.as_view()
         }
     };
 
-    let validity_mask = prim.as_ref().validity_mask(exec_ctx)?;
+    let validity_mask = prim.as_ref().validity()?.execute_mask(len, exec_ctx)?;
     if matches!(validity_mask, Mask::AllFalse(_)) {
         return Ok(Mask::new_false(len));
     }
@@ -51,10 +51,30 @@ pub fn eval_codes_mask(
         PType::U16 => eval_u16_codes(prim.as_slice::<u16>(), val_buf, val_len),
         PType::U32 => eval_u32_codes(prim.as_slice::<u32>(), val_buf, val_len),
         PType::U64 => eval_u64_codes(prim.as_slice::<u64>(), val_buf, val_len),
-        PType::I8 => eval_signed_codes(prim.as_slice::<i8>(), |c| usize::try_from(c).ok(), val_buf, val_len),
-        PType::I16 => eval_signed_codes(prim.as_slice::<i16>(), |c| usize::try_from(c).ok(), val_buf, val_len),
-        PType::I32 => eval_signed_codes(prim.as_slice::<i32>(), |c| usize::try_from(c).ok(), val_buf, val_len),
-        PType::I64 => eval_signed_codes(prim.as_slice::<i64>(), |c| usize::try_from(c).ok(), val_buf, val_len),
+        PType::I8 => eval_signed_codes(
+            prim.as_slice::<i8>(),
+            |c| usize::try_from(c).ok(),
+            val_buf,
+            val_len,
+        ),
+        PType::I16 => eval_signed_codes(
+            prim.as_slice::<i16>(),
+            |c| usize::try_from(c).ok(),
+            val_buf,
+            val_len,
+        ),
+        PType::I32 => eval_signed_codes(
+            prim.as_slice::<i32>(),
+            |c| usize::try_from(c).ok(),
+            val_buf,
+            val_len,
+        ),
+        PType::I64 => eval_signed_codes(
+            prim.as_slice::<i64>(),
+            |c| usize::try_from(c).ok(),
+            val_buf,
+            val_len,
+        ),
         _ => {
             return Err(vortex_error::vortex_err!(
                 "unsupported dict code ptype: {}",
@@ -91,7 +111,12 @@ pub fn eval_u32_codes(codes: &[u32], val_bits: &BitBuffer, val_len: usize) -> Bi
 /// Evaluates `val_bits` at `u64` code indices.
 #[must_use]
 pub fn eval_u64_codes(codes: &[u64], val_bits: &BitBuffer, val_len: usize) -> BitBuffer {
-    eval_unsigned_codes(codes, |&c| usize::try_from(c).unwrap_or(usize::MAX), val_bits, val_len)
+    eval_unsigned_codes(
+        codes,
+        |&c| usize::try_from(c).unwrap_or(usize::MAX),
+        val_bits,
+        val_len,
+    )
 }
 
 #[inline]
@@ -188,9 +213,11 @@ fn eval_signed_codes<T: Copy>(
 mod tests {
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::validity::Validity;
-    use vortex_array::{IntoArray, LEGACY_SESSION, VortexSessionExecute};
-    use vortex_buffer::BitBuffer;
+    use vortex_array::{ExecutionCtx, IntoArray};
+    use vortex_buffer::{BitBuffer, Buffer};
+    use vortex_error::VortexResult;
     use vortex_mask::Mask;
+    use vortex_session::VortexSession;
 
     use super::eval_codes_mask;
 
@@ -218,8 +245,9 @@ mod tests {
     }
 
     #[test]
-    fn differential_eval_codes_mask() {
-        let mut ctx = LEGACY_SESSION.create_execution_ctx();
+    fn differential_eval_codes_mask() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        let mut ctx = ExecutionCtx::new(session);
         let dict_lens = [1usize, 7, 11, 50, 64, 65, 2556];
         let selectivities = [0u32, 1_000, 500_000, 1_000_000];
         let n_rows = 259;
@@ -229,11 +257,11 @@ mod tests {
                 let val_mask = make_val_mask(dict_len, sel);
                 for &nullable in &[false, true] {
                     let logical_codes: Vec<Option<u32>> = (0..n_rows)
-                        .map(|i| {
+                        .map(|i| -> VortexResult<Option<u32>> {
                             if nullable && i % 7 == 0 {
-                                None
+                                Ok(None)
                             } else {
-                                Some(u32::try_from((i * 31 + 5) % dict_len)?)
+                                Ok(Some(u32::try_from((i * 31 + 5) % dict_len)?))
                             }
                         })
                         .collect::<VortexResult<Vec<_>>>()?;
@@ -249,7 +277,8 @@ mod tests {
                             .iter()
                             .map(|c| u8::try_from(c.unwrap_or(0)))
                             .collect::<Result<Vec<_>, _>>()?;
-                        let arr = PrimitiveArray::new(raw.into(), validity.clone()).into_array();
+                        let arr =
+                            PrimitiveArray::new(Buffer::from(raw), validity.clone()).into_array();
                         let got = eval_codes_mask(&arr, &val_mask, &mut ctx)?;
                         let got_vec: Vec<bool> = (0..n_rows).map(|i| got.value(i)).collect();
                         assert_eq!(got_vec, expected, "u8 dict_len={dict_len} sel={sel}");
@@ -259,13 +288,14 @@ mod tests {
                             .iter()
                             .map(|c| u16::try_from(c.unwrap_or(0)))
                             .collect::<Result<Vec<_>, _>>()?;
-                        let arr = PrimitiveArray::new(raw.into(), validity.clone()).into_array();
+                        let arr =
+                            PrimitiveArray::new(Buffer::from(raw), validity.clone()).into_array();
                         let got = eval_codes_mask(&arr, &val_mask, &mut ctx)?;
                         let got_vec: Vec<bool> = (0..n_rows).map(|i| got.value(i)).collect();
                         assert_eq!(got_vec, expected, "u16 dict_len={dict_len} sel={sel}");
                     }
                     let raw: Vec<u32> = logical_codes.iter().map(|c| c.unwrap_or(0)).collect();
-                    let arr = PrimitiveArray::new(raw.into(), validity).into_array();
+                    let arr = PrimitiveArray::new(Buffer::from(raw), validity).into_array();
                     let got = eval_codes_mask(&arr, &val_mask, &mut ctx)?;
                     let got_vec: Vec<bool> = (0..n_rows).map(|i| got.value(i)).collect();
                     assert_eq!(got_vec, expected, "u32 dict_len={dict_len} sel={sel}");

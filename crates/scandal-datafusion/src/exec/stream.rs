@@ -392,7 +392,8 @@ pub(super) async fn build_vortex_from_cached(
         VortexSharedState::with_preloaded_segments(zone_segments.clone())
             .with_zone_stats_cache(zone_stats_cache)
             .with_skip_zone_evidence(skip_zone_evidence)
-            .with_defer_canonical(true),
+            .with_defer_canonical(true)
+            .with_expected_workers(expected_workers),
     );
     let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableVortexSegSource);
     let next_share_id = Arc::new(AtomicU64::new(1));
@@ -410,7 +411,6 @@ pub(super) async fn build_vortex_from_cached(
     )
     .with_object_identity(Some(object_identity))
     .with_target_morsel_rows(target_morsel_rows)
-    .with_expected_workers(expected_workers)
     .with_scan_query(scan_query)
     .with_window_and_state(None, shared_state);
 

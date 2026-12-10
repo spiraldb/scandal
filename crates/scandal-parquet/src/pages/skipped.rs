@@ -118,6 +118,7 @@ impl SkippedPageDecoder {
             eager_dict,
             None,
             None,
+            None,
         )? {
             return Ok(arr);
         }
@@ -141,8 +142,14 @@ impl SkippedPageDecoder {
             if work.is_empty() {
                 return Self::empty_column_array(descr, dtype);
             }
-            let pages =
-                Self::load_indexed_pages(&reader, col_meta, file_len, rg_rows, window_range, &work)?;
+            let pages = Self::load_indexed_pages(
+                &reader,
+                col_meta,
+                file_len,
+                rg_rows,
+                window_range,
+                &work,
+            )?;
             for (item, page) in work.iter().zip(pages.iter()) {
                 let chunk = Self::decode_deferred_page(
                     page,
@@ -337,8 +344,14 @@ impl SkippedPageDecoder {
             if work.is_empty() {
                 return Ok(builder_with_capacity(&codes_dtype, 0).finish());
             }
-            let pages =
-                Self::load_indexed_pages(&reader, col_meta, file_len, rg_rows, window_range, &work)?;
+            let pages = Self::load_indexed_pages(
+                &reader,
+                col_meta,
+                file_len,
+                rg_rows,
+                window_range,
+                &work,
+            )?;
             for (item, page) in work.iter().zip(pages.iter()) {
                 let is_full =
                     item.local_runs.len() == 1 && item.local_runs[0] == (0..item.page_rows);
@@ -372,14 +385,15 @@ impl SkippedPageDecoder {
                         dict_len,
                         nullable_codes,
                     )?;
-                    let prim = decoded
-                        .as_opt::<Primitive>()
-                        .ok_or_else(|| vortex_err!("Expected PrimitiveArray from decode_codes_only"))?;
+                    let prim = decoded.as_opt::<Primitive>().ok_or_else(|| {
+                        vortex_err!("Expected PrimitiveArray from decode_codes_only")
+                    })?;
                     fused_codes.extend_from_slice(prim.as_slice::<u32>());
+                    let prim_val = prim.validity()?;
                     append_validity(
                         &mut validity_buf,
                         prior_len,
-                        prim.validity(),
+                        &prim_val,
                         prim.len(),
                         total_sel_rows,
                     )?;
@@ -476,14 +490,15 @@ impl SkippedPageDecoder {
                         dict_len,
                         nullable_codes,
                     )?;
-                    let prim = decoded
-                        .as_opt::<Primitive>()
-                        .ok_or_else(|| vortex_err!("Expected PrimitiveArray from decode_codes_only"))?;
+                    let prim = decoded.as_opt::<Primitive>().ok_or_else(|| {
+                        vortex_err!("Expected PrimitiveArray from decode_codes_only")
+                    })?;
                     fused_codes.extend_from_slice(prim.as_slice::<u32>());
+                    let prim_val = prim.validity()?;
                     append_validity(
                         &mut validity_buf,
                         prior_len,
-                        prim.validity(),
+                        &prim_val,
                         prim.len(),
                         total_sel_rows,
                     )?;

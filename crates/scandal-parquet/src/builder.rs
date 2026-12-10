@@ -480,14 +480,19 @@ impl ParquetPlanBuilder {
         };
         let relevant_leaves = self.compute_relevant_zone_leaves(&metadata, &schema_map);
         let needs_bloom_io = rg_indices.iter().any(|&rg_idx| {
-            rg_idx < metadata.num_row_groups()
-                && relevant_leaves.iter().any(|&leaf_idx| {
-                    metadata
-                        .row_group(rg_idx)
-                        .column(leaf_idx)
-                        .bloom_filter_offset()
-                        .is_some()
-                })
+            if rg_idx >= metadata.num_row_groups() {
+                return false;
+            }
+            let rg_meta = metadata.row_group(rg_idx);
+            match relevant_leaves.as_deref() {
+                Some(leaves) => leaves
+                    .iter()
+                    .any(|&leaf_idx| rg_meta.column(leaf_idx).bloom_filter_offset().is_some()),
+                None => rg_meta
+                    .columns()
+                    .iter()
+                    .any(|col| col.bloom_filter_offset().is_some()),
+            }
         });
         if !needs_bloom_io {
             return self.build_with_schema_map(metadata, schema_map);
@@ -545,8 +550,7 @@ impl ParquetPlanBuilder {
                 .iter()
                 .copied()
                 .filter(|&rg_idx| {
-                    rg_idx < metadata.num_row_groups()
-                        && metadata.row_group(rg_idx).num_rows() > 0
+                    rg_idx < metadata.num_row_groups() && metadata.row_group(rg_idx).num_rows() > 0
                 })
                 .collect(),
             None => (0..metadata.num_row_groups())
@@ -913,7 +917,11 @@ impl PlanSequence for EmptyPlanSequence {
         0..0
     }
 
-    fn materialize(&self, idx: usize, _runtime_query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(
+        &self,
+        idx: usize,
+        _runtime_query: Option<&ScanQuery>,
+    ) -> VortexResult<Arc<Plan>> {
         Err(vortex_err!("EmptyPlanSequence index {idx} out of bounds"))
     }
 }
@@ -953,12 +961,16 @@ impl PlanSequence for ParquetRowGroupSequence {
 
     fn child_row_range(&self, idx: usize) -> Range<u64> {
         let start = self.rg_row_offsets[idx];
-        let rg_rows = u64::try_from(self.metadata.row_group(self.rg_indices[idx]).num_rows())
-            .unwrap_or(0);
+        let rg_rows =
+            u64::try_from(self.metadata.row_group(self.rg_indices[idx]).num_rows()).unwrap_or(0);
         start..start.saturating_add(rg_rows)
     }
 
-    fn materialize(&self, idx: usize, _runtime_query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(
+        &self,
+        idx: usize,
+        _runtime_query: Option<&ScanQuery>,
+    ) -> VortexResult<Arc<Plan>> {
         let Some(&rg_idx) = self.rg_indices.get(idx) else {
             return Err(vortex_err!(
                 "ParquetRowGroupSequence index {idx} out of bounds (len={})",

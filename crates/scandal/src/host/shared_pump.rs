@@ -407,11 +407,7 @@ impl SharedIoPump {
                 } else {
                     saw_async = true;
                     async_dispatched += 1;
-                    let cur = self
-                        .telemetry
-                        .cur_in_flight
-                        .fetch_add(1, Ordering::AcqRel)
-                        + 1;
+                    let cur = self.telemetry.cur_in_flight.fetch_add(1, Ordering::AcqRel) + 1;
                     let _ = self
                         .telemetry
                         .max_in_flight_reads

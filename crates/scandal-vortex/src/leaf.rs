@@ -7,11 +7,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::runend::{RunEndArrayExt, RunEndArraySlotsExt};
 use vortex_array::arrays::{
     Dict, DictArray, Extension, ExtensionArray, PrimitiveArray, RunEnd, VarBinViewArray,
 };
-use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::PValue;
@@ -329,15 +329,16 @@ impl LeafNode for VortexFlatLeaf {
         // - When filtered `codes.len() < values.len()` (e.g. 4,915 codes vs 10,000 FSST URLs),
         //   take compressed `values` BEFORE canonicalizing so FSST only decompresses active rows!
         // - Otherwise preserve `DictArray(canon_codes, canon_vals)` for `O(|values|)` pushdown.
+        let storage_arr_owned: ArrayRef;
         let (ext_dtype, dict_opt) = if let Some(ext) = array.as_opt::<Extension>() {
-            let storage_arr: ArrayRef = ext.storage_array().clone();
-            if let Some(dict) = storage_arr.as_opt::<Dict>() {
-                (Some(ext.ext_dtype().clone()), Some(dict.clone()))
+            storage_arr_owned = ext.storage_array().clone();
+            if let Some(dict) = storage_arr_owned.as_opt::<Dict>() {
+                (Some(ext.ext_dtype().clone()), Some(dict))
             } else {
                 (None, None)
             }
         } else {
-            (None, array.as_opt::<Dict>().cloned())
+            (None, array.as_opt::<Dict>())
         };
         if let Some(dict) = dict_opt {
             let wrap_ext = |inner: ArrayRef| -> ArrayRef {

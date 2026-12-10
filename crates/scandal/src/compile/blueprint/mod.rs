@@ -17,6 +17,8 @@ use vortex_array::arrays::{BoolArray, ConstantArray};
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_expr::ScalarFnExprExt;
@@ -29,7 +31,9 @@ use crate::plan::{
     FieldPath, SlotId, UnnestSpec,
 };
 
-use super::dict_pushdown::DictPushdownCompiler;
+use super::dict_pushdown::{
+    DictPathPushdownEligibility, DictPushdownCompiler, DictPushdownEligibility,
+};
 use super::evidence::EvidenceEvaluator;
 use super::mask::{QueryMasks, UnnestMaskSplit, apply_bound_rebound};
 use super::stats_expr::CompiledConjunct;
@@ -269,13 +273,22 @@ impl Blueprint {
         let conjunct_priors: Vec<u64> = conjuncts
             .iter()
             .map(|c| {
-                let is_dict = c.dict_pushdown.is_some() || c.dict_path_pushdown.is_some();
+                let is_dict = matches!(c.dict_pushdown, DictPushdownEligibility::Eligible(_))
+                    || matches!(
+                        c.dict_pushdown_path,
+                        DictPathPushdownEligibility::Eligible(_)
+                    );
                 let is_single = c.single_col_expr.is_some() || c.single_path_expr.is_some();
-                let is_tight = c.eq_literal.is_some()
-                    || c.in_list.is_some()
-                    || c.interval
-                        .as_ref()
-                        .is_some_and(|iv| iv.lo.is_some() && iv.hi.is_some());
+                let is_tight = c.eval.as_scalar().is_some_and(|sf| {
+                    let id = sf.id();
+                    let fn_id = id.as_ref();
+                    fn_id == "vortex.between"
+                        || fn_id == "vortex.list_contains"
+                        || fn_id == "vortex.and"
+                        || sf
+                            .as_opt::<Compare>()
+                            .is_some_and(|opts| opts.operator() == CompareOperator::Eq)
+                });
                 if is_dict {
                     if is_tight { 500 } else { 700 }
                 } else if is_single {

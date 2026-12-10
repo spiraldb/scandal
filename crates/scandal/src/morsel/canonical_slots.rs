@@ -218,13 +218,19 @@ impl CanonicalSlots {
     /// Returns the number of currently cached raw decoded dictionary `values` entries.
     #[must_use]
     pub fn raw_len(&self) -> usize {
-        self.shards.iter().map(|s| s.inner.read().raw_map.len()).sum()
+        self.shards
+            .iter()
+            .map(|s| s.inner.read().raw_map.len())
+            .sum()
     }
 
     /// Returns the number of currently cached pushdown-evaluated dictionary `values` entries.
     #[must_use]
     pub fn eval_len(&self) -> usize {
-        self.shards.iter().map(|s| s.inner.read().eval_map.len()).sum()
+        self.shards
+            .iter()
+            .map(|s| s.inner.read().eval_map.len())
+            .sum()
     }
 
     /// Returns `true` when zero dictionary entries are cached across all tables.
