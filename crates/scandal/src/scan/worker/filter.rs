@@ -546,7 +546,7 @@ impl Worker {
                         )?;
                         let mut missing_vals: Vec<_> = val_reqs
                             .into_iter()
-                            .filter(|r| !bufs.satisfies_request(r))
+                            .filter(|r| !bufs.ensure_subrange_entry(r))
                             .collect();
                         if !missing_vals.is_empty() {
                             let fused = self.maybe_fuse_late_mat_reads(
@@ -687,7 +687,7 @@ impl Worker {
                     .fold(0_u64, u64::saturating_add);
                 let mut missing: Vec<_> = reqs
                     .into_iter()
-                    .filter(|r| !bufs.satisfies_request(r))
+                    .filter(|r| !bufs.ensure_subrange_entry(r))
                     .collect();
                 if !missing.is_empty() {
                     let fused = self.maybe_fuse_late_mat_reads(
@@ -953,7 +953,7 @@ impl Worker {
         );
         let mut missing_codes: Vec<_> = codes_reqs
             .into_iter()
-            .filter(|r| !bufs.satisfies_request(r))
+            .filter(|r| !bufs.ensure_subrange_entry(r))
             .collect();
         if !missing_codes.is_empty() {
             let fused = self.maybe_fuse_late_mat_reads(

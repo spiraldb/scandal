@@ -143,7 +143,7 @@ impl ComputeWork {
                         if cur_step + 1 >= order.len()
                             && kv_store_meta.is_none()
                             && !bp.is_aggregate()
-                            && !bp.has_unnest()
+                            && !bp.is_unnest()
                             && let Some(outcome) = try_chain_decode_lease(
                                 &mut state,
                                 &runtime,
@@ -153,7 +153,11 @@ impl ComputeWork {
                                 exec_ctx,
                             )?
                         {
-                            return Ok(outcome);
+                            drop(bufs);
+                            drop(state);
+                            return Ok(ComputeResult {
+                                outcome: Box::new(outcome),
+                            });
                         }
                         let kv_filter_bitmap =
                             kv_store_meta.map(|meta| (meta, active_rows.clone()));
@@ -229,11 +233,17 @@ impl ComputeWork {
                     } else {
                         eval_dict_values_mask(conjunct, &target_path, &values_arr, exec_ctx)?
                     };
-                    CachedDictFilter {
+                    let cached = CachedDictFilter {
                         values_arr,
                         val_mask,
                         dyn_gen: gen_before,
-                    }
+                    };
+                    runtime.dict_filter_cache.insert(
+                        (share_id, values_key, c_idx),
+                        gen_before,
+                        cached.clone(),
+                    );
+                    cached
                 };
                 if matches!(cached.val_mask, Mask::Values(_)) {
                     let mut active_rows = active_rows;
@@ -305,15 +315,21 @@ impl ComputeWork {
                                         exec_ctx,
                                     )?
                                 {
-                                    return Ok(outcome);
+                                    drop(bufs);
+                                    drop(state);
+                                    return Ok(ComputeResult {
+                                        outcome: Box::new(outcome),
+                                    });
                                 }
-                                return Ok(ComputeOutcome::FilterStep {
-                                    state,
-                                    order,
-                                    next_step: cur_step + 1,
-                                    active_rows,
-                                    bufs,
-                                    kv_filter_bitmap: None,
+                                return Ok(ComputeResult {
+                                    outcome: Box::new(ComputeOutcome::FilterStep {
+                                        state,
+                                        order,
+                                        next_step: cur_step + 1,
+                                        active_rows,
+                                        bufs,
+                                        kv_filter_bitmap: None,
+                                    }),
                                 });
                             }
                         }
@@ -322,11 +338,13 @@ impl ComputeWork {
                         let result_cache = state.pending_result_cache.take();
                         drop(bufs);
                         drop(state);
-                        return Ok(ComputeOutcome::Pruned {
-                            row_range,
-                            span_guard,
-                            kv_empty_filter: None,
-                            result_cache,
+                        return Ok(ComputeResult {
+                            outcome: Box::new(ComputeOutcome::Pruned {
+                                row_range,
+                                span_guard,
+                                kv_empty_filter: None,
+                                result_cache,
+                            }),
                         });
                     }
                 }
@@ -406,7 +424,7 @@ impl ComputeWork {
                         if cur_step + 1 >= order.len()
                             && kv_store_meta.is_none()
                             && !bp.is_aggregate()
-                            && !bp.has_unnest()
+                            && !bp.is_unnest()
                             && let Some(outcome) = try_chain_decode_lease(
                                 &mut state,
                                 &runtime,
@@ -416,7 +434,11 @@ impl ComputeWork {
                                 exec_ctx,
                             )?
                         {
-                            return Ok(outcome);
+                            drop(bufs);
+                            drop(state);
+                            return Ok(ComputeResult {
+                                outcome: Box::new(outcome),
+                            });
                         }
                         let kv_filter_bitmap =
                             kv_store_meta.map(|meta| (meta, active_rows.clone()));
@@ -1167,7 +1189,7 @@ fn run_sync_filter_loop(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     let plan_arc = Arc::clone(&state.lease.plan);
-    let Some(fields) = plan_arc.as_struct_fields() else {
+    let Plan::Struct { fields, .. } = plan_arc.as_ref() else {
         return Ok(true);
     };
     let root_dtype = plan_dtype(&state.lease.plan).cloned();
@@ -1218,6 +1240,56 @@ fn run_sync_filter_loop(
             _ => false,
         }) {
             break;
+        }
+        if next_filter_fields.len() == 1
+            && let Plan::Dict {
+                values,
+                codes,
+                share_id,
+                ..
+            } = next_filter_fields[0].1.as_ref()
+            && matches!(
+                next_conjunct.dict_pushdown,
+                crate::compile::blueprint::DictPushdownEligibility::Eligible(_)
+            )
+            && let Some(cached) = runtime.dict_filter_cache.get(
+                &(*share_id, DictValuesKey::from_plan(values), next_c),
+                0,
+            )
+            && matches!(cached.val_mask, Mask::Values(_))
+        {
+            let mut codes_reqs = Vec::new();
+            if state
+                .collect_reads(bp, codes, active_rows, &mut codes_reqs)
+                .is_ok()
+                && codes_reqs.iter().all(|r| bufs.satisfies_request(r))
+            {
+                let target_path = PlanPath::root_field(next_filter_fields[0].0 .0);
+                let survived = apply_dict_codes_filter(
+                    state,
+                    runtime,
+                    bp,
+                    next_c,
+                    order,
+                    next_step,
+                    active_rows,
+                    &target_path,
+                    &cached,
+                    codes,
+                    &[],
+                    root_dtype.as_ref(),
+                    bufs,
+                    exec_ctx,
+                )?;
+                *cur_step = next_step;
+                if !survived {
+                    return Ok(false);
+                }
+                if let Some(slot) = state.satisfaction.get_mut(next_c) {
+                    *slot = ConjunctSatisfaction::All;
+                }
+                continue;
+            }
         }
         let next_eval_rows = state.satisfaction.get(next_c).map_or_else(
             || active_rows.clone(),
@@ -1338,13 +1410,33 @@ fn try_chain_decode_lease(
     bufs: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ComputeOutcome>> {
+    if bp.is_aggregate()
+        || bp.is_group_by()
+        || bp.is_unnest()
+        || !state.satisfaction.iter().all(ConjunctSatisfaction::is_all)
+    {
+        return Ok(None);
+    }
+    let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
+    if let Plan::Struct { fields, .. } = state.lease.plan.as_ref()
+        && let Some(dt) = plan_dtype(&state.lease.plan)
+        && let Ok(resolved) = fields.fields(&decode_cols.to_field_masks(dt))
+        && resolved.iter().any(|(_, p)| {
+            matches!(
+                p.as_ref(),
+                Plan::List { .. } | Plan::Nested { .. } | Plan::Lazy { .. }
+            )
+        })
+    {
+        return Ok(None);
+    }
     let mut decode_reqs = Vec::new();
     let decode_ready = state
         .collect_reads_masked(
             bp,
             &state.lease.plan,
             active_rows,
-            &bp.decode_cols,
+            decode_cols,
             &mut decode_reqs,
         )
         .is_ok()
@@ -1352,7 +1444,7 @@ fn try_chain_decode_lease(
     if !decode_ready {
         return Ok(None);
     }
-    state.active_rows = active_rows.clone();
+    state.lease.live_rows = active_rows.clone();
     let decoded = execute_decode_lease(state, runtime, bufs, exec_ctx)?;
     let row_range = state.lease.row_range.clone();
     let span_guard = state.span_guard.take();

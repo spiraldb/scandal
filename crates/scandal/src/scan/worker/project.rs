@@ -852,7 +852,7 @@ impl Worker {
         )?;
         let mut missing: Vec<_> = reqs
             .into_iter()
-            .filter(|r| !bufs.satisfies_request(r))
+            .filter(|r| !bufs.ensure_subrange_entry(r))
             .collect();
         if !missing.is_empty() {
             self.maybe_append_speculative_list_reads(&state, &needed_cols, bufs, &mut missing)?;
@@ -914,7 +914,7 @@ impl Worker {
             )?;
             let mut missing: Vec<_> = reqs
                 .into_iter()
-                .filter(|r| !bufs.satisfies_request(r))
+                .filter(|r| !bufs.ensure_subrange_entry(r))
                 .collect();
             if !missing.is_empty() {
                 self.maybe_append_speculative_list_reads(&state, &needed_cols, bufs, &mut missing)?;
@@ -1017,7 +1017,7 @@ impl Worker {
         state.collect_reads(&self.blueprint, &values_plan, &val_rows, &mut reqs)?;
         let missing: Vec<_> = reqs
             .into_iter()
-            .filter(|r| !bufs.satisfies_request(r))
+            .filter(|r| !bufs.ensure_subrange_entry(r))
             .collect();
         if !missing.is_empty() {
             return self.submit_io(
@@ -1117,7 +1117,7 @@ impl Worker {
         )?;
         let missing: Vec<_> = reqs
             .into_iter()
-            .filter(|r| !bufs.satisfies_request(r))
+            .filter(|r| !bufs.ensure_subrange_entry(r))
             .collect();
         if !missing.is_empty() {
             return self.submit_io(
@@ -1395,7 +1395,7 @@ impl Worker {
         )?;
         let missing: Vec<_> = reqs
             .into_iter()
-            .filter(|r| !bufs.satisfies_request(r))
+            .filter(|r| !bufs.ensure_subrange_entry(r))
             .collect();
         if !missing.is_empty() {
             return self.submit_io(
@@ -1472,7 +1472,7 @@ impl Worker {
         )?;
         let missing: Vec<_> = reqs
             .into_iter()
-            .filter(|r| !bufs.satisfies_request(r))
+            .filter(|r| !bufs.ensure_subrange_entry(r))
             .collect();
         if !missing.is_empty() {
             return self.submit_io(
@@ -1576,7 +1576,7 @@ impl Worker {
             )?;
             let missing: Vec<_> = reqs
                 .into_iter()
-                .filter(|r| !bufs.satisfies_request(r))
+                .filter(|r| !bufs.ensure_subrange_entry(r))
                 .collect();
             if !missing.is_empty() {
                 return self.submit_io(
