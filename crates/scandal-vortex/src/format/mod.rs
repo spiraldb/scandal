@@ -173,7 +173,18 @@ impl FileMetadata for VortexFileMetadata {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<FilePlan>> {
         async move {
-            let params = VortexScanParams::for_request(request, self.dtype());
+            let mut params = VortexScanParams::for_request(request, self.dtype());
+            // An ordered scan over fine zones gets one morsel per zone of the key's zone map,
+            // so each morsel lines up with the zone statistics `zone_aggregates` answers from.
+            if let Some(ordered) = request.hints.ordered
+                && ordered.fine_zones
+                && params.target_morsel_rows.is_none()
+                && let Some(zone_len) = self.zone_len(ordered.column)
+            {
+                params.target_morsel_rows = Some(zone_len);
+                params.prefer_natural_chunks = false;
+                params.exact_morsels = true;
+            }
             let (plan, dynamic_zones_pruned) = self.plan_scan(object, &params, io).await?;
             Ok(FilePlan {
                 plan,
@@ -203,6 +214,9 @@ pub struct VortexScanParams<'a> {
     pub prefer_natural_chunks: bool,
     /// Keep each zone in its own morsel.
     pub one_zone_per_morsel: bool,
+    /// Cut every `target_morsel_rows` rows even in a small or unpruned file, so morsels line up
+    /// with zone boundaries.
+    pub exact_morsels: bool,
     /// Workers that will scan the plan concurrently; sizes [`VortexFileMetadata::plan_scan`]'s
     /// shared state, and is ignored by [`VortexFileMetadata::plan_dynamic_zones`].
     pub expected_workers: usize,
@@ -235,6 +249,7 @@ impl<'a> VortexScanParams<'a> {
             target_morsel_rows: hints.target_morsel_rows,
             prefer_natural_chunks: hints.target_morsel_rows.is_none() && !one_zone_per_morsel,
             one_zone_per_morsel,
+            exact_morsels: false,
             expected_workers: hints.expected_workers,
         }
     }

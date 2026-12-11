@@ -6,7 +6,7 @@ use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 
 use crate::compile::ZoneStats;
-use crate::plan::{AggRequest, FieldId, IsSortedDescending};
+use crate::plan::{AggRequest, FieldId, IsSortedDescending, UpperBound, ValueBound};
 
 /// Which zones a [`FileMetadata::zone_aggregates`](super::FileMetadata::zone_aggregates) answer
 /// covers.
@@ -35,7 +35,8 @@ pub struct ZoneAnswers {
 pub struct ZoneAnswer {
     /// Rows in the zone.
     pub rows: u64,
-    /// The exact result of each request, in request order; `None` where metadata cannot prove it.
+    /// The result of each request, in request order; `None` where metadata cannot prove it.
+    /// Exact for every aggregate except bounds such as [`ValueBound`], which need only hold.
     pub values: Vec<Option<Scalar>>,
 }
 
@@ -101,6 +102,16 @@ impl FileZone {
         }
         if let Some(opts) = request.func.as_opt::<IsSortedDescending>() {
             return sorted(true, opts.strict);
+        }
+        if let Some(opts) = request.func.as_opt::<ValueBound>() {
+            // Bounds need not be exact: the stats are already sanitized (`NaN` dropped, float
+            // zeros widened), so whatever bound survives is valid.
+            return if opts.upper {
+                // Not the raw `max`: an unincremented truncated string max is no upper bound.
+                self.stats.upper_bound().map(UpperBound::into_scalar)
+            } else {
+                self.stats.min.clone()
+            };
         }
         request.try_satisfy_from_zone_stats(Some(&self.stats), self.rows, Some(dtype))
     }

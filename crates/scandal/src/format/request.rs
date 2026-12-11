@@ -103,6 +103,9 @@ pub struct ScanHints {
     /// The engine answers aggregates zone by zone from per-zone statistics where it can, so a
     /// format may keep zones whole in their own morsels.
     pub zone_aggregation: bool,
+    /// The engine reads the plan by row address, a few rows at a time, rather than scanning it:
+    /// the format should keep the finest units it can address (Parquet pages) separate.
+    pub random_access: bool,
     /// Columns whose dynamic filters (join keys, top-k thresholds) tighten during the scan; the
     /// plan must keep per-zone evidence for them even when the open-time conjuncts need none.
     pub dynamic_zone_cols: Vec<FieldId>,
@@ -126,8 +129,8 @@ pub struct OrderedScanHint {
     pub descending: bool,
     /// Rows within a zone are not known to be sorted, so the engine checks each zone.
     pub verify_within_zones: bool,
-    /// The order was proven on the format's finest zones (Parquet pages rather than row groups),
-    /// so the plan may split morsels at those zones.
+    /// The order was proven on the format's finest zones (Parquet pages rather than row groups,
+    /// the zones of a Vortex column's zone map), so the plan may split morsels at those zones.
     pub fine_zones: bool,
 }
 

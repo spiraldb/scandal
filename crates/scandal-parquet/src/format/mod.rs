@@ -157,7 +157,10 @@ impl ParquetFileMetadata {
             } else {
                 builder.with_target_morsel_rows(None)
             };
-        } else if hints.zone_order.is_some() && self.metadata.num_row_groups() <= 1 {
+        } else if hints.random_access
+            || (hints.zone_order.is_some() && self.metadata.num_row_groups() <= 1)
+        {
+            // Page-sized morsels: the smallest units a zone order or a row lookup addresses.
             builder = builder.with_target_morsel_rows(Some(1));
         } else if one_zone {
             builder = builder.with_target_morsel_rows(None);

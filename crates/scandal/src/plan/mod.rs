@@ -6,6 +6,7 @@ pub mod traits;
 pub mod unnest;
 
 mod is_sorted_desc;
+mod value_bound;
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -38,6 +39,7 @@ pub use traits::{
     select_exclude, var,
 };
 pub use unnest::{UnnestNullHandling, UnnestSpec};
+pub use value_bound::{ValueBound, ValueBoundOptions};
 
 /// ABA-safe identity map/set key pinning an [`Arc<T>`] for the key's entire lifetime.
 ///

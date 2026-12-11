@@ -3,11 +3,13 @@
 
 pub mod driver;
 pub mod file_cursor;
+pub mod key_spans;
 pub mod key_stream;
 pub mod state;
 
 pub use driver::{SemiJoin, SortedProbe, ZoneSpanDecoder};
 pub use file_cursor::{FileCursor, SortedChunkPlan, SortedFileState};
+pub use key_spans::ZoneKeySpans;
 pub use key_stream::{KeyEncode, KeyStream, ProbeKey};
 pub use state::{
     MatchMode, ProbeProgress, SemiJoinOrderMode, SemiJoinState, SemiJoinStats,

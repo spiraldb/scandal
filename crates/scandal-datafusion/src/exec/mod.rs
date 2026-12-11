@@ -1272,6 +1272,7 @@ impl ScandalExec {
                                     }
                                 }),
                                 row_address: with_row_addr,
+                                random_access: false,
                             }),
                     );
                     let open_futs =
@@ -1507,6 +1508,7 @@ impl ScandalExec {
                                                             .is_none()
                                                             && !want_one_zone_vx,
                                                         one_zone_per_morsel: want_one_zone_vx,
+                                                        exact_morsels: false,
                                                         expected_workers: self.output_partitions,
                                                     };
                                                     let file = VortexFileMetadata::from_footer(
