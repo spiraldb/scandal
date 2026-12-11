@@ -1036,10 +1036,10 @@ fn unbind_lambda_body(expr: &BoundExpression, params: &[FieldName]) -> VortexRes
 #[cfg(test)]
 mod tests {
     use futures::future::{BoxFuture, ready};
+    use vortex_array::ArrayRef;
     use vortex_array::aggregate_fn::AggregateFnRef;
     use vortex_array::expr::BoundExpression;
     use vortex_array::scalar::Scalar;
-    use vortex_array::ArrayRef;
     use vortex_expr::{lt, root};
 
     use crate::compile::ZoneStats;
