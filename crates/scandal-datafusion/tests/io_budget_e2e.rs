@@ -424,7 +424,13 @@ fn expected(fmt: ScandalFormat, lazy: bool) -> Reads {
         (ScandalFormat::Parquet, false) => (io(1, 1, 65_536), io(0, 1, 81_225)),
         (ScandalFormat::Parquet, true) => (io(0, 0, 0), io(0, 2, 146_761)),
         (ScandalFormat::Vortex, false) => (io(1, 2, 263_996), io(0, 2, 131_304)),
-        (ScandalFormat::Vortex, true) => (io(0, 0, 0), io(0, 6, 394_828)),
+        // A lazy Vortex file opens through `VortexFormat::open` like a cached one: the footer,
+        // then every column's zone map in one batched read, then the surviving zone's data. It
+        // used to read the footer, then the filter column's zone map, then plan the dynamic
+        // zones, in 6 GETs and 394,828 bytes: two round trips more for 472 bytes fewer (the
+        // zone maps of the columns the filter does not touch). The zone maps are read whole
+        // because a `FileMetadata`'s zone answers must not depend on what a plan fetched.
+        (ScandalFormat::Vortex, true) => (io(0, 0, 0), io(0, 4, 395_300)),
         _ => unreachable!("only Parquet and Vortex are measured"),
     };
     Reads {

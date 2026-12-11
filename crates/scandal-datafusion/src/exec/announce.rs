@@ -5,30 +5,23 @@ use std::sync::Arc;
 
 use crate::expr::DynamicValue;
 use arrow_schema::SortOptions;
-use datafusion::common::{DataFusionError, Result as DFResult};
 use rustc_hash::FxHashSet;
-use scandal::compile::Blueprint;
-use scandal::io::{IoIntent, IoRequest, IoScheduler, IoScope, ObjectId, ObjectIdentity};
+use scandal::io::{IoIntent, IoRequest, IoScheduler, IoScope};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, ColMask, Field, FieldId, FieldMask,
-    FieldMaskOps, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ScanQuery,
+    FieldMaskOps, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet,
     SeekGranularity, ZoneMask,
 };
-use scandal_parquet::{ParquetLazyFileNode, ParquetMetadataLoader, ParquetPlanBuilder};
 use scandal_tokio::SharedIoPump;
-use scandal_vortex::{DEFAULT_VORTEX_MORSEL_ROWS, VortexLazyTableFile, VortexPlanBuilder};
 use vortex_array::aggregate_fn::fns::{max::Max, min::Min, null_count::NullCount};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_layout::segments::{SegmentFuture, SegmentId, SegmentSource};
-use vortex_session::VortexSession;
 
-use crate::provider::{ScandalFormat, drive_with_pump, vortex_to_df_err};
+use crate::provider::drive_with_pump;
 
 // Combined `scandal` worker telemetry and `SharedIoPump` I/O wake-lag diagnostics for a [`ScandalExec`].
-
-use super::*;
 
 pub(crate) fn infer_plan_dtype(plan: &Plan) -> VortexResult<DType> {
     match plan {
@@ -244,158 +237,6 @@ pub(super) fn scalar_to_u64_opt(s: &Scalar) -> Option<u64> {
         PValue::I32(v) => u64::try_from(v).ok(),
         PValue::I64(v) => u64::try_from(v).ok(),
         _ => None,
-    }
-}
-
-#[expect(clippy::too_many_arguments)]
-pub(super) async fn expand_single_lazy_file(
-    format: ScandalFormat,
-    object_id: ObjectId,
-    object_identity: ObjectIdentity,
-    file_len: Option<u64>,
-    scheduler: &Arc<IoScheduler>,
-    pump: &Arc<SharedIoPump>,
-    session: &VortexSession,
-    blueprint: &Arc<Blueprint>,
-    open_cols: &ColMask,
-    zone_cols: &[FieldId],
-    extra_dict_cols: &[FieldId],
-    scan_query: Option<Arc<ScanQuery>>,
-    cfg_morsel: Option<u64>,
-    one_zone: bool,
-    is_cloud_coalesced: bool,
-    fallback_dtype: &DType,
-) -> DFResult<Arc<Plan>> {
-    let io_scope = scheduler.scope();
-    let mut io_session = scheduler.session(&io_scope);
-    let mut io_cx = IoCx::new(scheduler, &mut io_session, Some(&io_scope));
-    match format {
-        ScandalFormat::Parquet => {
-            let len = file_len.unwrap_or(0);
-            if zone_cols.is_empty()
-                && extra_dict_cols.is_empty()
-                && !one_zone
-                && cfg_morsel.is_none()
-                && !is_cloud_coalesced
-            {
-                let loader = ParquetMetadataLoader::new(object_id, len);
-                let lazy_node = Plan::Lazy(Arc::new(
-                    ParquetLazyFileNode::new(
-                        loader,
-                        1,
-                        fallback_dtype.clone(),
-                        Arc::from(blueprint.conjuncts.as_slice()),
-                        session.clone(),
-                    )
-                    .with_object_identity(object_identity),
-                ));
-                let Plan::Lazy(ref node) = lazy_node else {
-                    return Err(DataFusionError::Internal("expected Plan::Lazy".to_string()));
-                };
-                let open_masks = open_cols.to_field_masks(fallback_dtype);
-                let open_query = ScanQuery::from_field_masks(open_masks);
-                drive_with_pump(node.expand(&open_query, &mut io_cx), pump)
-                    .await
-                    .map_err(vortex_to_df_err)
-            } else {
-                let mut builder = ParquetPlanBuilder::new(session.clone(), object_id)
-                    .with_object_identity(object_identity)
-                    .with_projected_cols(open_cols.clone())
-                    .with_dict_pushdown_cols(scandal_parquet::format::dict_pushdown_cols(
-                        &blueprint.conjuncts,
-                        extra_dict_cols,
-                    ));
-                if one_zone {
-                    builder = builder.with_target_morsel_rows(Some(1));
-                } else if let Some(rows) = cfg_morsel {
-                    builder = builder.with_target_morsel_rows(Some(rows));
-                } else if is_cloud_coalesced {
-                    builder = builder.with_target_morsel_rows(None);
-                }
-                drive_with_pump(
-                    builder.open_pruned(len, open_cols, &blueprint.conjuncts, &mut io_cx),
-                    pump,
-                )
-                .await
-                .map_err(vortex_to_df_err)
-            }
-        }
-        ScandalFormat::Vortex => {
-            let target_rows = match cfg_morsel {
-                Some(rows) => Some(rows),
-                None if is_cloud_coalesced => None,
-                None => Some(DEFAULT_VORTEX_MORSEL_ROWS),
-            };
-            if zone_cols.is_empty()
-                && scan_query.is_none()
-                && blueprint.conjuncts.is_empty()
-                && !one_zone
-            {
-                let qp = Arc::new(
-                    scandal_vortex::VortexQueryPlan::compile_project_with_session(
-                        None,
-                        vortex_expr::root()
-                            .bind(fallback_dtype)
-                            .map_err(vortex_to_df_err)?,
-                        fallback_dtype,
-                        session,
-                    ),
-                );
-                let lazy_node = Plan::Lazy(Arc::new(
-                    VortexLazyTableFile::new(
-                        object_id,
-                        fallback_dtype.clone(),
-                        session.clone(),
-                        qp,
-                    )
-                    .with_object_identity(object_identity),
-                ));
-                let Plan::Lazy(ref node) = lazy_node else {
-                    return Err(DataFusionError::Internal("expected Plan::Lazy".to_string()));
-                };
-                let open_masks = open_cols.to_field_masks(fallback_dtype);
-                let open_query = ScanQuery::from_field_masks(open_masks);
-                drive_with_pump(node.expand(&open_query, &mut io_cx), pump)
-                    .await
-                    .map_err(vortex_to_df_err)
-            } else {
-                let builder = VortexPlanBuilder::new(session.clone(), object_id)
-                    .with_object_identity(object_identity.clone())
-                    .with_target_morsel_rows(target_rows)
-                    .with_scan_query(scan_query.clone());
-                let (footer, static_plan) = drive_with_pump(
-                    builder.open_pruned_sans_io(file_len, &blueprint.conjuncts, &mut io_cx),
-                    pump,
-                )
-                .await
-                .map_err(vortex_to_df_err)?;
-                if (zone_cols.is_empty() && !one_zone) || static_plan.row_count() == 0 {
-                    return Ok(static_plan);
-                }
-                let params = VortexScanParams {
-                    static_conjuncts: &blueprint.conjuncts,
-                    open_conjuncts: &blueprint.conjuncts,
-                    has_open_dynamic_conjuncts: false,
-                    dynamic_zone_cols: zone_cols,
-                    scan_query,
-                    target_morsel_rows: target_rows,
-                    prefer_natural_chunks: cfg_morsel.is_none(),
-                    one_zone_per_morsel: one_zone,
-                    expected_workers: 0,
-                };
-                let file = VortexFileMetadata::from_footer(footer, session.clone());
-                let (plan, _) = drive_with_pump(
-                    file.plan_dynamic_zones(object_id, &params, &mut io_cx),
-                    pump,
-                )
-                .await
-                .map_err(vortex_to_df_err)?;
-                Ok(plan)
-            }
-        }
-        other => Err(DataFusionError::Plan(format!(
-            "Unsupported lazy file format: {other:?}"
-        ))),
     }
 }
 
