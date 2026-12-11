@@ -5,8 +5,6 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use parking_lot::RwLock;
-use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
@@ -14,61 +12,39 @@ use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
-use vortex_session::VortexSession;
 
 use scandal::compile::MembershipClause;
 use scandal::format::IndexProbeCounters;
-use scandal::io::{IoScheduler, ObjectId};
+use scandal::io::ObjectId;
 use scandal::plan::{
     AggRequest, AggregateFnRef, EvidenceCost, EvidenceSource, IndexEvidence, IoCx, Plan,
     PlanSequence, RowSet, ScanQuery, ZoneBounds, ZoneMask,
 };
 
 use super::ParquetBloomStore;
-use crate::metadata::{ParquetMetadataLoader, ParquetSchemaMap};
+use crate::metadata::ParquetSchemaMap;
 
-/// Bytes assumed for a bloom filter whose length the footer does not record, or before the
-/// footer is loaded.
+/// Bytes assumed for a bloom filter whose length the footer does not record.
 const ASSUMED_FILTER_BYTES: usize = 2_048;
 
-/// One file's bloom filters, loaded on first probe.
+/// One file's bloom filters, each read on its first probe.
 #[derive(Debug)]
 pub struct ParquetBloomIndex {
-    object_id: ObjectId,
-    session: VortexSession,
-    loaded: RwLock<Option<Loaded>>,
-}
-
-#[derive(Clone, Debug)]
-struct Loaded {
-    store: Arc<ParquetBloomStore>,
+    store: ParquetBloomStore,
     schema_map: ParquetSchemaMap,
 }
 
 impl ParquetBloomIndex {
-    /// An index over a file whose footer is already loaded.
+    /// The bloom filters of the file registered as `object_id`, whose footer is `metadata`.
     #[must_use]
-    pub fn loaded(
+    pub fn new(
         object_id: ObjectId,
-        session: VortexSession,
         metadata: Arc<ParquetMetaData>,
         schema_map: ParquetSchemaMap,
     ) -> Self {
-        let store = Arc::new(ParquetBloomStore::new(object_id, metadata));
         Self {
-            object_id,
-            session,
-            loaded: RwLock::new(Some(Loaded { store, schema_map })),
-        }
-    }
-
-    /// An index that reads the footer itself on first probe.
-    #[must_use]
-    pub fn lazy(object_id: ObjectId, session: VortexSession) -> Self {
-        Self {
-            object_id,
-            session,
-            loaded: RwLock::new(None),
+            store: ParquetBloomStore::new(object_id, metadata),
+            schema_map,
         }
     }
 
@@ -82,9 +58,7 @@ impl ParquetBloomIndex {
         counters: Arc<IndexProbeCounters>,
     ) -> Arc<Plan> {
         let plan_rows = plan.row_count();
-        if let Some(loaded) = self.loaded.read().as_ref()
-            && file_rows(loaded.store.metadata()) != plan_rows
-        {
+        if file_rows(self.store.metadata()) != plan_rows {
             return plan;
         }
         let mut next_row = 0;
@@ -146,29 +120,6 @@ impl ParquetBloomIndex {
                 plan
             }
         }
-    }
-
-    async fn load(&self, scheduler: &Arc<IoScheduler>) -> VortexResult<Loaded> {
-        if let Some(loaded) = self.loaded.read().clone() {
-            return Ok(loaded);
-        }
-        let file_len = scheduler
-            .registration(self.object_id)
-            .and_then(|r| r.len)
-            .unwrap_or(0);
-        let scope = scheduler.scope();
-        let mut session = scheduler.session(&scope);
-        let mut io = IoCx::new(scheduler, &mut session, Some(&scope));
-        let metadata = ParquetMetadataLoader::new(self.object_id, file_len)
-            .load_footer(&mut io)
-            .await?;
-        let schema_map =
-            ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &self.session)?;
-        let loaded = Loaded {
-            store: Arc::new(ParquetBloomStore::new(self.object_id, metadata)),
-            schema_map,
-        };
-        Ok(self.loaded.write().get_or_insert(loaded).clone())
     }
 }
 
@@ -293,17 +244,13 @@ impl EvidenceSource for BloomEvidence {
         if clauses.is_empty() {
             return None;
         }
-        let Some(loaded) = self.index.loaded.read().clone() else {
-            return Some(EvidenceCost::IoIndex {
-                estimated_bytes: ASSUMED_FILTER_BYTES,
-            });
-        };
-        let metadata = loaded.store.metadata();
+        let index = &self.index;
+        let metadata = index.store.metadata();
         let rg = row_group_at(metadata, self.plan_rows, self.first_row)?;
         let mut estimated_bytes = 0_usize;
         let mut any = false;
         for clause in &clauses {
-            let Some(leaves) = loaded.schema_map.leaf_range(clause.column) else {
+            let Some(leaves) = index.schema_map.leaf_range(clause.column) else {
                 continue;
             };
             if leaves.len() != 1 {
@@ -335,8 +282,8 @@ impl EvidenceSource for BloomEvidence {
         let scheduler = Arc::clone(io.scheduler());
         let conjunct = conjunct.clone();
         Box::pin(async move {
-            let loaded = self.index.load(&scheduler).await?;
-            let Some(rg) = row_group_at(loaded.store.metadata(), self.plan_rows, self.first_row)
+            let index = &self.index;
+            let Some(rg) = row_group_at(index.store.metadata(), self.plan_rows, self.first_row)
             else {
                 return Ok(IndexEvidence::Unknown);
             };
@@ -344,9 +291,9 @@ impl EvidenceSource for BloomEvidence {
             let scope = scheduler.scope();
             let mut session = scheduler.session(&scope);
             let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
-            if loaded
+            if index
                 .store
-                .falsifies_row_group(rg, &conjunct, &loaded.schema_map, &mut io)
+                .falsifies_row_group(rg, &conjunct, &index.schema_map, &mut io)
                 .await?
             {
                 let zones = u64::try_from(self.inner.zone_bounds().len().max(1)).unwrap_or(1);

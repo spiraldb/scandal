@@ -191,15 +191,10 @@ impl FileMetadata for ParquetFileMetadata {
 }
 
 impl ParquetFileMetadata {
-    /// The file's bloom filters, loaded on first probe.
+    /// The file's bloom filters, each read on its first probe.
     #[must_use]
     pub fn bloom_index(&self, object: ObjectId) -> ParquetBloomIndex {
-        ParquetBloomIndex::loaded(
-            object,
-            self.session.clone(),
-            Arc::clone(&self.metadata),
-            self.schema_map.clone(),
-        )
+        ParquetBloomIndex::new(object, Arc::clone(&self.metadata), self.schema_map.clone())
     }
 }
 

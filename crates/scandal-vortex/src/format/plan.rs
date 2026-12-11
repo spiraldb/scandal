@@ -117,7 +117,7 @@ impl VortexFileMetadata {
 
     /// Plans a scan whose morsels carry per-zone statistics of `params.dynamic_zone_cols`, so
     /// dynamic filters can skip zones as they tighten.
-    pub async fn plan_dynamic_zones(
+    pub(crate) async fn plan_dynamic_zones(
         &self,
         object: ObjectId,
         params: &VortexScanParams<'_>,

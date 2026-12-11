@@ -111,13 +111,6 @@ impl VortexFileMetadata {
         Ok(Self::new(footer, zone_segments, session))
     }
 
-    /// Wraps an already-read `footer`, with no zone-map segments prefetched: planning fetches the
-    /// ones it needs.
-    #[must_use]
-    pub fn from_footer(footer: Footer, session: VortexSession) -> Self {
-        Self::new(footer, FxHashMap::default(), session)
-    }
-
     fn new(
         footer: Footer,
         zone_segments: FxHashMap<u32, BufferHandle>,
@@ -221,7 +214,7 @@ pub struct VortexScanParams<'a> {
     /// Keep each zone in its own morsel.
     pub one_zone_per_morsel: bool,
     /// Workers that will scan the plan concurrently; sizes [`VortexFileMetadata::plan_scan`]'s
-    /// shared state, and is ignored by [`VortexFileMetadata::plan_dynamic_zones`].
+    /// shared state, and is ignored when planning dynamic zones.
     pub expected_workers: usize,
 }
 

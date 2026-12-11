@@ -1,3 +1,4 @@
+use rustc_hash::FxHashMap;
 use scandal::format::FileMetadata;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId,
@@ -34,8 +35,10 @@ fn write_file(file_stats: bool) -> VortexResult<VortexFileMetadata> {
         let mut out = ByteBufferMut::empty();
         options.write(&mut out, table.to_array_stream()).await?;
         let file = session.open_options().open_buffer(out.freeze())?;
-        Ok(VortexFileMetadata::from_footer(
+        // Summaries read only the footer, so no zone-map segment is prefetched.
+        Ok(VortexFileMetadata::new(
             file.footer().clone(),
+            FxHashMap::default(),
             session.clone(),
         ))
     })

@@ -19,7 +19,6 @@ use scandal::plan::{
     ColMask, EvidenceCost, EvidenceSource, FieldId, IndexEvidence, IoCx, Plan, bound,
 };
 
-use super::ParquetBloomIndex;
 use crate::ParquetSession;
 use crate::format::ParquetFileMetadata;
 use crate::metadata::pq_err;
@@ -241,46 +240,6 @@ fn membership_index_only_on_bloom_filtered_columns() -> VortexResult<()> {
     assert!(
         !file.file.has_membership_index(FieldId(7)),
         "no such column"
-    );
-    Ok(())
-}
-
-#[test]
-fn lazy_index_loads_footer_on_first_probe_and_prunes_absent_key() -> VortexResult<()> {
-    let file = BloomFile::write()?;
-    // Attach an index that has not read the footer over the planned zones; only the outermost
-    // evidence answers `eval_index`, so the probes counted are the lazy index's.
-    let bare: Arc<Plan> = {
-        let blueprint = Blueprint::compile(&file.dtype(), None, ColMask::all())?;
-        let request = FileScanRequest::new(Arc::new(blueprint))
-            .with_index_probes(Arc::new(IndexProbeCounters::default()));
-        let scope = file.scheduler.scope();
-        let mut session = file.scheduler.session(&scope);
-        let mut io = IoCx::new(&file.scheduler, &mut session, Some(&scope));
-        run_sans_io(
-            &file.scheduler,
-            &file.bytes,
-            file.file.plan(file.object, &request, &mut io),
-        )?
-        .0
-        .plan
-    };
-    let counters = Arc::new(IndexProbeCounters::default());
-    let lazy = Arc::new(ParquetBloomIndex::lazy(file.object, ParquetSession::new()));
-    let attached = lazy.attach(bare, Arc::clone(&counters));
-    let absent = file.k_eq(50);
-    let zones = indexed_zones(&attached)?;
-    assert_eq!(zones.len(), GROUPS);
-    for (rg, (rows, evidence)) in zones.iter().enumerate() {
-        let answer = file.probe(evidence, &absent, rows.clone())?;
-        assert!(is_refuted(&answer), "row group {rg} lacks 50: {answer:?}");
-    }
-    assert_eq!(
-        counters.snapshot(),
-        IndexProbeCounts {
-            probes: u64::try_from(GROUPS).unwrap_or(0),
-            zones_pruned: u64::try_from(GROUPS).unwrap_or(0),
-        }
     );
     Ok(())
 }

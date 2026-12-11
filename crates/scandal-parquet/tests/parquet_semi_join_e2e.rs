@@ -7,7 +7,7 @@
 //! - Selective sorted key streams (`0.1%`, `1%`, `10%`), out-of-range endpoint clamping,
 //!   pure-miss candidate pages (0 payload GETs on Stage-1 miss!), cross-batch duplicate key runs
 //!   (`KeyRunEncoder`), and multi-file `KeyOrdered` runs.
-//! - Sans-IO `IoScheduler` execution via [`ParquetPlanBuilder::open_semi_join`], exact
+//! - Sans-IO `IoScheduler` execution over files opened and planned through `ParquetFormat`, exact
 //!   0-false-positive / 0-false-negative parity against brute-force oracles, and verified
 //!   RowGroup, page/zone, physical GET, and byte skipping vs full [`Scan`].
 
@@ -23,19 +23,21 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
-use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
+use vortex_array::{ExecutionCtx, VortexSessionExecute};
 use vortex_error::{VortexResult, vortex_bail};
 
-use scandal::compile::Blueprint;
+use scandal::compile::{Blueprint, EvidenceEvaluator};
+use scandal::format::{FileFormat, FileOpenOptions, FileScanRequest, OrderedScanHint, ScanHints};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
-use scandal::kernel::{NullsOrder, SortDirection, SortOrder};
+use scandal::kernel::{NullsOrder, SortDirection, SortOrder, ZoneKeySpan};
 use scandal::plan::{ColMask, FieldId, IoCx};
 use scandal::scan::{OrderMode, Progress, Scan};
 use scandal::semi_join::{ProbeKey, ProbeProgress, SemiJoin, SemiJoinOrderMode, SemiJoinStats};
 use scandal_parquet::{
-    ParquetIoPump, ParquetPlanBuilder, ParquetSchemaMap, ParquetSession, ParquetStatsExtractor,
+    ParquetFormat, ParquetIoPump, ParquetPlanBuilder, ParquetSchemaMap, ParquetSession,
+    ParquetStatsExtractor,
 };
 
 const PAGE_ROWS: usize = 1_024;
@@ -127,30 +129,38 @@ fn make_uncoalesced_scheduler(file_bytes: &Bytes) -> (Arc<IoScheduler>, ObjectId
     (scheduler, obj_id)
 }
 
+/// Opens and plans `file_bytes` through [`ParquetFormat`], as the probe does, and scans every
+/// row of `proj`.
 fn measure_full_parquet_scan_io(
     file_bytes: &Bytes,
     proj: ColMask,
 ) -> VortexResult<(usize, PumpStats)> {
-    let session = ParquetSession::new();
+    let format = ParquetFormat::new(ParquetSession::new());
     let (scheduler, obj_id) = make_uncoalesced_scheduler(file_bytes);
-    let file_len = u64::try_from(file_bytes.len()).unwrap_or(0);
 
     let scope = scheduler.scope();
     let mut open_sess = scheduler.session(&scope);
-    let (plan, mut total_io) = {
-        let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&scope));
-        let builder = ParquetPlanBuilder::new(session, obj_id)
-            .with_tail_prefetch(4_096)
-            .with_target_morsel_rows(Some(PAGE_ROWS as u64));
-        drive_sans_io(
-            &scheduler,
-            file_bytes,
-            builder.open_pruned(file_len, &proj, &[], &mut io_cx),
-        )?
-    };
+    let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&scope));
+    let (file, mut total_io) =
+        drive_sans_io(&scheduler, file_bytes, format.open(obj_id, &mut io_cx))?;
+    let bp = Arc::new(Blueprint::compile(file.dtype(), None, proj)?);
+    let request = FileScanRequest::new(Arc::clone(&bp)).with_hints(ScanHints {
+        target_morsel_rows: Some(PAGE_ROWS as u64),
+        ..ScanHints::default()
+    });
+    let (planned, plan_io) = drive_sans_io(
+        &scheduler,
+        file_bytes,
+        file.plan(obj_id, &request, &mut io_cx),
+    )?;
+    total_io.add(plan_io.gets, plan_io.bytes);
 
-    let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj)?);
-    let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
+    let scan = Scan::open_with_scheduler(
+        planned.plan,
+        bp,
+        Arc::clone(&scheduler),
+        OrderMode::Unordered,
+    );
     let mut worker = scan.worker();
     let mut rows = 0usize;
 
@@ -168,6 +178,9 @@ fn measure_full_parquet_scan_io(
     Ok((rows, total_io))
 }
 
+/// Opens `file_bytes` through [`ParquetFormat`] with the key's page indexes, plans it as an
+/// ordered scan over the key's pages carrying the key and `proj_cols`, and probes it with the
+/// key spans the file's zone answers give, as a host's sorted probe does.
 fn open_parquet_semi_join_uncoalesced<K: ProbeKey>(
     file_bytes: &Bytes,
     key_col: FieldId,
@@ -175,30 +188,56 @@ fn open_parquet_semi_join_uncoalesced<K: ProbeKey>(
     order: SortOrder,
     order_mode: SemiJoinOrderMode,
 ) -> VortexResult<(Arc<IoScheduler>, SemiJoin<K>, PumpStats)> {
-    let session = ParquetSession::new();
+    let format = ParquetFormat::new(ParquetSession::new());
     let (scheduler, obj_id) = make_uncoalesced_scheduler(file_bytes);
-    let file_len = u64::try_from(file_bytes.len()).unwrap_or(0);
 
     let scope = scheduler.scope();
     let mut open_sess = scheduler.session(&scope);
-    let (sj, open_io) = {
-        let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&scope));
-        let builder = ParquetPlanBuilder::new(session, obj_id).with_tail_prefetch(4_096);
-        drive_sans_io(
-            &scheduler,
-            file_bytes,
-            builder.open_semi_join(
-                file_len,
-                key_col,
-                proj_cols,
-                order,
-                order_mode,
-                Arc::clone(&scheduler),
-                &mut io_cx,
-            ),
-        )?
+    let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&scope));
+    let options = FileOpenOptions {
+        finest_zones: vec![key_col],
     };
-    Ok((scheduler, sj, open_io))
+    let (file, open_io) = drive_sans_io(
+        &scheduler,
+        file_bytes,
+        format.open_with(obj_id, options, &mut io_cx),
+    )?;
+    let read_cols = match proj_cols.indices() {
+        Some(cols) => ColMask::from_indices(cols.iter().copied().chain([key_col]).collect()),
+        None => ColMask::all(),
+    };
+    let blueprint = Blueprint::compile(file.dtype(), None, read_cols)?;
+    let request = FileScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
+        ordered: Some(OrderedScanHint {
+            column: key_col,
+            descending: order.direction == SortDirection::Descending,
+            verify_within_zones: false,
+            fine_zones: true,
+        }),
+        ..ScanHints::default()
+    });
+    let (planned, plan_io) = drive_sans_io(
+        &scheduler,
+        file_bytes,
+        file.plan(obj_id, &request, &mut io_cx),
+    )?;
+    let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+    let spans = ZoneKeySpan::<K>::for_file(file.as_ref(), key_col, order, &mut ctx);
+    let sj = SemiJoin::open(
+        planned.plan,
+        key_col,
+        proj_cols,
+        order,
+        order_mode,
+        Arc::clone(&scheduler),
+    );
+    let sj = match spans {
+        Some(spans) if !spans.is_empty() => sj.with_zone_spans(spans),
+        _ => sj,
+    };
+    let mut io = open_io;
+    io.add(plan_io.gets, plan_io.bytes);
+    Ok((scheduler, sj, io))
 }
 
 fn run_semi_join_batches<K: ProbeKey>(
