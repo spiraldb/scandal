@@ -21,23 +21,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bytes::Bytes;
 use scandal::budget::{DetachPolicy, SegmentBudget};
 use scandal::compile::{
-    AggFloatOrder, Blueprint, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason,
-    SumEmpty, SumNanPolicy, SumOverflow,
+    Blueprint, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason,
 };
 use scandal::io::IoRequest;
-use scandal::morsel::{
-    CanonicalSlots, ChunkPlanner, DictShortCircuit, FirstLastAccumulator, ListReadState,
-    ListRegime, MinMaxAccumulator, SumAccumulator, SumResult,
-};
+use scandal::morsel::{CanonicalSlots, DictShortCircuit, ListReadState, ListRegime};
 use scandal::plan::{
-    Chunking, ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet,
-    checked_add, col, eq, gt, lit,
+    ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, checked_add, col,
+    eq, gt, lit,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, Nullability, PType};
-use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::VortexResult;
@@ -347,59 +342,7 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
 }
 
 #[test]
-fn s7_cross_engine_aggregate_semantics_parity() {
-    // Spark ANSI i64 overflow vs DuckDB i128 vs ClickHouse Wrap+Zero
-    let mut spark = SumAccumulator::new(
-        SumOverflow::Checked,
-        SumEmpty::Null,
-        SumNanPolicy::Propagate,
-        true,
-    );
-    spark.push_i64(i64::MAX);
-    spark.push_i64(1);
-    assert_eq!(spark.finish_i64(), SumResult::Overflow);
-
-    let mut duckdb = SumAccumulator::new(
-        SumOverflow::Checked,
-        SumEmpty::Null,
-        SumNanPolicy::Propagate,
-        false,
-    );
-    duckdb.push_i64(i64::MAX);
-    duckdb.push_i64(1);
-    assert_eq!(
-        duckdb.finish_i64(),
-        SumResult::Value(i128::from(i64::MAX) + 1)
-    );
-
-    let ch = SumAccumulator::new(
-        SumOverflow::Wrapping,
-        SumEmpty::Zero,
-        SumNanPolicy::Skip,
-        true,
-    );
-    assert_eq!(ch.finish_i64(), SumResult::Value(0));
-
-    let mut min_nan = MinMaxAccumulator::new(true, AggFloatOrder::TotalOrderNaNHigh);
-    min_nan.push_f64(0.0);
-    min_nan.push_f64(-0.0);
-    assert!(min_nan.finish().is_some_and(f64::is_sign_negative));
-
-    let mut fl1 = FirstLastAccumulator::new(true);
-    fl1.push(10, Scalar::from(100_i64));
-    let mut fl2 = FirstLastAccumulator::new(true);
-    fl2.push(5, Scalar::from(50_i64));
-    fl1.merge(fl2);
-    assert_eq!(fl1.finish(), Some((5, Scalar::from(50_i64))));
-}
-
-#[test]
 fn s9_runend_chunking_aligned_cap_and_detach_on_retain() {
-    let ranges = ChunkPlanner::plan_ranges(5000, &[], Chunking::Aligned { max_rows: 1024 });
-    assert_eq!(ranges.len(), 5);
-    assert_eq!(ranges[0], 0..1024);
-    assert_eq!(ranges[4], 4096..5000);
-
     let big = BufferHandle::new_host(ByteBuffer::from(Bytes::from(vec![
         0xCD_u8;
         16 * 1024 * 1024

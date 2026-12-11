@@ -405,7 +405,7 @@ impl Worker {
                     }
                     if tasks.is_empty() {
                         let PendingNode::LeaseNested {
-                            state,
+                            mut state,
                             carried_bufs,
                             continuation,
                             ..
@@ -413,6 +413,12 @@ impl Worker {
                         else {
                             vortex_bail!("PendingNode variant mismatch");
                         };
+                        if state.pending_unnest_subpages.is_empty()
+                            && self.revalidate_satisfaction(&mut state.satisfaction)
+                        {
+                            self.rerun_invalidated_dynamic_filter(state, &carried_bufs)?;
+                            return Ok(true);
+                        }
                         match continuation {
                             LeaseNestedContinuation::DecodeLease => {
                                 self.queue_decode_lease_compute(state, carried_bufs);
@@ -512,6 +518,11 @@ impl Worker {
                             let _ = state.span_guard.take();
                             return Ok(true);
                         }
+                        if self.revalidate_satisfaction(&mut state.satisfaction) {
+                            state.lease.live_rows = next_active;
+                            self.rerun_invalidated_dynamic_filter(state, &carried_bufs)?;
+                            return Ok(true);
+                        }
                         self.advance_filter_step(
                             state,
                             order,
@@ -544,7 +555,7 @@ impl Worker {
                     Poll::Ready(Err(e)) => return Err(e),
                     Poll::Ready(Ok((pruned_rows, pruned_zones))) => {
                         let PendingNode::UnnestElemZones {
-                            state,
+                            mut state,
                             target,
                             offsets_plan,
                             rem_offsets,
@@ -554,6 +565,12 @@ impl Worker {
                         else {
                             vortex_bail!("PendingNode variant mismatch");
                         };
+                        if state.pending_unnest_subpages.is_empty()
+                            && self.revalidate_satisfaction(&mut state.satisfaction)
+                        {
+                            self.rerun_invalidated_dynamic_filter(state, &carried_bufs)?;
+                            return Ok(true);
+                        }
                         if pruned_zones > 0 {
                             self.stats.zones_pruned_static += pruned_zones;
                             self.flush_telemetry();
@@ -580,6 +597,7 @@ impl Worker {
         is_lookahead: bool,
     ) -> VortexResult<()> {
         self.ensure_satisfaction_len(&mut state.satisfaction);
+        self.revalidate_satisfaction(&mut state.satisfaction);
         if self.is_past_limit_cutoff(state.lease.row_range.start) {
             self.telemetry.mark_cancelled_early();
             if let Some(guard) = state.span_guard.take() {
@@ -765,6 +783,9 @@ impl Worker {
         mut state: LeaseState,
         is_lookahead: bool,
     ) -> VortexResult<()> {
+        if !self.resolve_dynamic_snapshots_on_lease(&mut state) {
+            return Ok(());
+        }
         if !self.output.has_row_limit() && !self.blueprint.uses_zone_aggregates() {
             for (c_idx, conj) in self.blueprint.conjuncts.iter().enumerate() {
                 if conj.is_advisory_dynamic()
@@ -774,7 +795,7 @@ impl Worker {
                     if self.ewma.should_skip_advisory_dynamic(c_idx, cur_gen)
                         && let Some(slot) = state.satisfaction.get_mut(c_idx)
                     {
-                        *slot = ConjunctSatisfaction::All;
+                        *slot = ConjunctSatisfaction::AllAtGen(cur_gen);
                     }
                 }
             }
@@ -953,8 +974,9 @@ impl Worker {
             &mut reqs,
         )?;
         let mut missing: Vec<_> = reqs
-            .into_iter()
+            .iter()
             .filter(|r| !bufs.satisfies_request(r))
+            .cloned()
             .collect();
         if !missing.is_empty() {
             self.maybe_append_speculative_list_reads(&state, &needed_cols, bufs, &mut missing)?;
@@ -965,6 +987,13 @@ impl Worker {
                 bufs.clone(),
                 is_lookahead,
             );
+        }
+        if !reqs.is_empty() {
+            let mut next_bufs = bufs.clone();
+            for r in &reqs {
+                let _ = next_bufs.ensure_subrange_entry(r);
+            }
+            return self.finish_project_io(state, &next_bufs, false, is_lookahead);
         }
         self.finish_project_io(state, bufs, false, is_lookahead)
     }
@@ -1015,8 +1044,9 @@ impl Worker {
                 &mut reqs,
             )?;
             let mut missing: Vec<_> = reqs
-                .into_iter()
+                .iter()
                 .filter(|r| !bufs.satisfies_request(r))
+                .cloned()
                 .collect();
             if !missing.is_empty() {
                 self.maybe_append_speculative_list_reads(&state, &needed_cols, bufs, &mut missing)?;
@@ -1027,6 +1057,13 @@ impl Worker {
                     bufs.clone(),
                     is_lookahead,
                 );
+            }
+            if !reqs.is_empty() {
+                let mut next_bufs = bufs.clone();
+                for r in &reqs {
+                    let _ = next_bufs.ensure_subrange_entry(r);
+                }
+                return self.finish_project_io(state, &next_bufs, false, is_lookahead);
             }
         }
 

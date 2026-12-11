@@ -2,14 +2,12 @@
 
 pub mod batch;
 pub mod driver;
-pub mod router;
 
 pub use batch::{
     CompositeKey, PointProbeProgress, PointProbeState, PointProbeStats, ProbeBatch, ProbeWave,
     RowAddress,
 };
 pub use driver::{KeySchema, Probe};
-pub use router::{NodeId, ProbePartitioning, ProbeRouter, RoutedSubWave};
 
 /// Canonical alias for random / point-lookup [`Probe`] alongside [`crate::probe::sorted::SortedProbe`].
 pub type RandomProbe = Probe;
@@ -32,9 +30,7 @@ mod tests {
         RowSet,
     };
 
-    use super::{
-        KeySchema, PointProbeProgress, Probe, ProbeRouter, ProbeWave, RandomProbe, RowAddress,
-    };
+    use super::{KeySchema, PointProbeProgress, Probe, ProbeWave, RandomProbe, RowAddress};
 
     #[derive(Debug)]
     struct MemLeaf {
@@ -112,33 +108,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn probe_router_enforces_bounded_load_spillover_on_hot_key() {
-        let router = ProbeRouter::consistent_hash(4).with_bounded_load(1.25);
-        // 100 identical hot-key requests -> max per node = ceil(25 * 1.25) = 32!
-        let hot_wave = ProbeWave::from_scalar_keys(std::iter::repeat_n(42_i64, 100));
-        let sub_waves = router.route_wave(&hot_wave);
-        assert_eq!(sub_waves.len(), 4);
-        let mut total = 0usize;
-        for sw in &sub_waves {
-            assert!(
-                sw.wave.len() <= 32,
-                "Node {:?} exceeded bounded load cap 32: got {}",
-                sw.node,
-                sw.wave.len()
-            );
-            total += sw.wave.len();
-        }
-        assert_eq!(total, 100);
-
-        // Without bounded load, all 100 identical keys route to the single home node!
-        let strict = ProbeRouter::consistent_hash(4);
-        let strict_waves = strict.route_wave(&hot_wave);
-        assert_eq!(strict_waves.len(), 1);
-        assert_eq!(strict_waves[0].wave.len(), 100);
-        assert!(strict_waves[0].node.0 < 4);
-    }
-
     #[derive(Debug)]
     struct InitialMaskOnlyDelete {
         deleted: RowSet,
@@ -146,8 +115,8 @@ mod tests {
     }
 
     impl DeleteSource for InitialMaskOnlyDelete {
-        fn initial_mask(&self) -> Option<&RowSet> {
-            Some(&self.deleted)
+        fn preloaded(&self) -> crate::PreloadedDeletes<'_> {
+            crate::PreloadedDeletes::Excluded(&self.deleted)
         }
 
         fn fetch_deleted(

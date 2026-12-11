@@ -17,28 +17,20 @@ use std::any::Any;
 use std::sync::Arc;
 use std::sync::Once;
 
-use vortex_array::buffer::BufferHandle;
 use vortex_session::SessionExt;
 use vortex_session::SessionGuard;
 use vortex_session::SessionVar;
 use vortex_session::VortexSession;
 
-use crate::budget::S3FifoCache;
 use crate::budget::SegmentBudget;
 use crate::io::IoLimits;
-use crate::io::ReadTarget;
 use crate::runtime::ScanRuntime;
-
-/// Storage-agnostic scan-resistant page/segment cache (using the S3-FIFO eviction algorithm,
-/// Yang et al., SOSP '23 — not specific to Amazon S3).
-pub type SegmentPageCache = S3FifoCache<ReadTarget, BufferHandle>;
 
 /// Session-scoped Scan v3 runtime, memory budget, and page-cache configuration.
 #[derive(Clone, Debug)]
 pub struct ScanV3Session {
     runtime: Option<Arc<ScanRuntime>>,
     budget: Option<SegmentBudget>,
-    page_cache: Option<Arc<SegmentPageCache>>,
     io_limits: Option<IoLimits>,
     prune_rules_once: Arc<Once>,
 }
@@ -48,7 +40,6 @@ impl Default for ScanV3Session {
         Self {
             runtime: None,
             budget: None,
-            page_cache: None,
             io_limits: None,
             prune_rules_once: Arc::new(Once::new()),
         }
@@ -83,21 +74,6 @@ impl ScanV3Session {
     /// Sets an explicit shared [`SegmentBudget`] for this session.
     pub fn set_budget(&mut self, budget: Option<SegmentBudget>) {
         self.budget = budget;
-    }
-
-    /// Returns the effective [`SegmentPageCache`] (explicit override, else `runtime.page_cache()`).
-    #[must_use]
-    pub fn page_cache(&self) -> Option<Arc<SegmentPageCache>> {
-        self.page_cache.clone().or_else(|| {
-            self.runtime
-                .as_ref()
-                .and_then(|rt| rt.page_cache().cloned())
-        })
-    }
-
-    /// Sets an explicit shared [`SegmentPageCache`] for this session.
-    pub fn set_page_cache(&mut self, cache: Option<Arc<SegmentPageCache>>) {
-        self.page_cache = cache;
     }
 
     /// Returns the effective [`IoLimits`] (explicit override, else `runtime.io_limits()`).
@@ -141,11 +117,6 @@ pub trait ScanV3SessionExt: SessionExt {
         self.scan_v3().budget()
     }
 
-    /// Returns the effective [`SegmentPageCache`], if configured on the session or its runtime.
-    fn scan_page_cache(&self) -> Option<Arc<SegmentPageCache>> {
-        self.scan_v3().page_cache()
-    }
-
     /// Returns the effective [`IoLimits`], if configured on the session or its runtime.
     fn scan_io_limits(&self) -> Option<IoLimits> {
         self.scan_v3().io_limits()
@@ -165,15 +136,6 @@ pub trait ScanV3SessionExt: SessionExt {
         let session = self.session();
         let mut cfg = session.get::<ScanV3Session>().clone();
         cfg.set_budget(Some(budget));
-        session.register(cfg);
-        session
-    }
-
-    /// Attaches a shared [`SegmentPageCache`] to this session and returns the session.
-    fn with_scan_page_cache(self, cache: Arc<SegmentPageCache>) -> VortexSession {
-        let session = self.session();
-        let mut cfg = session.get::<ScanV3Session>().clone();
-        cfg.set_page_cache(Some(cache));
         session.register(cfg);
         session
     }
@@ -199,7 +161,6 @@ mod tests {
         let session = VortexSession::empty();
         assert!(session.scan_runtime().is_none());
         assert!(session.scan_budget().is_none());
-        assert!(session.scan_page_cache().is_none());
         assert!(session.scan_io_limits().is_none());
     }
 
@@ -207,7 +168,6 @@ mod tests {
     fn session_inherits_budget_and_cache_from_runtime() {
         let rt = ScanRuntime::builder()
             .with_memory_budget_bytes(32 * 1024 * 1024)
-            .with_page_cache_bytes(4 * 1024 * 1024, 1024 * 1024)
             .build();
         let session = VortexSession::empty().with_scan_runtime(Arc::clone(&rt));
 
@@ -216,7 +176,6 @@ mod tests {
             session.scan_budget().map(|b| b.capacity_bytes()),
             Some(32 * 1024 * 1024)
         );
-        assert!(session.scan_page_cache().is_some());
         assert!(session.scan_io_limits().is_some());
     }
 }

@@ -39,10 +39,7 @@ use scandal::plan::{
     FieldId, FloatOrder, IoCx, LazyNode, Plan, ScalarCompareMode, ZoneBounds, and, col,
     compare_with_mode, gt_eq, lit, lt, or,
 };
-use scandal::split::{
-    LazyExpansion, PrefetchedMetaStore, Split, SplitDescriptor, SplitProgress, SplitState,
-    WindowedPlan,
-};
+use scandal::split::{LazyExpansion, Split, SplitProgress, SplitState};
 use scandal::{OrderMode, Progress, Scan};
 use scandal_parquet::{
     ParquetLazyFileNode, ParquetMetadataLoader, ParquetPlanBuilder, ParquetSession,
@@ -200,7 +197,7 @@ impl InMemStore {
         id
     }
 
-    fn pump(&mut self, scheduler: &IoScheduler, meta_store: Option<&PrefetchedMetaStore>) -> usize {
+    fn pump(&mut self, scheduler: &IoScheduler) -> usize {
         let mut reads = Vec::new();
         scheduler.take_reads(usize::MAX, &mut reads);
         let n = reads.len();
@@ -231,9 +228,6 @@ impl InMemStore {
                     ReadResult::new(BufferHandle::new_host(aligned), Some(total_len))
                 }
             };
-            if let Some(ms) = meta_store {
-                ms.record_physical_read(&pr, &res);
-            }
             scheduler.complete(pr.id, Ok(res));
         }
         n
@@ -243,14 +237,13 @@ impl InMemStore {
 fn drive_splitter(
     splitter: &mut scandal::Splitter,
     store: &mut InMemStore,
-    meta_store: Option<&PrefetchedMetaStore>,
 ) -> VortexResult<(Vec<Split>, usize)> {
     let mut blocked_waves = 0usize;
     loop {
         match splitter.step()? {
             SplitProgress::Blocked(waiter) => {
                 blocked_waves += 1;
-                let pumped = store.pump(splitter.scheduler(), meta_store);
+                let pumped = store.pump(splitter.scheduler());
                 assert!(
                     pumped > 0 || waiter.has_advanced(),
                     "Splitter returned Blocked without pending reads or advanced epoch"
@@ -296,7 +289,7 @@ fn execute_scan_rows(
             break;
         }
         if any_blocked {
-            let _ = store.pump(scan.scheduler(), None);
+            let _ = store.pump(scan.scheduler());
         }
     }
 
@@ -369,7 +362,7 @@ fn open_eager_multi_file_plan(
                 match fut.as_mut().poll(&mut cx) {
                     std::task::Poll::Ready(res) => break res?.1,
                     std::task::Poll::Pending => {
-                        let _ = store.pump(scheduler, None);
+                        let _ = store.pump(scheduler);
                     }
                 }
             }
@@ -390,7 +383,7 @@ fn open_eager_multi_file_plan(
                 match fut.as_mut().poll(&mut cx) {
                     std::task::Poll::Ready(res) => break res?,
                     std::task::Poll::Pending => {
-                        let _ = store.pump(scheduler, None);
+                        let _ = store.pump(scheduler);
                     }
                 }
             }
@@ -460,10 +453,8 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
         children: lazy_children,
     });
 
-    let meta_store = PrefetchedMetaStore::new();
     let mut splitter = Scan::splitter(root_lazy_plan, 4)
         .with_scheduler(Arc::clone(&scheduler))
-        .with_meta_store(Arc::clone(&meta_store))
         .with_child_sources([
             "s3://lake/part-0.vortex",
             "s3://lake/part-1.parquet",
@@ -472,7 +463,7 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
         ]);
     assert_eq!(splitter.state(), SplitState::Pending);
 
-    let (splits, waves) = drive_splitter(&mut splitter, &mut store, Some(&meta_store))?;
+    let (splits, waves) = drive_splitter(&mut splitter, &mut store)?;
     assert_eq!(splitter.state(), SplitState::Done);
     assert!(waves >= 1, "expected async sans-IO footer fetch wave");
     assert_eq!(splitter.stats().lazy_expansions, 4);
@@ -483,14 +474,6 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
     for (i, sp) in splits.iter().enumerate() {
         assert_eq!(sp.row_range, expected_ranges[i], "split {i} global range");
         assert_eq!(sp.estimated_rows, 2_000, "split {i} estimated_rows");
-        assert_eq!(sp.plan.row_count(), 2_000, "split {i} plan.row_count()");
-        assert!(!sp.descriptors.is_empty());
-        for d in &sp.descriptors {
-            assert!(
-                d.prefetched_meta.is_some(),
-                "descriptor {d:?} missing prefetched footer bytes"
-            );
-        }
     }
 
     let bp = Arc::new(Blueprint::project_all(&table_dtype(), None));
@@ -630,7 +613,7 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
             "f5.parquet",
         ]);
 
-    let (splits, _) = drive_splitter(&mut splitter, &mut store, None)?;
+    let (splits, _) = drive_splitter(&mut splitter, &mut store)?;
     let st = splitter.stats();
     assert_eq!(
         st.segments_pruned, 3,
@@ -651,15 +634,6 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
     let mut split_union = Vec::new();
     for sp in &splits {
         assert_eq!(sp.estimated_rows, 500);
-        for d in &sp.descriptors {
-            assert!(
-                !matches!(
-                    d.source_id.as_ref(),
-                    "f0.vortex" | "f1.parquet" | "f2.vortex"
-                ),
-                "pruned file leaked into SplitDescriptor: {d:?}"
-            );
-        }
         let rows = execute_scan_rows(
             &session,
             Arc::clone(&sp.plan),
@@ -715,181 +689,6 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
     Ok(())
 }
 
-#[test]
-fn splitter_descriptor_wire_roundtrip_and_zero_metadata_gets_on_remote_workers() -> VortexResult<()>
-{
-    let session = make_session();
-
-    // Write slightly larger Vortex + Parquet files so data segments sit before the footer tail!
-    let vx_bytes = write_vortex_file(&session, 0..2_000, 500)?;
-    let pq_bytes = write_parquet_file(2_000..4_000, 1_000, 250)?;
-
-    // Coordinator splits into 4 partitions and captures footer bytes via `PrefetchedMetaStore`.
-    let coord_sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
-    let mut coord_store = InMemStore::default();
-    let vx_id = coord_store.register_object(
-        &coord_sched,
-        "s3://dist/shard-a.vortex",
-        vx_bytes.clone(),
-        None,
-    );
-    let pq_id = coord_store.register_object(
-        &coord_sched,
-        "s3://dist/shard-b.parquet",
-        pq_bytes.clone(),
-        None,
-    );
-
-    let dt = table_dtype();
-    let qp = Arc::new(VortexQueryPlan::from_blueprint(
-        Arc::new(Blueprint::project_all(&dt, None)),
-        &dt,
-    ));
-    let coord_plan = Arc::new(Plan::Concat {
-        row_count: 4_000,
-        dtype: dt.clone(),
-        children: vec![
-            Arc::new(Plan::Lazy(Arc::new(
-                VortexLazyTableFile::new(vx_id, dt.clone(), session.clone(), qp)
-                    .with_known_row_count(2_000)
-                    .with_known_file_size(Some(vx_bytes.len() as u64)),
-            ))),
-            Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
-                ParquetMetadataLoader::new(pq_id, pq_bytes.len() as u64),
-                2_000,
-                dt,
-                Arc::from([]),
-                session.clone(),
-            )))),
-        ],
-    });
-
-    let meta_store = PrefetchedMetaStore::new();
-    let mut splitter = Scan::splitter(coord_plan, 4)
-        .with_scheduler(Arc::clone(&coord_sched))
-        .with_meta_store(Arc::clone(&meta_store))
-        .with_child_sources(["s3://dist/shard-a.vortex", "s3://dist/shard-b.parquet"]);
-    let (splits, _) = drive_splitter(&mut splitter, &mut coord_store, Some(&meta_store))?;
-    assert_eq!(splits.len(), 4);
-
-    // Serialize ONLY the wire `SplitDescriptor`s (`Bytes`) to simulate RPC dispatch to 4 stateless remote workers!
-    let wire_payloads: Vec<Bytes> = splits
-        .iter()
-        .map(|sp| SplitDescriptor::encode_batch(&sp.descriptors))
-        .collect();
-
-    let bp = Arc::new(Blueprint::project_all(&table_dtype(), None));
-    let mut remote_union_rows = Vec::with_capacity(4_000);
-    let mut remote_metadata_gets = 0usize;
-
-    for wire in wire_payloads {
-        let decoded = SplitDescriptor::decode_batch(wire)?;
-        assert_eq!(decoded.len(), 1);
-        let desc = &decoded[0];
-        assert!(desc.prefetched_meta.is_some());
-
-        // Single-descriptor roundtrip check as well:
-        let single_rt = SplitDescriptor::from_bytes(desc.to_bytes())?;
-        assert_eq!(&single_rt, desc);
-
-        // Spin up a completely isolated remote worker `IoScheduler`!
-        let worker_sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
-        let is_vortex = desc.source_id.ends_with(".vortex");
-        let raw_file = if is_vortex { &vx_bytes } else { &pq_bytes };
-        let file_len = raw_file.len() as u64;
-        let obj_id = worker_sched.register(ObjectSpec::new(
-            ObjectIdentity::named(Arc::clone(&desc.source_id)),
-            64,
-            None,
-            Some(file_len),
-        ));
-
-        let open_scope = worker_sched.scope();
-        let mut open_sess = worker_sched.session(&open_scope);
-        let _ = desc.seed_tail_in_scheduler(&worker_sched, obj_id, file_len, &open_scope);
-
-        // Open the remote file plan using `desc.satisfy_tail_read(...)` — assert ZERO storage GETs during open!
-        let full_file_plan = if is_vortex {
-            let builder =
-                VortexPlanBuilder::new(session.clone(), obj_id).with_initial_read_size(4_096);
-            let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&worker_sched, &mut open_sess, Some(&open_scope));
-                builder.open_sans_io(Some(file_len), &mut io_cx).await
-            });
-            let waker = std::task::Waker::noop();
-            let mut cx = std::task::Context::from_waker(waker);
-            loop {
-                match fut.as_mut().poll(&mut cx) {
-                    std::task::Poll::Ready(res) => break res?.1,
-                    std::task::Poll::Pending => {
-                        let mut pending = Vec::new();
-                        worker_sched.take_reads(usize::MAX, &mut pending);
-                        for pr in pending {
-                            if let Some(hit) = desc.satisfy_tail_read(file_len, &pr.read) {
-                                worker_sched.complete(pr.id, Ok(hit));
-                            } else {
-                                remote_metadata_gets += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            let builder = ParquetPlanBuilder::new(session.clone(), obj_id).with_file_len(file_len);
-            let cols = ColMask::all();
-            let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&worker_sched, &mut open_sess, Some(&open_scope));
-                builder.open_pruned(file_len, &cols, &[], &mut io_cx).await
-            });
-            let waker = std::task::Waker::noop();
-            let mut cx = std::task::Context::from_waker(waker);
-            loop {
-                match fut.as_mut().poll(&mut cx) {
-                    std::task::Poll::Ready(res) => break res?,
-                    std::task::Poll::Pending => {
-                        let mut pending = Vec::new();
-                        worker_sched.take_reads(usize::MAX, &mut pending);
-                        for pr in pending {
-                            if let Some(hit) = desc.satisfy_tail_read(file_len, &pr.read) {
-                                worker_sched.complete(pr.id, Ok(hit));
-                            } else {
-                                remote_metadata_gets += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        };
-
-        let sliced_remote_plan = WindowedPlan::slice(&full_file_plan, desc.row_range.clone());
-        let mut worker_store = InMemStore::default();
-        worker_store.by_id.insert(obj_id, raw_file.clone());
-        worker_store
-            .by_name
-            .insert(Arc::clone(&desc.source_id), raw_file.clone());
-
-        let rows = execute_scan_rows(
-            &session,
-            sliced_remote_plan,
-            Arc::clone(&bp),
-            worker_sched,
-            &mut worker_store,
-            2,
-        )?;
-        assert_eq!(rows.len(), 1_000);
-        remote_union_rows.extend(rows);
-    }
-
-    assert_eq!(
-        remote_metadata_gets, 0,
-        "Remote workers must issue 0 redundant metadata/footer GETs when prefetched_meta is shipped!"
-    );
-    let expected_ids: Vec<i64> = (0..4_000).collect();
-    let got_ids: Vec<i64> = remote_union_rows.iter().map(|(id, _, _)| *id).collect();
-    assert_eq!(got_ids, expected_ids);
-    Ok(())
-}
-
 #[derive(Debug)]
 struct CountingDeleteSource {
     deleted: RowSet,
@@ -897,10 +696,6 @@ struct CountingDeleteSource {
 }
 
 impl DeleteSource for CountingDeleteSource {
-    fn initial_mask(&self) -> Option<&RowSet> {
-        None
-    }
-
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
@@ -1004,7 +799,7 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
     let mut splitter = Scan::splitter(plan, 3)
         .with_scheduler(Arc::clone(&scheduler))
         .with_blueprint(Arc::clone(&bp));
-    let (splits, _) = drive_splitter(&mut splitter, &mut store, None)?;
+    let (splits, _) = drive_splitter(&mut splitter, &mut store)?;
 
     assert_eq!(
         calls_pruned.load(Ordering::SeqCst),
@@ -1212,7 +1007,7 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
     let mut splitter = Scan::splitter(zoned_plan, 4)
         .with_scheduler(Arc::clone(&sched))
         .with_blueprint(Arc::clone(&bp));
-    let (splits, _) = drive_splitter(&mut splitter, &mut store, None)?;
+    let (splits, _) = drive_splitter(&mut splitter, &mut store)?;
     assert_eq!(splitter.stats().pruned_rows, 500);
     assert_eq!(splits.len(), 4);
     let mut ids_got = Vec::new();
@@ -1272,7 +1067,7 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
         session.clone(),
     ))));
     let mut rg_splitter = Scan::splitter(rg_lazy, 4).with_scheduler(Arc::clone(&rg_sched));
-    let (rg_splits, _) = drive_splitter(&mut rg_splitter, &mut rg_store, None)?;
+    let (rg_splits, _) = drive_splitter(&mut rg_splitter, &mut rg_store)?;
     assert_eq!(
         rg_splits.len(),
         2,
@@ -1538,11 +1333,11 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
 
     // Step 1 -> RTT 1 Blocked across both concurrent slots!
     assert!(matches!(splitter.step()?, SplitProgress::Blocked(_)));
-    assert_eq!(store.pump(&sched, None), 2);
+    assert_eq!(store.pump(&sched), 2);
 
     // Step 2 -> RTT 2 Blocked across both concurrent slots!
     assert!(matches!(splitter.step()?, SplitProgress::Blocked(_)));
-    assert_eq!(store.pump(&sched, None), 2);
+    assert_eq!(store.pump(&sched), 2);
 
     // Step 3 -> Done with 4 balanced 500-row splits!
     let splits = match splitter.step()? {
@@ -1576,7 +1371,7 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
     let mut sp_nz = Scan::splitter(Arc::clone(&float_zoned), 2)
         .with_scheduler(Arc::clone(&sched))
         .with_blueprint(bp_neg_zero);
-    let (nz_splits, _) = drive_splitter(&mut sp_nz, &mut store, None)?;
+    let (nz_splits, _) = drive_splitter(&mut sp_nz, &mut store)?;
     assert_eq!(
         nz_splits.len(),
         2,
@@ -1595,7 +1390,7 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
     let mut sp_neq = Scan::splitter(Arc::clone(&float_zoned), 2)
         .with_scheduler(Arc::clone(&sched))
         .with_blueprint(bp_neq);
-    let (neq_splits, _) = drive_splitter(&mut sp_neq, &mut store, None)?;
+    let (neq_splits, _) = drive_splitter(&mut sp_neq, &mut store)?;
     assert_eq!(
         neq_splits.len(),
         2,
@@ -1609,7 +1404,7 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
     let mut sp_gt = Scan::splitter(float_zoned, 2)
         .with_scheduler(Arc::clone(&sched))
         .with_blueprint(bp_gt);
-    let (gt_splits, _) = drive_splitter(&mut sp_gt, &mut store, None)?;
+    let (gt_splits, _) = drive_splitter(&mut sp_gt, &mut store)?;
     assert!(
         gt_splits.is_empty(),
         "`FloatOrder::Ieee754` `score > 10.0` must prune `[0.0, 0.0]` zone!"

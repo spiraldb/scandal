@@ -47,10 +47,10 @@ use scandal::plan::{
     CompareOperator, FloatOrder, ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
 use scandal::{
-    ByteRead, CanonicalSlots, CoalesceConfig, ColMask, ConjunctEwmaTable, DynamicFilter, EvalCx,
-    FieldId, FieldTable, Frontier, IoCx, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
-    LeafNode, ObjectId, ObjectIdentity, ObjectSpec, OrderBuffer, OrderMode, Plan, Priority,
-    Progress, ReadBuffers, ReadResult, ReadTarget, RowLimit, RowSet, Scan, Scout, Worker,
+    ByteRead, CanonicalSlots, CoalesceConfig, ColMask, ConjunctEwmaTable, EvalCx, FieldId,
+    FieldTable, Frontier, IoCx, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, LeafNode,
+    ObjectId, ObjectIdentity, ObjectSpec, OrderBuffer, OrderMode, Plan, Priority, Progress,
+    ReadBuffers, ReadResult, ReadTarget, RowLimit, RowSet, Scan, Scout, Worker,
 };
 use scandal_bench::{
     ClientMetrics, DatasetGen, DatasetKind, HttpRangeObjectStore, HttpRangeProxyServer,
@@ -175,7 +175,6 @@ fn main() -> BenchResult {
             verify_and_bench_s3_coalescing().await?;
             verify_and_bench_announce_piggyback().await?;
             verify_and_bench_row_ordered_limit_100().await?;
-            verify_and_bench_dynamic_filter_pruning()?;
             verify_and_bench_rung2_http_fault_recovery().await?;
             println!();
         }
@@ -494,36 +493,6 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
         sim_m.bytes_read,
         0,
         emitted_rows
-    );
-    Ok(())
-}
-
-/// 4. `DynamicFilter` generation-bumped runtime pruning across multiple conjuncts.
-fn verify_and_bench_dynamic_filter_pruning() -> BenchResult {
-    let t0 = Instant::now();
-    let df = DynamicFilter::new();
-    let mut ev = scandal::Evidence::new(2);
-
-    // Top-K / hash-join pushes runtime bounds narrowing conjunct 0 (`[1_000..500_000)`) and
-    // conjunct 1 (`[500_000..999_900)`), leaving only `[0..1_000)` and `[999_900..1_000_000)`.
-    let _g1 = df.publish(0, RowSet::from_range(1_000..500_000));
-    let g2 = df.publish(1, RowSet::from_range(500_000..999_900));
-
-    if !ev.needs_dynamic_recheck(g2) || !df.refresh_evidence(&mut ev) {
-        return Err("DynamicFilter failed to advance Evidence generation".into());
-    }
-    let surviving = ev.surviving_rows(0..1_000_000);
-    if surviving.len() != 1_100 || ev.needs_dynamic_recheck(g2) {
-        return Err(format!("DynamicFilter surviving mismatch: len={}", surviving.len()).into());
-    }
-    println!(
-        "{:<36} | {:>9.4} | {:>6} | {:>10} | {:>7} | {:>9}",
-        "dynamic_filter_1m_rows_prune",
-        t0.elapsed().as_secs_f64() * 1000.0,
-        0,
-        0,
-        0,
-        surviving.len()
     );
     Ok(())
 }

@@ -716,6 +716,7 @@ impl Worker {
             {
                 continue;
             }
+            self.ewma.advance_dyn_gen(c_idx, cur_gen);
             let conj = &self.blueprint.conjuncts[c_idx];
             let snap_eval = Blueprint::snapshot_dynamic_expr(&conj.eval);
             let falsify_proof = compile_falsify(&snap_eval, &self.session);
@@ -739,6 +740,43 @@ impl Worker {
                 single_path_null_can_satisfy,
             });
         }
+    }
+
+    pub(super) fn resolve_dynamic_snapshots_on_lease(&mut self, state: &mut LeaseState) -> bool {
+        if !self.has_any_dynamic_conjunct() {
+            return true;
+        }
+        self.refresh_all_dynamic_proofs();
+        for (c_idx, upd_opt) in self.conjunct_dyn_updates.iter().enumerate() {
+            if upd_opt.is_none() {
+                continue;
+            }
+            let Some(cached) = self.conjunct_dyn_proofs.get(c_idx).and_then(Option::as_ref) else {
+                continue;
+            };
+            if let Some(sc) = cached.snap_eval.as_opt::<Literal>()
+                && let Some(b) = sc.as_bool_opt()
+            {
+                match b.value() {
+                    Some(true) => {
+                        if let Some(slot) = state.satisfaction.get_mut(c_idx)
+                            && !slot.is_all()
+                        {
+                            *slot = ConjunctSatisfaction::AllAtGen(cached.dyn_gen);
+                        }
+                    }
+                    Some(false) | None => {
+                        self.ewma.record(c_idx, 0, state.lease.live_rows.len(), 0);
+                        self.ewma
+                            .record_dynamic_selectivity(c_idx, cached.dyn_gen, 0);
+                        state.span_guard.take();
+                        self.output.mark_pruned(state.lease.row_range.clone());
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     pub(super) fn get_or_prepare_index(
@@ -1308,6 +1346,10 @@ impl Worker {
                 self.stats.steals += 1;
                 match stolen {
                     StealableSlot::ReadyCompute { work, .. } => {
+                        let Some(work) = self.try_revalidate_ready_compute(work)? else {
+                            let _ = self.flush_io_if_dirty();
+                            continue;
+                        };
                         return Ok(Step::Compute(work));
                     }
                     StealableSlot::PendingIo { pending, .. } => {
@@ -1345,6 +1387,10 @@ impl Worker {
             // 6. Hand back the highest-priority ready CPU work unit (`UnlockIo` first, else
             //    earliest `EmitBatch`) AFTER lookahead I/O has been staged and flushed!
             if let Some(work) = self.pick_ready_compute() {
+                let Some(work) = self.try_revalidate_ready_compute(work)? else {
+                    let _ = self.flush_io_if_dirty();
+                    continue;
+                };
                 if !work.unlocks_io() {
                     let _ = self.flush_io_if_dirty();
                 }
@@ -1479,7 +1525,7 @@ impl Worker {
                 Ok(None)
             }
             ComputeOutcome::FilterStep {
-                state,
+                mut state,
                 order,
                 next_step,
                 active_rows,
@@ -1489,14 +1535,19 @@ impl Worker {
                 if let Some((meta, matched_rows)) = kv_filter_bitmap {
                     self.maybe_enqueue_filter_bitmap_write(meta, matched_rows);
                 }
-                self.advance_filter_step(state, order, next_step, active_rows, &bufs, false)?;
+                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                    state.lease.live_rows = active_rows;
+                    self.rerun_invalidated_dynamic_filter(state, &bufs)?;
+                } else {
+                    self.advance_filter_step(state, order, next_step, active_rows, &bufs, false)?;
+                }
                 if !self.has_ready_unlock() {
                     self.flush_io_if_dirty();
                 }
                 Ok(None)
             }
             ComputeOutcome::DictValues {
-                state,
+                mut state,
                 order,
                 step,
                 active_rows,
@@ -1521,20 +1572,25 @@ impl Worker {
                         cached.clone(),
                     );
                 }
-                self.apply_cached_dict_values_step(
-                    state,
-                    order,
-                    step,
-                    active_rows,
-                    target_path,
-                    top_col,
-                    ancestor_validities,
-                    codes_plan,
-                    share_id,
-                    cached,
-                    &bufs,
-                    false,
-                )?;
+                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                    state.lease.live_rows = active_rows;
+                    self.rerun_invalidated_dynamic_filter(state, &bufs)?;
+                } else {
+                    self.apply_cached_dict_values_step(
+                        state,
+                        order,
+                        step,
+                        active_rows,
+                        target_path,
+                        top_col,
+                        ancestor_validities,
+                        codes_plan,
+                        share_id,
+                        cached,
+                        &bufs,
+                        false,
+                    )?;
+                }
                 if !self.has_ready_unlock() {
                     self.flush_io_if_dirty();
                 }
@@ -2236,24 +2292,58 @@ impl Worker {
         Ok(progressed)
     }
 
-    fn invalidate_changed_dynamic_conjuncts(&self, state: &mut LeaseState) -> bool {
+    pub(super) fn revalidate_satisfaction(&self, sat: &mut [ConjunctSatisfaction]) -> bool {
         if !self.has_any_dynamic_conjunct() {
             return false;
         }
         let mut invalidated = false;
-        for (c_idx, old_opt) in state.satisfied_dyn_gens.iter_mut().enumerate() {
-            if let Some(old_gen) = *old_opt
-                && !self.blueprint.conjuncts[c_idx].is_advisory_dynamic()
-                && self.conjunct_dyn_gen(c_idx) != old_gen
+        for (c_idx, slot) in sat.iter_mut().enumerate() {
+            if let ConjunctSatisfaction::AllAtGen(g) = *slot
+                && self.conjunct_dyn_gen(c_idx) != g
             {
-                *old_opt = None;
-                if let Some(slot) = state.satisfaction.get_mut(c_idx) {
-                    *slot = ConjunctSatisfaction::None;
-                }
+                *slot = ConjunctSatisfaction::None;
                 invalidated = true;
             }
         }
         invalidated
+    }
+
+    #[inline]
+    fn has_stale_dynamic_satisfaction(&self, sat: &[ConjunctSatisfaction]) -> bool {
+        if !self.has_any_dynamic_conjunct() {
+            return false;
+        }
+        sat.iter().enumerate().any(|(c_idx, slot)| {
+            matches!(*slot, ConjunctSatisfaction::AllAtGen(g) if self.conjunct_dyn_gen(c_idx) != g)
+        })
+    }
+
+    fn try_revalidate_ready_compute(
+        &mut self,
+        work: ComputeWork,
+    ) -> VortexResult<Option<ComputeWork>> {
+        if !work.inner.state.pending_unnest_subpages.is_empty()
+            || !self.has_stale_dynamic_satisfaction(&work.inner.state.satisfaction)
+        {
+            return Ok(Some(work));
+        }
+        let crate::scan::compute::ComputeWorkInner {
+            mut state,
+            bufs,
+            kind,
+            ..
+        } = *work.inner;
+        match kind {
+            ComputeKind::FilterStep { active_rows, .. }
+            | ComputeKind::DictValues { active_rows, .. }
+            | ComputeKind::DictCodes { active_rows, .. } => {
+                state.lease.live_rows = active_rows;
+            }
+            _ => {}
+        }
+        self.revalidate_satisfaction(&mut state.satisfaction);
+        self.rerun_invalidated_dynamic_filter(state, &bufs)?;
+        Ok(None)
     }
 
     fn rerun_invalidated_dynamic_filter(
@@ -2294,7 +2384,14 @@ impl Worker {
                 order,
                 step,
                 active_rows,
-            } => self.advance_filter_step(state, order, step, active_rows, &bufs, false),
+            } => {
+                let mut state = state;
+                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                    state.lease.live_rows = active_rows;
+                    return self.rerun_invalidated_dynamic_filter(state, &bufs);
+                }
+                self.advance_filter_step(state, order, step, active_rows, &bufs, false)
+            }
             LeasePhase::DictValues {
                 order,
                 step,
@@ -2305,19 +2402,26 @@ impl Worker {
                 codes_plan,
                 values_plan,
                 share_id,
-            } => self.queue_dict_values_compute(
-                state,
-                order,
-                step,
-                active_rows,
-                target_path,
-                top_col,
-                ancestor_validities,
-                codes_plan,
-                values_plan,
-                share_id,
-                bufs,
-            ),
+            } => {
+                let mut state = state;
+                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                    state.lease.live_rows = active_rows;
+                    return self.rerun_invalidated_dynamic_filter(state, &bufs);
+                }
+                self.queue_dict_values_compute(
+                    state,
+                    order,
+                    step,
+                    active_rows,
+                    target_path,
+                    top_col,
+                    ancestor_validities,
+                    codes_plan,
+                    values_plan,
+                    share_id,
+                    bufs,
+                )
+            }
             LeasePhase::DictCodes {
                 order,
                 step,
@@ -2330,6 +2434,11 @@ impl Worker {
                 cached,
                 kv_store_meta,
             } => {
+                let mut state = state;
+                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                    state.lease.live_rows = active_rows;
+                    return self.rerun_invalidated_dynamic_filter(state, &bufs);
+                }
                 let est_bytes = bufs.total_bytes();
                 let work = ComputeWork::new(
                     true,
@@ -2355,10 +2464,18 @@ impl Worker {
             LeasePhase::DistinctDictValues {
                 values_plan,
                 key_dtype,
-            } => self.finish_distinct_dict_values_io(state, values_plan, key_dtype, &bufs),
+            } => {
+                let mut state = state;
+                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                    return self.rerun_invalidated_dynamic_filter(state, &bufs);
+                }
+                self.finish_distinct_dict_values_io(state, values_plan, key_dtype, &bufs)
+            }
             LeasePhase::UnnestOffsets { target } => {
                 let mut state = state;
-                if self.invalidate_changed_dynamic_conjuncts(&mut state) {
+                if state.pending_unnest_subpages.is_empty()
+                    && self.revalidate_satisfaction(&mut state.satisfaction)
+                {
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
                 self.finish_unnest_offsets_io(state, target, bufs)
@@ -2370,7 +2487,9 @@ impl Worker {
                 elem_rows,
             } => {
                 let mut state = state;
-                if self.invalidate_changed_dynamic_conjuncts(&mut state) {
+                if state.pending_unnest_subpages.is_empty()
+                    && self.revalidate_satisfaction(&mut state.satisfaction)
+                {
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
                 self.finish_unnest_elem_filter_io(
@@ -2385,14 +2504,16 @@ impl Worker {
             }
             LeasePhase::UnnestProject { target, final_plan } => {
                 let mut state = state;
-                if self.invalidate_changed_dynamic_conjuncts(&mut state) {
+                if state.pending_unnest_subpages.is_empty()
+                    && self.revalidate_satisfaction(&mut state.satisfaction)
+                {
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
                 self.finish_unnest_project_io(state, target, final_plan, &bufs, false, false)
             }
             LeasePhase::Project => {
                 let mut state = state;
-                if self.invalidate_changed_dynamic_conjuncts(&mut state) {
+                if self.revalidate_satisfaction(&mut state.satisfaction) {
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
                 self.finish_project_io(state, &bufs, false, false)

@@ -26,7 +26,7 @@ pub struct ResolvedDeleteSource {
 }
 
 impl ResolvedDeleteSource {
-    /// Wraps a resolved `deleted` `RowSet` so `Scan` workers consume `initial_mask()` in 0 I/O.
+    /// Wraps a resolved `deleted` `RowSet` so `Scan` workers consume `preloaded()` in 0 I/O.
     #[must_use]
     pub const fn new(deleted: RowSet) -> Self {
         Self { deleted }
@@ -40,8 +40,8 @@ impl ResolvedDeleteSource {
 }
 
 impl DeleteSource for ResolvedDeleteSource {
-    fn initial_mask(&self) -> Option<&RowSet> {
-        Some(&self.deleted)
+    fn preloaded(&self) -> PreloadedDeletes<'_> {
+        PreloadedDeletes::Excluded(&self.deleted)
     }
 
     fn fetch_deleted(
@@ -69,10 +69,6 @@ impl ResolvedKeepDeleteSource {
 }
 
 impl DeleteSource for ResolvedKeepDeleteSource {
-    fn initial_keep(&self) -> Option<&RowSet> {
-        Some(&self.keep)
-    }
-
     fn preloaded(&self) -> PreloadedDeletes<'_> {
         PreloadedDeletes::Included(&self.keep)
     }

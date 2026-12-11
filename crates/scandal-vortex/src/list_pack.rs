@@ -1011,18 +1011,19 @@ fn execute_subplan_with_bufs<'a>(
             }
             Plan::Deleted { data, deletes } => {
                 let mut live = clipped;
-                if let Some(keep) = deletes.initial_keep() {
-                    live = live.intersect(keep);
-                }
-                if let Some(del) = deletes.initial_mask() {
-                    live = live.difference(del);
-                }
-                if !live.is_empty()
-                    && deletes.initial_mask().is_none()
-                    && deletes.initial_keep().is_none()
-                {
-                    let fetched = deletes.fetch_deleted(&live, io).await?;
-                    live = live.difference(&fetched);
+                match deletes.preloaded() {
+                    scandal::plan::PreloadedDeletes::Included(keep) => {
+                        live = live.intersect(keep);
+                    }
+                    scandal::plan::PreloadedDeletes::Excluded(del) => {
+                        live = live.difference(del);
+                    }
+                    scandal::plan::PreloadedDeletes::Lazy => {
+                        if !live.is_empty() {
+                            let fetched = deletes.fetch_deleted(&live, io).await?;
+                            live = live.difference(&fetched);
+                        }
+                    }
                 }
                 if live.is_empty() {
                     return Canonical::try_empty(&projected_dt).map(IntoArray::into_array);

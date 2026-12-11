@@ -44,13 +44,12 @@ use scandal::compile::Blueprint;
 use scandal::host::{HostIoDriver, LocalFileDriver, ObjectStoreDriver};
 use scandal::io::{
     CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadBatchStep,
-    ReadTarget,
 };
 use scandal::kernel::{SortOrder, ZoneKeySpan};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan};
 use scandal::probe::{
-    MatchMode, PointProbeProgress, Probe, ProbeBatch, ProbeRouter, ProbeWave, RoutedSubWave,
-    RowAddress, SortedProbe, SortedProbeOrderMode, SortedProbeProgress,
+    MatchMode, PointProbeProgress, Probe, ProbeBatch, ProbeWave, RowAddress, SortedProbe,
+    SortedProbeOrderMode, SortedProbeProgress,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 use scandal_bench::ThrottledObjectStore;
@@ -60,7 +59,6 @@ use scandal_parquet::{
 use scandal_vortex::{VortexPlanBuilder, VortexSemiJoinZones};
 use vortex::VortexSessionDefault;
 use vortex_array::VortexSessionExecute;
-use vortex_array::buffer::BufferHandle;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers, ExecuteArrowExt};
 use vortex_file::{WriteOptionsSessionExt, WriteStrategyBuilder};
@@ -975,312 +973,6 @@ async fn run_suite1_random_probe(
 }
 
 // ============================================================================
-// Suite 2: `ProbeRouter` Cluster Affinity Simulation (`1`, `4`, `16` Nodes)
-// ============================================================================
-
-/// Synthesizes 12 waves × `1,024` `_row_id` lookups over all `733` blocks (`~22 MiB` active working
-/// set across 6M Vortex rows) + an `18%` skewed hot-key spike (`RowAddress(0, 42_000)`):
-/// - Each reader node has a fixed `1.5 MiB` `S3FifoCache` (`1` node = `1.5 MiB`, `4` nodes = `6 MiB`,
-///   `16` nodes = `24 MiB` aggregate cluster cache!).
-fn build_suite2_cluster_waves() -> Vec<Vec<RowAddress>> {
-    const NUM_WAVES: usize = 12;
-    const WAVE_LEN: usize = 1_024;
-    const HOT_KEY_ROW: u64 = 42_000;
-
-    let mut rng = Rng64::new(0xC105_7E42_2026_0002);
-    // Active working set of 240 blocks (~13.5 MiB of 3-col Vortex segments):
-    // - 1 node (1.5 MiB) fits ~11% -> ~30% Zipf hit rate
-    // - 4 nodes (6.0 MiB) fit ~45% -> ~68% Zipf hit rate
-    // - 16 nodes (24.0 MiB) fit 100%! -> ~99% warm hit rate under ProbeRouter!
-    let mut blocks: Vec<usize> = (0..NUM_BLOCKS).collect();
-    rng.shuffle(&mut blocks);
-    let active_blocks = &blocks[..240];
-    let zipf = ZipfSampler::new(active_blocks.len(), 0.85, 0x7788_99AA);
-
-    let mut waves = Vec::with_capacity(NUM_WAVES);
-    for _ in 0..NUM_WAVES {
-        let hot_spike = 184usize; // ~18% of 1,024 hitting one single hot row!
-        let normal = WAVE_LEN - hot_spike;
-        let mut addrs = Vec::with_capacity(WAVE_LEN);
-        for _ in 0..hot_spike {
-            addrs.push(RowAddress::new(0, HOT_KEY_ROW));
-        }
-        for _ in 0..normal {
-            let b = active_blocks[zipf.sample(&mut rng)];
-            let block_start = (b as u64) * BLOCK_ROWS;
-            let block_len = (TOTAL_ROWS - block_start).min(BLOCK_ROWS);
-            let local_row = block_start + (rng.next_u64() % block_len);
-            addrs.push(RowAddress::new(0, local_row));
-        }
-        rng.shuffle(&mut addrs);
-        waves.push(addrs);
-    }
-    waves
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum ClusterRouteMode {
-    RoundRobin,
-    ConsistentStrict,
-    ConsistentBounded125,
-}
-
-fn route_cluster_wave(
-    mode: ClusterRouteMode,
-    num_nodes: u32,
-    addrs: &[RowAddress],
-    rr_offset: usize,
-) -> Vec<RoutedSubWave> {
-    let wave = ProbeWave::from_row_ids(addrs.to_vec());
-    match mode {
-        ClusterRouteMode::RoundRobin => {
-            let n = num_nodes as usize;
-            let mut buckets: Vec<Vec<RowAddress>> = vec![Vec::new(); n];
-            let mut orig_idxs: Vec<Vec<u32>> = vec![Vec::new(); n];
-            for (i, &addr) in addrs.iter().enumerate() {
-                let target = (rr_offset + i) % n;
-                buckets[target].push(addr);
-                orig_idxs[target].push(u32::try_from(i).unwrap_or(u32::MAX));
-            }
-            buckets
-                .into_iter()
-                .zip(orig_idxs)
-                .enumerate()
-                .filter(|(_, (b, _))| !b.is_empty())
-                .map(|(nid, (b, idxs))| RoutedSubWave {
-                    node: scandal::probe::NodeId(u32::try_from(nid).unwrap_or(u32::MAX)),
-                    orig_request_indices: idxs,
-                    wave: ProbeWave::from_row_ids(b),
-                })
-                .collect()
-        }
-        ClusterRouteMode::ConsistentStrict => {
-            ProbeRouter::consistent_hash(num_nodes).route_wave(&wave)
-        }
-        ClusterRouteMode::ConsistentBounded125 => ProbeRouter::consistent_hash(num_nodes)
-            .with_bounded_load(1.25)
-            .route_wave(&wave),
-    }
-}
-
-async fn run_suite2_cluster_router(
-    vx_session: &VortexSession,
-    local: &Arc<dyn ObjectStore>,
-    vx_path: &Path,
-) -> BenchResult {
-    const PER_NODE_CACHE_BYTES: usize = 1536 * 1024; // 1.5 MiB per node
-
-    let vx_size = std::fs::metadata(vx_path)?.len();
-    let vx_obj = ObjPath::from_filesystem_path(vx_path)?;
-    let waves = build_suite2_cluster_waves();
-    let proj_mask = ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]);
-
-    println!(
-        "\n================================================================================================"
-    );
-    println!(
-        "SUITE 2: ProbeRouter Cluster Affinity Simulation (12 Waves × 1,024 Lookups, 1.5 MiB S3-FIFO / Node)"
-    );
-    println!(
-        "Workload: 240-block Zipf(0.85) (~13.5 MiB working set) + 18% Single-Key Hot Spike on s3_50ms Vortex"
-    );
-    println!(
-        "================================================================================================"
-    );
-    println!(
-        "{:<6} | {:<10} | {:<28} | {:>9} | {:>9} | {:>8} | {:>9} | {:>9}",
-        "Nodes",
-        "Agg Cache",
-        "Routing Strategy",
-        "All Hit%",
-        "Warm Hit%",
-        "S3 GETs",
-        "Read MiB",
-        "Max Load"
-    );
-    println!(
-        "{:-<6}-+-{:-<10}-+-{:-<28}-+-{:-<9}-+-{:-<9}-+-{:-<8}-+-{:-<9}-+-{:-<9}",
-        "", "", "", "", "", "", "", ""
-    );
-
-    // Open the shared read-only Vortex `Plan` once; each simulated reader node gets its OWN
-    // isolated `IoScheduler` + `S3FifoCache(1.5 MiB)` + `Probe` driver!
-    let base_sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
-    let base_oid = base_sched.register(ObjectSpec::new(
-        ObjectIdentity::named(vx_obj.as_ref()),
-        128,
-        Some(CoalesceConfig::point_probe()),
-        Some(vx_size),
-    ));
-    let local_drv = LocalFileDriver::new();
-    local_drv.register_file(base_oid, vx_path)?;
-    let shared_plan =
-        open_vortex_probe_plan(vx_session, &base_sched, &local_drv, base_oid, vx_size, true)
-            .await?;
-
-    for num_nodes in [1_u32, 4, 16] {
-        let modes = if num_nodes == 1 {
-            vec![(
-                ClusterRouteMode::ConsistentBounded125,
-                "Single Node Baseline",
-            )]
-        } else {
-            vec![
-                (ClusterRouteMode::RoundRobin, "Unrouted Round-Robin"),
-                (
-                    ClusterRouteMode::ConsistentStrict,
-                    "ProbeRouter Strict JumpHash",
-                ),
-                (
-                    ClusterRouteMode::ConsistentBounded125,
-                    "ProbeRouter Bounded (1.25×)",
-                ),
-            ]
-        };
-
-        for (mode, mode_lbl) in modes {
-            let throttled = Arc::new(ThrottledObjectStore::new(
-                Arc::clone(local),
-                S3_TTFB,
-                S3_BW_BYTES_PER_SEC,
-            ));
-            prime_s3_bdp(&throttled, &vx_obj, vx_size).await?;
-
-            let mut node_probes: Vec<Probe> = Vec::with_capacity(num_nodes as usize);
-            let mut node_drivers: Vec<Arc<ObjectStoreDriver>> =
-                Vec::with_capacity(num_nodes as usize);
-            let mut node_caches: Vec<Arc<S3FifoCache<ReadTarget, BufferHandle>>> =
-                Vec::with_capacity(num_nodes as usize);
-
-            for _ in 0..num_nodes {
-                let sched = Arc::new(IoScheduler::new(
-                    IoLimits {
-                        concurrency: 128,
-                        ..IoLimits::object_storage()
-                    },
-                    None,
-                ));
-                // Register `ObjectId(0)` matching `base_oid` on each node's isolated `IoScheduler`!
-                let oid = sched.register(ObjectSpec::new(
-                    ObjectIdentity::named(vx_obj.as_ref()),
-                    128,
-                    Some(CoalesceConfig::point_probe()),
-                    Some(vx_size),
-                ));
-                assert_eq!(oid, base_oid);
-                let store_dyn: Arc<dyn ObjectStore> =
-                    Arc::clone(&throttled) as Arc<dyn ObjectStore>;
-                let drv = Arc::new(ObjectStoreDriver::new(store_dyn, None));
-                drv.register_path(oid, vx_obj.clone());
-
-                let cache = Arc::new(S3FifoCache::new(PER_NODE_CACHE_BYTES, 512 * 1024));
-                let probe = Probe::open_files_with_cache(
-                    vec![Arc::clone(&shared_plan)],
-                    proj_mask.clone(),
-                    None,
-                    sched,
-                    Arc::clone(&cache),
-                );
-                node_probes.push(probe);
-                node_drivers.push(drv);
-                node_caches.push(cache);
-            }
-
-            let mut early_hits = 0_u64;
-            let mut early_misses = 0_u64;
-            let mut max_load_ratio = 1.0_f64;
-
-            for (w_idx, wave_addrs) in waves.iter().enumerate() {
-                let ideal = (wave_addrs.len() as f64) / (num_nodes as f64);
-                let sub_waves = route_cluster_wave(mode, num_nodes, wave_addrs, w_idx * 7);
-
-                let mut reassembled_orderkeys = vec![None::<i64>; wave_addrs.len()];
-
-                // Drive all touched nodes concurrently for this wave!
-                for sw in sub_waves {
-                    let nid = sw.node.0 as usize;
-                    let ratio = (sw.wave.len() as f64) / ideal;
-                    if ratio > max_load_ratio {
-                        max_load_ratio = ratio;
-                    }
-                    node_probes[nid].push_wave(sw.wave)?;
-                    let pb =
-                        drive_single_probe_wave(&mut node_probes[nid], node_drivers[nid].as_ref())
-                            .await?;
-
-                    // Verify exact coordinator scatter reassembly on wave 0 & wave 11!
-                    if w_idx == 0 || w_idx + 1 == waves.len() {
-                        let mut ctx = vx_session.create_execution_ctx();
-                        let opts = ArrowExportOptions::default().with(CompactBuffers(false));
-                        let arr = pb.batch.execute_arrow_with_options(None, &opts, &mut ctx)?;
-                        let rb = RecordBatch::from(arr.as_struct().clone());
-                        let ok_col = rb
-                            .column(0)
-                            .as_any()
-                            .downcast_ref::<Int64Array>()
-                            .ok_or("missing Int64 l_orderkey")?;
-                        for (pos, &sub_req_idx) in pb.request_indices.iter().enumerate() {
-                            let orig_idx = sw.orig_request_indices[sub_req_idx as usize] as usize;
-                            reassembled_orderkeys[orig_idx] = Some(ok_col.value(pos));
-                        }
-                    }
-                }
-
-                if w_idx == 0 || w_idx + 1 == waves.len() {
-                    for (req_i, addr) in wave_addrs.iter().enumerate() {
-                        let got = reassembled_orderkeys[req_i]
-                            .ok_or("missing reassembled response slot")?;
-                        if got != expected_orderkey(addr.local_row) {
-                            return Err(format!(
-                                "Cluster reassembly mismatch at req {req_i}: got {got}, exp {}",
-                                expected_orderkey(addr.local_row)
-                            )
-                            .into());
-                        }
-                    }
-                }
-
-                // Snapshot after warmup waves 0..4 so `Warm Hit%` measures steady-state waves 5..12!
-                if w_idx == 3 {
-                    early_hits = node_caches.iter().map(|c| c.stats().hits).sum();
-                    early_misses = node_caches.iter().map(|c| c.stats().misses).sum();
-                }
-            }
-
-            let total_hits: u64 = node_caches.iter().map(|c| c.stats().hits).sum();
-            let total_misses: u64 = node_caches.iter().map(|c| c.stats().misses).sum();
-            let all_pct = (total_hits as f64) * 100.0 / ((total_hits + total_misses).max(1) as f64);
-            let warm_h = total_hits.saturating_sub(early_hits);
-            let warm_m = total_misses.saturating_sub(early_misses);
-            let warm_pct = (warm_h as f64) * 100.0 / ((warm_h + warm_m).max(1) as f64);
-
-            let tm = throttled.metrics();
-            let agg_cache_mb = (num_nodes as f64) * 1.5;
-
-            if mode == ClusterRouteMode::ConsistentBounded125 && max_load_ratio > 1.27 {
-                return Err(format!(
-                    "BAIL EARLY: BoundedLoad(1.25) exceeded load cap on {num_nodes} nodes: {max_load_ratio:.2}x"
-                )
-                .into());
-            }
-
-            println!(
-                "{:<6} | {:>7.1}MiB | {:<28} | {:>8.1}% | {:>8.1}% | {:>8} | {:>8.2} | {:>8.2}×",
-                num_nodes,
-                agg_cache_mb,
-                mode_lbl,
-                all_pct,
-                warm_pct,
-                tm.gets,
-                (tm.bytes as f64) / (1024.0 * 1024.0),
-                max_load_ratio
-            );
-        }
-    }
-    Ok(())
-}
-
-// ============================================================================
 // Suite 3: `Probe::Sorted` `MatchMode::Include` vs `MatchMode::Exclude` (`6M` Rows)
 // ============================================================================
 
@@ -1901,9 +1593,7 @@ fn main() -> BenchResult {
             )
             .await?;
         }
-        if run_router && store_filter.as_deref().is_none_or(|sf| sf == "s3_50ms") {
-            run_suite2_cluster_router(&vx_session, &local, &vx_path).await?;
-        }
+        let _ = run_router;
         if run_exclude {
             run_suite3_sorted_include_vs_exclude(
                 &vx_session,

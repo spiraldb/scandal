@@ -38,7 +38,7 @@ use datafusion::prelude::SessionConfig;
 use futures::future::BoxFuture;
 use object_store::local::LocalFileSystem;
 use parquet::file::reader::FileReader;
-use scandal::budget::{CacheKey, CacheTier, PinnedKind, S3FifoCache, SegmentBudget, SegmentCache};
+use scandal::budget::{CacheTier, PinnedKind, S3FifoCache, SegmentBudget};
 use scandal::compile::Blueprint;
 use scandal::host::{HostIoDriver, SharedIoPump, SyncPullScanner};
 use scandal::io::{
@@ -754,7 +754,7 @@ fn run_contention_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
     );
 
     type ContentionCase = (&'static str, fn(usize) -> (f64, f64));
-    let cases: [ContentionCase; 8] = [
+    let cases: [ContentionCase; 7] = [
         ("io_scheduler_roundtrip", |t| {
             let budget = SegmentBudget::new(256 * 1024 * 1024);
             let sched = Arc::new(IoScheduler::new(IoLimits::default(), Some(budget)));
@@ -871,25 +871,6 @@ fn run_contention_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
                     state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
                     let k = (state >> 16) & 4095;
                     black_box(cache.get(&k));
-                    ops += 1;
-                }
-                ops
-            })
-        }),
-        ("segment_cache_get", |t| {
-            let cache = SegmentCache::new(16 * 1024 * 1024);
-            let parent = BufferHandle::new_host(vortex::buffer::ByteBuffer::from(vec![0u8; 4096]));
-            for k in 0..256_u64 {
-                let key = CacheKey::segment(1, k * 4096, 4096);
-                let _ = cache.insert_from_parent(key, parent.clone(), 0);
-            }
-            bench_threads(t, |tid, stop| {
-                let mut ops = 0_u64;
-                let mut k = (tid as u64) & 255;
-                while !stop.load(Ordering::Relaxed) {
-                    let key = CacheKey::segment(1, k * 4096, 4096);
-                    black_box(cache.get(&key));
-                    k = (k + 1) & 255;
                     ops += 1;
                 }
                 ops

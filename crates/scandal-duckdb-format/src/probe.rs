@@ -223,10 +223,6 @@ impl DuckDbProbeDeleteSource {
 }
 
 impl DeleteSource for DuckDbProbeDeleteSource {
-    fn initial_mask(&self) -> Option<&RowSet> {
-        None
-    }
-
     fn fetch_deleted(
         &self,
         surviving: &RowSet,

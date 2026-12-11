@@ -233,7 +233,9 @@ impl RuntimeIoRouter {
                                             tier,
                                         );
                                     }
-                                    if let Some(kv) = &kv_opt {
+                                    if let Some(kv) = &kv_opt
+                                        && !(cache.is_some() && kv.is_in_memory())
+                                    {
                                         maybe_enqueue_kv_block(
                                             kv,
                                             &pr.identity,
