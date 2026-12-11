@@ -589,4 +589,5 @@ fn float_zone_with_zero_min_does_not_answer_min() -> VortexResult<()> {
     Ok(())
 }
 
+mod bounds;
 mod differential;
