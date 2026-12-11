@@ -275,13 +275,10 @@ fn has_bloom_index_for_col(scandal: &ScandalExec, col: FieldId) -> bool {
                 return false;
             };
             cached_files.iter().any(|item| {
-                let CachedFileMetadata::Parquet {
-                    metadata,
-                    schema_map,
-                } = item
-                else {
+                let CachedFileMetadata::Parquet(file) = item else {
                     return false;
                 };
+                let (metadata, schema_map) = (file.metadata(), file.schema_map());
                 let Some(leaf_r) = schema_map.leaf_range(col) else {
                     return false;
                 };
@@ -1372,10 +1369,9 @@ impl LazyParquetMetaCache {
         cached_item: Option<&CachedFileMetadata>,
     ) -> Self {
         let preloaded = match cached_item {
-            Some(CachedFileMetadata::Parquet {
-                metadata,
-                schema_map,
-            }) => Some((Arc::clone(metadata), schema_map.clone())),
+            Some(CachedFileMetadata::Parquet(file)) => {
+                Some((Arc::clone(file.metadata()), file.schema_map().clone()))
+            }
             _ => None,
         };
         Self {
@@ -1473,7 +1469,8 @@ pub(crate) fn wrap_parquet_plan_with_sbbf_index(
     let plan_total_rows = plan.row_count();
     // Guard against misaligned RowGroup indices when static pruning dropped leading RowGroups
     // before wrapping (same invariant as `wrap_vortex_plan_with_bloom_index`).
-    if let Some(CachedFileMetadata::Parquet { metadata, .. }) = cached_item {
+    if let Some(CachedFileMetadata::Parquet(file)) = cached_item {
+        let metadata = file.metadata();
         let file_total_rows: u64 = (0..metadata.num_row_groups())
             .map(|rg| u64::try_from(metadata.row_group(rg).num_rows()).unwrap_or(0))
             .sum();

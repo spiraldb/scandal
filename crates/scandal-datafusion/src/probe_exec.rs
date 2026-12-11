@@ -390,11 +390,9 @@ impl ScandalSortedProbeExec {
             match self.probe_source.format() {
                 ScandalFormat::Parquet => {
                     let len = file_len.unwrap_or(0);
-                    if let Some(CachedFileMetadata::Parquet {
-                        metadata,
-                        schema_map,
-                    }) = cached_item
-                    {
+                    if let Some(CachedFileMetadata::Parquet(file)) = cached_item {
+                        let (metadata, schema_map) =
+                            (Arc::clone(file.metadata()), file.schema_map().clone());
                         let num_rgs = metadata.num_row_groups();
                         if num_rgs == 0 {
                             continue;

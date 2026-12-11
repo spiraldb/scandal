@@ -836,10 +836,8 @@ pub(super) fn extract_file_int_bounds(
 
         for cached in cached_files {
             match cached {
-                CachedFileMetadata::Parquet {
-                    metadata,
-                    schema_map,
-                } => {
+                CachedFileMetadata::Parquet(file) => {
+                    let (metadata, schema_map) = (file.metadata(), file.schema_map());
                     let Some(leaf_r) = schema_map.leaf_range(FieldId(col_idx)) else {
                         all_valid = false;
                         break;

@@ -922,7 +922,7 @@ pub(super) async fn expand_single_lazy_file(
                 let mut builder = ParquetPlanBuilder::new(session.clone(), object_id)
                     .with_object_identity(object_identity)
                     .with_projected_cols(open_cols.clone())
-                    .with_dict_pushdown_cols(eligible_dict_pushdown_cols_with_extra(
+                    .with_dict_pushdown_cols(scandal_parquet::format::dict_pushdown_cols(
                         &blueprint.conjuncts,
                         extra_dict_cols,
                     ));

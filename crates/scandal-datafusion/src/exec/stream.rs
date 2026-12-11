@@ -21,12 +21,9 @@ use datafusion::physical_plan::metrics::BaselineMetrics;
 use futures::Stream;
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
-use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
+use scandal::compile::CompiledConjunct;
 use scandal::io::{ObjectId, ObjectIdentity};
 use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, Plan, ScanQuery};
-use scandal_parquet::{
-    ParquetBloomStore, ParquetPlanBuilder, ParquetSchemaMap, ParquetStatsExtractor,
-};
 use scandal_vortex::{
     VortexFileZoneSource, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
     VortexSharedState, VortexZonePruner,
@@ -123,126 +120,6 @@ impl Drop for ScandalDfPartitionStream {
         }
         self.ticket.release(!self.done);
     }
-}
-
-pub(super) fn count_parquet_rg_zones(
-    metadata: &parquet::file::metadata::ParquetMetaData,
-    rg_indices: &[usize],
-) -> u64 {
-    let mut total = 0_u64;
-    let pi = metadata.page_index();
-    let num_cols = metadata.file_metadata().schema_descr().num_columns();
-    for &rg_idx in rg_indices {
-        if rg_idx >= metadata.num_row_groups() {
-            continue;
-        }
-        let mut rg_zones = 1_u64;
-        if let Some(page_idx) = pi {
-            for c in 0..num_cols {
-                if let Some(oi) = page_idx.offset_index(rg_idx, c) {
-                    let plen = u64::try_from(oi.page_locations().len()).unwrap_or(0);
-                    if plen > rg_zones {
-                        rg_zones = plen;
-                        break;
-                    }
-                }
-            }
-        }
-        total = total.saturating_add(rg_zones);
-    }
-    total
-}
-
-#[expect(clippy::too_many_arguments)]
-pub(super) async fn build_parquet_from_cached(
-    builder: ParquetPlanBuilder,
-    object_id: ObjectId,
-    file_len: u64,
-    metadata: Arc<parquet::file::metadata::ParquetMetaData>,
-    schema_map: ParquetSchemaMap,
-    static_conjuncts: &[CompiledConjunct],
-    open_conjuncts: &[CompiledConjunct],
-    has_open_dyn: bool,
-    for_zone_agg: bool,
-    session: &VortexSession,
-    io: &mut IoCx<'_>,
-) -> VortexResult<(Arc<Plan>, u64)> {
-    let static_rgs = if has_open_dyn {
-        Some(ParquetStatsExtractor::prune_row_groups(
-            &metadata,
-            &schema_map,
-            static_conjuncts,
-            session,
-        )?)
-    } else {
-        None
-    };
-
-    let tier1_rgs =
-        ParquetStatsExtractor::prune_row_groups(&metadata, &schema_map, open_conjuncts, session)?;
-    if tier1_rgs.is_empty() {
-        let dyn_pruned = static_rgs
-            .as_ref()
-            .map_or(0, |st| count_parquet_rg_zones(&metadata, st));
-        let plan = builder
-            .with_file_len(file_len)
-            .with_surviving_row_groups(Vec::new())
-            .build_with_schema_map(metadata, schema_map)?;
-        return Ok((plan, dyn_pruned));
-    }
-    let bloom_store = ParquetBloomStore::new(object_id, Arc::clone(&metadata));
-    let surviving_rgs = bloom_store
-        .prune_row_groups(&tier1_rgs, open_conjuncts, &schema_map, io)
-        .await?;
-    let mut dyn_pruned = if let Some(ref st_rgs) = static_rgs {
-        let surv_set: FxHashSet<usize> = surviving_rgs.iter().copied().collect();
-        let dropped: Vec<usize> = st_rgs
-            .iter()
-            .copied()
-            .filter(|rg| !surv_set.contains(rg))
-            .collect();
-        count_parquet_rg_zones(&metadata, &dropped)
-    } else {
-        0
-    };
-    let surviving_rg_rows: u64 = surviving_rgs
-        .iter()
-        .map(|&rg| u64::try_from(metadata.row_group(rg).num_rows()).unwrap_or(0))
-        .sum();
-
-    let plan = if for_zone_agg && metadata.num_row_groups() > 1 {
-        let rg_meta = Arc::new(
-            parquet::file::metadata::ParquetMetaDataBuilder::new(metadata.file_metadata().clone())
-                .set_row_groups(metadata.row_groups().to_vec())
-                .build(),
-        );
-        let mut rg_schema_map = schema_map;
-        rg_schema_map.refresh_metadata(&rg_meta)?;
-        builder
-            .with_file_len(file_len)
-            .with_surviving_row_groups(surviving_rgs)
-            .build_with_schema_map(rg_meta, rg_schema_map)?
-    } else if for_zone_agg {
-        builder
-            .with_file_len(file_len)
-            .with_surviving_row_groups(surviving_rgs)
-            .build_with_schema_map(metadata, schema_map)?
-    } else {
-        builder
-            .with_file_len(file_len)
-            .with_surviving_row_groups(surviving_rgs)
-            .with_conjuncts(open_conjuncts.to_vec())
-            .build_pruned_with_schema_map(metadata, schema_map, io)
-            .await?
-    };
-
-    if has_open_dyn && static_conjuncts.is_empty() && surviving_rg_rows > plan.row_count() {
-        let page_pruned_rows = surviving_rg_rows - plan.row_count();
-        let extra = (page_pruned_rows / 65_536).max(1);
-        dyn_pruned = dyn_pruned.saturating_add(extra);
-    }
-
-    Ok((plan, dyn_pruned))
 }
 
 pub(super) fn split_along_natural_chunks(
@@ -944,23 +821,4 @@ pub(super) fn build_plan_properties_with_ordering(
         EmissionType::Incremental,
         Boundedness::Bounded,
     )
-}
-
-pub(super) fn eligible_dict_pushdown_cols_with_extra(
-    conjuncts: &[CompiledConjunct],
-    extra_cols: &[FieldId],
-) -> ColMask {
-    let mut cols: Vec<FieldId> = conjuncts
-        .iter()
-        .filter_map(|c| match c.dict_pushdown() {
-            DictPushdownEligibility::Eligible(col) => Some(col),
-            DictPushdownEligibility::Ineligible(_) => None,
-        })
-        .collect();
-    for &c in extra_cols {
-        if !cols.contains(&c) {
-            cols.push(c);
-        }
-    }
-    ColMask::from_indices(cols)
 }

@@ -7,6 +7,7 @@
 pub mod bloom;
 mod builder;
 pub mod chunk;
+pub mod format;
 pub mod metadata;
 pub mod pages;
 pub mod shredded_pack;
@@ -20,6 +21,7 @@ pub use chunk::{
     ParquetColumnChunk, ParquetDictCodesLeaf, ParquetDictValuesLeaf, ParquetRowGroupFieldTable,
     SharedRowGroupDictCache, is_all_dictionary_encoded,
 };
+pub use format::{ParquetFileMetadata, ParquetFormat};
 pub use metadata::{
     ParquetLazyFileNode, ParquetMetadataLoader, ParquetRangeSlicer, ParquetSchemaMap,
 };
