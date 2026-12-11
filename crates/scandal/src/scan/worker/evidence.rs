@@ -2059,7 +2059,7 @@ impl Worker {
                         self.output.mark_pruned(global_range);
                     }
                 } else {
-                    let shifted = shift_rows_left(&local_rows, offset);
+                    let shifted = local_rows.shifted_back(offset);
                     let sub_sat: SatisfactionVec = satisfaction
                         .iter()
                         .map(|s| s.slice_to_window(offset, end, &shifted))
@@ -2182,7 +2182,7 @@ impl Worker {
                         self.output.mark_pruned(global_range);
                     }
                 } else {
-                    let shifted = shift_rows_left(&local_rows, offset);
+                    let shifted = local_rows.shifted_back(offset);
                     let sub_sat: SatisfactionVec = satisfaction
                         .iter()
                         .map(|s| s.slice_to_window(offset, end, &shifted))

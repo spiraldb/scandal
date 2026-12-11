@@ -85,11 +85,18 @@ pub trait FileMetadata: Send + Sync + fmt::Debug + 'static {
     /// The file's rows, a struct.
     fn dtype(&self) -> &DType;
 
-    /// Number of rows in the file.
+    /// The rows the file's plans address, before any deletes: the row space that row addresses,
+    /// [`FileScanRequest::deletes`] and an unpruned plan's [`crate::plan::Plan::row_count`] all
+    /// count in.
+    ///
+    /// A file that deletes some of its own rows (a DuckDB table's deleted tuples, say) counts
+    /// them here too. Its live rows are what [`Self::summarize`] answers for a `count` request,
+    /// and only when it knows them exactly; an engine that finds the two differ, or gets no
+    /// answer, must treat the file as possibly holding deleted rows.
     fn row_count(&self) -> u64;
 
-    /// Answers a whole-file aggregate (`min`, `max`, `null_count`, `count`, ...) from metadata, or
-    /// `None` when the metadata cannot answer it exactly.
+    /// Answers a whole-file aggregate (`min`, `max`, `null_count`, `count`, ...) over the file's
+    /// live rows from metadata, or `None` when the metadata cannot answer it exactly.
     fn summarize(&self, request: &AggRequest) -> Option<Scalar>;
 
     /// Whether the file keeps a membership index (such as a bloom filter) on top-level column

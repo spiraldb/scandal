@@ -22,7 +22,7 @@ use scandal::plan::{AggRequest, EvidenceSource, IoCx};
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::catalog::DuckDbTableMeta;
 use crate::deser::MetadataBlockStore;
@@ -240,6 +240,11 @@ impl FileMetadata for DuckDbFileMetadata {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<FilePlan>> {
         async move {
+            // A table's row groups are not placed in table rows when planned, so deletes from
+            // outside the file cannot be sliced; its own deleted tuples are applied as usual.
+            if request.deletes.is_some() {
+                vortex_bail!("DuckDB tables cannot apply deletes from outside the file");
+            }
             let builder = DuckDbPlanBuilder::new(
                 object,
                 Arc::clone(&self.table),

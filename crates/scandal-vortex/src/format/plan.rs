@@ -70,7 +70,9 @@ impl VortexFileMetadata {
         let base_cx = self.lower_cx(object, params, skip_zone_evidence, true, io);
 
         if pruned.windows.len() == 1 && pruned.windows[0] == (0..full_rows) {
-            let data = BUILTIN_LOWERERS.lower(root, &base_cx)?;
+            let data = BUILTIN_LOWERERS
+                .lower(root, &base_cx)?
+                .with_file_deletes(params.deletes, 0);
             if params.one_zone_per_morsel && params.static_conjuncts.is_empty() {
                 let evidence = VortexFileZoneSource::new(
                     full_rows,
@@ -110,7 +112,13 @@ impl VortexFileMetadata {
         let rows = window_rows(&morsels);
         let children = morsels
             .into_iter()
-            .map(|win| base_cx.with_row_window(Some(win)).lower(root))
+            .map(|win| {
+                let first_row = win.start;
+                Ok(base_cx
+                    .with_row_window(Some(win))
+                    .lower(root)?
+                    .with_file_deletes(params.deletes, first_row))
+            })
             .collect::<VortexResult<Vec<_>>>()?;
         Ok((self.concat(children, rows), dyn_pruned))
     }
@@ -196,7 +204,10 @@ impl VortexFileMetadata {
             if rows == 0 {
                 continue;
             }
-            let data = base_cx.with_row_window(Some(win)).lower(root)?;
+            let data = base_cx
+                .with_row_window(Some(win))
+                .lower(root)?
+                .with_file_deletes(params.deletes, pos);
             if decoded.is_empty() {
                 children.push(data);
                 continue;

@@ -22,7 +22,7 @@ use scandal::format::{
     FileFormat, FileMetadata, FilePlan, FileScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain,
 };
 use scandal::io::ObjectId;
-use scandal::plan::{AggRequest, FieldId, IoCx, ScanQuery};
+use scandal::plan::{AggRequest, DeleteSource, FieldId, IoCx, ScanQuery};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -216,6 +216,8 @@ pub struct VortexScanParams<'a> {
     /// Workers that will scan the plan concurrently; sizes [`VortexFileMetadata::plan_scan`]'s
     /// shared state, and is ignored when planning dynamic zones.
     pub expected_workers: usize,
+    /// Rows deleted from the file, in file row ordinals, applied to each planned window.
+    pub deletes: Option<&'a Arc<dyn DeleteSource>>,
 }
 
 impl<'a> VortexScanParams<'a> {
@@ -246,6 +248,7 @@ impl<'a> VortexScanParams<'a> {
             prefer_natural_chunks: hints.target_morsel_rows.is_none() && !one_zone_per_morsel,
             one_zone_per_morsel,
             expected_workers: hints.expected_workers,
+            deletes: request.deletes.as_ref(),
         }
     }
 }

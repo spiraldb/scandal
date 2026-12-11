@@ -64,7 +64,8 @@ impl ParquetFileMetadata {
             .with_dict_pushdown_cols(dict_pushdown_cols(&blueprint.conjuncts, &hints.dict_cols))
             .with_dynamic_zone_cols(hints.dynamic_zone_cols.clone())
             .with_skip_runtime_zone_index(skip_runtime_zones)
-            .with_file_len(self.file_len);
+            .with_file_len(self.file_len)
+            .with_file_deletes(request.deletes.clone());
         if let Some(ordered) = hints.ordered {
             builder = if ordered.fine_zones {
                 builder.with_sorted_key_col(ordered.column)

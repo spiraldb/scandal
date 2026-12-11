@@ -53,7 +53,7 @@ pub(crate) use self::project::{
 };
 pub(crate) use self::rows::{
     col_mask_contains_path, dtype_contains_list, masks_for_plan, narrow_active_rows,
-    peel_dict_plan, plan_dtype, resolve_path_in_plan, resolve_path_in_struct_ref, shift_rows_left,
+    peel_dict_plan, plan_dtype, resolve_path_in_plan, resolve_path_in_struct_ref,
     slice_and_shift_rows, step_list_element_masks, subset_positional_mask,
 };
 

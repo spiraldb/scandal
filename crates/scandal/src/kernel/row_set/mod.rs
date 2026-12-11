@@ -8,6 +8,8 @@ use roaring::RoaringTreemap;
 use vortex_buffer::{BitBuffer, BitBufferMut, BufferMut};
 use vortex_mask::{AllOr, Mask};
 
+mod shift;
+
 /// Adaptive subset of ordinal row space `[0..N)`.
 ///
 /// Chooses the representation best suited to local density and clustering without

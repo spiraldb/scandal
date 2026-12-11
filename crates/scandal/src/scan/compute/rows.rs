@@ -78,46 +78,13 @@ pub(crate) fn slice_and_shift_rows(
         && bounds.end <= end
         && !matches!(rows, RowSet::Bitmap { base, .. } if *base < offset);
     if can_shift_directly {
-        return shift_rows_left(rows, offset);
+        return rows.shifted_back(offset);
     }
     let local_rows = rows.intersect(&RowSet::from_range(offset..end));
     if local_rows.is_empty() {
         RowSet::Empty
     } else {
-        shift_rows_left(&local_rows, offset)
-    }
-}
-
-pub(crate) fn shift_rows_left(rows: &RowSet, offset: u64) -> RowSet {
-    if offset == 0 {
-        return rows.clone();
-    }
-    match rows {
-        RowSet::Empty => RowSet::Empty,
-        RowSet::Range(range) => RowSet::from_range((range.start - offset)..(range.end - offset)),
-        RowSet::Bitmap { base, mask } => RowSet::Bitmap {
-            base: base - offset,
-            mask: mask.clone(),
-        },
-        RowSet::Runs(runs) => {
-            let shifted: Arc<[Range<u64>]> = runs
-                .iter()
-                .map(|r| (r.start - offset)..(r.end - offset))
-                .collect();
-            RowSet::Runs(shifted)
-        }
-        RowSet::Indices(indices) => {
-            let shifted: Arc<[u64]> = indices.iter().map(|&r| r - offset).collect();
-            RowSet::Indices(shifted)
-        }
-        RowSet::Roaring(_) => {
-            let ranges: Vec<_> = rows
-                .to_runs_vec()
-                .into_iter()
-                .map(|r| (r.start - offset)..(r.end - offset))
-                .collect();
-            RowSet::from_ranges(ranges)
-        }
+        local_rows.shifted_back(offset)
     }
 }
 

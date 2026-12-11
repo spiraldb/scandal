@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::IndexProbeCounters;
 use crate::compile::{Blueprint, CompiledConjunct};
-use crate::plan::{FieldId, ScanQuery};
+use crate::plan::{DeleteSource, FieldId, ScanQuery};
 
 /// One query's request to scan a file: the compiled query plus the engine's [`ScanHints`].
 ///
@@ -33,6 +33,16 @@ pub struct FileScanRequest {
     pub index_probes: Option<Arc<IndexProbeCounters>>,
     /// How the engine will consume the plan.
     pub hints: ScanHints,
+    /// Rows deleted from the file by something outside it (an Iceberg deletion vector, say), as
+    /// file row ordinals: row `n` is the `n`th row of [`FileMetadata::row_count`].
+    ///
+    /// A format applies them to whatever part of the file it plans, wrapping each chunk it keeps
+    /// in a [`crate::plan::Plan::Deleted`] over [`ChunkDeletes`] so pruning still works. A format
+    /// that cannot place its chunks in file rows must fail the plan rather than ignore them.
+    ///
+    /// [`FileMetadata::row_count`]: super::FileMetadata::row_count
+    /// [`ChunkDeletes`]: crate::plan::ChunkDeletes
+    pub deletes: Option<Arc<dyn DeleteSource>>,
 }
 
 impl FileScanRequest {
@@ -48,6 +58,7 @@ impl FileScanRequest {
             scan_query: None,
             index_probes: None,
             hints: ScanHints::default(),
+            deletes: None,
         }
     }
 
@@ -85,6 +96,13 @@ impl FileScanRequest {
     #[must_use]
     pub fn with_hints(mut self, hints: ScanHints) -> Self {
         self.hints = hints;
+        self
+    }
+
+    /// Deletes `deletes`, in file row ordinals, from the planned file.
+    #[must_use]
+    pub fn with_deletes(mut self, deletes: Arc<dyn DeleteSource>) -> Self {
+        self.deletes = Some(deletes);
         self
     }
 }

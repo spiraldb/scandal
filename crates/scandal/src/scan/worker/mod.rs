@@ -68,7 +68,7 @@ use super::compute::{
     CachedDictFilter, ComputeKind, ComputeOutcome, ComputeResult, ComputeWork, DecodedOutput,
     DictValuesKey, DriveStep, LeaseRuntime, LeaseState, NestedCacheKey, PendingNestedNode,
     PlanPath, Step, WorkerExecutor, col_mask_contains_path, masks_for_plan, peel_dict_plan,
-    plan_dtype, resolve_path_in_plan, shift_rows_left, step_list_element_masks,
+    plan_dtype, resolve_path_in_plan, step_list_element_masks,
 };
 use super::driver::{OutputControl, PriorityOrder, Progress};
 use super::frontier::{
