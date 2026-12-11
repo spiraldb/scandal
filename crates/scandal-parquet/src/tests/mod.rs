@@ -827,7 +827,7 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
         .ok_or_else(|| vortex_err!("Expected falsify_proof"))?;
     assert!(
         scoped
-            .try_cached_proof(falsify_proof, &scoped_bounds)
+            .try_cached_proof(&falsify_proof.raw_proof, &scoped_bounds)
             .is_some()
     );
 
@@ -845,7 +845,7 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     let win_bounds = windowed.zone_bounds();
     assert_eq!(win_bounds.len(), 1);
     let win_cached = windowed
-        .try_cached_proof(falsify_proof, &win_bounds)
+        .try_cached_proof(&falsify_proof.raw_proof, &win_bounds)
         .ok_or_else(|| vortex_err!("Expected windowed try_cached_proof hit"))?;
     assert!(!win_cached.value(0));
 

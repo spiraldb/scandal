@@ -241,7 +241,7 @@ impl VortexZonePruner {
             let file_bounds = file_source.zone_bounds();
             for c in conjuncts {
                 if let Some(proof) = &c.falsify_proof
-                    && let Some(Ok(mask)) = EvidenceEvaluator::eval_proof_now(
+                    && let Some(Ok(mask)) = EvidenceEvaluator::eval_compiled_proof_now(
                         proof,
                         &file_source,
                         &file_bounds,
@@ -409,7 +409,7 @@ fn evaluate_evidence_conjuncts(
     for c in conjuncts {
         if let Some(proof) = &c.falsify_proof
             && let Some(Ok(mask)) =
-                EvidenceEvaluator::eval_proof_now(proof, evidence, bounds, io, exec_ctx)
+                EvidenceEvaluator::eval_compiled_proof_now(proof, evidence, bounds, io, exec_ctx)
         {
             for (z, f_slot) in falsified
                 .iter_mut()
@@ -426,8 +426,9 @@ fn evaluate_evidence_conjuncts(
     if falsified.iter().any(|&f| !f) {
         for c in conjuncts {
             if let Some(proof) = &c.satisfy_proof
-                && let Some(Ok(mask)) =
-                    EvidenceEvaluator::eval_proof_now(proof, evidence, bounds, io, exec_ctx)
+                && let Some(Ok(mask)) = EvidenceEvaluator::eval_compiled_proof_now(
+                    proof, evidence, bounds, io, exec_ctx,
+                )
                 && (0..nzones.min(mask.len())).any(|z| !falsified[z] && mask.value(z))
             {
                 match c.filter_cols.indices() {

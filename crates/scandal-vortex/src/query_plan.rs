@@ -1350,12 +1350,17 @@ impl VortexLazyTableFile {
                         }
                     } else {
                         EvidenceEvaluator::compile_falsify_with_session(&snapped, &self.session)
+                            .and_then(|p| {
+                                scandal::compile::evidence::CompiledProof::compile(p)
+                                    .ok()
+                                    .map(Arc::new)
+                            })
                     }
                 } else {
                     c.falsify_proof.clone()
                 };
                 if let Some(proof) = &falsify_opt
-                    && let Ok(mask) = EvidenceEvaluator::eval_proof_in_memory(
+                    && let Ok(mask) = EvidenceEvaluator::eval_compiled_proof_in_memory(
                         proof,
                         &file_bounds,
                         |input, agg, stat_dt| file_source.bind_zone_stat_sync(input, agg, stat_dt),
@@ -1372,7 +1377,7 @@ impl VortexLazyTableFile {
                 }
                 if !any_satisfied
                     && let Some(sat_proof) = &c.satisfy_proof
-                    && let Ok(mask) = EvidenceEvaluator::eval_proof_in_memory(
+                    && let Ok(mask) = EvidenceEvaluator::eval_compiled_proof_in_memory(
                         sat_proof,
                         &file_bounds,
                         |input, agg, stat_dt| file_source.bind_zone_stat_sync(input, agg, stat_dt),

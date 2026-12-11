@@ -535,9 +535,9 @@ pub struct CompiledConjunct {
     /// Residual predicate bound to the scan's root `DType`.
     pub eval: BoundExpression,
     /// Optional stats-backed falsifier (`true` => 0 rows in zone can match).
-    pub falsify_proof: Option<BoundExpression>,
+    pub falsify_proof: Option<Arc<super::evidence::CompiledProof>>,
     /// Optional stats-backed satisfier (`true` => ALL rows in zone match).
-    pub satisfy_proof: Option<BoundExpression>,
+    pub satisfy_proof: Option<Arc<super::evidence::CompiledProof>>,
     /// Minimal referenced column/path mask for late materialization.
     pub filter_cols: ColMask,
     /// `Plan::Dict` values-pushdown eligibility (`nullable_codes = true` conservative check).
@@ -548,16 +548,16 @@ pub struct CompiledConjunct {
     /// where `get_item(col_name, root())` has been rewritten to `root()` at `col_dtype`.
     pub single_col_expr: Option<(FieldId, BoundExpression)>,
     /// Precompiled `falsify` proof for `single_col_expr` (used on per-column `Plan::Indexed`, e.g. `VortexZoneSource`).
-    pub single_col_falsify: Option<BoundExpression>,
+    pub single_col_falsify: Option<Arc<super::evidence::CompiledProof>>,
     /// Precompiled `satisfy` proof for `single_col_expr` (used on per-column `Plan::Indexed`, e.g. `VortexZoneSource`).
-    pub single_col_satisfy: Option<BoundExpression>,
+    pub single_col_satisfy: Option<Arc<super::evidence::CompiledProof>>,
     /// When `eval` references a single arbitrary-depth [`FieldPath`], holds `(path, path_rooted_expr)`
     /// where the `GetItem` chain for `path` has been rewritten to `root()` at the target `DType`.
     pub single_path_expr: Option<(FieldPath, BoundExpression)>,
     /// Precompiled `falsify` proof for `single_path_expr` (used on nested & top-level `Plan::Indexed`).
-    pub single_path_falsify: Option<BoundExpression>,
+    pub single_path_falsify: Option<Arc<super::evidence::CompiledProof>>,
     /// Precompiled `satisfy` proof for `single_path_expr` (used on nested & top-level `Plan::Indexed`).
-    pub single_path_satisfy: Option<BoundExpression>,
+    pub single_path_satisfy: Option<Arc<super::evidence::CompiledProof>>,
     /// `true` iff evaluating `single_path_expr` on a 1-row `NULL` leaf can yield `true`
     /// (suppresses `single_path_falsify` when an enclosing `Plan::Struct` along `path` is nullable).
     pub single_path_null_can_satisfy: bool,

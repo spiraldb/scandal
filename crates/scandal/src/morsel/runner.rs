@@ -319,7 +319,11 @@ impl ConjunctEwmaTable {
     /// cost `1_000`), so proven high-elimination killers (`score < 2_000`) always stay in front
     /// while proven no-ops (`100%` pass, `score = 1_000_000_000`) sink behind unseen conjuncts.
     #[must_use]
-    pub fn ordered_conjuncts(&self, num_conjuncts: usize, shape_hash: u64) -> Vec<usize> {
+    pub fn ordered_conjuncts(
+        &self,
+        num_conjuncts: usize,
+        shape_hash: u64,
+    ) -> smallvec::SmallVec<[usize; 8]> {
         self.ordered_conjuncts_with_priors(num_conjuncts, shape_hash, &[])
     }
 
@@ -331,9 +335,9 @@ impl ConjunctEwmaTable {
         num_conjuncts: usize,
         shape_hash: u64,
         priors: &[u64],
-    ) -> Vec<usize> {
+    ) -> smallvec::SmallVec<[usize; 8]> {
         const UNSEEN_PRIOR_SCORE: u64 = 2_000;
-        let mut indices: Vec<usize> = (0..num_conjuncts).collect();
+        let mut indices: smallvec::SmallVec<[usize; 8]> = (0..num_conjuncts).collect();
         indices.sort_by_key(|&id| {
             let prior = priors.get(id).copied().unwrap_or(UNSEEN_PRIOR_SCORE);
             self.find_slot(id, shape_hash)

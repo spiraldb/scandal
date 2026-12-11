@@ -7,7 +7,12 @@
 //! [`Emit`] output mode `Project | Aggregate | GroupBy`, and [`FieldMask`]s), narrowing cleanly as
 //! layout lowering steps into `Struct` fields and `List` elements.
 
+use std::sync::Arc;
+
 use vortex_array::aggregate_fn::fns::sum::Sum;
+use vortex_session::VortexSession;
+
+use crate::compile::evidence::{CompiledProof, EvidenceEvaluator};
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::dtype::{DType, Field, FieldMask, FieldName, FieldNames, FieldPath, Nullability};
 use vortex_array::expr::BoundExpression;
@@ -114,7 +119,7 @@ impl ScanQuery {
     /// [`BoundExpression`]s at expansion time.
     #[must_use]
     pub fn from_blueprint(blueprint: &Blueprint, root_dtype: &DType) -> Self {
-        let filters = blueprint
+        let filters: Vec<BoundExpression> = blueprint
             .conjuncts
             .iter()
             .map(|c| Blueprint::snapshot_dynamic_expr(&c.eval))
@@ -137,6 +142,34 @@ impl ScanQuery {
     pub fn with_filters(mut self, filters: Vec<BoundExpression>) -> Self {
         self.filters = filters;
         self
+    }
+
+    /// Compiles a falsification proof for the current filter using the caller's pruning rules.
+    pub fn falsify_proof(
+        &self,
+        idx: usize,
+        session: Option<&VortexSession>,
+    ) -> Option<Arc<CompiledProof>> {
+        let filter = self.filters.get(idx)?;
+        let raw = match session {
+            Some(s) => EvidenceEvaluator::compile_falsify_with_session(filter, s),
+            None => EvidenceEvaluator::compile_falsify(filter),
+        };
+        raw.and_then(|p| CompiledProof::compile(p).ok().map(Arc::new))
+    }
+
+    /// Compiles a satisfaction proof for the current filter using the caller's pruning rules.
+    pub fn satisfy_proof(
+        &self,
+        idx: usize,
+        session: Option<&VortexSession>,
+    ) -> Option<Arc<CompiledProof>> {
+        let filter = self.filters.get(idx)?;
+        let raw = match session {
+            Some(s) => EvidenceEvaluator::compile_satisfy_with_session(filter, s),
+            None => EvidenceEvaluator::compile_satisfy(filter),
+        };
+        raw.and_then(|p| CompiledProof::compile(p).ok().map(Arc::new))
     }
 
     /// Replaces `self.output`.
@@ -1002,6 +1035,17 @@ fn unbind_lambda_body(expr: &BoundExpression, params: &[FieldName]) -> VortexRes
 
 #[cfg(test)]
 mod tests {
+    use futures::future::{BoxFuture, ready};
+    use vortex_array::ArrayRef;
+    use vortex_array::aggregate_fn::AggregateFnRef;
+    use vortex_array::expr::BoundExpression;
+    use vortex_array::scalar::Scalar;
+    use vortex_expr::{lt, root};
+
+    use crate::compile::ZoneStats;
+    use crate::compile::evidence::EvidenceEvaluator;
+    use crate::io::{IoLimits, IoScheduler};
+    use crate::plan::{EvidenceSource, IoCx, ZoneBounds};
     use std::sync::Arc;
 
     use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
@@ -1157,5 +1201,108 @@ mod tests {
         )))));
         let dict = Plan::dict(codes, values, false, ShareId(7));
         assert_eq!(dict.dtype(), &DType::Utf8(Nullability::Nullable));
+    }
+    #[derive(Debug)]
+    struct ConstantZone(DType);
+    impl EvidenceSource for ConstantZone {
+        fn zone_bounds(&self) -> ZoneBounds {
+            ZoneBounds::Fixed {
+                zone_len: 4,
+                row_count: 4,
+            }
+        }
+        fn bind_zone_stat<'a>(
+            &'a self,
+            _: &'a BoundExpression,
+            agg: &'a AggregateFnRef,
+            stat_dtype: &'a DType,
+            _: &'a mut IoCx<'_>,
+        ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
+            let stats = ZoneStats {
+                min: Some(Scalar::from(30_i32)),
+                max: Some(Scalar::from(30_i32)),
+                null_count: Some(0),
+                nan_count: Some(0),
+                is_exact: true,
+            };
+            Box::pin(ready(ZoneStats::bind_stat_array(
+                &[Some(stats)],
+                &self.zone_bounds(),
+                &self.0,
+                agg,
+                stat_dtype,
+            )))
+        }
+    }
+
+    #[test]
+    fn query_proofs_follow_direct_filter_mutation_and_cloning() -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let query = ScanQuery::new(
+            vec![lt(root(), lit(10_i32)).bind(&dtype)?],
+            None,
+            vec![FieldMask::All],
+        );
+        let evidence = ConstantZone(dtype.clone());
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let scope = scheduler.scope();
+        let mut session = scheduler.session(&scope);
+        let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+        let falsify = query.falsify_proof(0, None).expect("initial falsify proof");
+        let satisfy = query.satisfy_proof(0, None).expect("initial satisfy proof");
+        assert!(
+            EvidenceEvaluator::eval_compiled_proof_now(
+                &falsify,
+                &evidence,
+                &evidence.zone_bounds(),
+                &mut io,
+                &mut ctx
+            )
+            .expect("ready proof")?
+            .value(0)
+        );
+        assert!(
+            !EvidenceEvaluator::eval_compiled_proof_now(
+                &satisfy,
+                &evidence,
+                &evidence.zone_bounds(),
+                &mut io,
+                &mut ctx
+            )
+            .expect("ready proof")?
+            .value(0)
+        );
+        let mut changed = query.clone();
+        changed.filters[0] = gt(root(), lit(10_i32)).bind(&dtype)?;
+        let falsify = changed
+            .falsify_proof(0, None)
+            .expect("changed falsify proof");
+        let satisfy = changed
+            .satisfy_proof(0, None)
+            .expect("changed satisfy proof");
+        assert!(
+            !EvidenceEvaluator::eval_compiled_proof_now(
+                &falsify,
+                &evidence,
+                &evidence.zone_bounds(),
+                &mut io,
+                &mut ctx
+            )
+            .expect("ready proof")?
+            .value(0)
+        );
+        assert!(
+            EvidenceEvaluator::eval_compiled_proof_now(
+                &satisfy,
+                &evidence,
+                &evidence.zone_bounds(),
+                &mut io,
+                &mut ctx
+            )
+            .expect("ready proof")?
+            .value(0)
+        );
+        Ok(())
     }
 }

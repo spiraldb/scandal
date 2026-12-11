@@ -521,7 +521,7 @@ impl ParquetStatsExtractor {
         let mut falsified = vec![false; nzones];
         for c in conjuncts {
             if let Some(ref proof) = c.falsify_proof
-                && let Ok(mask) = EvidenceEvaluator::eval_proof_in_memory(
+                && let Ok(mask) = EvidenceEvaluator::eval_compiled_proof_in_memory(
                     proof,
                     &rg_evidence.bounds,
                     |input, agg, stat_dtype| {
@@ -1451,9 +1451,13 @@ impl ParquetZoneSource {
             let Some(ref proof) = conjunct.falsify_proof else {
                 continue;
             };
-            let Some(res) =
-                EvidenceEvaluator::eval_proof_now(proof, self, bounds, &mut io_cx, &mut exec_ctx)
-            else {
+            let Some(res) = EvidenceEvaluator::eval_compiled_proof_now(
+                proof,
+                self,
+                bounds,
+                &mut io_cx,
+                &mut exec_ctx,
+            ) else {
                 continue;
             };
             let mask = res?;
@@ -1524,15 +1528,17 @@ impl ParquetZoneSource {
         let nzones = bounds.len();
         let mut exec_ctx = EvidenceEvaluator::pruning_execution_ctx();
         let falsify_mask = match &conjunct.falsify_proof {
-            Some(proof) => {
-                Some(EvidenceEvaluator::eval_proof(proof, self, &bounds, io, &mut exec_ctx).await?)
-            }
+            Some(proof) => Some(
+                EvidenceEvaluator::eval_compiled_proof(proof, self, &bounds, io, &mut exec_ctx)
+                    .await?,
+            ),
             None => None,
         };
         let satisfy_mask = match &conjunct.satisfy_proof {
-            Some(proof) => {
-                Some(EvidenceEvaluator::eval_proof(proof, self, &bounds, io, &mut exec_ctx).await?)
-            }
+            Some(proof) => Some(
+                EvidenceEvaluator::eval_compiled_proof(proof, self, &bounds, io, &mut exec_ctx)
+                    .await?,
+            ),
             None => None,
         };
 

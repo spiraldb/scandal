@@ -52,7 +52,7 @@ impl Worker {
                 continue;
             };
             let mut io_cx = IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-            match EvidenceEvaluator::eval_proof_now(
+            match EvidenceEvaluator::eval_compiled_proof_now(
                 &proof,
                 source.as_ref(),
                 &bounds,
@@ -497,7 +497,8 @@ impl Worker {
                 }
                 let has_any_filter = self.has_unsatisfied_conjuncts(&satisfaction);
                 if self.blueprint.is_aggregate() && !has_any_filter {
-                    let reqs = self.blueprint.aggregates().to_vec();
+                    let bp = Arc::clone(&self.blueprint);
+                    let reqs = bp.aggregates();
                     let summaries: Vec<Option<Scalar>> =
                         reqs.iter().map(|req| lazy.summarize(req)).collect();
                     if summaries.iter().all(Option::is_some) {
@@ -743,9 +744,10 @@ impl Worker {
                 let waker = Waker::noop();
                 let mut cx = Context::from_waker(waker);
 
-                let reqs = self.blueprint.aggregates().to_vec();
+                let bp = Arc::clone(&self.blueprint);
+                let reqs = bp.aggregates();
                 let per_agg_partials: Vec<Option<Vec<Option<Scalar>>>> = {
-                    let mut fut = evidence.eval_aggregates(&reqs, &live_mask, &mut io_cx);
+                    let mut fut = evidence.eval_aggregates(reqs, &live_mask, &mut io_cx);
                     match fut.as_mut().poll(&mut cx) {
                         Poll::Ready(Ok(batches)) if batches.len() == reqs.len() => batches
                             .into_iter()
@@ -847,18 +849,15 @@ impl Worker {
                 let waker = Waker::noop();
                 let mut cx = Context::from_waker(waker);
 
-                let min_req = AggRequest::expr(
-                    key_expr.clone(),
-                    Min.bind(NumericalAggregateOpts::default()),
-                );
-                let max_req = AggRequest::expr(
-                    key_expr.clone(),
-                    Max.bind(NumericalAggregateOpts::default()),
-                );
-                let cnt_req = AggRequest::expr(
-                    key_expr.clone(),
-                    Count.bind(NumericalAggregateOpts::default()),
-                );
+                static MIN_FN: std::sync::LazyLock<vortex_array::aggregate_fn::AggregateFnRef> =
+                    std::sync::LazyLock::new(|| Min.bind(NumericalAggregateOpts::default()));
+                static MAX_FN: std::sync::LazyLock<vortex_array::aggregate_fn::AggregateFnRef> =
+                    std::sync::LazyLock::new(|| Max.bind(NumericalAggregateOpts::default()));
+                static COUNT_FN: std::sync::LazyLock<vortex_array::aggregate_fn::AggregateFnRef> =
+                    std::sync::LazyLock::new(|| Count.bind(NumericalAggregateOpts::default()));
+                let min_req = AggRequest::expr(key_expr.clone(), MIN_FN.clone());
+                let max_req = AggRequest::expr(key_expr.clone(), MAX_FN.clone());
+                let cnt_req = AggRequest::expr(key_expr.clone(), COUNT_FN.clone());
 
                 let mut all_reqs = Vec::with_capacity(3 + aggs.len());
                 all_reqs.push(min_req);
@@ -1189,7 +1188,7 @@ impl Worker {
             if let Some(proof) = &falsify_opt {
                 let mut io_cx =
                     IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-                match EvidenceEvaluator::eval_proof_now(
+                match EvidenceEvaluator::eval_compiled_proof_now(
                     proof,
                     evidence.as_ref(),
                     bounds,
@@ -1226,7 +1225,7 @@ impl Worker {
             if let Some(proof) = &satisfy_opt {
                 let mut io_cx =
                     IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-                match EvidenceEvaluator::eval_proof_now(
+                match EvidenceEvaluator::eval_compiled_proof_now(
                     proof,
                     evidence.as_ref(),
                     bounds,
@@ -1456,7 +1455,7 @@ impl Worker {
                         continue;
                     }
                     if let Some(proof) = &spec.falsify_opt {
-                        let mask = EvidenceEvaluator::eval_proof(
+                        let mask = EvidenceEvaluator::eval_compiled_proof(
                             proof,
                             src,
                             &a.bounds,
@@ -1486,7 +1485,7 @@ impl Worker {
                         }
                     }
                     if let Some(proof) = &spec.satisfy_opt {
-                        let mask = EvidenceEvaluator::eval_proof(
+                        let mask = EvidenceEvaluator::eval_compiled_proof(
                             proof,
                             src,
                             &a.bounds,

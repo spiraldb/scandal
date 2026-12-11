@@ -327,7 +327,7 @@ mod tests {
         let ewma = crate::morsel::ConjunctEwmaTable::new();
         ewma.record(0, 1, 10_000, 900_000);
         ewma.record(1, 1, 1_000, 100_000);
-        assert_eq!(ewma.ordered_conjuncts(2, 1), vec![1, 0]);
+        assert_eq!(ewma.ordered_conjuncts(2, 1).as_slice(), &[1, 0]);
     }
 
     #[test]

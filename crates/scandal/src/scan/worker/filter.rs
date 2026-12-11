@@ -53,11 +53,16 @@ impl Worker {
         );
         let active_rows = state.lease.live_rows.clone();
         if order.len() > 1 && matches!(state.lease.plan.as_ref(), Plan::Struct { .. }) {
-            return self.start_prefilter_evidence_wave(state, order, active_rows, is_lookahead);
+            return self.start_prefilter_evidence_wave(
+                state,
+                order.to_vec(),
+                active_rows,
+                is_lookahead,
+            );
         }
         self.advance_filter_step(
             state,
-            order,
+            order.to_vec(),
             0,
             active_rows,
             &ReadBuffers::empty(),

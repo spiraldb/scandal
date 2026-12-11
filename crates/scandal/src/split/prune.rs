@@ -226,8 +226,11 @@ impl<T: Send + Sync + ?Sized + 'static, Arg: Send + Sync + 'static, Out: Send + 
 enum PrunePhase {
     EvalFalsify {
         c_idx: usize,
-        task:
-            PinnedNodeFuture<dyn EvidenceSource, (BoundExpression, ZoneBounds), VortexResult<Mask>>,
+        task: PinnedNodeFuture<
+            dyn EvidenceSource,
+            (Arc<crate::compile::evidence::CompiledProof>, ZoneBounds),
+            VortexResult<Mask>,
+        >,
     },
     EvalIndex {
         c_idx: usize,
@@ -356,7 +359,8 @@ impl IndexedPruneDriver {
                     Box::pin(async move {
                         let mut exec_ctx =
                             ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
-                        EvidenceEvaluator::eval_proof(pf, src, bnds, io_cx, &mut exec_ctx).await
+                        EvidenceEvaluator::eval_compiled_proof(pf, src, bnds, io_cx, &mut exec_ctx)
+                            .await
                     })
                 });
                 self.phase = Some(PrunePhase::EvalFalsify { c_idx, task });

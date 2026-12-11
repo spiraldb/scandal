@@ -44,7 +44,7 @@ mod tests {
         let ewma = ConjunctEwmaTable::new();
         ewma.record(0, 42, 10_000, 500_000);
         ewma.record(1, 42, 1_000, 500_000);
-        assert_eq!(ewma.ordered_conjuncts(2, 42), vec![1, 0]);
+        assert_eq!(ewma.ordered_conjuncts(2, 42).as_slice(), &[1, 0]);
     }
 
     #[test]

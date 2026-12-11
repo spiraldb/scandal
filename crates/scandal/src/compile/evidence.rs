@@ -1,6 +1,6 @@
 //! Vectorized `EvidenceSource` proof compiler and evaluator built on `vortex_expr::stats`.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll, Waker};
 
 use futures::future::BoxFuture;
@@ -15,9 +15,9 @@ use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt, EmptyOpti
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ConstantArray, PrimitiveArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability, PType};
+use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability, PType, StructFields};
 use vortex_array::expr::{BoundExpression, ExactBoundExpr};
-use vortex_array::scalar::StringLike;
+use vortex_array::scalar::{Scalar, StringLike};
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::{CompareOperator, FloatOrder};
@@ -355,6 +355,84 @@ impl StatBinder for TableStatBinder<'_> {
     }
 }
 
+/// A pre-compiled stat slot extracted from a proof expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledStatSlot {
+    pub input: BoundExpression,
+    pub agg: AggregateFnRef,
+    pub stat_dtype: DType,
+    pub nullable_stat_dtype: DType,
+    pub field_name: FieldName,
+}
+
+/// A pre-compiled `falsify` or `satisfy` proof expression with its stat slots,
+/// `stats_scope` struct dtype, and pre-lowered expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledProof {
+    pub raw_proof: BoundExpression,
+    pub stat_slots: Arc<[CompiledStatSlot]>,
+    pub stats_scope: DType,
+    pub lowered_expr: BoundExpression,
+}
+
+impl CompiledProof {
+    /// Pre-compiles a `falsify` or `satisfy` proof expression once so per-zone
+    /// evaluation avoids AST walks, `FxHashMap`s, `format!`s, and `bind_stats` rewrites.
+    pub fn compile(proof: BoundExpression) -> VortexResult<Self> {
+        let mut requests: Vec<(ExactBoundExpr, AggregateFnRef, DType)> = Vec::new();
+        let _ = pre_order_visit_down(&proof, |node: &BoundExpression| {
+            if let Some(opts) = node.as_opt::<StatFn>() {
+                let key = ExactBoundExpr(node.child(0).clone());
+                let agg = opts.aggregate_fn().clone();
+                if !requests.iter().any(|(k, a, _)| k == &key && a == &agg) {
+                    requests.push((key, agg, node.dtype().clone()));
+                }
+                return Ok(TraversalOrder::Skip);
+            }
+            Ok(TraversalOrder::Continue)
+        });
+
+        let mut stat_slots = Vec::with_capacity(requests.len());
+        let mut field_names = Vec::with_capacity(requests.len());
+        let mut field_dtypes = Vec::with_capacity(requests.len());
+        #[allow(clippy::mutable_key_type)]
+        let mut bound_map: FxHashMap<(ExactBoundExpr, AggregateFnRef), FieldName> =
+            FxHashMap::default();
+
+        for (idx, (key, agg, stat_dtype)) in requests.into_iter().enumerate() {
+            let nullable_stat_dtype = stat_dtype.as_nullable();
+            let field_name = FieldName::from(format!("__s_{idx}"));
+            field_names.push(field_name.clone());
+            field_dtypes.push(nullable_stat_dtype.clone());
+            bound_map.insert((key.clone(), agg.clone()), field_name.clone());
+            stat_slots.push(CompiledStatSlot {
+                input: key.0,
+                agg,
+                stat_dtype,
+                nullable_stat_dtype,
+                field_name,
+            });
+        }
+
+        let stats_scope = DType::Struct(
+            StructFields::new(FieldNames::from(field_names), field_dtypes),
+            Nullability::NonNullable,
+        );
+        let binder = TableStatBinder {
+            stats_scope: &stats_scope,
+            map: &bound_map,
+        };
+        let lowered_expr = bind_stats(proof.clone(), &binder)?;
+
+        Ok(Self {
+            raw_proof: proof,
+            stat_slots: stat_slots.into(),
+            stats_scope,
+            lowered_expr,
+        })
+    }
+}
+
 /// Compiler and vectorized evaluator for `vortex_expr::stats` `falsify` & `satisfy` proofs.
 #[derive(Debug, Default)]
 pub struct EvidenceEvaluator;
@@ -430,6 +508,219 @@ impl EvidenceEvaluator {
             predicate.satisfy(session).ok().flatten()
         } else {
             predicate.satisfy(&PRUNE_SESSION).ok().flatten()
+        }
+    }
+
+    /// Evaluates a pre-compiled `falsify` or `satisfy` `proof` vector-wise across all zones of
+    /// `evidence` in a single pass (`true` at index `z` => zone `z` is proven), using any
+    /// source-level file-wide proof cache when available.
+    pub fn eval_compiled_proof<'a>(
+        proof: &'a CompiledProof,
+        evidence: &'a dyn EvidenceSource,
+        bounds: &'a ZoneBounds,
+        io: &'a mut IoCx<'_>,
+        ctx: &'a mut ExecutionCtx,
+    ) -> BoxFuture<'a, VortexResult<Mask>> {
+        Box::pin(async move {
+            let nzones = bounds.len();
+            if nzones == 0 {
+                return Ok(Mask::new_false(0));
+            }
+            if let Some(cached) = evidence.try_cached_proof(&proof.raw_proof, bounds) {
+                return Ok(cached);
+            }
+            if let Some(fut) = evidence.eval_proof_cached(&proof.raw_proof, bounds, io, ctx)
+                && let Some(mask) = fut.await?
+            {
+                return Ok(mask);
+            }
+            Self::eval_compiled_proof_uncached(proof, evidence, bounds, io, ctx).await
+        })
+    }
+
+    /// Evaluates a pre-compiled `falsify` or `satisfy` `proof` directly against `evidence`
+    /// without consulting [`EvidenceSource::eval_proof_cached`].
+    pub fn eval_compiled_proof_uncached<'a>(
+        proof: &'a CompiledProof,
+        evidence: &'a dyn EvidenceSource,
+        bounds: &'a ZoneBounds,
+        io: &'a mut IoCx<'_>,
+        ctx: &'a mut ExecutionCtx,
+    ) -> BoxFuture<'a, VortexResult<Mask>> {
+        Box::pin(async move {
+            let nzones = bounds.len();
+            if nzones == 0 {
+                return Ok(Mask::new_false(0));
+            }
+
+            let k = proof.stat_slots.len();
+            let mut field_arrays: Vec<ArrayRef> = Vec::with_capacity(k);
+            let mut row_counts_cache: Option<ArrayRef> = None;
+
+            if k > 0 {
+                let stat_reqs: Vec<crate::plan::ZoneStatRequest<'_>> = proof
+                    .stat_slots
+                    .iter()
+                    .map(|slot| crate::plan::ZoneStatRequest {
+                        input: &slot.input,
+                        agg: &slot.agg,
+                        stat_dtype: &slot.stat_dtype,
+                    })
+                    .collect();
+                let mut batched = evidence.bind_zone_stats(&stat_reqs, io).await?;
+                if batched.len() < k {
+                    batched.resize(k, None);
+                }
+
+                for (slot, mut col_opt) in proof.stat_slots.iter().zip(batched) {
+                    if col_opt.is_none() {
+                        col_opt = Self::synthesize_derived_bool_stat(
+                            evidence,
+                            bounds,
+                            nzones,
+                            &slot.input,
+                            &slot.agg,
+                            &mut row_counts_cache,
+                            io,
+                            ctx,
+                        )
+                        .await?;
+                    }
+                    let col_arr = match col_opt {
+                        Some(mut arr) if arr.len() == nzones => {
+                            if arr.dtype() != &slot.nullable_stat_dtype {
+                                match arr.cast(slot.nullable_stat_dtype.clone()) {
+                                    Ok(casted) => arr = casted,
+                                    Err(_) => {
+                                        arr = ConstantArray::new(
+                                            Scalar::null(slot.nullable_stat_dtype.clone()),
+                                            nzones,
+                                        )
+                                        .into_array();
+                                    }
+                                }
+                            }
+                            arr
+                        }
+                        _ => ConstantArray::new(
+                            Scalar::null(slot.nullable_stat_dtype.clone()),
+                            nzones,
+                        )
+                        .into_array(),
+                    };
+                    field_arrays.push(col_arr);
+                }
+            }
+
+            let DType::Struct(sf, _) = &proof.stats_scope else {
+                unreachable!("CompiledProof::stats_scope is always DType::Struct");
+            };
+            let stats_struct = StructArray::try_new(
+                sf.names().clone(),
+                field_arrays,
+                nzones,
+                Validity::NonNullable,
+            )?
+            .into_array();
+            let mut applied = stats_struct.apply_bound(&proof.lowered_expr)?;
+
+            if contains_row_count(&applied) {
+                let row_counts = row_counts_cache.unwrap_or_else(|| Self::build_row_counts(bounds));
+                applied = substitute_row_count(applied, &row_counts)?;
+            }
+
+            if !matches!(applied.dtype(), DType::Bool(_)) {
+                return Ok(Mask::new_false(nzones));
+            }
+            applied
+                .execute::<BoolArray>(ctx)?
+                .to_mask_fill_null_false(ctx)
+        })
+    }
+
+    /// Synchronously evaluates a pre-compiled `falsify` or `satisfy` `proof` using an in-memory
+    /// stat binder closure (`(input, agg, stat_dtype) -> VortexResult<Option<ArrayRef>>`).
+    pub fn eval_compiled_proof_in_memory<F>(
+        proof: &CompiledProof,
+        bounds: &ZoneBounds,
+        mut bind_stat: F,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Mask>
+    where
+        F: FnMut(&BoundExpression, &AggregateFnRef, &DType) -> VortexResult<Option<ArrayRef>>,
+    {
+        let nzones = bounds.len();
+        if nzones == 0 {
+            return Ok(Mask::new_false(0));
+        }
+
+        let mut field_arrays: Vec<ArrayRef> = Vec::with_capacity(proof.stat_slots.len());
+        for slot in proof.stat_slots.iter() {
+            let col_arr = match bind_stat(&slot.input, &slot.agg, &slot.stat_dtype)? {
+                Some(mut arr) if arr.len() == nzones => {
+                    if arr.dtype() != &slot.nullable_stat_dtype {
+                        match arr.cast(slot.nullable_stat_dtype.clone()) {
+                            Ok(casted) => arr = casted,
+                            Err(_) => {
+                                arr = ConstantArray::new(
+                                    Scalar::null(slot.nullable_stat_dtype.clone()),
+                                    nzones,
+                                )
+                                .into_array();
+                            }
+                        }
+                    }
+                    arr
+                }
+                _ => ConstantArray::new(Scalar::null(slot.nullable_stat_dtype.clone()), nzones)
+                    .into_array(),
+            };
+            field_arrays.push(col_arr);
+        }
+
+        let DType::Struct(sf, _) = &proof.stats_scope else {
+            unreachable!("CompiledProof::stats_scope is always DType::Struct");
+        };
+        let stats_struct = StructArray::try_new(
+            sf.names().clone(),
+            field_arrays,
+            nzones,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let mut applied = stats_struct.apply_bound(&proof.lowered_expr)?;
+
+        if contains_row_count(&applied) {
+            let row_counts = Self::build_row_counts(bounds);
+            applied = substitute_row_count(applied, &row_counts)?;
+        }
+
+        if !matches!(applied.dtype(), DType::Bool(_)) {
+            return Ok(Mask::new_false(nzones));
+        }
+        applied
+            .execute::<BoolArray>(ctx)?
+            .to_mask_fill_null_false(ctx)
+    }
+
+    /// Polls [`Self::eval_compiled_proof`] synchronously once (`0` I/O wait), returning `Some(res)`
+    /// when `evidence` resolves immediately from in-memory / preloaded metadata or `None` if `Pending`.
+    pub fn eval_compiled_proof_now(
+        proof: &CompiledProof,
+        evidence: &dyn EvidenceSource,
+        bounds: &ZoneBounds,
+        io: &mut IoCx<'_>,
+        ctx: &mut ExecutionCtx,
+    ) -> Option<VortexResult<Mask>> {
+        if let Some(cached) = evidence.try_cached_proof(&proof.raw_proof, bounds) {
+            return Some(Ok(cached));
+        }
+        let waker = Waker::noop();
+        let mut task_cx = Context::from_waker(waker);
+        let mut fut = Self::eval_compiled_proof(proof, evidence, bounds, io, ctx);
+        match fut.as_mut().poll(&mut task_cx) {
+            Poll::Ready(res) => Some(res),
+            Poll::Pending => None,
         }
     }
 
