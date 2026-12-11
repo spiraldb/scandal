@@ -35,7 +35,7 @@ mod runtime_suite {
     use futures::future::{BoxFuture, try_join3};
     use parking_lot::RwLock;
     use rustc_hash::FxHashMap;
-    use scandal::budget::{BudgetAcquire, BudgetIntent, CacheKey, PioneerKey};
+    use scandal::budget::{BudgetAcquire, BudgetIntent, PioneerKey};
     use scandal::compile::Blueprint;
     use scandal::host::HostIoDriver;
     use scandal::io::{
@@ -640,17 +640,7 @@ mod runtime_suite {
             let budget = SegmentBudget::new(512 * 1024)
                 .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>);
 
-            // 1. Populate 64 KiB in LRU `SegmentCache` -> accountant tracks all 64 KiB!
-            for idx in 0..2u32 {
-                budget.cache_put(
-                    CacheKey::segment(1, u64::from(idx) * 32_768, 32_768),
-                    BufferHandle::new_host(ByteBuffer::zeroed(32 * 1024)),
-                    32 * 1024,
-                );
-            }
-            vortex_ensure!(accountant.reserved_bytes() == 64 * 1024, "expected 64 KiB");
-
-            // 2. Acquire 48 KiB active permit -> total = 112 KiB <= 128 KiB.
+            // 1. Acquire 48 KiB active permit.
             let key0 = PioneerKey::new(0, 0, 0);
             let _reg0 = budget.register_pioneer(key0);
             let permit_a =
@@ -739,25 +729,6 @@ mod runtime_suite {
 
             Ok(())
         })
-    }
-
-    #[test]
-    fn segment_budget_drop_with_populated_cache_shrinks_accountant_to_zero() {
-        let accountant = StrictHostAccountant::new(1024 * 1024);
-        {
-            let budget = SegmentBudget::new(1024 * 1024)
-                .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>);
-            for i in 0..4u32 {
-                budget.cache_put(
-                    CacheKey::segment(7, u64::from(i) * 16_384, 16_384),
-                    BufferHandle::new_host(ByteBuffer::zeroed(16 * 1024)),
-                    16 * 1024,
-                );
-            }
-            assert_eq!(accountant.reserved_bytes(), 64 * 1024);
-        }
-        assert_eq!(accountant.reserved_bytes(), 0);
-        assert_eq!(accountant.underflows(), 0);
     }
 
     #[test]
@@ -1182,7 +1153,6 @@ mod runtime_suite {
                 .with_memory_budget_bytes(2 * 1024 * 1024)
                 .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(1024 * 1024, 8))
-                .without_page_cache()
                 .with_block_cache_tiered(DATA_CAP, PINNED_CAP, BLOCK_BYTES)
                 .build();
 
@@ -1377,7 +1347,6 @@ mod runtime_suite {
                 .with_memory_budget_bytes(TIGHT_CAP)
                 .with_accountant(Arc::clone(&tight_acc) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(BLOCK_BYTES, 1))
-                .without_page_cache()
                 .with_block_cache(512 * 1024, BLOCK_BYTES)
                 .build();
 
@@ -1419,7 +1388,6 @@ mod runtime_suite {
                 .with_memory_budget_bytes(SHARED_CAP)
                 .with_accountant(Arc::clone(&shared_acc) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(64 * 1024, 2))
-                .without_page_cache()
                 .with_block_cache(192 * 1024, BLOCK_BYTES)
                 .build();
 

@@ -20,14 +20,13 @@ use arrow_array::{Int32Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
+use scandal::compile::Blueprint;
 use scandal::compile::ZoneStats;
-use scandal::compile::{Blueprint, SumEmpty, SumNanPolicy, SumOverflow};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
-use scandal::morsel::SumResult;
 use scandal::plan::{ColMask, Plan};
-use scandal::{OrderMode, Progress, Scan, SumAccumulator};
+use scandal::{OrderMode, Progress, Scan};
 use scandal_iceberg::PosDeleteSource;
 use scandal_orc::OrcRowIndexZoneSource;
 use scandal_parquet::ParquetPlanBuilder;
@@ -365,70 +364,6 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
     // Exact combined rows across Vortex + Parquet + Iceberg + ORC:
     // [10, 20, 30, 40, 50, 60, 70, 90, 100, 110]
     assert_eq!(collected, vec![10, 20, 30, 40, 50, 60, 70, 90, 100, 110]);
-
-    // Cross-engine aggregate parity (DuckDB i128 vs Spark ANSI i64 vs ClickHouse Wrap+Zero)
-    let mut duckdb_sum = SumAccumulator::new(
-        SumOverflow::Checked,
-        SumEmpty::Null,
-        SumNanPolicy::Propagate,
-        false,
-    );
-    let mut spark_sum = SumAccumulator::new(
-        SumOverflow::Checked,
-        SumEmpty::Null,
-        SumNanPolicy::Propagate,
-        true,
-    );
-    let mut ch_sum = SumAccumulator::new(
-        SumOverflow::Wrapping,
-        SumEmpty::Zero,
-        SumNanPolicy::Skip,
-        true,
-    );
-    for &v in &collected {
-        duckdb_sum.push_i64(i64::from(v));
-        spark_sum.push_i64(i64::from(v));
-        ch_sum.push_i64(i64::from(v));
-    }
-    assert_eq!(duckdb_sum.finish_i64(), SumResult::Value(580));
-    assert_eq!(spark_sum.finish_i64(), SumResult::Value(580));
-    assert_eq!(ch_sum.finish_i64(), SumResult::Value(580));
-
-    // Overflow & empty-policy divergence across host engines:
-    let mut spark_ovf = SumAccumulator::new(
-        SumOverflow::Checked,
-        SumEmpty::Null,
-        SumNanPolicy::Propagate,
-        true,
-    );
-    spark_ovf.push_i64(i64::MAX);
-    spark_ovf.push_i64(1);
-    assert_eq!(spark_ovf.finish_i64(), SumResult::Overflow);
-
-    let mut ch_ovf = SumAccumulator::new(
-        SumOverflow::Wrapping,
-        SumEmpty::Zero,
-        SumNanPolicy::Skip,
-        true,
-    );
-    ch_ovf.push_i64(i64::MAX);
-    ch_ovf.push_i64(1);
-    assert_eq!(ch_ovf.finish_i64(), SumResult::Value(i128::from(i64::MIN)));
-
-    let empty_null = SumAccumulator::new(
-        SumOverflow::Checked,
-        SumEmpty::Null,
-        SumNanPolicy::Propagate,
-        true,
-    );
-    let empty_zero = SumAccumulator::new(
-        SumOverflow::Wrapping,
-        SumEmpty::Zero,
-        SumNanPolicy::Skip,
-        true,
-    );
-    assert_eq!(empty_null.finish_i64(), SumResult::Null);
-    assert_eq!(empty_zero.finish_i64(), SumResult::Value(0));
 }
 
 #[test]

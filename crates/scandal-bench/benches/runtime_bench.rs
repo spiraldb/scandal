@@ -946,8 +946,7 @@ async fn build_mode_engine(
         let mut builder = ScanRuntimeBuilder::new()
             .with_memory_budget_bytes(runtime_budget_bytes)
             .with_accountant(Arc::clone(&acc) as Arc<dyn HostMemoryAccountant>)
-            .with_io_limits(io_limits)
-            .without_page_cache();
+            .with_io_limits(io_limits);
         if mode.uses_warm_s3fifo() {
             builder = builder
                 .with_block_cache(args.cache_data_mib * MIB_USIZE, S3_CACHE_BLOCK_BYTES)

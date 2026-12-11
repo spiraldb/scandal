@@ -41,35 +41,6 @@ use super::evidence::EvidenceEvaluator;
 use super::mask::{QueryMasks, UnnestMaskSplit, apply_bound_rebound};
 use super::stats_expr::{CompiledConjunct, CompiledSubStructExpr};
 
-/// Overflow handling for `SumAccumulator` (`R13`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum SumOverflow {
-    Checked,
-    Wrapping,
-    Saturating,
-}
-
-/// Empty-input behavior for `SumAccumulator` (`R13`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum SumEmpty {
-    Null,
-    Zero,
-}
-
-/// NaN policy for `SumAccumulator` (`R13`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum SumNanPolicy {
-    Propagate,
-    Skip,
-}
-
-/// Float ordering for `MinMaxAccumulator` (`R13`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum AggFloatOrder {
-    SkipNaN,
-    TotalOrderNaNHigh,
-}
-
 #[derive(Clone)]
 struct SharedDynamicUpdates(Arc<[Option<DynamicExprUpdates>]>);
 
