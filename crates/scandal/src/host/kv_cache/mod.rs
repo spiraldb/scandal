@@ -23,6 +23,7 @@
 
 pub mod disk;
 pub mod entry;
+pub mod object_store;
 #[cfg(test)]
 mod tests;
 
@@ -52,6 +53,18 @@ pub enum TierBackend {
         /// Upper bound on the bytes the tier keeps on disk.
         capacity_bytes: u64,
     },
+    /// A self-expiring tier on an object store, such as an S3 Express One Zone directory bucket
+    /// or a GCS zonal bucket ([`object_store::ObjectStoreKvCache`]). Entries live at most
+    /// `max_ttl_secs`; add a lifecycle rule on the prefix or run
+    /// [`object_store::ObjectStoreKvCache::sweep_expired`] to delete them from the bucket.
+    ObjectStore {
+        /// The store, with credentials the host resolved.
+        store: Arc<dyn ::object_store::ObjectStore>,
+        /// Prefix the tier writes under; the sharing boundary between processes.
+        prefix: String,
+        /// Longest any entry lives; must be positive.
+        max_ttl_secs: u64,
+    },
     /// A backend the host built itself, such as a Redis or custom remote tier.
     Custom(Arc<dyn KvCache>),
 }
@@ -69,6 +82,15 @@ impl TierBackend {
                 path,
                 capacity_bytes,
             } => Arc::new(disk::LocalDiskKvCache::open(path, *capacity_bytes)?),
+            Self::ObjectStore {
+                store,
+                prefix,
+                max_ttl_secs,
+            } => Arc::new(object_store::ObjectStoreKvCache::new(
+                Arc::clone(store),
+                prefix.as_str(),
+                *max_ttl_secs,
+            )?),
             Self::Custom(backend) => Arc::clone(backend),
         })
     }

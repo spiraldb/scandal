@@ -123,3 +123,41 @@ async fn disk_tier_refills_memory_after_a_restart() -> VortexResult<()> {
     assert_eq!(stats[1].hits, 1);
     Ok(())
 }
+
+/// A shared object-store tier behind memory, holding only derived values, as a host would
+/// configure an S3 Express or GCS zonal bucket. A second process on the same prefix starts with
+/// an empty memory tier and is served from the bucket.
+#[tokio::test]
+async fn object_store_tier_is_shared_between_processes_on_one_prefix() -> VortexResult<()> {
+    let bucket: Arc<dyn ::object_store::ObjectStore> =
+        Arc::new(::object_store::memory::InMemory::new());
+    let config = |max_ttl_secs| {
+        KvCacheConfig::memory(1 << 20).with_tier(
+            TierConfig::new(
+                "zonal-bucket",
+                TierBackend::ObjectStore {
+                    store: Arc::clone(&bucket),
+                    prefix: "org-a/kv".to_owned(),
+                    max_ttl_secs,
+                },
+            )
+            .with_namespaces(NamespaceSet::DERIVED)
+            .with_max_entry_bytes(4 << 20),
+        )
+    };
+    assert!(
+        config(0).build_backend().is_err(),
+        "an object-store tier must expire entries"
+    );
+
+    let key = CacheKey::new(CacheNamespace::PredicateBitmap, [6; 32]);
+    let writer = config(86_400).build_backend()?;
+    writer
+        .put(key, ByteBuffer::from(vec![1u8; 16]), None, 0)
+        .await?;
+
+    let reader = config(86_400).build_backend()?;
+    assert!(reader.get(key).await?.is_some());
+    assert_eq!(reader.tier_stats()[1].hits, 1);
+    Ok(())
+}
