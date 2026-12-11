@@ -203,7 +203,7 @@ impl ScanArrayStream {
 
 impl Drop for ScanArrayStream {
     fn drop(&mut self) {
-        if self.cancel_on_drop {
+        if self.cancel_on_drop && !matches!(self.state, StreamState::Finished) {
             self.scan.cancel();
         }
         self.parked_registration = None;
@@ -294,6 +294,7 @@ impl Stream for ScanArrayStream {
                 }
                 Ok(DriveStep::Done) => {
                     this.state = StreamState::Finished;
+                    this.lease.mark_completed_cleanly();
                     this.lease.release();
                     if let Some(sl) = this.stream_lease.take() {
                         drop(sl);
