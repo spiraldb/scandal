@@ -1,0 +1,261 @@
+//! `.duckdb` tables as a [`FileFormat`]: opens one named table's catalog entry and plans scans of
+//! it, pruning `RowGroup`s with their `BaseStatistics`.
+//!
+//! One `.duckdb` file holds many tables, so a [`DuckDbFormat`] is configured with the table it
+//! reads ([`DuckDbFormat::table`]); every file it opens must define that table.
+
+mod summary;
+#[cfg(test)]
+mod tests;
+mod zones;
+
+use std::sync::Arc;
+
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
+use scandal::compile::{CompiledConjunct, EvidenceEvaluator};
+use scandal::format::{
+    FileFormat, FileMetadata, FilePlan, FileScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain,
+};
+use scandal::io::ObjectId;
+use scandal::plan::{AggRequest, EvidenceSource, IoCx};
+use vortex_array::ExecutionCtx;
+use vortex_array::dtype::DType;
+use vortex_array::scalar::Scalar;
+use vortex_error::{VortexResult, vortex_err};
+
+use crate::catalog::DuckDbTableMeta;
+use crate::deser::MetadataBlockStore;
+use crate::lazy::DuckDbOpenOptions;
+use crate::plan::{DuckDbDatabase, DuckDbPlanBuilder};
+use crate::stats::DuckDbRowGroupEvidence;
+
+/// One named table of `.duckdb` database files.
+#[derive(Clone, Debug)]
+pub struct DuckDbFormat {
+    table: Arc<str>,
+    options: DuckDbOpenOptions,
+}
+
+impl DuckDbFormat {
+    /// Reads table `name` (`"table"` or `"schema.table"`) with the default (local disk) open
+    /// options.
+    #[must_use]
+    pub fn table(name: impl Into<Arc<str>>) -> Self {
+        Self {
+            table: name.into(),
+            options: DuckDbOpenOptions::new(),
+        }
+    }
+
+    /// Opens files with `options`, such as [`DuckDbOpenOptions::s3`] for object storage.
+    #[must_use]
+    pub const fn with_open_options(mut self, options: DuckDbOpenOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// The table this format reads.
+    #[must_use]
+    pub fn table_name(&self) -> &str {
+        &self.table
+    }
+}
+
+impl FileFormat for DuckDbFormat {
+    fn name(&self) -> &'static str {
+        "duckdb"
+    }
+
+    fn extension(&self) -> &'static str {
+        "duckdb"
+    }
+
+    fn open<'a>(
+        &'a self,
+        object: ObjectId,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn FileMetadata>>> {
+        async move {
+            let metadata = DuckDbFileMetadata::open(object, &self.table, self.options, io).await?;
+            Ok(Arc::new(metadata) as Arc<dyn FileMetadata>)
+        }
+        .boxed()
+    }
+}
+
+/// One table of an opened `.duckdb` file: its catalog entry and the metadata blocks read so far.
+#[derive(Clone, Debug)]
+pub struct DuckDbFileMetadata {
+    table: Arc<DuckDbTableMeta>,
+    meta_store: Arc<MetadataBlockStore>,
+    lazy_row_groups: bool,
+    live_rows: u64,
+    /// Zone answers already computed, shared by clones.
+    zone_answers: Arc<ZoneAnswerCache>,
+}
+
+impl DuckDbFileMetadata {
+    /// Reads the catalog of the file registered as `object` and table `table`'s metadata.
+    pub async fn open(
+        object: ObjectId,
+        table: &str,
+        options: DuckDbOpenOptions,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<Self> {
+        let db = DuckDbDatabase::open_with_options(object, options, io).await?;
+        let meta = db.catalog().table(table).ok_or_else(|| {
+            vortex_err!(
+                "DuckDB table {table:?} not found in catalog (available: {:?})",
+                db.catalog()
+                    .tables
+                    .iter()
+                    .map(|t| format!("{}.{}", t.schema_name, t.table_name))
+                    .collect::<Vec<_>>()
+            )
+        })?;
+        Ok(Self::new(
+            Arc::new(meta.clone()),
+            Arc::clone(db.metadata_store()),
+            options.lazy_row_groups,
+        ))
+    }
+
+    /// Metadata for `table`, whose blocks are in `meta_store`; `lazy_row_groups` defers each
+    /// `RowGroup`'s column metadata to scan time.
+    #[must_use]
+    pub fn new(
+        table: Arc<DuckDbTableMeta>,
+        meta_store: Arc<MetadataBlockStore>,
+        lazy_row_groups: bool,
+    ) -> Self {
+        let live_rows = table.live_row_count();
+        Self {
+            table,
+            meta_store,
+            lazy_row_groups,
+            live_rows,
+            zone_answers: Arc::default(),
+        }
+    }
+
+    /// The table's catalog entry.
+    #[must_use]
+    pub const fn table(&self) -> &Arc<DuckDbTableMeta> {
+        &self.table
+    }
+
+    /// The file's metadata blocks.
+    #[must_use]
+    pub const fn metadata_store(&self) -> &Arc<MetadataBlockStore> {
+        &self.meta_store
+    }
+
+    /// Whether any `RowGroup` carries committed deletes.
+    #[must_use]
+    pub fn has_deletes(&self) -> bool {
+        self.table.has_deletes()
+    }
+
+    /// The non-empty `RowGroup`s the open-time conjuncts leave, and how many of the pruned ones
+    /// only the dynamic conjuncts pruned.
+    fn surviving_row_groups(
+        &self,
+        object: ObjectId,
+        request: &FileScanRequest,
+        io: &mut IoCx<'_>,
+    ) -> (Vec<usize>, u64) {
+        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+        let mut surviving = Vec::with_capacity(self.table.row_groups.len());
+        let mut dynamic_pruned = 0_u64;
+        for (rg, meta) in self.table.row_groups.iter().enumerate() {
+            if meta.tuple_count == 0 {
+                continue;
+            }
+            let evidence = DuckDbRowGroupEvidence::new(
+                Arc::clone(&self.table),
+                Arc::clone(&self.meta_store),
+                rg,
+            )
+            .with_object_id(object);
+            if !falsifies(&request.open_conjuncts, &evidence, io, &mut ctx) {
+                surviving.push(rg);
+            } else if request.has_open_dynamic_conjuncts
+                && !falsifies(&request.static_conjuncts, &evidence, io, &mut ctx)
+            {
+                dynamic_pruned += 1;
+            }
+        }
+        (surviving, dynamic_pruned)
+    }
+}
+
+/// Whether any of `conjuncts` proves no row of the zone `evidence` describes can match.
+fn falsifies(
+    conjuncts: &[CompiledConjunct],
+    evidence: &DuckDbRowGroupEvidence,
+    io: &mut IoCx<'_>,
+    ctx: &mut ExecutionCtx,
+) -> bool {
+    let bounds = evidence.zone_bounds();
+    conjuncts.iter().any(|conjunct| {
+        conjunct.falsify_proof.as_ref().is_some_and(|proof| {
+            matches!(
+                EvidenceEvaluator::eval_compiled_proof_now(proof, evidence, &bounds, io, ctx),
+                Some(Ok(mask)) if !mask.is_empty() && mask.value(0)
+            )
+        })
+    })
+}
+
+impl FileMetadata for DuckDbFileMetadata {
+    fn dtype(&self) -> &DType {
+        &self.table.struct_dtype
+    }
+
+    /// Rows that survive the table's committed deletes. Plans and zones address physical rows,
+    /// deleted ones included, so they may hold more.
+    fn row_count(&self) -> u64 {
+        self.live_rows
+    }
+
+    fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
+        self.summarize_from_statistics(request)
+    }
+
+    fn zone_aggregates(&self, requests: &[AggRequest], grain: ZoneGrain) -> Option<ZoneAnswers> {
+        let col = AggRequest::shared_top_field(requests)?;
+        // Every grain is the `RowGroup`: DuckDB keeps no finer statistics.
+        self.zone_answers
+            .get_or_answer(requests, grain, || self.answer_zones(col, requests))
+    }
+
+    /// Plans the table's surviving `RowGroup`s, each one zone of evidence with its deletes
+    /// applied. The hints change nothing: a `RowGroup` is already the unit DuckDB addresses, orders
+    /// and keeps statistics for, so every layout a hint asks for is the same plan.
+    fn plan<'a>(
+        &'a self,
+        object: ObjectId,
+        request: &'a FileScanRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<FilePlan>> {
+        async move {
+            let builder = DuckDbPlanBuilder::new(
+                object,
+                Arc::clone(&self.table),
+                Arc::clone(&self.meta_store),
+            )
+            .with_lazy_row_groups(self.lazy_row_groups);
+            if request.hints.row_address {
+                // Row addresses span the whole table, so nothing is pruned at open time.
+                return Ok(FilePlan::new(builder.build()?));
+            }
+            let (surviving, dynamic_zones_pruned) = self.surviving_row_groups(object, request, io);
+            Ok(FilePlan {
+                plan: builder.with_surviving_row_groups(surviving).build()?,
+                dynamic_zones_pruned,
+            })
+        }
+        .boxed()
+    }
+}
