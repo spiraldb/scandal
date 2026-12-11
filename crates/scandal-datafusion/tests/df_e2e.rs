@@ -502,11 +502,19 @@ async fn hash_join_dynamic_filter_prunes_zones_on_vortex_and_parquet() -> Vortex
     ] {
         // Use `target_partitions = 1` first to verify deterministic single-worker `zones_pruned_dynamic >= 2`
         // (where build completes before probe claims zones 0..2), AND `target_partitions = 4` for parallel parity!
-        for partitions in [1_usize, 4_usize] {
+        // Cold metadata (`cache_meta = false`) plans each file from a freshly read footer instead.
+        for (partitions, cache_meta) in [
+            (1_usize, true),
+            (4_usize, true),
+            (1_usize, false),
+            (4_usize, false),
+        ] {
             let run_cfg = SessionConfig::new().with_target_partitions(partitions);
             let ctx = SessionContext::new_with_config(run_cfg);
 
-            let t_cfg = ScandalTableConfig::new().with_target_morsel_rows(8_192);
+            let t_cfg = ScandalTableConfig::new()
+                .with_target_morsel_rows(8_192)
+                .with_cache_metadata(cache_meta);
             let fact_prov =
                 ScandalTableProvider::try_from_local_path(format, f_path, t_cfg.clone())
                     .await
@@ -570,7 +578,7 @@ async fn hash_join_dynamic_filter_prunes_zones_on_vortex_and_parquet() -> Vortex
                 probe_metrics_ok,
                 "Expected ScandalExec::metrics() to expose scandal counters ({format:?})"
             );
-            if partitions == 1 {
+            if partitions == 1 && cache_meta {
                 let pruned = probe_dyn_pruned.unwrap_or(0);
                 vortex_ensure!(
                     pruned >= 3,
@@ -3369,12 +3377,10 @@ async fn sf10_high_span_hash_join_row_predicate_and_q6_zone_cache_sql_parity() -
     assert_sql_parity(&oracle_ctx, &vx_ctx, q6_sql, true).await?;
 
     if let Some(files) = vx_prov.cached_files()
-        && let Some(CachedFileMetadata::Vortex {
-            decoded_zone_stats, ..
-        }) = files.first()
+        && let Some(CachedFileMetadata::Vortex(file)) = files.first()
     {
         vortex_ensure!(
-            !decoded_zone_stats.is_empty(),
+            !file.zone_stats_cache().is_empty(),
             "Expected DecodedZoneStatsCache to memoize decoded ZonedLayout stats segments"
         );
     } else {
@@ -3619,12 +3625,11 @@ async fn nested_struct_get_field_sql_prunes_sibling_leaves_with_zero_io_on_vorte
     let pq_payload_ranges = pq_leaf_ranges(7);
 
     // Extract exact physical segment byte ranges of unreferenced leaves on Vortex (`street`, `city`, `bio`, `payload`)!
-    let Some(CachedFileMetadata::Vortex {
-        footer: vx_footer, ..
-    }) = vx_prov.cached_files().and_then(|f| f.first())
+    let Some(CachedFileMetadata::Vortex(vx_file)) = vx_prov.cached_files().and_then(|f| f.first())
     else {
         vortex_error::vortex_bail!("Expected CachedFileMetadata::Vortex on vx_prov");
     };
+    let vx_footer = vx_file.footer();
     let seg_map = vx_footer.segment_map();
     let root_layout = vx_footer.layout();
     // Root `StructLayout` slots: `0` = validity (none), `1` = `id`, `2` = `user`, `3` = `payload` —

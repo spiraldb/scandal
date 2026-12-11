@@ -638,8 +638,8 @@ pub async fn open_footer_sans_io(
 }
 
 #[derive(Debug)]
-struct EmptyVortexLeaf {
-    dtype: DType,
+pub(crate) struct EmptyVortexLeaf {
+    pub(crate) dtype: DType,
 }
 
 impl LeafNode for EmptyVortexLeaf {

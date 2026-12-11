@@ -1,0 +1,234 @@
+//! Vortex as a [`FileFormat`]: opens a file's footer and zone maps once, then plans each query's
+//! scan from them.
+
+mod plan;
+#[cfg(test)]
+mod tests;
+mod zone_maps;
+mod zone_stats;
+
+use std::fmt;
+use std::sync::Arc;
+
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
+use scandal::compile::CompiledConjunct;
+use scandal::format::{FileFormat, FileMetadata, FilePlan, FileScanRequest};
+use scandal::io::ObjectId;
+use scandal::plan::{AggRequest, FieldId, IoCx, ScanQuery};
+use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::DType;
+use vortex_array::scalar::Scalar;
+use vortex_error::VortexResult;
+use vortex_file::Footer;
+use vortex_session::VortexSession;
+
+pub use self::zone_stats::{CachedVortexZoneBounds, VortexZoneStatEntry};
+use crate::{DecodedZoneStatsCache, VortexPlanBuilder};
+
+/// The Vortex file format.
+#[derive(Clone, Debug)]
+pub struct VortexFormat {
+    session: VortexSession,
+}
+
+impl VortexFormat {
+    /// A format that decodes with `session`'s encodings.
+    #[must_use]
+    pub const fn new(session: VortexSession) -> Self {
+        Self { session }
+    }
+}
+
+impl FileFormat for VortexFormat {
+    fn name(&self) -> &'static str {
+        "vortex"
+    }
+
+    fn extension(&self) -> &'static str {
+        "vortex"
+    }
+
+    fn open<'a>(
+        &'a self,
+        object: ObjectId,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn FileMetadata>>> {
+        async move {
+            let file = VortexFileMetadata::open(object, self.session.clone(), io).await?;
+            Ok(Arc::new(file) as Arc<dyn FileMetadata>)
+        }
+        .boxed()
+    }
+}
+
+/// A Vortex file's footer and the zone-map segments of its columns, with per-column zone
+/// statistics decoded on first use and kept for later queries.
+pub struct VortexFileMetadata {
+    footer: Footer,
+    zone_segments: Arc<FxHashMap<u32, BufferHandle>>,
+    zone_bounds: RwLock<CachedVortexZoneBounds>,
+    zone_stats: Arc<DecodedZoneStatsCache>,
+    session: VortexSession,
+}
+
+impl fmt::Debug for VortexFileMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VortexFileMetadata")
+            .field("row_count", &self.footer.layout().row_count())
+            .field("zone_segments", &self.zone_segments.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl VortexFileMetadata {
+    /// Reads the footer of the file registered as `object` on `io`'s scheduler, and prefetches the
+    /// zone-map segment of every zoned column.
+    pub async fn open(
+        object: ObjectId,
+        session: VortexSession,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<Self> {
+        let scheduler = Arc::clone(io.scheduler());
+        let mut builder = VortexPlanBuilder::new(session.clone(), object);
+        if let Some(identity) = scheduler.object_identity(object) {
+            builder = builder.with_object_identity(identity);
+        }
+        let (footer, _) = builder
+            .open_sans_io(scheduler.object_len(object), io)
+            .await?;
+        let zone_segments = Self::prefetch_zone_segments(&footer, object, io).await?;
+        Ok(Self::new(footer, zone_segments, session))
+    }
+
+    /// Wraps an already-read `footer`, with no zone-map segments prefetched: planning fetches the
+    /// ones it needs.
+    #[must_use]
+    pub fn from_footer(footer: Footer, session: VortexSession) -> Self {
+        Self::new(footer, FxHashMap::default(), session)
+    }
+
+    fn new(
+        footer: Footer,
+        zone_segments: FxHashMap<u32, BufferHandle>,
+        session: VortexSession,
+    ) -> Self {
+        Self {
+            footer,
+            zone_segments: Arc::new(zone_segments),
+            zone_bounds: RwLock::new(FxHashMap::default()),
+            zone_stats: Arc::new(DecodedZoneStatsCache::new()),
+            session,
+        }
+    }
+
+    /// The file's footer.
+    #[must_use]
+    pub const fn footer(&self) -> &Footer {
+        &self.footer
+    }
+
+    /// Prefetched zone-map segments, keyed by segment id.
+    #[must_use]
+    pub fn zone_segments(&self) -> &Arc<FxHashMap<u32, BufferHandle>> {
+        &self.zone_segments
+    }
+
+    /// Decoded zone-map tables, shared with the plans built from this file.
+    #[must_use]
+    pub const fn zone_stats_cache(&self) -> &Arc<DecodedZoneStatsCache> {
+        &self.zone_stats
+    }
+}
+
+impl FileMetadata for VortexFileMetadata {
+    fn dtype(&self) -> &DType {
+        self.footer.layout().dtype()
+    }
+
+    fn row_count(&self) -> u64 {
+        self.footer.layout().row_count()
+    }
+
+    fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
+        request
+            .is_row_count()
+            .then(|| request.try_satisfy_from_zone_stats(None, self.row_count(), None))
+            .flatten()
+    }
+
+    fn plan<'a>(
+        &'a self,
+        object: ObjectId,
+        request: &'a FileScanRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<FilePlan>> {
+        async move {
+            let params = VortexScanParams::for_request(request, self.dtype());
+            let (plan, dynamic_zones_pruned) = self.plan_scan(object, &params, io).await?;
+            Ok(FilePlan {
+                plan,
+                dynamic_zones_pruned,
+            })
+        }
+        .boxed()
+    }
+}
+
+/// How to lay out one scan of a Vortex file.
+#[derive(Clone, Debug)]
+pub struct VortexScanParams<'a> {
+    /// Conjuncts known before the scan started.
+    pub static_conjuncts: &'a [CompiledConjunct],
+    /// Conjuncts to prune with at open time.
+    pub open_conjuncts: &'a [CompiledConjunct],
+    /// Whether `open_conjuncts` adds dynamic conjuncts to `static_conjuncts`.
+    pub has_open_dynamic_conjuncts: bool,
+    /// Columns whose per-zone statistics the plan must carry for dynamic filters.
+    pub dynamic_zone_cols: &'a [FieldId],
+    /// What to read and evaluate.
+    pub scan_query: Option<Arc<ScanQuery>>,
+    /// Preferred rows per morsel.
+    pub target_morsel_rows: Option<u64>,
+    /// Split morsels along the file's natural chunk boundaries.
+    pub prefer_natural_chunks: bool,
+    /// Keep each zone in its own morsel.
+    pub one_zone_per_morsel: bool,
+    /// Workers that will scan the plan concurrently; sizes [`VortexFileMetadata::plan_scan`]'s
+    /// shared state, and is ignored by [`VortexFileMetadata::plan_dynamic_zones`].
+    pub expected_workers: usize,
+}
+
+impl<'a> VortexScanParams<'a> {
+    /// The layout `request` asks for, resolving projections against `dtype` when the request
+    /// carries no [`ScanQuery`].
+    #[must_use]
+    pub fn for_request(request: &'a FileScanRequest, dtype: &DType) -> Self {
+        let hints = &request.hints;
+        let one_zone_per_morsel =
+            hints.zone_order.is_some() || hints.ordered.is_some() || hints.index_probe;
+        let (static_conjuncts, open_conjuncts): (&[CompiledConjunct], &[CompiledConjunct]) =
+            if hints.row_address {
+                (&[], &[])
+            } else {
+                (&request.static_conjuncts, &request.open_conjuncts)
+            };
+        Self {
+            static_conjuncts,
+            open_conjuncts,
+            has_open_dynamic_conjuncts: request.has_open_dynamic_conjuncts && !hints.row_address,
+            dynamic_zone_cols: &hints.dynamic_zone_cols,
+            scan_query: Some(
+                request.scan_query.clone().unwrap_or_else(|| {
+                    Arc::new(ScanQuery::from_blueprint(&request.blueprint, dtype))
+                }),
+            ),
+            target_morsel_rows: hints.target_morsel_rows,
+            prefer_natural_chunks: hints.target_morsel_rows.is_none() && !one_zone_per_morsel,
+            one_zone_per_morsel,
+            expected_workers: hints.expected_workers,
+        }
+    }
+}

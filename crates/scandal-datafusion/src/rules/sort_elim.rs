@@ -669,11 +669,8 @@ pub(crate) fn extract_all_table_zones(
                 }
                 all_zones.extend(file_zones);
             }
-            CachedFileMetadata::Vortex {
-                footer,
-                zone_segments,
-                ..
-            } => {
+            CachedFileMetadata::Vortex(file) => {
+                let (footer, zone_segments) = (file.footer(), file.zone_segments());
                 all_parquet_page_granular = false;
                 let file_zones = extract_vortex_file_zones(
                     footer,
@@ -1241,11 +1238,8 @@ fn extract_topk_reorderable_zones(
                     all_zones.extend(file_zones);
                 }
             }
-            CachedFileMetadata::Vortex {
-                footer,
-                zone_segments,
-                ..
-            } => {
+            CachedFileMetadata::Vortex(file) => {
+                let (footer, zone_segments) = (file.footer(), file.zone_segments());
                 let file_zones = extract_vortex_file_zones(
                     footer,
                     zone_segments,

@@ -40,7 +40,9 @@ use scandal::{ScanKvCache, ScanOptions};
 use scandal_parquet::ParquetPlanBuilder;
 use scandal_parquet::format::dict_pushdown_cols;
 use scandal_tokio::SharedIoPump;
-use scandal_vortex::{DEFAULT_VORTEX_MORSEL_ROWS, VortexPlanBuilder};
+use scandal_vortex::{
+    DEFAULT_VORTEX_MORSEL_ROWS, VortexFileMetadata, VortexPlanBuilder, VortexScanParams,
+};
 use tokio::sync::OnceCell;
 use vortex_array::dtype::DType;
 use vortex_arrow::ArrowSessionExt;
@@ -1232,7 +1234,7 @@ impl ScandalExec {
                     };
                     let is_cloud_storage = !self.storage.is_local();
                     let _ = is_cloud_storage;
-                    let parquet_request = Arc::new(
+                    let file_request = Arc::new(
                         FileScanRequest::new(Arc::clone(&blueprint))
                             .with_pruning(
                                 Arc::from(static_bp.conjuncts.as_slice()),
@@ -1276,7 +1278,6 @@ impl ScandalExec {
                                 let sess = self.vortex_session.clone();
                                 let obj_ident = obj_ident.clone();
                                 let bp = Arc::clone(&blueprint);
-                                let st_bp = Arc::clone(&static_bp);
                                 let open_bp = Arc::clone(&open_pruning_bp);
                                 let dyn_counter = Arc::clone(&dyn_pruned_counter);
                                 let cols_for_open = open_cols.clone();
@@ -1289,7 +1290,7 @@ impl ScandalExec {
                                 let duck_tbl = self.config.duckdb_table.clone();
                                 let rb_for_file = runtime_bloom_opt.clone();
                                 let vx_idx_for_file = vx_bloom_idx_opt.clone();
-                                let pq_request = Arc::clone(&parquet_request);
+                                let file_req = Arc::clone(&file_request);
                                 let cached_item = self
                                     .cached_files
                                     .as_ref()
@@ -1306,7 +1307,7 @@ impl ScandalExec {
                                             )) = cached_item.as_ref()
                                             {
                                                 let file_plan = drive_with_pump(
-                                                    file.plan(obj_id, &pq_request, &mut io_cx),
+                                                    file.plan(obj_id, &file_req, &mut io_cx),
                                                     &pmp,
                                                 )
                                                 .await
@@ -1419,54 +1420,23 @@ impl ScandalExec {
                                                 || is_ordered_scan
                                                 || rb_for_file.is_some()
                                                 || vx_idx_for_file.is_some();
-                                            let raw_plan = if let Some(CachedFileMetadata::Vortex {
-                                                footer,
-                                                zone_segments,
-                                                decoded_zone_bounds,
-                                                decoded_zone_stats,
-                                            }) = cached_item
+                                            let raw_plan = if let Some(CachedFileMetadata::Vortex(
+                                                file,
+                                            )) = cached_item.as_ref()
                                             {
-                                                let st_conj: &[scandal::compile::CompiledConjunct] =
-                                                    if with_row_addr {
-                                                        &[]
-                                                    } else {
-                                                        &st_bp.conjuncts
-                                                    };
-                                                let op_conj: &[scandal::compile::CompiledConjunct] =
-                                                    if with_row_addr {
-                                                        &[]
-                                                    } else {
-                                                        &open_bp.conjuncts
-                                                    };
-                                                let (plan, dyn_pruned) = drive_with_pump(
-                                                    build_vortex_from_cached(
-                                                        &footer,
-                                                        &zone_segments,
-                                                        Some(&decoded_zone_bounds),
-                                                        Some(&decoded_zone_stats),
-                                                        obj_id,
-                                                        obj_ident,
-                                                        &sess,
-                                                        st_conj,
-                                                        op_conj,
-                                                        has_open_dyn_preds && !with_row_addr,
-                                                        &dyn_cols,
-                                                        sq,
-                                                        target_rows,
-                                                        cfg_morsel.is_none() && !want_one_zone_vx,
-                                                        want_one_zone_vx,
-                                                        self.output_partitions,
-                                                        &mut io_cx,
-                                                    ),
+                                                let file_plan = drive_with_pump(
+                                                    file.plan(obj_id, &file_req, &mut io_cx),
                                                     &pmp,
                                                 )
                                                 .await
                                                 .map_err(vortex_to_df_err)?;
-                                                if dyn_pruned > 0 {
-                                                    dyn_counter
-                                                        .fetch_add(dyn_pruned, Ordering::Relaxed);
+                                                if file_plan.dynamic_zones_pruned > 0 {
+                                                    dyn_counter.fetch_add(
+                                                        file_plan.dynamic_zones_pruned,
+                                                        Ordering::Relaxed,
+                                                    );
                                                 }
-                                                plan
+                                                file_plan.plan
                                             } else {
                                                 let builder =
                                                     VortexPlanBuilder::new(sess.clone(), obj_id)
@@ -1519,24 +1489,27 @@ impl ScandalExec {
                                                         } else {
                                                             &open_bp.conjuncts
                                                         };
+                                                    let params = VortexScanParams {
+                                                        static_conjuncts: wrap_conj,
+                                                        open_conjuncts: wrap_conj,
+                                                        has_open_dynamic_conjuncts: false,
+                                                        dynamic_zone_cols: &dyn_cols,
+                                                        scan_query: sq,
+                                                        target_morsel_rows: target_rows,
+                                                        prefer_natural_chunks: cfg_morsel
+                                                            .is_none()
+                                                            && !want_one_zone_vx,
+                                                        one_zone_per_morsel: want_one_zone_vx,
+                                                        expected_workers: self.output_partitions,
+                                                    };
+                                                    let file = VortexFileMetadata::from_footer(
+                                                        footer,
+                                                        sess.clone(),
+                                                    );
                                                     let (plan, _) = drive_with_pump(
-                                                        wrap_vortex_dynamic_zones(
-                                                            &footer,
-                                                            &FxHashMap::default(),
-                                                            None,
-                                                            None,
+                                                        file.plan_dynamic_zones(
                                                             obj_id,
-                                                            obj_ident,
-                                                            &sess,
-                                                            wrap_conj,
-                                                            wrap_conj,
-                                                            false,
-                                                            &dyn_cols,
-                                                            sq,
-                                                            target_rows,
-                                                            cfg_morsel.is_none()
-                                                                && !want_one_zone_vx,
-                                                            want_one_zone_vx,
+                                                            &params,
                                                             &mut io_cx,
                                                         ),
                                                         &pmp,
