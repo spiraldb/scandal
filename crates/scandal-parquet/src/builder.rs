@@ -1053,8 +1053,8 @@ struct StaticLiveRowsDeleteSource {
 }
 
 impl DeleteSource for StaticLiveRowsDeleteSource {
-    fn initial_keep(&self) -> Option<&RowSet> {
-        Some(&self.live)
+    fn preloaded(&self) -> scandal::plan::PreloadedDeletes<'_> {
+        scandal::plan::PreloadedDeletes::Included(&self.live)
     }
 
     fn fetch_deleted(

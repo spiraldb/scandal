@@ -66,6 +66,12 @@ impl Drop for TransientFlightCleanup<'_> {
 }
 
 impl ScanKvCache {
+    /// Returns `true` when the underlying [`KvCache`] backend is purely in-memory.
+    #[must_use]
+    pub fn is_in_memory(&self) -> bool {
+        self.backend.is_in_memory()
+    }
+
     /// Creates a [`ScanKvCache`] wrapping `backend` with [`CostBenefitPolicy::default()`] and a
     /// `1,024`-job / `64 MiB` non-blocking write queue.
     #[must_use]

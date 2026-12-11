@@ -149,8 +149,11 @@ impl PosDeleteSource {
 }
 
 impl DeleteSource for PosDeleteSource {
-    fn initial_mask(&self) -> Option<&RowSet> {
-        self.initial.as_ref()
+    fn preloaded(&self) -> scandal::plan::PreloadedDeletes<'_> {
+        match &self.initial {
+            Some(mask) => scandal::plan::PreloadedDeletes::Excluded(mask),
+            None => scandal::plan::PreloadedDeletes::Lazy,
+        }
     }
 
     fn fetch_deleted(

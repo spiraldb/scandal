@@ -690,6 +690,199 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
 }
 
 #[test]
+fn splitter_descriptor_wire_roundtrip_and_zero_metadata_gets_on_remote_workers() -> VortexResult<()>
+{
+    let session = make_session();
+
+    // Write slightly larger Vortex + Parquet files so data segments sit before the footer tail!
+    let vx_bytes = write_vortex_file(&session, 0..2_000, 500)?;
+    let pq_bytes = write_parquet_file(2_000..4_000, 1_000, 250)?;
+
+    // Coordinator splits into 4 partitions and captures footer bytes via `PrefetchedMetaStore`.
+    let coord_sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
+    let mut coord_store = InMemStore::default();
+    let vx_id = coord_store.register_object(
+        &coord_sched,
+        "s3://dist/shard-a.vortex",
+        vx_bytes.clone(),
+        None,
+    );
+    let pq_id = coord_store.register_object(
+        &coord_sched,
+        "s3://dist/shard-b.parquet",
+        pq_bytes.clone(),
+        None,
+    );
+
+    let dt = table_dtype();
+    let qp = Arc::new(VortexQueryPlan::from_blueprint(
+        Arc::new(Blueprint::project_all(&dt, None)),
+        &dt,
+    ));
+    let coord_plan = Arc::new(Plan::Concat {
+        row_count: 4_000,
+        dtype: dt.clone(),
+        children: vec![
+            Arc::new(Plan::Lazy(Arc::new(
+                VortexLazyTableFile::new(vx_id, dt.clone(), session.clone(), qp)
+                    .with_known_row_count(2_000)
+                    .with_known_file_size(Some(vx_bytes.len() as u64)),
+            ))),
+            Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
+                ParquetMetadataLoader::new(pq_id, pq_bytes.len() as u64),
+                2_000,
+                dt,
+                Arc::from([]),
+                session.clone(),
+            )))),
+        ],
+    });
+
+    let meta_store = PrefetchedMetaStore::new();
+    let mut splitter = Scan::splitter(coord_plan, 4)
+        .with_scheduler(Arc::clone(&coord_sched))
+        .with_meta_store(Arc::clone(&meta_store))
+        .with_child_sources(["s3://dist/shard-a.vortex", "s3://dist/shard-b.parquet"]);
+    let (splits, _) = drive_splitter(&mut splitter, &mut coord_store, Some(&meta_store))?;
+    assert_eq!(splits.len(), 4);
+
+    // Serialize ONLY the wire `SplitDescriptor`s (`Bytes`) to simulate RPC dispatch to 4 stateless remote workers!
+    let wire_payloads: Vec<Bytes> = splits
+        .iter()
+        .map(|sp| SplitDescriptor::encode_batch(&sp.descriptors))
+        .collect();
+
+    let bp = Arc::new(Blueprint::project_all(&table_dtype(), None));
+    let mut remote_union_rows = Vec::with_capacity(4_000);
+    let mut remote_metadata_gets = 0usize;
+
+    for wire in wire_payloads {
+        let decoded = SplitDescriptor::decode_batch(wire)?;
+        assert_eq!(decoded.len(), 1);
+        let desc = &decoded[0];
+        assert!(desc.prefetched_meta.is_some());
+
+        // Single-descriptor roundtrip check as well:
+        let single_rt = SplitDescriptor::from_bytes(desc.to_bytes())?;
+        assert_eq!(&single_rt, desc);
+
+        // Spin up a completely isolated remote worker `IoScheduler`!
+        let worker_sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
+        let is_vortex = desc.source_id.ends_with(".vortex");
+        let raw_file = if is_vortex { &vx_bytes } else { &pq_bytes };
+        let file_len = raw_file.len() as u64;
+        let obj_id = worker_sched.register(ObjectSpec::new(
+            ObjectIdentity::named(Arc::clone(&desc.source_id)),
+            64,
+            None,
+            Some(file_len),
+        ));
+
+        let open_scope = worker_sched.scope();
+        let mut open_sess = worker_sched.session(&open_scope);
+        let _ = desc.seed_tail_in_scheduler(&worker_sched, obj_id, file_len, &open_scope);
+
+        // Open the remote file plan using `desc.satisfy_tail_read(...)` — assert ZERO storage GETs during open!
+        let full_file_plan = if is_vortex {
+            let builder =
+                VortexPlanBuilder::new(session.clone(), obj_id).with_initial_read_size(4_096);
+            let mut fut = Box::pin(async {
+                let mut io_cx = IoCx::new(&worker_sched, &mut open_sess, Some(&open_scope));
+                builder.open_sans_io(Some(file_len), &mut io_cx).await
+            });
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            loop {
+                match fut.as_mut().poll(&mut cx) {
+                    std::task::Poll::Ready(res) => break res?.1,
+                    std::task::Poll::Pending => {
+                        let mut pending = Vec::new();
+                        worker_sched.take_reads(usize::MAX, &mut pending);
+                        for pr in pending {
+                            if let Some(hit) = desc.satisfy_tail_read(file_len, &pr.read) {
+                                worker_sched.complete(pr.id, Ok(hit));
+                            } else {
+                                remote_metadata_gets += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let builder = ParquetPlanBuilder::new(session.clone(), obj_id).with_file_len(file_len);
+            let cols = ColMask::all();
+            let mut fut = Box::pin(async {
+                let mut io_cx = IoCx::new(&worker_sched, &mut open_sess, Some(&open_scope));
+                builder.open_pruned(file_len, &cols, &[], &mut io_cx).await
+            });
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            loop {
+                match fut.as_mut().poll(&mut cx) {
+                    std::task::Poll::Ready(res) => break res?,
+                    std::task::Poll::Pending => {
+                        let mut pending = Vec::new();
+                        worker_sched.take_reads(usize::MAX, &mut pending);
+                        for pr in pending {
+                            if let Some(hit) = desc.satisfy_tail_read(file_len, &pr.read) {
+                                worker_sched.complete(pr.id, Ok(hit));
+                            } else {
+                                remote_metadata_gets += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let sliced_remote_plan = WindowedPlan::slice(&full_file_plan, desc.row_range.clone());
+        let mut worker_store = InMemStore::default();
+        worker_store.by_id.insert(obj_id, raw_file.clone());
+        worker_store
+            .by_name
+            .insert(Arc::clone(&desc.source_id), raw_file.clone());
+
+        let rows = execute_scan_rows(
+            &session,
+            sliced_remote_plan,
+            Arc::clone(&bp),
+            worker_sched,
+            &mut worker_store,
+            2,
+        )?;
+        assert_eq!(rows.len(), 1_000);
+        remote_union_rows.extend(rows);
+    }
+
+    assert_eq!(
+        remote_metadata_gets, 0,
+        "Remote workers must issue 0 redundant metadata/footer GETs when prefetched_meta is shipped!"
+    );
+    let expected_ids: Vec<i64> = (0..4_000).collect();
+    let got_ids: Vec<i64> = remote_union_rows.iter().map(|(id, _, _)| *id).collect();
+    assert_eq!(got_ids, expected_ids);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct CountingDeleteSource {
+    deleted: RowSet,
+    fetch_calls: Arc<AtomicUsize>,
+}
+
+impl DeleteSource for CountingDeleteSource {
+    fn fetch_deleted(
+        &self,
+        surviving: &RowSet,
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<RowSet>> {
+        self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+        let out = surviving.intersect(&self.deleted);
+        Box::pin(async move { Ok(out) })
+    }
+}
+
+#[test]
 fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> VortexResult<()> {
     let session = make_session();
 

@@ -1870,10 +1870,6 @@ struct LazyObjectPuffinDvSource {
 }
 
 impl DeleteSource for LazyObjectPuffinDvSource {
-    fn initial_mask(&self) -> Option<&RowSet> {
-        None
-    }
-
     fn fetch_deleted(
         &self,
         surviving: &RowSet,

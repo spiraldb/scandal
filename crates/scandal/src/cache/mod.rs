@@ -164,6 +164,11 @@ pub trait KvCache: Send + Sync + fmt::Debug + 'static {
     fn name(&self) -> &'static str {
         "kv_cache"
     }
+
+    /// Returns `true` when this backend stores entries purely in process RAM (e.g. `MemoryKvCache`).
+    fn is_in_memory(&self) -> bool {
+        false
+    }
 }
 
 /// In-memory scan-resistant [`KvCache`] backed by [`S3FifoCache`].
@@ -243,6 +248,10 @@ impl KvCache for MemoryKvCache {
 
     fn name(&self) -> &'static str {
         "memory_s3_fifo"
+    }
+
+    fn is_in_memory(&self) -> bool {
+        true
     }
 }
 

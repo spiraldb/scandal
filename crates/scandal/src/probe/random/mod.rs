@@ -115,8 +115,8 @@ mod tests {
     }
 
     impl DeleteSource for InitialMaskOnlyDelete {
-        fn initial_mask(&self) -> Option<&RowSet> {
-            Some(&self.deleted)
+        fn preloaded(&self) -> crate::PreloadedDeletes<'_> {
+            crate::PreloadedDeletes::Excluded(&self.deleted)
         }
 
         fn fetch_deleted(
