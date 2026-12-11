@@ -4,7 +4,6 @@
 //! or reverse sort direction (`OrderMode::Reverse`).
 
 use std::any::Any;
-use std::cmp::Ordering;
 use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch};
@@ -27,24 +26,14 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use scandal::compile::{EvidenceEvaluator, ZoneStats};
-use scandal::format::{FileMetadata, ZoneGrain};
+use scandal::format::ZoneGrain;
 use scandal::kernel::SortDirection;
-use scandal::plan::{AggRequest, FieldId, IsSortedDescending};
+use scandal::plan::FieldId;
 use scandal::scan::OrderMode;
-use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::fns::nan_count::NanCount;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
-use vortex_array::aggregate_fn::{AggregateFnVTableExt as _, EmptyOptions, NumericalAggregateOpts};
-use vortex_array::dtype::DType;
-use vortex_array::scalar::Scalar;
 
+use super::zone_order::TableZones;
 use crate::exec::ScandalExec;
-use crate::expr::DynamicValue;
-use crate::provider::{CachedFileMetadata, ScandalFormat};
+use crate::provider::ScandalFormat;
 
 /// Eliminates `SortExec` (and `SortPreservingMergeExec`) above [`ScandalExec`] when file/zone
 /// `[min, max]` bounds are globally monotonic and non-overlapping, rewriting [`ScandalExec`] to
@@ -147,19 +136,6 @@ enum ChainStep {
     Projection(Arc<ProjectionExec>),
     Filter(Arc<FilterExec>),
     PassthroughUnary(Arc<dyn ExecutionPlan>),
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct ZoneBoundSummary {
-    pub(crate) row_count: u64,
-    pub(crate) min: Option<DynamicValue>,
-    pub(crate) max: Option<DynamicValue>,
-    pub(crate) null_count: u64,
-    pub(crate) is_exact: bool,
-    pub(crate) has_nan: bool,
-    /// Whether physical rows inside this zone are proven sorted ascending (`Some(false)`) or
-    /// descending (`Some(true)`).
-    pub(crate) intra_sorted_desc: Option<bool>,
 }
 
 fn downcast_plan<T: 'static>(plan: &Arc<dyn ExecutionPlan>) -> Option<&T> {
@@ -284,45 +260,34 @@ fn try_eliminate_sort(
         .filter(|(name, _)| name == lead_field.name())
         .map(|(_, ord)| ord.direction == SortDirection::Descending);
 
-    let Some((zones, page_granular_parquet)) = extract_all_table_zones(
+    let Some(table) = TableZones::read(
         cached_files,
         lead_col,
+        ZoneGrain::Finest,
         lead_field.is_nullable(),
         is_float,
-        declared_dir_opt,
     ) else {
         return Ok(None);
     };
-
-    if zones.is_empty() {
+    let zone_count = table.zone_count();
+    if zone_count == 0 {
         return Ok(None);
     }
+    let order = table.order(declared_dir_opt);
 
-    let all_intra_asc = !is_multi_key && zones.iter().all(|z| z.intra_sorted_desc == Some(false));
-    let all_intra_desc = !is_multi_key && zones.iter().all(|z| z.intra_sorted_desc == Some(true));
-    let all_constant = !is_multi_key
-        && zones.iter().all(|z| {
-            z.row_count <= 1
-                || z.null_count == z.row_count
-                || (z.null_count == 0 && z.min.is_some() && z.min == z.max)
-        });
+    let all_intra_asc = !is_multi_key && order.all_ascending;
+    let all_intra_desc = !is_multi_key && order.all_descending;
+    let all_constant = !is_multi_key && order.all_constant;
 
     // Reject single-zone files that carry zero intra-zone sort proof (a 1-zone unsorted table
     // trivially has 0 inter-zone overlaps, so eliminating `SortExec` would be unsound).
-    if zones.len() <= 1 && !all_intra_asc && !all_intra_desc && !all_constant {
+    if zone_count <= 1 && !all_intra_asc && !all_intra_desc && !all_constant {
         return Ok(None);
     }
 
     // Reject multi-key sort with float primary key if any zone straddles `±0.0`.
-    if is_float && is_multi_key {
-        for z in &zones {
-            if let (Some(DynamicValue::F64(lo)), Some(DynamicValue::F64(hi))) = (&z.min, &z.max)
-                && *lo <= 0.0
-                && *hi >= 0.0
-            {
-                return Ok(None);
-            }
-        }
+    if is_float && is_multi_key && order.straddles_zero {
+        return Ok(None);
     }
 
     let want_opts = primary.options;
@@ -334,8 +299,7 @@ fn try_eliminate_sort(
         || (!want_opts.descending && all_intra_desc);
 
     let chosen_mode: Option<(OrderMode, bool)> = if allow_forward
-        && check_zone_sequence(
-            &zones,
+        && order.check_sequence(
             false,
             want_opts,
             forward_intra_proven,
@@ -344,8 +308,7 @@ fn try_eliminate_sort(
         ) {
         Some((OrderMode::RowOrdered, !forward_intra_proven))
     } else if allow_reverse
-        && check_zone_sequence(
-            &zones,
+        && order.check_sequence(
             true,
             want_opts,
             reverse_intra_proven,
@@ -364,9 +327,10 @@ fn try_eliminate_sort(
 
     // Guard single-batch intra-zone sort memory: if any unsorted zone exceeds 256K rows,
     // keep DataFusion's spillable `SortExec` instead of sorting an unbounded batch in RAM.
-    if verify_intra_zone && zones.iter().any(|z| z.row_count > 262_144) {
+    if verify_intra_zone && order.max_rows > 262_144 {
         return Ok(None);
     }
+    let page_granular_parquet = table.fine();
 
     let can_push_limit_to_scan = eff_fetch.is_some()
         && !verify_intra_zone
@@ -532,266 +496,6 @@ fn supports_ordered_zonemap_type(dt: &DataType) -> bool {
     )
 }
 
-fn check_zone_sequence(
-    zones: &[ZoneBoundSummary],
-    reverse: bool,
-    want_opts: SortOptions,
-    allow_boundary_tie: bool,
-    all_intra_asc: bool,
-    all_intra_desc: bool,
-) -> bool {
-    // Reject if metadata proves intra-zone order contradicts the emitted row order on non-constant zones.
-    let has_non_constant = zones.iter().any(|z| {
-        z.row_count > 1 && z.null_count < z.row_count && (z.min.is_none() || z.min != z.max)
-    });
-    if has_non_constant {
-        if !reverse {
-            if (want_opts.descending && all_intra_asc) || (!want_opts.descending && all_intra_desc)
-            {
-                return false;
-            }
-        } else if (want_opts.descending && all_intra_desc)
-            || (!want_opts.descending && all_intra_asc)
-        {
-            return false;
-        }
-    }
-
-    let ordered: Vec<&ZoneBoundSummary> = if reverse {
-        zones.iter().rev().collect()
-    } else {
-        zones.iter().collect()
-    };
-
-    // Sound null-placement verification:
-    // Either `null_count == 0` across every zone, or nulls exist strictly inside all-null zones
-    // (`null_count == row_count`) placed contiguously at the front (`nulls_first`) or back (`!nulls_first`).
-    let mut seen_value_zone = false;
-    let mut seen_trailing_null_zone = false;
-    let mut value_zones: Vec<&ZoneBoundSummary> = Vec::with_capacity(ordered.len());
-
-    for z in ordered {
-        if z.has_nan {
-            return false;
-        }
-        if z.null_count == z.row_count {
-            if want_opts.nulls_first {
-                if seen_value_zone {
-                    return false;
-                }
-            } else {
-                seen_trailing_null_zone = true;
-            }
-            continue;
-        }
-        // Mixed null + non-null inside a single zone cannot guarantee null placement without full sort.
-        if z.null_count > 0 || seen_trailing_null_zone {
-            return false;
-        }
-        if !z.is_exact || z.min.is_none() || z.max.is_none() {
-            return false;
-        }
-        seen_value_zone = true;
-        value_zones.push(z);
-    }
-
-    for z in &value_zones {
-        let (Some(lo), Some(hi)) = (&z.min, &z.max) else {
-            return false;
-        };
-        if matches!(lo.partial_cmp_value(hi), None | Some(Ordering::Greater)) {
-            return false;
-        }
-    }
-
-    for pair in value_zones.windows(2) {
-        let prev = pair[0];
-        let next = pair[1];
-        let (Some(prev_min), Some(prev_max), Some(next_min), Some(next_max)) =
-            (&prev.min, &prev.max, &next.min, &next.max)
-        else {
-            return false;
-        };
-        if !want_opts.descending {
-            // Emitting `ASC`: every value in `prev` must be `<` (or `<=` when intra-zone `ASC` is proven)
-            // every value in `next`, i.e. `prev.max < next.min` (`<=`).
-            match prev_max.partial_cmp_value(next_min) {
-                Some(Ordering::Less) => {}
-                Some(Ordering::Equal) if allow_boundary_tie => {}
-                _ => return false,
-            }
-        } else {
-            // Emitting `DESC`: every value in `prev` must be `>` (or `>=` when intra-zone order is proven)
-            // every value in `next`, i.e. `prev.min > next.max` (`>=`).
-            match prev_min.partial_cmp_value(next_max) {
-                Some(Ordering::Greater) => {}
-                Some(Ordering::Equal) if allow_boundary_tie => {}
-                _ => return false,
-            }
-        }
-    }
-
-    true
-}
-
-/// Every cached file's zones of column `col`, at the finest grain each format keeps, and whether
-/// all of them are finer than the format's default scan unit.
-pub(crate) fn extract_all_table_zones(
-    cached_files: &[CachedFileMetadata],
-    col: FieldId,
-    is_nullable: bool,
-    is_float: bool,
-    declared_dir_opt: Option<bool>,
-) -> Option<(Vec<ZoneBoundSummary>, bool)> {
-    let mut all_zones = Vec::new();
-    let mut all_fine = true;
-    for item in cached_files {
-        let (zones, fine) = ZoneQuestions::ask(
-            item.file_metadata()?,
-            col,
-            ZoneGrain::Finest,
-            is_nullable,
-            is_float,
-            declared_dir_opt,
-        )?;
-        all_fine &= fine;
-        all_zones.extend(zones);
-    }
-    Some((all_zones, all_fine))
-}
-
-/// The per-zone aggregates the zone-order rules ask a file about one column.
-struct ZoneQuestions;
-
-impl ZoneQuestions {
-    const MIN: usize = 0;
-    const MAX: usize = 1;
-    const NULLS: usize = 2;
-    const NANS: usize = 3;
-    const ASCENDING: usize = 4;
-    const DESCENDING: usize = 5;
-
-    fn requests(dtype: &DType, col: FieldId) -> Option<Vec<AggRequest>> {
-        let sorted = IsSortedOptions { strict: false };
-        [
-            Min.bind(NumericalAggregateOpts::default()),
-            Max.bind(NumericalAggregateOpts::default()),
-            NullCount.bind(EmptyOptions),
-            NanCount.bind(EmptyOptions),
-            IsSorted.bind(sorted.clone()),
-            IsSortedDescending.bind(sorted),
-        ]
-        .into_iter()
-        .map(|func| AggRequest::top_field(dtype, col, func).ok())
-        .collect()
-    }
-
-    /// `file`'s zones of `col` at `grain` as bound summaries, and whether they are fine-grained;
-    /// `None` unless every zone is fully described.
-    fn ask(
-        file: &dyn FileMetadata,
-        col: FieldId,
-        grain: ZoneGrain,
-        is_nullable: bool,
-        is_float: bool,
-        declared_dir_opt: Option<bool>,
-    ) -> Option<(Vec<ZoneBoundSummary>, bool)> {
-        let requests = Self::requests(file.dtype(), col)?;
-        let answers = file.zone_aggregates(&requests, grain)?;
-        let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
-        // `ZoneBoundSummary` compares bounds as scalars, so read the bound columns zone by zone;
-        // the counts and order flags are read column-wise.
-        let mut bounds = |request: usize| -> Option<Vec<Option<Scalar>>> {
-            let column = answers.column(request).ok()?;
-            (0..column.len())
-                .map(|zone| {
-                    let value = column.execute_scalar(zone, &mut ctx).ok()?;
-                    Some((!value.is_null()).then_some(value))
-                })
-                .collect()
-        };
-        let (mins, maxs) = (bounds(Self::MIN)?, bounds(Self::MAX)?);
-        let nulls = answers.counts(Self::NULLS, &mut ctx).ok()?;
-        let nans = answers.counts(Self::NANS, &mut ctx).ok()?;
-        let ascending = answers.flags(Self::ASCENDING, &mut ctx).ok()?;
-        let descending = answers.flags(Self::DESCENDING, &mut ctx).ok()?;
-        let zones = (0..answers.zone_count())
-            .map(|zone| {
-                let sorted_desc = if ascending[zone] == Some(true) {
-                    Some(false)
-                } else if descending[zone] == Some(true) {
-                    Some(true)
-                } else {
-                    None
-                };
-                let (min, max) = (mins[zone].clone(), maxs[zone].clone());
-                let stats = ZoneStats {
-                    is_exact: min.is_some() && max.is_some(),
-                    min,
-                    max,
-                    null_count: nulls[zone],
-                    nan_count: nans[zone],
-                };
-                zone_stats_to_summary(
-                    &stats,
-                    answers.rows[zone],
-                    is_nullable,
-                    is_float,
-                    declared_dir_opt.or(sorted_desc),
-                )
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some((zones, answers.fine))
-    }
-}
-
-fn zone_stats_to_summary(
-    st: &ZoneStats,
-    row_count: u64,
-    is_nullable: bool,
-    is_float: bool,
-    intra_sorted_desc: Option<bool>,
-) -> Option<ZoneBoundSummary> {
-    let null_count = match st.null_count {
-        Some(nc) if nc <= row_count => nc,
-        None if !is_nullable => 0,
-        _ => return None,
-    };
-    let has_nan = if is_float {
-        st.nan_count != Some(0)
-    } else {
-        false
-    };
-    if has_nan {
-        return None;
-    }
-    if null_count == row_count {
-        return Some(ZoneBoundSummary {
-            row_count,
-            min: None,
-            max: None,
-            null_count,
-            is_exact: true,
-            has_nan: false,
-            intra_sorted_desc,
-        });
-    }
-    if !st.is_exact {
-        return None;
-    }
-    let min_dv = DynamicValue::from_scalar(st.min.as_ref()?)?;
-    let max_dv = DynamicValue::from_scalar(st.max.as_ref()?)?;
-    Some(ZoneBoundSummary {
-        row_count,
-        min: Some(min_dv),
-        max: Some(max_dv),
-        null_count,
-        is_exact: true,
-        has_nan: false,
-        intra_sorted_desc,
-    })
-}
-
 /// Returns `true` when best-first Top-K zone reordering (`zone_sort_order`) can prune enough
 /// non-overlapping tail zones to justify collapsing (or ordering) a [`ScandalExec`].
 ///
@@ -818,99 +522,14 @@ pub(crate) fn has_beneficial_topk_zone_separation(
     let Some(field) = scandal.table_schema().fields().get(col.0) else {
         return false;
     };
-    let Some(zones) = extract_topk_reorderable_zones(
+    TableZones::read(
         cached_files,
         col,
+        ZoneGrain::Reorderable,
         field.is_nullable(),
         field.data_type().is_floating(),
-    ) else {
-        return true;
-    };
-    if zones.len() <= 1 {
-        // Single-zone table has 0 tail zones to prune; keep multi-partition scan parallelism!
-        return false;
-    }
-
-    if options.nulls_first {
-        let null_bearing = zones.iter().filter(|z| z.null_count > 0).count();
-        let non_null = zones.len().saturating_sub(null_bearing);
-        if null_bearing > 0 && non_null * 4 >= zones.len() {
-            return true;
-        }
-    } else {
-        let all_null = zones
-            .iter()
-            .filter(|z| z.row_count > 0 && z.null_count == z.row_count)
-            .count();
-        if all_null < zones.len() && all_null * 4 >= zones.len() {
-            return true;
-        }
-    }
-
-    let mut value_zones: Vec<(&DynamicValue, &DynamicValue)> = zones
-        .iter()
-        .filter_map(|z| match (&z.min, &z.max) {
-            (Some(lo), Some(hi)) => Some((lo, hi)),
-            _ => None,
-        })
-        .collect();
-    if value_zones.len() <= 1 {
-        return false;
-    }
-
-    if options.descending {
-        value_zones.sort_by(|a, b| b.1.partial_cmp_value(a.1).unwrap_or(Ordering::Equal));
-        let pivot_min = match value_zones.get(1) {
-            Some(second)
-                if second.0.partial_cmp_value(value_zones[0].0) == Some(Ordering::Greater) =>
-            {
-                second.0
-            }
-            _ => value_zones[0].0,
-        };
-        let prunable = value_zones
-            .iter()
-            .filter(|(_, hi)| hi.partial_cmp_value(pivot_min) == Some(Ordering::Less))
-            .count();
-        prunable > 0 && prunable * 4 >= value_zones.len()
-    } else {
-        value_zones.sort_by(|a, b| a.0.partial_cmp_value(b.0).unwrap_or(Ordering::Equal));
-        let pivot_max = match value_zones.get(1) {
-            Some(second)
-                if second.1.partial_cmp_value(value_zones[0].1) == Some(Ordering::Less) =>
-            {
-                second.1
-            }
-            _ => value_zones[0].1,
-        };
-        let prunable = value_zones
-            .iter()
-            .filter(|(lo, _)| lo.partial_cmp_value(pivot_max) == Some(Ordering::Greater))
-            .count();
-        prunable > 0 && prunable * 4 >= value_zones.len()
-    }
-}
-
-/// Every cached file's zones of column `col` at the grain `ScandalExec` reorders for top-k.
-fn extract_topk_reorderable_zones(
-    cached_files: &[CachedFileMetadata],
-    col: FieldId,
-    is_nullable: bool,
-    is_float: bool,
-) -> Option<Vec<ZoneBoundSummary>> {
-    let mut all_zones = Vec::new();
-    for item in cached_files {
-        let (zones, _) = ZoneQuestions::ask(
-            item.file_metadata()?,
-            col,
-            ZoneGrain::Reorderable,
-            is_nullable,
-            is_float,
-            None,
-        )?;
-        all_zones.extend(zones);
-    }
-    Some(all_zones)
+    )
+    .is_none_or(|table| table.topk_separation(options))
 }
 
 /// Verifies (in an allocation-free SIMD pass on single-column keys) that `batch` is already
