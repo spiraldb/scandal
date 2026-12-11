@@ -51,10 +51,11 @@ impl Worker {
         masks: Vec<FieldMask>,
     ) -> PinnedNodeFuture<dyn NestedNode, (RowSet, Vec<FieldMask>), VortexResult<ArrayRef>> {
         let gate = self.late_mat_gate;
-        PinnedNodeFuture::new(
+        PinnedNodeFuture::new_in_scope(
             nested,
             (rows, masks),
             &self.scheduler,
+            Arc::clone(&self.io_scope),
             move |node, (r, m), io_cx| {
                 io_cx.set_late_mat_gate(gate);
                 node.execute(r, m, io_cx)
@@ -87,10 +88,11 @@ impl Worker {
     ) -> Option<PinnedNodeFuture<dyn NestedNode, (RowSet, BoundExpression), VortexResult<RowSet>>>
     {
         let gate = self.late_mat_gate;
-        PinnedNodeFuture::try_new(
+        PinnedNodeFuture::try_new_in_scope(
             nested,
             (rows, predicate),
             &self.scheduler,
+            Arc::clone(&self.io_scope),
             move |node, (r, pred), io_cx| {
                 io_cx.set_late_mat_gate(gate);
                 node.eval_filter(r, pred, io_cx)

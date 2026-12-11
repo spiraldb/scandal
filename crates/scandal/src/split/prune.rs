@@ -113,23 +113,6 @@ impl<T: Send + Sync + ?Sized + 'static, Arg: Send + Sync + 'static, Out: Send + 
         }
     }
 
-    pub(crate) fn try_new<F>(
-        owner: Arc<T>,
-        arg: Arg,
-        scheduler: &Arc<IoScheduler>,
-        make_fut: F,
-    ) -> Option<Self>
-    where
-        F: FnOnce(
-            &'static T,
-            &'static Arg,
-            &'static mut IoCx<'static>,
-        ) -> Option<BoxFuture<'static, Out>>,
-    {
-        let scope = Arc::new(scheduler.scope());
-        Self::try_new_in_scope(owner, arg, scheduler, scope, make_fut)
-    }
-
     pub(crate) fn try_new_in_scope<F>(
         owner: Arc<T>,
         arg: Arg,
