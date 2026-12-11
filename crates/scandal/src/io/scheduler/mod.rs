@@ -674,6 +674,12 @@ impl IoScheduler {
         self.shard(object_id)?.object_len()
     }
 
+    /// Returns the identity `object_id` was registered with, for keying caches across queries.
+    #[must_use]
+    pub fn object_identity(&self, object_id: ObjectId) -> Option<ObjectIdentity> {
+        Some(self.shard(object_id)?.spec.identity.clone())
+    }
+
     fn enqueue_formable(&self, shard: &Arc<ObjectShard>, sub_idx: usize) {
         let sub = &shard.sub_shards[sub_idx];
         if !sub.queued_in_formable.load(Ordering::Acquire) {
