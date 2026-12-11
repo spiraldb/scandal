@@ -80,3 +80,29 @@ fn object_lease_unregisters_scheduler_closes_local_driver_and_drops_weak_object_
         "RuntimeIoRouter::store_drivers leaked strong Arc<ObjectStoreDriver> / ObjectStore!"
     );
 }
+
+#[tokio::test]
+async fn runtime_builds_its_kv_cache_from_a_config() -> vortex_error::VortexResult<()> {
+    use crate::host::kv_cache::KvCacheConfig;
+
+    let runtime = ScanRuntime::builder()
+        .with_kv_cache_config(&KvCacheConfig::memory(1 << 20))?
+        .build();
+    assert!(runtime.kv_cache().is_some());
+    let stats = runtime.kv_cache_tier_stats();
+    assert_eq!(stats.len(), 1);
+    assert_eq!(stats[0].name, "memory");
+
+    let uncached = ScanRuntime::builder()
+        .with_kv_cache_config(&KvCacheConfig::disabled())?
+        .build();
+    assert!(uncached.kv_cache().is_none());
+    assert!(uncached.kv_cache_tier_stats().is_empty());
+
+    assert!(
+        ScanRuntime::builder()
+            .with_kv_cache_config(&KvCacheConfig::memory(0))
+            .is_err()
+    );
+    Ok(())
+}

@@ -22,8 +22,9 @@ use rustc_hash::FxHashMap;
 use vortex_array::buffer::BufferHandle;
 
 use crate::budget::{S3FifoCache, S3FifoStats, SegmentBudget};
-use crate::cache::{CacheWriterGuard, ScanKvCache};
+use crate::cache::{CacheWriterGuard, ScanKvCache, TierStatsSnapshot, TieredKvCache};
 use crate::compile::Blueprint;
+use crate::host::kv_cache::SweeperGuard;
 use crate::host::shared_pump::PartitionLease;
 use crate::host::{HostIoDriver, SharedIoPump};
 use crate::io::{
@@ -183,6 +184,9 @@ pub struct ScanRuntime {
     block_size_bytes: Option<usize>,
     kv_cache: Option<Arc<ScanKvCache>>,
     kv_writer_guard: Arc<Mutex<Option<CacheWriterGuard>>>,
+    kv_backend: Option<Arc<TieredKvCache>>,
+    // Held for the runtime's lifetime: stops sweeping object-store tiers on drop.
+    _kv_sweeper: Option<SweeperGuard>,
     io_router: Arc<RuntimeIoRouter>,
     pump: Arc<SharedIoPump>,
     sentinel_scan: Arc<Scan>,
@@ -289,6 +293,15 @@ impl ScanRuntime {
     #[must_use]
     pub const fn kv_cache(&self) -> Option<&Arc<ScanKvCache>> {
         self.kv_cache.as_ref()
+    }
+
+    /// Per-tier KV cache counters, fastest first, when the cache came from
+    /// [`ScanRuntimeBuilder::with_kv_cache_config`]; empty otherwise.
+    #[must_use]
+    pub fn kv_cache_tier_stats(&self) -> Vec<TierStatsSnapshot> {
+        self.kv_backend
+            .as_ref()
+            .map_or_else(Vec::new, |backend| backend.tier_stats())
     }
 
     /// Multi-object [`RuntimeIoRouter`] dispatching physical reads across registered storage backends.

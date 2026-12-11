@@ -110,13 +110,23 @@
     "merge-policy": ["merge policy", "patterns", "execution"],
     "positional-delete": ["positional delete", "patterns", "storage"],
     "deletion-vector": ["deletion vector", "patterns", "storage"],
-    // ch8 evidence.html
+    // ch8 caching.html
+    "fragment": ["fragment", "caching", "storage"],
+    "version-token": ["version token", "caching", "storage"],
+    "cache-key": ["cache key", "caching", "planning"],
+    "predicate-bitmap": ["predicate bitmap", "caching", "execution"],
+    "aggregate-partial": ["aggregate partial", "caching", "execution"],
+    "semantics-epoch": ["semantics epoch", "caching", "planning"],
+    "admission-policy": ["admission policy", "caching", "io"],
+    "cache-tier": ["cache tier", "caching", "io"],
+    "promotion": ["promotion", "caching", "io"],
+    // ch9 evidence.html
     "geomean": ["geometric mean", "evidence", "method"],
       };
 
   var CHAPTER_HREF = {
     why: "why.html", vortex: "vortex.html", interface: "interface.html", plan: "plan.html",
-    execution: "execution.html", io: "io.html", patterns: "patterns.html", evidence: "evidence.html",
+    execution: "execution.html", io: "io.html", patterns: "patterns.html", caching: "caching.html", evidence: "evidence.html",
     glossary: "glossary.html", index: "index.html"
   };
 

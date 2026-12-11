@@ -161,3 +161,84 @@ async fn object_store_tier_is_shared_between_processes_on_one_prefix() -> Vortex
     assert_eq!(reader.tier_stats()[1].hits, 1);
     Ok(())
 }
+
+/// The sweeper deletes expired objects from every object-store tier without any reader, and
+/// stops when its guard drops.
+#[tokio::test]
+async fn sweeper_deletes_expired_objects_until_its_guard_drops() -> VortexResult<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use ::object_store::ObjectStore as _;
+    use futures::TryStreamExt;
+
+    use super::object_store::ObjectStoreKvCache;
+    use super::{BuiltKvCache, SweepSchedule};
+    use crate::cache::{ScanKvCache, TieredKvCache};
+
+    let bucket = Arc::new(::object_store::memory::InMemory::new());
+    let start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let now = Arc::new(AtomicU64::new(start));
+    let clock = Arc::clone(&now);
+    let tier = Arc::new(ObjectStoreKvCache::with_clock(
+        Arc::clone(&bucket) as Arc<dyn ::object_store::ObjectStore>,
+        "kv",
+        60,
+        Arc::new(move || clock.load(Ordering::Relaxed)),
+    )?);
+    let key = CacheKey::new(CacheNamespace::ScanResult, [1; 32]);
+    tier.put(key, ByteBuffer::from(vec![1u8; 8]), None, 0)
+        .await?;
+
+    let backend = Arc::new(TieredKvCache::new(vec![(
+        crate::cache::TierSpec::new("bucket"),
+        Arc::clone(&tier) as Arc<dyn KvCache>,
+    )])?);
+    let built = |sweep| {
+        BuiltKvCache::new(
+            Arc::new(ScanKvCache::new(Arc::clone(&backend) as Arc<dyn KvCache>)),
+            Arc::clone(&backend),
+            vec![Arc::clone(&tier)],
+            sweep,
+        )
+    };
+    let handle = tokio::runtime::Handle::current();
+    assert!(built(None).spawn_sweeper(&handle).is_none(), "sweeping off");
+
+    let schedule = SweepSchedule {
+        every_secs: 1,
+        max_deletes_per_sweep: 100,
+    };
+    now.store(start + 61, Ordering::Relaxed);
+    let guard = built(Some(schedule))
+        .spawn_sweeper(&handle)
+        .expect("an object tier to sweep");
+    let count = || async {
+        bucket
+            .list(None)
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("list")
+            .len()
+    };
+    for _ in 0..200 {
+        if count().await == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(count().await, 0);
+    assert_eq!(tier.stats().swept, 1);
+
+    drop(guard);
+    tokio::task::yield_now().await;
+    tier.put(key, ByteBuffer::from(vec![1u8; 8]), None, 0)
+        .await?;
+    now.store(start + 200, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert_eq!(count().await, 1, "a dropped guard stops sweeping");
+    Ok(())
+}

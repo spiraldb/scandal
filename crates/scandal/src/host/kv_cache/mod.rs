@@ -24,6 +24,7 @@
 pub mod disk;
 pub mod entry;
 pub mod object_store;
+pub mod sweeper;
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +33,8 @@ use std::sync::Arc;
 
 use vortex_error::{VortexResult, vortex_bail};
 
+use self::object_store::ObjectStoreKvCache;
+pub use self::sweeper::{BuiltKvCache, SweepSchedule, SweeperGuard};
 use crate::cache::{
     CachePolicy, KvCache, MemoryKvCache, NamespaceSet, ScanKvCache, TierSpec, TieredKvCache,
 };
@@ -70,30 +73,48 @@ pub enum TierBackend {
 }
 
 impl TierBackend {
-    fn build(&self) -> VortexResult<Arc<dyn KvCache>> {
-        Ok(match self {
+    /// Builds the backend, also keeping it as an object-store tier when it is one, so the host
+    /// can sweep it.
+    fn build(&self) -> VortexResult<BuiltTier> {
+        let (backend, object_tier): (Arc<dyn KvCache>, _) = match self {
             Self::Memory { capacity_bytes } => {
                 if *capacity_bytes == 0 {
                     vortex_bail!("a memory KV cache tier needs a positive capacity");
                 }
-                Arc::new(MemoryKvCache::new(*capacity_bytes))
+                (Arc::new(MemoryKvCache::new(*capacity_bytes)), None)
             }
             Self::LocalDisk {
                 path,
                 capacity_bytes,
-            } => Arc::new(disk::LocalDiskKvCache::open(path, *capacity_bytes)?),
+            } => (
+                Arc::new(disk::LocalDiskKvCache::open(path, *capacity_bytes)?),
+                None,
+            ),
             Self::ObjectStore {
                 store,
                 prefix,
                 max_ttl_secs,
-            } => Arc::new(object_store::ObjectStoreKvCache::new(
-                Arc::clone(store),
-                prefix.as_str(),
-                *max_ttl_secs,
-            )?),
-            Self::Custom(backend) => Arc::clone(backend),
+            } => {
+                let tier = Arc::new(ObjectStoreKvCache::new(
+                    Arc::clone(store),
+                    prefix.as_str(),
+                    *max_ttl_secs,
+                )?);
+                (Arc::clone(&tier) as Arc<dyn KvCache>, Some(tier))
+            }
+            Self::Custom(backend) => (Arc::clone(backend), None),
+        };
+        Ok(BuiltTier {
+            backend,
+            object_tier,
         })
     }
+}
+
+/// A built tier backend, and the same backend as an object-store tier when it is one.
+struct BuiltTier {
+    backend: Arc<dyn KvCache>,
+    object_tier: Option<Arc<ObjectStoreKvCache>>,
 }
 
 /// One tier: its backend and what it holds.
@@ -144,15 +165,29 @@ impl TierConfig {
     }
 }
 
-/// A KV cache configuration: tiers, fastest first, and an optional admission policy.
+/// A KV cache configuration: tiers, fastest first, an optional admission policy, and how often
+/// object-store tiers are swept of expired entries.
 ///
-/// An empty tier list means caching is off: [`Self::build_scan_cache`] returns `None`.
-#[derive(Clone, Debug, Default)]
+/// An empty tier list means caching is off: [`Self::build`] returns `None`.
+#[derive(Clone, Debug)]
 pub struct KvCacheConfig {
     /// Tiers, fastest first.
     pub tiers: Vec<TierConfig>,
     /// Admission policy; `None` keeps [`ScanKvCache`]'s default cost-benefit policy.
     pub policy: Option<Arc<dyn CachePolicy>>,
+    /// How often [`BuiltKvCache::spawn_sweeper`] sweeps object-store tiers; `None` leaves
+    /// deletion to bucket lifecycle rules. Readers refuse expired entries either way.
+    pub sweep: Option<SweepSchedule>,
+}
+
+impl Default for KvCacheConfig {
+    fn default() -> Self {
+        Self {
+            tiers: Vec::new(),
+            policy: None,
+            sweep: Some(SweepSchedule::default()),
+        }
+    }
 }
 
 impl KvCacheConfig {
@@ -161,7 +196,7 @@ impl KvCacheConfig {
     pub fn new(tiers: Vec<TierConfig>) -> Self {
         Self {
             tiers,
-            policy: None,
+            ..Self::default()
         }
     }
 
@@ -194,6 +229,13 @@ impl KvCacheConfig {
         self
     }
 
+    /// Sets how often object-store tiers are swept; `None` relies on bucket lifecycle rules.
+    #[must_use]
+    pub fn with_sweep(mut self, sweep: Option<SweepSchedule>) -> Self {
+        self.sweep = sweep;
+        self
+    }
+
     /// Returns `true` iff this configuration caches anything.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
@@ -207,29 +249,55 @@ impl KvCacheConfig {
     /// # Errors
     /// Fails if there are no tiers, two tiers share a name, or a backend is misconfigured.
     pub fn build_backend(&self) -> VortexResult<TieredKvCache> {
-        let tiers = self
-            .tiers
-            .iter()
-            .map(|tier| Ok((tier.spec.clone(), tier.backend.build()?)))
-            .collect::<VortexResult<Vec<_>>>()?;
-        TieredKvCache::new(tiers)
+        Ok(self.build_tiers()?.0)
     }
 
-    /// Builds the scan-facing cache handle, or `None` when caching is off.
+    fn build_tiers(&self) -> VortexResult<(TieredKvCache, Vec<Arc<ObjectStoreKvCache>>)> {
+        let mut tiers = Vec::with_capacity(self.tiers.len());
+        let mut object_tiers = Vec::new();
+        for tier in &self.tiers {
+            let built = tier.backend.build()?;
+            tiers.push((tier.spec.clone(), built.backend));
+            object_tiers.extend(built.object_tier);
+        }
+        Ok((TieredKvCache::new(tiers)?, object_tiers))
+    }
+
+    /// Builds the cache, or `None` when caching is off.
     ///
     /// The host must still drive writes, for example with
-    /// [`ScanKvCache::spawn_scoped_background_writer`].
+    /// [`ScanKvCache::spawn_scoped_background_writer`] (the scan runtime does this itself), and
+    /// should start [`BuiltKvCache::spawn_sweeper`] when there are object-store tiers.
+    ///
+    /// # Errors
+    /// Fails like [`Self::build_backend`].
+    pub fn build(&self) -> VortexResult<Option<BuiltKvCache>> {
+        if !self.is_enabled() {
+            return Ok(None);
+        }
+        let (backend, object_tiers) = self.build_tiers()?;
+        let backend = Arc::new(backend);
+        let scan_cache = ScanKvCache::new(Arc::clone(&backend) as Arc<dyn KvCache>);
+        let scan_cache = match &self.policy {
+            Some(policy) => scan_cache.with_policy(Arc::clone(policy)),
+            None => scan_cache,
+        };
+        Ok(Some(BuiltKvCache::new(
+            Arc::new(scan_cache),
+            backend,
+            object_tiers,
+            self.sweep,
+        )))
+    }
+
+    /// Builds only the scan-facing handle, or `None` when caching is off. Prefer [`Self::build`]
+    /// when the config has object-store tiers, so they can be swept.
     ///
     /// # Errors
     /// Fails like [`Self::build_backend`].
     pub fn build_scan_cache(&self) -> VortexResult<Option<ScanKvCache>> {
-        if !self.is_enabled() {
-            return Ok(None);
-        }
-        let cache = ScanKvCache::new(Arc::new(self.build_backend()?));
-        Ok(Some(match &self.policy {
-            Some(policy) => cache.with_policy(Arc::clone(policy)),
-            None => cache,
-        }))
+        Ok(self
+            .build()?
+            .map(|built| ScanKvCache::clone(built.scan_cache())))
     }
 }

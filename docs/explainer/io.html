@@ -26,7 +26,7 @@
 
   <section class="prose">
     <p>A Parquet reader asks for one row group’s column chunks at a time, so whatever merges its ranges stops at the edge of each call. ScanDAL’s scheduler sees every column, every row group and every worker’s wants before any request leaves. The core only forms the requests; the host performs them (<a href="interface.html#pull">chapter 3</a>).</p>
-    <p>The request count is not the prize. On Q6 over simulated object storage, ScanDAL on the Parquet file makes more GETs than DataFusion’s built-in reader and is still far faster (<a href="evidence.html#q6-end">chapter 8</a>). What a scheduler can change is how many bytes cross the link, and how many round trips wait on each other.</p>
+    <p>The request count is not the prize. On Q6 over simulated object storage, ScanDAL on the Parquet file makes more GETs than DataFusion’s built-in reader and is still far faster (<a href="evidence.html#q6-end">chapter 9</a>). What a scheduler can change is how many bytes cross the link, and how many round trips wait on each other.</p>
 
     <h2 id="intents">A read is announced before it is needed</h2>
     <p>Every wanted range carries an <a class="term" data-term="io-intent" href="glossary.html#g-io-intent">I/O intent</a> saying why it is wanted. A <em>fetch</em> is needed now. An <em>announcement</em> will be needed later, and never starts a read of its own.</p>
@@ -65,7 +65,7 @@
 
   <section class="prose">
     <h2 id="q6">Q6: the rule predicts two GETs on Parquet, and eight were measured</h2>
-    <p>On simulated S3 the Parquet file finishes Q6 in little more than one <span class="num" data-num="method.ttfb_ms">50</span> ms first-byte wait, so its reads went out together rather than one round after another. Run the coalescing rule on the Parquet file’s real column offsets, with every column announced, and it predicts <span class="num" data-num="q6.pq.rule_reads">2</span> reads, one per kept row group. The run measured <span class="num" data-num="q6.s3.scandal_pq.gets">8</span>, four columns times two row groups. Unannounced rounds would give eight, but would cost four first-byte waits, not one. Which byte ranges the eight GETs covered was not traced, so the difference is open. <a href="evidence.html#q6-end">Chapter 8</a> closes the Q6 thread.</p>
+    <p>On simulated S3 the Parquet file finishes Q6 in little more than one <span class="num" data-num="method.ttfb_ms">50</span> ms first-byte wait, so its reads went out together rather than one round after another. Run the coalescing rule on the Parquet file’s real column offsets, with every column announced, and it predicts <span class="num" data-num="q6.pq.rule_reads">2</span> reads, one per kept row group. The run measured <span class="num" data-num="q6.s3.scandal_pq.gets">8</span>, four columns times two row groups. Unannounced rounds would give eight, but would cost four first-byte waits, not one. Which byte ranges the eight GETs covered was not traced, so the difference is open. <a href="evidence.html#q6-end">Chapter 9</a> closes the Q6 thread.</p>
 
     <h2 id="budget">Memory is bounded at the scheduler, not the operator</h2>
     <p>Every byte a scan reads passes through the scheduler, so the scheduler is where memory is bounded. <span id="in-flight">An <a class="term" data-term="in-flight-budget" href="glossary.html#g-in-flight-budget">in-flight limit</a> caps the bytes and requests outstanding.</span> A read starts only if it fits under the limit, or if nothing is in flight, so one oversized read cannot deadlock the scan.</p>
@@ -91,7 +91,7 @@
   </section>
 </main>
 <div id="sp-chapter-foot"></div>
-<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="index.html">Overview</a> · <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="glossary.html">Glossary</a></nav></noscript>
+<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="index.html">Overview</a> · <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="caching.html">8 Caching</a> · <a href="evidence.html">9 Evidence</a> · <a href="glossary.html">Glossary</a></nav></noscript>
 <script src="data.js"></script>
 <script src="glossary.js"></script>
 <script src="glossary/why.js"></script>
@@ -101,6 +101,7 @@
 <script src="glossary/execution.js"></script>
 <script src="glossary/io.js"></script>
 <script src="glossary/patterns.js"></script>
+<script src="glossary/caching.js"></script>
 <script src="glossary/evidence.js"></script>
 <script src="shell.js"></script>
 <script src="fig.js"></script>

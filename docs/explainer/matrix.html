@@ -64,6 +64,7 @@
         <tr><td data-th="Mechanism"><a href="execution.html">One scan shared by many workers</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
         <tr><td data-th="Mechanism"><a href="io.html">Object-storage reads through one scheduler</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
         <tr><td data-th="Mechanism"><a href="io.html">Memory budget composed with the host's</a></td><td data-th="DataFusion"><span class="st st-opt">Opt-in</span></td><td data-th="DuckDB"><span class="st st-design">Not built</span></td></tr>
+        <tr><td data-th="Mechanism"><a href="caching.html">Cache shared across queries: blocks, filter bitmaps, fragment results</a></td><td data-th="DataFusion"><span class="st st-opt">Opt-in</span></td><td data-th="DuckDB"><span class="st st-design">Not built</span></td></tr>
         <tr><td data-th="Mechanism"><a href="execution.html">Ordering and LIMIT</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-design">Not built</span></td></tr>
         <tr class="cat-row"><td colspan="3">Filters and pruning</td></tr>
         <tr><td data-th="Mechanism"><a href="plan.html">Pushed projection and filters, zones proved out or in</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
@@ -101,6 +102,8 @@
         <tr class="cat-row"><td colspan="6">Statistics and indexes</td></tr>
         <tr><td data-th="Capability"><a href="plan.html">Zone statistics, out and in</a></td><td data-th="Vortex"><span class="st st-live">Live</span></td><td data-th="Parquet"><span class="st st-live">Live</span></td><td data-th="Iceberg"><span class="st st-opt">Opt-in</span></td><td data-th="ORC-like test container"><span class="st st-test">Test-only</span></td><td data-th=".duckdb"><span class="st st-live">Live</span></td></tr>
         <tr><td data-th="Capability"><a href="plan.html">Aggregates from statistics without I/O</a></td><td data-th="Vortex"><span class="st st-opt">Opt-in</span></td><td data-th="Parquet"><span class="st st-opt">Opt-in</span></td><td data-th="Iceberg"><span class="st st-opt">Opt-in</span></td><td data-th="ORC-like test container"><span class="st st-test">Test-only</span></td><td data-th=".duckdb"><span class="st st-opt">Opt-in</span></td></tr>
+        <tr class="cat-row"><td colspan="6">Caching</td></tr>
+        <tr><td data-th="Capability"><a href="caching.html#fragments">Fragment identity for cached bitmaps and results</a></td><td data-th="Vortex"><span class="st st-opt">Opt-in</span></td><td data-th="Parquet"><span class="st st-opt">Opt-in</span></td><td data-th="Iceberg"><span class="st st-opt">Opt-in</span></td><td data-th="ORC-like test container"><span class="st st-design">Not built</span></td><td data-th=".duckdb"><span class="st st-design">Not built</span></td></tr>
         <tr class="cat-row"><td colspan="6">Random access, probes and compaction</td></tr>
         <tr><td data-th="Capability"><a href="patterns.html">Sorted probe on encoded keys</a></td><td data-th="Vortex"><span class="st st-opt">Opt-in</span></td><td data-th="Parquet"><span class="st st-opt">Opt-in</span></td><td data-th="Iceberg"><span class="st st-design">Not built</span></td><td data-th="ORC-like test container"><span class="st st-design">Not built</span></td><td data-th=".duckdb"><span class="st st-test">Test-only</span></td></tr>
         <tr><td data-th="Capability"><a href="patterns.html">Merge without re-encoding</a></td><td data-th="Vortex"><span class="st st-test">Test-only</span></td><td data-th="Parquet"><span class="st st-design">Not built</span></td><td data-th="Iceberg"><span class="na">—</span></td><td data-th="ORC-like test container"><span class="st st-design">Not built</span></td><td data-th=".duckdb"><span class="st st-test">Test-only</span></td></tr>
@@ -117,6 +120,7 @@
 <script src="glossary/execution.js"></script>
 <script src="glossary/io.js"></script>
 <script src="glossary/patterns.js"></script>
+<script src="glossary/caching.js"></script>
 <script src="glossary/evidence.js"></script>
 <script src="shell.js"></script>
 <script src="fig.js"></script>
