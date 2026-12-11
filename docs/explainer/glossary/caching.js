@@ -1,0 +1,13 @@
+// Glossary entries owned by caching.html. Only the caching chapter edits this file.
+// Each def: at most 40 words, plain text. "where" is the chapter section that defines the term.
+SCANDAL_GLOSSARY.define("caching", {
+  "fragment": { def: "A row range of one version of one file that a format describes as a unit: a Parquet row group, a row window of a Vortex file, an Iceberg data file with its delete set. Cache entries are per fragment.", where: "caching.html#fragments", code: "PlanCacheIdentity" },
+  "version-token": { def: "A string that changes whenever an object's bytes change: an ETag or object version, or failing that its modification time and size. Without one, nothing read from the object is cached.", where: "caching.html#identity", code: "ObjectIdentity::version" },
+  "cache-key": { def: "The name of one piece of scan work: a level byte and a hash of the fragment, its deletes and the expression evaluated. Equal keys mean equal values, so an entry is never stale.", where: "caching.html#identity", code: "CacheKey" },
+  "predicate-bitmap": { def: "The rows of one fragment that pass one filter conjunct, kept as a compressed row set. A later query with the same conjunct on the same fragment does not read that filter column.", where: "caching.html#levels", code: "CacheNamespace::PredicateBitmap" },
+  "aggregate-partial": { def: "One fragment's contribution to an aggregate, such as a count and a sum, before the engine combines fragments. It is a few values however many rows it covers.", where: "caching.html#levels", code: "CacheNamespace::AggregatePartial" },
+  "semantics-epoch": { def: "A number hashed into every key whose value came from evaluating an expression. Raising it after an evaluation fix orphans the old entries instead of serving them.", where: "caching.html#correctness", code: "EVAL_SEMANTICS_EPOCH" },
+  "admission-policy": { def: "The rule that decides whether to look a key up and whether a computed value is worth storing, from the storage round-trip time, the rows and bytes involved and the entry's size. A host can supply its own.", where: "caching.html#admission", code: "CachePolicy" },
+  "cache-tier": { def: "One store in an ordered stack, fastest first: process memory, a local disk, a shared object-store bucket. Each tier says which levels it holds, its largest entry and its longest lifetime.", where: "caching.html#tiers", code: "TierSpec" },
+  "promotion": { def: "Copying an entry found in a slower tier into the faster tiers above it, so the next lookup stops earlier.", where: "caching.html#tiers", code: "TieredKvCache::promote" },
+});

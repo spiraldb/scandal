@@ -1,4 +1,4 @@
-// evidence.html figure: F8.1 fig-bench-explorer, per-query TPC-H SF=1 wall time and speedup.
+// evidence.html figure: F9.1 fig-bench-explorer, per-query TPC-H SF=1 wall time and speedup.
 // Reads data.js tpch.perQuery only. A value that no source records is drawn as "not recorded",
 // never interpolated.
 (function () {

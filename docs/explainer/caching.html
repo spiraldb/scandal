@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Immutable inputs make every intermediate result shareable · The ScanDAL Explainer</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<style>
+/* Chapter figure CSS: scoped under #fig-<slug>, --sp-* tokens and styles.css classes only, no colour literals. */
+#fig-cache-key .line, #fig-tier-path .line { stroke-width: 1.5; }
+#fig-tier-path rect[data-lane] { fill: var(--sp-surface-raised); stroke: var(--sp-edge); stroke-width: 1; }
+#fig-cache-key .fig-legend, #fig-table-change .fig-legend, #fig-tier-path .fig-legend { min-height: 1.5rem; }
+</style>
+</head>
+<body data-chapter="caching">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow">Chapter 8</p>
+    <h1>Immutable inputs make every intermediate result shareable</h1>
+    <p class="lede">What a scan computes from one piece of a file depends on three things: the bytes, the rows deleted from them, and the expression evaluated. Under a file version none of the three can change. So the work can be named by them, kept, and handed to the next query, the next process or the next machine. Nothing here is on by default: a host turns it on by configuring where entries are kept.</p>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+
+  <section class="prose">
+    <h2 id="identity">A key names a fragment, its deletes and the question asked</h2>
+    <p>Most caches are hard because their inputs move. A table changes and someone must find every entry that depended on it. This cache has no invalidation, because a key is built only from things that cannot change.</p>
+    <p>A <a class="term" data-term="cache-key" href="glossary.html#g-cache-key">cache key</a> is <span class="num" data-num="cache.key_bytes">33</span> bytes: one byte for the level of work it names, then a hash. What goes into the hash depends on the level, and each level takes only the inputs its value depends on. A block of raw bytes depends on the object and its version. The rows that pass a filter depend also on the row range, the filter and how expressions are evaluated. A finished result depends on all of that, plus the deleted rows and the output asked for.</p>
+    <p>The version is the part that makes this safe. Each object carries a <a class="term" data-term="version-token" href="glossary.html#g-version-token">version token</a>: the store’s ETag or object version where it reports one, and otherwise the modification time and size. A file rewritten in place gets a new token, so every key built from it changes and the old entries are never asked for again. They are not wrong; they are orphans, and they leave by eviction or expiry.</p>
+  </section>
+
+  <figure class="fig" id="fig-cache-key" data-fig="8.1" data-h="330" data-h-sm="350">
+    <div class="fig-controls" role="group" aria-label="Key controls">
+      <div class="seg" role="radiogroup" aria-label="Level of work">
+        <button type="button" role="radio" aria-checked="false" data-value="block">Block</button>
+        <button type="button" role="radio" aria-checked="false" data-value="bitmap">Filter bitmap</button>
+        <button type="button" role="radio" aria-checked="true" data-value="result">Result</button>
+      </div>
+    </div>
+    <div class="fig-stage" role="group" aria-label="The inputs hashed into a cache key at each level"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 8.1</span>Each level hashes only the inputs its value depends on, so a filter bitmap’s key does not move when rows are deleted or the query asks for different columns.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <h2 id="fragments">Each format names its own fragments</h2>
+    <p>The unit of caching is the <a class="term" data-term="fragment" href="glossary.html#g-fragment">fragment</a>: a row range of one version of one file. The core does not decide what a fragment is. Each format describes its files as a plan (<a href="interface.html#plan">chapter 3</a>), and each node of that plan can state the identity of the rows under it.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Format</th><th>A fragment is</th><th>Its identity adds</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Format">Parquet</td><td data-th="A fragment is">one row group, or the whole file before its footer has been opened</td><td data-th="Its identity adds">the row group’s number</td></tr>
+          <tr><td data-th="Format">Vortex</td><td data-th="A fragment is">a row window of the file</td><td data-th="Its identity adds">nothing</td></tr>
+          <tr><td data-th="Format">Iceberg</td><td data-th="A fragment is">a fragment of one data file, under that file’s deletes</td><td data-th="Its identity adds">a digest of the delete set</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>A table of many files has no identity of its own, and neither does a nested list. Only the fragments do. That is the point of pushing identity down into the formats: a table changes one fragment at a time, and the entries for every other fragment keep answering.</p>
+    <p>Deletes are part of the fragment, not of the table. The delete wrapper of <a href="patterns.html#deletes">chapter 7</a> folds a digest of its row set into the identity of the data below it. The digest is taken over the deleted positions when they are already in memory, or over the identity of each delete file or deletion-vector blob (its location, version token and byte range) when they are fetched later. A delete set that cannot be identified gives no digest, and that fragment’s results are not cached.</p>
+    <p>A filter bitmap is keyed without the deletes. It records which rows of the whole fragment pass one conjunct, and the scan intersects it with the live rows afterwards. A new delete against a file therefore costs that file its cached results and nothing else.</p>
+  </section>
+
+  <figure class="fig" id="fig-table-change" data-fig="8.2" data-h="226" data-h-sm="226" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Table change controls">
+      <div class="seg" role="radiogroup" aria-label="Change to the table">
+        <button type="button" role="radio" aria-checked="false" data-value="append">Append a file</button>
+        <button type="button" role="radio" aria-checked="true" data-value="delete">Delete rows</button>
+        <button type="button" role="radio" aria-checked="false" data-value="compact">Compact two files</button>
+      </div>
+    </div>
+    <div class="fig-stage" role="group" aria-label="A table of six files after one change, and which cache entries the same query reuses"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 8.2</span>The same query, run again after one change to a six-file table, recomputes only the fragment that changed.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <h2 id="levels">Four levels are kept today, from raw bytes to finished partials</h2>
+    <p>Each level saves more than the one before it and applies to fewer queries. A block helps any query that touches those bytes. A result helps only a query that asks the same question of the same fragment.</p>
+  </section>
+
+  <div class="tbl-scroll tbl-wide">
+    <table class="tbl stack" id="cache-levels">
+      <thead><tr><th>Level</th><th>Holds</th><th>A hit saves</th><th>Entry size</th></tr></thead>
+      <tbody>
+        <tr><td data-th="Level">Block</td><td data-th="Holds">one aligned block of an object’s bytes, <span class="num" data-num="cache.block_kib">256</span> KiB by default</td><td data-th="A hit saves">the request for those bytes</td><td data-th="Entry size">the block</td></tr>
+        <tr><td data-th="Level">Filter bitmap</td><td data-th="Holds">the rows of a fragment that pass one conjunct</td><td data-th="A hit saves">reading and decoding that filter column</td><td data-th="Entry size">a compressed row set</td></tr>
+        <tr><td data-th="Level">Fragment result</td><td data-th="Holds">the fragment’s output rows, projected or grouped</td><td data-th="A hit saves">every read and all decoding for the fragment</td><td data-th="Entry size">the output; stored only when small against the work</td></tr>
+        <tr><td data-th="Level">Aggregate partial</td><td data-th="Holds">the fragment’s contribution to each aggregate</td><td data-th="A hit saves">every read and all decoding for the fragment</td><td data-th="Entry size">a few values</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>A fifth level, for footers and other file metadata, has a place in the key space and in every tier’s routing, but nothing writes to it yet. Footer bytes are cached as blocks like any others.</p>
+    <p>A <a class="term" data-term="predicate-bitmap" href="glossary.html#g-predicate-bitmap">predicate bitmap</a> is the level that crosses queries most easily. Two queries rarely share a whole <code>WHERE</code> clause, but they often share one <a class="term" data-term="conjunct" href="glossary.html#g-conjunct">conjunct</a> of it, and the bitmap is keyed by the single conjunct. It is stored only when the conjunct was evaluated over every row of the fragment, which in practice is the first filter the scan runs there; a bitmap narrowed by an earlier filter would answer a different question.</p>
+    <p>A fragment result is keyed by the set of filters, not their order. The conjuncts are flattened, hashed one by one, sorted and deduplicated, so <code>a AND b</code> and <code>b AND a</code> name the same entry. A conjunct that statistics already prove for the whole fragment (<a href="plan.html#satisfy">chapter 4</a>) is left out of the key, so a query with that filter and a query without it share the entry. For a Parquet file the result is looked up before the footer is opened: a hit on a whole file costs no read of the file at all.</p>
+    <p>An <a class="term" data-term="aggregate-partial" href="glossary.html#g-aggregate-partial">aggregate partial</a> is one fragment’s contribution to an ungrouped aggregate, not the answer. The engine still combines partials across fragments, so cached fragments and freshly scanned ones mix in one query. A grouped aggregate is kept as a fragment result.</p>
+    <p>In a benchmark on simulated S3, a filtered scan of one fragment of a Vortex file took <span class="num" data-num="cache.bench.vx.cold_ms">52.50</span> ms and one GET without a cache, and <span class="num" data-num="cache.bench.vx.warm_ms">0.03</span> ms and no GET once its result was in memory. A second query that reused only the first one’s filter bitmap on a Parquet file read <span class="num" data-num="cache.bench.pq.bitmap_bytes_ratio">5.1×</span> fewer bytes and took as long as before: it still paid a first-byte wait for the columns it returns.</p>
+
+    <h2 id="correctness">A key that cannot be trusted is never made</h2>
+    <p>A shared cache hands one query’s work to another, so a wrong key is a wrong answer for someone else. Every rule here fails closed: when an input cannot be named exactly, there is no key and the scan runs as if no cache existed.</p>
+    <ul>
+      <li><strong>No version, no caching.</strong> The default policy refuses to look up or store anything for an object without a version token.</li>
+      <li><strong>Only deterministic expressions.</strong> A filter or output is hashed only if every function in it is one of Vortex’s built-ins whose value depends on its inputs alone. Functions that read the row position, the plan or a runtime filter are refused. So is every function supplied by a host engine or a plugin, because nothing declares it free of clocks, randomness or I/O.</li>
+      <li><strong>Constants are hashed exactly.</strong> A literal goes in with its type and bit pattern, so a 32-bit <code>1</code> and a 64-bit <code>1</code>, or the two floating-point zeros, name different entries.</li>
+      <li><strong>Evaluation has a version too.</strong> Every key above the block level includes a <a class="term" data-term="semantics-epoch" href="glossary.html#g-semantics-epoch">semantics epoch</a>. A fix to how a function or an aggregate computes raises it, and the old entries are orphaned instead of served. The epoch is tied to the Vortex revision the build uses, and a test fails after an upgrade until someone has reviewed it.</li>
+      <li><strong>Runtime state stays out.</strong> A scan with a <a class="term" data-term="runtime-filter" href="glossary.html#g-runtime-filter">runtime filter</a> caches neither bitmaps nor results, since the filter is not part of any key. A result is also skipped when the output depends on a row’s position in the whole scan, or when statistics settle a conjunct for only part of the fragment.</li>
+    </ul>
+    <p>The cache itself cannot fail a query. A lookup that errors counts as a miss. Writes happen after the fact, from a bounded queue of <span class="num" data-num="cache.write_queue.jobs">1,024</span> writes or <span class="num" data-num="cache.write_queue.mib">64</span> MiB by default; when the queue is full the write is dropped and the scan does not wait. Concurrent lookups of one key share a single request.</p>
+
+    <h2 id="admission">The host decides what is worth keeping</h2>
+    <p>A key says an entry would be correct. It does not say the entry is worth the space. That is the job of the <a class="term" data-term="admission-policy" href="glossary.html#g-admission-policy">admission policy</a>, which answers two questions. Before a lookup: is it worth asking? After the work: is this value worth storing, for how long, and at what priority? It sees the level, whether the object has a version token, the scheduler’s estimate of the storage round-trip time, the rows scanned and returned, the bytes read from storage and the size of the entry.</p>
+    <p>The default policy weighs cost against benefit with four rules:</p>
+    <ul>
+      <li>The object must have a version token.</li>
+      <li>Storage must be at least <span class="num" data-num="cache.policy.min_rtt_ms">1</span> ms away. On a local drive a read is cheaper than a cache lookup, so the cache is bypassed.</li>
+      <li>An entry is at most <span class="num" data-num="cache.policy.max_entry_mib">4</span> MiB.</li>
+      <li>A fragment result must have earned its space: at least <span class="num" data-num="cache.policy.row_reduction">4×</span> fewer rows returned than scanned, or an entry at most half the bytes read to produce it (<span class="num" data-num="cache.policy.byte_reduction">2×</span>). A result with no rows always passes.</li>
+    </ul>
+    <p>Three more are built in. One wraps another policy and stores a key only the second time it is seen, so queries that run once leave nothing behind. One stores everything, for tests and warm-up jobs. One looks up but never stores, for a reader of a cache that other processes fill.</p>
+    <p>The policy is an interface with those two questions, and a host can supply its own. Reasons to: a byte budget per tenant; a lifetime per level, short for results and long for bitmaps; a cost model that prices an entry by the round-trip time and the requests it saves. Whatever the policy answers, it cannot make a wrong entry: correctness is decided by the key, before the policy is asked.</p>
+
+    <h2 id="tiers">Tiers are asked fastest first, and a failing tier is a miss</h2>
+    <p>Entries live in an ordered stack of stores. A <a class="term" data-term="cache-tier" href="glossary.html#g-cache-tier">cache tier</a> is one of them: process memory, a directory on a local disk, a prefix in an object-store bucket, or a store the host built itself. Each tier declares which levels it holds, the largest entry it takes and the longest it keeps one.</p>
+    <p>A lookup asks each tier that holds the key’s level, in order, and stops at the first hit. The entry is then copied into the faster tiers that accept it, a <a class="term" data-term="promotion" href="glossary.html#g-promotion">promotion</a>, so the next lookup stops earlier. A write goes to every tier that accepts the entry. A tier that errors is counted and treated as a miss, and a write fails only if no tier took it.</p>
+    <p>The levels split naturally. Blocks are large and only save a read, so they belong in memory and on local disk. Bitmaps, results and partials are small against the work they save, so they are the ones worth sending to a shared bucket, such as an S3 Express One Zone directory bucket or a zonal Cloud Storage bucket, where a process that has never seen the table finds them.</p>
+    <p>The memory tier reserves a fifth of its capacity for bitmaps, partials and metadata, so a flood of blocks or large results cannot evict them. The disk tier survives a restart, is owned by one process, and evicts the least recently used entries at its capacity.</p>
+  </section>
+
+  <figure class="fig" id="fig-tier-path" data-fig="8.3" data-h="240" data-h-sm="240" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Lookup controls">
+      <div class="seg" role="radiogroup" aria-label="Where the entry is">
+        <button type="button" role="radio" aria-checked="false" data-value="memory">In memory</button>
+        <button type="button" role="radio" aria-checked="false" data-value="disk">On disk</button>
+        <button type="button" role="radio" aria-checked="true" data-value="bucket">In the bucket</button>
+        <button type="button" role="radio" aria-checked="false" data-value="fail">Disk fails</button>
+        <button type="button" role="radio" aria-checked="false" data-value="miss">Nowhere</button>
+      </div>
+    </div>
+    <div class="fig-stage" role="group" aria-label="One lookup of a fragment result through three tiers: memory, local disk and a shared bucket"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 8.3</span>A result found in the shared bucket is copied into the faster tiers on the way back; a tier that fails is passed over like a miss, and its failed copy is counted as a write error.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <h2 id="expiry">A shared tier expires its own entries three ways</h2>
+    <p>Entries never go stale, but orphans pile up: every rewritten file, every new delete and every epoch change leaves entries nobody will ask for again. Memory and disk tiers are bounded by capacity and evict. A bucket is not bounded, so an object-store tier must be given a maximum lifetime, and every write to it is capped at that lifetime.</p>
+    <p>Each stored record carries its key, an absolute expiry time and a checksum of its value. The lifetime is then enforced three ways, so that no one of them has to be reliable:</p>
+    <ol>
+      <li><strong>On read.</strong> A reader refuses a record past its expiry, whatever the store still holds, and deletes it. A record whose checksum does not match is treated the same way.</li>
+      <li><strong>By the bucket.</strong> Since no entry outlives the maximum lifetime, a lifecycle rule that deletes objects under the tier’s prefix after that many days, rounded up, removes all of them.</li>
+      <li><strong>By a sweeper.</strong> For stores without lifecycle rules, a background task lists the prefix and deletes objects older than the maximum lifetime: hourly by default, and at most <span class="num" data-num="cache.sweep.max_deletes">10,000</span> objects per tier per sweep.</li>
+    </ol>
+    <p>The disk tier uses the same record, so it checks expiry and checksum on every read too.</p>
+
+    <h2 id="tenancy">The prefix is the sharing boundary</h2>
+    <p>A key is a hash of data and question. It says nothing about who asked. Every process that writes under one object-store prefix can read every entry there, and a result entry holds rows of the table. So the boundary between tenants is the prefix: give each tenant its own, and a credential scoped to it. A memory or disk tier belongs to one process and should serve one tenant.</p>
+
+    <h2 id="today">Nothing is cached until a host configures a tier</h2>
+    <p>All of this is opt-in. With no tiers configured there is no cache, no lookup and no write, and a scan behaves exactly as the earlier chapters describe. Under DataFusion a host turns it on in the table’s configuration or on a runtime shared between tables. The DuckDB integration does not pass a cache through yet. Vortex and Parquet fragments have identities; the ORC-like test container and <code>.duckdb</code> files do not, so nothing above the block level is cached for them. Iceberg caches results only when the caller that supplies the file list also identifies each delete set.</p>
+    <p>The appendix, <a href="matrix.html">What runs where today</a>, has the rows. The repository’s <a href="../CACHING.md">caching guide</a> covers setup: tier configuration, the lifecycle rules for each cloud, and the counters each tier reports.</p>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="index.html">Overview</a> · <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="caching.html">8 Caching</a> · <a href="evidence.html">9 Evidence</a> · <a href="matrix.html">Appendix: what runs where</a> · <a href="glossary.html">Glossary</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/caching.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/caching.js"></script>
+</body>
+</html>

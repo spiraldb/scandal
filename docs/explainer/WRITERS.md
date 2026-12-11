@@ -25,7 +25,7 @@ working reference.
 | `<chapter>.html`, `figs/<chapter>.js`, `glossary/<chapter>.js` | that chapter | `figs/<chapter>.js` must exist, or the page logs a load error. |
 | `tools/smoke.js` | WP0 | Headless checks; see Acceptance. |
 
-`body[data-chapter]` must be one of `index why vortex interface plan execution io patterns evidence glossary`.
+`body[data-chapter]` must be one of `index why vortex interface plan execution io patterns caching evidence matrix glossary`.
 The chapter title and promise for the top bar, select, index list and prev/next all come from
 `SCANDAL_SHELL.CHAPTERS` in `shell.js`. Your `<h1>` and `<title>` must match it.
 `<title>` is `"<h1> · The ScanDAL Explainer"`.
