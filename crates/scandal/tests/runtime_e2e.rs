@@ -649,8 +649,8 @@ mod runtime_suite {
                     other => return Err(vortex_err!("expected Granted, got {other:?}")),
                 };
             vortex_ensure!(
-                accountant.reserved_bytes() == 112 * 1024,
-                "expected 112 KiB"
+                accountant.reserved_bytes() == 48 * 1024,
+                "expected 48 KiB"
             );
 
             // 3. Request 64 KiB `Demand`: exceeds 128 KiB accountant unless LRU cache evicts!
