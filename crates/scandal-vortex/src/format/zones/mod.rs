@@ -78,10 +78,7 @@ impl VortexFileMetadata {
         if rows == 0 {
             return Some(FileZones::default());
         }
-        let file_sorted = [false, true].into_iter().any(|strict| {
-            proven_sorted(self.file_stat(col, &IsSorted.bind(IsSortedOptions { strict })))
-        });
-        let file_sorted = file_sorted.then_some(false);
+        let file_sorted = self.file_proven_sorted(col).then_some(false);
         let zones = match self.prefetched_zone_stat_column(col) {
             Some((zone_len, entries)) => entries
                 .iter()
@@ -108,6 +105,13 @@ impl VortexFileMetadata {
             }],
         };
         Some(FileZones { zones, fine: false })
+    }
+
+    /// The file's own statistics prove column `col` sorted ascending.
+    pub(super) fn file_proven_sorted(&self, col: FieldId) -> bool {
+        [false, true].into_iter().any(|strict| {
+            proven_sorted(self.file_stat(col, &IsSorted.bind(IsSortedOptions { strict })))
+        })
     }
 
     /// The column's whole-file bounds and counts from the footer's statistics.

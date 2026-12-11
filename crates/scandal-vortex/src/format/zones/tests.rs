@@ -224,8 +224,8 @@ fn zone_map_answers_each_zone_including_a_ragged_last_one() -> VortexResult<()> 
 }
 
 /// Zone maps written with an `IsSorted` aggregate store it as its partial, a struct of
-/// `is_sorted`, `strict`, `first_value` and `last_value`; zone decoding reads the column as a
-/// bool, so no zone is ever proven sorted.
+/// `is_sorted`, `strict`, `first_value` and `last_value`, whose `is_sorted` field proves each
+/// zone's order.
 #[test]
 fn sorted_zones_answer_is_sorted() -> VortexResult<()> {
     let (s, u) = (sorted(30), scrambled(30));
@@ -381,8 +381,7 @@ fn float_zone_with_zero_min_does_not_answer_min() -> VortexResult<()> {
     Ok(())
 }
 
-/// Every question the zone table answers column-wise, plus order questions it hands to the
-/// scalar path.
+/// Every question the zone table answers column-wise.
 fn differential_requests(file: &VortexFileMetadata) -> VortexResult<Vec<AggRequest>> {
     let sorted = IsSortedOptions { strict: false };
     [
@@ -396,15 +395,11 @@ fn differential_requests(file: &VortexFileMetadata) -> VortexResult<Vec<AggReque
         Max.bind(NumericalAggregateOpts::skip_nans()),
         IsSorted.bind(sorted.clone()),
         IsSortedDescending.bind(sorted),
+        IsSorted.bind(IsSortedOptions { strict: true }),
+        IsSortedDescending.bind(IsSortedOptions { strict: true }),
     ]
     .into_iter()
     .map(|func| AggRequest::top_field(file.dtype(), FieldId(0), func))
-    // `NanCount` only types floats.
-    .filter(|request| {
-        request
-            .as_ref()
-            .map_or(true, |r| r.return_dtype().is_some())
-    })
     .collect()
 }
 
@@ -416,8 +411,9 @@ fn is_null(i: usize, null_pct: usize) -> bool {
     (i * 37 + 11) % 100 < null_pct
 }
 
-/// The differential columns at `null_pct` percent nulls: i64, f64 with `NaN` and signed zeros,
-/// and strings long enough that zone maps keep byte-bounded bounds.
+/// The differential columns at `null_pct` percent nulls: i64, ascending i64 (so zones prove an
+/// order), f64 with `NaN` and signed zeros, and strings long enough that zone maps keep
+/// byte-bounded bounds.
 #[expect(clippy::cast_precision_loss, reason = "test values are small")]
 fn differential_columns(null_pct: usize) -> Vec<ArrayRef> {
     let ints = (0..DIFF_ROWS)
@@ -441,8 +437,11 @@ fn differential_columns(null_pct: usize) -> Vec<ArrayRef> {
     let strings = (0..DIFF_ROWS).map(|i| {
         (!is_null(i, null_pct)).then(|| format!("{}{:03}", "p".repeat(80), (i * 13) % 29))
     });
+    let ascending =
+        (0..DIFF_ROWS).map(|i| (!is_null(i, null_pct)).then(|| i64::try_from(i).unwrap_or(0) - 9));
     vec![
         PrimitiveArray::from_option_iter(ints).into_array(),
+        PrimitiveArray::from_option_iter(ascending).into_array(),
         PrimitiveArray::from_option_iter(floats).into_array(),
         VarBinViewArray::from_iter_nullable_str(strings).into_array(),
     ]
@@ -478,10 +477,17 @@ fn zone_table_answers_match_scalar_zone_answers() -> VortexResult<()> {
                 let table = file
                     .zone_aggregates(&requests, ZoneGrain::Finest)
                     .ok_or_else(|| vortex_err!("no zone answers"))?;
-                assert!(
-                    file.prefetched_zone_table(FieldId(0)).is_some(),
-                    "{ty} zone table"
-                );
+                let zone_table = file
+                    .prefetched_zone_table(FieldId(0))
+                    .ok_or_else(|| vortex_err!("{ty} has no zone table"))?;
+                let mut ctx = ExecutionCtx::new(make_vortex_session());
+                for request in &requests {
+                    assert!(
+                        zone_table.answer(request, &mut ctx)?.is_some(),
+                        "{ty} {} falls back to scalar zones",
+                        request.func
+                    );
+                }
                 assert_eq!(table.rows, scalar.rows, "{ty} {null_pct}% rows");
                 for (r, request) in requests.iter().enumerate() {
                     assert_eq!(

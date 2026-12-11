@@ -189,6 +189,7 @@ impl VortexFileMetadata {
             map.zone_len,
             self.footer.layout().row_count(),
             map.column_dtype,
+            self.file_proven_sorted(col),
             &mut ctx,
         )
         .map(Some)

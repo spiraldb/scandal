@@ -1,8 +1,10 @@
 //! A Vortex column's zone map as a zone table: the stats columns of its zone map, one row per
 //! zone, kept canonical so per-zone questions are answered a whole column at a time.
 
-use scandal::plan::{AggRequest, ValueBound};
+use scandal::plan::{AggRequest, IsSortedDescending, ValueBound};
+use vortex_array::aggregate_fn::AggregateFnVTableExt as _;
 use vortex_array::aggregate_fn::fns::bounded_max::BOUNDED_MAX_BOUND;
+use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
@@ -43,6 +45,8 @@ pub(super) struct VortexZoneTable {
     /// Null and `NaN` counts with their validity; zeros where the type admits none.
     null_count: Option<Counts>,
     nan_count: Option<Counts>,
+    /// Rows inside the zone are proven sorted ascending, by the zone map or the whole file.
+    sorted: BitBuffer,
 }
 
 /// A count per zone, `valid` where known.
@@ -77,12 +81,14 @@ impl Counts {
 
 impl VortexZoneTable {
     /// The table of a column of type `dtype` and `file_rows` rows, zoned every `zone_len` rows,
-    /// from its canonical-able zone-map `stats`.
+    /// from its canonical-able zone-map `stats`; `file_sorted` when the file's own statistics
+    /// prove the whole column sorted ascending.
     pub(super) fn new(
         stats: &StructArray,
         zone_len: u64,
         file_rows: u64,
         dtype: DType,
+        file_sorted: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Self> {
         let covering = usize::try_from(file_rows.div_ceil(zone_len)).unwrap_or(usize::MAX);
@@ -134,6 +140,22 @@ impl VortexZoneTable {
         } else {
             Some(Counts::zeros(zones))
         };
+        let sorted = if file_sorted {
+            BitBuffer::new_set(zones)
+        } else {
+            let mut sorted = BitBuffer::new_unset(zones);
+            for strict in [false, true] {
+                let name = IsSorted.bind(IsSortedOptions { strict }).to_string();
+                let column = match canonical_field(stats, &name, ctx)? {
+                    Some(column) => Some(column),
+                    None if strict => canonical_field(stats, Stat::IsStrictSorted.name(), ctx)?,
+                    None => canonical_field(stats, Stat::IsSorted.name(), ctx)?,
+                };
+                let proven = sorted_flags(cut(column)?, zones, ctx)?;
+                sorted = &sorted | &proven;
+            }
+            sorted
+        };
         Ok(Self {
             rows,
             dtype,
@@ -145,6 +167,7 @@ impl VortexZoneTable {
             exact_max,
             null_count,
             nan_count,
+            sorted,
         })
     }
 
@@ -164,9 +187,16 @@ impl VortexZoneTable {
         request: &AggRequest,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        // A request with no result over this input proves nothing; the scalar adapter answers it.
+        // A request with no result over this input (such as `NanCount` over integers) proves
+        // nothing: an all-null flag column, as `FileZones::answer` gives.
         let Some(return_dtype) = request.return_dtype() else {
-            return Ok(None);
+            return Ok(Some(
+                ConstantArray::new(
+                    Scalar::null(DType::Bool(Nullability::Nullable)),
+                    self.zones(),
+                )
+                .into_array(),
+            ));
         };
         let return_dtype = return_dtype.as_nullable();
         // Only a plain column of the zoned column's own type reads its stats as is.
@@ -185,6 +215,10 @@ impl VortexZoneTable {
         } else if request.func.is::<NanCount>() {
             // Zone maps prove `NaN`-free zones; a positive count is not trusted as exact.
             Some(self.counts(self.nan_count.as_ref(), |count| count == 0))
+        } else if let Some(opts) = request.func.as_opt::<IsSorted>() {
+            Some(self.sorted(false, opts.strict))
+        } else if let Some(opts) = request.func.as_opt::<IsSortedDescending>() {
+            Some(self.sorted(true, opts.strict))
         } else if let Some(opts) = request.func.as_opt::<Min>() {
             Some(self.extremum(false, opts.skip_nans, ctx)?)
         } else if let Some(opts) = request.func.as_opt::<Max>() {
@@ -288,6 +322,30 @@ impl VortexZoneTable {
         mask(stored, keep)
     }
 
+    /// `true` per zone proven sorted in the asked order, null elsewhere. Zone maps prove only
+    /// non-strict ascending order, and an order says nothing about where nulls sit while
+    /// `IsSorted` places them first and `IsSortedDescending` last: a zone qualifies only when none
+    /// or all of its rows are null.
+    fn sorted(&self, descending: bool, strict: bool) -> ArrayRef {
+        let zones = self.zones();
+        if descending || strict {
+            return ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), zones)
+                .into_array();
+        }
+        let null_count = self.null_count.as_ref();
+        let keep = BitBuffer::collect_bool(zones, |z| {
+            self.sorted.value(z)
+                && null_count
+                    .and_then(|c| c.known(z))
+                    .is_some_and(|nulls| nulls == 0 || nulls == self.rows[z])
+        });
+        BoolArray::new(
+            BitBuffer::new_set(zones),
+            Validity::from_bit_buffer(keep, Nullability::Nullable),
+        )
+        .into_array()
+    }
+
     /// The `counts` that `admit` and that fit their zone, null elsewhere.
     fn counts(&self, counts: Option<&Counts>, admit: impl Fn(u64) -> bool) -> ArrayRef {
         let zones = self.zones();
@@ -337,6 +395,34 @@ fn flags(
     let valid = validity_bits(&column, ctx)?;
     let bits = column.execute::<BoolArray>(ctx)?.to_bit_buffer();
     Ok(&bits & &valid)
+}
+
+/// Each zone an `is_sorted` statistic proves sorted. Zone maps store the aggregate's partial, a
+/// struct whose `is_sorted` field holds the answer; a plain bool is read as is, and any other
+/// type proves nothing.
+fn sorted_flags(
+    column: Option<ArrayRef>,
+    zones: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<BitBuffer> {
+    let Some(column) = column else {
+        return Ok(BitBuffer::new_unset(zones));
+    };
+    match column.dtype() {
+        DType::Bool(_) => flags(Some(column), zones, ctx),
+        DType::Struct(fields, _) if fields.find("is_sorted").is_some() => {
+            let present = validity_bits(&column, ctx)?;
+            let field = column
+                .get_item("is_sorted")?
+                .execute::<Canonical>(ctx)?
+                .into_array();
+            if !matches!(field.dtype(), DType::Bool(_)) {
+                return Ok(BitBuffer::new_unset(zones));
+            }
+            Ok(&flags(Some(field), zones, ctx)? & &present)
+        }
+        _ => Ok(BitBuffer::new_unset(zones)),
+    }
 }
 
 /// Each zone of `column` is non-null and not flagged in `truncated`.
