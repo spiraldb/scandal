@@ -45,7 +45,7 @@ object_store = { version = "0.14.2", default-features = false, features = ["aws"
 parking_lot = "0.12.5"
 paste = "1.0.15"
 prost = "0.14"
-scandal = { path = "../scandal", default-features = false, features = ["arrow", "probe", "merge", "vortex-io"] }
+scandal = { path = "../scandal", default-features = false, features = ["probe", "merge", "vortex-io"] }
 scandal-duckdb-format = { path = "../scandal-duckdb-format" }
 scandal-parquet = { path = "../scandal-parquet", default-features = false }
 scandal-vortex = { path = "../scandal-vortex", default-features = false, features = ["probe", "merge"] }

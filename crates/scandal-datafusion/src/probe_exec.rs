@@ -33,7 +33,6 @@ use datafusion::physical_plan::{
 use futures::TryStreamExt;
 use futures::future::try_join_all;
 use parking_lot::Mutex;
-use scandal::host::SharedIoPump;
 use scandal::io::{IoLimits, IoScheduler, Priority, ReadBatchBuilder, ReadBatchStep};
 use scandal::kernel::{ProbeKey, SortDirection, SortOrder, ZoneKeySpan};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan};
@@ -41,6 +40,7 @@ use scandal::probe::sorted::{
     MatchMode, SortedProbe, SortedProbeOrderMode, SortedProbeProgress, SortedProbeStats,
 };
 use scandal_parquet::ParquetPlanBuilder;
+use scandal_tokio::SharedIoPump;
 use scandal_vortex::{VortexPlanBuilder, VortexSemiJoinZones, VortexSortedProbeExt};
 use tokio::sync::OnceCell;
 use vortex_array::VortexSessionExecute;

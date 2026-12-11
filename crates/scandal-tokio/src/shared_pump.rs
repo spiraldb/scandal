@@ -25,11 +25,11 @@ use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 
-use crate::io::{IoScheduler, PhysicalRead, PhysicalReadId, ReadResult};
-use crate::scan::{Progress, Scan, ScanAggState};
-use crate::sync::Waiter;
+use scandal::io::{IoScheduler, PhysicalRead, PhysicalReadId, ReadResult};
+use scandal::scan::{Progress, Scan, ScanAggState};
+use scandal::sync::Waiter;
 
-use super::io_driver::HostIoDriver;
+use scandal::host::HostIoDriver;
 
 const MAX_PUMP_DRAIN_BATCH: usize = 64;
 /// `PhysicalRead`s dequeued per `IoScheduler::take_reads` call on the inline path, amortising
@@ -262,31 +262,6 @@ impl SharedIoPump {
         self.has_active_bg.load(Ordering::Acquire)
     }
 
-    /// Spawns `num_partitions` sibling [`super::PartitionStream`]s bound to a single
-    /// [`super::SharedScanLease`] so dropping all partition streams early immediately cancels
-    /// `scan` and stops this background pump once no active partitions remain.
-    #[cfg(feature = "arrow")]
-    #[must_use]
-    pub fn partition_streams(
-        self: &Arc<Self>,
-        scan: Arc<Scan>,
-        num_partitions: usize,
-    ) -> Vec<super::partition_stream::PartitionStream> {
-        let count = num_partitions.max(1);
-        let (_, leases) = super::lease::SharedScanLease::pre_leased(
-            Arc::clone(&scan),
-            count,
-            Some(Arc::clone(self)),
-        );
-        leases
-            .into_iter()
-            .map(|sl| {
-                super::partition_stream::PartitionStream::new(Arc::clone(&scan), Arc::clone(self))
-                    .with_stream_lease(sl)
-            })
-            .collect()
-    }
-
     /// Acquires an RAII [`PartitionLease`] for one sibling partition stream.
     #[must_use]
     pub(crate) fn acquire_lease(self: &Arc<Self>, scan: Arc<Scan>) -> PartitionLease {
@@ -346,11 +321,11 @@ impl SharedIoPump {
 
     /// Like [`Self::kick`], but prefers draining reads for `session_id` first when running
     /// inline on a synchronous driver before falling back to global `take_reads`.
-    pub fn kick_for_session(self: &Arc<Self>, session_id: crate::io::SessionId) {
+    pub fn kick_for_session(self: &Arc<Self>, session_id: scandal::io::SessionId) {
         self.kick_inner(Some(session_id));
     }
 
-    fn kick_inner(self: &Arc<Self>, session_id: Option<crate::io::SessionId>) {
+    fn kick_inner(self: &Arc<Self>, session_id: Option<scandal::io::SessionId>) {
         if self.io_driver.is_synchronous() {
             self.drive_inline_sync(INLINE_SYNC_KICK_BUDGET, session_id);
             if !self.scheduler.has_formable_io() {
@@ -374,7 +349,7 @@ impl SharedIoPump {
     fn drive_inline_sync(
         self: &Arc<Self>,
         max_reads: usize,
-        session_id: Option<crate::io::SessionId>,
+        session_id: Option<scandal::io::SessionId>,
     ) -> usize {
         if max_reads == 0 {
             return 0;
@@ -838,8 +813,9 @@ mod tests {
     use vortex_error::{VortexResult, vortex_err};
 
     use super::INLINE_SYNC_KICK_BUDGET;
-    use crate::host::{MemoryObjectDriver, SharedIoPump};
-    use crate::io::{
+    use crate::SharedIoPump;
+    use scandal::host::MemoryObjectDriver;
+    use scandal::io::{
         ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, Priority, ReadBatchBuilder,
         ReadBatchStep, ReadTarget,
     };

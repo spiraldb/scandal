@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder};
 use parking_lot::Mutex;
-use scandal::host::{HostScanTelemetry, IoPumpMetrics, SharedIoPump};
+use scandal::host::HostScanTelemetry;
 use scandal::io::IoScope;
 use scandal::scan::Scan;
+use scandal_tokio::{IoPumpMetrics, SharedIoPump};
 use tokio::sync::OnceCell;
 
 #[derive(Clone, Debug, Default)]

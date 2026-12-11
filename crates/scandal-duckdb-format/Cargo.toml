@@ -21,6 +21,7 @@ vortex-session.workspace = true
 vortex-temporal.workspace = true
 
 [dev-dependencies]
+scandal-tokio = { workspace = true }
 scandal-vortex = { workspace = true, features = ["merge"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tempfile.workspace = true

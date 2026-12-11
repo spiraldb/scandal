@@ -8,8 +8,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use scandal::host::HostIoDriver;
-use scandal::runtime::ObjectLease;
-use scandal::{CoalesceConfig, IoLimits, ObjectSpec, ScanRuntime};
+use scandal::{CoalesceConfig, IoLimits, ObjectSpec};
+use scandal_tokio::ScanRuntime;
+use scandal_tokio::runtime::ObjectLease;
 
 use crate::error::{
     FfiResult, ScandalError, ScandalStatus, cstr_to_str, ffi_guard, ffi_void_guard,

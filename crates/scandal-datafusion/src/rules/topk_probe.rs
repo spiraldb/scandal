@@ -51,7 +51,6 @@ use futures::future::try_join_all;
 use rustc_hash::FxHashMap;
 use scandal::ScanQuery;
 use scandal::budget::S3FifoCache;
-use scandal::host::SharedIoPump;
 use scandal::io::{CoalesceConfig, IoLimits, IoRequest, IoScheduler, ReadTarget};
 use scandal::plan::{
     ColMask, EvalCx, Field as VxField, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx,
@@ -60,6 +59,7 @@ use scandal::plan::{
 use scandal::probe::{PointProbeProgress, Probe, ProbeBatch, ProbeWave, RandomProbe, RowAddress};
 use scandal::scan::OrderMode;
 use scandal_parquet::ParquetPlanBuilder;
+use scandal_tokio::SharedIoPump;
 use scandal_vortex::{VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder, VortexSharedState};
 use vortex_array::arrays::{ConstantArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;

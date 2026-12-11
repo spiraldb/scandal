@@ -1,5 +1,6 @@
 //! Unit tests for [`ScanRuntime`], [`RuntimeIoRouter`], and [`ObjectLease`](super::ObjectLease).
 
+#![allow(clippy::expect_used)]
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -11,8 +12,8 @@ use object_store::ObjectStore;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 
-use crate::host::HostIoDriver;
-use crate::io::CoalesceConfig;
+use scandal::host::HostIoDriver;
+use scandal::io::CoalesceConfig;
 
 use super::ScanRuntime;
 

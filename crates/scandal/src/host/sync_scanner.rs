@@ -1,4 +1,4 @@
-//! Synchronous pull-based `SyncPullScanner` (`next_batch(&mut self) -> VortexResult<Option<RecordBatch>>` —
+//! Synchronous pull-based `SyncArrayScanner` (`next_array(&mut self) -> VortexResult<Option<ArrayRef>>` —
 //! DuckDB `TableFunction` / ClickHouse `ISource` shape) with explicit worker pool & bounded memory.
 
 use std::fmt;
@@ -7,17 +7,13 @@ use std::task::{Wake, Waker};
 use std::thread::{self, Thread, ThreadId};
 use std::time::Duration;
 
-use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
-use vortex_array::ExecutionCtx;
-use vortex_arrow::{ArrowExportOptions, CompactBuffers};
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 
 use crate::scan::{DriveStep, InlineExecutor, Scan, Worker};
 use crate::sync::Waiter;
 
 use super::io_driver::HostIoDriver;
-use super::stream::array_to_record_batch;
 use super::telemetry::HostScanTelemetry;
 
 struct ThreadParkWaker(Thread);
@@ -37,38 +33,35 @@ enum WorkerSlot {
     Done,
 }
 
-/// Synchronous pull-based scanner yielding Arrow `RecordBatch`es over an explicit worker pool
+/// Synchronous pull-based scanner yielding Vortex `ArrayRef`s over an explicit worker pool
 /// with bounded memory (`SegmentBudget` + `IoScheduler`).
-pub struct SyncPullScanner {
+pub struct SyncArrayScanner {
     scan: Arc<Scan>,
     workers: Vec<WorkerSlot>,
     pending_waiters: Vec<Waiter>,
     cached_waker: Option<(ThreadId, Waker)>,
     rr_cursor: usize,
     io_driver: Arc<dyn HostIoDriver>,
-    export_opts: ArrowExportOptions,
     exec_ctx: ExecutionCtx,
-    cached_schema: Option<SchemaRef>,
 }
 
-impl fmt::Debug for SyncPullScanner {
+impl fmt::Debug for SyncArrayScanner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SyncPullScanner")
+        f.debug_struct("SyncArrayScanner")
             .field("num_workers", &self.workers.len())
             .field("finished", &self.workers.is_empty())
             .finish_non_exhaustive()
     }
 }
 
-impl SyncPullScanner {
-    /// Creates a `SyncPullScanner` with `num_workers` workers sharing `scan`'s frontier and memory budget.
+impl SyncArrayScanner {
+    /// Creates a `SyncArrayScanner` with `num_workers` workers sharing `scan`'s frontier and memory budget.
     #[must_use]
     pub fn new(scan: Arc<Scan>, num_workers: usize, io_driver: Arc<dyn HostIoDriver>) -> Self {
         let n = num_workers.max(1);
         let workers = (0..n)
             .map(|_| WorkerSlot::Active(Box::new(scan.worker())))
             .collect();
-        let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
         let exec_ctx = ExecutionCtx::new(scan.session().clone());
         Self {
             scan,
@@ -77,9 +70,7 @@ impl SyncPullScanner {
             cached_waker: None,
             rr_cursor: 0,
             io_driver,
-            export_opts,
             exec_ctx,
-            cached_schema: None,
         }
     }
 
@@ -89,27 +80,14 @@ impl SyncPullScanner {
         &self.scan
     }
 
-    /// Returns the observed (or pre-configured) Arrow `SchemaRef`.
-    #[must_use]
-    pub fn schema(&self) -> Option<&SchemaRef> {
-        self.cached_schema.as_ref()
-    }
-
-    /// Pre-configures the Arrow `SchemaRef`.
-    #[must_use]
-    pub fn with_schema(mut self, schema: SchemaRef) -> Self {
-        self.cached_schema = Some(schema);
-        self
-    }
-
     /// Returns a live [`HostScanTelemetry`] snapshot across all workers of this scanner.
     #[must_use]
     pub fn telemetry(&self) -> HostScanTelemetry {
         self.scan.telemetry()
     }
 
-    /// Pulls the next non-empty Arrow `RecordBatch`, or `Ok(None)` when the scan is exhausted / `LIMIT`-reached.
-    pub fn next_batch(&mut self) -> VortexResult<Option<RecordBatch>> {
+    /// Pulls the next non-empty Vortex `ArrayRef`, or `Ok(None)` when the scan is exhausted / `LIMIT`-reached.
+    pub fn next_array(&mut self) -> VortexResult<Option<ArrayRef>> {
         if self.workers.is_empty() {
             return Ok(None);
         }
@@ -131,11 +109,7 @@ impl SyncPullScanner {
                             saw_yield = true;
                             continue;
                         }
-                        let rb = array_to_record_batch(arr, &self.export_opts, &mut self.exec_ctx)?;
-                        if self.cached_schema.is_none() {
-                            self.cached_schema = Some(rb.schema());
-                        }
-                        return Ok(Some(rb));
+                        return Ok(Some(arr));
                     }
                     Ok(DriveStep::Blocked(waiter)) => {
                         self.pending_waiters.push(waiter);
@@ -195,7 +169,7 @@ impl SyncPullScanner {
     }
 }
 
-impl Drop for SyncPullScanner {
+impl Drop for SyncArrayScanner {
     fn drop(&mut self) {
         if !self.workers.is_empty() {
             self.scan.cancel();

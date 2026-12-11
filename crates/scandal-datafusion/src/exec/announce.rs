@@ -13,7 +13,6 @@ use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::compile::{Blueprint, CompiledConjunct, ZoneStats};
-use scandal::host::SharedIoPump;
 use scandal::io::{
     ByteRead, IoIntent, IoRequest, IoScheduler, IoScope, ObjectId, ObjectIdentity, Priority,
     ReadBatchBuilder, ReadBatchStep, ReadTarget,
@@ -25,6 +24,7 @@ use scandal::plan::{
     ZoneMask,
 };
 use scandal_parquet::{ParquetLazyFileNode, ParquetMetadataLoader, ParquetPlanBuilder};
+use scandal_tokio::SharedIoPump;
 use scandal_vortex::{
     DEFAULT_VORTEX_MORSEL_ROWS, VortexLazyTableFile, VortexLowerCx, VortexLowererRegistry,
     VortexPlanBuilder, VortexSharedState, VortexZonePruner,

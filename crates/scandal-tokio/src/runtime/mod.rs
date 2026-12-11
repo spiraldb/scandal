@@ -20,14 +20,15 @@ use object_store::path::Path as ObjectPath;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
-use crate::budget::{S3FifoStats, SegmentBudget};
-use crate::cache::{CacheWriterGuard, ScanKvCache};
-use crate::compile::Blueprint;
-use crate::host::shared_pump::PartitionLease;
-use crate::host::{HostIoDriver, SharedIoPump};
-use crate::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
-use crate::plan::Plan;
-use crate::scan::{OrderMode, Scan};
+use crate::SharedIoPump;
+use crate::shared_pump::PartitionLease;
+use scandal::budget::{S3FifoStats, SegmentBudget};
+use scandal::cache::{CacheWriterGuard, ScanKvCache};
+use scandal::compile::Blueprint;
+use scandal::host::HostIoDriver;
+use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
+use scandal::plan::Plan;
+use scandal::scan::{OrderMode, Scan};
 
 pub use self::builder::ScanRuntimeBuilder;
 pub use self::router::{RuntimeBlockCache, RuntimeIoRouter};

@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
-use crate::io::IoScope;
-use crate::scan::Scan;
+use scandal::io::IoScope;
+use scandal::scan::Scan;
 
-use super::shared_pump::{PartitionLease, SharedIoPump};
+use crate::shared_pump::{PartitionLease, SharedIoPump};
 
 struct SharedScanLeaseInner {
     scan: Arc<Scan>,
@@ -279,6 +279,7 @@ impl Drop for StreamLease {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use std::sync::Arc;
 
@@ -286,16 +287,16 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_buffer::ByteBuffer;
 
-    use crate::budget::SegmentBudget;
-    use crate::compile::Blueprint;
     use object_store::memory::InMemory;
+    use scandal::budget::SegmentBudget;
+    use scandal::compile::Blueprint;
 
-    use crate::host::{ObjectStoreDriver, SharedIoPump};
-    use crate::io::{
+    use crate::{ObjectStoreDriver, SharedIoPump};
+    use scandal::io::{
         ByteRead, IoIntent, IoLimits, IoScheduler, ObjectSpec, ReadResult, ReadTarget,
     };
-    use crate::plan::Plan;
-    use crate::scan::{OrderMode, Scan};
+    use scandal::plan::Plan;
+    use scandal::scan::{OrderMode, Scan};
 
     use super::SharedScanLease;
 

@@ -275,12 +275,14 @@ impl CacheWriteSink {
 /// Dropping this guard signals the spawned driver loop to drain any currently queued writes and
 /// exit cleanly **without** calling [`CacheWriteSink::close`], so other runtimes or future scans
 /// sharing the same [`super::ScanKvCache`] remain able to enqueue writes!
+#[cfg(feature = "tokio")]
 pub struct CacheWriterGuard {
     stop: Arc<AtomicBool>,
     sink: Arc<CacheWriteSink>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
+#[cfg(feature = "tokio")]
 impl fmt::Debug for CacheWriterGuard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CacheWriterGuard")
@@ -289,6 +291,7 @@ impl fmt::Debug for CacheWriterGuard {
     }
 }
 
+#[cfg(feature = "tokio")]
 impl CacheWriterGuard {
     pub(crate) fn new(
         stop: Arc<AtomicBool>,
@@ -312,6 +315,7 @@ impl CacheWriterGuard {
     }
 }
 
+#[cfg(feature = "tokio")]
 impl Drop for CacheWriterGuard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -384,11 +388,8 @@ impl CacheWriteDriver {
                 if sink.pending_jobs() > 0 || is_stopping() {
                     continue;
                 }
-                tokio::select! {
-                    biased;
-                    _ = inflight.next() => {}
-                    () = waiter.wait() => {}
-                }
+                let wait_fut = std::pin::pin!(waiter.wait());
+                let _ = futures::future::select(inflight.next(), wait_fut).await;
             }
         }
 

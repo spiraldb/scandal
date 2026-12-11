@@ -16,9 +16,10 @@ use scandal::io::{
     ByteRead, IoScheduler, MemoryPlacement, ObjectId, ObjectIdentity, PhysicalRead, PhysicalReadId,
     Priority,
 };
-use scandal::runtime::ObjectLease;
-use scandal::{IoCx, Plan, ScanRuntime};
+use scandal::{IoCx, Plan};
 use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
+use scandal_tokio::ScanRuntime;
+use scandal_tokio::runtime::ObjectLease;
 use scandal_vortex::{VortexPlanBuilder, open_footer_sans_io};
 use vortex::VortexSessionDefault;
 use vortex_error::VortexResult;

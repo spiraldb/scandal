@@ -100,7 +100,7 @@ pub(crate) mod layout_ids {
 
 pub(crate) use builder::UnreachableSegmentSource;
 pub use builder::{VortexPlanBuilder, open_footer_sans_io};
-pub use data_source::{ScanV3ArrayStream, SharedIoPoller, VortexV3DataSource, VortexV3FileEntry};
+pub use data_source::{VortexV3DataSource, VortexV3FileEntry};
 pub use dict::DictLowerer;
 pub use field_table::VortexFieldTable;
 pub use leaf::{FlatLowerer, VortexFlatLeaf};

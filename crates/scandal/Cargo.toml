@@ -8,17 +8,15 @@ license.workspace = true
 
 [features]
 default = ["vortex-io", "probe", "merge"]
-arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:vortex-arrow", "vortex-buffer/arrow"]
 loom = ["dep:loom"]
 merge = ["probe", "dep:vortex-row"]
 probe = ["dep:vortex-row"]
+tokio = ["dep:tokio"]
 vortex-io = ["dep:vortex-io"]
 
 [dependencies]
 alp = { workspace = true }
 arc-swap = { workspace = true }
-arrow-array = { workspace = true, optional = true }
-arrow-schema = { workspace = true, optional = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }
 fsst-rs = { workspace = true }
@@ -26,14 +24,12 @@ futures = { workspace = true, features = ["alloc"] }
 hashbrown = { workspace = true }
 loom = { workspace = true, optional = true }
 memchr = { workspace = true }
-object_store = { workspace = true }
 parking_lot = { workspace = true }
 roaring = { workspace = true }
 rustc-hash = { workspace = true }
 smallvec = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync"], optional = true }
 vortex-array = { workspace = true }
-vortex-arrow = { workspace = true, optional = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
 vortex-expr = { workspace = true }

@@ -7,7 +7,9 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "tokio")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use futures::future::BoxFuture;
 use vortex_buffer::ByteBuffer;
@@ -16,9 +18,9 @@ use vortex_error::vortex_err;
 use crate::sync::flight::{FlightAcquire, FlightLeader, FlightPoll, FlightTable};
 
 use super::policy::{CacheLookupCtx, CachePolicy, CacheStoreCandidate, CostBenefitPolicy};
-use super::writer::{
-    CacheWriteDriver, CacheWriteJob, CacheWritePayload, CacheWriteSink, CacheWriterGuard,
-};
+#[cfg(feature = "tokio")]
+use super::writer::CacheWriterGuard;
+use super::writer::{CacheWriteDriver, CacheWriteJob, CacheWritePayload, CacheWriteSink};
 use super::{CacheKey, KvCache, KvCacheStats, KvCacheStatsSnapshot, StoreDecision};
 
 const DEFAULT_WRITE_QUEUE_JOBS: usize = 1_024;
@@ -244,6 +246,7 @@ impl ScanKvCache {
 
     /// Host runtime helper: spawns [`CacheWriteDriver::run`] onto the caller-supplied Tokio
     /// [`tokio::runtime::Handle`] (keeping core scan execution 100% free of ambient `tokio::spawn`).
+    #[cfg(feature = "tokio")]
     pub fn spawn_background_writer(
         &self,
         handle: &tokio::runtime::Handle,
@@ -252,6 +255,7 @@ impl ScanKvCache {
     }
 
     /// Host runtime helper: spawns [`CacheWriteDriver::run`] with an explicit `max_concurrency`.
+    #[cfg(feature = "tokio")]
     pub fn spawn_background_writer_with_concurrency(
         &self,
         handle: &tokio::runtime::Handle,
@@ -268,6 +272,7 @@ impl ScanKvCache {
     /// Host runtime helper: spawns a scoped background [`CacheWriteDriver`] returning an RAII
     /// [`CacheWriterGuard`] that stops this writer task on drop without closing [`CacheWriteSink`]
     /// (safe when multiple [`crate::runtime::ScanRuntime`] instances share one `Arc<ScanKvCache>`).
+    #[cfg(feature = "tokio")]
     pub fn spawn_scoped_background_writer(
         &self,
         handle: &tokio::runtime::Handle,
@@ -276,6 +281,7 @@ impl ScanKvCache {
     }
 
     /// Spawns a scoped background [`CacheWriteDriver`] with an explicit `max_concurrency`.
+    #[cfg(feature = "tokio")]
     pub fn spawn_scoped_background_writer_with_concurrency(
         &self,
         handle: &tokio::runtime::Handle,

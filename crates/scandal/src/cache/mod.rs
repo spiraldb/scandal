@@ -33,9 +33,9 @@ pub use policy::{
     AlwaysStorePolicy, CacheLookupCtx, CachePolicy, CacheStoreCandidate, CostBenefitPolicy,
     ReadOnlyPolicy, SecondHitPolicy,
 };
-pub use writer::{
-    CacheWriteDriver, CacheWriteJob, CacheWritePayload, CacheWriteSink, CacheWriterGuard,
-};
+#[cfg(feature = "tokio")]
+pub use writer::CacheWriterGuard;
+pub use writer::{CacheWriteDriver, CacheWriteJob, CacheWritePayload, CacheWriteSink};
 
 /// Domain-separated namespace prefix for [`CacheKey`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]

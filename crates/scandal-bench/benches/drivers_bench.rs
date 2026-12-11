@@ -43,7 +43,7 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use roaring::RoaringTreemap;
 use scandal::compile::Blueprint;
-use scandal::host::{HostIoDriver, ObjectStoreDriver};
+use scandal::host::HostIoDriver;
 use scandal::io::{ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::merge::{CombineMode, Merge, MergeProgress};
 use scandal::plan::{col, gt_eq, lit};
@@ -60,6 +60,7 @@ use scandal_iceberg::{PosDeleteSource, PuffinDv};
 use scandal_parquet::{
     ParquetMetadataLoader, ParquetPlanBuilder, ParquetSession, ParquetStatsExtractor,
 };
+use scandal_tokio::ObjectStoreDriver;
 use scandal_vortex::{
     VortexLazyTableFile, VortexMergeExt, VortexMergeRun, VortexPlanBuilder, VortexQueryPlan,
     VortexSemiJoinZones,

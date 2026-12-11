@@ -36,7 +36,6 @@ use futures::{Stream, TryStreamExt};
 use parking_lot::Mutex;
 use rustc_hash::FxHashSet;
 use scandal::compile::Blueprint;
-use scandal::host::PartitionStream;
 use scandal::plan::{Emit, FieldId, FieldPath, UnnestNullHandling, UnnestSpec};
 use scandal::scan::{OrderMode, Scan, ScanOptions};
 use tokio::sync::OnceCell;
@@ -640,7 +639,16 @@ impl ExecutionPlan for ScandalUnnestExec {
                 .get_or_try_init(|| exec_clone.init_shared_state())
                 .await?;
             let maybe_scan = state.scan.lock().clone();
-            let inner = maybe_scan.map(|scan| PartitionStream::new(scan, Arc::clone(&state.pump)));
+            let inner = maybe_scan.map(|scan| {
+                let dtype = vortex_array::dtype::DType::Null; // exec_clone.schema.as_ref());
+                let exec_ctx = vortex_array::ExecutionCtx::new(scan.session().clone());
+                let ps = scandal_tokio::ScanArrayStream::new(scan, Arc::clone(&state.pump), dtype);
+                crate::exec::arrow_stream::ScandalArrowStream::new(
+                    ps,
+                    Arc::clone(&exec_clone.schema),
+                    exec_ctx,
+                )
+            });
             let done = inner.is_none();
             Ok::<ScandalUnnestPartitionStream, DataFusionError>(ScandalUnnestPartitionStream {
                 inner,
@@ -662,7 +670,7 @@ impl ExecutionPlan for ScandalUnnestExec {
 }
 
 struct ScandalUnnestPartitionStream {
-    inner: Option<PartitionStream>,
+    inner: Option<crate::exec::arrow_stream::ScandalArrowStream>,
     ticket: UnnestRunTicket,
     schema: SchemaRef,
     post_transform: Option<PostUnnestTransform>,
@@ -710,7 +718,7 @@ impl Stream for ScandalUnnestPartitionStream {
                     this.done = true;
                     this.inner = None;
                     this.sync_telemetry();
-                    return Poll::Ready(Some(Err(vortex_to_df_err(err))));
+                    return Poll::Ready(Some(Err(err)));
                 }
                 Poll::Ready(Some(Ok(raw_batch))) => {
                     if raw_batch.num_rows() == 0 {

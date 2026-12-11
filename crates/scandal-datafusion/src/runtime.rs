@@ -1,12 +1,13 @@
 //! DataFusion [`MemoryPool`] integration for process-wide [`ScanRuntime`] memory accounting.
 
+use scandal_tokio::{ScanRuntime, ScanRuntimeBuilder};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use parking_lot::Mutex;
-use scandal::{HostMemoryAccountant, IoLimits, ScanRuntime, ScanRuntimeBuilder};
+use scandal::{HostMemoryAccountant, IoLimits};
 use vortex_error::{VortexResult, vortex_err};
 
 /// Bridges a DataFusion [`MemoryPool`] (`FairSpillPool` / `GreedyMemoryPool`) into `scandal`'s

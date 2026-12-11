@@ -17,11 +17,12 @@ use tokio::runtime::Handle as TokioHandle;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{SharedVortexResult, vortex_err};
 
-use crate::budget::S3FifoCache;
-use crate::cache::{CacheWriterGuard, ScanKvCache};
-use crate::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver, ObjectStoreDriver};
-use crate::io::{IoScheduler, MemoryPlacement, ObjectId, PhysicalRead, ReadResult};
-use crate::kernel::ObjectLatencyProfile;
+use crate::ObjectStoreDriver;
+use scandal::budget::S3FifoCache;
+use scandal::cache::{CacheWriterGuard, ScanKvCache};
+use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
+use scandal::io::{IoScheduler, MemoryPlacement, ObjectId, PhysicalRead, ReadResult};
+use scandal::kernel::ObjectLatencyProfile;
 
 /// Block-aligned [`S3FifoCache`] keyed by `(ObjectId, block_idx)` storing detached [`ByteBuffer`] blocks.
 pub type RuntimeBlockCache = S3FifoCache<(ObjectId, u64), ByteBuffer>;

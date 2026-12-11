@@ -38,9 +38,6 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use arrow_array::RecordBatch;
-use arrow_array::cast::AsArray;
-use arrow_array::types::Int64Type;
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::future::BoxFuture;
@@ -77,7 +74,7 @@ use vortex_session::VortexSession;
 
 // Strictly public `scandal` imports (compiled as an external integration test crate):
 use scandal::compile::{Blueprint, ZoneStats};
-use scandal::host::{HostIoDriver, MemoryObjectDriver, RecordBatchStream};
+use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, ColMask, EvalCx, EvidenceSource, FieldId,
@@ -86,6 +83,7 @@ use scandal::plan::{
 };
 use scandal::scan::{OrderMode, Scan};
 use scandal::split::SplitProgress;
+use scandal_tokio::{ScanArrayStream, SharedIoPump};
 use scandal_vortex::{
     FlatLowerer, VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
     VortexSharedState,
@@ -685,17 +683,23 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         ));
-        let batches: Vec<RecordBatch> = rt.block_on(async {
-            let mut st = RecordBatchStream::new(sp_scan, 2, Arc::clone(&driver) as _);
+        let batches: Vec<vortex_array::ArrayRef> = rt.block_on(async {
+            let pump = SharedIoPump::new(Arc::clone(sp_scan.scheduler()), Arc::clone(&driver) as _);
+            let mut st = ScanArrayStream::new(sp_scan, pump, vortex_array::dtype::DType::Null);
             let mut out = Vec::new();
             while let Some(rb) = st.next().await {
                 out.push(rb?);
             }
             Ok::<_, vortex_error::VortexError>(out)
         })?;
+        let mut exec_ctx = vortex_array::ExecutionCtx::new(vortex_session::VortexSession::empty());
         for rb in batches {
-            let col0 = rb.column(0).as_primitive::<Int64Type>();
-            split_ids.extend_from_slice(col0.values());
+            let sr = rb.execute::<vortex_array::arrays::StructArray>(&mut exec_ctx)?;
+            let col0 = sr
+                .unmasked_field(0)
+                .clone()
+                .execute::<vortex_array::arrays::PrimitiveArray>(&mut exec_ctx)?;
+            split_ids.extend_from_slice(col0.as_slice::<i64>());
         }
     }
     let expected_split_ids: Vec<i64> = (11_536..12_560).collect();
@@ -747,13 +751,14 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     ));
 
     let (dyn_rows, dyn_tel) = rt.block_on(async {
-        let mut stream = RecordBatchStream::new(dyn_scan, 1, Arc::clone(&driver) as _);
+        let pump = SharedIoPump::new(Arc::clone(dyn_scan.scheduler()), Arc::clone(&driver) as _);
+        let mut stream = ScanArrayStream::new(dyn_scan, pump, vortex_array::dtype::DType::Null);
         // Pull Batch #0 (`10_000..10_256`):
         let b0 = stream
             .next()
             .await
             .ok_or_else(|| vortex_error::vortex_err!("missing first batch"))??;
-        assert_eq!(b0.num_rows(), ZONE_ROWS);
+        assert_eq!(b0.len(), ZONE_ROWS);
 
         // Mid-scan HashJoin build finishes: publish `[10_300, 10_400]` in transformed tenant space!
         // - Zone 1 (`10_256..10_512`) overlaps -> tightened at chunk level to `101` rows (`10_300..=10_400`)!
@@ -761,10 +766,21 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
         *dyn_lo.lock() = Scalar::from(10_300_i64).into_value();
         *dyn_hi.lock() = Scalar::from(10_400_i64).into_value();
 
-        let mut ids = b0.column(0).as_primitive::<Int64Type>().values().to_vec();
+        let mut exec_ctx = vortex_array::ExecutionCtx::new(vortex_session::VortexSession::empty());
+        let s0 = b0.execute::<vortex_array::arrays::StructArray>(&mut exec_ctx)?;
+        let p0 = s0
+            .unmasked_field(0)
+            .clone()
+            .execute::<vortex_array::arrays::PrimitiveArray>(&mut exec_ctx)?;
+        let mut ids = p0.as_slice::<i64>().to_vec();
         while let Some(rb) = stream.next().await {
             let rb = rb?;
-            ids.extend_from_slice(rb.column(0).as_primitive::<Int64Type>().values());
+            let sr = rb.execute::<vortex_array::arrays::StructArray>(&mut exec_ctx)?;
+            let pr = sr
+                .unmasked_field(0)
+                .clone()
+                .execute::<vortex_array::arrays::PrimitiveArray>(&mut exec_ctx)?;
+            ids.extend_from_slice(pr.as_slice::<i64>());
         }
         Ok::<_, vortex_error::VortexError>((ids, stream.telemetry()))
     })?;
