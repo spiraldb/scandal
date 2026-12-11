@@ -178,7 +178,6 @@ impl Drop for ObjectLease {
 pub struct ScanRuntime {
     budget: Arc<SegmentBudget>,
     scheduler: Arc<IoScheduler>,
-    page_cache: Option<Arc<S3FifoCache<ReadTarget, BufferHandle>>>,
     block_cache: Option<Arc<RuntimeBlockCache>>,
     block_size_bytes: Option<usize>,
     kv_cache: Option<Arc<ScanKvCache>>,
@@ -202,7 +201,6 @@ impl fmt::Debug for ScanRuntime {
         f.debug_struct("ScanRuntime")
             .field("budget", &self.budget)
             .field("scheduler", &self.scheduler)
-            .field("has_page_cache", &self.page_cache.is_some())
             .field("has_block_cache", &self.block_cache.is_some())
             .field("block_size_bytes", &self.block_size_bytes)
             .field("has_kv_cache", &self.kv_cache.is_some())
@@ -241,9 +239,6 @@ impl ScanRuntime {
 
     /// Optional shared [`S3FifoCache`] for point-probe and warm metadata/page reuse.
     #[must_use]
-    pub const fn page_cache(&self) -> Option<&Arc<S3FifoCache<ReadTarget, BufferHandle>>> {
-        self.page_cache.as_ref()
-    }
 
     /// Optional native block-aligned [`S3FifoCache`] serving [`RuntimeIoRouter`] reads.
     #[must_use]
@@ -519,9 +514,6 @@ impl ScanRuntime {
         let mut reclaimed = 0usize;
         if let Some(bc) = &self.block_cache {
             reclaimed = reclaimed.saturating_add(bc.clear_reclaimed());
-        }
-        if let Some(pc) = &self.page_cache {
-            reclaimed = reclaimed.saturating_add(pc.clear_reclaimed());
         }
         reclaimed.saturating_add(self.budget.clear_cache())
     }

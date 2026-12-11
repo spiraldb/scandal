@@ -1,8 +1,6 @@
 //! Core Plan IR (`Chunking`, `Plan`) and sub-plan helpers.
 
 pub mod combinators;
-pub mod dict;
-pub mod indexed;
 pub mod query;
 pub mod traits;
 pub mod unnest;
@@ -15,7 +13,6 @@ use vortex_array::dtype::DType;
 pub use combinators::{
     CastLeaf, ConstantEvidenceSource, ConstantLeaf, FieldMapping, RemapFieldTable, RowIdLeaf,
 };
-pub use indexed::IndexedSplit;
 pub use query::ScanQuery;
 pub use traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,

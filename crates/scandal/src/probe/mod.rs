@@ -9,8 +9,8 @@ pub mod random;
 pub mod sorted;
 
 pub use random::{
-    CompositeKey, KeySchema, NodeId, PointProbeProgress, PointProbeState, PointProbeStats, Probe,
-    ProbeBatch, ProbePartitioning, ProbeRouter, ProbeWave, RandomProbe, RoutedSubWave, RowAddress,
+    CompositeKey, KeySchema, PointProbeProgress, PointProbeState, PointProbeStats, Probe,
+    ProbeBatch, ProbeWave, RandomProbe, RowAddress,
 };
 pub use sorted::{
     FileCursor, KeyEncode, KeyStream, MatchMode, ProbeKey, ProbeProgress, SemiJoin,

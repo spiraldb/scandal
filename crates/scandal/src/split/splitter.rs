@@ -20,7 +20,6 @@ use crate::plan::{
 };
 use crate::sync::{WaitQueue, Waiter};
 
-use super::descriptor::{PrefetchedMetaStore, SplitDescriptor};
 use super::prune::{IndexedPruneDriver, PinnedNodeFuture};
 use super::window::{ResolvedDeleteSource, WindowedPlan};
 
@@ -33,16 +32,6 @@ pub struct Split {
     pub estimated_rows: u64,
     /// Self-contained executable `Plan` scoped strictly to this split's assigned rows.
     pub plan: Arc<Plan>,
-    /// Wire-serializable per-source descriptors (including optional pre-fetched footer bytes).
-    pub descriptors: Vec<SplitDescriptor>,
-}
-
-impl Split {
-    /// Returns the primary `SplitDescriptor` when this split originates from a single source.
-    #[must_use]
-    pub fn descriptor(&self) -> Option<&SplitDescriptor> {
-        self.descriptors.first()
-    }
 }
 
 /// Explicit observable state of [`Splitter`].
@@ -155,7 +144,6 @@ pub struct Splitter {
     scheduler: Arc<IoScheduler>,
     blueprint: Option<Arc<Blueprint>>,
     cols: Option<ColMask>,
-    meta_store: Option<Arc<PrefetchedMetaStore>>,
     child_sources: Vec<Arc<str>>,
     lazy_expansion: LazyExpansion,
     respect_seek_granularity: bool,
@@ -178,7 +166,6 @@ impl Splitter {
             scheduler: Arc::new(IoScheduler::new(IoLimits::default(), None)),
             blueprint: None,
             cols: None,
-            meta_store: None,
             child_sources: Vec::new(),
             lazy_expansion: LazyExpansion::ToConcretePlans,
             respect_seek_granularity: true,
@@ -207,14 +194,6 @@ impl Splitter {
     #[must_use]
     pub fn with_cols(mut self, cols: ColMask) -> Self {
         self.cols = Some(cols);
-        self
-    }
-
-    /// Attaches a [`PrefetchedMetaStore`] so `SplitDescriptor::prefetched_meta` is populated
-    /// automatically with footer/tail bytes fetched during split expansion.
-    #[must_use]
-    pub fn with_meta_store(mut self, meta_store: Arc<PrefetchedMetaStore>) -> Self {
-        self.meta_store = Some(meta_store);
         self
     }
 
@@ -1085,9 +1064,6 @@ impl Splitter {
                 let tail_split = self.build_split_from_bucket(tail_segs, tail_rows);
                 last.row_range = last.row_range.start..tail_split.row_range.end;
                 last.estimated_rows += tail_split.estimated_rows;
-                for d in tail_split.descriptors {
-                    Self::push_coalesced_descriptor(&mut last.descriptors, d);
-                }
                 let dtype = WindowedPlan::dtype(&last.plan);
                 let combined_rows = last.plan.row_count() + tail_split.plan.row_count();
                 last.plan = Arc::new(Plan::Concat {
@@ -1168,23 +1144,9 @@ impl Splitter {
         let g_start = bucket.first().map_or(0, |s| s.global_range.start);
         let g_end = bucket.last().map_or(g_start, |s| s.global_range.end);
 
-        let mut descriptors: Vec<SplitDescriptor> = Vec::with_capacity(bucket.len());
         let mut children: Vec<Arc<Plan>> = Vec::with_capacity(bucket.len());
 
         for seg in bucket {
-            let src_id: Arc<str> = seg
-                .source_id
-                .or_else(|| self.lookup_plan_source(&seg.plan))
-                .unwrap_or_else(|| Arc::from("in_memory"));
-            let meta = self
-                .meta_store
-                .as_ref()
-                .and_then(|ms| ms.get_bytes(&src_id));
-            Self::push_coalesced_descriptor(
-                &mut descriptors,
-                SplitDescriptor::new(src_id, seg.source_range, meta),
-            );
-
             let node_plan = match seg.deleted {
                 Some(del) if !del.is_empty() => Arc::new(Plan::Deleted {
                     data: seg.plan,
@@ -1215,22 +1177,7 @@ impl Splitter {
             row_range: g_start..g_end,
             estimated_rows,
             plan,
-            descriptors,
         }
-    }
-
-    fn push_coalesced_descriptor(out: &mut Vec<SplitDescriptor>, desc: SplitDescriptor) {
-        if let Some(prev) = out.last_mut()
-            && prev.source_id == desc.source_id
-            && prev.row_range.end == desc.row_range.start
-        {
-            prev.row_range.end = desc.row_range.end;
-            if prev.prefetched_meta.is_none() {
-                prev.prefetched_meta = desc.prefetched_meta;
-            }
-            return;
-        }
-        out.push(desc);
     }
 }
 

@@ -67,7 +67,6 @@ pub mod sync;
 
 pub use budget::{
     CacheTier, HostMemoryAccountant, PinnedKind, S3FifoCache, S3FifoStats, SegmentBudget,
-    SegmentCache,
 };
 pub use cache::{
     AlwaysStorePolicy, CacheKey, CacheLookupCtx, CacheNamespace, CachePolicy, CacheStoreCandidate,
@@ -83,23 +82,17 @@ pub use io::{
     PhysicalReadId, Priority, ReadBatch, ReadResult, ReadTarget,
 };
 pub use kernel::{
-    CoalesceCandidate, CoalesceConfig, CoalescedRead, Coalescer, CompressedProbe, ConjunctEvidence,
-    Cursor, DynamicFilter, Evidence, FilterSnapshot, KeyEncode, KeyRun, KeyRunEncoder,
-    LateMatCostGate, LateMatDecision, LateMaterializationMode, LoserTree, MergeOutput, MergePolicy,
-    NullsOrder, ObjectLatencyProfile, ProbeKey, RowSet, SortDirection, SortOrder, ZoneGallop,
-    ZoneKeySpan,
+    CoalesceConfig, CompressedProbe, Cursor, KeyEncode, KeyRun, KeyRunEncoder, LateMatCostGate,
+    LateMatDecision, LateMaterializationMode, LoserTree, MergeOutput, MergePolicy, NullsOrder,
+    ObjectLatencyProfile, ProbeKey, RowSet, SortDirection, SortOrder, ZoneGallop, ZoneKeySpan,
 };
 #[cfg(any(feature = "probe", feature = "merge"))]
 pub use kernel::{CompositeKeySpec, RowKey, RowKeyTable, RowKeyView, SortKeyColumn};
 #[cfg(feature = "merge")]
 pub use merge::{Merge, MergeProgress, MergeState};
 pub use morsel::{
-    CanonicalSlots, ChunkPlanner, ColumnCache, ConjunctEwmaTable, DictHistogram, DictShortCircuit,
-    FirstLastAccumulator, GroupByKeyNormalizer, ListReadState, ListRegime, MinMaxAccumulator,
-    SumAccumulator, SumResult,
+    CanonicalSlots, ColumnCache, ConjunctEwmaTable, DictShortCircuit, ListReadState, ListRegime,
 };
-pub use plan::dict::DictPushdown;
-pub use plan::indexed::IndexedSplit;
 pub use plan::traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
@@ -116,11 +109,10 @@ pub use plan::{
 };
 #[cfg(feature = "probe")]
 pub use probe::{
-    CompositeKey, FileCursor, KeySchema, KeyStream, MatchMode, NodeId, PointProbeProgress,
-    PointProbeState, PointProbeStats, Probe, ProbeBatch, ProbePartitioning, ProbeProgress,
-    ProbeRouter, ProbeWave, RandomProbe, RowAddress, SemiJoin, SemiJoinOrderMode, SemiJoinState,
-    SemiJoinStats, SortedProbe, SortedProbeOrderMode, SortedProbeProgress, SortedProbeState,
-    SortedProbeStats,
+    CompositeKey, FileCursor, KeySchema, KeyStream, MatchMode, PointProbeProgress, PointProbeState,
+    PointProbeStats, Probe, ProbeBatch, ProbeProgress, ProbeWave, RandomProbe, RowAddress,
+    SemiJoin, SemiJoinOrderMode, SemiJoinState, SemiJoinStats, SortedProbe, SortedProbeOrderMode,
+    SortedProbeProgress, SortedProbeState, SortedProbeStats,
 };
 pub use runtime::{RuntimeIoGuard, RuntimeIoRouter, ScanRuntime, ScanRuntimeBuilder};
 pub use scan::{
@@ -128,7 +120,7 @@ pub use scan::{
     OrderMode, PriorityOrder, Progress, Scan, ScanOptions, Scout, Step, Worker, WorkerExecutor,
     WorkerStats,
 };
-pub use session::{ScanV3Session, ScanV3SessionExt, SegmentPageCache};
+pub use session::{ScanV3Session, ScanV3SessionExt};
 pub use split::{Split, SplitProgress, SplitState, Splitter};
 pub use sync::{FlightTable, OrderBuffer, RowLimit, SpanGuard, Waiter};
 
