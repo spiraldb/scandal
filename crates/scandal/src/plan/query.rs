@@ -7,7 +7,7 @@
 //! [`Emit`] output mode `Project | Aggregate | GroupBy`, and [`FieldMask`]s), narrowing cleanly as
 //! layout lowering steps into `Struct` fields and `List` elements.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_session::VortexSession;
@@ -46,13 +46,7 @@ use crate::plan::{AggRequest, Emit, FieldMaskOps, UnnestSpec};
 /// substituting constant witness zones when `output == None`). Custom element lowerers **must
 /// never** drop or compact individual element rows out of `Plan::List::elements`, because
 /// `Plan::List::offsets` indexes into the uncompacted element coordinate space.
-#[derive(Clone, Debug, Default)]
-struct ProofCacheSlot {
-    falsify: OnceLock<Option<Arc<CompiledProof>>>,
-    satisfy: OnceLock<Option<Arc<CompiledProof>>>,
-}
-
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScanQuery {
     pub filters: Vec<BoundExpression>,
     pub output: Option<Emit>,
@@ -70,22 +64,7 @@ pub struct ScanQuery {
     /// `true` when an enclosing node (`Plan::Deleted`, `Plan::List::elements`, etc.) requires
     /// uncompacted row coordinates so downstream lowerers must not drop/compact rows.
     disallow_compaction: bool,
-    /// Per-filter memoized `falsify` / `satisfy` proofs (excluded from `PartialEq`/`Eq`).
-    proof_cache: Vec<ProofCacheSlot>,
 }
-
-impl PartialEq for ScanQuery {
-    fn eq(&self, other: &Self) -> bool {
-        self.filters == other.filters
-            && self.output == other.output
-            && self.field_masks == other.field_masks
-            && self.has_opaque_filters == other.has_opaque_filters
-            && self.unnest_element_filter == other.unnest_element_filter
-            && self.disallow_compaction == other.disallow_compaction
-    }
-}
-
-impl Eq for ScanQuery {}
 
 fn extract_unnest_element_filter(
     output: &Option<Emit>,
@@ -112,7 +91,6 @@ impl ScanQuery {
         field_masks: Vec<FieldMask>,
     ) -> Self {
         let unnest_element_filter = extract_unnest_element_filter(&output, false);
-        let proof_cache = vec![ProofCacheSlot::default(); filters.len()];
         Self {
             filters,
             output,
@@ -120,7 +98,6 @@ impl ScanQuery {
             has_opaque_filters: false,
             unnest_element_filter,
             disallow_compaction: false,
-            proof_cache,
         }
     }
 
@@ -134,7 +111,6 @@ impl ScanQuery {
             has_opaque_filters: false,
             unnest_element_filter: None,
             disallow_compaction: false,
-            proof_cache: Vec::new(),
         }
     }
 
@@ -148,16 +124,6 @@ impl ScanQuery {
             .iter()
             .map(|c| Blueprint::snapshot_dynamic_expr(&c.eval))
             .collect();
-        let proof_cache: Vec<ProofCacheSlot> = blueprint
-            .conjuncts
-            .iter()
-            .map(|c| {
-                let slot = ProofCacheSlot::default();
-                let _ = slot.falsify.set(c.falsify_proof.clone());
-                let _ = slot.satisfy.set(c.satisfy_proof.clone());
-                slot
-            })
-            .collect();
         let output = Some(blueprint.emit.clone());
         let unnest_element_filter = extract_unnest_element_filter(&output, true);
         let field_masks = blueprint.masks.total_cols.to_field_masks(root_dtype);
@@ -168,38 +134,23 @@ impl ScanQuery {
             has_opaque_filters: false,
             unnest_element_filter,
             disallow_compaction: false,
-            proof_cache,
         }
     }
 
     /// Replaces `self.filters`.
     #[must_use]
     pub fn with_filters(mut self, filters: Vec<BoundExpression>) -> Self {
-        self.proof_cache = vec![ProofCacheSlot::default(); filters.len()];
         self.filters = filters;
         self
     }
 
-    /// Returns the pre-compiled `falsify` proof for `self.filters[idx]`, compiling and
-    /// memoizing it on first access if not already cached.
+    /// Compiles a falsification proof for the current filter using the caller's pruning rules.
     pub fn falsify_proof(
         &self,
         idx: usize,
         session: Option<&VortexSession>,
     ) -> Option<Arc<CompiledProof>> {
         let filter = self.filters.get(idx)?;
-        if let Some(slot) = self.proof_cache.get(idx) {
-            return slot
-                .falsify
-                .get_or_init(|| {
-                    let raw = match session {
-                        Some(s) => EvidenceEvaluator::compile_falsify_with_session(filter, s),
-                        None => EvidenceEvaluator::compile_falsify(filter),
-                    };
-                    raw.and_then(|p| CompiledProof::compile(p).ok().map(Arc::new))
-                })
-                .clone();
-        }
         let raw = match session {
             Some(s) => EvidenceEvaluator::compile_falsify_with_session(filter, s),
             None => EvidenceEvaluator::compile_falsify(filter),
@@ -207,26 +158,13 @@ impl ScanQuery {
         raw.and_then(|p| CompiledProof::compile(p).ok().map(Arc::new))
     }
 
-    /// Returns the pre-compiled `satisfy` proof for `self.filters[idx]`, compiling and
-    /// memoizing it on first access if not already cached.
+    /// Compiles a satisfaction proof for the current filter using the caller's pruning rules.
     pub fn satisfy_proof(
         &self,
         idx: usize,
         session: Option<&VortexSession>,
     ) -> Option<Arc<CompiledProof>> {
         let filter = self.filters.get(idx)?;
-        if let Some(slot) = self.proof_cache.get(idx) {
-            return slot
-                .satisfy
-                .get_or_init(|| {
-                    let raw = match session {
-                        Some(s) => EvidenceEvaluator::compile_satisfy_with_session(filter, s),
-                        None => EvidenceEvaluator::compile_satisfy(filter),
-                    };
-                    raw.and_then(|p| CompiledProof::compile(p).ok().map(Arc::new))
-                })
-                .clone();
-        }
         let raw = match session {
             Some(s) => EvidenceEvaluator::compile_satisfy_with_session(filter, s),
             None => EvidenceEvaluator::compile_satisfy(filter),
@@ -371,7 +309,6 @@ impl ScanQuery {
             narrow_emit_to_struct_field(emit, &name, field_dtype, has_opaque_filters)
         });
 
-        let proof_cache = vec![ProofCacheSlot::default(); filters.len()];
         Self {
             filters,
             output,
@@ -379,7 +316,6 @@ impl ScanQuery {
             has_opaque_filters,
             unnest_element_filter,
             disallow_compaction: self.disallow_compaction,
-            proof_cache,
         }
     }
 
@@ -463,7 +399,6 @@ impl ScanQuery {
             .as_ref()
             .and_then(|emit| narrow_emit_to_list_elements(emit, elem_dtype, can_push_agg));
 
-        let proof_cache = vec![ProofCacheSlot::default(); filters.len()];
         Self {
             filters,
             output,
@@ -471,7 +406,6 @@ impl ScanQuery {
             has_opaque_filters,
             unnest_element_filter: None,
             disallow_compaction: true,
-            proof_cache,
         }
     }
 }
@@ -1101,6 +1035,17 @@ fn unbind_lambda_body(expr: &BoundExpression, params: &[FieldName]) -> VortexRes
 
 #[cfg(test)]
 mod tests {
+    use futures::future::{BoxFuture, ready};
+    use vortex_array::aggregate_fn::AggregateFnRef;
+    use vortex_array::expr::BoundExpression;
+    use vortex_array::scalar::Scalar;
+    use vortex_array::{ArrayRef, ExecutionCtx};
+    use vortex_expr::{lt, root};
+
+    use crate::compile::ZoneStats;
+    use crate::compile::evidence::EvidenceEvaluator;
+    use crate::io::{IoLimits, IoScheduler};
+    use crate::plan::{EvidenceSource, IoCx, ZoneBounds};
     use std::sync::Arc;
 
     use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
@@ -1256,5 +1201,108 @@ mod tests {
         )))));
         let dict = Plan::dict(codes, values, false, ShareId(7));
         assert_eq!(dict.dtype(), &DType::Utf8(Nullability::Nullable));
+    }
+    #[derive(Debug)]
+    struct ConstantZone(DType);
+    impl EvidenceSource for ConstantZone {
+        fn zone_bounds(&self) -> ZoneBounds {
+            ZoneBounds::Fixed {
+                zone_len: 4,
+                row_count: 4,
+            }
+        }
+        fn bind_zone_stat<'a>(
+            &'a self,
+            _: &'a BoundExpression,
+            agg: &'a AggregateFnRef,
+            stat_dtype: &'a DType,
+            _: &'a mut IoCx<'_>,
+        ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
+            let stats = ZoneStats {
+                min: Some(Scalar::from(30_i32)),
+                max: Some(Scalar::from(30_i32)),
+                null_count: Some(0),
+                nan_count: Some(0),
+                is_exact: true,
+            };
+            Box::pin(ready(ZoneStats::bind_stat_array(
+                &[Some(stats)],
+                &self.zone_bounds(),
+                &self.0,
+                agg,
+                stat_dtype,
+            )))
+        }
+    }
+
+    #[test]
+    fn query_proofs_follow_direct_filter_mutation_and_cloning() -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let query = ScanQuery::new(
+            vec![lt(root(), lit(10_i32)).bind(&dtype)?],
+            None,
+            vec![FieldMask::All],
+        );
+        let evidence = ConstantZone(dtype.clone());
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let scope = scheduler.scope();
+        let mut session = scheduler.session(&scope);
+        let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+        let falsify = query.falsify_proof(0, None).expect("initial falsify proof");
+        let satisfy = query.satisfy_proof(0, None).expect("initial satisfy proof");
+        assert!(
+            EvidenceEvaluator::eval_compiled_proof_now(
+                &falsify,
+                &evidence,
+                &evidence.zone_bounds(),
+                &mut io,
+                &mut ctx
+            )
+            .expect("ready proof")?
+            .value(0)
+        );
+        assert!(
+            !EvidenceEvaluator::eval_compiled_proof_now(
+                &satisfy,
+                &evidence,
+                &evidence.zone_bounds(),
+                &mut io,
+                &mut ctx
+            )
+            .expect("ready proof")?
+            .value(0)
+        );
+        let mut changed = query.clone();
+        changed.filters[0] = gt(root(), lit(10_i32)).bind(&dtype)?;
+        let falsify = changed
+            .falsify_proof(0, None)
+            .expect("changed falsify proof");
+        let satisfy = changed
+            .satisfy_proof(0, None)
+            .expect("changed satisfy proof");
+        assert!(
+            !EvidenceEvaluator::eval_compiled_proof_now(
+                &falsify,
+                &evidence,
+                &evidence.zone_bounds(),
+                &mut io,
+                &mut ctx
+            )
+            .expect("ready proof")?
+            .value(0)
+        );
+        assert!(
+            EvidenceEvaluator::eval_compiled_proof_now(
+                &satisfy,
+                &evidence,
+                &evidence.zone_bounds(),
+                &mut io,
+                &mut ctx
+            )
+            .expect("ready proof")?
+            .value(0)
+        );
+        Ok(())
     }
 }

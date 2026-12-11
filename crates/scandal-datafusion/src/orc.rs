@@ -801,7 +801,7 @@ pub(crate) async fn open_orc_stripe(
             && conjuncts.iter().any(|c| {
                 c.falsify_proof.as_ref().is_some_and(|proof| {
                     matches!(
-                        EvidenceEvaluator::eval_proof_now(
+                        EvidenceEvaluator::eval_compiled_proof_now(
                             proof,
                             &evidence,
                             &stride_bounds,

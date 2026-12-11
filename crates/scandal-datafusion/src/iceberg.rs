@@ -170,7 +170,7 @@ impl IcebergPartitionEntry {
         conjuncts.iter().any(|c| {
             c.falsify_proof.as_ref().is_some_and(|proof| {
                 matches!(
-                    EvidenceEvaluator::eval_proof_now(proof, &ev, &zbounds, &mut io, &mut ctx),
+                    EvidenceEvaluator::eval_compiled_proof_now(proof, &ev, &zbounds, &mut io, &mut ctx),
                     Some(Ok(mask)) if !mask.is_empty() && mask.value(0)
                 )
             })

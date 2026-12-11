@@ -34,10 +34,13 @@ enum CacheEntry {
     },
 }
 
+const DENSE_SLOT_LIMIT: usize = 256;
+
 /// Morsel-local cache of decoded column arrays (`SlotId`) and shared Dremel offsets/validity (`u64` tag).
 #[derive(Debug, Default)]
 pub struct ColumnCache {
     entries: Vec<SmallVec<[CacheEntry; 1]>>,
+    sparse: FxHashMap<SlotId, SmallVec<[CacheEntry; 1]>>,
     shared: FxHashMap<u64, Vec<(RowSet, ArrayRef)>>,
 }
 
@@ -51,29 +54,60 @@ impl ColumnCache {
     /// Returns `true` if the cache contains no column or shared entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.iter().all(SmallVec::is_empty) && self.shared.is_empty()
+        self.buckets().all(|(_, bucket)| bucket.is_empty()) && self.shared.is_empty()
     }
 
     #[inline]
     fn bucket(&self, slot: SlotId) -> Option<&SmallVec<[CacheEntry; 1]>> {
-        self.entries.get(slot.0)
+        if slot.0 < DENSE_SLOT_LIMIT {
+            self.entries.get(slot.0)
+        } else {
+            self.sparse.get(&slot)
+        }
     }
 
     #[inline]
     fn bucket_mut(&mut self, slot: SlotId) -> &mut SmallVec<[CacheEntry; 1]> {
         let idx = slot.0;
+        if idx >= DENSE_SLOT_LIMIT {
+            return self.sparse.entry(slot).or_default();
+        }
         if idx >= self.entries.len() {
             self.entries.resize_with(idx + 1, SmallVec::new);
         }
         &mut self.entries[idx]
     }
 
+    fn existing_bucket_mut(&mut self, slot: SlotId) -> Option<&mut SmallVec<[CacheEntry; 1]>> {
+        if slot.0 < DENSE_SLOT_LIMIT {
+            self.entries.get_mut(slot.0)
+        } else {
+            self.sparse.get_mut(&slot)
+        }
+    }
+
+    fn buckets(&self) -> impl Iterator<Item = (SlotId, &SmallVec<[CacheEntry; 1]>)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(index, bucket)| (SlotId(index), bucket))
+            .chain(self.sparse.iter().map(|(slot, bucket)| (*slot, bucket)))
+    }
+
+    fn buckets_mut(&mut self) -> impl Iterator<Item = (SlotId, &mut SmallVec<[CacheEntry; 1]>)> {
+        self.entries
+            .iter_mut()
+            .enumerate()
+            .map(|(index, bucket)| (SlotId(index), bucket))
+            .chain(self.sparse.iter_mut().map(|(slot, bucket)| (*slot, bucket)))
+    }
+
     /// Returns `true` if any live slot has a `Narrowed` entry (requiring a relative mask on narrow).
     #[must_use]
     pub fn has_live_narrowed(&self, mut is_live: impl FnMut(SlotId) -> bool) -> bool {
-        self.entries.iter().enumerate().any(|(idx, bucket)| {
+        self.buckets().any(|(slot, bucket)| {
             !bucket.is_empty()
-                && is_live(SlotId(idx))
+                && is_live(slot)
                 && bucket
                     .iter()
                     .any(|e| matches!(e, CacheEntry::Narrowed { .. }))
@@ -142,7 +176,7 @@ impl ColumnCache {
         slot: SlotId,
         target_rows: &RowSet,
     ) -> VortexResult<Option<ArrayRef>> {
-        let Some(bucket) = self.entries.get_mut(slot.0) else {
+        let Some(bucket) = self.existing_bucket_mut(slot) else {
             return Ok(None);
         };
         for entry in bucket.iter_mut() {
@@ -291,11 +325,11 @@ impl ColumnCache {
         mask: &Mask,
         mut is_live: impl FnMut(SlotId) -> bool,
     ) {
-        for (idx, bucket) in self.entries.iter_mut().enumerate() {
+        for (slot, bucket) in self.buckets_mut() {
             if bucket.is_empty() {
                 continue;
             }
-            if !is_live(SlotId(idx)) {
+            if !is_live(slot) {
                 bucket.clear();
                 continue;
             }
@@ -317,8 +351,8 @@ impl ColumnCache {
     /// Evicts any cached slot where `is_live(slot)` returns `false` without computing a
     /// relative narrowing mask.
     pub fn retain_live(&mut self, mut is_live: impl FnMut(SlotId) -> bool) {
-        for (idx, bucket) in self.entries.iter_mut().enumerate() {
-            if !bucket.is_empty() && !is_live(SlotId(idx)) {
+        for (slot, bucket) in self.buckets_mut() {
+            if !bucket.is_empty() && !is_live(slot) {
                 bucket.clear();
             }
         }
@@ -327,15 +361,18 @@ impl ColumnCache {
     /// Clears all cached entries at the end of a morsel.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.sparse.clear();
         self.shared.clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::compile::EvidenceEvaluator;
     use smallvec::smallvec;
-    use vortex_array::IntoArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::{ExecutionCtx, IntoArray};
+    use vortex_error::VortexResult;
     use vortex_mask::Mask;
 
     use super::ColumnCache;
@@ -378,5 +415,47 @@ mod tests {
         assert_eq!(mat2.len(), 2);
         // Subsequent read is O(1) with empty pending.
         assert!(cache.get(slot2, &r2).is_some());
+    }
+    #[test]
+    fn sparse_high_slots_keep_actual_liveness_and_materialize_pending_masks() -> VortexResult<()> {
+        let mut cache = ColumnCache::new();
+        let sparse = SlotId(usize::MAX);
+        let dense = SlotId(1);
+        let rows = RowSet::from_range(0..4);
+        let selected = RowSet::from_indices(vec![1, 3]);
+        let array = PrimitiveArray::from_iter([10_i32, 20, 30, 40]).into_array();
+        cache.insert_narrowed(
+            sparse,
+            rows.clone(),
+            array.clone(),
+            smallvec![],
+            rows.clone(),
+        );
+        cache.insert_full(dense, 4, array);
+        assert!(cache.has_live_narrowed(|slot| slot == sparse));
+        cache.narrow_rows_live(
+            &rows,
+            &selected,
+            &Mask::from_iter([false, true, false, true]),
+            |slot| slot == sparse,
+        );
+        assert!(!cache.has(dense, &rows));
+        let materialized = cache
+            .get_or_materialize(sparse, &selected)?
+            .expect("sparse slot survives narrowing");
+        let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+        assert_eq!(
+            materialized
+                .execute::<PrimitiveArray>(&mut ctx)?
+                .as_slice::<i32>(),
+            &[20, 40]
+        );
+        cache.retain_live(|slot| slot == sparse);
+        assert!(cache.has(sparse, &selected));
+        cache.retain_live(|_| false);
+        assert!(cache.is_empty());
+        cache.clear();
+        assert!(cache.is_empty());
+        Ok(())
     }
 }
