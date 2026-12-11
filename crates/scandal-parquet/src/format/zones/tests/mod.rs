@@ -153,6 +153,7 @@ fn read_back(bytes: Bytes, n: usize, page_index: bool) -> VortexResult<Written> 
         file_len: u64::try_from(bytes.len()).unwrap_or(0),
         row_count: u64::try_from(n).unwrap_or(0),
         session,
+        zone_answers: Arc::default(),
     };
     Ok((file, row_groups, pages))
 }
@@ -177,6 +178,16 @@ fn ask(file: &ParquetFileMetadata, grain: ZoneGrain) -> VortexResult<ZoneAnswers
         .ok_or_else(|| vortex_err!("no zone answers at {grain:?}"))
 }
 
+/// Request `request`'s answer for zone `zone`, `None` where metadata proves nothing.
+fn at(answers: &ZoneAnswers, request: usize, zone: usize) -> Option<Scalar> {
+    let mut ctx = ExecutionCtx::new(ParquetSession::new());
+    let value = answers
+        .column(request)
+        .and_then(|column| column.execute_scalar(zone, &mut ctx))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    (!value.is_null()).then_some(value)
+}
+
 fn int(value: Option<&Scalar>) -> Option<i64> {
     value
         .filter(|s| !s.is_null())?
@@ -197,21 +208,25 @@ fn proven(value: Option<&Scalar>) -> Option<bool> {
 
 /// Every zone covers exactly `zones[i]` of `k` and its min, max and null count are exact.
 fn assert_matches(answers: &ZoneAnswers, k: &[Option<i64>], zones: &[Range<usize>]) {
-    assert_eq!(answers.zones.len(), zones.len(), "zone count");
-    for (z, (answer, range)) in answers.zones.iter().zip(zones).enumerate() {
+    assert_eq!(answers.zone_count(), zones.len(), "zone count");
+    for (z, range) in zones.iter().enumerate() {
         let rows = &k[range.clone()];
         let values = rows.iter().flatten();
-        let at = |i: usize| answer.values.get(i).and_then(Option::as_ref);
+        let at = |i: usize| at(answers, i, z);
         assert_eq!(
-            answer.rows,
+            answers.rows[z],
             u64::try_from(rows.len()).unwrap_or(0),
             "zone {z} rows"
         );
-        assert_eq!(int(at(MIN)), values.clone().min().copied(), "zone {z} min");
-        assert_eq!(int(at(MAX)), values.max().copied(), "zone {z} max");
+        assert_eq!(
+            int(at(MIN).as_ref()),
+            values.clone().min().copied(),
+            "zone {z} min"
+        );
+        assert_eq!(int(at(MAX).as_ref()), values.max().copied(), "zone {z} max");
         let nulls = rows.iter().filter(|v| v.is_none()).count();
         assert_eq!(
-            count(at(NULLS)),
+            count(at(NULLS).as_ref()),
             u64::try_from(nulls).ok(),
             "zone {z} nulls"
         );
@@ -233,9 +248,9 @@ fn finest_answers_each_page_with_a_page_index() -> VortexResult<()> {
     let answers = ask(&file, ZoneGrain::Finest)?;
     assert!(answers.fine);
     assert_matches(&answers, &spec.k, &pages);
-    for zone in &answers.zones {
-        assert_eq!(proven(zone.values[ASCENDING].as_ref()), None);
-        assert_eq!(proven(zone.values[DESCENDING].as_ref()), None);
+    for zone in 0..answers.zone_count() {
+        assert_eq!(proven(at(&answers, ASCENDING, zone).as_ref()), None);
+        assert_eq!(proven(at(&answers, DESCENDING, zone).as_ref()), None);
     }
     Ok(())
 }
@@ -303,15 +318,19 @@ fn declared_descending_order_answers_is_sorted_descending() -> VortexResult<()> 
             let answers = ask(&file, grain)?;
             let zones = if answers.fine { &pages } else { &row_groups };
             assert_matches(&answers, &spec.k, zones);
-            for (zone, range) in answers.zones.iter().zip(zones) {
-                assert_eq!(proven(zone.values[ASCENDING].as_ref()), None, "{grain:?}");
+            for (zone, range) in zones.iter().enumerate() {
+                assert_eq!(
+                    proven(at(&answers, ASCENDING, zone).as_ref()),
+                    None,
+                    "{grain:?}"
+                );
                 // Reorderable row groups of a multi-row-group file don't report order, and a
                 // declared order says nothing of where nulls sit in a zone mixing them with values.
                 let nulls = spec.k[range.clone()].iter().filter(|v| v.is_none()).count();
                 let nulls_placed = nulls == 0 || nulls == range.len();
                 let expected = (grain == ZoneGrain::Finest && nulls_placed).then_some(true);
                 assert_eq!(
-                    proven(zone.values[DESCENDING].as_ref()),
+                    proven(at(&answers, DESCENDING, zone).as_ref()),
                     expected,
                     "{grain:?} page_index={page_index}"
                 );
@@ -332,9 +351,9 @@ fn declared_ascending_order_answers_is_sorted() -> VortexResult<()> {
     let (file, _, pages) = write(&spec)?;
     let answers = ask(&file, ZoneGrain::Finest)?;
     assert_matches(&answers, &spec.k, &pages);
-    for zone in &answers.zones {
-        assert_eq!(proven(zone.values[ASCENDING].as_ref()), Some(true));
-        assert_eq!(proven(zone.values[DESCENDING].as_ref()), None);
+    for zone in 0..answers.zone_count() {
+        assert_eq!(proven(at(&answers, ASCENDING, zone).as_ref()), Some(true));
+        assert_eq!(proven(at(&answers, DESCENDING, zone).as_ref()), None);
     }
     Ok(())
 }
@@ -528,17 +547,21 @@ fn every_admitted_type_answers_min_and_max_per_zone() -> VortexResult<()> {
         // Pages of one row group, then row groups without a page index.
         for (rows_per_row_group, page_index) in [(1_000, true), (PAGE_ROWS, false)] {
             let (file, row_groups, pages) = write_column(&k, rows_per_row_group, page_index)?;
-            let answers = ask(&file, ZoneGrain::Finest)?;
+            // Only the extrema: `IsSorted` has no result type over extension types like dates.
+            let extrema = &requests(&file, 0)?[..=MAX];
+            let answers = file
+                .zone_aggregates(extrema, ZoneGrain::Finest)
+                .ok_or_else(|| vortex_err!("{ty}: no zone answers"))?;
             assert_eq!(answers.fine, page_index && !byte_array, "{ty} fine");
             let zones = if answers.fine { &pages } else { &row_groups };
-            assert_eq!(answers.zones.len(), zones.len(), "{ty} zone count");
+            assert_eq!(answers.zone_count(), zones.len(), "{ty} zone count");
             // The fallback to a single row group is the only case with fewer than two zones.
             let fallback = page_index && byte_array;
             assert!(zones.len() >= 2 || fallback, "{ty}: {} zones", zones.len());
             let expected = expected_extrema(&file, &k, zones)?;
-            for (z, (answer, (min, max))) in answers.zones.iter().zip(expected).enumerate() {
-                assert_eq!(answer.values[MIN].as_ref(), Some(&min), "{ty} zone {z} min");
-                assert_eq!(answer.values[MAX].as_ref(), Some(&max), "{ty} zone {z} max");
+            for (z, (min, max)) in expected.into_iter().enumerate() {
+                assert_eq!(at(&answers, MIN, z), Some(min), "{ty} zone {z} min");
+                assert_eq!(at(&answers, MAX, z), Some(max), "{ty} zone {z} max");
             }
         }
     }
@@ -559,8 +582,10 @@ fn float_zone_with_zero_min_does_not_answer_min() -> VortexResult<()> {
     // zero page also loses `Max`, fails `describes`, and drops the file from page zones to its one
     // row group, which loses both bounds the same way.
     assert!(!answers.fine);
-    assert_eq!(answers.zones.len(), row_groups.len());
-    assert_eq!(answers.zones[0].values[MIN], None);
-    assert_eq!(answers.zones[0].values[MAX], None);
+    assert_eq!(answers.zone_count(), row_groups.len());
+    assert_eq!(at(&answers, MIN, 0), None);
+    assert_eq!(at(&answers, MAX, 0), None);
     Ok(())
 }
+
+mod differential;

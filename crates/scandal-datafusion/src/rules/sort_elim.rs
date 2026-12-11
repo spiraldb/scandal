@@ -27,11 +27,12 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use scandal::compile::ZoneStats;
+use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::format::{FileMetadata, ZoneGrain};
 use scandal::kernel::SortDirection;
 use scandal::plan::{AggRequest, FieldId, IsSortedDescending};
 use scandal::scan::OrderMode;
+use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -39,6 +40,7 @@ use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt as _, EmptyOptions, NumericalAggregateOpts};
 use vortex_array::dtype::DType;
+use vortex_array::scalar::Scalar;
 
 use crate::exec::ScandalExec;
 use crate::expr::DynamicValue;
@@ -696,31 +698,43 @@ impl ZoneQuestions {
     ) -> Option<(Vec<ZoneBoundSummary>, bool)> {
         let requests = Self::requests(file.dtype(), col)?;
         let answers = file.zone_aggregates(&requests, grain)?;
-        let zones = answers
-            .zones
-            .iter()
+        let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+        // `ZoneBoundSummary` compares bounds as scalars, so read the bound columns zone by zone;
+        // the counts and order flags are read column-wise.
+        let mut bounds = |request: usize| -> Option<Vec<Option<Scalar>>> {
+            let column = answers.column(request).ok()?;
+            (0..column.len())
+                .map(|zone| {
+                    let value = column.execute_scalar(zone, &mut ctx).ok()?;
+                    Some((!value.is_null()).then_some(value))
+                })
+                .collect()
+        };
+        let (mins, maxs) = (bounds(Self::MIN)?, bounds(Self::MAX)?);
+        let nulls = answers.counts(Self::NULLS, &mut ctx).ok()?;
+        let nans = answers.counts(Self::NANS, &mut ctx).ok()?;
+        let ascending = answers.flags(Self::ASCENDING, &mut ctx).ok()?;
+        let descending = answers.flags(Self::DESCENDING, &mut ctx).ok()?;
+        let zones = (0..answers.zone_count())
             .map(|zone| {
-                let value = |i: usize| zone.values.get(i)?.clone().filter(|s| !s.is_null());
-                let count = |i: usize| value(i)?.as_primitive_opt()?.as_opt::<u64>().flatten();
-                let proven = |i: usize| value(i)?.as_bool_opt()?.value();
-                let sorted_desc = if proven(Self::ASCENDING) == Some(true) {
+                let sorted_desc = if ascending[zone] == Some(true) {
                     Some(false)
-                } else if proven(Self::DESCENDING) == Some(true) {
+                } else if descending[zone] == Some(true) {
                     Some(true)
                 } else {
                     None
                 };
-                let (min, max) = (value(Self::MIN), value(Self::MAX));
+                let (min, max) = (mins[zone].clone(), maxs[zone].clone());
                 let stats = ZoneStats {
                     is_exact: min.is_some() && max.is_some(),
                     min,
                     max,
-                    null_count: count(Self::NULLS),
-                    nan_count: count(Self::NANS),
+                    null_count: nulls[zone],
+                    nan_count: nans[zone],
                 };
                 zone_stats_to_summary(
                     &stats,
-                    zone.rows,
+                    answers.rows[zone],
                     is_nullable,
                     is_float,
                     declared_dir_opt.or(sorted_desc),

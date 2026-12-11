@@ -104,7 +104,7 @@ impl ParquetStatsExtractor {
         )
     }
 
-    fn import_stat_bounds_array(
+    pub(crate) fn import_stat_bounds_array(
         arr: ArrowArrayRef,
         arrow_field: &Field,
         session: &VortexSession,

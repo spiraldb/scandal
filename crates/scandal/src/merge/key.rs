@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 
 use vortex_array::arrays::chunked::ChunkedArrayExt;
-use vortex_array::arrays::{Chunked, ChunkedArray, PrimitiveArray, VarBinViewArray};
+use vortex_array::arrays::{Chunked, ChunkedArray, PrimitiveArray};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::BufferMut;
@@ -27,7 +27,9 @@ pub enum ExtractedKeys<K> {
 /// Ordered sort-key contract for $K$-way `Merge` (`LoserTree` + `ZoneKeySpan` passthrough).
 pub trait MergeKey: ProbeKey + Send + Sync + 'static {
     /// Extracts a vector of `Option<Self>` (`None` = SQL `NULL`) from a decoded key column array.
-    fn extract_column(arr: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<Self>>>;
+    fn extract_column(arr: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<Self>>> {
+        Self::from_column(arr, ctx)
+    }
 
     /// Extracts zero-copy non-null primitive keys when possible, falling back to `extract_column`.
     fn extract_keys_fast(
@@ -125,29 +127,6 @@ impl<K: MergeKey> NullableKey<K> {
 macro_rules! impl_prim_merge_key {
     ($t:ty) => {
         impl MergeKey for $t {
-            fn extract_column(
-                arr: &ArrayRef,
-                ctx: &mut ExecutionCtx,
-            ) -> VortexResult<Vec<Option<Self>>> {
-                let len = arr.len();
-                let mask = arr.validity()?.execute_mask(len, ctx)?;
-                let prim = arr.clone().execute::<PrimitiveArray>(ctx)?;
-                let slice = prim.as_slice::<$t>();
-                let mut out = Vec::with_capacity(len);
-                if mask.all_true() {
-                    out.extend(slice.iter().copied().map(Some));
-                } else {
-                    for (idx, &val) in slice.iter().enumerate() {
-                        if mask.value(idx) {
-                            out.push(Some(val));
-                        } else {
-                            out.push(None);
-                        }
-                    }
-                }
-                Ok(out)
-            }
-
             fn extract_keys_fast(
                 arr: &ArrayRef,
                 ctx: &mut ExecutionCtx,
@@ -253,26 +232,6 @@ impl_prim_merge_key!(u64);
 impl_prim_merge_key!(f64);
 
 impl MergeKey for String {
-    fn extract_column(arr: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<Self>>> {
-        let len = arr.len();
-        let mask = arr.validity()?.execute_mask(len, ctx)?;
-        let vbv = arr.clone().execute::<VarBinViewArray>(ctx)?;
-        let mut out = Vec::with_capacity(len);
-        let all_valid = mask.all_true();
-        for idx in 0..len {
-            if all_valid || mask.value(idx) {
-                let bytes = vbv.bytes_at(idx);
-                let s = std::str::from_utf8(bytes.as_slice()).map_err(|e| {
-                    vortex_error::vortex_err!("Invalid UTF-8 in Merge string key column: {e}")
-                })?;
-                out.push(Some(s.to_owned()));
-            } else {
-                out.push(None);
-            }
-        }
-        Ok(out)
-    }
-
     fn extract_keys_ordered_from_chunks(
         chunks: &[ArrayRef],
         order: SortOrder,
@@ -284,22 +243,6 @@ impl MergeKey for String {
 }
 
 impl MergeKey for Vec<u8> {
-    fn extract_column(arr: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<Self>>> {
-        let len = arr.len();
-        let mask = arr.validity()?.execute_mask(len, ctx)?;
-        let vbv = arr.clone().execute::<VarBinViewArray>(ctx)?;
-        let mut out = Vec::with_capacity(len);
-        let all_valid = mask.all_true();
-        for idx in 0..len {
-            if all_valid || mask.value(idx) {
-                out.push(Some(vbv.bytes_at(idx).as_slice().to_vec()));
-            } else {
-                out.push(None);
-            }
-        }
-        Ok(out)
-    }
-
     fn extract_keys_ordered_from_chunks(
         chunks: &[ArrayRef],
         order: SortOrder,

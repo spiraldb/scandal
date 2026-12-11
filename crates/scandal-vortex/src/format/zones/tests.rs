@@ -7,12 +7,13 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 use scandal::format::{FileMetadata, ZoneAnswers, ZoneGrain};
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IsSortedDescending,
-    NumericalAggregateOpts,
+    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId,
+    IsSortedDescending, NumericalAggregateOpts, ValueBound, ValueBoundOptions,
 };
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::arrays::{DecimalArray, PrimitiveArray, StructArray, VarBinViewArray};
 use vortex_array::buffer::BufferHandle;
@@ -69,6 +70,25 @@ fn write_columns(
     columns: Vec<(&'static str, ArrayRef)>,
     flat: bool,
 ) -> VortexResult<VortexFileMetadata> {
+    write_zoned(
+        columns,
+        flat,
+        Some(Arc::from([
+            Min.bind(NumericalAggregateOpts::default()),
+            Max.bind(NumericalAggregateOpts::default()),
+            NullCount.bind(AggregateEmptyOptions),
+            IsSorted.bind(IsSortedOptions { strict: false }),
+        ])),
+    )
+}
+
+/// A file of `columns`, each zoned every [`ZONE_ROWS`] rows with `aggregate_fns` (the writer's
+/// defaults when `None`) unless `flat`.
+fn write_zoned(
+    columns: Vec<(&'static str, ArrayRef)>,
+    flat: bool,
+    aggregate_fns: Option<Arc<[AggregateFnRef]>>,
+) -> VortexResult<VortexFileMetadata> {
     block_on(|handle| async move {
         let session = make_vortex_session().with_handle(handle);
         let names: Vec<&str> = columns.iter().map(|(name, _)| *name).collect();
@@ -84,12 +104,7 @@ fn write_columns(
                     CollectStrategy::new(FlatLayoutStrategy::default()),
                     ZonedLayoutOptions {
                         block_size: NonZeroUsize::new(ZONE_ROWS).unwrap_or(NonZeroUsize::MIN),
-                        aggregate_fns: Some(Arc::from([
-                            Min.bind(NumericalAggregateOpts::default()),
-                            Max.bind(NumericalAggregateOpts::default()),
-                            NullCount.bind(AggregateEmptyOptions),
-                            IsSorted.bind(IsSortedOptions { strict: false }),
-                        ])),
+                        aggregate_fns: aggregate_fns.clone(),
                         concurrency: NonZeroUsize::MIN,
                     },
                 ))
@@ -141,6 +156,16 @@ fn ask(file: &VortexFileMetadata, col: usize) -> VortexResult<ZoneAnswers> {
         .ok_or_else(|| vortex_err!("no zone answers for column {col}"))
 }
 
+/// Request `request`'s answer for zone `zone`, `None` where null.
+fn at(answers: &ZoneAnswers, request: usize, zone: usize) -> Option<Scalar> {
+    let mut ctx = ExecutionCtx::new(make_vortex_session());
+    let value = answers
+        .column(request)
+        .and_then(|column| column.execute_scalar(zone, &mut ctx))
+        .ok()?;
+    (!value.is_null()).then_some(value)
+}
+
 fn int(value: Option<&Scalar>) -> Option<i64> {
     value
         .filter(|s| !s.is_null())?
@@ -163,21 +188,25 @@ fn proven(value: Option<&Scalar>) -> Option<bool> {
 /// exact min, max and null count.
 fn assert_matches(answers: &ZoneAnswers, column: &[Option<i64>], zone_rows: usize) {
     let chunks: Vec<&[Option<i64>]> = column.chunks(zone_rows).collect();
-    assert_eq!(answers.zones.len(), chunks.len(), "zone count");
+    assert_eq!(answers.zone_count(), chunks.len(), "zone count");
     assert!(!answers.fine);
-    for (z, (answer, rows)) in answers.zones.iter().zip(chunks).enumerate() {
+    for (z, rows) in chunks.into_iter().enumerate() {
         let values = rows.iter().flatten();
-        let at = |i: usize| answer.values.get(i).and_then(Option::as_ref);
+        let at = |i: usize| at(answers, i, z);
         assert_eq!(
-            answer.rows,
+            answers.rows[z],
             u64::try_from(rows.len()).unwrap_or(0),
             "zone {z} rows"
         );
-        assert_eq!(int(at(MIN)), values.clone().min().copied(), "zone {z} min");
-        assert_eq!(int(at(MAX)), values.max().copied(), "zone {z} max");
+        assert_eq!(
+            int(at(MIN).as_ref()),
+            values.clone().min().copied(),
+            "zone {z} min"
+        );
+        assert_eq!(int(at(MAX).as_ref()), values.max().copied(), "zone {z} max");
         let nulls = rows.iter().filter(|v| v.is_none()).count();
         assert_eq!(
-            count(at(NULLS)),
+            count(at(NULLS).as_ref()),
             u64::try_from(nulls).ok(),
             "zone {z} nulls"
         );
@@ -201,9 +230,10 @@ fn zone_map_answers_each_zone_including_a_ragged_last_one() -> VortexResult<()> 
 fn sorted_zones_answer_is_sorted() -> VortexResult<()> {
     let (s, u) = (sorted(30), scrambled(30));
     let file = write(&s, &u, false)?;
-    for zone in &ask(&file, 0)?.zones {
-        assert_eq!(proven(zone.values[ASCENDING].as_ref()), Some(true));
-        assert_eq!(proven(zone.values[DESCENDING].as_ref()), None);
+    let answers = ask(&file, 0)?;
+    for z in 0..answers.zone_count() {
+        assert_eq!(proven(at(&answers, ASCENDING, z).as_ref()), Some(true));
+        assert_eq!(proven(at(&answers, DESCENDING, z).as_ref()), None);
     }
     Ok(())
 }
@@ -214,14 +244,14 @@ fn unsorted_zones_do_not_claim_an_order() -> VortexResult<()> {
     let file = write(&s, &u, false)?;
     let answers = ask(&file, 1)?;
     let mut unsorted = 0;
-    for (zone, rows) in answers.zones.iter().zip(u.chunks(ZONE_ROWS)) {
+    for (z, rows) in u.chunks(ZONE_ROWS).enumerate() {
         let values: Vec<i64> = rows.iter().flatten().copied().collect();
         if !values.is_sorted() {
             unsorted += 1;
-            assert_eq!(proven(zone.values[ASCENDING].as_ref()), None);
+            assert_eq!(proven(at(&answers, ASCENDING, z).as_ref()), None);
         }
         if !values.iter().rev().is_sorted() {
-            assert_eq!(proven(zone.values[DESCENDING].as_ref()), None);
+            assert_eq!(proven(at(&answers, DESCENDING, z).as_ref()), None);
         }
     }
     assert!(unsorted > 0);
@@ -326,10 +356,10 @@ fn every_admitted_type_answers_min_and_max_per_zone() -> VortexResult<()> {
         let expected = expected_extrema(&k)?;
         let file = write_columns(vec![("k", k)], false)?;
         let answers = ask(&file, 0)?;
-        assert_eq!(answers.zones.len(), expected.len(), "{ty} zone count");
-        for (z, (answer, (min, max))) in answers.zones.iter().zip(expected).enumerate() {
-            assert_eq!(answer.values[MIN].as_ref(), Some(&min), "{ty} zone {z} min");
-            assert_eq!(answer.values[MAX].as_ref(), Some(&max), "{ty} zone {z} max");
+        assert_eq!(answers.zone_count(), expected.len(), "{ty} zone count");
+        for (z, (min, max)) in expected.into_iter().enumerate() {
+            assert_eq!(at(&answers, MIN, z), Some(min), "{ty} zone {z} min");
+            assert_eq!(at(&answers, MAX, z), Some(max), "{ty} zone {z} max");
         }
     }
     Ok(())
@@ -344,15 +374,133 @@ fn float_zone_with_zero_min_does_not_answer_min() -> VortexResult<()> {
     );
     let file = write_columns(vec![("k", k.into_array())], false)?;
     let answers = ask(&file, 0)?;
-    assert_eq!(answers.zones.len(), 2);
-    assert_eq!(answers.zones[0].values[MIN], None);
-    assert_eq!(
-        answers.zones[0].values[MAX],
-        Some(Scalar::from(Some(7.0_f64)))
-    );
-    assert_eq!(
-        answers.zones[1].values[MIN],
-        Some(Scalar::from(Some(8.0_f64)))
-    );
+    assert_eq!(answers.zone_count(), 2);
+    assert_eq!(at(&answers, MIN, 0), None);
+    assert_eq!(at(&answers, MAX, 0), Some(Scalar::from(Some(7.0_f64))));
+    assert_eq!(at(&answers, MIN, 1), Some(Scalar::from(Some(8.0_f64))));
+    Ok(())
+}
+
+/// Every question the zone table answers column-wise, plus order questions it hands to the
+/// scalar path.
+fn differential_requests(file: &VortexFileMetadata) -> VortexResult<Vec<AggRequest>> {
+    let sorted = IsSortedOptions { strict: false };
+    [
+        ValueBound.bind(ValueBoundOptions { upper: false }),
+        ValueBound.bind(ValueBoundOptions { upper: true }),
+        NullCount.bind(AggregateEmptyOptions),
+        NanCount.bind(AggregateEmptyOptions),
+        Min.bind(NumericalAggregateOpts::default()),
+        Max.bind(NumericalAggregateOpts::default()),
+        Min.bind(NumericalAggregateOpts::skip_nans()),
+        Max.bind(NumericalAggregateOpts::skip_nans()),
+        IsSorted.bind(sorted.clone()),
+        IsSortedDescending.bind(sorted),
+    ]
+    .into_iter()
+    .map(|func| AggRequest::top_field(file.dtype(), FieldId(0), func))
+    // `NanCount` only types floats.
+    .filter(|request| {
+        request
+            .as_ref()
+            .map_or(true, |r| r.return_dtype().is_some())
+    })
+    .collect()
+}
+
+/// Rows of every differential column: four full zones and a ragged one.
+const DIFF_ROWS: usize = 4 * ZONE_ROWS + 3;
+
+/// Row `i` is null under `null_pct` percent nulls, spread over every zone.
+fn is_null(i: usize, null_pct: usize) -> bool {
+    (i * 37 + 11) % 100 < null_pct
+}
+
+/// The differential columns at `null_pct` percent nulls: i64, f64 with `NaN` and signed zeros,
+/// and strings long enough that zone maps keep byte-bounded bounds.
+#[expect(clippy::cast_precision_loss, reason = "test values are small")]
+fn differential_columns(null_pct: usize) -> Vec<ArrayRef> {
+    let ints = (0..DIFF_ROWS)
+        .map(|i| (!is_null(i, null_pct)).then(|| i64::try_from((i * 7) % 19).unwrap_or(0) - 9));
+    let floats = (0..DIFF_ROWS).map(|i| {
+        (!is_null(i, null_pct)).then(|| match i % 11 {
+            0 => f64::NAN,
+            1 => 0.0,
+            2 => -0.0,
+            // Zone 1 holds only zeros and nulls, so its extremes are both zeros.
+            _ if i / ZONE_ROWS == 1 => {
+                if i % 2 == 0 {
+                    0.0
+                } else {
+                    -0.0
+                }
+            }
+            k => (k as f64 - 5.0) * 1.5,
+        })
+    });
+    let strings = (0..DIFF_ROWS).map(|i| {
+        (!is_null(i, null_pct)).then(|| format!("{}{:03}", "p".repeat(80), (i * 13) % 29))
+    });
+    vec![
+        PrimitiveArray::from_option_iter(ints).into_array(),
+        PrimitiveArray::from_option_iter(floats).into_array(),
+        VarBinViewArray::from_iter_nullable_str(strings).into_array(),
+    ]
+}
+
+/// A zone answer rendered so `-0.0` and `+0.0` differ.
+fn render(answers: &ZoneAnswers, request: usize, zone: usize) -> String {
+    format!("{:?}", at(answers, request, zone))
+}
+
+/// The zone table's column-wise answers equal the per-zone scalar answers of
+/// `FileZones::answer`, for every type, null ratio and question, with and without the writer's
+/// default aggregates.
+#[test]
+fn zone_table_answers_match_scalar_zone_answers() -> VortexResult<()> {
+    for null_pct in [0, 50, 100] {
+        for column in differential_columns(null_pct) {
+            let ty = column.dtype().clone();
+            for defaults in [false, true] {
+                let file = if defaults {
+                    write_zoned(vec![("k", column.clone())], false, None)?
+                } else {
+                    write_columns(vec![("k", column.clone())], false)?
+                };
+                let requests = differential_requests(&file)?;
+                let dtype = file
+                    .column_dtype(FieldId(0))
+                    .ok_or_else(|| vortex_err!("no column"))?;
+                let scalar = file
+                    .column_zones(FieldId(0))
+                    .ok_or_else(|| vortex_err!("no zones"))?
+                    .answer(&requests, &dtype)?;
+                let table = file
+                    .zone_aggregates(&requests, ZoneGrain::Finest)
+                    .ok_or_else(|| vortex_err!("no zone answers"))?;
+                assert!(
+                    file.prefetched_zone_table(FieldId(0)).is_some(),
+                    "{ty} zone table"
+                );
+                assert_eq!(table.rows, scalar.rows, "{ty} {null_pct}% rows");
+                for (r, request) in requests.iter().enumerate() {
+                    assert_eq!(
+                        table.column(r)?.dtype(),
+                        scalar.column(r)?.dtype(),
+                        "{ty} {null_pct}% {} dtype",
+                        request.func
+                    );
+                    for z in 0..scalar.zone_count() {
+                        assert_eq!(
+                            render(&table, r, z),
+                            render(&scalar, r, z),
+                            "{ty} {null_pct}% defaults={defaults} {} zone {z}",
+                            request.func
+                        );
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }

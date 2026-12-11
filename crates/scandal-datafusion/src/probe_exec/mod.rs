@@ -397,6 +397,7 @@ impl ScandalSortedProbeExec {
                         file,
                         obj_id,
                         &proj_mask,
+                        &sorted_keys,
                         src_cfg.target_morsel_rows,
                         splits_per_file,
                         &scheduler,

@@ -381,7 +381,6 @@ pub(super) async fn expand_single_lazy_file(
                     target_morsel_rows: target_rows,
                     prefer_natural_chunks: cfg_morsel.is_none(),
                     one_zone_per_morsel: one_zone,
-                    exact_morsels: false,
                     expected_workers: 0,
                 };
                 let file = VortexFileMetadata::from_footer(footer, session.clone());
