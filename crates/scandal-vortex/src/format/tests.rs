@@ -17,6 +17,7 @@ fn zone(min: Option<Scalar>, max: Option<Scalar>, null_count: u64) -> VortexZone
             null_count: Some(null_count),
             nan_count: Some(0),
         },
+        is_sorted: false,
     }
 }
 

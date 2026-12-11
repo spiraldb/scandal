@@ -27,25 +27,18 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use parquet::file::metadata::ParquetMetaData;
-use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
+use scandal::format::{FileMetadata, ZoneGrain};
 use scandal::kernel::SortDirection;
-use scandal::plan::FieldId;
+use scandal::plan::{AggRequest, FieldId, IsSortedDescending};
 use scandal::scan::OrderMode;
-use scandal_parquet::{ParquetSchemaMap, ParquetStatsExtractor};
-use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{BoolArray, StructArray};
-use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::FieldPath;
-use vortex_array::scalar::{PValue, Scalar};
-use vortex_array::serde::SerializedArray;
-use vortex_array::stats::{Precision as VxPrecision, Stat};
-use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
-use vortex_file::Footer;
-use vortex_layout::layouts::flat::Flat;
-use vortex_layout::layouts::zoned::{MAX_IS_TRUNCATED, MIN_IS_TRUNCATED, Zoned};
-use vortex_session::VortexSession;
+use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::aggregate_fn::fns::nan_count::NanCount;
+use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::aggregate_fn::{AggregateFnVTableExt as _, EmptyOptions, NumericalAggregateOpts};
+use vortex_array::dtype::DType;
 
 use crate::exec::ScandalExec;
 use crate::expr::DynamicValue;
@@ -295,7 +288,6 @@ fn try_eliminate_sort(
         lead_field.is_nullable(),
         is_float,
         declared_dir_opt,
-        scandal.vortex_session(),
     ) else {
         return Ok(None);
     };
@@ -640,342 +632,103 @@ fn check_zone_sequence(
     true
 }
 
+/// Every cached file's zones of column `col`, at the finest grain each format keeps, and whether
+/// all of them are finer than the format's default scan unit.
 pub(crate) fn extract_all_table_zones(
     cached_files: &[CachedFileMetadata],
     col: FieldId,
     is_nullable: bool,
     is_float: bool,
     declared_dir_opt: Option<bool>,
-    session: &VortexSession,
 ) -> Option<(Vec<ZoneBoundSummary>, bool)> {
     let mut all_zones = Vec::new();
-    let mut all_parquet_page_granular = true;
-
+    let mut all_fine = true;
     for item in cached_files {
-        match item {
-            CachedFileMetadata::Parquet(file) => {
-                let (metadata, schema_map) = (file.metadata(), file.schema_map());
-                let (file_zones, is_page_gran) = extract_parquet_file_zones(
-                    metadata,
-                    schema_map,
-                    col,
-                    is_nullable,
-                    is_float,
-                    declared_dir_opt,
-                    session,
-                )?;
-                if !is_page_gran {
-                    all_parquet_page_granular = false;
-                }
-                all_zones.extend(file_zones);
-            }
-            CachedFileMetadata::Vortex(file) => {
-                let (footer, zone_segments) = (file.footer(), file.zone_segments());
-                all_parquet_page_granular = false;
-                let file_zones = extract_vortex_file_zones(
-                    footer,
-                    zone_segments,
-                    col,
-                    is_nullable,
-                    is_float,
-                    declared_dir_opt,
-                    session,
-                )?;
-                all_zones.extend(file_zones);
-            }
-            #[cfg(feature = "duckdb")]
-            CachedFileMetadata::DuckDb { .. } => return None,
-        }
-    }
-
-    Some((all_zones, all_parquet_page_granular))
-}
-
-fn extract_parquet_file_zones(
-    metadata: &ParquetMetaData,
-    schema_map: &ParquetSchemaMap,
-    col: FieldId,
-    is_nullable: bool,
-    is_float: bool,
-    declared_dir_opt: Option<bool>,
-    session: &VortexSession,
-) -> Option<(Vec<ZoneBoundSummary>, bool)> {
-    let num_rgs = metadata.num_row_groups();
-    if num_rgs == 0 {
-        return Some((Vec::new(), true));
-    }
-    let leaf_range = schema_map.leaf_range(col)?;
-    if leaf_range.len() != 1 {
-        return None;
-    }
-    let leaf_idx = leaf_range.start;
-    let leaf_idx_i32 = i32::try_from(leaf_idx).ok()?;
-
-    // First attempt fine-grained page-level `ColumnIndex` + `OffsetIndex` extraction.
-    let mut page_zones = Vec::new();
-    let mut page_ok = true;
-    for rg_idx in 0..num_rgs {
-        let rg = metadata.row_group(rg_idx);
-        let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
-        if rg_rows == 0 {
-            continue;
-        }
-        let rg_intra_dir = declared_dir_opt.or_else(|| {
-            rg.sorting_columns()
-                .and_then(|cols| cols.first())
-                .filter(|sc| sc.column_idx == leaf_idx_i32)
-                .map(|sc| sc.descending)
-        });
-        match ParquetStatsExtractor::extract_page_stats(metadata, schema_map, rg_idx, col, session)
-        {
-            Ok(Some((ranges, stats))) if ranges.len() == stats.len() && !ranges.is_empty() => {
-                for (range, st) in ranges.iter().zip(stats.iter()) {
-                    let rows = range.end.saturating_sub(range.start);
-                    if rows == 0 {
-                        continue;
-                    }
-                    if let Some(summary) =
-                        zone_stats_to_summary(st, rows, is_nullable, is_float, rg_intra_dir)
-                    {
-                        page_zones.push(summary);
-                    } else {
-                        page_ok = false;
-                        break;
-                    }
-                }
-            }
-            _ => {
-                page_ok = false;
-            }
-        }
-        if !page_ok {
-            break;
-        }
-    }
-    if page_ok && !page_zones.is_empty() {
-        return Some((page_zones, true));
-    }
-
-    // Fallback to RowGroup-level statistics (`1` zone per RowGroup).
-    let rg_stats =
-        ParquetStatsExtractor::extract_row_group_stats(metadata, schema_map, col, session)
-            .ok()??;
-    if rg_stats.len() != num_rgs {
-        return None;
-    }
-    let mut rg_zones = Vec::with_capacity(num_rgs);
-    for (rg_idx, st) in rg_stats.iter().enumerate() {
-        let rg = metadata.row_group(rg_idx);
-        let rows = u64::try_from(rg.num_rows()).unwrap_or(0);
-        if rows == 0 {
-            continue;
-        }
-        let rg_intra_dir = declared_dir_opt.or_else(|| {
-            rg.sorting_columns()
-                .and_then(|cols| cols.first())
-                .filter(|sc| sc.column_idx == leaf_idx_i32)
-                .map(|sc| sc.descending)
-        });
-        rg_zones.push(zone_stats_to_summary(
-            st,
-            rows,
+        let (zones, fine) = ZoneQuestions::ask(
+            item.file_metadata()?,
+            col,
+            ZoneGrain::Finest,
             is_nullable,
             is_float,
-            rg_intra_dir,
-        )?);
+            declared_dir_opt,
+        )?;
+        all_fine &= fine;
+        all_zones.extend(zones);
     }
-    Some((rg_zones, false))
+    Some((all_zones, all_fine))
 }
 
-fn extract_vortex_file_zones(
-    footer: &Footer,
-    zone_segments: &FxHashMap<u32, BufferHandle>,
-    col: FieldId,
-    is_nullable: bool,
-    is_float: bool,
-    declared_dir_opt: Option<bool>,
-    session: &VortexSession,
-) -> Option<Vec<ZoneBoundSummary>> {
-    let root = footer.layout();
-    let full_rows = root.row_count();
-    if full_rows == 0 {
-        return Some(Vec::new());
-    }
-    let field_layout = if root.dtype().is_struct() {
-        root.slot(col.0 + 1).ok()??
-    } else if col.0 == 0 {
-        Arc::clone(root)
-    } else {
-        return None;
-    };
+/// The per-zone aggregates the zone-order rules ask a file about one column.
+struct ZoneQuestions;
 
-    let file_is_sorted = footer.statistics().and_then(|fs| {
-        let sf = root.dtype().as_struct_fields_opt()?;
-        let fname = sf.field_name(col.0)?;
-        let fp = FieldPath::from_name(fname.clone());
-        let (agg_stats, _) = fs.get_by_path(&fp)?;
-        let fn_sorted = Stat::IsSorted
-            .aggregate_fn()
-            .and_then(|f| match agg_stats.get(&f) {
-                VxPrecision::Exact(s) => s.as_bool_opt()?.value(),
-                _ => None,
-            })
-            .unwrap_or(false);
-        let fn_strict = Stat::IsStrictSorted
-            .aggregate_fn()
-            .and_then(|f| match agg_stats.get(&f) {
-                VxPrecision::Exact(s) => s.as_bool_opt()?.value(),
-                _ => None,
-            })
-            .unwrap_or(false);
-        (fn_sorted || fn_strict).then_some(false)
-    });
+impl ZoneQuestions {
+    const MIN: usize = 0;
+    const MAX: usize = 1;
+    const NULLS: usize = 2;
+    const NANS: usize = 3;
+    const ASCENDING: usize = 4;
+    const DESCENDING: usize = 5;
 
-    if let Some(zoned) = field_layout.as_opt::<Zoned>() {
-        let zl = zoned
-            .zone_maps()
-            .first()
-            .and_then(|zm| u64::try_from(zm.zone_len()).ok())
-            .filter(|&z| z > 0)?;
-        let stats_layout = field_layout.slot(1).ok()??;
-        let flat = stats_layout.as_opt::<Flat>()?;
-        let &seg_id = stats_layout.segment_ids().first()?;
-        let handle = zone_segments.get(&(*seg_id))?.clone();
-        let nzones = usize::try_from(stats_layout.row_count()).ok()?;
-        if nzones == 0 {
-            return None;
-        }
-        let parts = match flat.array_tree() {
-            Some(tree) => {
-                SerializedArray::from_flatbuffer_and_segment(tree.clone(), handle).ok()?
-            }
-            None => SerializedArray::try_from(handle).ok()?,
-        };
-        let arr = parts
-            .decode(stats_layout.dtype(), nzones, flat.array_ctx(), session)
-            .ok()?;
-        let mut ctx = session.create_execution_ctx();
-        let st = arr.execute::<StructArray>(&mut ctx).ok()?;
-
-        let min_c = canon_vortex_stat(&st, Stat::Min, &mut ctx)?;
-        let max_c = canon_vortex_stat(&st, Stat::Max, &mut ctx)?;
-        let nc_c = canon_vortex_stat(&st, Stat::NullCount, &mut ctx)?;
-        let nan_c = canon_vortex_stat(&st, Stat::NaNCount, &mut ctx)?;
-        let is_sorted_c = canon_vortex_stat(&st, Stat::IsSorted, &mut ctx)?;
-        let is_strict_c = canon_vortex_stat(&st, Stat::IsStrictSorted, &mut ctx)?;
-        let min_trunc_c = canon_vortex_named(&st, MIN_IS_TRUNCATED, &mut ctx)?;
-        let max_trunc_c = canon_vortex_named(&st, MAX_IS_TRUNCATED, &mut ctx)?;
-
-        let mut out = Vec::with_capacity(nzones);
-        for z in 0..nzones {
-            let z_start = (z as u64).saturating_mul(zl);
-            if z_start >= full_rows {
-                break;
-            }
-            let z_rows = (z_start.saturating_add(zl)).min(full_rows) - z_start;
-            let min_trunc = bool_at(min_trunc_c.as_ref(), z, &mut ctx).unwrap_or(false);
-            let max_trunc = bool_at(max_trunc_c.as_ref(), z, &mut ctx).unwrap_or(false);
-            let lo = if min_trunc {
-                None
-            } else {
-                min_c
-                    .as_ref()
-                    .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
-                    .filter(|s| !s.is_null() && !s.dtype().is_struct())
-            };
-            let hi = if max_trunc {
-                None
-            } else {
-                max_c
-                    .as_ref()
-                    .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
-                    .filter(|s| !s.is_null() && !s.dtype().is_struct())
-            };
-            let null_count = if !is_nullable {
-                Some(0)
-            } else {
-                nc_c.as_ref()
-                    .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
-                    .and_then(|s| scalar_u64(&s))
-            };
-            let nan_count = if !is_float {
-                Some(0)
-            } else {
-                nan_c
-                    .as_ref()
-                    .and_then(|c| c.execute_scalar(z, &mut ctx).ok())
-                    .and_then(|s| scalar_u64(&s))
-            };
-            let zone_is_sorted_asc = bool_at(is_sorted_c.as_ref(), z, &mut ctx).unwrap_or(false)
-                || bool_at(is_strict_c.as_ref(), z, &mut ctx).unwrap_or(false);
-            let intra_dir = declared_dir_opt
-                .or(file_is_sorted)
-                .or_else(|| zone_is_sorted_asc.then_some(false));
-
-            let zs = ZoneStats {
-                min: lo.as_ref().map(ZoneStats::widen_min_zero),
-                max: hi.as_ref().map(ZoneStats::widen_max_zero),
-                null_count,
-                nan_count,
-                is_exact: !min_trunc && !max_trunc && lo.is_some() && hi.is_some(),
-            };
-            out.push(zone_stats_to_summary(
-                &zs,
-                z_rows,
-                is_nullable,
-                is_float,
-                intra_dir,
-            )?);
-        }
-        return Some(out);
+    fn requests(dtype: &DType, col: FieldId) -> Option<Vec<AggRequest>> {
+        let sorted = IsSortedOptions { strict: false };
+        [
+            Min.bind(NumericalAggregateOpts::default()),
+            Max.bind(NumericalAggregateOpts::default()),
+            NullCount.bind(EmptyOptions),
+            NanCount.bind(EmptyOptions),
+            IsSorted.bind(sorted.clone()),
+            IsSortedDescending.bind(sorted),
+        ]
+        .into_iter()
+        .map(|func| AggRequest::top_field(dtype, col, func).ok())
+        .collect()
     }
 
-    // Fallback for small single-zone Vortex files with `Footer::statistics()`.
-    let fs = footer.statistics()?;
-    let sf = root.dtype().as_struct_fields_opt()?;
-    let fname = sf.field_name(col.0)?;
-    let fp = vortex_array::dtype::FieldPath::from_name(fname.clone());
-    let (agg_stats, _) = fs.get_by_path(&fp)?;
-    let min_fn = Stat::Min.aggregate_fn()?;
-    let max_fn = Stat::Max.aggregate_fn()?;
-    let lo = match agg_stats.get(&min_fn) {
-        VxPrecision::Exact(s) if !s.is_null() => Some(s),
-        _ => None,
-    };
-    let hi = match agg_stats.get(&max_fn) {
-        VxPrecision::Exact(s) if !s.is_null() => Some(s),
-        _ => None,
-    };
-    let null_count = if !is_nullable {
-        Some(0)
-    } else {
-        Stat::NullCount
-            .aggregate_fn()
-            .and_then(|f| match agg_stats.get(&f) {
-                VxPrecision::Exact(s) => scalar_u64(&s),
-                _ => None,
+    /// `file`'s zones of `col` at `grain` as bound summaries, and whether they are fine-grained;
+    /// `None` unless every zone is fully described.
+    fn ask(
+        file: &dyn FileMetadata,
+        col: FieldId,
+        grain: ZoneGrain,
+        is_nullable: bool,
+        is_float: bool,
+        declared_dir_opt: Option<bool>,
+    ) -> Option<(Vec<ZoneBoundSummary>, bool)> {
+        let requests = Self::requests(file.dtype(), col)?;
+        let answers = file.zone_aggregates(&requests, grain)?;
+        let zones = answers
+            .zones
+            .iter()
+            .map(|zone| {
+                let value = |i: usize| zone.values.get(i)?.clone().filter(|s| !s.is_null());
+                let count = |i: usize| value(i)?.as_primitive_opt()?.as_opt::<u64>().flatten();
+                let proven = |i: usize| value(i)?.as_bool_opt()?.value();
+                let sorted_desc = if proven(Self::ASCENDING) == Some(true) {
+                    Some(false)
+                } else if proven(Self::DESCENDING) == Some(true) {
+                    Some(true)
+                } else {
+                    None
+                };
+                let (min, max) = (value(Self::MIN), value(Self::MAX));
+                let stats = ZoneStats {
+                    is_exact: min.is_some() && max.is_some(),
+                    min,
+                    max,
+                    null_count: count(Self::NULLS),
+                    nan_count: count(Self::NANS),
+                };
+                zone_stats_to_summary(
+                    &stats,
+                    zone.rows,
+                    is_nullable,
+                    is_float,
+                    declared_dir_opt.or(sorted_desc),
+                )
             })
-    };
-    let nan_count = if !is_float {
-        Some(0)
-    } else {
-        Stat::NaNCount
-            .aggregate_fn()
-            .and_then(|f| match agg_stats.get(&f) {
-                VxPrecision::Exact(s) => scalar_u64(&s),
-                _ => None,
-            })
-    };
-    let zs = ZoneStats {
-        min: lo.as_ref().map(ZoneStats::widen_min_zero),
-        max: hi.as_ref().map(ZoneStats::widen_max_zero),
-        null_count,
-        nan_count,
-        is_exact: lo.is_some() && hi.is_some(),
-    };
-    let intra_dir = declared_dir_opt.or(file_is_sorted);
-    let single = zone_stats_to_summary(&zs, full_rows, is_nullable, is_float, intra_dir)?;
-    Some(vec![single])
+            .collect::<Option<Vec<_>>>()?;
+        Some((zones, answers.fine))
+    }
 }
 
 fn zone_stats_to_summary(
@@ -1025,64 +778,6 @@ fn zone_stats_to_summary(
     })
 }
 
-fn canon_vortex_stat(
-    st: &StructArray,
-    stat: Stat,
-    ctx: &mut ExecutionCtx,
-) -> Option<Option<ArrayRef>> {
-    let field = stat
-        .aggregate_fn()
-        .and_then(|f| st.unmasked_field_by_name_opt(f.to_string()))
-        .or_else(|| st.unmasked_field_by_name_opt(stat.name()));
-    match field {
-        None => Some(None),
-        Some(col) => col
-            .clone()
-            .execute::<Canonical>(ctx)
-            .ok()
-            .map(|c| Some(c.into_array())),
-    }
-}
-
-fn canon_vortex_named(
-    st: &StructArray,
-    name: &str,
-    ctx: &mut ExecutionCtx,
-) -> Option<Option<ArrayRef>> {
-    match st.unmasked_field_by_name_opt(name) {
-        None => Some(None),
-        Some(col) => col
-            .clone()
-            .execute::<Canonical>(ctx)
-            .ok()
-            .map(|c| Some(c.into_array())),
-    }
-}
-
-fn bool_at(col: Option<&ArrayRef>, idx: usize, ctx: &mut ExecutionCtx) -> Option<bool> {
-    let arr = col?;
-    if idx >= arr.len() {
-        return None;
-    }
-    let b = arr.clone().execute::<BoolArray>(ctx).ok()?;
-    b.execute_scalar(idx, ctx).ok()?.as_bool_opt()?.value()
-}
-
-fn scalar_u64(s: &Scalar) -> Option<u64> {
-    let p = s.as_primitive_opt()?;
-    match p.pvalue()? {
-        PValue::U8(v) => Some(u64::from(v)),
-        PValue::U16(v) => Some(u64::from(v)),
-        PValue::U32(v) => Some(u64::from(v)),
-        PValue::U64(v) => Some(v),
-        PValue::I8(v) => u64::try_from(v).ok(),
-        PValue::I16(v) => u64::try_from(v).ok(),
-        PValue::I32(v) => u64::try_from(v).ok(),
-        PValue::I64(v) => u64::try_from(v).ok(),
-        _ => None,
-    }
-}
-
 /// Returns `true` when best-first Top-K zone reordering (`zone_sort_order`) can prune enough
 /// non-overlapping tail zones to justify collapsing (or ordering) a [`ScandalExec`].
 ///
@@ -1114,7 +809,6 @@ pub(crate) fn has_beneficial_topk_zone_separation(
         col,
         field.is_nullable(),
         field.data_type().is_floating(),
-        scandal.vortex_session(),
     ) else {
         return true;
     };
@@ -1183,77 +877,24 @@ pub(crate) fn has_beneficial_topk_zone_separation(
     }
 }
 
-/// Extracts zone bounds at the exact granularity reordered by `reorder_plan_zones_for_topk`:
-/// - For Parquet files with `> 1` RowGroups, `ScandalExec` reorders RowGroups (1 unit per RG);
-///   for single-RowGroup Parquet files, `ScandalExec` splits at page granularity.
-/// - For Vortex files, `ScandalExec` splits/reorders at Vortex zone-map granularity.
+/// Every cached file's zones of column `col` at the grain `ScandalExec` reorders for top-k.
 fn extract_topk_reorderable_zones(
     cached_files: &[CachedFileMetadata],
     col: FieldId,
     is_nullable: bool,
     is_float: bool,
-    session: &VortexSession,
 ) -> Option<Vec<ZoneBoundSummary>> {
     let mut all_zones = Vec::new();
     for item in cached_files {
-        match item {
-            CachedFileMetadata::Parquet(file) => {
-                let (metadata, schema_map) = (file.metadata(), file.schema_map());
-                let num_rgs = metadata.num_row_groups();
-                if num_rgs == 0 {
-                    continue;
-                }
-                if num_rgs > 1 {
-                    let rg_stats = ParquetStatsExtractor::extract_row_group_stats(
-                        metadata, schema_map, col, session,
-                    )
-                    .ok()??;
-                    if rg_stats.len() != num_rgs {
-                        return None;
-                    }
-                    for (rg_idx, st) in rg_stats.iter().enumerate() {
-                        let rows =
-                            u64::try_from(metadata.row_group(rg_idx).num_rows()).unwrap_or(0);
-                        if rows == 0 {
-                            continue;
-                        }
-                        all_zones.push(zone_stats_to_summary(
-                            st,
-                            rows,
-                            is_nullable,
-                            is_float,
-                            None,
-                        )?);
-                    }
-                } else {
-                    let (file_zones, _) = extract_parquet_file_zones(
-                        metadata,
-                        schema_map,
-                        col,
-                        is_nullable,
-                        is_float,
-                        None,
-                        session,
-                    )?;
-                    all_zones.extend(file_zones);
-                }
-            }
-            CachedFileMetadata::Vortex(file) => {
-                let (footer, zone_segments) = (file.footer(), file.zone_segments());
-                let file_zones = extract_vortex_file_zones(
-                    footer,
-                    zone_segments,
-                    col,
-                    is_nullable,
-                    is_float,
-                    None,
-                    session,
-                )?;
-                all_zones.extend(file_zones);
-            }
-            #[cfg(feature = "duckdb")]
-            CachedFileMetadata::DuckDb { .. } => return None,
-        }
+        let (zones, _) = ZoneQuestions::ask(
+            item.file_metadata()?,
+            col,
+            ZoneGrain::Reorderable,
+            is_nullable,
+            is_float,
+            None,
+        )?;
+        all_zones.extend(zones);
     }
     Some(all_zones)
 }

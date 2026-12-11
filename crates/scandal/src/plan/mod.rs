@@ -5,6 +5,8 @@ pub mod query;
 pub mod traits;
 pub mod unnest;
 
+mod is_sorted_desc;
+
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -13,6 +15,7 @@ use vortex_array::dtype::DType;
 pub use combinators::{
     CastLeaf, ConstantEvidenceSource, ConstantLeaf, FieldMapping, RemapFieldTable, RowIdLeaf,
 };
+pub use is_sorted_desc::IsSortedDescending;
 pub use query::ScanQuery;
 pub use traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
