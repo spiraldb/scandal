@@ -133,11 +133,18 @@ impl IoScheduler {
                     && shard.in_flight_count.load(Ordering::Acquire) < shard.spec.concurrency
                     && self.in_flight_reads.0.load(Ordering::Acquire) < self.limits.concurrency
                 {
+                    let available_bytes = (self.limits.in_flight_bytes > 0
+                        && self.in_flight_reads.0.load(Ordering::Acquire) > 0)
+                        .then(|| {
+                            self.limits
+                                .in_flight_bytes
+                                .saturating_sub(self.in_flight_bytes.0.load(Ordering::Acquire))
+                        });
                     let Some((prio, seed_idx, seq, seed_key)) = (match session_filter {
                         Some(sid) => demand.peek_seed_for_session(sid),
-                        None => demand.peek_seed().map(|(p, s, k)| (p, 0, s, k)),
+                        None => demand.peek_fitting_seed(available_bytes),
                     }) else {
-                        if session_filter.is_some() && demand.has_seeds() {
+                        if demand.has_seeds() {
                             requeue = true;
                         }
                         break;

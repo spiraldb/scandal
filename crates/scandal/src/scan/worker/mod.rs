@@ -1369,17 +1369,10 @@ impl Worker {
             // 5. Unified planner = stealable lookahead: admit demand + budget-bounded lookahead
             //    slots into our stealable `WorkerDeque` (including 1-ahead `Plan::Lazy` footer
             //    overlap) and flush ONCE so `IoScheduler` coalesces the entire wave.
-            //    If multiple `UnlockIo` compute steps (`FilterStep`, `DictValues`, `ListOffsets`)
-            //    are already ready from a completed wave, defer flushing their follow-up I/O
-            //    (`Project` / `ListElements`) until the ready `UnlockIo` burst finishes so ALL
-            //    follow-up reads coalesce into ONE contiguous `PhysicalRead` instead of firing
-            //    1 chunk at a time!
+            //    Publish resolved demand promptly whenever `io_dirty` is set, coalescing
+            //    what is already available without waiting for unrelated `UnlockIo` compute.
             let admitted = self.admit_pipeline_slots()?;
-            let flushed = if self.has_ready_unlock() {
-                false
-            } else {
-                self.flush_io_if_dirty()
-            };
+            let flushed = self.flush_io_if_dirty();
             if !self.ready_batches.is_empty() || (flushed && self.poll_slots()?) {
                 continue;
             }
@@ -1391,9 +1384,7 @@ impl Worker {
                     let _ = self.flush_io_if_dirty();
                     continue;
                 };
-                if !work.unlocks_io() {
-                    let _ = self.flush_io_if_dirty();
-                }
+                let _ = self.flush_io_if_dirty();
                 return Ok(Step::Compute(work));
             }
 

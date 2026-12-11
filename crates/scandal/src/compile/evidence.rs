@@ -710,10 +710,17 @@ impl EvidenceEvaluator {
         io: &mut IoCx<'_>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        static NULL_COUNT_FN: std::sync::LazyLock<AggregateFnRef> =
+            std::sync::LazyLock::new(|| NullCount.bind(EmptyOptions));
+        static NAN_COUNT_FN: std::sync::LazyLock<AggregateFnRef> =
+            std::sync::LazyLock::new(|| NanCount.bind(EmptyOptions));
+
         let u64_dt = DType::Primitive(PType::U64, Nullability::Nullable);
         if agg.is::<AllNonNull>() {
-            let nc_fn = NullCount.bind(EmptyOptions);
-            let Some(nc_arr) = evidence.bind_zone_stat(input, &nc_fn, &u64_dt, io).await? else {
+            let Some(nc_arr) = evidence
+                .bind_zone_stat(input, &NULL_COUNT_FN, &u64_dt, io)
+                .await?
+            else {
                 return Ok(None);
             };
             if nc_arr.len() != nzones {
@@ -729,8 +736,10 @@ impl EvidenceEvaluator {
                 .map(|b| Some(b.into_array()));
         }
         if agg.is::<AllNull>() {
-            let nc_fn = NullCount.bind(EmptyOptions);
-            let Some(nc_arr) = evidence.bind_zone_stat(input, &nc_fn, &u64_dt, io).await? else {
+            let Some(nc_arr) = evidence
+                .bind_zone_stat(input, &NULL_COUNT_FN, &u64_dt, io)
+                .await?
+            else {
                 return Ok(None);
             };
             if nc_arr.len() != nzones {
@@ -760,8 +769,10 @@ impl EvidenceEvaluator {
             if !input.dtype().is_float() {
                 return Ok(Some(ConstantArray::new(true, nzones).into_array()));
             }
-            let nan_fn = NanCount.bind(EmptyOptions);
-            let Some(nan_arr) = evidence.bind_zone_stat(input, &nan_fn, &u64_dt, io).await? else {
+            let Some(nan_arr) = evidence
+                .bind_zone_stat(input, &NAN_COUNT_FN, &u64_dt, io)
+                .await?
+            else {
                 return Ok(None);
             };
             if nan_arr.len() != nzones {
@@ -780,8 +791,10 @@ impl EvidenceEvaluator {
             if !input.dtype().is_float() {
                 return Ok(Some(ConstantArray::new(false, nzones).into_array()));
             }
-            let nan_fn = NanCount.bind(EmptyOptions);
-            let Some(nan_arr) = evidence.bind_zone_stat(input, &nan_fn, &u64_dt, io).await? else {
+            let Some(nan_arr) = evidence
+                .bind_zone_stat(input, &NAN_COUNT_FN, &u64_dt, io)
+                .await?
+            else {
                 return Ok(None);
             };
             if nan_arr.len() != nzones {
