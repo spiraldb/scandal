@@ -1,6 +1,7 @@
 //! DataFusion 56 [`ExecutionPlan`] (`ScandalExec`) sharing a single `Arc<Scan>` and
 //! `Arc<SharedIoPump>` across all `P` DataFusion output partitions.
 
+use scandal_tokio::ScanRuntime;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,12 +30,12 @@ use object_store::ObjectStoreExt;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use scandal::compile::Blueprint;
-use scandal::host::{PartitionStream, SharedIoPump};
 use scandal::io::{IoIntent, IoLimits, IoScheduler, ObjectSpec};
 use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan, ScanQuery};
 use scandal::scan::{OrderMode, Scan};
-use scandal::{ScanKvCache, ScanOptions, ScanRuntime};
+use scandal::{ScanKvCache, ScanOptions};
 use scandal_parquet::ParquetPlanBuilder;
+use scandal_tokio::SharedIoPump;
 use scandal_vortex::{DEFAULT_VORTEX_MORSEL_ROWS, VortexPlanBuilder};
 use tokio::sync::OnceCell;
 use vortex_array::dtype::DType;
@@ -57,6 +58,7 @@ use crate::provider::{
 // Combined `scandal` worker telemetry and `SharedIoPump` I/O wake-lag diagnostics for a [`ScandalExec`].
 
 mod announce;
+pub mod arrow_stream;
 mod shared;
 mod stream;
 
@@ -1742,7 +1744,7 @@ impl ScandalExec {
                     (Arc::clone(rt.pump()), None)
                 } else {
                     let rt_handle = tokio::runtime::Handle::try_current().ok();
-                    let driver = Arc::new(scandal::host::ObjectStoreDriver::new(
+                    let driver = Arc::new(scandal_tokio::ObjectStoreDriver::new(
                         Arc::clone(store),
                         rt_handle,
                     ));
@@ -2400,7 +2402,7 @@ impl ExecutionPlan for ScandalExec {
         let out_schema = Arc::clone(&self.projected_schema);
         let projected_schema = Arc::clone(&self.projected_schema);
         let sorted_projected_schema = Arc::clone(&self.sorted_projected_schema);
-        let has_nested_field_masks = self.nested_field_masks.is_some();
+        let _has_nested_field_masks = self.nested_field_masks.is_some();
         let col_perm = Arc::clone(&self.col_perm);
         let is_identity_perm = self.is_identity_perm;
         let intra_zone_sort = self
@@ -2424,11 +2426,14 @@ impl ExecutionPlan for ScandalExec {
                 .await?;
             let maybe_scan = state.scan.lock().clone();
             let inner = maybe_scan.map(|scan| {
-                let mut ps = PartitionStream::new(scan, Arc::clone(&state.pump));
-                if !has_nested_field_masks && !sorted_projected_schema.fields().is_empty() {
-                    ps = ps.with_schema(Arc::clone(&sorted_projected_schema));
-                }
-                ps
+                let dtype = vortex_array::dtype::DType::Null; // sorted_projected_schema.as_ref());
+                let exec_ctx = vortex_array::ExecutionCtx::new(scan.session().clone());
+                let ps = scandal_tokio::ScanArrayStream::new(scan, Arc::clone(&state.pump), dtype);
+                crate::exec::arrow_stream::ScandalArrowStream::new(
+                    ps,
+                    Arc::clone(&sorted_projected_schema),
+                    exec_ctx,
+                )
             });
             let done = inner.is_none();
             Ok::<ScandalDfPartitionStream, DataFusionError>(ScandalDfPartitionStream {

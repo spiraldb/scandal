@@ -21,8 +21,6 @@ use std::ops::Range;
 #[cfg(all(loom, feature = "loom"))]
 use std::sync::PoisonError;
 
-#[cfg(feature = "arrow")]
-use arrow_array::RecordBatch;
 use bytes::Bytes;
 use vortex_array::ArrayRef;
 use vortex_buffer::ByteBuffer;
@@ -39,14 +37,6 @@ impl ByteWeighted for ArrayRef {
     #[inline]
     fn byte_weight(&self) -> usize {
         usize::try_from(self.nbytes()).unwrap_or(usize::MAX)
-    }
-}
-
-#[cfg(feature = "arrow")]
-impl ByteWeighted for RecordBatch {
-    #[inline]
-    fn byte_weight(&self) -> usize {
-        self.get_array_memory_size()
     }
 }
 

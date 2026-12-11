@@ -55,7 +55,6 @@ pub mod morsel;
 pub mod plan;
 #[cfg(feature = "probe")]
 pub mod probe;
-pub mod runtime;
 pub mod scan;
 pub mod session;
 #[cfg(feature = "probe")]
@@ -68,13 +67,15 @@ pub mod sync;
 pub use budget::{
     CacheTier, HostMemoryAccountant, PinnedKind, S3FifoCache, S3FifoStats, SegmentBudget,
 };
+#[cfg(feature = "tokio")]
+pub use cache::CacheWriterGuard;
 pub use cache::{
     AlwaysStorePolicy, CacheKey, CacheLookupCtx, CacheNamespace, CachePolicy, CacheStoreCandidate,
-    CacheWriteDriver, CacheWriteJob, CacheWritePayload, CacheWriteSink, CacheWriterGuard,
-    CanonicalFingerprint, CostBenefitPolicy, KvCache, KvCacheStats, KvCacheStatsSnapshot,
-    MemoryKvCache, NullKvCache, PlanCacheIdentity, ReadOnlyPolicy, ScanKvCache, SecondHitPolicy,
-    StoreDecision, decode_aggregate_partials, decode_array, decode_row_set,
-    encode_aggregate_partials, encode_array, encode_row_set,
+    CacheWriteDriver, CacheWriteJob, CacheWritePayload, CacheWriteSink, CanonicalFingerprint,
+    CostBenefitPolicy, KvCache, KvCacheStats, KvCacheStatsSnapshot, MemoryKvCache, NullKvCache,
+    PlanCacheIdentity, ReadOnlyPolicy, ScanKvCache, SecondHitPolicy, StoreDecision,
+    decode_aggregate_partials, decode_array, decode_row_set, encode_aggregate_partials,
+    encode_array, encode_row_set,
 };
 pub use io::{
     ByteRead, Completion, DeviceId, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
@@ -114,7 +115,6 @@ pub use probe::{
     SemiJoin, SemiJoinOrderMode, SemiJoinState, SemiJoinStats, SortedProbe, SortedProbeOrderMode,
     SortedProbeProgress, SortedProbeState, SortedProbeStats,
 };
-pub use runtime::{RuntimeIoGuard, RuntimeIoRouter, ScanRuntime, ScanRuntimeBuilder};
 pub use scan::{
     ComputeResult, ComputeWork, DriveStep, Frontier, FrontierWork, InlineExecutor, Lease,
     OrderMode, PriorityOrder, Progress, Scan, ScanOptions, Scout, Step, Worker, WorkerExecutor,

@@ -49,14 +49,16 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use scandal::budget::SegmentBudget;
 use scandal::compile::Blueprint;
-use scandal::host::{LocalFileDriver, PartitionStream, SharedIoPump};
+use scandal::host::LocalFileDriver;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan, and_collect, col, gt_eq, lit, lt, lt_eq};
 use scandal::scan::{OrderMode, Scan};
+use scandal_bench::compat::PartitionStream;
 use scandal_datafusion::{
     ScandalExec, ScandalFormat, ScandalTableConfig, ScandalTableProvider, default_scandal_session,
 };
 use scandal_parquet::ParquetPlanBuilder;
+use scandal_tokio::SharedIoPump;
 use scandal_vortex::VortexPlanBuilder;
 use tpchgen::generators::{
     CustomerGenerator, LineItemGenerator, NationGenerator, OrderGenerator, PartGenerator,

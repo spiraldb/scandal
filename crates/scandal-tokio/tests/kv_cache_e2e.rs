@@ -72,8 +72,8 @@ mod kv_cache_e2e_suite {
         NumericalAggregateOpts, Plan, PreloadedDeletes, ReadBuffers, RowSet, ScanQuery, and, col,
         dynamic_expression, get_item, lit, lt, root,
     };
-    use scandal::runtime::ScanRuntime;
     use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
+    use scandal_tokio::ScanRuntime;
 
     async fn async_delay(duration: Duration) {
         let (tx, rx) = tokio::sync::oneshot::channel();

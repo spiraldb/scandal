@@ -1,5 +1,6 @@
 //! DataFusion 56 [`TableProvider`] implementation (`ScandalTableProvider`) for Vortex and Parquet.
 
+use scandal_tokio::ScanRuntime;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -20,13 +21,13 @@ use parking_lot::RwLock;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use rustc_hash::FxHashMap;
+use scandal::ScanKvCache;
 use scandal::budget::SegmentBudget;
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
-use scandal::host::SharedIoPump;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity};
 use scandal::plan::{FieldId, IoCx, SortOrder};
-use scandal::{ScanKvCache, ScanRuntime};
 use scandal_parquet::{ParquetMetadataLoader, ParquetSchemaMap};
+use scandal_tokio::SharedIoPump;
 use scandal_vortex::VortexPlanBuilder;
 use vortex::VortexSessionDefault;
 use vortex_array::buffer::BufferHandle;

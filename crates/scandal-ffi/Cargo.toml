@@ -12,7 +12,8 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 workspace = true
 
 [dependencies]
-scandal = { workspace = true, features = ["arrow", "probe"] }
+scandal = { workspace = true, features = ["probe"] }
+scandal-tokio = { workspace = true }
 scandal-vortex = { workspace = true }
 scandal-parquet = { workspace = true }
 arrow-array = { workspace = true, features = ["ffi"] }

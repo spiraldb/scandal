@@ -24,7 +24,6 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use futures::{Stream, TryStreamExt};
 use parking_lot::Mutex;
 use scandal::compile::Blueprint;
-use scandal::host::PartitionStream;
 use scandal::plan::{Emit, FieldId};
 use scandal::scan::{OrderMode, Scan, ScanOptions};
 use tokio::sync::OnceCell;
@@ -371,7 +370,16 @@ impl ExecutionPlan for ScandalGroupByExec {
                 .get_or_try_init(|| exec_clone.init_shared_state())
                 .await?;
             let maybe_scan = state.scan.lock().clone();
-            let inner = maybe_scan.map(|scan| PartitionStream::new(scan, Arc::clone(&state.pump)));
+            let inner = maybe_scan.map(|scan| {
+                let dtype = vortex_array::dtype::DType::Null; // exec_clone.output_schema.as_ref());
+                let exec_ctx = vortex_array::ExecutionCtx::new(scan.session().clone());
+                let ps = scandal_tokio::ScanArrayStream::new(scan, Arc::clone(&state.pump), dtype);
+                crate::exec::arrow_stream::ScandalArrowStream::new(
+                    ps,
+                    Arc::clone(&exec_clone.output_schema),
+                    exec_ctx,
+                )
+            });
             let done = inner.is_none();
             Ok::<ScandalGroupByPartitionStream, DataFusionError>(ScandalGroupByPartitionStream {
                 inner,
@@ -392,7 +400,7 @@ impl ExecutionPlan for ScandalGroupByExec {
 }
 
 struct ScandalGroupByPartitionStream {
-    inner: Option<PartitionStream>,
+    inner: Option<crate::exec::arrow_stream::ScandalArrowStream>,
     ticket: ExecStreamTicket,
     aggs: Arc<[ScandalAggExpr]>,
     output_schema: SchemaRef,
@@ -434,7 +442,7 @@ impl Stream for ScandalGroupByPartitionStream {
                         .sync_from(&inner.telemetry(), &inner.pump_metrics());
                     this.inner = None;
                     this.ticket.release(true);
-                    return Poll::Ready(Some(Err(vortex_to_df_err(err))));
+                    return Poll::Ready(Some(Err(err)));
                 }
                 Poll::Ready(Some(Ok(raw_batch))) => {
                     if raw_batch.num_rows() == 0 {

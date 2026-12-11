@@ -27,13 +27,13 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use parking_lot::Mutex;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::host::SharedIoPump;
 use scandal::io::IoScheduler;
 use scandal::plan::{
     AggRequest, AggregateFnRef, AggregateFnVTableExt, FieldId, NumericalAggregateOpts, Plan,
     TotalOrderFloatExtremum, TotalOrderFloatOpts,
 };
 use scandal::scan::{OrderMode, Scan, ScanAggState, ScanOptions};
+use scandal_tokio::SharedIoPump;
 use tokio::sync::OnceCell;
 use vortex_array::aggregate_fn::fns::{count::Count as VxCount, max::Max, min::Min, sum_v2::SumV2};
 use vortex_array::dtype::DType;

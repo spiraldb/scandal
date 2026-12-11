@@ -40,7 +40,7 @@ use object_store::local::LocalFileSystem;
 use parquet::file::reader::FileReader;
 use scandal::budget::{CacheTier, PinnedKind, S3FifoCache, SegmentBudget};
 use scandal::compile::Blueprint;
-use scandal::host::{HostIoDriver, SharedIoPump, SyncPullScanner};
+use scandal::host::HostIoDriver;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoScheduler, MemoryPlacement, ObjectIdentity, ObjectSpec,
     PhysicalRead, Priority, ReadResult, ReadTarget,
@@ -48,9 +48,11 @@ use scandal::io::{
 use scandal::scan::{BenchStealPool, OrderMode};
 use scandal::sync::{FlightAcquire, FlightTable, WaitQueue};
 use scandal::{ColMask, Scan};
+use scandal_bench::compat::SyncPullScanner;
 use scandal_bench::tpch_gen::SqlDatasetGen;
 use scandal_datafusion::{ScandalFormat, ScandalTableConfig, ScandalTableProvider};
 use scandal_parquet::ParquetPlanBuilder;
+use scandal_tokio::SharedIoPump;
 use scandal_vortex::VortexPlanBuilder;
 use tokio::runtime::Builder as RuntimeBuilder;
 use vortex::VortexSessionDefault;

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/scandal",
+    "crates/scandal-tokio",
     "crates/scandal-vortex",
     "crates/scandal-parquet",
     "crates/scandal-iceberg",
@@ -93,6 +94,7 @@ tempfile = "3"
 
 # Internal
 scandal = { path = "crates/scandal", default-features = false }
+scandal-tokio = { path = "crates/scandal-tokio" }
 scandal-vortex = { path = "crates/scandal-vortex", default-features = false }
 scandal-parquet = { path = "crates/scandal-parquet" }
 scandal-iceberg = { path = "crates/scandal-iceberg" }

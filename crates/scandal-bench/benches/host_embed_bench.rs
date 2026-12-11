@@ -42,7 +42,7 @@ use roaring::RoaringTreemap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::budget::SegmentBudget;
 use scandal::compile::{Blueprint, ZoneStats};
-use scandal::host::{HostIoDriver, ObjectStoreDriver, RecordBatchStream, SyncPullScanner};
+use scandal::host::HostIoDriver;
 use scandal::io::{PhysicalRead, ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, DynamicExpression, DynamicExpressionOptions,
@@ -56,10 +56,12 @@ use scandal::{
     ReadResult, RowSet, Scan, SortOrder, ZoneKeySpan,
 };
 use scandal_bench::ThrottledObjectStore;
+use scandal_bench::compat::{RecordBatchStream, SyncPullScanner};
 use scandal_bench::runner::pread_exact_uninit;
 use scandal_iceberg::{PosDeleteSource, PuffinDv};
 use scandal_orc::{OrcBlockCache, OrcBlockKey, OrcRowIndexZoneSource, OrcStripeLayout};
 use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
+use scandal_tokio::ObjectStoreDriver;
 use scandal_vortex::{VortexPlanBuilder, VortexSemiJoinZones};
 use vortex::VortexSessionDefault;
 use vortex::buffer::Alignment;

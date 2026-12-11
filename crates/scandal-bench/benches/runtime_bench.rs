@@ -53,15 +53,16 @@ use object_store::{
     ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use parking_lot::RwLock;
+use scandal::HostMemoryAccountant;
 use scandal::budget::S3FifoStats;
 use scandal::io::IoLimits;
-use scandal::{HostMemoryAccountant, ScanRuntime, ScanRuntimeBuilder};
 use scandal_bench::tpch_gen::{SqlDatasetGen, TableFiles, tpch_queries};
 use scandal_bench::{ThrottledMetrics, ThrottledObjectStore};
 use scandal_datafusion::{
     DataFusionMemoryAccountant, ScandalFormat, ScandalObjectEntry, ScandalTableConfig,
     ScandalTableProvider, register_scandal_rules,
 };
+use scandal_tokio::{ScanRuntime, ScanRuntimeBuilder};
 use vortex::VortexSessionDefault;
 use vortex_datafusion::{VortexFormat, VortexFormatFactory};
 use vortex_io::session::RuntimeSessionExt;

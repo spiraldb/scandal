@@ -22,7 +22,6 @@ use futures::Stream;
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
-use scandal::host::PartitionStream;
 use scandal::io::{ObjectId, ObjectIdentity};
 use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, Plan, ScanQuery};
 use scandal_parquet::{
@@ -38,14 +37,14 @@ use vortex_file::Footer;
 use vortex_layout::segments::SegmentSource;
 use vortex_session::VortexSession;
 
-use crate::provider::{CachedVortexZoneBounds, vortex_to_df_err};
+use crate::provider::CachedVortexZoneBounds;
 
 // Combined `scandal` worker telemetry and `SharedIoPump` I/O wake-lag diagnostics for a [`ScandalExec`].
 
 use super::*;
 
 pub(super) struct ScandalDfPartitionStream {
-    pub(super) inner: Option<PartitionStream>,
+    pub(super) inner: Option<crate::exec::arrow_stream::ScandalArrowStream>,
     pub(super) ticket: ExecStreamTicket,
     pub(super) projected_schema: SchemaRef,
     pub(super) col_perm: Arc<[usize]>,
@@ -88,7 +87,7 @@ impl Stream for ScandalDfPartitionStream {
                     .sync_from(&inner.telemetry(), &inner.pump_metrics());
                 this.inner = None;
                 this.ticket.release(true);
-                Poll::Ready(Some(Err(vortex_to_df_err(err))))
+                Poll::Ready(Some(Err(err)))
             }
             Poll::Ready(Some(Ok(batch))) => {
                 let mut reconciled = reconcile_batch(

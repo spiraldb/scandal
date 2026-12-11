@@ -8,13 +8,14 @@ use rustc_hash::FxHashMap;
 use tokio::runtime::Handle as TokioHandle;
 use vortex_array::dtype::DType;
 
-use crate::budget::{HostMemoryAccountant, S3FifoCache, SegmentBudget};
-use crate::cache::{CacheWriterGuard, ScanKvCache};
-use crate::compile::Blueprint;
-use crate::host::{HostIoDriver, SharedIoPump};
-use crate::io::{IoLimits, IoScheduler};
-use crate::plan::Plan;
-use crate::scan::{OrderMode, Scan};
+use crate::SharedIoPump;
+use scandal::budget::{HostMemoryAccountant, S3FifoCache, SegmentBudget};
+use scandal::cache::{CacheWriterGuard, ScanKvCache};
+use scandal::compile::Blueprint;
+use scandal::host::HostIoDriver;
+use scandal::io::{IoLimits, IoScheduler};
+use scandal::plan::Plan;
+use scandal::scan::{OrderMode, Scan};
 
 use super::router::RuntimeIoRouter;
 use super::{DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES, DEFAULT_RUNTIME_BUDGET_BYTES, ScanRuntime};

@@ -14,14 +14,15 @@ use object_store::ObjectStoreExt;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::statistics::Statistics as ParquetColStats;
 use rustc_hash::FxHashMap;
-use scandal::ScanRuntime;
-use scandal::host::{HostIoDriver, LocalFileDriver, ObjectStoreDriver, SharedIoPump};
+use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity,
     ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 use scandal::plan::{FieldId, IoCx};
 use scandal_parquet::{ParquetMetadataLoader, ParquetSchemaMap};
+use scandal_tokio::ScanRuntime;
+use scandal_tokio::{ObjectStoreDriver, SharedIoPump};
 use scandal_vortex::VortexPlanBuilder;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::FieldPath;

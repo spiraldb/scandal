@@ -7,7 +7,7 @@
 //! - [`ScandalTableProvider`]: DataFusion [`TableProvider`](datafusion::catalog::TableProvider)
 //!   supporting single-file, multi-file, and lazy 1,000+-small-file tables over local NVMe (`pread`
 //!   [`LocalFileDriver`](scandal::host::LocalFileDriver)) or any `object_store::ObjectStore`
-//!   ([`ObjectStoreDriver`](scandal::host::ObjectStoreDriver)).
+//!   ([`ObjectStoreDriver`](scandal_tokio::ObjectStoreDriver)).
 //! - [`ScandalExec`]: Multi-partition DataFusion [`ExecutionPlan`](datafusion::physical_plan::ExecutionPlan)
 //!   sharing a single `Arc<Scan>` + `Arc<SharedIoPump>` + `SegmentBudget` across all `P` DataFusion
 //!   output partitions, absorbing static filters, `LIMIT` (`fetch`), TopK zone ordering, and runtime
@@ -71,7 +71,7 @@ pub use rules::{
     scandal_new_rules,
 };
 pub use runtime::DataFusionMemoryAccountant;
-pub use scandal::host::{HostScanTelemetry, IoPumpMetrics};
-pub use scandal::{HostMemoryAccountant, ScanKvCache, ScanRuntime, ScanRuntimeBuilder};
+pub use scandal::host::HostScanTelemetry;
+pub use scandal::{HostMemoryAccountant, ScanKvCache};
 pub use table_function::{ScandalTableFunction, register_scandal_table_functions};
 pub use unnest::{ScandalUnnestExec, ScandalUnnestRule};

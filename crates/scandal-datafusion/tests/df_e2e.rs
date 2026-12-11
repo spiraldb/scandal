@@ -56,9 +56,10 @@ use scandal::plan::SortOrder;
 #[cfg(feature = "probe")]
 use scandal_datafusion::ScandalSortedProbeExec;
 use scandal_datafusion::{
-    DataFusionMemoryAccountant, ScanRuntimeBuilder, ScandalAggExec, ScandalExec, ScandalFormat,
-    ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider, register_scandal_rules,
+    DataFusionMemoryAccountant, ScandalAggExec, ScandalExec, ScandalFormat, ScandalObjectEntry,
+    ScandalTableConfig, ScandalTableProvider, register_scandal_rules,
 };
+use scandal_tokio::ScanRuntimeBuilder;
 use tempfile::TempDir;
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::session::AggregateFnSession;

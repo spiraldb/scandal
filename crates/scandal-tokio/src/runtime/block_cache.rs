@@ -8,13 +8,13 @@ use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer, ByteBufferMut};
 use vortex_error::{SharedVortexResult, vortex_err};
 
-use crate::budget::{CacheTier, PinnedKind};
-use crate::cache::{
+use scandal::budget::{CacheTier, PinnedKind};
+use scandal::cache::{
     CacheLookupCtx, CacheNamespace, CacheStoreCandidate, CacheWritePayload, CanonicalFingerprint,
     ScanKvCache,
 };
-use crate::host::HostIoDriver;
-use crate::io::{ByteRead, ObjectIdentity, PhysicalRead, ReadResult};
+use scandal::host::HostIoDriver;
+use scandal::io::{ByteRead, ObjectIdentity, PhysicalRead, ReadResult};
 
 use super::router::{RegisteredObjectMeta, RuntimeBlockCache, RuntimeIoRouter};
 

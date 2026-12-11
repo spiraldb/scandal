@@ -20,6 +20,8 @@ object_store = { workspace = true }
 parking_lot = { workspace = true }
 rustc-hash = { workspace = true }
 scandal = { workspace = true, features = ["vortex-io"] }
+scandal-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
@@ -35,7 +37,7 @@ vortex-utils = { workspace = true }
 
 [dev-dependencies]
 arrow-array = { workspace = true }
-scandal = { workspace = true, features = ["arrow", "vortex-io"] }
+scandal = { workspace = true, features = ["vortex-io"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 vortex-functions = { workspace = true }

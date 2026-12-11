@@ -93,7 +93,7 @@ impl ObjectIdentity {
     }
 
     #[must_use]
-    pub(crate) fn decode_latency_hint(&self) -> Option<ObjectLatencyProfile> {
+    pub fn decode_latency_hint(&self) -> Option<ObjectLatencyProfile> {
         let s = self.scope.as_ref();
         if s.len() < LATENCY_SCOPE_SUFFIX_LEN {
             return None;

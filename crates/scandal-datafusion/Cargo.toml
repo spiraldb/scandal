@@ -13,7 +13,8 @@ orc = ["dep:scandal-orc"]
 probe = ["scandal/probe", "scandal-vortex/probe", "scandal-parquet/probe"]
 
 [dependencies]
-scandal = { workspace = true, features = ["arrow", "vortex-io", "probe"] }
+scandal = { workspace = true, features = ["vortex-io", "probe"] }
+scandal-tokio = { workspace = true }
 scandal-vortex = { workspace = true }
 scandal-parquet = { path = "../scandal-parquet", default-features = false }
 scandal-duckdb-format = { workspace = true, optional = true }

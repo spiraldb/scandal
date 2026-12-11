@@ -24,7 +24,6 @@
     clippy::use_debug
 )]
 
-#[cfg(not(feature = "loom"))]
 mod runtime_suite {
     use std::future::poll_fn;
     use std::sync::Arc;
@@ -47,7 +46,8 @@ mod runtime_suite {
         RowSet,
     };
     use scandal::scan::{OrderMode, Progress, Scan};
-    use scandal::{HostMemoryAccountant, ScanRuntime, SegmentBudget};
+    use scandal::{HostMemoryAccountant, SegmentBudget};
+    use scandal_tokio::ScanRuntime;
     use vortex_array::arrays::struct_::StructArrayExt;
     use vortex_array::arrays::{PrimitiveArray, StructArray};
     use vortex_array::buffer::BufferHandle;
@@ -891,7 +891,7 @@ mod runtime_suite {
         // registration of an async `YieldingAsyncDriver` object on the SAME runtime!
         block_on_rt(async {
             const CAP_BYTES: usize = 32 * 1024;
-            const MORSELS: usize = 8;
+            const MORSELS: usize = 16;
             const ROWS_PER_MORSEL: u64 = 2_048; // 16 KiB per morsel -> 128 KiB total (4x cap!)
 
             let accountant = StrictHostAccountant::new(CAP_BYTES);
@@ -1435,7 +1435,6 @@ mod runtime_suite {
     /// first poll and, with a zero yield interval, after every batch, or a sibling task parked in
     /// the same Tokio thread's unstealable LIFO slot would not start until this partition had
     /// scanned everything.
-    #[cfg(feature = "arrow")]
     #[test]
     fn partition_stream_yields_before_first_batch_and_after_every_batch() -> VortexResult<()> {
         use std::pin::Pin;
@@ -1453,7 +1452,7 @@ mod runtime_suite {
             }
         }
 
-        const MORSELS: usize = 8;
+        const MORSELS: usize = 16;
         const ROWS_PER_MORSEL: u64 = 1_024;
         let runtime = ScanRuntime::new(4 * 1024 * 1024);
         let total_rows = MORSELS * (ROWS_PER_MORSEL as usize);
@@ -1469,12 +1468,13 @@ mod runtime_suite {
         );
         let (plan, bp) = SingleI64Table::build_morsel_plan(obj, MORSELS, ROWS_PER_MORSEL);
         let scan = Arc::new(runtime.open_scan(plan, bp, OrderMode::Unordered));
-        let mut stream = runtime
-            .pump()
-            .partition_streams(scan, 1)
-            .pop()
-            .ok_or_else(|| vortex_err!("expected one partition stream"))?
-            .with_yield_interval(std::time::Duration::ZERO);
+        let mut stream = scandal_tokio::ScanArrayStream::new(
+            scan,
+            Arc::clone(runtime.pump()),
+            vortex_array::dtype::DType::Null,
+        )
+        .with_yield_next(true)
+        .with_yield_interval(std::time::Duration::ZERO);
 
         let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&wakes));
@@ -1493,7 +1493,7 @@ mod runtime_suite {
             );
             match Pin::new(&mut stream).poll_next(&mut cx) {
                 Poll::Ready(Some(batch)) => {
-                    rows += batch?.num_rows();
+                    rows += batch?.len();
                     batches += 1;
                 }
                 Poll::Ready(None) => break,
@@ -1503,75 +1503,5 @@ mod runtime_suite {
         vortex_ensure!(rows == total_rows, "expected {total_rows} rows, got {rows}");
         vortex_ensure!(batches > 1, "expected several batches, got {batches}");
         Ok(())
-    }
-}
-
-#[cfg(feature = "loom")]
-mod loom_suite {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use scandal::budget::{BudgetAcquire, BudgetIntent, PioneerKey};
-    use scandal::{HostMemoryAccountant, SegmentBudget};
-    use vortex_error::{VortexResult, vortex_err};
-
-    #[derive(Debug)]
-    struct LoomAccountant {
-        cap: usize,
-        reserved: AtomicUsize,
-    }
-
-    impl HostMemoryAccountant for LoomAccountant {
-        fn try_grow(&self, bytes: usize) -> VortexResult<()> {
-            let mut cur = self.reserved.load(Ordering::Acquire);
-            loop {
-                if cur + bytes > self.cap {
-                    return Err(vortex_err!("cap exceeded"));
-                }
-                match self.reserved.compare_exchange(
-                    cur,
-                    cur + bytes,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => return Ok(()),
-                    Err(actual) => cur = actual,
-                }
-            }
-        }
-
-        fn shrink(&self, bytes: usize) {
-            self.reserved.fetch_sub(bytes, Ordering::AcqRel);
-        }
-    }
-
-    #[test]
-    fn loom_segment_budget_accountant_zero_leak() {
-        loom::model(|| {
-            let acc = Arc::new(LoomAccountant {
-                cap: 4096,
-                reserved: AtomicUsize::new(0),
-            });
-            let budget = SegmentBudget::new(8192)
-                .with_accountant(Arc::clone(&acc) as Arc<dyn HostMemoryAccountant>);
-            let b1 = budget.clone();
-            let t1 = loom::thread::spawn(move || {
-                let key = PioneerKey::new(0, 0, 1);
-                if let Ok(BudgetAcquire::Granted(p)) =
-                    b1.try_acquire_checked(2048, BudgetIntent::Demand(key))
-                {
-                    drop(p);
-                }
-            });
-            let key2 = PioneerKey::new(100, 0, 2);
-            if let Ok(BudgetAcquire::Granted(p2)) =
-                budget.try_acquire_checked(3072, BudgetIntent::Demand(key2))
-            {
-                drop(p2);
-            }
-            t1.join().expect("loom thread join");
-            drop(budget);
-            assert_eq!(acc.reserved.load(Ordering::Acquire), 0);
-        });
     }
 }

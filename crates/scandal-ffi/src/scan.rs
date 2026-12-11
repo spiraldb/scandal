@@ -7,11 +7,13 @@ use std::ffi::c_char;
 use std::sync::Arc;
 
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
-use arrow_array::{RecordBatch, RecordBatchReader};
+use arrow_array::{RecordBatch, RecordBatchReader, StructArray};
 use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use scandal::compile::Blueprint;
-use scandal::host::SyncPullScanner;
+use scandal::host::SyncArrayScanner;
 use scandal::{ColMask, FieldId, OrderMode, Plan, Scan};
+use vortex_array::ExecutionCtx;
+use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
 
 use crate::error::{FfiResult, ScandalError, ScandalStatus, cstr_to_str, ffi_guard};
 use crate::runtime::ScandalRuntime;
@@ -19,18 +21,34 @@ use crate::split::ScandalSplits;
 use crate::table::ScandalTable;
 
 struct ScandalStreamReader {
-    scanner: SyncPullScanner,
+    scanner: SyncArrayScanner,
     schema: SchemaRef,
     col_perm: Vec<usize>,
     is_identity_perm: bool,
+    exec_ctx: ExecutionCtx,
+    export_opts: ArrowExportOptions,
 }
 
 impl Iterator for ScandalStreamReader {
     type Item = Result<RecordBatch, ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.scanner.next_batch() {
-            Ok(Some(batch)) => {
+        match self.scanner.next_array() {
+            Ok(Some(arr)) => {
+                let arrow_arr = match arr.execute_arrow_with_options(
+                    None,
+                    &self.export_opts,
+                    &mut self.exec_ctx,
+                ) {
+                    Ok(a) => a,
+                    Err(e) => return Some(Err(ArrowError::ExternalError(Box::new(e)))),
+                };
+                let Some(sa) = arrow_arr.as_any().downcast_ref::<StructArray>() else {
+                    return Some(Err(ArrowError::ExternalError(Box::new(
+                        std::io::Error::other("expected StructArray from vortex_arrow"),
+                    ))));
+                };
+                let batch = RecordBatch::from(sa);
                 if self.is_identity_perm {
                     Some(Ok(batch))
                 } else {
@@ -67,6 +85,7 @@ pub(crate) fn permute_record_batch(
 
 pub(crate) struct ParsedProjection {
     pub(crate) col_mask: Option<ColMask>,
+    #[allow(dead_code)]
     pub(crate) canonical_schema: SchemaRef,
     pub(crate) projected_schema: SchemaRef,
     pub(crate) col_perm: Vec<usize>,
@@ -187,13 +206,16 @@ fn open_scan_stream(
         scan = scan.with_row_limit(lim);
     }
     let scan = Arc::new(scan);
-    let scanner = SyncPullScanner::new(scan, num_workers.max(1), rt.io_driver())
-        .with_schema(parsed.canonical_schema);
+    let exec_ctx = ExecutionCtx::new(scan.session().clone());
+    let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
+    let scanner = SyncArrayScanner::new(scan, num_workers.max(1), rt.io_driver());
     let reader = ScandalStreamReader {
         scanner,
         schema: parsed.projected_schema,
         col_perm: parsed.col_perm,
         is_identity_perm: parsed.is_identity_perm,
+        exec_ctx,
+        export_opts,
     };
     let ffi_stream = FFI_ArrowArrayStream::new(Box::new(reader));
     // SAFETY: `out_stream` was checked non-null and is valid for writes.

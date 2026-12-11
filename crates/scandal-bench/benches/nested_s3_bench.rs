@@ -30,14 +30,15 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::Blueprint;
-use scandal::host::{ObjectStoreDriver, PartitionStream, SharedIoPump};
 use scandal::kernel::LateMaterializationMode;
 use scandal::plan::{col, lit, lt};
 use scandal::{
     ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, OrderMode, Scan, ScanOptions,
 };
 use scandal_bench::ThrottledObjectStore;
+use scandal_bench::compat::PartitionStream;
 use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
+use scandal_tokio::{ObjectStoreDriver, SharedIoPump};
 use scandal_vortex::{VortexPlanBuilder, open_footer_sans_io};
 use vortex::VortexSessionDefault;
 use vortex_array::dtype::FieldPath;

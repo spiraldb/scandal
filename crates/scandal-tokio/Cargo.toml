@@ -1,0 +1,27 @@
+[package]
+name = "scandal-tokio"
+description = "Tokio runtime and ObjectStore host bindings for scandal"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arc-swap = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true, features = ["alloc"] }
+object_store = { workspace = true }
+parking_lot = { workspace = true }
+rustc-hash = { workspace = true }
+scandal = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+vortex-array = { workspace = true }
+vortex-buffer = { workspace = true }
+vortex-error = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+vortex-expr = { workspace = true }
+
+[lints]
+workspace = true

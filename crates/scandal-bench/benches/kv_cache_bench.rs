@@ -31,14 +31,15 @@ use scandal::cache::{
     SecondHitPolicy,
 };
 use scandal::compile::Blueprint;
-use scandal::host::{ObjectStoreDriver, PartitionStream, SharedIoPump};
 use scandal::plan::{AggRequest, BoundExpression, Emit, NumericalAggregateOpts, col, lit, lt};
 use scandal::{
     CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Scan,
     ScanOptions,
 };
 use scandal_bench::ThrottledObjectStore;
+use scandal_bench::compat::PartitionStream;
 use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
+use scandal_tokio::{ObjectStoreDriver, SharedIoPump};
 use scandal_vortex::VortexPlanBuilder;
 use vortex::VortexSessionDefault;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;

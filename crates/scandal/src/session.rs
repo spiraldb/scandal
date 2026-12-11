@@ -24,12 +24,10 @@ use vortex_session::VortexSession;
 
 use crate::budget::SegmentBudget;
 use crate::io::IoLimits;
-use crate::runtime::ScanRuntime;
 
 /// Session-scoped Scan v3 runtime, memory budget, and page-cache configuration.
 #[derive(Clone, Debug)]
 pub struct ScanV3Session {
-    runtime: Option<Arc<ScanRuntime>>,
     budget: Option<SegmentBudget>,
     io_limits: Option<IoLimits>,
     prune_rules_once: Arc<Once>,
@@ -38,7 +36,6 @@ pub struct ScanV3Session {
 impl Default for ScanV3Session {
     fn default() -> Self {
         Self {
-            runtime: None,
             budget: None,
             io_limits: None,
             prune_rules_once: Arc::new(Once::new()),
@@ -52,23 +49,10 @@ impl ScanV3Session {
     pub(crate) fn ensure_prune_rules_once(&self, register: impl FnOnce()) {
         self.prune_rules_once.call_once(register);
     }
-    /// Returns the shared [`ScanRuntime`], if configured on this session.
-    #[must_use]
-    pub fn runtime(&self) -> Option<Arc<ScanRuntime>> {
-        self.runtime.clone()
-    }
-
-    /// Sets the shared [`ScanRuntime`] for this session.
-    pub fn set_runtime(&mut self, runtime: Option<Arc<ScanRuntime>>) {
-        self.runtime = runtime;
-    }
-
-    /// Returns the effective [`SegmentBudget`] (explicit override, else `runtime.budget()`).
+    /// Returns the effective [`SegmentBudget`].
     #[must_use]
     pub fn budget(&self) -> Option<SegmentBudget> {
-        self.budget
-            .clone()
-            .or_else(|| self.runtime.as_ref().map(|rt| (**rt.budget()).clone()))
+        self.budget.clone()
     }
 
     /// Sets an explicit shared [`SegmentBudget`] for this session.
@@ -76,11 +60,10 @@ impl ScanV3Session {
         self.budget = budget;
     }
 
-    /// Returns the effective [`IoLimits`] (explicit override, else `runtime.io_limits()`).
+    /// Returns the effective [`IoLimits`].
     #[must_use]
     pub fn io_limits(&self) -> Option<IoLimits> {
         self.io_limits
-            .or_else(|| self.runtime.as_ref().map(|rt| rt.io_limits()))
     }
 
     /// Sets explicit [`IoLimits`] for Scan v3 schedulers created under this session.
@@ -107,12 +90,7 @@ pub trait ScanV3SessionExt: SessionExt {
         self.get::<ScanV3Session>()
     }
 
-    /// Returns the configured [`ScanRuntime`], if any.
-    fn scan_runtime(&self) -> Option<Arc<ScanRuntime>> {
-        self.scan_v3().runtime()
-    }
-
-    /// Returns the effective [`SegmentBudget`], if configured on the session or its runtime.
+    /// Returns the effective [`SegmentBudget`], if configured on the session.
     fn scan_budget(&self) -> Option<SegmentBudget> {
         self.scan_v3().budget()
     }
@@ -120,15 +98,6 @@ pub trait ScanV3SessionExt: SessionExt {
     /// Returns the effective [`IoLimits`], if configured on the session or its runtime.
     fn scan_io_limits(&self) -> Option<IoLimits> {
         self.scan_v3().io_limits()
-    }
-
-    /// Attaches a shared [`ScanRuntime`] to this session and returns the session.
-    fn with_scan_runtime(self, runtime: Arc<ScanRuntime>) -> VortexSession {
-        let session = self.session();
-        let mut cfg = session.get::<ScanV3Session>().clone();
-        cfg.set_runtime(Some(runtime));
-        session.register(cfg);
-        session
     }
 
     /// Attaches a shared [`SegmentBudget`] to this session and returns the session.
@@ -159,23 +128,7 @@ mod tests {
     #[test]
     fn default_session_has_no_hidden_runtime_or_cache() {
         let session = VortexSession::empty();
-        assert!(session.scan_runtime().is_none());
         assert!(session.scan_budget().is_none());
         assert!(session.scan_io_limits().is_none());
-    }
-
-    #[test]
-    fn session_inherits_budget_and_cache_from_runtime() {
-        let rt = ScanRuntime::builder()
-            .with_memory_budget_bytes(32 * 1024 * 1024)
-            .build();
-        let session = VortexSession::empty().with_scan_runtime(Arc::clone(&rt));
-
-        assert!(session.scan_runtime().is_some());
-        assert_eq!(
-            session.scan_budget().map(|b| b.capacity_bytes()),
-            Some(32 * 1024 * 1024)
-        );
-        assert!(session.scan_io_limits().is_some());
     }
 }

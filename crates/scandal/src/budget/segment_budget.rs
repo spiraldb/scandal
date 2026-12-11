@@ -394,7 +394,7 @@ impl SegmentBudget {
     /// Registers an auxiliary cache eviction callback (e.g. `ScandalRuntime`'s `S3FifoCache`)
     /// invoked when the external [`HostMemoryAccountant`] pushes back on a Host reservation.
     #[allow(dead_code)]
-    pub(crate) fn set_aux_evictor(&self, evictor: AuxCacheEvictor) {
+    pub fn set_aux_evictor(&self, evictor: AuxCacheEvictor) {
         *self.inner.aux_evictor.write() = Some(evictor);
     }
 

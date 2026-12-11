@@ -53,10 +53,7 @@ use vortex_session::VortexSession;
 
 use scandal::budget::SegmentBudget;
 use scandal::compile::Blueprint;
-use scandal::host::{
-    HostIoDriver, LocalFileDriver, MemoryObjectDriver, ObjectStoreDriver, PartitionStream,
-    RecordBatchStream, SharedIoPump, SyncPullScanner,
-};
+use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
     BoundExpression, ColMask, DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource,
@@ -64,7 +61,9 @@ use scandal::plan::{
     root,
 };
 use scandal::scan::{OrderMode, Scan};
+use scandal_bench::compat::{PartitionStream, RecordBatchStream, SyncPullScanner};
 use scandal_parquet::ParquetPlanBuilder;
+use scandal_tokio::{ObjectStoreDriver, SharedIoPump};
 use scandal_vortex::VortexPlanBuilder;
 
 fn open_vortex_plan_sync(
