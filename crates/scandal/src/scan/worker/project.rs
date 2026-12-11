@@ -1961,7 +1961,8 @@ impl Worker {
         if lease.live_rows.is_empty() {
             return Ok(false);
         }
-        let reqs = self.blueprint.aggregates().to_vec();
+        let bp = Arc::clone(&self.blueprint);
+        let reqs = bp.aggregates();
         if reqs.is_empty() {
             return Ok(false);
         }
@@ -1969,7 +1970,7 @@ impl Worker {
         let mut cx = Context::from_waker(waker);
         let mut staged_partials: Vec<Vec<Scalar>> = Vec::with_capacity(reqs.len());
 
-        for req in &reqs {
+        for req in reqs {
             if req.is_row_count() {
                 if let Some(sc) = req.try_satisfy_from_zone_stats(None, lease.live_rows.len(), None)
                 {
@@ -2049,7 +2050,7 @@ impl Worker {
         }
 
         if let Some(rc) = state.pending_result_cache.take() {
-            let mut lease_agg = ScanAggState::try_new(&reqs)?;
+            let mut lease_agg = ScanAggState::try_new(reqs)?;
             for (idx, zone_scalars) in staged_partials.into_iter().enumerate() {
                 for sc in &zone_scalars {
                     lease_agg.fold_partial(idx, sc)?;
@@ -2146,18 +2147,15 @@ impl Worker {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
 
-        let min_req = AggRequest::root(
-            key_data.dtype().clone(),
-            Min.bind(NumericalAggregateOpts::default()),
-        );
-        let max_req = AggRequest::root(
-            key_data.dtype().clone(),
-            Max.bind(NumericalAggregateOpts::default()),
-        );
-        let cnt_req = AggRequest::root(
-            key_data.dtype().clone(),
-            Count.bind(NumericalAggregateOpts::default()),
-        );
+        static MIN_FN: std::sync::LazyLock<vortex_array::aggregate_fn::AggregateFnRef> =
+            std::sync::LazyLock::new(|| Min.bind(NumericalAggregateOpts::default()));
+        static MAX_FN: std::sync::LazyLock<vortex_array::aggregate_fn::AggregateFnRef> =
+            std::sync::LazyLock::new(|| Max.bind(NumericalAggregateOpts::default()));
+        static COUNT_FN: std::sync::LazyLock<vortex_array::aggregate_fn::AggregateFnRef> =
+            std::sync::LazyLock::new(|| Count.bind(NumericalAggregateOpts::default()));
+        let min_req = AggRequest::root(key_data.dtype().clone(), MIN_FN.clone());
+        let max_req = AggRequest::root(key_data.dtype().clone(), MAX_FN.clone());
+        let cnt_req = AggRequest::root(key_data.dtype().clone(), COUNT_FN.clone());
         let (min_vals, max_vals, cnt_vals) = {
             let mut io_cx = IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
             let mn = match key_ev
@@ -2357,13 +2355,25 @@ fn snapshot_elem_conjuncts(
             };
             let mut updated = conj.clone();
             updated.eval = snap_eval;
-            updated.falsify_proof = falsify_proof;
+            updated.falsify_proof = falsify_proof.and_then(|p| {
+                crate::compile::evidence::CompiledProof::compile(p)
+                    .ok()
+                    .map(Arc::new)
+            });
             updated.satisfy_proof = None;
             updated.single_col_expr = single_col_expr;
-            updated.single_col_falsify = single_col_falsify;
+            updated.single_col_falsify = single_col_falsify.and_then(|p| {
+                crate::compile::evidence::CompiledProof::compile(p)
+                    .ok()
+                    .map(Arc::new)
+            });
             updated.single_col_satisfy = None;
             updated.single_path_expr = single_path_expr;
-            updated.single_path_falsify = single_path_falsify;
+            updated.single_path_falsify = single_path_falsify.and_then(|p| {
+                crate::compile::evidence::CompiledProof::compile(p)
+                    .ok()
+                    .map(Arc::new)
+            });
             updated.single_path_satisfy = None;
             updated.single_path_null_can_satisfy = single_path_null_can_satisfy;
             updated

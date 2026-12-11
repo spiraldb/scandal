@@ -7,7 +7,12 @@
 //! [`Emit`] output mode `Project | Aggregate | GroupBy`, and [`FieldMask`]s), narrowing cleanly as
 //! layout lowering steps into `Struct` fields and `List` elements.
 
+use std::sync::{Arc, OnceLock};
+
 use vortex_array::aggregate_fn::fns::sum::Sum;
+use vortex_session::VortexSession;
+
+use crate::compile::evidence::{CompiledProof, EvidenceEvaluator};
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::dtype::{DType, Field, FieldMask, FieldName, FieldNames, FieldPath, Nullability};
 use vortex_array::expr::BoundExpression;
@@ -41,7 +46,13 @@ use crate::plan::{AggRequest, Emit, FieldMaskOps, UnnestSpec};
 /// substituting constant witness zones when `output == None`). Custom element lowerers **must
 /// never** drop or compact individual element rows out of `Plan::List::elements`, because
 /// `Plan::List::offsets` indexes into the uncompacted element coordinate space.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
+struct ProofCacheSlot {
+    falsify: OnceLock<Option<Arc<CompiledProof>>>,
+    satisfy: OnceLock<Option<Arc<CompiledProof>>>,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct ScanQuery {
     pub filters: Vec<BoundExpression>,
     pub output: Option<Emit>,
@@ -59,7 +70,22 @@ pub struct ScanQuery {
     /// `true` when an enclosing node (`Plan::Deleted`, `Plan::List::elements`, etc.) requires
     /// uncompacted row coordinates so downstream lowerers must not drop/compact rows.
     disallow_compaction: bool,
+    /// Per-filter memoized `falsify` / `satisfy` proofs (excluded from `PartialEq`/`Eq`).
+    proof_cache: Vec<ProofCacheSlot>,
 }
+
+impl PartialEq for ScanQuery {
+    fn eq(&self, other: &Self) -> bool {
+        self.filters == other.filters
+            && self.output == other.output
+            && self.field_masks == other.field_masks
+            && self.has_opaque_filters == other.has_opaque_filters
+            && self.unnest_element_filter == other.unnest_element_filter
+            && self.disallow_compaction == other.disallow_compaction
+    }
+}
+
+impl Eq for ScanQuery {}
 
 fn extract_unnest_element_filter(
     output: &Option<Emit>,
@@ -86,6 +112,7 @@ impl ScanQuery {
         field_masks: Vec<FieldMask>,
     ) -> Self {
         let unnest_element_filter = extract_unnest_element_filter(&output, false);
+        let proof_cache = vec![ProofCacheSlot::default(); filters.len()];
         Self {
             filters,
             output,
@@ -93,6 +120,7 @@ impl ScanQuery {
             has_opaque_filters: false,
             unnest_element_filter,
             disallow_compaction: false,
+            proof_cache,
         }
     }
 
@@ -106,6 +134,7 @@ impl ScanQuery {
             has_opaque_filters: false,
             unnest_element_filter: None,
             disallow_compaction: false,
+            proof_cache: Vec::new(),
         }
     }
 
@@ -114,10 +143,20 @@ impl ScanQuery {
     /// [`BoundExpression`]s at expansion time.
     #[must_use]
     pub fn from_blueprint(blueprint: &Blueprint, root_dtype: &DType) -> Self {
-        let filters = blueprint
+        let filters: Vec<BoundExpression> = blueprint
             .conjuncts
             .iter()
             .map(|c| Blueprint::snapshot_dynamic_expr(&c.eval))
+            .collect();
+        let proof_cache: Vec<ProofCacheSlot> = blueprint
+            .conjuncts
+            .iter()
+            .map(|c| {
+                let slot = ProofCacheSlot::default();
+                let _ = slot.falsify.set(c.falsify_proof.clone());
+                let _ = slot.satisfy.set(c.satisfy_proof.clone());
+                slot
+            })
             .collect();
         let output = Some(blueprint.emit.clone());
         let unnest_element_filter = extract_unnest_element_filter(&output, true);
@@ -129,14 +168,70 @@ impl ScanQuery {
             has_opaque_filters: false,
             unnest_element_filter,
             disallow_compaction: false,
+            proof_cache,
         }
     }
 
     /// Replaces `self.filters`.
     #[must_use]
     pub fn with_filters(mut self, filters: Vec<BoundExpression>) -> Self {
+        self.proof_cache = vec![ProofCacheSlot::default(); filters.len()];
         self.filters = filters;
         self
+    }
+
+    /// Returns the pre-compiled `falsify` proof for `self.filters[idx]`, compiling and
+    /// memoizing it on first access if not already cached.
+    pub fn falsify_proof(
+        &self,
+        idx: usize,
+        session: Option<&VortexSession>,
+    ) -> Option<Arc<CompiledProof>> {
+        let filter = self.filters.get(idx)?;
+        if let Some(slot) = self.proof_cache.get(idx) {
+            return slot
+                .falsify
+                .get_or_init(|| {
+                    let raw = match session {
+                        Some(s) => EvidenceEvaluator::compile_falsify_with_session(filter, s),
+                        None => EvidenceEvaluator::compile_falsify(filter),
+                    };
+                    raw.and_then(|p| CompiledProof::compile(p).ok().map(Arc::new))
+                })
+                .clone();
+        }
+        let raw = match session {
+            Some(s) => EvidenceEvaluator::compile_falsify_with_session(filter, s),
+            None => EvidenceEvaluator::compile_falsify(filter),
+        };
+        raw.and_then(|p| CompiledProof::compile(p).ok().map(Arc::new))
+    }
+
+    /// Returns the pre-compiled `satisfy` proof for `self.filters[idx]`, compiling and
+    /// memoizing it on first access if not already cached.
+    pub fn satisfy_proof(
+        &self,
+        idx: usize,
+        session: Option<&VortexSession>,
+    ) -> Option<Arc<CompiledProof>> {
+        let filter = self.filters.get(idx)?;
+        if let Some(slot) = self.proof_cache.get(idx) {
+            return slot
+                .satisfy
+                .get_or_init(|| {
+                    let raw = match session {
+                        Some(s) => EvidenceEvaluator::compile_satisfy_with_session(filter, s),
+                        None => EvidenceEvaluator::compile_satisfy(filter),
+                    };
+                    raw.and_then(|p| CompiledProof::compile(p).ok().map(Arc::new))
+                })
+                .clone();
+        }
+        let raw = match session {
+            Some(s) => EvidenceEvaluator::compile_satisfy_with_session(filter, s),
+            None => EvidenceEvaluator::compile_satisfy(filter),
+        };
+        raw.and_then(|p| CompiledProof::compile(p).ok().map(Arc::new))
     }
 
     /// Replaces `self.output`.
@@ -276,6 +371,7 @@ impl ScanQuery {
             narrow_emit_to_struct_field(emit, &name, field_dtype, has_opaque_filters)
         });
 
+        let proof_cache = vec![ProofCacheSlot::default(); filters.len()];
         Self {
             filters,
             output,
@@ -283,6 +379,7 @@ impl ScanQuery {
             has_opaque_filters,
             unnest_element_filter,
             disallow_compaction: self.disallow_compaction,
+            proof_cache,
         }
     }
 
@@ -366,6 +463,7 @@ impl ScanQuery {
             .as_ref()
             .and_then(|emit| narrow_emit_to_list_elements(emit, elem_dtype, can_push_agg));
 
+        let proof_cache = vec![ProofCacheSlot::default(); filters.len()];
         Self {
             filters,
             output,
@@ -373,6 +471,7 @@ impl ScanQuery {
             has_opaque_filters,
             unnest_element_filter: None,
             disallow_compaction: true,
+            proof_cache,
         }
     }
 }

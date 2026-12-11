@@ -336,13 +336,27 @@ impl Blueprint {
         session: Option<&VortexSession>,
         exec_ctx: &mut ExecutionCtx,
     ) -> CompiledConjunct {
-        let compile_falsify = |expr: &BoundExpression| match session {
-            Some(s) => EvidenceEvaluator::compile_falsify_with_session(expr, s),
-            None => EvidenceEvaluator::compile_falsify(expr),
+        let compile_falsify = |expr: &BoundExpression| {
+            let raw = match session {
+                Some(s) => EvidenceEvaluator::compile_falsify_with_session(expr, s),
+                None => EvidenceEvaluator::compile_falsify(expr),
+            };
+            raw.and_then(|p| {
+                super::evidence::CompiledProof::compile(p)
+                    .ok()
+                    .map(Arc::new)
+            })
         };
-        let compile_satisfy = |expr: &BoundExpression| match session {
-            Some(s) => EvidenceEvaluator::compile_satisfy_with_session(expr, s),
-            None => EvidenceEvaluator::compile_satisfy(expr),
+        let compile_satisfy = |expr: &BoundExpression| {
+            let raw = match session {
+                Some(s) => EvidenceEvaluator::compile_satisfy_with_session(expr, s),
+                None => EvidenceEvaluator::compile_satisfy(expr),
+            };
+            raw.and_then(|p| {
+                super::evidence::CompiledProof::compile(p)
+                    .ok()
+                    .map(Arc::new)
+            })
         };
 
         let is_dynamic = DynamicExprUpdates::new(&eval).is_some();

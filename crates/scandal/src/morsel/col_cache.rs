@@ -37,7 +37,7 @@ enum CacheEntry {
 /// Morsel-local cache of decoded column arrays (`SlotId`) and shared Dremel offsets/validity (`u64` tag).
 #[derive(Debug, Default)]
 pub struct ColumnCache {
-    entries: FxHashMap<SlotId, Vec<CacheEntry>>,
+    entries: Vec<SmallVec<[CacheEntry; 1]>>,
     shared: FxHashMap<u64, Vec<(RowSet, ArrayRef)>>,
 }
 
@@ -51,14 +51,29 @@ impl ColumnCache {
     /// Returns `true` if the cache contains no column or shared entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.shared.is_empty()
+        self.entries.iter().all(SmallVec::is_empty) && self.shared.is_empty()
+    }
+
+    #[inline]
+    fn bucket(&self, slot: SlotId) -> Option<&SmallVec<[CacheEntry; 1]>> {
+        self.entries.get(slot.0)
+    }
+
+    #[inline]
+    fn bucket_mut(&mut self, slot: SlotId) -> &mut SmallVec<[CacheEntry; 1]> {
+        let idx = slot.0;
+        if idx >= self.entries.len() {
+            self.entries.resize_with(idx + 1, SmallVec::new);
+        }
+        &mut self.entries[idx]
     }
 
     /// Returns `true` if any live slot has a `Narrowed` entry (requiring a relative mask on narrow).
     #[must_use]
     pub fn has_live_narrowed(&self, mut is_live: impl FnMut(SlotId) -> bool) -> bool {
-        self.entries.iter().any(|(&slot, bucket)| {
-            is_live(slot)
+        self.entries.iter().enumerate().any(|(idx, bucket)| {
+            !bucket.is_empty()
+                && is_live(SlotId(idx))
                 && bucket
                     .iter()
                     .any(|e| matches!(e, CacheEntry::Narrowed { .. }))
@@ -69,7 +84,7 @@ impl ColumnCache {
     /// covering `rows` or `Narrowed` at `cur_rows == rows`).
     #[must_use]
     pub fn has(&self, slot: SlotId, rows: &RowSet) -> bool {
-        let Some(bucket) = self.entries.get(&slot) else {
+        let Some(bucket) = self.bucket(slot) else {
             return false;
         };
         bucket.iter().any(|entry| match entry {
@@ -83,16 +98,13 @@ impl ColumnCache {
     /// Retrieves a raw `FullMorsel` array for `(slot, 0..morsel_rows)` in O(1) without filtering.
     #[must_use]
     pub fn get_full(&self, slot: SlotId, morsel_rows: u64) -> Option<ArrayRef> {
-        self.entries
-            .get(&slot)?
-            .iter()
-            .find_map(|entry| match entry {
-                CacheEntry::FullMorsel {
-                    morsel_rows: mr,
-                    array,
-                } if *mr == morsel_rows => Some(array.clone()),
-                _ => None,
-            })
+        self.bucket(slot)?.iter().find_map(|entry| match entry {
+            CacheEntry::FullMorsel {
+                morsel_rows: mr,
+                array,
+            } if *mr == morsel_rows => Some(array.clone()),
+            _ => None,
+        })
     }
 
     /// Retrieves a cached array for `(slot, rows)` without mutating pending state.
@@ -102,23 +114,20 @@ impl ColumnCache {
     /// `FullMorsel`), use [`Self::get_or_materialize`].
     #[must_use]
     pub fn get(&self, slot: SlotId, rows: &RowSet) -> Option<ArrayRef> {
-        self.entries
-            .get(&slot)?
-            .iter()
-            .find_map(|entry| match entry {
-                CacheEntry::FullMorsel { morsel_rows, array }
-                    if rows.len() == *morsel_rows && rows.bounds() == Some(0..*morsel_rows) =>
-                {
-                    Some(array.clone())
-                }
-                CacheEntry::Narrowed {
-                    base_array,
-                    pending,
-                    cur_rows,
-                    ..
-                } if cur_rows == rows && pending.is_empty() => Some(base_array.clone()),
-                _ => None,
-            })
+        self.bucket(slot)?.iter().find_map(|entry| match entry {
+            CacheEntry::FullMorsel { morsel_rows, array }
+                if rows.len() == *morsel_rows && rows.bounds() == Some(0..*morsel_rows) =>
+            {
+                Some(array.clone())
+            }
+            CacheEntry::Narrowed {
+                base_array,
+                pending,
+                cur_rows,
+                ..
+            } if cur_rows == rows && pending.is_empty() => Some(base_array.clone()),
+            _ => None,
+        })
     }
 
     /// Retrieves and lazily materializes a cached array for `(slot, target_rows)`.
@@ -133,7 +142,7 @@ impl ColumnCache {
         slot: SlotId,
         target_rows: &RowSet,
     ) -> VortexResult<Option<ArrayRef>> {
-        let Some(bucket) = self.entries.get_mut(&slot) else {
+        let Some(bucket) = self.entries.get_mut(slot.0) else {
             return Ok(None);
         };
         for entry in bucket.iter_mut() {
@@ -184,7 +193,7 @@ impl ColumnCache {
 
     /// Inserts a decoded `FullMorsel` array for `(slot, 0..morsel_rows)`.
     pub fn insert_full(&mut self, slot: SlotId, morsel_rows: u64, array: ArrayRef) {
-        let bucket = self.entries.entry(slot).or_default();
+        let bucket = self.bucket_mut(slot);
         if let Some(existing) = bucket.iter_mut().find(
             |e| matches!(e, CacheEntry::FullMorsel { morsel_rows: mr, .. } if *mr == morsel_rows),
         ) {
@@ -204,7 +213,7 @@ impl ColumnCache {
         pending: SmallVec<[Mask; 4]>,
         cur_rows: RowSet,
     ) {
-        let bucket = self.entries.entry(slot).or_default();
+        let bucket = self.bucket_mut(slot);
         bucket
             .retain(|e| !matches!(e, CacheEntry::Narrowed { cur_rows: cr, .. } if cr == &cur_rows));
         bucket.push(CacheEntry::Narrowed {
@@ -282,9 +291,13 @@ impl ColumnCache {
         mask: &Mask,
         mut is_live: impl FnMut(SlotId) -> bool,
     ) {
-        self.entries.retain(|&slot, bucket| {
-            if !is_live(slot) {
-                return false;
+        for (idx, bucket) in self.entries.iter_mut().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            if !is_live(SlotId(idx)) {
+                bucket.clear();
+                continue;
             }
             for entry in bucket.iter_mut() {
                 match entry {
@@ -298,14 +311,17 @@ impl ColumnCache {
                     CacheEntry::Narrowed { .. } => {}
                 }
             }
-            !bucket.is_empty()
-        });
+        }
     }
 
     /// Evicts any cached slot where `is_live(slot)` returns `false` without computing a
     /// relative narrowing mask.
     pub fn retain_live(&mut self, mut is_live: impl FnMut(SlotId) -> bool) {
-        self.entries.retain(|&slot, _| is_live(slot));
+        for (idx, bucket) in self.entries.iter_mut().enumerate() {
+            if !bucket.is_empty() && !is_live(SlotId(idx)) {
+                bucket.clear();
+            }
+        }
     }
 
     /// Clears all cached entries at the end of a morsel.

@@ -583,7 +583,7 @@ pub(crate) fn try_prune_elem_zones_sync(
                 let mut pruned_any = false;
                 for conj in elem_conjuncts {
                     if let Some(proof) = &conj.falsify_proof {
-                        let mask = match EvidenceEvaluator::eval_proof_now(
+                        let mask = match EvidenceEvaluator::eval_compiled_proof_now(
                             proof,
                             evidence.as_ref(),
                             &bounds,
@@ -663,7 +663,7 @@ pub(crate) fn try_prune_elem_zones_sync(
                             })
                         })
                         .collect();
-                    let mask = match EvidenceEvaluator::eval_proof_now(
+                    let mask = match EvidenceEvaluator::eval_compiled_proof_now(
                         proof,
                         evidence.as_ref(),
                         &bounds,
@@ -810,7 +810,7 @@ pub(crate) fn prune_elem_zones_async<'a>(
                     let mut pruned_any = false;
                     for conj in elem_conjuncts {
                         if let Some(proof) = &conj.falsify_proof {
-                            let mask = EvidenceEvaluator::eval_proof(
+                            let mask = EvidenceEvaluator::eval_compiled_proof(
                                 proof,
                                 evidence.as_ref(),
                                 &bounds,
@@ -882,7 +882,7 @@ pub(crate) fn prune_elem_zones_async<'a>(
                                 })
                             })
                             .collect();
-                        let mask = EvidenceEvaluator::eval_proof(
+                        let mask = EvidenceEvaluator::eval_compiled_proof(
                             proof,
                             evidence.as_ref(),
                             &bounds,

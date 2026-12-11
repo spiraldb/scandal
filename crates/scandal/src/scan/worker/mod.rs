@@ -128,17 +128,17 @@ struct ResolvedEvidence {
 pub(super) struct CachedDynamicProofs {
     pub(super) dyn_gen: u64,
     pub(super) snap_eval: BoundExpression,
-    pub(super) falsify_proof: Option<BoundExpression>,
+    pub(super) falsify_proof: Option<Arc<crate::compile::evidence::CompiledProof>>,
     pub(super) single_path_snap_eval: Option<BoundExpression>,
-    pub(super) single_path_falsify: Option<BoundExpression>,
+    pub(super) single_path_falsify: Option<Arc<crate::compile::evidence::CompiledProof>>,
     pub(super) single_path_null_can_satisfy: bool,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct EvidenceConjunctSpec {
     pub(super) eval_expr: BoundExpression,
-    pub(super) falsify_opt: Option<BoundExpression>,
-    pub(super) satisfy_opt: Option<BoundExpression>,
+    pub(super) falsify_opt: Option<Arc<crate::compile::evidence::CompiledProof>>,
+    pub(super) satisfy_opt: Option<Arc<crate::compile::evidence::CompiledProof>>,
     pub(super) skip: bool,
     pub(super) run_idx: bool,
     pub(super) prepared_idx: Option<Arc<dyn crate::plan::PreparedIndex>>,
@@ -592,15 +592,26 @@ impl Worker {
                 let cur_gen = upd.version();
                 let conj = &blueprint.conjuncts[c_idx];
                 let snap_eval = Blueprint::snapshot_dynamic_expr(&conj.eval);
-                let falsify_proof =
-                    EvidenceEvaluator::compile_falsify_with_session(&snap_eval, &session);
+                let falsify_proof = EvidenceEvaluator::compile_falsify_with_session(
+                    &snap_eval, &session,
+                )
+                .and_then(|p| {
+                    crate::compile::evidence::CompiledProof::compile(p)
+                        .ok()
+                        .map(Arc::new)
+                });
                 let (single_path_snap_eval, single_path_falsify, single_path_null_can_satisfy) =
                     match &conj.single_path_expr {
                         Some((_, path_expr)) => {
                             let path_snap = Blueprint::snapshot_dynamic_expr(path_expr);
                             let path_falsify = EvidenceEvaluator::compile_falsify_with_session(
                                 &path_snap, &session,
-                            );
+                            )
+                            .and_then(|p| {
+                                crate::compile::evidence::CompiledProof::compile(p)
+                                    .ok()
+                                    .map(Arc::new)
+                            });
                             let null_sat = Blueprint::leaf_expr_null_can_satisfy(
                                 &path_snap,
                                 &mut init_exec_ctx,
@@ -719,12 +730,21 @@ impl Worker {
             self.ewma.advance_dyn_gen(c_idx, cur_gen);
             let conj = &self.blueprint.conjuncts[c_idx];
             let snap_eval = Blueprint::snapshot_dynamic_expr(&conj.eval);
-            let falsify_proof = compile_falsify(&snap_eval, &self.session);
+            let falsify_proof = compile_falsify(&snap_eval, &self.session).and_then(|p| {
+                crate::compile::evidence::CompiledProof::compile(p)
+                    .ok()
+                    .map(Arc::new)
+            });
             let (single_path_snap_eval, single_path_falsify, single_path_null_can_satisfy) =
                 match &conj.single_path_expr {
                     Some((_, path_expr)) => {
                         let path_snap = Blueprint::snapshot_dynamic_expr(path_expr);
-                        let path_falsify = compile_falsify(&path_snap, &self.session);
+                        let path_falsify =
+                            compile_falsify(&path_snap, &self.session).and_then(|p| {
+                                crate::compile::evidence::CompiledProof::compile(p)
+                                    .ok()
+                                    .map(Arc::new)
+                            });
                         let null_sat =
                             Blueprint::leaf_expr_null_can_satisfy(&path_snap, &mut self.exec_ctx);
                         (Some(path_snap), path_falsify, null_sat)
@@ -1900,9 +1920,10 @@ impl Worker {
                         Ok(None)
                     }
                     DecodedOutput::AggregateBatch(agg_arr) => {
-                        let reqs = self.blueprint.aggregates().to_vec();
+                        let bp = Arc::clone(&self.blueprint);
+                        let reqs = bp.aggregates();
                         self.agg_state
-                            .fold_batch(&agg_arr, &reqs, &mut self.exec_ctx)?;
+                            .fold_batch(&agg_arr, reqs, &mut self.exec_ctx)?;
                         self.after_unnest_offsets_resolved(
                             state,
                             target,
@@ -1954,10 +1975,11 @@ impl Worker {
                     Ok(None)
                 }
                 DecodedOutput::AggregateBatch(agg_arr) => {
-                    let reqs = self.blueprint.aggregates().to_vec();
+                    let bp = Arc::clone(&self.blueprint);
+                    let reqs = bp.aggregates();
                     if let Some(rc) = result_cache {
-                        let mut lease_agg = ScanAggState::try_new(&reqs)?;
-                        lease_agg.fold_batch(&agg_arr, &reqs, &mut self.exec_ctx)?;
+                        let mut lease_agg = ScanAggState::try_new(reqs)?;
+                        lease_agg.fold_batch(&agg_arr, reqs, &mut self.exec_ctx)?;
                         let rows_out = u64::try_from(agg_arr.len()).unwrap_or(u64::MAX);
                         if let Ok(partials) = lease_agg.export_partials() {
                             self.maybe_enqueue_agg_partials_cache(rc, partials, rows_out);
@@ -1965,7 +1987,7 @@ impl Worker {
                         self.agg_state.merge_from(&mut lease_agg)?;
                     } else {
                         self.agg_state
-                            .fold_batch(&agg_arr, &reqs, &mut self.exec_ctx)?;
+                            .fold_batch(&agg_arr, reqs, &mut self.exec_ctx)?;
                     }
                     if let Some(guard) = span_guard {
                         drop(guard);
@@ -2361,7 +2383,7 @@ impl Worker {
             &self.blueprint.conjunct_priors,
         );
         let active_rows = state.lease.live_rows.clone();
-        self.advance_filter_step(state, order, 0, active_rows, bufs, false)
+        self.advance_filter_step(state, order.to_vec(), 0, active_rows, bufs, false)
     }
 
     fn on_pending_io_ready(
