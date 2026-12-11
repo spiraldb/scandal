@@ -26,9 +26,6 @@ use crate::budget::SegmentBudget;
 use crate::io::IoLimits;
 use crate::runtime::ScanRuntime;
 
-/// Storage-agnostic scan-resistant page/segment cache (using the S3-FIFO eviction algorithm,
-/// Yang et al., SOSP '23 — not specific to Amazon S3).
-
 /// Session-scoped Scan v3 runtime, memory budget, and page-cache configuration.
 #[derive(Clone, Debug)]
 pub struct ScanV3Session {

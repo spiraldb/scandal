@@ -6,22 +6,18 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tokio::runtime::Handle as TokioHandle;
-use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 
 use crate::budget::{HostMemoryAccountant, S3FifoCache, SegmentBudget};
 use crate::cache::{CacheWriterGuard, ScanKvCache};
 use crate::compile::Blueprint;
 use crate::host::{HostIoDriver, SharedIoPump};
-use crate::io::{IoLimits, IoScheduler, ReadTarget};
+use crate::io::{IoLimits, IoScheduler};
 use crate::plan::Plan;
 use crate::scan::{OrderMode, Scan};
 
 use super::router::RuntimeIoRouter;
-use super::{
-    DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES, DEFAULT_RUNTIME_BUDGET_BYTES,
-    DEFAULT_RUNTIME_PAGE_CACHE_DATA_BYTES, DEFAULT_RUNTIME_PAGE_CACHE_PINNED_BYTES, ScanRuntime,
-};
+use super::{DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES, DEFAULT_RUNTIME_BUDGET_BYTES, ScanRuntime};
 
 #[derive(Clone, Debug)]
 struct BlockCacheConfig {

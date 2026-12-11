@@ -39,7 +39,7 @@ use scandal::plan::{
     FieldId, FloatOrder, IoCx, LazyNode, Plan, ScalarCompareMode, ZoneBounds, and, col,
     compare_with_mode, gt_eq, lit, lt, or,
 };
-use scandal::split::{LazyExpansion, Split, SplitProgress, SplitState, WindowedPlan};
+use scandal::split::{LazyExpansion, Split, SplitProgress, SplitState};
 use scandal::{OrderMode, Progress, Scan};
 use scandal_parquet::{
     ParquetLazyFileNode, ParquetMetadataLoader, ParquetPlanBuilder, ParquetSession,

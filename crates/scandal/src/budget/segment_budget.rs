@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
-use vortex_array::buffer::BufferHandle;
 use vortex_error::VortexResult;
 
 use crate::io::{DeviceId, MemoryPlacement};
@@ -327,7 +326,7 @@ impl SegmentBudget {
     #[must_use]
     pub fn new(capacity_bytes: usize) -> Self {
         let prefetch_ceiling_bytes = capacity_bytes.saturating_sub(capacity_bytes / 4);
-        let max_single_cached = (capacity_bytes / 4).max(4096);
+        let _max_single_cached = (capacity_bytes / 4).max(4096);
         Self {
             inner: Arc::new(SegmentBudgetInner {
                 budget_id: NEXT_BUDGET_ID.fetch_add(1, Ordering::Relaxed),
@@ -361,7 +360,7 @@ impl SegmentBudget {
             inner.reserve_host_io = true;
             return self;
         }
-        let max_single_cached = (self.inner.capacity_bytes / 4).max(4096);
+        let _max_single_cached = (self.inner.capacity_bytes / 4).max(4096);
         let device_pools = self.inner.device_pools.read().clone();
         Self {
             inner: Arc::new(SegmentBudgetInner {
@@ -415,7 +414,7 @@ impl SegmentBudget {
             inner.reserve_host_io = enabled || inner.accountant.is_some();
             return self;
         }
-        let max_single_cached = (self.inner.capacity_bytes / 4).max(4096);
+        let _max_single_cached = (self.inner.capacity_bytes / 4).max(4096);
         let device_pools = self.inner.device_pools.read().clone();
         Self {
             inner: Arc::new(SegmentBudgetInner {
@@ -1707,7 +1706,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
-    use vortex_array::buffer::BufferHandle;
+
     use vortex_buffer::{Alignment, ByteBuffer};
     use vortex_error::{VortexResult, vortex_err};
 

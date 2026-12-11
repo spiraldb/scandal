@@ -26,14 +26,13 @@ use scandal::compile::{
 use scandal::io::IoRequest;
 use scandal::morsel::{CanonicalSlots, DictShortCircuit, ListReadState, ListRegime};
 use scandal::plan::{
-    Chunking, ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet,
-    checked_add, col, eq, gt, lit,
+    ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, checked_add, col,
+    eq, gt, lit,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, Nullability, PType};
-use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::VortexResult;

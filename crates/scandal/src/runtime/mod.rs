@@ -19,16 +19,13 @@ use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use vortex_array::buffer::BufferHandle;
 
-use crate::budget::{S3FifoCache, S3FifoStats, SegmentBudget};
+use crate::budget::{S3FifoStats, SegmentBudget};
 use crate::cache::{CacheWriterGuard, ScanKvCache};
 use crate::compile::Blueprint;
 use crate::host::shared_pump::PartitionLease;
 use crate::host::{HostIoDriver, SharedIoPump};
-use crate::io::{
-    CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadTarget,
-};
+use crate::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use crate::plan::Plan;
 use crate::scan::{OrderMode, Scan};
 
@@ -236,9 +233,6 @@ impl ScanRuntime {
     pub const fn scheduler(&self) -> &Arc<IoScheduler> {
         &self.scheduler
     }
-
-    /// Optional shared [`S3FifoCache`] for point-probe and warm metadata/page reuse.
-    #[must_use]
 
     /// Optional native block-aligned [`S3FifoCache`] serving [`RuntimeIoRouter`] reads.
     #[must_use]
