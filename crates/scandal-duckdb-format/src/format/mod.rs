@@ -168,9 +168,10 @@ impl DuckDbFileMetadata {
         object: ObjectId,
         request: &FileScanRequest,
         io: &mut IoCx<'_>,
-    ) -> (Vec<usize>, u64) {
+    ) -> (Vec<usize>, u64, u64) {
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         let mut surviving = Vec::with_capacity(self.table.row_groups.len());
+        let mut static_pruned = 0_u64;
         let mut dynamic_pruned = 0_u64;
         for (rg, meta) in self.table.row_groups.iter().enumerate() {
             if meta.tuple_count == 0 {
@@ -188,9 +189,11 @@ impl DuckDbFileMetadata {
                 && !falsifies(&request.static_conjuncts, &evidence, io, &mut ctx)
             {
                 dynamic_pruned += 1;
+            } else {
+                static_pruned += 1;
             }
         }
-        (surviving, dynamic_pruned)
+        (surviving, static_pruned, dynamic_pruned)
     }
 }
 
@@ -259,9 +262,11 @@ impl FileMetadata for DuckDbFileMetadata {
                 // Row addresses span the whole table, so nothing is pruned at open time.
                 return Ok(FilePlan::new(builder.build()?));
             }
-            let (surviving, dynamic_zones_pruned) = self.surviving_row_groups(object, request, io);
+            let (surviving, static_zones_pruned, dynamic_zones_pruned) =
+                self.surviving_row_groups(object, request, io);
             Ok(FilePlan {
                 plan: builder.with_surviving_row_groups(surviving).build()?,
+                static_zones_pruned,
                 dynamic_zones_pruned,
             })
         }

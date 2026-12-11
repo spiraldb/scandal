@@ -371,25 +371,6 @@ async fn assert_sql_parity(
     Ok(())
 }
 
-/// Bytes the scans of `sql` read.
-#[cfg(feature = "duckdb")]
-async fn scan_bytes_read(ctx: &SessionContext, sql: &str) -> VortexResult<u64> {
-    let phys = ctx
-        .sql(sql)
-        .await
-        .map_err(|e| vortex_err!("{e}"))?
-        .create_physical_plan()
-        .await
-        .map_err(|e| vortex_err!("{e}"))?;
-    collect(Arc::clone(&phys), ctx.task_ctx())
-        .await
-        .map_err(|e| vortex_err!("{e}"))?;
-    Ok(collect_scandal_execs(&phys)
-        .iter()
-        .map(|exec| exec.telemetry().pump.bytes_read)
-        .sum())
-}
-
 fn collect_scandal_execs(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<ScandalExec>> {
     let mut out = Vec::new();
     let _ = plan.apply(|node| {
@@ -1489,15 +1470,25 @@ async fn iceberg_puffin_dv_sql_and_zero_delete_gets_on_pruned_files() -> VortexR
         .register_table("dim", Arc::new(mem_dim))
         .map_err(|e| vortex_err!("{e}"))?;
 
+    // With the table schema from Iceberg metadata, registration reads no data or delete file:
+    // every file's metadata is built from its manifest entry.
+    counting.clear_recorded_ranges();
     let ice_prov = ScandalTableProvider::try_from_iceberg_partitions(
         Arc::clone(&store),
         entries,
-        ScandalTableConfig::new(),
+        ScandalTableConfig::new().with_arrow_schema(Arc::clone(&schema)),
     )
     .await
     .map_err(|e| vortex_err!("{e}"))?;
-    // Registration reads one data file's footer for the table schema; only scans count below.
-    counting.clear_recorded_ranges();
+    let registration_reads: usize = data_paths
+        .iter()
+        .chain(&dv_paths)
+        .map(|path| counting.take_recorded_ranges(path).len())
+        .sum();
+    vortex_ensure!(
+        registration_reads == 0,
+        "Expected Iceberg registration to read no file, read {registration_reads} ranges"
+    );
 
     let ctx = SessionContext::new_with_config(df_cfg);
     ctx.register_table("ice_fact", Arc::new(ice_prov))
@@ -1971,6 +1962,10 @@ impl ObjectStore for CountingObjectStore {
         location: &ObjectPath,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
+        // A HEAD reads no bytes, so only reads count.
+        if options.head {
+            return self.inner.get_opts(location, options).await;
+        }
         self.gets.fetch_add(1, Ordering::AcqRel);
         let res = self.inner.get_opts(location, options).await?;
         self.recorded_ranges
@@ -4095,18 +4090,10 @@ async fn duckdb_path_and_object_store_sql_zone_pruning_and_deletes_parity() -> V
     let _ = collect(Arc::clone(&phys), obj_ctx.task_ctx())
         .await
         .map_err(|e| vortex_err!("{e}"))?;
-    // The format drops falsified row groups from the plan, so pruning shows as bytes not read.
-    let pruned_bytes = execs[0].telemetry().pump.bytes_read;
-    let full_bytes = scan_bytes_read(
-        &obj_ctx,
-        "SELECT region_id, COUNT(*), ROUND(SUM(amount), 2) \
-         FROM fact WHERE amount > 20.0 GROUP BY region_id ORDER BY region_id",
-    )
-    .await?;
+    let pruned = execs[0].telemetry().scan.zones_pruned_static;
     vortex_ensure!(
-        pruned_bytes > 0 && pruned_bytes * 2 < full_bytes,
-        "Expected DuckDB BaseStatistics to prune >= 2/3 RowGroups on id >= 260000: \
-         read {pruned_bytes} bytes against {full_bytes} unpruned"
+        pruned >= 2,
+        "Expected DuckDB BaseStatistics to prune >= 2/3 RowGroups on id >= 260000, pruned {pruned}"
     );
 
     for sql in [
@@ -4233,6 +4220,30 @@ async fn heterogeneous_five_format_table_sql_single_scandal_exec() -> VortexResu
     )
     .await
     .map_err(|e| vortex_err!("{e}"))?;
+
+    // Every format counts its live rows from metadata: DuckDB's deleted tuples come off its
+    // physical count. The Iceberg file's deletion vector is read only by scans, so its live
+    // count is unknown, the file may have deletes, and the table's row count is an estimate.
+    let live: Vec<(Option<u64>, bool)> = mixed_prov
+        .files()
+        .iter()
+        .map(|file| (file.live_row_count(), file.may_have_deletes()))
+        .collect();
+    vortex_ensure!(
+        live == [
+            (Some(500), false),
+            (Some(500), false),
+            (None, true),
+            (Some(500), false),
+            (Some(450), true),
+        ],
+        "Unexpected per-file live rows and deletes: {live:?}"
+    );
+    let num_rows = datafusion::catalog::TableProvider::statistics(&mixed_prov).map(|s| s.num_rows);
+    vortex_ensure!(
+        num_rows == Some(Precision::Inexact(2_450)),
+        "Expected an inexact 2,450-row estimate, got {num_rows:?}"
+    );
 
     let dim_batch = build_dim_batch()?;
     let df_cfg = SessionConfig::new().with_target_partitions(4);
@@ -4467,17 +4478,10 @@ async fn duckdb_native_tpch_decimal_date_and_nullable_varchar_sql_parity() -> Vo
     let _ = collect(Arc::clone(&q6_phys), duck_ctx.task_ctx())
         .await
         .map_err(|e| vortex_err!("{e}"))?;
-    let q6_bytes = q6_execs[0].telemetry().pump.bytes_read;
-    let q6_full_bytes = scan_bytes_read(
-        &duck_ctx,
-        "SELECT SUM(l_extendedprice * l_discount) AS revenue \
-         FROM lineitem WHERE l_quantity < 24",
-    )
-    .await?;
+    let q6_pruned = q6_execs[0].telemetry().scan.zones_pruned_static;
     vortex_ensure!(
-        q6_bytes > 0 && q6_bytes * 2 < q6_full_bytes,
-        "Expected DATE + DECIMAL BaseStatistics to prune >= 2/3 RowGroups on Q6: \
-         read {q6_bytes} bytes against {q6_full_bytes} unpruned"
+        q6_pruned >= 2,
+        "Expected DATE + DECIMAL BaseStatistics to prune >= 2/3 RowGroups on Q6, got {q6_pruned}"
     );
 
     // 2. Verify open-time dynamic filter RowGroup pruning across `orders -> lineitem` HashJoin!

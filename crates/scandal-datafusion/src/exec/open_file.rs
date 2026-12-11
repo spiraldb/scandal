@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use datafusion::common::{DataFusionError, Result as DFResult};
-use scandal::format::FileScanRequest;
+use scandal::format::{FilePlan, FileScanRequest};
 use scandal::io::ObjectId;
 use scandal::plan::{IoCx, Plan};
+use scandal::scan::Scan;
 use scandal_tokio::SharedIoPump;
 
 use crate::provider::{ScandalFile, drive_with_pump, vortex_to_df_err};
@@ -22,19 +23,46 @@ pub(super) struct FilePlanner {
     request: Arc<FileScanRequest>,
     runtime_bloom: Option<Arc<RuntimeBloomAttachment>>,
     bloom_index: Option<Arc<VortexZoneBloomIndex>>,
-    dynamic_zones_pruned: Arc<AtomicU64>,
+    pruned: Arc<PlanningPruned>,
+}
+
+/// Zones the files' formats pruned while planning, before the scan saw them.
+#[derive(Debug, Default)]
+pub(crate) struct PlanningPruned {
+    static_zones: AtomicU64,
+    dynamic_zones: AtomicU64,
+}
+
+impl PlanningPruned {
+    /// `zones` pruned by dynamic conjuncts before any file was planned.
+    pub(super) fn dynamic(zones: u64) -> Self {
+        Self {
+            static_zones: AtomicU64::new(0),
+            dynamic_zones: AtomicU64::new(zones),
+        }
+    }
+
+    fn record(&self, plan: &FilePlan) {
+        self.static_zones
+            .fetch_add(plan.static_zones_pruned, Ordering::Relaxed);
+        self.dynamic_zones
+            .fetch_add(plan.dynamic_zones_pruned, Ordering::Relaxed);
+    }
+
+    /// Credits the zones pruned so far to `scan`'s telemetry.
+    pub(crate) fn credit(&self, scan: &Scan) {
+        scan.record_static_zones_pruned(self.static_zones.load(Ordering::Acquire));
+        scan.record_dynamic_zones_pruned(self.dynamic_zones.load(Ordering::Acquire));
+    }
 }
 
 impl FilePlanner {
-    pub(super) const fn new(
-        request: Arc<FileScanRequest>,
-        dynamic_zones_pruned: Arc<AtomicU64>,
-    ) -> Self {
+    pub(super) const fn new(request: Arc<FileScanRequest>, pruned: Arc<PlanningPruned>) -> Self {
         Self {
             request,
             runtime_bloom: None,
             bloom_index: None,
-            dynamic_zones_pruned,
+            pruned,
         }
     }
 
@@ -68,8 +96,7 @@ impl FilePlanner {
         let file_plan = drive_with_pump(metadata.plan(object, &self.request, io), pump)
             .await
             .map_err(vortex_to_df_err)?;
-        self.dynamic_zones_pruned
-            .fetch_add(file_plan.dynamic_zones_pruned, Ordering::Relaxed);
+        self.pruned.record(&file_plan);
         let mut plan = wrap_vortex_plan_with_bloom_index(
             file_plan.plan,
             file_idx,

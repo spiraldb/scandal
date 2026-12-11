@@ -34,6 +34,7 @@ impl OrcFileMetadata {
         let block_cache = Arc::new(OrcBlockCache::new());
         let mut children = Vec::new();
         let mut rows = 0_u64;
+        let mut static_zones_pruned = 0_u64;
         let mut dynamic_zones_pruned = 0_u64;
         for (stride, window) in self.stride_windows().enumerate() {
             let evidence = self.stride_evidence(stride, window.end - window.start);
@@ -44,6 +45,8 @@ impl OrcFileMetadata {
                     && !evidence.refutes(&request.static_conjuncts, io, &mut ctx)
                 {
                     dynamic_zones_pruned += 1;
+                } else {
+                    static_zones_pruned += 1;
                 }
                 continue;
             }
@@ -77,6 +80,7 @@ impl OrcFileMetadata {
         };
         FilePlan {
             plan,
+            static_zones_pruned,
             dynamic_zones_pruned,
         }
     }

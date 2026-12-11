@@ -187,6 +187,7 @@ impl FileMetadata for VortexFileMetadata {
             let (plan, dynamic_zones_pruned) = self.plan_scan(object, &params, io).await?;
             Ok(FilePlan {
                 plan,
+                static_zones_pruned: 0,
                 dynamic_zones_pruned,
             })
         }

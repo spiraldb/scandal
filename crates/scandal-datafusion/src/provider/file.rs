@@ -56,6 +56,13 @@ impl ScandalFile {
         self.metadata.as_ref()
     }
 
+    /// The file's live rows, when registration kept its metadata and the metadata knows them
+    /// exactly.
+    #[must_use]
+    pub fn live_row_count(&self) -> Option<u64> {
+        self.metadata.as_ref()?.live_row_count()
+    }
+
     /// Whether the file may hold rows its plans delete: declared so, or its metadata cannot
     /// confirm that every row it addresses is live. Without metadata only a declaration counts.
     #[must_use]

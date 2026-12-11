@@ -115,6 +115,15 @@ impl SharedScanTelemetry {
     }
 
     #[inline]
+    pub(crate) fn add_zones_pruned_static(&self, delta: u64) {
+        if delta > 0 {
+            self.zones_pruned_static
+                .0
+                .fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
     pub(crate) fn add_zones_pruned_dynamic(&self, delta: u64) {
         if delta > 0 {
             self.zones_pruned_dynamic

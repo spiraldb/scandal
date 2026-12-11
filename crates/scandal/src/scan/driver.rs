@@ -955,6 +955,12 @@ impl Scan {
         self.telemetry.snapshot()
     }
 
+    /// Credits `count` zones that static conjuncts pruned while the files were planned, before
+    /// the scan saw them.
+    pub fn record_static_zones_pruned(&self, count: u64) {
+        self.telemetry.add_zones_pruned_static(count);
+    }
+
     /// Credits `count` runtime-dynamic-filter pruned zones discovered during lazy plan initialization.
     pub fn record_dynamic_zones_pruned(&self, count: u64) {
         self.telemetry.add_zones_pruned_dynamic(count);

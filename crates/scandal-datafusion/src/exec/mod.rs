@@ -4,7 +4,6 @@
 use scandal_tokio::ScanRuntime;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_schema::{DataType, Field as ArrowField, Schema, SchemaRef, SortOptions};
 use datafusion::common::config::ConfigOptions;
@@ -61,6 +60,7 @@ mod stream;
 pub(crate) use announce::infer_plan_dtype;
 use announce::*;
 use open_file::FilePlanner;
+pub(crate) use open_file::PlanningPruned;
 pub use shared::ScandalExecTelemetry;
 pub(crate) use shared::{ExecStreamTicket, GlobalScanCounters, SharedScanState, StreamSlotTracker};
 pub(crate) use stream::reconcile_batch;
@@ -749,7 +749,7 @@ impl ScandalExec {
         Arc<IoScheduler>,
         Arc<SharedIoPump>,
         bool,
-        u64,
+        Arc<PlanningPruned>,
     )>
     where
         F: Fn(&DType, &[PushedPredicate]) -> DFResult<Arc<Blueprint>> + Send + Sync,
@@ -781,7 +781,7 @@ impl ScandalExec {
         Arc<IoScheduler>,
         Arc<SharedIoPump>,
         bool,
-        u64,
+        Arc<PlanningPruned>,
     )> {
         let mut zone_cols = extra_zone_cols.to_vec();
         if let Some((sort_col, _)) = self.zone_sort_order
@@ -956,7 +956,7 @@ impl ScandalExec {
             &schema_fallback_dtype,
         ));
         let has_open_dyn_preds = !open_dyn.predicates.is_empty();
-        let dyn_pruned_counter = Arc::new(AtomicU64::new(0));
+        let pruned = Arc::new(PlanningPruned::default());
 
         let mut open_cols = blueprint.masks.total_cols.clone();
         if !zone_cols.is_empty() {
@@ -1034,7 +1034,7 @@ impl ScandalExec {
                 scheduler,
                 pump,
                 is_cloud_coalesced,
-                pruned_est,
+                Arc::new(PlanningPruned::dynamic(pruned_est)),
             ));
         }
 
@@ -1070,7 +1070,7 @@ impl ScandalExec {
             file_request = file_request.with_index_probes(index_probes);
         }
         let planner = Arc::new(
-            FilePlanner::new(Arc::new(file_request), Arc::clone(&dyn_pruned_counter))
+            FilePlanner::new(Arc::new(file_request), Arc::clone(&pruned))
                 .with_blooms(runtime_bloom_opt, vx_bloom_idx_opt),
         );
 
@@ -1184,7 +1184,7 @@ impl ScandalExec {
             scheduler,
             pump,
             is_cloud_coalesced,
-            dyn_pruned_counter.load(Ordering::Acquire),
+            pruned,
         ))
     }
 
@@ -1355,16 +1355,14 @@ impl ScandalExec {
         } else {
             raw_open_dyn
         };
-        let (
-            root_plan,
-            blueprint,
-            open_cols,
-            scheduler,
-            pump,
-            is_cloud_coalesced,
-            open_dyn_pruned_zones,
-        ) = self
-            .open_plan_with_zone_cols_and_dyn_pruning(&dyn_field_ids, &[], false, &open_dyn, None)
+        let (root_plan, blueprint, open_cols, scheduler, pump, is_cloud_coalesced, planning_pruned) =
+            self.open_plan_with_zone_cols_and_dyn_pruning(
+                &dyn_field_ids,
+                &[],
+                false,
+                &open_dyn,
+                None,
+            )
             .await?;
 
         let should_announce = is_cloud_coalesced
@@ -1434,9 +1432,7 @@ impl ScandalExec {
         if let Some(lim) = self.limit {
             scan = scan.with_row_limit(u64::try_from(lim).unwrap_or(u64::MAX));
         }
-        if open_dyn_pruned_zones > 0 {
-            scan.record_dynamic_zones_pruned(open_dyn_pruned_zones);
-        }
+        planning_pruned.credit(&scan);
         let scan = Arc::new(scan);
 
         Ok(SharedScanState {

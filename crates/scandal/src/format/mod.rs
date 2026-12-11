@@ -151,7 +151,10 @@ pub trait FileMetadata: Send + Sync + fmt::Debug + 'static {
 pub struct FilePlan {
     /// The plan to scan.
     pub plan: Arc<Plan>,
-    /// Zones the request's dynamic conjuncts pruned while planning, for scan telemetry.
+    /// Zones the request's static conjuncts pruned while planning, for scan telemetry.
+    pub static_zones_pruned: u64,
+    /// Zones the request's dynamic conjuncts pruned while planning, beyond what the static
+    /// ones pruned, for scan telemetry.
     pub dynamic_zones_pruned: u64,
 }
 
@@ -161,6 +164,7 @@ impl FilePlan {
     pub const fn new(plan: Arc<Plan>) -> Self {
         Self {
             plan,
+            static_zones_pruned: 0,
             dynamic_zones_pruned: 0,
         }
     }

@@ -757,7 +757,7 @@ impl VortexSharedState {
         self
     }
 
-    /// Attaches an existing [`DecodedZoneStatsCache`] (e.g. shared across queries on `CachedFileMetadata`).
+    /// Attaches an existing [`DecodedZoneStatsCache`] (e.g. shared across queries by a host that keeps opened files).
     #[must_use]
     pub fn with_zone_stats_cache(mut self, cache: Arc<DecodedZoneStatsCache>) -> Self {
         self.decoded_zone_stats = cache;

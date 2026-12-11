@@ -175,6 +175,7 @@ impl FileMetadata for IcebergDataFile {
                     plan: Arc::new(Plan::Empty {
                         dtype: self.bounds.dtype.clone(),
                     }),
+                    static_zones_pruned: u64::from(!dynamic),
                     dynamic_zones_pruned: u64::from(dynamic),
                 });
             }
