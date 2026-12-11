@@ -71,9 +71,7 @@ use vortex_error::{VortexResult, vortex_err};
 
 use crate::exec::{ScandalExec, reconcile_batch};
 use crate::expr::extract_dynamic_field_ids;
-use crate::provider::{
-    CachedFileMetadata, ScandalFormat, drive_with_pump, register_storage_objects, vortex_to_df_err,
-};
+use crate::provider::{drive_with_pump, register_storage_objects, vortex_to_df_err};
 
 pub(crate) const ROW_ADDR_FILE_ID_COL: &str = "__scandal_file_id";
 pub(crate) const ROW_ADDR_ROW_IDX_COL: &str = "__scandal_row_idx";
@@ -548,39 +546,25 @@ async fn hydrate_deferred_columns_via_random_probe(
     let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
 
     let sess = probe_source.vortex_session().clone();
-    let file_format = probe_source.format().file_format(&sess);
-    let cached_files = probe_source.cached_metadata().cloned();
-
     let open_futs = obj_specs
         .into_iter()
-        .enumerate()
-        .map(|(file_idx, (obj_id, _, _))| {
+        .zip(probe_source.files().iter().cloned())
+        .map(|((obj_id, _, _), file)| {
             let sched = Arc::clone(&scheduler);
             let pmp = Arc::clone(&pump);
-            let file_format = file_format.clone();
-            let cached = cached_files
-                .as_ref()
-                .and_then(|arr| arr.get(file_idx))
-                .and_then(CachedFileMetadata::shared_file_metadata);
             async move {
-                let file = match (cached, file_format) {
-                    (Some(file), _) => file,
-                    (None, Some(format)) => {
+                let metadata = match file.metadata() {
+                    Some(metadata) => Arc::clone(metadata),
+                    None => {
                         let scope = sched.scope();
                         let mut io_sess = sched.session(&scope);
                         let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
-                        drive_with_pump(format.open(obj_id, &mut io_cx), &pmp)
+                        drive_with_pump(file.format().open(obj_id, &mut io_cx), &pmp)
                             .await
                             .map_err(vortex_to_df_err)?
                     }
-                    (None, None) => {
-                        return Err(DataFusionError::Internal(format!(
-                            "Unsupported ScandalFormat {:?} in ScandalProbeHydrateExec",
-                            probe_source.format()
-                        )));
-                    }
                 };
-                plan_for_row_addresses(file.as_ref(), obj_id, &sched, &pmp).await
+                plan_for_row_addresses(metadata.as_ref(), obj_id, &sched, &pmp).await
             }
         });
     let file_plans = try_join_all(open_futs).await?;
@@ -743,10 +727,6 @@ fn try_rewrite_topk_probe(
         || scandal.nested_field_masks().is_some()
         || scandal.limit().is_some()
         || scandal.storage().num_files() == 0
-        || !matches!(
-            scandal.format(),
-            ScandalFormat::Vortex | ScandalFormat::Parquet
-        )
     {
         return Ok(None);
     }

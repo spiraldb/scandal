@@ -244,8 +244,8 @@ impl DisplayAs for ScandalGroupByExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "ScandalGroupByExec: format={:?}, key={}, aggs={}, partitions={}",
-            self.source.format(),
+            "ScandalGroupByExec: format={}, key={}, aggs={}, partitions={}",
+            self.source.format_names(),
             self.key_expr,
             self.aggs.len(),
             self.output_partitions,

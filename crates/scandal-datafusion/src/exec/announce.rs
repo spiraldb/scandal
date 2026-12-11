@@ -129,7 +129,12 @@ pub(super) fn collect_generic_plan_targets_masks(
             }
             Ok(())
         }
-        Plan::Sequence(_) => Ok(()),
+        Plan::Sequence(seq) => {
+            for i in 0..seq.len() {
+                collect_generic_plan_targets_masks(seq.materialize(i, None)?.as_ref(), masks, out)?;
+            }
+            Ok(())
+        }
         Plan::List {
             offsets,
             elements,

@@ -1,4 +1,5 @@
-//! DataFusion 56 integration for `scandal` over Vortex, Parquet, Iceberg, ORC, and DuckDB.
+//! DataFusion 56 integration for `scandal` over any [`scandal::format::FileFormat`]: Vortex,
+//! Parquet, Iceberg, ORC and DuckDB through [`formats`], or a caller's own.
 //!
 //! - [`register_scandal_table_functions`]: `scandal_parquet(path)`, `scandal_vortex(path)` and
 //!   (with the `duckdb` feature) `scandal_duckdb(path, table)` SQL table functions
@@ -20,17 +21,12 @@
 
 pub mod agg_exec;
 pub mod agg_pushdown;
-#[cfg(feature = "duckdb")]
-pub mod duckdb;
 pub mod exec;
 pub mod expr;
+pub mod formats;
 pub mod group_by_exec;
-#[cfg(feature = "iceberg")]
-pub mod iceberg;
 pub mod nested_proj;
 pub mod optimizer;
-#[cfg(feature = "orc")]
-pub mod orc;
 #[cfg(feature = "probe")]
 pub mod probe_exec;
 pub mod provider;
@@ -40,29 +36,28 @@ pub mod table_function;
 pub mod unnest;
 
 pub use agg_exec::{ScandalAggExec, ScandalAggExpr, ScandalAggTelemetry};
-#[cfg(feature = "duckdb")]
-pub use duckdb::{DuckDbPartitionEntry, IntoDuckDbObjects};
 pub use exec::{ScandalExec, ScandalExecTelemetry};
 pub use expr::{
     PushedPredicate, TranslatedFilter, contains_dynamic_filter, extract_dynamic_field_ids,
     remap_physical_expr_to_table, translate_logical_expr, translate_physical_expr,
 };
-pub use group_by_exec::ScandalGroupByExec;
+#[cfg(feature = "duckdb")]
+pub use formats::{DuckDbPartitionEntry, IntoDuckDbObjects};
 #[cfg(feature = "iceberg")]
-pub use iceberg::{IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation};
+pub use formats::{IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation};
+pub use formats::{ScandalFormat, ScandalPartition, TableFormat};
+pub use group_by_exec::ScandalGroupByExec;
 #[cfg(feature = "probe")]
 pub use optimizer::SortedProbeJoinRule;
 pub use optimizer::{
     AggregatePushdownRule, NestedFieldProjectionRule, ScandalOptimizerRules,
     SessionStateBuilderExt, TopKZoneOrderRule, register_scandal_rules, scandal_optimizer_rules,
 };
-#[cfg(feature = "orc")]
-pub use orc::encode_orc_stripe_bytes;
 #[cfg(feature = "probe")]
 pub use probe_exec::{ScandalSortedProbeExec, ScandalSortedProbeTelemetry};
 pub use provider::{
-    CachedFileMetadata, ScandalFormat, ScandalObjectEntry, ScandalPartition, ScandalStorage,
-    ScandalTableConfig, ScandalTableProvider, VortexZoneStatEntry, default_scandal_session,
+    ScandalFile, ScandalObjectEntry, ScandalStorage, ScandalTableConfig, ScandalTableProvider,
+    default_scandal_session,
 };
 pub use rules::{
     ReverseScanRule, RuntimeBloomAttachment, RuntimeBloomFilterPushdown, RuntimeBloomTelemetry,

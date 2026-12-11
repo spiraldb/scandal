@@ -390,7 +390,7 @@ impl ScandalUnnestExec {
 impl fmt::Debug for ScandalUnnestExec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ScandalUnnestExec")
-            .field("format", &self.source.format())
+            .field("format", &self.source.format_names())
             .field("list_path", &self.list_path)
             .field("null_handling", &self.null_handling)
             .field("partitions", &self.out_partitions)
@@ -410,8 +410,8 @@ impl DisplayAs for ScandalUnnestExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "ScandalUnnestExec: format={:?}, list_path={}, null_handling={}, elem_filters={}, post_filters={}, partitions={}",
-            self.source.format(),
+            "ScandalUnnestExec: format={}, list_path={}, null_handling={}, elem_filters={}, post_filters={}, partitions={}",
+            self.source.format_names(),
             self.list_path,
             null_handling_label(self.null_handling),
             self.element_filter_exprs.len(),

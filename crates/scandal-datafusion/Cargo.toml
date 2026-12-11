@@ -62,6 +62,7 @@ vortex-uuid.workspace = true
 
 [dev-dependencies]
 roaring.workspace = true
+scandal-orc = { path = "../scandal-orc", features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs"] }
 vortex-functions.workspace = true

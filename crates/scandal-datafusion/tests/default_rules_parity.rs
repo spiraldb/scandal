@@ -934,7 +934,7 @@ async fn default_rules_empty_tables_and_all_null_columns_parity_vortex_parquet()
     scandal_ctx.register_table(
         "zero_files_vx",
         Arc::new(ScandalTableProvider::new_with_metadata(
-            ScandalFormat::Vortex,
+            Arc::from([]),
             ScandalStorage::LocalFiles {
                 files: Arc::from([]),
             },

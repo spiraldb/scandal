@@ -33,7 +33,6 @@ use scandal::scan::OrderMode;
 
 use super::zone_order::TableZones;
 use crate::exec::ScandalExec;
-use crate::provider::ScandalFormat;
 
 /// Eliminates `SortExec` (and `SortPreservingMergeExec`) above [`ScandalExec`] when file/zone
 /// `[min, max]` bounds are globally monotonic and non-overlapping, rewriting [`ScandalExec`] to
@@ -214,15 +213,11 @@ fn try_eliminate_sort(
         || scandal.is_lazy_files()
         || scandal.has_deletes()
         || scandal.limit().is_some()
-        || !matches!(
-            scandal.format(),
-            ScandalFormat::Vortex | ScandalFormat::Parquet
-        )
     {
         return Ok(None);
     }
 
-    let Some(cached_files) = scandal.cached_metadata() else {
+    let Some(cached_files) = scandal.all_file_metadata() else {
         return Ok(None);
     };
     if cached_files.is_empty() || cached_files.len() != scandal.storage().num_files() {
@@ -261,7 +256,7 @@ fn try_eliminate_sort(
         .map(|(_, ord)| ord.direction == SortDirection::Descending);
 
     let Some(table) = TableZones::read(
-        cached_files,
+        &cached_files,
         lead_col,
         ZoneGrain::Finest,
         lead_field.is_nullable(),
@@ -499,7 +494,7 @@ fn supports_ordered_zonemap_type(dt: &DataType) -> bool {
 /// Returns `true` when best-first Top-K zone reordering (`zone_sort_order`) can prune enough
 /// non-overlapping tail zones to justify collapsing (or ordering) a [`ScandalExec`].
 ///
-/// When file metadata is not cached (e.g. `ScandalFormat::Mixed`), returns `true`. When cached
+/// When some file's metadata is not kept, returns `true`. When cached
 /// zone statistics exist, checks whether sorting zones best-first yields non-trivial Top-K
 /// dynamic-filter pruning:
 /// - Under `NULLS FIRST`, if at least one zone may contain NULLs while >= 25% of zones are
@@ -513,7 +508,7 @@ pub(crate) fn has_beneficial_topk_zone_separation(
     col: FieldId,
     options: SortOptions,
 ) -> bool {
-    let Some(cached_files) = scandal.cached_metadata() else {
+    let Some(cached_files) = scandal.all_file_metadata() else {
         return true;
     };
     if cached_files.is_empty() || cached_files.len() != scandal.storage().num_files() {
@@ -523,7 +518,7 @@ pub(crate) fn has_beneficial_topk_zone_separation(
         return false;
     };
     TableZones::read(
-        cached_files,
+        &cached_files,
         col,
         ZoneGrain::Reorderable,
         field.is_nullable(),
