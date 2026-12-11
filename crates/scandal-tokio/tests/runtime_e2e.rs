@@ -1473,6 +1473,7 @@ mod runtime_suite {
             Arc::clone(runtime.pump()),
             vortex_array::dtype::DType::Null,
         )
+        .with_yield_next(true)
         .with_yield_interval(std::time::Duration::ZERO);
 
         let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));

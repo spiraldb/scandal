@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arrow_array::{RecordBatch, StructArray};
-use arrow_schema::SchemaRef;
+use arrow_schema::{Field, Schema, SchemaRef};
 use futures::Stream;
 use scandal::host::{HostIoDriver, HostScanTelemetry, SyncArrayScanner};
 use scandal::scan::Scan;
@@ -63,11 +63,17 @@ impl Stream for PartitionStream {
             Poll::Ready(Some(Ok(arr))) => {
                 let arrow_arr =
                     arr.execute_arrow_with_options(None, &this.export_opts, &mut this.exec_ctx)?;
-                let sa = arrow_arr
-                    .as_any()
-                    .downcast_ref::<StructArray>()
-                    .ok_or_else(|| vortex_err!("expected StructArray from vortex_arrow"))?;
-                let rb = RecordBatch::from(sa);
+                let rb = if let Some(sa) = arrow_arr.as_any().downcast_ref::<StructArray>() {
+                    RecordBatch::from(sa)
+                } else {
+                    let schema = Arc::new(Schema::new(vec![Field::new(
+                        "col0",
+                        arrow_arr.data_type().clone(),
+                        true,
+                    )]));
+                    RecordBatch::try_new(schema, vec![arrow_arr])
+                        .map_err(|e| vortex_err!("{e}"))?
+                };
                 if this.cached_schema.is_none() {
                     this.cached_schema = Some(rb.schema());
                 }
@@ -140,11 +146,17 @@ impl SyncPullScanner {
             Some(arr) => {
                 let arrow_arr =
                     arr.execute_arrow_with_options(None, &self.export_opts, &mut self.exec_ctx)?;
-                let sa = arrow_arr
-                    .as_any()
-                    .downcast_ref::<StructArray>()
-                    .ok_or_else(|| vortex_err!("expected StructArray from vortex_arrow"))?;
-                let rb = RecordBatch::from(sa);
+                let rb = if let Some(sa) = arrow_arr.as_any().downcast_ref::<StructArray>() {
+                    RecordBatch::from(sa)
+                } else {
+                    let schema = Arc::new(Schema::new(vec![Field::new(
+                        "col0",
+                        arrow_arr.data_type().clone(),
+                        true,
+                    )]));
+                    RecordBatch::try_new(schema, vec![arrow_arr])
+                        .map_err(|e| vortex_err!("{e}"))?
+                };
                 if self.cached_schema.is_none() {
                     self.cached_schema = Some(rb.schema());
                 }

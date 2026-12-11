@@ -626,6 +626,7 @@ async fn async_delay(duration: Duration) {
     let _ = rx.await;
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn out_of_band_writer_never_blocks_readers_and_drops_cleanly_when_full() -> VortexResult<()> {
     let backend = Arc::new(SlowMockKvCache::new(
@@ -711,6 +712,7 @@ async fn out_of_band_writer_never_blocks_readers_and_drops_cleanly_when_full() -
     Ok(())
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn single_flight_deduplicates_concurrent_gets_and_degrades_errors_cleanly() {
     let backend = Arc::new(SlowMockKvCache::new(

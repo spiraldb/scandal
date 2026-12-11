@@ -132,6 +132,13 @@ impl ScanArrayStream {
         self
     }
 
+    /// Forces (or disables) an initial cooperative yield before the first batch.
+    #[must_use]
+    pub fn with_yield_next(mut self, yield_next: bool) -> Self {
+        self.yield_next = yield_next;
+        self
+    }
+
     /// Overrides the `ChunkedArray` coalescing row target (default `8_192`, or `1` for ordered/limited).
     #[must_use]
     pub fn with_target_batch_rows(mut self, target_batch_rows: usize) -> Self {

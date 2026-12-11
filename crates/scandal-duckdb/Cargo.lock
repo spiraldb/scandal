@@ -3913,22 +3913,18 @@ version = "0.1.0"
 dependencies = [
  "alp",
  "arc-swap",
- "arrow-array",
- "arrow-schema",
  "blake3",
  "bytes",
  "fsst-rs",
  "futures",
  "hashbrown 0.17.2",
  "memchr",
- "object_store",
  "parking_lot",
  "roaring",
  "rustc-hash",
  "smallvec",
  "tokio",
  "vortex-array",
- "vortex-arrow",
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
@@ -4052,6 +4048,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-tokio"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "futures",
+ "object_store",
+ "parking_lot",
+ "rustc-hash",
+ "scandal",
+ "tokio",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+]
+
+[[package]]
 name = "scandal-vortex"
 version = "0.1.0"
 dependencies = [
@@ -4063,6 +4076,8 @@ dependencies = [
  "parking_lot",
  "rustc-hash",
  "scandal",
+ "scandal-tokio",
+ "tokio",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
