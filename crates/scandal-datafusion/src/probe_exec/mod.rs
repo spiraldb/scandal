@@ -397,6 +397,7 @@ impl ScandalSortedProbeExec {
                     let mut io = IoCx::new(&scheduler, &mut io_session, Some(&scope));
                     let options = FileOpenOptions {
                         finest_zones: vec![self.probe_key_col],
+                        ..FileOpenOptions::default()
                     };
                     drive_with_pump(format.open_with(obj_id, options, &mut io), &pump)
                         .await

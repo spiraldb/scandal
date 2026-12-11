@@ -78,6 +78,22 @@ pub struct FileOpenOptions {
     /// footer alone answers. Only these columns' zone metadata is read up front; planning still
     /// reads what each scan needs of the others.
     pub finest_zones: Vec<FieldId>,
+    /// Read every column's finest zone metadata up front, however the format reads it cheapest
+    /// (Parquet reads all page indexes in one range), so planning reads no metadata. A host
+    /// that keeps opened files across queries asks for this; one that opens a file per query
+    /// does not.
+    pub all_finest_zones: bool,
+}
+
+impl FileOpenOptions {
+    /// Asks for every column's finest zones, read up front.
+    #[must_use]
+    pub fn all_finest_zones() -> Self {
+        Self {
+            finest_zones: Vec::new(),
+            all_finest_zones: true,
+        }
+    }
 }
 
 /// An opened file's metadata, cached across queries.
