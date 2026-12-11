@@ -375,9 +375,7 @@ impl RuntimeIoRouter {
                             };
                             let _ = l1.insert((obj, b), blk_buf.clone(), blk_buf.len(), tier);
                         }
-                        if let Some(kv) = &kv_opt
-                            && !(cache.is_some() && kv.is_in_memory())
-                        {
+                        if let Some(kv) = &kv_opt {
                             maybe_enqueue_kv_block(
                                 kv,
                                 &pr.identity,
