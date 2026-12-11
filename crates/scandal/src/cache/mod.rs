@@ -8,6 +8,7 @@ pub mod codec;
 pub mod fingerprint;
 pub mod handle;
 pub mod policy;
+pub mod tiered;
 pub mod writer;
 
 #[cfg(test)]
@@ -33,6 +34,7 @@ pub use policy::{
     AlwaysStorePolicy, CacheLookupCtx, CachePolicy, CacheStoreCandidate, CostBenefitPolicy,
     ReadOnlyPolicy, SecondHitPolicy,
 };
+pub use tiered::{NamespaceSet, TierSpec, TierStatsSnapshot, TieredKvCache};
 pub use writer::{
     CacheWriteDriver, CacheWriteJob, CacheWritePayload, CacheWriteSink, CacheWriterGuard,
 };

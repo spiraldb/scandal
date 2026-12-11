@@ -6,10 +6,12 @@
 //! - `RecordBatchStream` (`#[cfg(feature = "arrow")]`): Single-stream multi-worker async `RecordBatch` stream.
 //! - `SyncPullScanner` (`#[cfg(feature = "arrow")]`): Synchronous pull-based `next_batch(&mut self)`
 //!   (DuckDB `TableFunction` / ClickHouse `ISource` shape) with explicit worker pool and bounded memory.
+//! - [`kv_cache::KvCacheConfig`]: Tiered KV cache configuration (memory, disk, object store).
 //! - [`HostScanTelemetry`]: Unified static vs dynamic zone pruning counts, emitted rows, and
 //!   early-cancellation flag.
 
 pub mod io_driver;
+pub mod kv_cache;
 pub mod lease;
 #[cfg(feature = "arrow")]
 pub mod partition_stream;
