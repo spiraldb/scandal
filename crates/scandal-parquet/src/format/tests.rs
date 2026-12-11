@@ -16,7 +16,7 @@ use vortex_error::{VortexResult, vortex_err};
 use scandal::compile::Blueprint;
 use scandal::format::{FileMetadata, FileScanRequest, ScanHints, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
-use scandal::plan::{AggRequest, ColMask, FieldId, IoCx, bound};
+use scandal::plan::{AggRequest, ColMask, FieldId, IoCx, Plan, bound};
 
 use super::ParquetFileMetadata;
 use crate::ParquetSession;
@@ -124,6 +124,38 @@ impl File {
         )?;
         Ok((file_plan.plan.row_count(), gets, bytes))
     }
+
+    /// Plans every row by row address, as top-k hydration does, returning the plan's morsel
+    /// count and the reads planning took.
+    fn plan_row_addresses(&self, file: &ParquetFileMetadata) -> VortexResult<(usize, usize)> {
+        let blueprint = Blueprint::compile(file.dtype(), None, ColMask::all())?;
+        let request = FileScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
+            row_address: true,
+            random_access: true,
+            ..ScanHints::default()
+        });
+        let scope = self.scheduler.scope();
+        let mut session = self.scheduler.session(&scope);
+        let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));
+        let (file_plan, gets, _) = run_sans_io(
+            &self.scheduler,
+            &self.bytes,
+            file.plan(self.object, &request, &mut io),
+        )?;
+        Ok((morsels(&file_plan.plan)?, gets))
+    }
+}
+
+/// The units a plan scans: its concatenated or sequenced children, recursively.
+fn morsels(plan: &Arc<Plan>) -> VortexResult<usize> {
+    match plan.as_ref() {
+        Plan::Concat { children, .. } => children.iter().map(morsels).sum(),
+        Plan::Sequence(seq) => (0..seq.len())
+            .map(|idx| morsels(&seq.materialize(idx, None)?))
+            .sum(),
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => morsels(data),
+        _ => Ok(1),
+    }
 }
 
 fn min_max(file: &ParquetFileMetadata) -> VortexResult<Vec<AggRequest>> {
@@ -197,5 +229,24 @@ fn footer_only_zone_answers_are_row_groups_before_and_after_plans() -> VortexRes
         .zone_aggregates(&min_max(&resident)?, ZoneGrain::Finest)
         .ok_or_else(|| vortex_err!("no resident zone answers"))?;
     assert!(pages.fine, "resident page indexes answer per page");
+    Ok(())
+}
+
+#[test]
+fn footer_only_row_address_plans_split_at_pages_like_resident() -> VortexResult<()> {
+    let file = File::write()?;
+    let (resident, _) = file.open(true)?;
+    let (footer_only, _) = file.open(false)?;
+    let (want, _) = file.plan_row_addresses(&resident)?;
+    let (got, gets) = file.plan_row_addresses(&footer_only)?;
+    assert!(
+        want > usize::try_from(ROW_GROUPS).unwrap_or(0),
+        "row lookups must split row groups at pages, got {want} morsels"
+    );
+    assert_eq!(
+        got, want,
+        "a footer-only file must read the offset indexes it splits by"
+    );
+    assert_eq!(gets, 0, "the offset indexes must come from the footer tail");
     Ok(())
 }

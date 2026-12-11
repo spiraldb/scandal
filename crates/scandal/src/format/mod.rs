@@ -11,12 +11,15 @@
 //! The lifecycle has two phases:
 //!
 //! 1. **Open** ([`FileFormat::open`]), once per file and cacheable across queries: read the footer
-//!    through the sans-IO [`IoCx`] and keep whatever metadata later questions need. The result holds
-//!    no [`ObjectId`], because object ids belong to one query's scheduler.
+//!    through the sans-IO [`IoCx`] and keep whatever metadata later questions need, plus what
+//!    [`FileOpenOptions`] asks for. The result holds no [`ObjectId`], because object ids belong to
+//!    one query's scheduler.
 //! 2. **Plan** ([`FileMetadata::plan`]), once per file per query: build the file's [`Plan`] for a
 //!    [`FileScanRequest`], pruning with the request's conjuncts and honouring its [`ScanHints`].
+//!    Planning may read metadata open left behind (Parquet page indexes, say), but never keeps it:
+//!    what the sync methods answer depends only on how the file was opened.
 //!
-//! Every method answers from metadata already in memory except the two that take an [`IoCx`]; the
+//! Every method answers from metadata already in memory except those that take an [`IoCx`]; the
 //! sync ones run inside engine optimizer rules, which cannot wait for I/O.
 
 mod index;

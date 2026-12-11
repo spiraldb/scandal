@@ -1,4 +1,5 @@
-//! Sorted probes over files whose metadata is cached, planned through the format API.
+//! Sorted probes over files planned through the format API, from metadata registration cached
+//! or the probe opened.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -17,8 +18,8 @@ use super::{ScandalSortedProbeExec, slice_and_rebase_spans};
 use crate::provider::{drive_with_pump, vortex_to_df_err};
 
 impl ScandalSortedProbeExec {
-    /// Probes over one file, planned by its format as an ordered scan over the key's finest
-    /// zones and split into at most `splits` runs at its top-level boundaries. For a semi-join
+    /// Probes over one file, opened with finest zones or cached that way, planned by its format
+    /// as an ordered scan over the key's finest zones and split into at most `splits` runs at its top-level boundaries. For a semi-join
     /// the runs are balanced by the rows of zones that may hold one of `keys`, so sparse keys
     /// spread across workers instead of landing in one run.
     #[expect(clippy::too_many_arguments)]
