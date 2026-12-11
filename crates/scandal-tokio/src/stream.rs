@@ -176,7 +176,7 @@ impl ScanArrayStream {
 
     fn should_yield_now(&mut self) -> bool {
         if self.yield_interval.is_zero() {
-            return false;
+            return true;
         }
         self.batches_since_yield_check = self.batches_since_yield_check.wrapping_add(1);
         if self.batches_since_yield_check < YIELD_CHECK_BATCH_STRIDE {

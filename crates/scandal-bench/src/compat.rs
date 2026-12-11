@@ -71,8 +71,7 @@ impl Stream for PartitionStream {
                         arrow_arr.data_type().clone(),
                         true,
                     )]));
-                    RecordBatch::try_new(schema, vec![arrow_arr])
-                        .map_err(|e| vortex_err!("{e}"))?
+                    RecordBatch::try_new(schema, vec![arrow_arr]).map_err(|e| vortex_err!("{e}"))?
                 };
                 if this.cached_schema.is_none() {
                     this.cached_schema = Some(rb.schema());
@@ -154,8 +153,7 @@ impl SyncPullScanner {
                         arrow_arr.data_type().clone(),
                         true,
                     )]));
-                    RecordBatch::try_new(schema, vec![arrow_arr])
-                        .map_err(|e| vortex_err!("{e}"))?
+                    RecordBatch::try_new(schema, vec![arrow_arr]).map_err(|e| vortex_err!("{e}"))?
                 };
                 if self.cached_schema.is_none() {
                     self.cached_schema = Some(rb.schema());

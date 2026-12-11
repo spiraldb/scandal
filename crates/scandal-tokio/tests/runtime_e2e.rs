@@ -891,7 +891,7 @@ mod runtime_suite {
         // registration of an async `YieldingAsyncDriver` object on the SAME runtime!
         block_on_rt(async {
             const CAP_BYTES: usize = 32 * 1024;
-            const MORSELS: usize = 8;
+            const MORSELS: usize = 16;
             const ROWS_PER_MORSEL: u64 = 2_048; // 16 KiB per morsel -> 128 KiB total (4x cap!)
 
             let accountant = StrictHostAccountant::new(CAP_BYTES);
@@ -1452,7 +1452,7 @@ mod runtime_suite {
             }
         }
 
-        const MORSELS: usize = 8;
+        const MORSELS: usize = 16;
         const ROWS_PER_MORSEL: u64 = 1_024;
         let runtime = ScanRuntime::new(4 * 1024 * 1024);
         let total_rows = MORSELS * (ROWS_PER_MORSEL as usize);
