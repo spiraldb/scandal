@@ -843,6 +843,31 @@ async fn default_rules_unnest_nested_structs_filters_and_joins_parity_vortex_par
             "SELECT id, profile['zip'] AS zip FROM __TBL__ WHERE profile['zip'] > 94110",
             false,
         ),
+        // Struct predicates over null parents: every one is pushed down exactly, so each must
+        // agree with DataFusion on rows whose struct is null versus whose field is null.
+        ("SELECT id FROM __TBL__ WHERE profile IS NULL", false),
+        ("SELECT id FROM __TBL__ WHERE profile IS NOT NULL", false),
+        ("SELECT id FROM __TBL__ WHERE profile['zip'] IS NULL", false),
+        (
+            "SELECT id FROM __TBL__ WHERE profile['secret_bio'] IS NULL",
+            false,
+        ),
+        (
+            "SELECT id FROM __TBL__ WHERE NOT (profile['zip'] > 94110)",
+            false,
+        ),
+        (
+            "SELECT id FROM __TBL__ WHERE profile['zip'] > 94110 OR profile['secret_bio'] IS NULL",
+            false,
+        ),
+        (
+            "SELECT id FROM __TBL__ WHERE profile IS NOT NULL AND profile['zip'] IS NULL",
+            false,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM __TBL__ WHERE profile['secret_bio'] LIKE 'bio-payload-1%'",
+            false,
+        ),
     ];
 
     for (tmpl, ordered) in queries {
