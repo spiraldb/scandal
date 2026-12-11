@@ -1,0 +1,378 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::task::{Context, Poll, Waker};
+
+use arrow_array::{Int64Array, RecordBatch};
+use arrow_schema::{DataType, Field, Schema};
+use bytes::Bytes;
+use futures::future::BoxFuture;
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
+use roaring::RoaringTreemap;
+use rustc_hash::FxHashMap;
+use scandal::compile::{Blueprint, ZoneStats};
+use scandal::format::{FileFormat, FileMetadata, FilePlan, FileScanRequest};
+use scandal::io::{
+    ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
+};
+use scandal::plan::{
+    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts,
+    Plan, ValueBound, ValueBoundOptions, bound,
+};
+use scandal::scan::{OrderMode, Progress, Scan};
+use scandal_parquet::{ParquetFormat, ParquetSession};
+use vortex_array::ExecutionCtx;
+use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::StructArray;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::{DType, Nullability};
+use vortex_array::scalar::Scalar;
+use vortex_buffer::ByteBuffer;
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
+
+use super::{IcebergDataFile, IcebergDeletes, IcebergManifestEntry, PuffinDvLocation};
+use crate::{PosDeleteSource, PuffinDv};
+
+const ROWS: i64 = 1_000;
+const ROW_GROUP_ROWS: usize = 250;
+
+/// In-memory objects behind one query's scheduler, counting the reads each receives.
+struct Store {
+    scheduler: Arc<IoScheduler>,
+    objects: FxHashMap<ObjectId, (Bytes, usize)>,
+}
+
+impl Store {
+    fn new() -> Self {
+        Self {
+            scheduler: Arc::new(IoScheduler::new(IoLimits::unlimited(), None)),
+            objects: FxHashMap::default(),
+        }
+    }
+
+    fn put(&mut self, spec: ObjectSpec, bytes: Bytes) -> ObjectId {
+        let id = self.scheduler.register(spec);
+        self.objects.insert(id, (bytes, 0));
+        id
+    }
+
+    fn gets(&self, id: ObjectId) -> usize {
+        self.objects.get(&id).map_or(0, |(_, gets)| *gets)
+    }
+
+    fn pump(&mut self) {
+        pump(&self.scheduler, &mut self.objects);
+    }
+
+    /// Opens the file `object` through `format`.
+    fn open(
+        &mut self,
+        format: &dyn FileFormat,
+        object: ObjectId,
+    ) -> VortexResult<Arc<dyn FileMetadata>> {
+        let scheduler = Arc::clone(&self.scheduler);
+        let scope = scheduler.scope();
+        let mut session = scheduler.session(&scope);
+        let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+        drive(&scheduler, &mut self.objects, format.open(object, &mut io))?
+    }
+
+    /// Plans `request` against `file`, stored as `object`.
+    fn plan(
+        &mut self,
+        file: &dyn FileMetadata,
+        object: ObjectId,
+        request: &FileScanRequest,
+    ) -> VortexResult<FilePlan> {
+        let scheduler = Arc::clone(&self.scheduler);
+        let scope = scheduler.scope();
+        let mut session = scheduler.session(&scope);
+        let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+        drive(
+            &scheduler,
+            &mut self.objects,
+            file.plan(object, request, &mut io),
+        )?
+    }
+
+    /// Scans `plan` with `blueprint`, returning the `id` column in row order.
+    fn scan_ids(&mut self, plan: Arc<Plan>, blueprint: Arc<Blueprint>) -> VortexResult<Vec<i64>> {
+        let scan = Scan::open_with_scheduler(
+            plan,
+            blueprint,
+            Arc::clone(&self.scheduler),
+            OrderMode::RowOrdered,
+        );
+        let mut worker = scan.worker();
+        let mut ctx = ExecutionCtx::new(ParquetSession::new());
+        let mut ids = Vec::new();
+        loop {
+            match worker.step()? {
+                Progress::Batch(batch) => {
+                    let batch = batch.execute::<StructArray>(&mut ctx)?;
+                    let col = batch
+                        .unmasked_field(0)
+                        .clone()
+                        .execute::<PrimitiveArray>(&mut ctx)?;
+                    ids.extend_from_slice(col.as_slice::<i64>());
+                }
+                Progress::Done => return Ok(ids),
+                Progress::Blocked(_) | Progress::Yield => self.pump(),
+            }
+        }
+    }
+}
+
+/// Serves every queued read from `objects`, counting reads per object.
+fn pump(scheduler: &IoScheduler, objects: &mut FxHashMap<ObjectId, (Bytes, usize)>) {
+    let mut reads = Vec::new();
+    scheduler.take_reads(usize::MAX, &mut reads);
+    for read in reads {
+        let result = objects
+            .get_mut(&read.object)
+            .ok_or_else(|| Arc::new(vortex_err!("unknown object {:?}", read.object)))
+            .map(|(bytes, gets)| {
+                *gets += 1;
+                let len = bytes.len() as u64;
+                let (start, end) = match read.read {
+                    ByteRead::Range { offset, len, .. } => (offset, offset + u64::from(len)),
+                    ByteRead::Suffix { len: n } => (len - u64::from(n).min(len), len),
+                };
+                let at = |pos: u64| usize::try_from(pos).unwrap_or(usize::MAX);
+                let slice = bytes.slice(at(start)..at(end));
+                let buf = ByteBuffer::from(slice).aligned(read.read.alignment());
+                ReadResult::new(BufferHandle::new_host(buf), Some(len))
+            });
+        scheduler.complete(read.id, result);
+    }
+}
+
+/// Polls `fut` to completion, serving its reads between polls.
+fn drive<T>(
+    scheduler: &IoScheduler,
+    objects: &mut FxHashMap<ObjectId, (Bytes, usize)>,
+    mut fut: BoxFuture<'_, T>,
+) -> VortexResult<T> {
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..1_024 {
+        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+            return Ok(out);
+        }
+        pump(scheduler, objects);
+    }
+    vortex_bail!("future did not finish")
+}
+
+/// `id = 0..1000` in four row groups of 250 rows.
+fn data_file() -> VortexResult<Bytes> {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let ids = Int64Array::from_iter_values(0..ROWS);
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids)])
+        .map_err(|e| vortex_err!("{e}"))?;
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(ROW_GROUP_ROWS))
+        .build();
+    let mut buf = Vec::new();
+    let mut writer =
+        ArrowWriter::try_new(&mut buf, schema, Some(props)).map_err(|e| vortex_err!("{e}"))?;
+    writer.write(&batch).map_err(|e| vortex_err!("{e}"))?;
+    writer.close().map_err(|e| vortex_err!("{e}"))?;
+    Ok(Bytes::from(buf))
+}
+
+/// The table type: the data file's own type, read once on a throwaway scheduler.
+fn table_dtype(format: &Arc<dyn FileFormat>, bytes: &Bytes) -> VortexResult<DType> {
+    let mut store = Store::new();
+    let id = store.put(data_spec(bytes), bytes.clone());
+    let opened = store.open(format.as_ref(), id)?;
+    Ok(opened.dtype().clone())
+}
+
+fn data_spec(bytes: &Bytes) -> ObjectSpec {
+    ObjectSpec::new(
+        ObjectIdentity::versioned("s3://tbl/data/0.parquet", "v1"),
+        16,
+        None,
+        Some(bytes.len() as u64),
+    )
+}
+
+fn manifest() -> IcebergManifestEntry {
+    let stats = ZoneStats::from_raw_bounds(
+        Some(Scalar::from(0_i64)),
+        Some(Scalar::from(ROWS - 1)),
+        Some(0),
+        None,
+        true,
+        &DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
+    );
+    IcebergManifestEntry::new(ROWS as u64).with_column_bounds(FieldId(0), stats)
+}
+
+fn request(dtype: &DType, min_id: i64) -> FileScanRequest {
+    let filter = bound::gt_eq(bound::col("id", dtype.clone()), bound::lit(min_id));
+    FileScanRequest::new(Arc::new(Blueprint::project_all(dtype, Some(filter))))
+}
+
+fn parquet() -> Arc<dyn FileFormat> {
+    Arc::new(ParquetFormat::new(ParquetSession::new()))
+}
+
+#[test]
+fn manifest_pruned_file_reads_neither_data_nor_deletes() -> VortexResult<()> {
+    let format = parquet();
+    let bytes = data_file()?;
+    let dtype = table_dtype(&format, &bytes)?;
+    let dv = Bytes::from(PuffinDv::encode(&RoaringTreemap::from_iter([1_u64, 2]))?);
+    let dv_spec = ObjectSpec::new(
+        ObjectIdentity::versioned("s3://tbl/dv.puffin", "v1"),
+        4,
+        None,
+        None,
+    );
+    let location = PuffinDvLocation {
+        object: dv_spec.clone(),
+        offset: 0,
+        length: u32::try_from(dv.len()).map_err(|e| vortex_err!("{e}"))?,
+    };
+    let file = IcebergDataFile::new(
+        manifest().with_deletes(IcebergDeletes::PuffinDv(location)),
+        dtype.clone(),
+        format,
+    );
+
+    let mut store = Store::new();
+    let data = store.put(data_spec(&bytes), bytes);
+    let dv_obj = store.put(dv_spec, dv);
+    let req = request(&dtype, ROWS);
+    let planned = store.plan(&file, data, &req)?;
+    assert!(matches!(planned.plan.as_ref(), Plan::Empty { .. }));
+    assert_eq!(
+        store.scan_ids(planned.plan, Arc::clone(&req.blueprint))?,
+        Vec::<i64>::new()
+    );
+    assert_eq!((store.gets(data), store.gets(dv_obj)), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn puffin_dv_deletes_match_brute_force_past_pruned_row_groups() -> VortexResult<()> {
+    let format = parquet();
+    let bytes = data_file()?;
+    let dtype = table_dtype(&format, &bytes)?;
+    // Deletes in every row group, including the two the filter prunes.
+    let deleted: Vec<u64> = (0..ROWS as u64).filter(|r| r % 7 == 0).collect();
+    let dv = Bytes::from(PuffinDv::encode(&RoaringTreemap::from_iter(
+        deleted.iter().copied(),
+    ))?);
+    // The vector sits mid-object, as in a `.puffin` file holding several blobs.
+    let mut puffin = vec![0_u8; 32];
+    puffin.extend_from_slice(&dv);
+    let dv_spec = ObjectSpec::new(
+        ObjectIdentity::versioned("s3://tbl/dv.puffin", "v1"),
+        4,
+        None,
+        None,
+    );
+    let location = PuffinDvLocation {
+        object: dv_spec.clone(),
+        offset: 32,
+        length: u32::try_from(dv.len()).map_err(|e| vortex_err!("{e}"))?,
+    };
+    let file = IcebergDataFile::new(
+        manifest().with_deletes(IcebergDeletes::PuffinDv(location)),
+        dtype.clone(),
+        format,
+    );
+
+    for min_id in [0, 600, 999] {
+        let mut store = Store::new();
+        let data = store.put(data_spec(&bytes), bytes.clone());
+        let dv_obj = store.put(dv_spec.clone(), Bytes::from(puffin.clone()));
+        let req = request(&dtype, min_id);
+        let planned = store.plan(&file, data, &req)?;
+        let got = store.scan_ids(planned.plan, Arc::clone(&req.blueprint))?;
+        let expected: Vec<i64> = (min_id..ROWS).filter(|id| id % 7 != 0).collect();
+        assert_eq!(got, expected, "min_id = {min_id}");
+        // The vector is parsed once per data file, so only the first query reads it.
+        assert_eq!(
+            store.gets(dv_obj),
+            usize::from(min_id == 0),
+            "min_id = {min_id}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn positional_deletes_match_brute_force() -> VortexResult<()> {
+    let format = parquet();
+    let bytes = data_file()?;
+    let dtype = table_dtype(&format, &bytes)?;
+    let deleted = vec![0_u64, 1, 249, 250, 500, 777, 999];
+    let source = PosDeleteSource::lazy_sorted(deleted.clone(), Arc::new(AtomicUsize::new(0)));
+    let file = IcebergDataFile::new(
+        manifest().with_deletes(IcebergDeletes::Positional(Arc::new(source))),
+        dtype.clone(),
+        format,
+    );
+
+    let mut store = Store::new();
+    let data = store.put(data_spec(&bytes), bytes);
+    let req = request(&dtype, 300);
+    let planned = store.plan(&file, data, &req)?;
+    let got = store.scan_ids(planned.plan, Arc::clone(&req.blueprint))?;
+    let expected: Vec<i64> = (300..ROWS)
+        .filter(|&id| !deleted.contains(&(id as u64)))
+        .collect();
+    assert_eq!(got, expected);
+    Ok(())
+}
+
+#[test]
+fn summarize_answers_from_the_manifest_and_only_bounds_under_deletes() -> VortexResult<()> {
+    let format = parquet();
+    let bytes = data_file()?;
+    let dtype = table_dtype(&format, &bytes)?;
+    let ask = |file: &IcebergDataFile, func| -> VortexResult<Option<Scalar>> {
+        Ok(file.summarize(&AggRequest::top_field(&dtype, FieldId(0), func)?))
+    };
+    let min = || Min.bind(NumericalAggregateOpts::default());
+    let nulls = || NullCount.bind(AggregateEmptyOptions);
+    let lower = || ValueBound.bind(ValueBoundOptions { upper: false });
+    let upper = || ValueBound.bind(ValueBoundOptions { upper: true });
+
+    let plain = IcebergDataFile::new(manifest(), dtype.clone(), Arc::clone(&format));
+    let rows = Scalar::primitive(ROWS as u64, Nullability::NonNullable);
+    assert_eq!(plain.summarize(&AggRequest::row_count()), Some(rows));
+    assert_eq!(
+        ask(&plain, min())?,
+        Some(Scalar::from(0_i64).into_nullable())
+    );
+    assert_eq!(
+        ask(&plain, nulls())?,
+        Some(Scalar::primitive(0_u64, Nullability::NonNullable))
+    );
+    assert_eq!(
+        ask(&plain, upper())?,
+        Some(Scalar::from(ROWS - 1).into_nullable())
+    );
+
+    let source = PosDeleteSource::preloaded(scandal::plan::RowSet::from_indices(vec![0]));
+    let deleted = IcebergDataFile::new(
+        manifest().with_deletes(IcebergDeletes::Positional(Arc::new(source))),
+        dtype.clone(),
+        format,
+    );
+    assert_eq!(deleted.summarize(&AggRequest::row_count()), None);
+    assert_eq!(ask(&deleted, min())?, None);
+    assert_eq!(ask(&deleted, nulls())?, None);
+    assert_eq!(
+        ask(&deleted, lower())?,
+        Some(Scalar::from(0_i64).into_nullable())
+    );
+    Ok(())
+}

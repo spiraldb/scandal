@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 scandal = { workspace = true }
 roaring.workspace = true
+rustc-hash.workspace = true
 futures.workspace = true
 tokio.workspace = true
 vortex-array.workspace = true
@@ -17,6 +18,11 @@ vortex-error.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 vortex-session.workspace = true
+scandal-parquet = { workspace = true }
+parquet = { workspace = true }
+arrow-array.workspace = true
+arrow-schema.workspace = true
+bytes.workspace = true
 
 [lints]
 workspace = true

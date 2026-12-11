@@ -3520,9 +3520,15 @@ dependencies = [
 name = "scandal-iceberg"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "bytes",
  "futures",
+ "parquet",
  "roaring",
+ "rustc-hash",
  "scandal",
+ "scandal-parquet",
  "tokio",
  "vortex-array",
  "vortex-buffer",
