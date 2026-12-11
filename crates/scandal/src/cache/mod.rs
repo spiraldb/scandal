@@ -109,6 +109,15 @@ impl CacheKey {
         out
     }
 
+    /// Parses the 33-byte form written by [`Self::as_bytes`], or `None` for an unknown namespace.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8; 33]) -> Option<Self> {
+        let namespace = CacheNamespace::from_u8(bytes[0])?;
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&bytes[1..]);
+        Some(Self { namespace, digest })
+    }
+
     /// Formats this key as a 66-character lowercase hex string (`2` chars namespace + `64` chars digest).
     #[must_use]
     pub fn to_hex_string(&self) -> String {
