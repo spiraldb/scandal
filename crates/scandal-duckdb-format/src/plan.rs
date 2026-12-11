@@ -53,8 +53,8 @@ impl DuckDbDeleteSource {
 }
 
 impl DeleteSource for DuckDbDeleteSource {
-    fn initial_mask(&self) -> Option<&RowSet> {
-        Some(&self.deleted_rows)
+    fn preloaded(&self) -> scandal::plan::PreloadedDeletes<'_> {
+        scandal::plan::PreloadedDeletes::Excluded(&self.deleted_rows)
     }
 
     fn fetch_deleted(

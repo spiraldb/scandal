@@ -84,17 +84,10 @@ enum SelectionDeleteSource {
 }
 
 impl DeleteSource for SelectionDeleteSource {
-    fn initial_mask(&self) -> Option<&RowSet> {
+    fn preloaded(&self) -> scandal::plan::PreloadedDeletes<'_> {
         match self {
-            Self::Deleted(deleted) => Some(deleted),
-            Self::Keep(_) => None,
-        }
-    }
-
-    fn initial_keep(&self) -> Option<&RowSet> {
-        match self {
-            Self::Keep(keep) => Some(keep),
-            Self::Deleted(_) => None,
+            Self::Deleted(deleted) => scandal::plan::PreloadedDeletes::Excluded(deleted),
+            Self::Keep(keep) => scandal::plan::PreloadedDeletes::Included(keep),
         }
     }
 

@@ -2111,28 +2111,9 @@ pub enum PreloadedDeletes<'a> {
 }
 
 pub trait DeleteSource: Send + Sync + fmt::Debug + 'static {
-    /// Pre-loaded deleted-row mask if already in memory (0 I/O), else lazy post-pruning fetch.
-    fn initial_mask(&self) -> Option<&RowSet> {
-        None
-    }
-    /// Pre-loaded surviving-row keep set (e.g. sparse `Selection::IncludeByIndex`), avoiding an
-    /// $O(N)$ negated delete bitmap across multi-million-row files.
-    fn initial_keep(&self) -> Option<&RowSet> {
-        None
-    }
     /// Unified 0-I/O preloaded delete view (`Included`, `Excluded`, or `Lazy`).
-    ///
-    /// Defaults to delegating to [`Self::initial_keep`] first and then [`Self::initial_mask`] so
-    /// existing [`DeleteSource`] implementations automatically work across `Scan`, `Splitter`,
-    /// `WindowedPlan`, `Probe`, `SortedProbe`, and `Merge`.
     fn preloaded(&self) -> PreloadedDeletes<'_> {
-        if let Some(keep) = self.initial_keep() {
-            PreloadedDeletes::Included(keep)
-        } else if let Some(mask) = self.initial_mask() {
-            PreloadedDeletes::Excluded(mask)
-        } else {
-            PreloadedDeletes::Lazy
-        }
+        PreloadedDeletes::Lazy
     }
     fn fetch_deleted<'a>(
         &'a self,

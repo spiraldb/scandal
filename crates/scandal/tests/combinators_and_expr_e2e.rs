@@ -323,8 +323,8 @@ impl EvidenceSource for MultiZoneStatsSource {
 struct StaticDeleteMask(RowSet);
 
 impl DeleteSource for StaticDeleteMask {
-    fn initial_mask(&self) -> Option<&RowSet> {
-        Some(&self.0)
+    fn preloaded(&self) -> scandal::plan::PreloadedDeletes<'_> {
+        scandal::plan::PreloadedDeletes::Excluded(&self.0)
     }
 
     fn fetch_deleted(

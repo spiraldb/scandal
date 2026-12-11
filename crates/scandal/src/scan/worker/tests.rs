@@ -3932,8 +3932,8 @@ impl LeafNode for RawArrayLeaf {
 struct StaticDeleteSource(RowSet);
 
 impl DeleteSource for StaticDeleteSource {
-    fn initial_mask(&self) -> Option<&RowSet> {
-        Some(&self.0)
+    fn preloaded(&self) -> crate::PreloadedDeletes<'_> {
+        crate::PreloadedDeletes::Excluded(&self.0)
     }
 
     fn fetch_deleted(
