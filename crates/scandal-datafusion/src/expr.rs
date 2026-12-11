@@ -46,15 +46,22 @@ impl DynamicValue {
             return Self::from_scalar(&ext.to_storage_scalar());
         }
         if let Some(p) = s.as_primitive_opt() {
-            if let Some(v) = p.as_::<i64>() {
-                return Some(Self::I64(v));
-            }
-            if let Some(v) = p.as_::<u64>() {
-                return Some(Self::U64(v));
-            }
-            if let Some(v) = p.as_::<f64>() {
-                return (!v.is_nan()).then_some(Self::F64(v));
-            }
+            // Match the stored value exactly, one variant per type so a column's values always
+            // compare: casting a float to `i64` would truncate it, and an out-of-range cast panics.
+            use vortex_array::scalar::PValue;
+            return match p.pvalue()? {
+                PValue::U8(v) => Some(Self::U64(u64::from(v))),
+                PValue::U16(v) => Some(Self::U64(u64::from(v))),
+                PValue::U32(v) => Some(Self::U64(u64::from(v))),
+                PValue::U64(v) => Some(Self::U64(v)),
+                PValue::I8(v) => Some(Self::I64(i64::from(v))),
+                PValue::I16(v) => Some(Self::I64(i64::from(v))),
+                PValue::I32(v) => Some(Self::I64(i64::from(v))),
+                PValue::I64(v) => Some(Self::I64(v)),
+                PValue::F16(v) => Self::float(f64::from(v)),
+                PValue::F32(v) => Self::float(f64::from(v)),
+                PValue::F64(v) => Self::float(v),
+            };
         }
         if let Some(d) = s.as_decimal_opt() {
             let v = match d.decimal_value()? {
@@ -76,6 +83,11 @@ impl DynamicValue {
                 .map(|v| Self::Bytes(bytes::Bytes::copy_from_slice(v.as_slice())));
         }
         None
+    }
+
+    /// A float value, `None` for `NaN`.
+    fn float(v: f64) -> Option<Self> {
+        (!v.is_nan()).then_some(Self::F64(v))
     }
 
     pub(crate) fn partial_cmp_value(&self, other: &Self) -> Option<std::cmp::Ordering> {
@@ -1708,5 +1720,40 @@ mod tests {
         ));
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod dynamic_value_tests {
+    use vortex_array::scalar::Scalar;
+
+    use super::DynamicValue;
+
+    /// Fractional floats keep their value (they once truncated to `I64`, so `0.2` and `0.7`
+    /// compared equal), and unsigned integers are all `U64`: beyond `i64` they once panicked, and
+    /// below it they compared as `I64`, incomparable with a large value of the same column.
+    #[test]
+    fn primitive_values_convert_exactly() {
+        assert_eq!(
+            DynamicValue::from_scalar(&Scalar::from(0.7_f64)),
+            Some(DynamicValue::F64(0.7))
+        );
+        assert_eq!(
+            DynamicValue::from_scalar(&Scalar::from(0.5_f32)),
+            Some(DynamicValue::F64(0.5))
+        );
+        assert_eq!(
+            DynamicValue::from_scalar(&Scalar::from(1e30_f64)),
+            Some(DynamicValue::F64(1e30))
+        );
+        assert_eq!(DynamicValue::from_scalar(&Scalar::from(f64::NAN)), None);
+        assert_eq!(
+            DynamicValue::from_scalar(&Scalar::from(u64::MAX)),
+            Some(DynamicValue::U64(u64::MAX))
+        );
+        assert_eq!(
+            DynamicValue::from_scalar(&Scalar::from(7_u32)),
+            Some(DynamicValue::U64(7))
+        );
     }
 }

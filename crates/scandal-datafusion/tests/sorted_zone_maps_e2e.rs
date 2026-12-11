@@ -372,3 +372,17 @@ async fn sorted_zone_maps_f64_signed_zeros_skip_intra_zone_verification() -> Vor
 async fn sorted_zone_maps_f64_misordered_signed_zeros_stay_correct() -> VortexResult<()> {
     check_f64("f64_misordered.vortex", &f64_keys([0.0, -0.0, 0.0]), false).await
 }
+
+/// Two zones of out-of-order fractional keys inside `(0, 1)`: their bounds overlap, so neither the
+/// zone order nor any zone's order is proven. Bounds once truncated to integers here, making
+/// every zone look constant at `0` and the sort look eliminable without verification.
+#[tokio::test]
+async fn sorted_zone_maps_f64_fractional_overlapping_zones_stay_correct() -> VortexResult<()> {
+    let keys: Vec<f64> = (0..ZONE_ROWS * 2)
+        .map(|i| {
+            let step = f64::from(u32::try_from((i * 7) % ZONE_ROWS).unwrap_or(0));
+            0.1 + step * 0.05
+        })
+        .collect();
+    check_f64("f64_fractional.vortex", &keys, false).await
+}
