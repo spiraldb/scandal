@@ -3348,6 +3348,7 @@ dependencies = [
  "roaring",
  "rustc-hash",
  "smallvec",
+ "tempfile",
  "tokio",
  "vortex-array",
  "vortex-arrow",

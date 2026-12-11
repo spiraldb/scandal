@@ -21,9 +21,12 @@
 //!
 //! Backends that do I/O live here in `host/`; the core only sees the [`KvCache`] trait.
 
+pub mod disk;
+pub mod entry;
 #[cfg(test)]
 mod tests;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use vortex_error::{VortexResult, vortex_bail};
@@ -41,6 +44,14 @@ pub enum TierBackend {
         /// Total bytes; a fifth is reserved for metadata, bitmaps and aggregate partials.
         capacity_bytes: usize,
     },
+    /// A directory on a local, ideally dedicated, volume ([`disk::LocalDiskKvCache`]). Entries
+    /// survive restarts; the directory is bounded to `capacity_bytes`.
+    LocalDisk {
+        /// Directory to hold the cache; created if missing.
+        path: PathBuf,
+        /// Upper bound on the bytes the tier keeps on disk.
+        capacity_bytes: u64,
+    },
     /// A backend the host built itself, such as a Redis or custom remote tier.
     Custom(Arc<dyn KvCache>),
 }
@@ -54,6 +65,10 @@ impl TierBackend {
                 }
                 Arc::new(MemoryKvCache::new(*capacity_bytes))
             }
+            Self::LocalDisk {
+                path,
+                capacity_bytes,
+            } => Arc::new(disk::LocalDiskKvCache::open(path, *capacity_bytes)?),
             Self::Custom(backend) => Arc::clone(backend),
         })
     }

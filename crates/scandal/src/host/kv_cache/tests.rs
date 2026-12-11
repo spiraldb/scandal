@@ -89,3 +89,37 @@ async fn configured_tiers_serve_scan_writes_and_lookups() -> VortexResult<()> {
     );
     Ok(())
 }
+
+/// After a restart the memory tier is empty; the disk tier still serves the entry and copies it
+/// back into memory.
+#[tokio::test]
+async fn disk_tier_refills_memory_after_a_restart() -> VortexResult<()> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = || {
+        KvCacheConfig::memory(1 << 20).with_tier(TierConfig::new(
+            "disk",
+            TierBackend::LocalDisk {
+                path: dir.path().to_path_buf(),
+                capacity_bytes: 1 << 20,
+            },
+        ))
+    };
+    let key = CacheKey::new(CacheNamespace::Metadata, [8; 32]);
+    {
+        let backend = config().build_backend()?;
+        backend
+            .put(key, ByteBuffer::from(vec![5u8; 32]), None, 0)
+            .await?;
+    }
+
+    let backend = config().build_backend()?;
+    assert!(backend.get(key).await?.is_some());
+    assert!(backend.get(key).await?.is_some());
+    let stats = backend.tier_stats();
+    assert_eq!(
+        (stats[0].misses, stats[0].promotions, stats[0].hits),
+        (1, 1, 1)
+    );
+    assert_eq!(stats[1].hits, 1);
+    Ok(())
+}
