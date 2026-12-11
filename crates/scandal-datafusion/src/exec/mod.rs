@@ -37,8 +37,8 @@ use scandal::io::{IoIntent, IoLimits, IoScheduler, ObjectSpec};
 use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan, ScanQuery};
 use scandal::scan::{OrderMode, Scan};
 use scandal::{ScanKvCache, ScanOptions};
-use scandal_parquet::ParquetPlanBuilder;
 use scandal_parquet::format::dict_pushdown_cols;
+use scandal_parquet::{ParquetBloomIndex, ParquetPlanBuilder};
 use scandal_tokio::SharedIoPump;
 use scandal_vortex::{
     DEFAULT_VORTEX_MORSEL_ROWS, VortexFileMetadata, VortexPlanBuilder, VortexScanParams,
@@ -813,6 +813,9 @@ impl ScandalExec {
         let runtime_bloom_opt = self.runtime_bloom.clone();
         let vx_bloom_idx_opt = self.config.vortex_bloom_index.clone();
         let has_runtime_bloom = runtime_bloom_opt.is_some() || vx_bloom_idx_opt.is_some();
+        let index_probes = runtime_bloom_opt
+            .as_ref()
+            .map_or_else(Default::default, |rb| rb.index_probes());
         let one_zone = one_zone_per_morsel || is_ordered_scan || has_runtime_bloom;
 
         let base_table_dtype = self
@@ -1234,8 +1237,12 @@ impl ScandalExec {
                     };
                     let is_cloud_storage = !self.storage.is_local();
                     let _ = is_cloud_storage;
+                    let mut file_request = FileScanRequest::new(Arc::clone(&blueprint));
+                    if has_runtime_bloom {
+                        file_request = file_request.with_index_probes(Arc::clone(&index_probes));
+                    }
                     let file_request = Arc::new(
-                        FileScanRequest::new(Arc::clone(&blueprint))
+                        file_request
                             .with_pruning(
                                 Arc::from(static_bp.conjuncts.as_slice()),
                                 Arc::from(open_pruning_bp.conjuncts.as_slice()),
@@ -1247,7 +1254,6 @@ impl ScandalExec {
                                 target_morsel_rows: self.config.target_morsel_rows,
                                 coarse_morsels: is_cloud_coalesced,
                                 zone_aggregation: one_zone_per_morsel,
-                                index_probe: has_runtime_bloom,
                                 dynamic_zone_cols: zone_cols.clone(),
                                 dict_cols: extra_dict_cols.to_vec(),
                                 ordered: self.ordered_sort_spec.as_ref().map(|spec| {
@@ -1388,18 +1394,19 @@ impl ScandalExec {
                                                 {
                                                     dyn_counter.fetch_add(1, Ordering::Relaxed);
                                                 }
-                                                plan
+                                                // Without cached metadata the format's own plan
+                                                // path is not taken, so attach its bloom filters
+                                                // here, reading the footer on first probe.
+                                                match rb_for_file.as_ref() {
+                                                    Some(rb) => Arc::new(ParquetBloomIndex::lazy(
+                                                        obj_id,
+                                                        sess.clone(),
+                                                    ))
+                                                    .attach(plan, rb.index_probes()),
+                                                    None => plan,
+                                                }
                                             };
-                                            let bloom_plan = if let Some(ref rb) = rb_for_file {
-                                                crate::rules::runtime_bloom::wrap_parquet_plan_with_sbbf_index(
-                                                    raw_plan,
-                                                    obj_id,
-                                                    cached_item.as_ref(),
-                                                    rb,
-                                                )
-                                            } else {
-                                                raw_plan
-                                            };
+                                            let bloom_plan = raw_plan;
                                             if with_row_addr {
                                                 let fid = u32::try_from(file_idx).map_err(|_| {
                                                     DataFusionError::Execution(

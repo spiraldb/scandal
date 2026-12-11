@@ -17,17 +17,17 @@ use parquet::schema::types::ColumnDescriptor;
 use rustc_hash::FxHashMap;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::{DecimalValue, PValue, Scalar};
-use vortex_array::scalar_fn::builtin::boolean::Boolean;
-use vortex_array::scalar_fn::builtin::compare::Compare;
-use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::VortexResult;
-use vortex_functions::list_contains::{InList, ListContains, PreparedSet};
 
-use scandal::compile::CompiledConjunct;
+use scandal::compile::{CompiledConjunct, MembershipClause};
 use scandal::io::{ObjectId, Priority};
-use scandal::plan::{BooleanOperator, CompareOperator, FieldId, FieldMaskOps, FloatOrder, IoCx};
+use scandal::plan::{FloatOrder, IoCx};
 
-use super::metadata::{ParquetRangeSlicer, ParquetSchemaMap, pq_err};
+use crate::metadata::{ParquetRangeSlicer, ParquetSchemaMap, pq_err};
+
+mod evidence;
+
+pub use evidence::ParquetBloomIndex;
 
 type SbbfCacheMap = FxHashMap<(usize, usize), Option<Arc<Sbbf>>>;
 
@@ -49,6 +49,12 @@ impl ParquetBloomStore {
             metadata,
             cache: RwLock::new(FxHashMap::default()),
         }
+    }
+
+    /// The footer whose bloom filters this store reads.
+    #[must_use]
+    pub fn metadata(&self) -> &Arc<ParquetMetaData> {
+        &self.metadata
     }
 
     /// Tier-2 pruning waterfall (`#151`): probes SBBF Bloom filters on `candidate_rgs` **before**
@@ -140,8 +146,7 @@ impl ParquetBloomStore {
         schema_map: &ParquetSchemaMap,
         io: &mut IoCx<'_>,
     ) -> VortexResult<bool> {
-        let mut candidates = Vec::new();
-        Self::extract_conjunctive_eq_sets(pred, &mut candidates);
+        let candidates = MembershipClause::extract_all(pred);
         if candidates.is_empty() {
             return Ok(false);
         }
@@ -149,7 +154,7 @@ impl ParquetBloomStore {
         let parquet_schema = self.metadata.file_metadata().schema_descr();
 
         for eq_clause in candidates {
-            let Some(leaf_range) = schema_map.leaf_range(eq_clause.col) else {
+            let Some(leaf_range) = schema_map.leaf_range(eq_clause.column) else {
                 continue;
             };
             // Only single-leaf non-repeated columns map 1:1 to a single leaf Bloom filter.
@@ -414,181 +419,7 @@ impl ParquetBloomStore {
             _ => None,
         }
     }
-
-    fn extract_single_eq_leaf(expr: &BoundExpression) -> Option<EqClause> {
-        if let Some(cmp) = expr.as_opt::<Compare>()
-            && cmp.operator() == CompareOperator::Eq
-            && expr.children().len() == 2
-        {
-            let float_order = cmp.compare_mode().float_order();
-            for (col_side, lit_side) in [
-                (expr.child(0), expr.child(1)),
-                (expr.child(1), expr.child(0)),
-            ] {
-                if FieldMaskOps::pure_field_path(col_side).is_some_and(|fp| fp.parts().len() <= 1)
-                    && let Some(col) = FieldMaskOps::top_field_id(col_side)
-                    && let Some(lit) = lit_side.as_opt::<Literal>()
-                {
-                    return Some(EqClause {
-                        col,
-                        float_order,
-                        literals: vec![lit.clone()],
-                    });
-                }
-            }
-        }
-        let membership = expr
-            .as_opt::<ListContains>()
-            .filter(|_| expr.children().len() == 2)
-            .map(|mode| (*mode, expr.child(0), expr.child(1)))
-            .or_else(|| {
-                expr.as_opt::<InList>()
-                    .filter(|_| expr.children().len() == 2)
-                    .map(|mode| (*mode, expr.child(1), expr.child(0)))
-            });
-        if let Some((compare_mode, list_child, needle_child)) = membership
-            && let Some(list_lit) = list_child
-                .as_opt::<Literal>()
-                .or_else(|| list_child.as_opt::<PreparedSet>().map(|set| set.list()))
-            && let Some(list_sc) = list_lit.as_list_opt()
-            && let Some(elems) = list_sc.elements()
-            && !elems.is_empty()
-            && elems.iter().all(|s| !s.is_null())
-            && FieldMaskOps::pure_field_path(needle_child).is_some_and(|fp| fp.parts().len() <= 1)
-            && let Some(col) = FieldMaskOps::top_field_id(needle_child)
-        {
-            return Some(EqClause {
-                col,
-                float_order: compare_mode.float_order(),
-                literals: elems,
-            });
-        }
-        None
-    }
-
-    fn extract_conjunctive_eq_sets(pred: &BoundExpression, out: &mut Vec<EqClause>) {
-        if let Some(clause) = Self::extract_single_eq_leaf(pred) {
-            out.push(clause);
-            return;
-        }
-        match pred.as_opt::<Boolean>() {
-            Some(BooleanOperator::And) if pred.children().len() == 2 => {
-                Self::extract_conjunctive_eq_sets(pred.child(0), out);
-                Self::extract_conjunctive_eq_sets(pred.child(1), out);
-            }
-            Some(BooleanOperator::Or) if pred.children().len() == 2 => {
-                if let Some(clause) = Self::extract_same_col_or_eq(pred.child(0), pred.child(1)) {
-                    out.push(clause);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn extract_same_col_or_eq(lhs: &BoundExpression, rhs: &BoundExpression) -> Option<EqClause> {
-        let mut lits = Vec::new();
-        let mut target: Option<(FieldId, FloatOrder)> = None;
-        Self::collect_or_leaves(lhs, &mut target, &mut lits)?;
-        Self::collect_or_leaves(rhs, &mut target, &mut lits)?;
-        let (col, float_order) = target?;
-        Some(EqClause {
-            col,
-            float_order,
-            literals: lits,
-        })
-    }
-
-    fn collect_or_leaves(
-        expr: &BoundExpression,
-        target: &mut Option<(FieldId, FloatOrder)>,
-        lits: &mut Vec<Scalar>,
-    ) -> Option<()> {
-        if let Some(clause) = Self::extract_single_eq_leaf(expr) {
-            match *target {
-                None => *target = Some((clause.col, clause.float_order)),
-                Some((c, fo)) if c == clause.col && fo == clause.float_order => {}
-                Some(_) => return None,
-            }
-            lits.extend(clause.literals);
-            return Some(());
-        }
-        if expr.as_opt::<Boolean>() == Some(&BooleanOperator::Or) && expr.children().len() == 2 {
-            Self::collect_or_leaves(expr.child(0), target, lits)?;
-            return Self::collect_or_leaves(expr.child(1), target, lits);
-        }
-        None
-    }
-}
-
-#[derive(Clone, Debug)]
-struct EqClause {
-    col: FieldId,
-    float_order: FloatOrder,
-    literals: Vec<Scalar>,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use parquet::schema::types::{ColumnPath, Type as SchemaType};
-    use scandal::plan::{ScalarCompareMode, ScalarFnExprExt, col, lit};
-    use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
-    use vortex_error::vortex_err;
-
-    #[test]
-    fn list_contains_signed_zero_respects_compare_mode_float_order() -> VortexResult<()> {
-        let mut sbbf = Sbbf::new_with_ndv_fpp(16, 0.01).map_err(pq_err)?;
-        sbbf.insert(&(-0.0_f64));
-
-        let prim_ty = SchemaType::primitive_type_builder("x", PhysicalType::DOUBLE)
-            .build()
-            .map_err(pq_err)?;
-        let col_descr = ColumnDescriptor::new(Arc::new(prim_ty), 0, 0, ColumnPath::from("x"));
-
-        let st_dt = DType::Struct(
-            StructFields::new(
-                FieldNames::from(["x"]),
-                vec![DType::Primitive(PType::F64, Nullability::NonNullable)],
-            ),
-            Nullability::NonNullable,
-        );
-        let list_sc = Scalar::list(
-            Arc::new(DType::Primitive(PType::F64, Nullability::NonNullable)),
-            vec![Scalar::from(0.0_f64)],
-            Nullability::NonNullable,
-        );
-
-        for (fo, expect_hit) in [
-            (FloatOrder::Ieee754, true),
-            (FloatOrder::ZerosEqual, true),
-            (FloatOrder::Canonical, true),
-            (FloatOrder::TotalOrder, false),
-        ] {
-            let mode = ScalarCompareMode::new(fo);
-            let lc_expr = ListContains
-                .new_expr(mode, [lit(list_sc.clone()), col("x")])
-                .bind(&st_dt)?;
-            let il_expr = InList
-                .new_expr(mode, [col("x"), lit(list_sc.clone())])
-                .bind(&st_dt)?;
-
-            for expr in [&lc_expr, &il_expr] {
-                let clause = ParquetBloomStore::extract_single_eq_leaf(expr)
-                    .ok_or_else(|| vortex_err!("missing membership clause"))?;
-                assert_eq!(clause.float_order, fo);
-                let res = ParquetBloomStore::probe_scalar(
-                    &sbbf,
-                    &col_descr,
-                    &clause.literals[0],
-                    clause.float_order,
-                );
-                assert_eq!(
-                    res,
-                    Some(expect_hit),
-                    "FloatOrder {fo:?} mismatch on -0.0 vs +0.0"
-                );
-            }
-        }
-        Ok(())
-    }
-}
+mod tests;

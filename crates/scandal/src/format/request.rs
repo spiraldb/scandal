@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use super::IndexProbeCounters;
 use crate::compile::{Blueprint, CompiledConjunct};
 use crate::plan::{FieldId, ScanQuery};
 
@@ -26,6 +27,10 @@ pub struct FileScanRequest {
     /// The blueprint as a [`ScanQuery`] resolved against the table's type, when the engine has
     /// one; a format resolves it against the file's type otherwise.
     pub scan_query: Option<Arc<ScanQuery>>,
+    /// When set, the engine probes each zone with run-time membership predicates (join keys,
+    /// `IN`-lists): the format keeps per-zone evidence addressable, attaches its own membership
+    /// indexes (Parquet bloom filters, say) to it, and counts their probes here.
+    pub index_probes: Option<Arc<IndexProbeCounters>>,
     /// How the engine will consume the plan.
     pub hints: ScanHints,
 }
@@ -41,6 +46,7 @@ impl FileScanRequest {
             open_conjuncts: conjuncts,
             has_open_dynamic_conjuncts: false,
             scan_query: None,
+            index_probes: None,
             hints: ScanHints::default(),
         }
     }
@@ -68,6 +74,13 @@ impl FileScanRequest {
         self
     }
 
+    /// Asks the format to attach its membership indexes, counting their probes in `counters`.
+    #[must_use]
+    pub fn with_index_probes(mut self, counters: Arc<IndexProbeCounters>) -> Self {
+        self.index_probes = Some(counters);
+        self
+    }
+
     /// Replaces the request's hints.
     #[must_use]
     pub fn with_hints(mut self, hints: ScanHints) -> Self {
@@ -90,9 +103,6 @@ pub struct ScanHints {
     /// The engine answers aggregates zone by zone from per-zone statistics where it can, so a
     /// format may keep zones whole in their own morsels.
     pub zone_aggregation: bool,
-    /// The engine probes each zone with a run-time membership index (such as a join's bloom
-    /// filter), so per-zone evidence must stay addressable.
-    pub index_probe: bool,
     /// Columns whose dynamic filters (join keys, top-k thresholds) tighten during the scan; the
     /// plan must keep per-zone evidence for them even when the open-time conjuncts need none.
     pub dynamic_zone_cols: Vec<FieldId>,

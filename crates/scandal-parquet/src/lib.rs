@@ -15,7 +15,7 @@ pub mod stats;
 #[cfg(test)]
 mod tests;
 
-pub use bloom::ParquetBloomStore;
+pub use bloom::{ParquetBloomIndex, ParquetBloomStore};
 pub use builder::{ParquetIoPump, ParquetPlanBuilder, ParquetSession};
 pub use chunk::{
     ParquetColumnChunk, ParquetDictCodesLeaf, ParquetDictValuesLeaf, ParquetRowGroupFieldTable,

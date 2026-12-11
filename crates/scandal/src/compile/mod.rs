@@ -4,12 +4,14 @@ pub mod blueprint;
 pub mod dict_pushdown;
 pub mod evidence;
 pub mod mask;
+pub mod membership;
 pub mod stats_expr;
 
 pub use blueprint::{Blueprint, CompiledUnnest, EqSet};
 pub use dict_pushdown::{DictPushdownCompiler, DictPushdownEligibility, IneligibleReason};
 pub use evidence::EvidenceEvaluator;
 pub use mask::{QueryMasks, UnnestMaskSplit, apply_bound_rebound, rebind_bound_expr};
+pub use membership::MembershipClause;
 pub use stats_expr::{CompiledConjunct, ZoneStats};
 
 #[cfg(test)]

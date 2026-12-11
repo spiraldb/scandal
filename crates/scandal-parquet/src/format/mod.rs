@@ -22,8 +22,8 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::{
-    ParquetBloomStore, ParquetMetadataLoader, ParquetPlanBuilder, ParquetSchemaMap,
-    ParquetStatsExtractor,
+    ParquetBloomIndex, ParquetBloomStore, ParquetMetadataLoader, ParquetPlanBuilder,
+    ParquetSchemaMap, ParquetStatsExtractor,
 };
 
 /// Rows per page-index zone assumed when a planning prunes pages rather than whole row groups.
@@ -136,7 +136,8 @@ impl ParquetFileMetadata {
     ) -> ParquetPlanBuilder {
         let hints = &request.hints;
         let blueprint = &request.blueprint;
-        let one_zone = hints.zone_aggregation || hints.ordered.is_some() || hints.index_probe;
+        let one_zone =
+            hints.zone_aggregation || hints.ordered.is_some() || request.index_probes.is_some();
         let skip_runtime_zones = hints.dynamic_zone_cols.is_empty()
             && hints.zone_order.is_none()
             && !one_zone
@@ -246,7 +247,8 @@ impl ParquetFileMetadata {
             .sum();
         let builder = builder.with_surviving_row_groups(surviving_rgs);
         let hints = &request.hints;
-        let fold_zones = hints.zone_aggregation && hints.ordered.is_none() && !hints.index_probe;
+        let fold_zones =
+            hints.zone_aggregation && hints.ordered.is_none() && request.index_probes.is_none();
         let plan = if fold_zones {
             if metadata.num_row_groups() > 1 {
                 // Without page indexes, each row group is one zone the aggregate folds whole.
@@ -327,15 +329,46 @@ impl FileMetadata for ParquetFileMetadata {
     ) -> BoxFuture<'a, VortexResult<FilePlan>> {
         async move {
             let builder = self.builder(object, request, io);
-            if request.hints.row_address {
+            let mut file_plan = if request.hints.row_address {
                 // Row addresses span the whole file, so nothing is pruned at open time.
                 let plan = builder
                     .build_with_schema_map(Arc::clone(&self.metadata), self.schema_map.clone())?;
-                return Ok(FilePlan::new(plan));
+                FilePlan::new(plan)
+            } else {
+                self.plan_pruned(builder, object, request, io).await?
+            };
+            if let Some(counters) = &request.index_probes {
+                file_plan.plan =
+                    Arc::new(self.bloom_index(object)).attach(file_plan.plan, Arc::clone(counters));
             }
-            self.plan_pruned(builder, object, request, io).await
+            Ok(file_plan)
         }
         .boxed()
+    }
+
+    fn has_membership_index(&self, column: FieldId) -> bool {
+        let Some(leaves) = self.schema_map.leaf_range(column) else {
+            return false;
+        };
+        leaves.len() == 1
+            && self
+                .metadata
+                .row_groups()
+                .iter()
+                .any(|rg| rg.column(leaves.start).bloom_filter_offset().is_some())
+    }
+}
+
+impl ParquetFileMetadata {
+    /// The file's bloom filters, loaded on first probe.
+    #[must_use]
+    pub fn bloom_index(&self, object: ObjectId) -> ParquetBloomIndex {
+        ParquetBloomIndex::loaded(
+            object,
+            self.session.clone(),
+            Arc::clone(&self.metadata),
+            self.schema_map.clone(),
+        )
     }
 }
 

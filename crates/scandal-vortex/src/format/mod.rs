@@ -215,7 +215,7 @@ impl<'a> VortexScanParams<'a> {
     pub fn for_request(request: &'a FileScanRequest, dtype: &DType) -> Self {
         let hints = &request.hints;
         let one_zone_per_morsel =
-            hints.zone_order.is_some() || hints.ordered.is_some() || hints.index_probe;
+            hints.zone_order.is_some() || hints.ordered.is_some() || request.index_probes.is_some();
         let (static_conjuncts, open_conjuncts): (&[CompiledConjunct], &[CompiledConjunct]) =
             if hints.row_address {
                 (&[], &[])
