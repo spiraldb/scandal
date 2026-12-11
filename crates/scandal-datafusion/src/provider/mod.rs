@@ -1135,7 +1135,11 @@ impl ScandalTableProvider {
                         match format {
                             ScandalFormat::Parquet if cache_meta => {
                                 let file = drive_with_pump(
-                                    ParquetFileMetadata::open(obj_id, sess.clone(), &mut io_cx),
+                                    ParquetFileMetadata::open_with_page_indexes(
+                                        obj_id,
+                                        sess.clone(),
+                                        &mut io_cx,
+                                    ),
                                     &pmp,
                                 )
                                 .await

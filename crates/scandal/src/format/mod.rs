@@ -45,12 +45,35 @@ pub trait FileFormat: Send + Sync + fmt::Debug + 'static {
     /// File extension without the dot, such as `"parquet"`.
     fn extension(&self) -> &'static str;
 
-    /// Reads the metadata of the file registered as `object` on `io`'s scheduler.
+    /// Reads the metadata of the file registered as `object` on `io`'s scheduler: what
+    /// [`FileMetadata::plan`] needs to start, leaving the rest for `plan` to read.
     fn open<'a>(
         &'a self,
         object: ObjectId,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn FileMetadata>>>;
+
+    /// Like [`Self::open`], also reading up front whatever `options` says the host will ask of
+    /// the file.
+    fn open_with<'a>(
+        &'a self,
+        object: ObjectId,
+        options: FileOpenOptions,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn FileMetadata>>> {
+        let _ = options;
+        self.open(object, io)
+    }
+}
+
+/// What a host will ask of a file it opens, so the format can read the metadata that answers it
+/// while it reads the footer.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileOpenOptions {
+    /// The host asks [`FileMetadata::zone_aggregates`] at [`ZoneGrain::Finest`] and wants the
+    /// finest zones the file keeps (Parquet pages, say), not whatever the footer alone answers.
+    /// A file opened this way also plans without reading more metadata.
+    pub finest_zones: bool,
 }
 
 /// An opened file's metadata, cached across queries.

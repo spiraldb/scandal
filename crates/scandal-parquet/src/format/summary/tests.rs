@@ -24,6 +24,7 @@ use crate::metadata::pq_err;
 use crate::{ParquetSchemaMap, ParquetSession};
 
 use super::ParquetFileMetadata;
+use crate::format::PageIndexes;
 
 /// Three row groups of two rows:
 /// - `a` (non-null i64): `[5, 1] [9, 3] [7, 2]`
@@ -76,6 +77,7 @@ fn three_row_group_file() -> VortexResult<ParquetFileMetadata> {
         file_len: u64::try_from(bytes.len()).unwrap_or(0),
         row_count: 6,
         session,
+        page_indexes: PageIndexes::Resident,
         zone_answers: Arc::default(),
     })
 }

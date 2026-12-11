@@ -9,6 +9,7 @@ mod builder;
 pub mod chunk;
 pub mod format;
 pub mod metadata;
+mod page_index;
 pub mod pages;
 pub mod shredded_pack;
 pub mod stats;
@@ -25,6 +26,7 @@ pub use format::{ParquetFileMetadata, ParquetFormat};
 pub use metadata::{
     ParquetLazyFileNode, ParquetMetadataLoader, ParquetRangeSlicer, ParquetSchemaMap,
 };
+pub use page_index::{PageIndexLeaves, PageIndexScan};
 pub use pages::ParquetPageDecoder;
 pub use shredded_pack::{DremelCacheStats, ShreddedPack, ShreddedSubFieldLeaf};
 pub use stats::{ParquetStatsExtractor, ParquetZoneSource};

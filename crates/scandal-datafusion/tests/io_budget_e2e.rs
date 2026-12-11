@@ -417,8 +417,11 @@ fn expected(fmt: ScandalFormat, lazy: bool) -> Reads {
     // Cached: registration reads the footer tail and the page indexes or zone maps once; each
     // query then reads only the surviving row group's / zone's column chunks.
     // Lazy: nothing at registration; each query reads the footer again, then its data.
+    // Cached Parquet reads its page indexes out of the footer tail it already fetched (they sit
+    // just before the footer), so registration is one GET of the 64 KiB tail; it used to fetch
+    // them again (2 GETs, 69,956 bytes).
     let (register, query) = match (fmt, lazy) {
-        (ScandalFormat::Parquet, false) => (io(1, 2, 69_956), io(0, 1, 81_225)),
+        (ScandalFormat::Parquet, false) => (io(1, 1, 65_536), io(0, 1, 81_225)),
         (ScandalFormat::Parquet, true) => (io(0, 0, 0), io(0, 2, 146_761)),
         (ScandalFormat::Vortex, false) => (io(1, 2, 263_996), io(0, 2, 131_304)),
         (ScandalFormat::Vortex, true) => (io(0, 0, 0), io(0, 6, 394_828)),

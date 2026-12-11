@@ -36,6 +36,7 @@ use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan};
 
 use super::ParquetPlanBuilder;
 use super::bloom::ParquetBloomStore;
+use super::page_index::{PageIndexLeaves, PageIndexScan};
 use super::stats::ParquetStatsExtractor;
 
 /// Maximum chunk size for a single `ByteRead::Range` (`u32` length).
@@ -708,7 +709,7 @@ impl ParquetMetadataLoader {
         Ok(meta)
     }
 
-    async fn load_footer_with_tail(
+    pub(crate) async fn load_footer_with_tail(
         &self,
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, Option<(Range<u64>, Bytes)>)> {
@@ -785,7 +786,7 @@ impl ParquetMetadataLoader {
         .await
     }
 
-    async fn load_page_indexes_with_tail(
+    pub(crate) async fn load_page_indexes_with_tail(
         &self,
         metadata: Arc<ParquetMetaData>,
         surviving_row_groups: &[usize],
@@ -1003,67 +1004,26 @@ impl ParquetMetadataLoader {
         let surviving_rgs = bloom_store
             .prune_row_groups(&tier1_rgs, conjuncts, &schema_map, io)
             .await?;
-        if surviving_rgs.is_empty()
-            || (!load_offset_index && conjuncts.is_empty() && extra_indexed_cols.is_empty())
-        {
+        let Some(leaves) = PageIndexLeaves::for_scan(
+            &base_meta,
+            &schema_map,
+            PageIndexScan {
+                cols,
+                conjuncts,
+                extra_indexed_cols,
+                load_offset_index,
+                surviving_row_groups: surviving_rgs.len(),
+            },
+        ) else {
             return Ok((base_meta, schema_map, surviving_rgs));
-        }
-
-        let parquet_schema = base_meta.file_metadata().schema_descr();
-        let mut filter_leaves = Vec::new();
-        for c in conjuncts {
-            filter_leaves.extend(schema_map.expand_leaf_columns(&c.filter_cols, parquet_schema));
-        }
-        if !extra_indexed_cols.is_empty() {
-            let extra_mask = ColMask::from_indices(extra_indexed_cols.to_vec());
-            filter_leaves.extend(schema_map.expand_leaf_columns(&extra_mask, parquet_schema));
-        }
-        filter_leaves.sort_unstable();
-        filter_leaves.dedup();
-
-        let mut offset_leaves = if load_offset_index {
-            schema_map.expand_leaf_columns(cols, parquet_schema)
-        } else {
-            Vec::new()
         };
-        offset_leaves.extend_from_slice(&filter_leaves);
-        offset_leaves.sort_unstable();
-        offset_leaves.dedup();
-
-        if filter_leaves.is_empty() && offset_leaves.is_empty() {
-            return Ok((base_meta, schema_map, surviving_rgs));
-        }
-
-        if conjuncts.is_empty() && extra_indexed_cols.is_empty() {
-            let col_ids;
-            let referenced_cols = match cols.indices() {
-                Some(ids) => ids,
-                None => {
-                    col_ids = (0..parquet_schema.num_columns())
-                        .map(FieldId)
-                        .collect::<Vec<_>>();
-                    &col_ids
-                }
-            };
-            if surviving_rgs.len() >= ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS.clamp(16, 64)
-                && ParquetPlanBuilder::can_skip_offset_index(
-                    &base_meta,
-                    &schema_map,
-                    referenced_cols,
-                    ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS,
-                    false,
-                )
-            {
-                return Ok((base_meta, schema_map, surviving_rgs));
-            }
-        }
 
         let enriched = self
             .load_page_indexes_with_tail(
                 Arc::clone(&base_meta),
                 &surviving_rgs,
-                &filter_leaves,
-                &offset_leaves,
+                &leaves.filter,
+                &leaves.offset,
                 cached_tail.as_ref(),
                 io,
             )
