@@ -882,7 +882,12 @@ fn eval_semantics_epoch_is_reviewed_for_the_pinned_vortex_revision() {
 #[test]
 fn only_pure_vortex_builtins_are_deterministic() {
     use super::fingerprint::is_deterministic_scalar_fn as pure;
-    for id in ["vortex.compare", "vortex.like", "vortex.cast", "vortex.list.contains"] {
+    for id in [
+        "vortex.compare",
+        "vortex.like",
+        "vortex.cast",
+        "vortex.list.contains",
+    ] {
         assert!(pure(id), "{id}");
     }
     for id in [

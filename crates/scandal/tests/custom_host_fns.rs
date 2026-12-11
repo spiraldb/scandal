@@ -1350,8 +1350,8 @@ fn host_scalar_fns_are_never_cache_key_components() -> VortexResult<()> {
     let host = CoalesceZeroEq
         .new_expr(ScalarEmptyOptions, [col("denom")])
         .bind(&struct_dtype)?;
-    let wrapped = not(CoalesceZeroEq.new_expr(ScalarEmptyOptions, [col("denom")]))
-        .bind(&struct_dtype)?;
+    let wrapped =
+        not(CoalesceZeroEq.new_expr(ScalarEmptyOptions, [col("denom")])).bind(&struct_dtype)?;
     let builtin = eq(col("denom"), lit(0_i64)).bind(&struct_dtype)?;
 
     assert!(!CanonicalFingerprint::is_cacheable_expr(&host));
