@@ -1,6 +1,6 @@
-//! A file opened footer-only plans the rows a file opened with resident page indexes does,
-//! reading the page indexes it needs from the footer tail, and its zone answers never depend
-//! on what a plan read.
+//! A file opened footer-only, or with one column's page indexes, plans the rows a file opened
+//! with every page index does, reading the page indexes it needs from the footer tail, and its
+//! zone answers never depend on what a plan read.
 
 use std::sync::Arc;
 
@@ -37,8 +37,22 @@ struct File {
 /// A plan's rows, and the reads and bytes it took to open and plan.
 type Planned = (u64, usize, u64);
 
+/// Which page indexes a test opens the file with.
+#[derive(Clone, Copy, Debug)]
+enum Open {
+    FooterOnly,
+    /// The key `k`'s only.
+    Key,
+    All,
+}
+
 impl File {
     fn write() -> VortexResult<Self> {
+        Self::write_with(true)
+    }
+
+    /// The file, with page indexes only when `page_indexes`.
+    fn write_with(page_indexes: bool) -> VortexResult<Self> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("k", DataType::Int64, false),
             Field::new("v", DataType::Int64, false),
@@ -48,7 +62,12 @@ impl File {
             .set_max_row_group_row_count(Some(usize::try_from(GROUP_ROWS).unwrap_or(1)))
             .set_data_page_row_count_limit(PAGE_ROWS)
             .set_write_batch_size(PAGE_ROWS)
-            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_statistics_enabled(if page_indexes {
+                EnabledStatistics::Page
+            } else {
+                EnabledStatistics::Chunk
+            })
+            .set_offset_index_disabled(!page_indexes)
             .build();
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
@@ -77,20 +96,26 @@ impl File {
         })
     }
 
-    fn open(&self, page_indexes: bool) -> VortexResult<(ParquetFileMetadata, usize)> {
+    fn open(&self, how: Open) -> VortexResult<(ParquetFileMetadata, usize)> {
         let scope = self.scheduler.scope();
         let mut session = self.scheduler.session(&scope);
         let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));
+        let (object, session) = (self.object, ParquetSession::new());
         let open = async {
-            if page_indexes {
-                ParquetFileMetadata::open_with_page_indexes(
-                    self.object,
-                    ParquetSession::new(),
-                    &mut io,
-                )
-                .await
-            } else {
-                ParquetFileMetadata::open(self.object, ParquetSession::new(), &mut io).await
+            match how {
+                Open::FooterOnly => ParquetFileMetadata::open(object, session, &mut io).await,
+                Open::Key => {
+                    ParquetFileMetadata::open_with_column_page_indexes(
+                        object,
+                        &[FieldId(0)],
+                        session,
+                        &mut io,
+                    )
+                    .await
+                }
+                Open::All => {
+                    ParquetFileMetadata::open_with_page_indexes(object, session, &mut io).await
+                }
             }
         };
         let (file, gets, _) = run_sans_io(&self.scheduler, &self.bytes, open)?;
@@ -158,21 +183,21 @@ fn morsels(plan: &Arc<Plan>) -> VortexResult<usize> {
     }
 }
 
-fn min_max(file: &ParquetFileMetadata) -> VortexResult<Vec<AggRequest>> {
+fn min_max(file: &ParquetFileMetadata, col: FieldId) -> VortexResult<Vec<AggRequest>> {
     [
         Min.bind(NumericalAggregateOpts::default()),
         Max.bind(NumericalAggregateOpts::default()),
     ]
     .into_iter()
-    .map(|func| AggRequest::top_field(file.dtype(), FieldId(0), func))
+    .map(|func| AggRequest::top_field(file.dtype(), col, func))
     .collect()
 }
 
 #[test]
 fn footer_only_plans_resident_rows_from_the_footer_tail() -> VortexResult<()> {
     let file = File::write()?;
-    let (resident, _) = file.open(true)?;
-    let (footer_only, open_gets) = file.open(false)?;
+    let (resident, _) = file.open(Open::All)?;
+    let (footer_only, open_gets) = file.open(Open::FooterOnly)?;
     assert_eq!(open_gets, 1, "the footer must come from one tail read");
     let rows = ROW_GROUPS * GROUP_ROWS;
     let page = i64::try_from(PAGE_ROWS).unwrap_or(1);
@@ -202,10 +227,10 @@ fn footer_only_plans_resident_rows_from_the_footer_tail() -> VortexResult<()> {
 #[test]
 fn footer_only_zone_answers_are_row_groups_before_and_after_plans() -> VortexResult<()> {
     let file = File::write()?;
-    let (footer_only, _) = file.open(false)?;
+    let (footer_only, _) = file.open(Open::FooterOnly)?;
     let ask = |grain| {
         footer_only
-            .zone_aggregates(&min_max(&footer_only)?, grain)
+            .zone_aggregates(&min_max(&footer_only, FieldId(0))?, grain)
             .ok_or_else(|| vortex_err!("no zone answers at {grain:?}"))
     };
     let before = ask(ZoneGrain::Finest)?;
@@ -217,16 +242,16 @@ fn footer_only_zone_answers_are_row_groups_before_and_after_plans() -> VortexRes
 
     file.plan(&footer_only, 0, GROUP_ROWS * 3)?;
     // A question not asked before (so not memoized) must still see only the footer.
-    let max_only = &min_max(&footer_only)?[1..];
+    let max_only = &min_max(&footer_only, FieldId(0))?[1..];
     let after = footer_only
         .zone_aggregates(max_only, ZoneGrain::Finest)
         .ok_or_else(|| vortex_err!("no zone answers after planning"))?;
     assert_eq!(after.fine, before.fine);
     assert_eq!(after.rows.as_slice(), before.rows.as_slice());
 
-    let (resident, _) = file.open(true)?;
+    let (resident, _) = file.open(Open::All)?;
     let pages = resident
-        .zone_aggregates(&min_max(&resident)?, ZoneGrain::Finest)
+        .zone_aggregates(&min_max(&resident, FieldId(0))?, ZoneGrain::Finest)
         .ok_or_else(|| vortex_err!("no resident zone answers"))?;
     assert!(pages.fine, "resident page indexes answer per page");
     Ok(())
@@ -235,8 +260,8 @@ fn footer_only_zone_answers_are_row_groups_before_and_after_plans() -> VortexRes
 #[test]
 fn footer_only_row_address_plans_split_at_pages_like_resident() -> VortexResult<()> {
     let file = File::write()?;
-    let (resident, _) = file.open(true)?;
-    let (footer_only, _) = file.open(false)?;
+    let (resident, _) = file.open(Open::All)?;
+    let (footer_only, _) = file.open(Open::FooterOnly)?;
     let (want, _) = file.plan_row_addresses(&resident)?;
     let (got, gets) = file.plan_row_addresses(&footer_only)?;
     assert!(
@@ -248,5 +273,90 @@ fn footer_only_row_address_plans_split_at_pages_like_resident() -> VortexResult<
         "a footer-only file must read the offset indexes it splits by"
     );
     assert_eq!(gets, 0, "the offset indexes must come from the footer tail");
+    Ok(())
+}
+
+#[test]
+fn key_only_open_answers_the_key_by_page_and_plans_like_resident() -> VortexResult<()> {
+    let file = File::write()?;
+    let (resident, _) = file.open(Open::All)?;
+    let (key_only, open_gets) = file.open(Open::Key)?;
+    assert_eq!(
+        open_gets, 1,
+        "the key's page indexes must come from the footer tail"
+    );
+    // Asks min and max, or max alone so an answer is not memoized, of column `col`.
+    let finest = |file: &ParquetFileMetadata, col: FieldId, max_only: bool| {
+        let requests = min_max(file, col)?;
+        let requests = if max_only {
+            &requests[1..]
+        } else {
+            &requests[..]
+        };
+        let answers = file
+            .zone_aggregates(requests, ZoneGrain::Finest)
+            .ok_or_else(|| vortex_err!("no zone answers for {col:?}"))?;
+        Ok::<_, vortex_error::VortexError>((answers.fine, answers.rows.as_slice().to_vec()))
+    };
+    let key = finest(&key_only, FieldId(0), false)?;
+    let payload = finest(&key_only, FieldId(1), false)?;
+    assert_eq!(
+        key,
+        finest(&resident, FieldId(0), false)?,
+        "the key's zones must be its pages"
+    );
+    assert!(key.0);
+    assert!(!payload.0, "an unnamed column's zones must be row groups");
+
+    let page = i64::try_from(PAGE_ROWS).unwrap_or(1);
+    for (lo, hi) in [
+        (3 * page + 1, 3 * page + 2),
+        (GROUP_ROWS - page, GROUP_ROWS + page),
+    ] {
+        let (want, _, _) = file.plan(&resident, lo, hi)?;
+        let (got, gets, _) = file.plan(&key_only, lo, hi)?;
+        assert_eq!(got, want, "k in [{lo}, {hi}] must plan the same rows");
+        assert_eq!(
+            gets, 0,
+            "the payload's offset indexes must come from the footer tail"
+        );
+    }
+    assert_eq!(
+        file.plan_row_addresses(&key_only)?.0,
+        file.plan_row_addresses(&resident)?.0,
+        "row lookups must split at the same pages"
+    );
+
+    assert_eq!(
+        finest(&key_only, FieldId(0), true)?,
+        key,
+        "plans must not change the key's zones"
+    );
+    assert_eq!(
+        finest(&key_only, FieldId(1), true)?,
+        payload,
+        "plans must not leave the payload's page indexes behind"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_file_without_page_indexes_plans_from_its_footer() -> VortexResult<()> {
+    let file = File::write_with(false)?;
+    let (resident, _) = file.open(Open::All)?;
+    let (footer_only, _) = file.open(Open::FooterOnly)?;
+    assert!(
+        resident.metadata().page_index().is_none(),
+        "the file has no page index"
+    );
+    for (lo, hi) in [
+        (GROUP_ROWS + 1, GROUP_ROWS + 2),
+        (0, ROW_GROUPS * GROUP_ROWS),
+    ] {
+        let (want, _, _) = file.plan(&resident, lo, hi)?;
+        let (got, gets, _) = file.plan(&footer_only, lo, hi)?;
+        assert_eq!(got, want, "k in [{lo}, {hi}] must plan the same rows");
+        assert_eq!(gets, 0, "nothing to read beyond the footer");
+    }
     Ok(())
 }

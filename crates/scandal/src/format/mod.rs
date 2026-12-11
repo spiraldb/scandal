@@ -71,12 +71,13 @@ pub trait FileFormat: Send + Sync + fmt::Debug + 'static {
 
 /// What a host will ask of a file it opens, so the format can read the metadata that answers it
 /// while it reads the footer.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileOpenOptions {
-    /// The host asks [`FileMetadata::zone_aggregates`] at [`ZoneGrain::Finest`] and wants the
-    /// finest zones the file keeps (Parquet pages, say), not whatever the footer alone answers.
-    /// A file opened this way also plans without reading more metadata.
-    pub finest_zones: bool,
+    /// Columns the host asks [`FileMetadata::zone_aggregates`] of at [`ZoneGrain::Finest`],
+    /// wanting the finest zones the file keeps (Parquet pages, say) rather than whatever the
+    /// footer alone answers. Only these columns' zone metadata is read up front; planning still
+    /// reads what each scan needs of the others.
+    pub finest_zones: Vec<FieldId>,
 }
 
 /// An opened file's metadata, cached across queries.

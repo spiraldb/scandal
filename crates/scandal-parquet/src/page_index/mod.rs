@@ -7,6 +7,10 @@ use scandal::plan::{ColMask, FieldId};
 
 use crate::{ParquetPlanBuilder, ParquetSchemaMap};
 
+mod read;
+
+pub(crate) use read::ChunkIndexes;
+
 /// The leaf columns whose page indexes one scan of a file's surviving row groups reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PageIndexLeaves {

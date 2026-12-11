@@ -68,7 +68,7 @@ impl ParquetFileMetadata {
     }
 
     /// The column's only leaf, if it has exactly one.
-    fn single_leaf(&self, col: FieldId) -> Option<usize> {
+    pub(super) fn single_leaf(&self, col: FieldId) -> Option<usize> {
         let leaves = self.schema_map().leaf_range(col)?;
         (leaves.len() == 1).then_some(leaves.start)
     }

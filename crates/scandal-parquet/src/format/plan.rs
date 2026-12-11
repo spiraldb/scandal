@@ -4,20 +4,16 @@
 
 use std::sync::Arc;
 
-use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataBuilder};
+use parquet::file::metadata::ParquetMetaDataBuilder;
 use rustc_hash::FxHashSet;
-use scandal::compile::CompiledConjunct;
 use scandal::format::{FilePlan, FileScanRequest};
 use scandal::io::ObjectId;
-use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx};
+use scandal::plan::{ColMask, FieldMask, FieldPath, IoCx};
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
-use super::{PageIndexes, ParquetFileMetadata, dict_pushdown_cols};
-use crate::{
-    PageIndexLeaves, PageIndexScan, ParquetBloomStore, ParquetMetadataLoader, ParquetPlanBuilder,
-    ParquetSchemaMap, ParquetStatsExtractor,
-};
+use super::{ParquetFileMetadata, dict_pushdown_cols};
+use crate::{ParquetBloomStore, ParquetPlanBuilder, ParquetStatsExtractor};
 
 /// Rows per page-index zone assumed when a planning prunes pages rather than whole row groups.
 const ROWS_PER_PRUNED_ZONE: u64 = 65_536;
@@ -44,61 +40,6 @@ impl ParquetFileMetadata {
                 Arc::new(self.bloom_index(object)).attach(file_plan.plan, Arc::clone(counters));
         }
         Ok(file_plan)
-    }
-
-    /// The footer and column mapping to plan `row_groups` with: as resident, or with the page
-    /// indexes the scan needs read for just those row groups, in one batched read that starts
-    /// from the footer tail already fetched. The read indexes are not kept, so this file's zone
-    /// answers stay what the footer alone says.
-    async fn page_indexed(
-        &self,
-        object: ObjectId,
-        request: &FileScanRequest,
-        conjuncts: &[CompiledConjunct],
-        row_groups: &[usize],
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap)> {
-        let footer = || (Arc::clone(&self.metadata), self.schema_map.clone());
-        let PageIndexes::Unread { tail } = &self.page_indexes else {
-            return Ok(footer());
-        };
-        let cols = self.open_cols(request);
-        let extra = Self::indexed_hint_cols(request);
-        let scan = PageIndexScan {
-            cols: &cols,
-            conjuncts,
-            extra_indexed_cols: &extra,
-            load_offset_index: true,
-            surviving_row_groups: row_groups.len(),
-        };
-        let Some(leaves) = PageIndexLeaves::for_scan(&self.metadata, &self.schema_map, scan) else {
-            return Ok(footer());
-        };
-        let metadata = ParquetMetadataLoader::new(object, self.file_len)
-            .load_page_indexes_with_tail(
-                Arc::clone(&self.metadata),
-                row_groups,
-                &leaves.filter,
-                &leaves.offset,
-                tail.as_ref(),
-                io,
-            )
-            .await?;
-        let mut schema_map = self.schema_map.clone();
-        schema_map.refresh_metadata(&metadata)?;
-        Ok((metadata, schema_map))
-    }
-
-    /// Columns the hints keep per-page evidence on though no conjunct filters them: those
-    /// dynamic filters tighten on, and the columns zones are ordered or reordered by.
-    fn indexed_hint_cols(request: &FileScanRequest) -> Vec<FieldId> {
-        let hints = &request.hints;
-        let mut cols = hints.dynamic_zone_cols.clone();
-        cols.extend(hints.ordered.map(|ordered| ordered.column));
-        cols.extend(hints.zone_order.map(|order| order.column));
-        cols.sort_unstable();
-        cols.dedup();
-        cols
     }
 
     fn builder(
@@ -146,7 +87,7 @@ impl ParquetFileMetadata {
     }
 
     /// The projected columns plus every column the hints need zone evidence on.
-    fn open_cols(&self, request: &FileScanRequest) -> ColMask {
+    pub(super) fn open_cols(&self, request: &FileScanRequest) -> ColMask {
         let total = &request.blueprint.masks.total_cols;
         let zone_cols = &request.hints.dynamic_zone_cols;
         if zone_cols.is_empty() {

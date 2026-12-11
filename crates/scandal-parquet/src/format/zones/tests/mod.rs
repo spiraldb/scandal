@@ -153,7 +153,7 @@ fn read_back(bytes: Bytes, n: usize, page_index: bool) -> VortexResult<Written> 
         file_len: u64::try_from(bytes.len()).unwrap_or(0),
         row_count: u64::try_from(n).unwrap_or(0),
         session,
-        page_indexes: PageIndexes::Resident,
+        page_indexes: PageIndexes::All,
         zone_answers: Arc::default(),
     };
     Ok((file, row_groups, pages))

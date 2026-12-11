@@ -1,16 +1,15 @@
 //! Parquet as a [`FileFormat`]: opens footers (and, when asked, page indexes), and plans scans
 //! from them.
 
+mod page_indexes;
 mod plan;
 mod summary;
 #[cfg(test)]
 mod tests;
 mod zones;
 
-use std::ops::Range;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
@@ -27,7 +26,8 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use crate::{ParquetBloomIndex, ParquetMetadataLoader, ParquetSchemaMap};
+use self::page_indexes::PageIndexes;
+use crate::{ParquetBloomIndex, ParquetSchemaMap};
 
 /// Apache Parquet files.
 #[derive(Clone, Debug)]
@@ -72,11 +72,13 @@ impl FileFormat for ParquetFormat {
     ) -> BoxFuture<'a, VortexResult<Arc<dyn FileMetadata>>> {
         async move {
             let session = self.session.clone();
-            let file = if options.finest_zones {
-                ParquetFileMetadata::open_with_page_indexes(object, session, io).await?
-            } else {
-                ParquetFileMetadata::open(object, session, io).await?
-            };
+            let file = ParquetFileMetadata::open_with_column_page_indexes(
+                object,
+                &options.finest_zones,
+                session,
+                io,
+            )
+            .await?;
             Ok(Arc::new(file) as Arc<dyn FileMetadata>)
         }
         .boxed()
@@ -87,8 +89,9 @@ impl FileFormat for ParquetFormat {
 ///
 /// Opened with [`Self::open`], only the footer is in memory: zone answers come from row-group
 /// statistics, and each [`FileMetadata::plan`] reads the page indexes of the row groups and
-/// columns it keeps, without keeping them here. Opened with [`Self::open_with_page_indexes`],
-/// every page index is resident: zone answers come from pages and planning reads no metadata.
+/// columns it keeps, without keeping them here. [`Self::open_with_column_page_indexes`] also
+/// keeps the named columns' page indexes, so their zone answers come from pages; and
+/// [`Self::open_with_page_indexes`] keeps every page index, so planning reads no metadata.
 #[derive(Clone, Debug)]
 pub struct ParquetFileMetadata {
     metadata: Arc<ParquetMetaData>,
@@ -101,62 +104,7 @@ pub struct ParquetFileMetadata {
     zone_answers: Arc<ZoneAnswerCache>,
 }
 
-/// Whether a file's page indexes are in memory.
-#[derive(Clone, Debug)]
-enum PageIndexes {
-    /// Loaded for every row group and leaf, at open.
-    Resident,
-    /// Read by each plan for what it keeps, starting from the bytes the footer read already
-    /// fetched in front of the footer, where writers usually put page indexes.
-    Unread { tail: Option<(Range<u64>, Bytes)> },
-}
-
 impl ParquetFileMetadata {
-    /// Reads the footer of the file registered as `object`: one read when the footer fits the
-    /// speculative tail, which also resolves an unknown length.
-    pub async fn open(
-        object: ObjectId,
-        session: VortexSession,
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<Self> {
-        let loader = ParquetMetadataLoader::resolve(object, io).await?;
-        let (metadata, tail) = loader.load_footer_with_tail(io).await?;
-        let tail = tail.and_then(|tail| Self::before_footer(tail, loader.file_len()));
-        Self::new(
-            metadata,
-            loader.file_len(),
-            session,
-            PageIndexes::Unread { tail },
-        )
-    }
-
-    /// Reads the footer and every row group's page indexes of the file registered as `object`,
-    /// so zone answers are per page and planning reads no metadata.
-    pub async fn open_with_page_indexes(
-        object: ObjectId,
-        session: VortexSession,
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<Self> {
-        let loader = ParquetMetadataLoader::resolve(object, io).await?;
-        let (mut metadata, tail) = loader.load_footer_with_tail(io).await?;
-        if metadata.num_row_groups() > 0 {
-            let row_groups: Vec<usize> = (0..metadata.num_row_groups()).collect();
-            let leaves: Vec<usize> =
-                (0..metadata.file_metadata().schema_descr().num_columns()).collect();
-            metadata = loader
-                .load_page_indexes_with_tail(
-                    metadata,
-                    &row_groups,
-                    &leaves,
-                    &leaves,
-                    tail.as_ref(),
-                    io,
-                )
-                .await?;
-        }
-        Self::new(metadata, loader.file_len(), session, PageIndexes::Resident)
-    }
-
     fn new(
         metadata: Arc<ParquetMetaData>,
         file_len: u64,
@@ -180,25 +128,6 @@ impl ParquetFileMetadata {
             page_indexes,
             zone_answers: Arc::default(),
         })
-    }
-
-    /// The part of a footer tail read that precedes the footer itself, where page indexes live;
-    /// `None` when the read held nothing else.
-    fn before_footer(
-        (range, bytes): (Range<u64>, Bytes),
-        file_len: u64,
-    ) -> Option<(Range<u64>, Bytes)> {
-        const FOOTER_TRAILER: usize = 8;
-        let len = bytes.len();
-        if range.end != file_len || len < FOOTER_TRAILER {
-            return None;
-        }
-        let footer_len = bytes
-            .get(len - FOOTER_TRAILER..len - 4)
-            .and_then(|b| <[u8; 4]>::try_from(b).ok())
-            .map(u32::from_le_bytes)?;
-        let keep = len.checked_sub(FOOTER_TRAILER + usize::try_from(footer_len).ok()?)?;
-        (keep > 0).then(|| (range.start..range.start + keep as u64, bytes.slice(..keep)))
     }
 
     /// The parsed footer, including page indexes when they are resident.

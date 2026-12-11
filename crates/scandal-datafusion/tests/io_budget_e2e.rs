@@ -440,3 +440,218 @@ fn expected(fmt: ScandalFormat, lazy: bool) -> Reads {
         second_query: query,
     }
 }
+
+/// Sorted probes, which need the `probe` feature.
+#[cfg(feature = "probe")]
+mod sorted_probe {
+    use std::ops::Range;
+    use std::sync::Arc;
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use datafusion::datasource::MemTable;
+    use datafusion::physical_plan::{collect, displayable};
+    use object_store::path::Path as ObjectPath;
+    use object_store::{ObjectStore, ObjectStoreExt};
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::metadata::ParquetMetaDataReader;
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
+    use scandal::plan::SortOrder;
+    use scandal_datafusion::{
+        ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
+    };
+    use vortex_error::{VortexResult, vortex_err};
+
+    use super::{CountingObjectStore, Io, io, make_scandal_ctx};
+
+    /// Row groups of the probed file, each of [`PROBE_PAGES`] pages of [`PROBE_PAGE_ROWS`] rows.
+    const PROBE_ROW_GROUPS: usize = 4;
+    const PROBE_PAGES: usize = 512;
+    const PROBE_PAGE_ROWS: usize = 16;
+    /// Looks up a few keys, far apart, so most pages are skipped.
+    const PROBE_SQL: &str = "SELECT k FROM t WHERE k IN (SELECT b_key FROM probe_dim)";
+
+    /// A sorted `k` beside `width - 1` payload columns, written with many small pages per row group
+    /// so each column's page indexes are large and far apart.
+    fn probe_parquet(width: usize) -> VortexResult<Bytes> {
+        let rows = (PROBE_ROW_GROUPS * PROBE_PAGES * PROBE_PAGE_ROWS) as i64;
+        let fields: Vec<Field> = (0..width)
+            .map(|c| {
+                let name = if c == 0 {
+                    "k".to_owned()
+                } else {
+                    format!("p{c}")
+                };
+                Field::new(name, DataType::Int64, false)
+            })
+            .collect();
+        let columns: Vec<arrow_array::ArrayRef> = (1..=width as i64)
+            .map(|m| {
+                Arc::new(Int64Array::from_iter_values((0..rows).map(|k| k * m)))
+                    as arrow_array::ArrayRef
+            })
+            .collect();
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+            .map_err(|e| vortex_err!("{e}"))?;
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_max_row_group_row_count(Some(PROBE_PAGES * PROBE_PAGE_ROWS))
+            .set_data_page_row_count_limit(PROBE_PAGE_ROWS)
+            .set_write_batch_size(PROBE_PAGE_ROWS)
+            .build();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props))
+            .map_err(|e| vortex_err!("{e}"))?;
+        writer.write(&batch).map_err(|e| vortex_err!("{e}"))?;
+        writer.close().map_err(|e| vortex_err!("{e}"))?;
+        Ok(Bytes::from(buf))
+    }
+
+    /// Where a Parquet file's page indexes sit: the region that holds them all, their total size,
+    /// and the size of the key's (leaf 0's) alone.
+    struct PageIndexLayout {
+        region: Range<u64>,
+        total: u64,
+        key: u64,
+    }
+
+    impl PageIndexLayout {
+        fn of(bytes: &Bytes) -> VortexResult<Self> {
+            let metadata = ParquetMetaDataReader::new()
+                .parse_and_finish(bytes)
+                .map_err(|e| vortex_err!("{e}"))?;
+            let ranges = |leaf: Option<usize>| {
+                metadata
+                    .row_groups()
+                    .iter()
+                    .flat_map(|rg| rg.columns().iter().enumerate())
+                    .filter(move |(idx, _)| leaf.is_none_or(|leaf| *idx == leaf))
+                    .flat_map(|(_, chunk)| [chunk.column_index_range(), chunk.offset_index_range()])
+                    .flatten()
+            };
+            let size = |leaf| ranges(leaf).map(|r| r.end - r.start).sum::<u64>();
+            let start = ranges(None).map(|r| r.start).min().unwrap_or(0);
+            let end = ranges(None).map(|r| r.end).max().unwrap_or(0);
+            Ok(Self {
+                region: start..end,
+                total: size(None),
+                key: size(Some(0)),
+            })
+        }
+
+        /// How much of the page-index region `reads` of a `len`-byte file fetched, besides the
+        /// speculative footer tail read every open makes.
+        fn read_of(&self, reads: &[Range<u64>], len: u64) -> u64 {
+            reads
+                .iter()
+                .filter(|r| r.end != len)
+                .map(|r| {
+                    r.end
+                        .min(self.region.end)
+                        .saturating_sub(r.start.max(self.region.start))
+                })
+                .sum()
+        }
+    }
+
+    /// What one uncached sorted probe of [`probe_parquet`]`(width)` reads in all, and of the
+    /// file's page indexes beyond the footer tail, with the file's page-index layout.
+    async fn measure_probe(width: usize) -> VortexResult<(Io, u64, PageIndexLayout)> {
+        let bytes = probe_parquet(width)?;
+        let layout = PageIndexLayout::of(&bytes)?;
+        let store = Arc::new(CountingObjectStore::new());
+        let path = ObjectPath::from("probe.parquet");
+        let len = bytes.len() as u64;
+        store
+            .put(&path, bytes.into())
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        let config = ScandalTableConfig::new()
+            .with_sort_order("k", SortOrder::ascending_sql())
+            .with_cache_metadata(false);
+        let provider = ScandalTableProvider::try_from_object_store(
+            ScandalFormat::Parquet,
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            vec![ScandalObjectEntry::with_size(path, len)],
+            config,
+        )
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+        let ctx = make_scandal_ctx(1);
+        ctx.register_table("t", Arc::new(provider))
+            .map_err(|e| vortex_err!("{e}"))?;
+        let keys = [100_i64, 20_000, 31_000];
+        let dim = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "b_key",
+                DataType::Int64,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(keys.to_vec()))],
+        )
+        .map_err(|e| vortex_err!("{e}"))?;
+        let dim =
+            MemTable::try_new(dim.schema(), vec![vec![dim]]).map_err(|e| vortex_err!("{e}"))?;
+        ctx.register_table("probe_dim", Arc::new(dim))
+            .map_err(|e| vortex_err!("{e}"))?;
+        let plan = ctx
+            .sql(PROBE_SQL)
+            .await
+            .map_err(|e| vortex_err!("{e}"))?
+            .create_physical_plan()
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        let shown = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(
+            shown.contains("SortedProbe"),
+            "expected a sorted probe:\n{shown}"
+        );
+        let before = store.snapshot();
+        let first_read = store.recorded_ranges.lock().len();
+        let rows = collect(plan, ctx.task_ctx())
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        assert_eq!(
+            rows.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            keys.len()
+        );
+        let reads: Vec<Range<u64>> = store.recorded_ranges.lock()[first_read..]
+            .iter()
+            .map(|(_, range)| range.clone())
+            .collect();
+        Ok((store.since(before), layout.read_of(&reads, len), layout))
+    }
+
+    /// An uncached sorted probe opens its file with the key's page indexes alone: widening the file
+    /// from 2 to 30 columns grows its page indexes fifteenfold, but the probe still reads only the
+    /// key's. (It reads the wider footer whole, which grows with the width regardless.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn uncached_sorted_probe_reads_only_the_key_page_indexes() -> VortexResult<()> {
+        let (narrow, narrow_index_read, narrow_layout) = measure_probe(2).await?;
+        let (wide, wide_index_read, wide_layout) = measure_probe(30).await?;
+        let report = format!(
+            "narrow: {narrow:?}, {narrow_index_read} of {} page-index bytes (key's: {}); \
+         wide: {wide:?}, {wide_index_read} of {} (key's: {})",
+            narrow_layout.total, narrow_layout.key, wide_layout.total, wide_layout.key
+        );
+        println!("{report}");
+        // Shaped so the wide file's page indexes dwarf any footer tail and the key's entries sit
+        // further apart than reads coalesce over; otherwise this would show nothing.
+        assert!(wide_layout.total > 1 << 20, "{report}");
+        assert_eq!(
+            wide_index_read, wide_layout.key,
+            "the wide probe must read the key's page indexes and no others: {report}"
+        );
+        // Opening with every page index, as the probe did before, read the region whole: narrow
+        // io(0, 4, 512_121) and wide io(0, 5, 2_189_687). Reading the key's entries one by one costs
+        // the wide file seven more GETs, all in one concurrent batch (they sit ~300 KiB apart, too
+        // sparse to coalesce), for 1.84 MB fewer bytes.
+        assert_eq!(
+            (narrow, wide),
+            (io(0, 4, 440_376), io(0, 12, 351_796)),
+            "a change here is a change in I/O: {report}"
+        );
+        Ok(())
+    }
+}

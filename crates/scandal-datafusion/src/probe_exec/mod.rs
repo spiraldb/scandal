@@ -390,11 +390,14 @@ impl ScandalSortedProbeExec {
             let file = match (cached, &file_format) {
                 (Some(file), _) => file,
                 (None, Some(format)) => {
-                    // A probe skips by the key's finest zones, so read what answers them now.
+                    // A probe skips by the key's finest zones, so read what answers them now,
+                    // for the key alone: planning reads the projection's page locations.
                     let scope = scheduler.scope();
                     let mut io_session = scheduler.session(&scope);
                     let mut io = IoCx::new(&scheduler, &mut io_session, Some(&scope));
-                    let options = FileOpenOptions { finest_zones: true };
+                    let options = FileOpenOptions {
+                        finest_zones: vec![self.probe_key_col],
+                    };
                     drive_with_pump(format.open_with(obj_id, options, &mut io), &pump)
                         .await
                         .map_err(vortex_to_df_err)?

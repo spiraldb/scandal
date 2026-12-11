@@ -77,7 +77,7 @@ fn three_row_group_file() -> VortexResult<ParquetFileMetadata> {
         file_len: u64::try_from(bytes.len()).unwrap_or(0),
         row_count: 6,
         session,
-        page_indexes: PageIndexes::Resident,
+        page_indexes: PageIndexes::All,
         zone_answers: Arc::default(),
     })
 }

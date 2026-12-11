@@ -35,10 +35,14 @@ impl ScandalSortedProbeExec {
         pump: &Arc<SharedIoPump>,
     ) -> DFResult<Vec<SortedProbe<K>>> {
         let key = self.probe_key_col;
-        // The probe reads the key and projected columns itself, so the plan carries every column
-        // and prunes nothing.
+        // The probe reads the key and projected columns itself, so the plan carries just those
+        // and prunes nothing: a file opened lazily then reads only their page locations.
+        let read_cols = match proj_cols.indices() {
+            Some(cols) => ColMask::from_indices(cols.iter().copied().chain([key]).collect()),
+            None => ColMask::all(),
+        };
         let blueprint =
-            Blueprint::compile(file.dtype(), None, ColMask::all()).map_err(vortex_to_df_err)?;
+            Blueprint::compile(file.dtype(), None, read_cols).map_err(vortex_to_df_err)?;
         let request = FileScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
             target_morsel_rows,
             ordered: Some(OrderedScanHint {

@@ -26,6 +26,7 @@ pub use format::{ParquetFileMetadata, ParquetFormat};
 pub use metadata::{
     ParquetLazyFileNode, ParquetMetadataLoader, ParquetRangeSlicer, ParquetSchemaMap,
 };
+pub(crate) use page_index::ChunkIndexes;
 pub use page_index::{PageIndexLeaves, PageIndexScan};
 pub use pages::ParquetPageDecoder;
 pub use shredded_pack::{DremelCacheStats, ShreddedPack, ShreddedSubFieldLeaf};
