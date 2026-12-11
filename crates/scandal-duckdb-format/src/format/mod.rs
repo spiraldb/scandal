@@ -91,6 +91,8 @@ pub struct DuckDbFileMetadata {
     meta_store: Arc<MetadataBlockStore>,
     lazy_row_groups: bool,
     live_rows: u64,
+    /// Rows across every `RowGroup`, deleted tuples included.
+    physical_rows: u64,
     /// Zone answers already computed, shared by clones.
     zone_answers: Arc<ZoneAnswerCache>,
 }
@@ -130,11 +132,13 @@ impl DuckDbFileMetadata {
         lazy_row_groups: bool,
     ) -> Self {
         let live_rows = table.live_row_count();
+        let physical_rows = table.row_groups.iter().map(|rg| rg.tuple_count).sum();
         Self {
             table,
             meta_store,
             lazy_row_groups,
             live_rows,
+            physical_rows,
             zone_answers: Arc::default(),
         }
     }
@@ -213,10 +217,10 @@ impl FileMetadata for DuckDbFileMetadata {
         &self.table.struct_dtype
     }
 
-    /// Rows that survive the table's committed deletes. Plans and zones address physical rows,
-    /// deleted ones included, so they may hold more.
+    /// The table's physical rows, deleted tuples included, as its plans and zones address them.
+    /// The rows that survive its committed deletes are what `summarize` answers for `count`.
     fn row_count(&self) -> u64 {
-        self.live_rows
+        self.physical_rows
     }
 
     fn summarize(&self, request: &AggRequest) -> Option<Scalar> {

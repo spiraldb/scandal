@@ -225,6 +225,12 @@ fn summarize_and_zone_aggregates_match_brute_force() -> VortexResult<()> {
                 .and_then(|s| s.as_primitive().as_::<u64>()),
             u64::try_from(rows.len()).ok()
         );
+        // Plans address every physical row, so `row_count` counts deleted tuples too.
+        assert_eq!(metadata.row_count(), ROWS.unsigned_abs());
+        assert_eq!(
+            exact,
+            u64::try_from(rows.len()).ok() == Some(metadata.row_count())
+        );
         for (c, column) in COLUMNS.iter().enumerate() {
             let values: Vec<Option<i64>> = rows.iter().map(|row| row[c]).collect();
             let requests = stat_requests(&dt, column)?;
