@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# The test-only ORC writer, `scandal_orc::writer`.
+test-support = []
+
 [dependencies]
 scandal = { workspace = true }
 bytes.workspace = true
