@@ -20,7 +20,7 @@ use crate::native_io::DuckDbIo;
 use crate::scan_v3::is_remote_path;
 
 /// A named table in `.duckdb` database files, which must all define it the same way.
-pub(crate) struct DuckDbTableFormat;
+pub struct DuckDbTableFormat;
 
 impl TableFormat for DuckDbTableFormat {
     fn extension(&self) -> &'static str {

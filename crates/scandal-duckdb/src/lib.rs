@@ -43,6 +43,14 @@ pub use crate::duckdb::DatabaseRef;
 pub use crate::duckdb::ExtractedValue;
 pub use crate::duckdb::LogicalType;
 pub use crate::duckdb::QueryResult;
+pub use crate::native_io::DuckDbIo;
+pub use crate::table_scan::BoundTable;
+pub use crate::table_scan::DuckDbTableFormat;
+pub use crate::table_scan::ParquetFormat;
+pub use crate::table_scan::TableFormat;
+pub use crate::table_scan::TableQuery;
+pub use crate::table_scan::VortexFormat;
+pub use crate::table_scan::file_spec;
 
 mod allocator;
 mod column_statistics;

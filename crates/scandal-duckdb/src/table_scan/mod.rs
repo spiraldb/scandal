@@ -8,7 +8,8 @@
 //! single `Plan::Concat` of lazy per-file nodes inside one `Scan`: binding reads only the first
 //! file's metadata, and every DuckDB thread runs one `Worker` across the whole scan, opening files
 //! on DuckDB's async pool and stealing chunks across files. A [`TableFormat`] supplies the
-//! format-specific part; [`TABLE_SCAN_FUNCTIONS`] lists the functions and their formats.
+//! format-specific part; [`TABLE_SCAN_FUNCTIONS`] lists the built-in functions, and
+//! [`DatabaseRef::register_table_scan`](crate::DatabaseRef::register_table_scan) adds custom ones.
 
 mod duckdb;
 mod format;
@@ -25,12 +26,15 @@ use ::vortex::error::vortex_err;
 use scandal::io::IoScheduler;
 use scandal::plan::Plan;
 
-use self::format::BoundTable;
+pub use self::duckdb::DuckDbTableFormat;
+pub use self::format::BoundTable;
 pub(crate) use self::format::FormatRef;
 pub(crate) use self::format::TABLE_SCAN_FUNCTIONS;
-pub(crate) use self::format::TableFormat;
-use self::format::TableQuery;
-use self::format::file_spec;
+pub use self::format::TableFormat;
+pub use self::format::TableQuery;
+pub use self::format::file_spec;
+pub use self::parquet::ParquetFormat;
+pub use self::vortex::VortexFormat;
 use crate::SESSION;
 use crate::cpp;
 use crate::duckdb::BindResultRef;

@@ -195,6 +195,15 @@ Everything in [`crates/scandal`](crates/scandal) compiles into a single concrete
 
 ## Quickstart
 
+### Registering a Format
+
+`scandal-duckdb` reads Vortex, Parquet and `.duckdb` tables out of the box. To add your own, implement
+its `TableFormat` trait and register it as a table-scan function:
+
+```rust
+db.register_table_scan("my_scan", MyTableFormat)?;
+```
+
 ### Run the Test Suite
 
 ```bash

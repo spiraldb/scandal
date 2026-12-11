@@ -310,7 +310,7 @@ impl Wake for Latch {
 
 /// Performs a V3 [`IoScheduler`]'s reads through an [`ObjectReader`] on DuckDB's threads.
 #[derive(Clone)]
-pub(crate) struct DuckDbIo(Arc<Inner>);
+pub struct DuckDbIo(Arc<Inner>);
 
 struct Inner {
     scheduler: Arc<IoScheduler>,
@@ -325,7 +325,7 @@ struct Inner {
 /// Tracks concurrent references per `ObjectId` (so duplicate paths in one multi-file scan never
 /// prematurely unregister an active sibling) and calls `scheduler.unregister(object_id)` when the
 /// final lease drops.
-pub(crate) struct RegisteredObject {
+pub struct RegisteredObject {
     io: DuckDbIo,
     object_id: ObjectId,
 }
@@ -387,13 +387,13 @@ impl DuckDbIo {
     }
 
     /// The scheduler whose reads this performs.
-    pub(crate) fn scheduler(&self) -> &Arc<IoScheduler> {
+    pub fn scheduler(&self) -> &Arc<IoScheduler> {
         &self.0.scheduler
     }
 
     /// Registers `spec` with the query's [`IoScheduler`], returning an RAII [`RegisteredObject`]
     /// that unregisters the object once all scans referencing it have dropped.
-    pub(crate) fn register_object(&self, spec: ObjectSpec) -> RegisteredObject {
+    pub fn register_object(&self, spec: ObjectSpec) -> RegisteredObject {
         if !is_local_location(&spec.identity.location) {
             self.0.has_remote_objects.store(true, Ordering::Relaxed);
         }
@@ -567,10 +567,7 @@ impl DuckDbIo {
     /// Drives a sans-IO future to completion on this thread, performing its reads inline.
     ///
     /// For metadata reads at bind time, where DuckDB offers no task to block on.
-    pub(crate) fn block_on<T>(
-        &self,
-        fut: impl Future<Output = VortexResult<T>>,
-    ) -> VortexResult<T> {
+    pub fn block_on<T>(&self, fut: impl Future<Output = VortexResult<T>>) -> VortexResult<T> {
         let mut fut = pin!(fut);
         let mut cx = Context::from_waker(Waker::noop());
         loop {
