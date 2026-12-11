@@ -8,10 +8,12 @@ use rustc_hash::FxHashMap;
 use tokio::runtime::Handle as TokioHandle;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
+use vortex_error::VortexResult;
 
 use crate::budget::{HostMemoryAccountant, S3FifoCache, SegmentBudget};
 use crate::cache::{CacheWriterGuard, ScanKvCache};
 use crate::compile::Blueprint;
+use crate::host::kv_cache::{BuiltKvCache, KvCacheConfig};
 use crate::host::{HostIoDriver, SharedIoPump};
 use crate::io::{IoLimits, IoScheduler, ReadTarget};
 use crate::plan::Plan;
@@ -39,6 +41,7 @@ pub struct ScanRuntimeBuilder {
     page_cache: Option<Arc<S3FifoCache<ReadTarget, BufferHandle>>>,
     block_cache_cfg: Option<BlockCacheConfig>,
     kv_cache: Option<Arc<ScanKvCache>>,
+    kv_built: Option<BuiltKvCache>,
     tokio_handle: Option<TokioHandle>,
 }
 
@@ -78,6 +81,7 @@ impl ScanRuntimeBuilder {
             ))),
             block_cache_cfg: None,
             kv_cache: None,
+            kv_built: None,
             tokio_handle: None,
         }
     }
@@ -219,6 +223,19 @@ impl ScanRuntimeBuilder {
         self
     }
 
+    /// Builds the KV cache from `config` and attaches it as [`Self::with_kv_cache`] does. The
+    /// runtime also sweeps the config's object-store tiers of expired entries while it lives.
+    /// A config that caches nothing leaves the runtime without a KV cache.
+    ///
+    /// # Errors
+    /// Fails if `config` is invalid, as [`KvCacheConfig::build`].
+    pub fn with_kv_cache_config(mut self, config: &KvCacheConfig) -> VortexResult<Self> {
+        let built = config.build()?;
+        self.kv_cache = built.as_ref().map(|b| Arc::clone(b.scan_cache()));
+        self.kv_built = built;
+        Ok(self)
+    }
+
     /// Supplies an explicit Tokio [`tokio::runtime::Handle`] for spawning [`ScanKvCache`]'s
     /// scoped background writer when [`Self::build`] runs outside an active Tokio context.
     #[must_use]
@@ -287,13 +304,19 @@ impl ScanRuntimeBuilder {
             .as_ref()
             .map_or(DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES, |(_, b)| *b);
         let writer_guard: Arc<Mutex<Option<CacheWriterGuard>>> = Arc::new(Mutex::new(None));
+        let rt_handle = self
+            .tokio_handle
+            .or_else(|| TokioHandle::try_current().ok());
         if let Some(kv) = &self.kv_cache
-            && let Some(rt_handle) = self
-                .tokio_handle
-                .or_else(|| TokioHandle::try_current().ok())
+            && let Some(rt_handle) = &rt_handle
         {
-            *writer_guard.lock() = Some(kv.spawn_scoped_background_writer(&rt_handle));
+            *writer_guard.lock() = Some(kv.spawn_scoped_background_writer(rt_handle));
         }
+        let kv_sweeper = self
+            .kv_built
+            .as_ref()
+            .zip(rt_handle.as_ref())
+            .and_then(|(built, rt_handle)| built.spawn_sweeper(rt_handle));
         let kv_router_pair = self
             .kv_cache
             .as_ref()
@@ -335,6 +358,8 @@ impl ScanRuntimeBuilder {
             block_size_bytes,
             kv_cache: self.kv_cache,
             kv_writer_guard: writer_guard,
+            kv_backend: self.kv_built.map(|built| Arc::clone(built.backend())),
+            _kv_sweeper: kv_sweeper,
             io_router,
             pump,
             sentinel_scan,

@@ -21,6 +21,9 @@ Rather than unbounded prefetch queues that cause OOMs on wide scans or multi-ten
 - **Hosts**: DataFusion uses a shared runtime only when the host passes one (`ScandalTableConfig::with_runtime`). `scandal-duckdb` does not use `ScanRuntime`: each query gets its own `IoScheduler` and budget, and nothing but Vortex footers (the session's multi-file footer cache, `crates/scandal-duckdb/src/table_scan/vortex.rs`) is reused across queries.
 - **Detach-on-Retain**: when a small slice is cached out of a larger 16 MiB coalesced read buffer, ScanDAL detaches it into a right-sized allocation (`Buffer::detach()`) instead of keeping the entire 16 MiB parent buffer alive.
 
+### Tiered KV Cache: Memory, Local Disk, Object Store
+Filter bitmaps, per-fragment results, partial aggregates, metadata and blocks can be kept across queries in a configurable stack of tiers (`crates/scandal/src/cache/tiered/`, `crates/scandal/src/host/kv_cache/`): process memory, a local NVMe directory that survives restarts, and a self-expiring object-store tier for a shared zonal bucket such as S3 Express One Zone. Each tier chooses the namespaces it holds, a maximum entry size and a TTL cap; hits in slower tiers are promoted into faster ones. Only deterministic expressions are cached. See [CACHING.md](CACHING.md).
+
 ### Bidirectional Range Coalescing, Waste Guard & AIMD Concurrency
 `IoScheduler` (`crates/scandal/src/io/`) batches and coalesces byte-range reads before handing them to the host storage driver:
 - **Storage-aware presets** (`CoalesceConfig`): separate gap/max-size profiles for NVMe, object storage (`1 MiB` gap / `16 MiB` max), in-memory, and point probes.
