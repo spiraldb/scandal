@@ -98,5 +98,28 @@ fn scalar_u64(scalar: &Scalar) -> Option<u64> {
     scalar.as_primitive_opt()?.as_opt::<u64>().flatten()
 }
 
+impl<K: ProbeKey> ZoneKeySpan<K> {
+    /// Whether a zone with this span may hold one of `keys`, sorted under `order`. Nulls count
+    /// only under `IS NOT DISTINCT FROM` (`order.null_eq`), and then conservatively.
+    #[must_use]
+    pub fn may_hold_any(&self, keys: &[K], order: SortOrder) -> bool {
+        match self {
+            Self::NullOnly => order.null_eq,
+            Self::Bounded {
+                min,
+                max,
+                has_nulls,
+            } => {
+                if *has_nulls && order.null_eq {
+                    return true;
+                }
+                let first = keys.partition_point(|key| key.cmp_order(min, order).is_lt());
+                keys.get(first)
+                    .is_some_and(|key| !key.cmp_order(max, order).is_gt())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -183,7 +183,6 @@ impl FileMetadata for VortexFileMetadata {
             {
                 params.target_morsel_rows = Some(zone_len);
                 params.prefer_natural_chunks = false;
-                params.exact_morsels = true;
             }
             let (plan, dynamic_zones_pruned) = self.plan_scan(object, &params, io).await?;
             Ok(FilePlan {
@@ -214,9 +213,6 @@ pub struct VortexScanParams<'a> {
     pub prefer_natural_chunks: bool,
     /// Keep each zone in its own morsel.
     pub one_zone_per_morsel: bool,
-    /// Cut every `target_morsel_rows` rows even in a small or unpruned file, so morsels line up
-    /// with zone boundaries.
-    pub exact_morsels: bool,
     /// Workers that will scan the plan concurrently; sizes [`VortexFileMetadata::plan_scan`]'s
     /// shared state, and is ignored by [`VortexFileMetadata::plan_dynamic_zones`].
     pub expected_workers: usize,
@@ -249,7 +245,6 @@ impl<'a> VortexScanParams<'a> {
             target_morsel_rows: hints.target_morsel_rows,
             prefer_natural_chunks: hints.target_morsel_rows.is_none() && !one_zone_per_morsel,
             one_zone_per_morsel,
-            exact_morsels: false,
             expected_workers: hints.expected_workers,
         }
     }

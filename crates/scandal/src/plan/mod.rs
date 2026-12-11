@@ -6,6 +6,7 @@ pub mod traits;
 pub mod unnest;
 
 mod is_sorted_desc;
+mod runs;
 mod value_bound;
 
 use std::hash::{Hash, Hasher};
@@ -18,6 +19,7 @@ pub use combinators::{
 };
 pub use is_sorted_desc::IsSortedDescending;
 pub use query::ScanQuery;
+pub use runs::PlanRun;
 pub use traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,

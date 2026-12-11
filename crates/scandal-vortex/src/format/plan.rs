@@ -69,8 +69,7 @@ impl VortexFileMetadata {
             && pruned.satisfiable_cols.is_empty();
         let base_cx = self.lower_cx(object, params, skip_zone_evidence, true, io);
 
-        if !params.exact_morsels && pruned.windows.len() == 1 && pruned.windows[0] == (0..full_rows)
-        {
+        if pruned.windows.len() == 1 && pruned.windows[0] == (0..full_rows) {
             let data = BUILTIN_LOWERERS.lower(root, &base_cx)?;
             if params.one_zone_per_morsel && params.static_conjuncts.is_empty() {
                 let evidence = VortexFileZoneSource::new(
@@ -95,9 +94,7 @@ impl VortexFileMetadata {
             let mut morsels = Vec::new();
             for win in pruned.windows {
                 match params.target_morsel_rows {
-                    Some(target)
-                        if target > 0 && (params.exact_morsels || pruned.rows > 65_536) =>
-                    {
+                    Some(target) if target > 0 && pruned.rows > 65_536 => {
                         let mut pos = win.start;
                         while pos < win.end {
                             let next = (pos + target).min(win.end);
