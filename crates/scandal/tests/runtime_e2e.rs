@@ -648,10 +648,7 @@ mod runtime_suite {
                     BudgetAcquire::Granted(p) => p,
                     other => return Err(vortex_err!("expected Granted, got {other:?}")),
                 };
-            vortex_ensure!(
-                accountant.reserved_bytes() == 48 * 1024,
-                "expected 48 KiB"
-            );
+            vortex_ensure!(accountant.reserved_bytes() == 48 * 1024, "expected 48 KiB");
 
             // 3. Request 64 KiB `Demand`: exceeds 128 KiB accountant unless LRU cache evicts!
             //    `SegmentBudget` must evict cached segments (shrinking accountant) and grant cleanly!
