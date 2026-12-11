@@ -12,4 +12,4 @@ pub use segment_budget::{
     BudgetAcquire, BudgetIntent, CachedPermit, HostMemoryAccountant, PioneerGuard, PioneerKey,
     SegmentBudget, SegmentPermit,
 };
-pub use segment_cache::{CacheKey, DetachPolicy, SegmentCache};
+pub use segment_cache::DetachPolicy;

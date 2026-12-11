@@ -6,9 +6,7 @@ pub mod evidence;
 pub mod mask;
 pub mod stats_expr;
 
-pub use blueprint::{
-    AggFloatOrder, Blueprint, CompiledUnnest, EqSet, SumEmpty, SumNanPolicy, SumOverflow,
-};
+pub use blueprint::{Blueprint, CompiledUnnest, EqSet};
 pub use dict_pushdown::{DictPushdownCompiler, DictPushdownEligibility, IneligibleReason};
 pub use evidence::EvidenceEvaluator;
 pub use mask::{QueryMasks, UnnestMaskSplit, apply_bound_rebound, rebind_bound_expr};

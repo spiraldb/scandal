@@ -61,8 +61,7 @@ use scandal::io::{
 use scandal::kernel::SortOrder;
 use scandal::plan::{ColMask, DeleteSource, FieldId, IoCx, Plan, RowSet};
 use scandal::probe::{
-    CompositeKey, KeySchema, PointProbeProgress, Probe, ProbeBatch, ProbeRouter, ProbeWave,
-    RowAddress,
+    CompositeKey, KeySchema, PointProbeProgress, Probe, ProbeBatch, ProbeWave, RowAddress,
 };
 use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
 use scandal_vortex::VortexPlanBuilder;
@@ -612,94 +611,6 @@ fn verify_composite_batch(
     assert_eq!(c_pay.as_slice::<i64>(), exp_payloads.as_slice());
     for (i, exp_s) in exp_tiers.iter().enumerate() {
         assert_eq!(c_tier.bytes_at(i).as_slice(), exp_s.as_bytes());
-    }
-    Ok(())
-}
-
-#[test]
-fn probe_router_cluster_affinity_and_hot_key_reassembly() -> VortexResult<()> {
-    let vx_sess = make_vortex_session();
-    let vx_bytes = build_vortex_table_bytes(&vx_sess)?;
-
-    // Spin up 4 independent cluster reader `Probe` nodes, each with its own local `S3FifoCache`!
-    let num_nodes = 4_u32;
-    let mut nodes: Vec<(Probe, FxHashMap<ObjectId, Bytes>)> = Vec::new();
-    for nid in 0..num_nodes {
-        let sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
-        let obj = sched.register(ObjectSpec::new(
-            ObjectIdentity::named(format!("node_{nid}.vortex")),
-            64,
-            Some(CoalesceConfig::point_probe()),
-            Some(vx_bytes.len() as u64),
-        ));
-        let mut map = FxHashMap::default();
-        map.insert(obj, vx_bytes.clone());
-        let plan = open_vortex_zoned_plan(&vx_sess, &sched, obj, &vx_bytes, &[FieldId(0)])?;
-        let p = Probe::open(
-            plan,
-            ColMask::from_indices(vec![FieldId(0), FieldId(3)]),
-            sched,
-        )
-        .with_key_schema(KeySchema::sorted_primary(
-            FieldId(0),
-            SortOrder::ascending_sql(),
-        ));
-        nodes.push((p, map));
-    }
-
-    let router = ProbeRouter::consistent_hash(num_nodes).with_bounded_load(1.25);
-
-    // Build a skewed 40-key wave: 24 copies of hot key `row=777` + 16 distinct keys + 2 missing keys!
-    let mut req_rows: Vec<Option<usize>> = Vec::with_capacity(42);
-    let mut raw_keys: Vec<i64> = Vec::with_capacity(42);
-    for i in 0..42 {
-        if i == 7 || i == 31 {
-            raw_keys.push(999_999_999); // missing
-            req_rows.push(None);
-        } else if i % 2 == 0 && i < 32 {
-            raw_keys.push(777 * 10); // skewed hot key!
-            req_rows.push(Some(777));
-        } else {
-            let r = (i * 191) % TOTAL_ROWS;
-            raw_keys.push((r as i64) * 10);
-            req_rows.push(Some(r));
-        }
-    }
-
-    let wave = ProbeWave::from_scalar_keys(raw_keys);
-    let routed = router.route_wave(&wave);
-    assert!(
-        routed.len() >= 2,
-        "Bounded-load router must spread skewed hot wave across multiple nodes"
-    );
-    let cap = ((42.0 / 4.0) * 1.25_f64).ceil() as usize;
-    for sw in &routed {
-        assert!(sw.wave.len() <= cap);
-    }
-
-    // Execute each `RoutedSubWave` on its assigned `NodeId` and reassemble in caller order!
-    let mut reassembled_payloads: Vec<Option<i64>> = vec![None; 42];
-    let mut ctx = vx_sess.create_execution_ctx();
-
-    for sw in routed {
-        let (node_probe, node_objs) = &mut nodes[sw.node.0 as usize];
-        node_probe.push_wave(sw.wave)?;
-        let (sub_batch, _) = drive_probe_wave(node_probe, node_objs)?;
-        let st = sub_batch.batch.execute::<StructArray>(&mut ctx)?;
-        let pay_col = st
-            .unmasked_field(1)
-            .clone()
-            .execute::<PrimitiveArray>(&mut ctx)?;
-
-        for (out_pos, &sub_req_i) in sub_batch.request_indices.iter().enumerate() {
-            let orig_req_i = sw.orig_request_indices[sub_req_i as usize] as usize;
-            reassembled_payloads[orig_req_i] = Some(pay_col.as_slice::<i64>()[out_pos]);
-        }
-    }
-
-    for (i, &exp_row) in req_rows.iter().enumerate() {
-        let exp_pay = exp_row.map(|r| (r as i64) * 1_000 + 42);
-        assert_eq!(reassembled_payloads[i], exp_pay, "mismatch at request {i}");
     }
     Ok(())
 }

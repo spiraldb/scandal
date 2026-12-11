@@ -36,7 +36,6 @@ pub struct ScanRuntimeBuilder {
     custom_budget: Option<SegmentBudget>,
     accountant: Option<Arc<dyn HostMemoryAccountant>>,
     io_limits: IoLimits,
-    page_cache: Option<Arc<S3FifoCache<ReadTarget, BufferHandle>>>,
     block_cache_cfg: Option<BlockCacheConfig>,
     kv_cache: Option<Arc<ScanKvCache>>,
     tokio_handle: Option<TokioHandle>,
@@ -55,7 +54,6 @@ impl fmt::Debug for ScanRuntimeBuilder {
             .field("has_custom_budget", &self.custom_budget.is_some())
             .field("has_accountant", &self.accountant.is_some())
             .field("io_limits", &self.io_limits)
-            .field("has_page_cache", &self.page_cache.is_some())
             .field("block_cache_cfg", &self.block_cache_cfg)
             .field("has_kv_cache", &self.kv_cache.is_some())
             .finish()
@@ -72,10 +70,6 @@ impl ScanRuntimeBuilder {
             custom_budget: None,
             accountant: None,
             io_limits: IoLimits::default(),
-            page_cache: Some(Arc::new(S3FifoCache::new(
-                DEFAULT_RUNTIME_PAGE_CACHE_DATA_BYTES,
-                DEFAULT_RUNTIME_PAGE_CACHE_PINNED_BYTES,
-            ))),
             block_cache_cfg: None,
             kv_cache: None,
             tokio_handle: None,
@@ -108,27 +102,6 @@ impl ScanRuntimeBuilder {
     #[must_use]
     pub const fn with_io_limits(mut self, limits: IoLimits) -> Self {
         self.io_limits = limits;
-        self
-    }
-
-    /// Configures the shared [`S3FifoCache`] capacities (`data_cap_bytes` + `pinned_cap_bytes`).
-    #[must_use]
-    pub fn with_page_cache_bytes(mut self, data_cap_bytes: usize, pinned_cap_bytes: usize) -> Self {
-        self.page_cache = Some(Arc::new(S3FifoCache::new(data_cap_bytes, pinned_cap_bytes)));
-        self
-    }
-
-    /// Supplies a custom shared [`S3FifoCache`] instance.
-    #[must_use]
-    pub fn with_page_cache(mut self, cache: Arc<S3FifoCache<ReadTarget, BufferHandle>>) -> Self {
-        self.page_cache = Some(cache);
-        self
-    }
-
-    /// Disables the shared [`S3FifoCache`] on this runtime.
-    #[must_use]
-    pub fn without_page_cache(mut self) -> Self {
-        self.page_cache = None;
         self
     }
 
@@ -239,14 +212,6 @@ impl ScanRuntimeBuilder {
         }
         let attached_accountant = budget.accountant().cloned();
 
-        let page_cache = self.page_cache.map(|pc| match &attached_accountant {
-            Some(acc) => match Arc::try_unwrap(pc) {
-                Ok(owned) => Arc::new(owned.with_accountant(Arc::clone(acc))),
-                Err(shared) => shared,
-            },
-            None => pc,
-        });
-
         let block_cache_pair = self.block_cache_cfg.map(|cfg| {
             let mut cache = S3FifoCache::new_for_block_size(
                 cfg.data_cap_bytes,
@@ -259,26 +224,15 @@ impl ScanRuntimeBuilder {
             (Arc::new(cache), cfg.block_size_bytes)
         });
 
-        if attached_accountant.is_some() {
-            let bc_weak = block_cache_pair.as_ref().map(|(c, _)| Arc::downgrade(c));
-            let pc_weak = page_cache.as_ref().map(Arc::downgrade);
-            if bc_weak.is_some() || pc_weak.is_some() {
-                budget.set_aux_evictor(Arc::new(move |target_bytes| {
-                    let mut freed = 0usize;
-                    if let Some(w) = &bc_weak
-                        && let Some(bc) = w.upgrade()
-                    {
-                        freed = freed.saturating_add(bc.evict_bytes(target_bytes));
-                    }
-                    if freed < target_bytes
-                        && let Some(w) = &pc_weak
-                        && let Some(pc) = w.upgrade()
-                    {
-                        freed = freed.saturating_add(pc.evict_bytes(target_bytes - freed));
-                    }
-                    freed
-                }));
-            }
+        if attached_accountant.is_some()
+            && let Some((c, _)) = &block_cache_pair
+        {
+            let bc_weak = Arc::downgrade(c);
+            budget.set_aux_evictor(Arc::new(move |target_bytes| {
+                bc_weak
+                    .upgrade()
+                    .map_or(0, |bc| bc.evict_bytes(target_bytes))
+            }));
         }
 
         let budget_arc = Arc::new(budget.clone());
@@ -330,7 +284,6 @@ impl ScanRuntimeBuilder {
         Arc::new(ScanRuntime {
             budget: budget_arc,
             scheduler,
-            page_cache,
             block_cache,
             block_size_bytes,
             kv_cache: self.kv_cache,
