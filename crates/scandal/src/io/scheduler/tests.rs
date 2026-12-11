@@ -473,3 +473,92 @@ fn take_reads_for_session_does_not_coalesce_across_sessions_on_same_object() {
     assert_eq!(sched.take_reads_for_session(sid_b, 16, &mut phys_b), 1);
     assert_eq!(phys_b[0].read, ByteRead::range(4096, 4096));
 }
+
+#[test]
+fn bounded_lookahead_admits_smaller_read_behind_oversized_head() {
+    let sched = Arc::new(IoScheduler::new(
+        IoLimits {
+            concurrency: 8,
+            in_flight_bytes: 8192,
+        },
+        None,
+    ));
+    let obj = sched.register(ObjectSpec::new(
+        ObjectIdentity::unique("lookahead.vortex"),
+        8,
+        None,
+        Some(1024 * 1024),
+    ));
+    let scope = sched.scope();
+    let mut session = sched.session(&scope);
+    let intent = IoIntent::Fetch(Priority::Demand);
+
+    // 4096-byte read + 6144-byte oversized head + 2048-byte small read.
+    let _ = session.submit(ReadTarget::new(obj, ByteRead::range(0, 4096)), intent);
+    let _ = session.submit(ReadTarget::new(obj, ByteRead::range(10_000, 6144)), intent);
+    let _ = session.submit(ReadTarget::new(obj, ByteRead::range(30_000, 2048)), intent);
+    sched.flush(&mut session, Some(&scope));
+
+    let mut phys = Vec::new();
+    let n = sched.take_reads(8, &mut phys);
+    assert_eq!(
+        n, 2,
+        "expected initial 4KiB + bypassed 2KiB read, got {phys:?}"
+    );
+    assert_eq!(phys[0].read, ByteRead::range(0, 4096));
+    assert_eq!(phys[1].read, ByteRead::range(30_000, 2048));
+}
+
+#[test]
+fn large_head_read_is_not_starved_under_continuous_small_reads() {
+    let sched = Arc::new(IoScheduler::new(
+        IoLimits {
+            concurrency: 32,
+            in_flight_bytes: 8192,
+        },
+        None,
+    ));
+    let obj = sched.register(ObjectSpec::new(
+        ObjectIdentity::unique("fairness.vortex"),
+        32,
+        None,
+        Some(1024 * 1024),
+    ));
+    let scope = sched.scope();
+    let mut session = sched.session(&scope);
+    let intent = IoIntent::Fetch(Priority::Demand);
+
+    // Initial 4096-byte read leaves 4096 bytes of credit, then a 6144-byte head read,
+    // followed by more small 256-byte reads than `MAX_HEAD_BYPASSES` (8).
+    let _ = session.submit(ReadTarget::new(obj, ByteRead::range(0, 4096)), intent);
+    let _ = session.submit(ReadTarget::new(obj, ByteRead::range(10_000, 6144)), intent);
+    for i in 0..12_u64 {
+        let _ = session.submit(
+            ReadTarget::new(obj, ByteRead::range(100_000 + i * 4096, 256)),
+            intent,
+        );
+    }
+    sched.flush(&mut session, Some(&scope));
+
+    let mut phys = Vec::new();
+    let n = sched.take_reads(32, &mut phys);
+    // 1 initial 4KiB read + at most MAX_HEAD_BYPASSES (8) small reads = 9.
+    assert_eq!(n, 1 + super::demand::Demand::MAX_HEAD_BYPASSES);
+    assert_eq!(phys[0].read, ByteRead::range(0, 4096));
+
+    // Complete all in-flight reads so byte credits drain.
+    for p in phys.drain(..) {
+        sched.complete(
+            p.id,
+            Ok(ReadResult::new(
+                BufferHandle::new_host(vec![0u8; p.read.len()].into()),
+                None,
+            )),
+        );
+    }
+
+    // Now the large 6144-byte head read MUST be dispatched next (not starved).
+    let n2 = sched.take_reads(1, &mut phys);
+    assert_eq!(n2, 1);
+    assert_eq!(phys[0].read, ByteRead::range(10_000, 6144));
+}

@@ -5691,3 +5691,115 @@ fn wave1_scan_cancel_purges_slots_dict_cache_order_buffer_and_io_scope() -> Vort
     assert!(matches!(w.poll()?, Step::Done));
     Ok(())
 }
+
+#[test]
+fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> VortexResult<()> {
+    #[derive(Debug)]
+    struct AsyncRangeLeaf {
+        arr: ArrayRef,
+        target: ReadTarget,
+    }
+    impl LeafNode for AsyncRangeLeaf {
+        fn row_count(&self) -> u64 {
+            self.arr.len() as u64
+        }
+        fn dtype(&self) -> &DType {
+            self.arr.dtype()
+        }
+        fn reads(&self, _rows: &RowSet, out: &mut Vec<IoRequest>) {
+            out.push(IoRequest::new(
+                IoRequestId(0),
+                self.target,
+                IoIntent::Fetch(Priority::Demand),
+            ));
+        }
+        fn decode(
+            &self,
+            _rows: &RowSet,
+            _bufs: &ReadBuffers,
+            _cx: &mut EvalCx<'_>,
+        ) -> VortexResult<ArrayRef> {
+            Ok(self.arr.clone())
+        }
+    }
+
+    let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let obj = sched.register(ObjectSpec::new(
+        ObjectIdentity::unique("prompt-publish.vortex"),
+        8,
+        None,
+        Some(1024 * 1024),
+    ));
+    let dt = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["a", "b"]),
+            vec![
+                DType::Primitive(PType::I32, Nullability::NonNullable),
+                DType::Primitive(PType::I32, Nullability::NonNullable),
+            ],
+        ),
+        Nullability::NonNullable,
+    );
+    let (a0, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter([1_i32, 2]).into_array());
+    let b0 = Arc::new(Plan::Leaf(Arc::new(AsyncRangeLeaf {
+        arr: PrimitiveArray::from_iter([10_i32, 20]).into_array(),
+        target: ReadTarget::new(obj, ByteRead::range(1000, 64)),
+    })));
+    let (a1, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter([1_i32, 2]).into_array());
+    let b1 = Arc::new(Plan::Leaf(Arc::new(AsyncRangeLeaf {
+        arr: PrimitiveArray::from_iter([30_i32, 40]).into_array(),
+        target: ReadTarget::new(obj, ByteRead::range(2000, 64)),
+    })));
+
+    let chunk0 = Arc::new(Plan::Struct {
+        row_count: 2,
+        fields: Arc::new(VecFieldTable {
+            dtype: dt.clone(),
+            cols: vec![a0, b0],
+        }),
+    });
+    let chunk1 = Arc::new(Plan::Struct {
+        row_count: 2,
+        fields: Arc::new(VecFieldTable {
+            dtype: dt.clone(),
+            cols: vec![a1, b1],
+        }),
+    });
+    let plan = Arc::new(Plan::Concat {
+        row_count: 4,
+        dtype: dt.clone(),
+        children: vec![chunk0, chunk1],
+    });
+    let pred = eq(get_item("a", root()), lit(1_i32)).bind(&dt)?;
+    let proj = get_item("b", root()).bind(&dt)?;
+    let bp = Arc::new(Blueprint::compile_emit(Some(pred), Emit::Project(proj)));
+
+    let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&sched), OrderMode::RowOrdered);
+    let mut w = scan.worker();
+
+    // First poll admits both chunks and returns chunk 0's `FilterStep` (`UnlockIo`),
+    // while chunk 1's `FilterStep` (`UnlockIo`) is also ready in the worker's queue.
+    let work0 = match w.poll()? {
+        Step::Compute(work) => {
+            assert!(work.unlocks_io());
+            work
+        }
+        other => panic!("expected first FilterStep compute, got {other:?}"),
+    };
+    let res0 = work0.execute()?;
+    assert!(w.complete(res0)?.is_none());
+
+    // Next poll advances the worker; chunk 0's resolved follow-up projection read
+    // (`b0` at offset 1000) MUST already be flushed to `IoScheduler`.
+    let _step1 = w.poll()?;
+
+    let mut dispatched = Vec::new();
+    let _ = sched.take_reads(10, &mut dispatched);
+    assert!(
+        dispatched
+            .iter()
+            .any(|d| d.read == ByteRead::range(1000, 64)),
+        "expected b0 follow-up read to be flushed promptly despite ready UnlockIo, got {dispatched:?}"
+    );
+    Ok(())
+}

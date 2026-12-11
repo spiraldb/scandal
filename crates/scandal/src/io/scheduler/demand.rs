@@ -92,6 +92,8 @@ pub(super) struct Demand {
     pub(super) wanted_sorted: bool,
     /// Priority-ordered seed queues `[Pioneer, Demand, Prefetch]` using ring buffers (0 BTreeMap allocs!).
     pub(super) seeds: [VecDeque<(u64, DemandKey)>; 3],
+    /// Number of consecutive times the current head seed was bypassed by a smaller read.
+    pub(super) head_bypass_count: usize,
     pub(super) in_flight: HashMap<u32, InFlightGroup, FxBuildHasher>,
     /// Budget-accounted, scope-bound cache of recently completed coalesced reads that bridged
     /// inter-member gaps. Eliminates Wave-2 re-reads of gap bytes (e.g. `Dict` codes or sibling
@@ -111,6 +113,7 @@ impl Demand {
             wanted_ranges: Vec::new(),
             wanted_sorted: true,
             seeds: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+            head_bypass_count: 0,
             in_flight: HashMap::with_hasher(FxBuildHasher),
             gap_slabs: VecDeque::new(),
         }
@@ -161,6 +164,60 @@ impl Demand {
                 return Some((Priority::Prefetch, seq, k));
             }
             let _ = self.seeds[2].pop_front();
+        }
+        None
+    }
+
+    /// Bounded out-of-order lookahead window for admitting smaller reads when the head
+    /// read exceeds remaining byte credits.
+    pub(super) const LOOKAHEAD_WINDOW: usize = 16;
+    /// Maximum number of times the head read may be bypassed before we stop bypassing
+    /// and wait for byte credits to drain for it.
+    pub(super) const MAX_HEAD_BYPASSES: usize = 8;
+
+    #[inline]
+    pub(super) fn peek_fitting_seed(
+        &mut self,
+        max_bytes: Option<usize>,
+    ) -> Option<(Priority, usize, u64, DemandKey)> {
+        let (head_prio, head_seq, head_key) = self.peek_seed()?;
+        let Some(limit) = max_bytes else {
+            self.head_bypass_count = 0;
+            return Some((head_prio, 0, head_seq, head_key));
+        };
+        if head_prio == Priority::Pioneer || head_key.0.len() <= limit {
+            self.head_bypass_count = 0;
+            return Some((head_prio, 0, head_seq, head_key));
+        }
+        if self.head_bypass_count >= Self::MAX_HEAD_BYPASSES {
+            return None;
+        }
+        let mut scanned = 0usize;
+        let prios: &[Priority] = if head_prio == Priority::Demand {
+            &[Priority::Demand, Priority::Prefetch]
+        } else {
+            &[Priority::Prefetch]
+        };
+        for &prio in prios {
+            let skip = usize::from(prio == head_prio);
+            for (idx, &(seq, k)) in self.seeds[prio as usize].iter().enumerate().skip(skip) {
+                if scanned >= Self::LOOKAHEAD_WINDOW {
+                    return None;
+                }
+                scanned += 1;
+                if let Some(e) = self.entries.get(&k)
+                    && matches!(
+                        e.state,
+                        EntryState::Wanted {
+                            seed_key: Some((p, s))
+                        } if p == prio && s == seq
+                    )
+                    && k.0.len() <= limit
+                {
+                    self.head_bypass_count += 1;
+                    return Some((prio, idx, seq, k));
+                }
+            }
         }
         None
     }
