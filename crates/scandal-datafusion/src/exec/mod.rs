@@ -65,8 +65,8 @@ mod open_file;
 mod shared;
 mod stream;
 
+pub(crate) use announce::infer_plan_dtype;
 use announce::*;
-pub(crate) use announce::{UnreachableVortexSegSource, infer_plan_dtype};
 use open_file::FilePlanner;
 pub use shared::ScandalExecTelemetry;
 pub(crate) use shared::{ExecStreamTicket, GlobalScanCounters, SharedScanState, StreamSlotTracker};

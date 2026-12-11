@@ -17,7 +17,6 @@ use vortex_array::aggregate_fn::fns::{max::Max, min::Min, null_count::NullCount}
 use vortex_array::dtype::DType;
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_error::{VortexResult, vortex_err};
-use vortex_layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 
 use crate::provider::drive_with_pump;
 
@@ -183,15 +182,6 @@ pub(super) fn collect_generic_plan_targets_masks(
             collect_generic_plan_targets_masks(data, masks, out)
         }
         Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(()),
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct UnreachableVortexSegSource;
-
-impl SegmentSource for UnreachableVortexSegSource {
-    fn request(&self, id: SegmentId) -> SegmentFuture {
-        Box::pin(async move { vortex_error::vortex_bail!("Unreachable SegmentSource for {id:?}") })
     }
 }
 

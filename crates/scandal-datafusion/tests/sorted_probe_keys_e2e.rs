@@ -199,7 +199,8 @@ fn dim_batch(keys: ArrayRef) -> VortexResult<RecordBatch> {
     RecordBatch::try_new(schema, vec![keys]).map_err(|e| vortex_err!("{e}"))
 }
 
-/// Runs `SEMI_SQL` over sorted copies of `fact` in each of `formats`, asserting exactly one
+/// Runs `SEMI_SQL` over sorted copies of `fact` in each of `formats`, registered with cached
+/// metadata and opened at scan time alike, asserting exactly one
 /// `ScandalSortedProbeExec`, row parity with DataFusion over `MemTable`s, a non-empty result, and
 /// `zones_skipped > 0`.
 async fn assert_sorted_probe(
@@ -250,13 +251,15 @@ async fn check_sorted_probe(
     )?;
     vortex_ensure!(!expected.is_empty(), "{name}: oracle result is empty");
 
-    for &fmt in formats {
+    for (&fmt, cached) in formats.iter().flat_map(|f| [(f, true), (f, false)]) {
         let path = match fmt {
             ScandalFormat::Vortex => &vx_path,
             _ => &pq_path,
         };
         let ctx = scandal_ctx(partitions);
-        let cfg = ScandalTableConfig::new().with_sort_order("k", SortOrder::ascending_sql());
+        let cfg = ScandalTableConfig::new()
+            .with_sort_order("k", SortOrder::ascending_sql())
+            .with_cache_metadata(cached);
         let provider = ScandalTableProvider::try_from_local_path(fmt, Path::new(path), cfg)
             .await
             .map_err(|e| vortex_err!("{e}"))?;
@@ -275,7 +278,7 @@ async fn check_sorted_probe(
         let probes = sorted_probe_nodes(&plan);
         vortex_ensure!(
             probes.len() == 1,
-            "{name}/{fmt:?}: expected one ScandalSortedProbeExec:\n{}",
+            "{name}/{fmt:?}/cached={cached}: expected one ScandalSortedProbeExec:\n{}",
             displayable(plan.as_ref()).indent(true)
         );
         let actual = canonical_rows(
@@ -285,7 +288,7 @@ async fn check_sorted_probe(
         )?;
         vortex_ensure!(
             actual == expected,
-            "{name}/{fmt:?} (partitions={partitions}): parity mismatch\nexpected ({} rows): {:?}\nactual   ({} rows): {:?}",
+            "{name}/{fmt:?}/cached={cached} (partitions={partitions}): parity mismatch\nexpected ({} rows): {:?}\nactual   ({} rows): {:?}",
             expected.len(),
             &expected[..expected.len().min(8)],
             actual.len(),
@@ -295,13 +298,13 @@ async fn check_sorted_probe(
             let busy = partitions_with_matches(&ctx).await?;
             vortex_ensure!(
                 busy > 1,
-                "{name}/{fmt:?}: expected matches from several runs, got {busy} busy partitions"
+                "{name}/{fmt:?}/cached={cached}: expected matches from several runs, got {busy} busy partitions"
             );
         }
         let tel = probes[0].telemetry();
         vortex_ensure!(
             !expect_skips || tel.zones_skipped > 0,
-            "{name}/{fmt:?} (partitions={partitions}): expected skipped zones, got {tel:?}\n{}",
+            "{name}/{fmt:?}/cached={cached} (partitions={partitions}): expected skipped zones, got {tel:?}\n{}",
             displayable(plan.as_ref()).indent(true)
         );
     }
