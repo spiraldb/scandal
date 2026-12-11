@@ -61,11 +61,14 @@ impl ValidatedDeleteSource {
         inner: Arc<dyn DeleteSource>,
         data_row_count: u64,
     ) -> VortexResult<Arc<dyn DeleteSource>> {
-        if let Some(mask) = inner.initial_mask() {
-            Self::validate_row_set(mask, data_row_count, "initial_mask")?;
-        }
-        if let Some(keep) = inner.initial_keep() {
-            Self::validate_row_set(keep, data_row_count, "initial_keep")?;
+        match inner.preloaded() {
+            scandal::plan::PreloadedDeletes::Lazy => {}
+            scandal::plan::PreloadedDeletes::Excluded(mask) => {
+                Self::validate_row_set(mask, data_row_count, "initial_mask")?;
+            }
+            scandal::plan::PreloadedDeletes::Included(keep) => {
+                Self::validate_row_set(keep, data_row_count, "initial_keep")?;
+            }
         }
         Ok(Arc::new(Self {
             inner,
@@ -75,12 +78,8 @@ impl ValidatedDeleteSource {
 }
 
 impl DeleteSource for ValidatedDeleteSource {
-    fn initial_mask(&self) -> Option<&RowSet> {
-        self.inner.initial_mask()
-    }
-
-    fn initial_keep(&self) -> Option<&RowSet> {
-        self.inner.initial_keep()
+    fn preloaded(&self) -> scandal::plan::PreloadedDeletes<'_> {
+        self.inner.preloaded()
     }
 
     fn fetch_deleted<'a>(
@@ -117,11 +116,11 @@ impl ChainedDeleteSource {
         let preloaded_union = if !sources.is_empty()
             && sources
                 .iter()
-                .all(|s| s.initial_mask().is_some() && s.initial_keep().is_none())
+                .all(|s| matches!(s.preloaded(), scandal::plan::PreloadedDeletes::Excluded(_)))
         {
             let mut acc = RowSet::empty();
             for s in &sources {
-                if let Some(m) = s.initial_mask() {
+                if let scandal::plan::PreloadedDeletes::Excluded(m) = s.preloaded() {
                     acc = acc.union(m);
                 }
             }
@@ -137,8 +136,11 @@ impl ChainedDeleteSource {
 }
 
 impl DeleteSource for ChainedDeleteSource {
-    fn initial_mask(&self) -> Option<&RowSet> {
-        self.preloaded_union.as_ref()
+    fn preloaded(&self) -> scandal::plan::PreloadedDeletes<'_> {
+        match &self.preloaded_union {
+            Some(mask) => scandal::plan::PreloadedDeletes::Excluded(mask),
+            None => scandal::plan::PreloadedDeletes::Lazy,
+        }
     }
 
     fn fetch_deleted(
