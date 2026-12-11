@@ -1039,7 +1039,7 @@ mod tests {
     use vortex_array::aggregate_fn::AggregateFnRef;
     use vortex_array::expr::BoundExpression;
     use vortex_array::scalar::Scalar;
-    use vortex_array::{ArrayRef, ExecutionCtx};
+    use vortex_array::ArrayRef;
     use vortex_expr::{lt, root};
 
     use crate::compile::ZoneStats;
