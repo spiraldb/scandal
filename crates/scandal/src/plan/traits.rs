@@ -85,16 +85,28 @@ pub enum ConjunctSatisfaction {
     None,
     /// Every surviving row in the current scope is proven satisfied (`0` filter I/O and `0` filter CPU).
     All,
+    /// Satisfied by a dynamic conjunct at `dyn_gen`; degrades to `None` as soon as `version() != dyn_gen`.
+    AllAtGen(u64),
     /// Strict subset of rows proven satisfied (e.g. 9 interior zones satisfied, 1 boundary zone unsatisfied).
     Partial(RowSet),
 }
 
 impl ConjunctSatisfaction {
+    /// Constructs `AllAtGen(g)` for dynamic conjuncts and `All` for static conjuncts.
+    #[inline]
+    #[must_use]
+    pub const fn satisfied_for(dyn_gen: Option<u64>) -> Self {
+        match dyn_gen {
+            Some(g) => Self::AllAtGen(g),
+            None => Self::All,
+        }
+    }
+
     /// Returns `true` iff every surviving row is already proven satisfied.
     #[inline]
     #[must_use]
     pub const fn is_all(&self) -> bool {
-        matches!(self, Self::All)
+        matches!(self, Self::All | Self::AllAtGen(_))
     }
 
     /// Returns `true` iff no rows are proven satisfied.
@@ -109,7 +121,7 @@ impl ConjunctSatisfaction {
     pub fn unsatisfied_rows(&self, active_rows: &RowSet) -> RowSet {
         match self {
             Self::None => active_rows.clone(),
-            Self::All => RowSet::empty(),
+            Self::All | Self::AllAtGen(_) => RowSet::empty(),
             Self::Partial(sat) => active_rows.difference(sat),
         }
     }
@@ -121,7 +133,7 @@ impl ConjunctSatisfaction {
         }
         let combined = match self {
             Self::None => newly_satisfied.intersect(active_rows),
-            Self::All => return,
+            Self::All | Self::AllAtGen(_) => return,
             Self::Partial(prev) => prev.union(newly_satisfied).intersect(active_rows),
         };
         if combined.is_empty() {
@@ -139,6 +151,7 @@ impl ConjunctSatisfaction {
         match self {
             Self::None => Self::None,
             Self::All => Self::All,
+            Self::AllAtGen(g) => Self::AllAtGen(*g),
             Self::Partial(sat) => {
                 let clipped = sat.intersect(&RowSet::from_range(offset..end));
                 if clipped.is_empty() {

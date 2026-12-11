@@ -241,7 +241,6 @@ pub(crate) struct PendingResultCacheMeta {
 pub(crate) struct LeaseState {
     pub(crate) lease: Lease,
     pub(crate) satisfaction: SatisfactionVec,
-    pub(crate) satisfied_dyn_gens: Vec<Option<u64>>,
     pub(crate) span_guard: Option<SpanGuard<ArrayRef>>,
     pub(crate) col_cache: ColumnCache,
     pub(crate) nested_cache: Vec<(NestedCacheKey, ArrayRef)>,
@@ -267,7 +266,6 @@ impl LeaseState {
         Self {
             lease,
             satisfaction,
-            satisfied_dyn_gens: Vec::new(),
             span_guard: None,
             col_cache: ColumnCache::new(),
             nested_cache: Vec::new(),
@@ -289,14 +287,6 @@ impl LeaseState {
         if let Some(meta) = &mut self.pending_result_cache {
             meta.storage_bytes_read = meta.storage_bytes_read.saturating_add(add_bytes);
         }
-    }
-
-    #[inline]
-    pub(crate) fn note_satisfied_dyn_gen(&mut self, c_idx: usize, dyn_gen: u64) {
-        if self.satisfied_dyn_gens.len() <= c_idx {
-            self.satisfied_dyn_gens.resize(c_idx + 1, None);
-        }
-        self.satisfied_dyn_gens[c_idx] = Some(dyn_gen);
     }
 
     #[inline]

@@ -251,6 +251,9 @@ impl Worker {
         bufs: &ReadBuffers,
         is_lookahead: bool,
     ) -> VortexResult<()> {
+        if !self.resolve_dynamic_snapshots_on_lease(&mut state) {
+            return Ok(());
+        }
         let bp = Arc::clone(&self.blueprint);
         let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
         let root_dtype = plan_dtype(&state.lease.plan).cloned();
@@ -749,8 +752,9 @@ impl Worker {
                     .map(|r| u64::try_from(r.target.read.len()).unwrap_or(u64::MAX))
                     .fold(0_u64, u64::saturating_add);
                 let mut missing: Vec<_> = reqs
-                    .into_iter()
+                    .iter()
                     .filter(|r| !bufs.satisfies_request(r))
+                    .cloned()
                     .collect();
                 if !missing.is_empty() {
                     let fused = self.maybe_fuse_late_mat_reads(
@@ -816,7 +820,11 @@ impl Worker {
                     has_ready_list = true;
                 }
                 if has_ready_list {
-                    let est_bytes = bufs.total_bytes();
+                    let mut next_bufs = bufs.clone();
+                for r in &reqs {
+                    let _ = next_bufs.ensure_subrange_entry(r);
+                }
+                let est_bytes = next_bufs.total_bytes();
                     let work = ComputeWork::new(
                         true,
                         self.lease_runtime(),
@@ -845,12 +853,16 @@ impl Worker {
                     is_partial,
                     filter_req_bytes,
                 );
-                let est_bytes = bufs.total_bytes();
+                let mut next_bufs = bufs.clone();
+                for r in &reqs {
+                    let _ = next_bufs.ensure_subrange_entry(r);
+                }
+                let est_bytes = next_bufs.total_bytes();
                 let work = ComputeWork::new(
                     true,
                     self.lease_runtime(),
                     state,
-                    bufs.clone(),
+                    next_bufs,
                     ComputeKind::FilterStep {
                         order,
                         step,
@@ -984,10 +996,9 @@ impl Worker {
             if is_dyn {
                 self.ewma
                     .record_dynamic_selectivity(c_idx, cached.dyn_gen, 1_000_000);
-                state.note_satisfied_dyn_gen(c_idx, cached.dyn_gen);
             }
             if let Some(slot) = state.satisfaction.get_mut(c_idx) {
-                *slot = ConjunctSatisfaction::All;
+                *slot = ConjunctSatisfaction::satisfied_for(is_dyn.then_some(cached.dyn_gen));
             }
             return self.advance_filter_step(
                 state,
@@ -1015,8 +1026,9 @@ impl Worker {
             codes_req_bytes,
         );
         let mut missing_codes: Vec<_> = codes_reqs
-            .into_iter()
+            .iter()
             .filter(|r| !bufs.satisfies_request(r))
+            .cloned()
             .collect();
         if !missing_codes.is_empty() {
             let fused = self.maybe_fuse_late_mat_reads(
@@ -1050,12 +1062,16 @@ impl Worker {
                 is_lookahead,
             );
         }
-        let est_bytes = bufs.total_bytes();
+        let mut next_bufs = bufs.clone();
+        for r in &codes_reqs {
+            let _ = next_bufs.ensure_subrange_entry(r);
+        }
+        let est_bytes = next_bufs.total_bytes();
         let work = ComputeWork::new(
             true,
             self.lease_runtime(),
             state,
-            bufs.clone(),
+            next_bufs,
             ComputeKind::DictCodes {
                 order,
                 step,

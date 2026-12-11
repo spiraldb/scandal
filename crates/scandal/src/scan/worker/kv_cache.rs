@@ -143,7 +143,8 @@ impl Worker {
         for (idx, conj) in self.blueprint.conjuncts.iter().enumerate() {
             match satisfaction.get(idx) {
                 Some(ConjunctSatisfaction::All) => {}
-                Some(ConjunctSatisfaction::Partial(_)) => return None,
+                Some(ConjunctSatisfaction::AllAtGen(_))
+                | Some(ConjunctSatisfaction::Partial(_)) => return None,
                 None | Some(ConjunctSatisfaction::None) => out.push(conj.eval.clone()),
             }
         }

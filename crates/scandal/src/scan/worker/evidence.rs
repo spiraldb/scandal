@@ -213,6 +213,7 @@ impl Worker {
         is_lookahead: bool,
     ) -> VortexResult<()> {
         self.ensure_satisfaction_len(&mut satisfaction);
+        self.revalidate_satisfaction(&mut satisfaction);
         if self.is_past_limit_cutoff(scout.row_range.start) {
             self.telemetry.mark_cancelled_early();
             self.output.mark_pruned(scout.row_range);

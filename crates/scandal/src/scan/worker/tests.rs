@@ -2404,11 +2404,11 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_lazy_scan_query(
         .execute::<PrimitiveArray>(&mut ctx)?;
     // File 1 was already filtered at gen=0 (`lit(true)`), and 1-file pre-batch lookahead
     // opens File 2 at gen=1, pruning 3 of 4 zones via refreshed DynamicExpression `falsify_proof`!
-    let _ = vals1;
+    assert_eq!(vals1.as_slice::<i64>(), &[210, 211, 212, 213]);
     assert_eq!(
         worker.stats().zones_pruned_dynamic,
-        3,
-        "File 2 lookahead must prune 3 of 4 zones via refreshed DynamicExpression falsify_proof!"
+        6,
+        "Files 1 & 2 must prune 3 of 4 zones each via refreshed DynamicExpression falsify_proof!"
     );
 
     // 3. Evolve DynamicExpression to `lit(false)` (gen=2):
@@ -2435,7 +2435,7 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_lazy_scan_query(
         decodes_before_gen2,
         "Files 2 & 3 must prune at 0 leaf decodes when DynamicExpression becomes lit(false)!"
     );
-    assert_eq!(worker.stats().zones_pruned_dynamic, 7);
+    assert_eq!(worker.stats().zones_pruned_dynamic, 10);
 
     // Verify `LazyNode::expand_query` received live concrete snapshots (NOT opaque DynamicExpression)!
     let recorded = recorded_filters.lock();

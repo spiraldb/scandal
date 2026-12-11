@@ -223,6 +223,25 @@ impl ConjunctEwmaTable {
         }
     }
 
+    /// Advances the tracked dynamic generation for `conjunct_id` and resets its EWMA/bailout
+    /// counters immediately so stale pass-rates never misguide the first morsel of a new gen.
+    pub fn advance_dyn_gen(&self, conjunct_id: usize, cur_dyn_gen: u64) {
+        let Some(st) = self.dynamic_bailout.get(conjunct_id) else {
+            return;
+        };
+        let target_gen = cur_dyn_gen.saturating_add(1);
+        let prev_gen = st.dyn_gen_plus_one.load(Ordering::Acquire);
+        if target_gen > prev_gen {
+            st.counters.store(0, Ordering::Relaxed);
+            st.dyn_gen_plus_one.store(target_gen, Ordering::Release);
+            if let Some(entry) = self.entries.get(conjunct_id) {
+                entry.score.store(0, Ordering::Relaxed);
+                entry.selectivity_ppm.store(0, Ordering::Relaxed);
+                entry.samples.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Records the observed pass-rate (`selectivity_ppm` in `0..=1_000_000`) of evaluating a
     /// dynamic conjunct at `observed_dyn_gen`.
     pub fn record_dynamic_selectivity(

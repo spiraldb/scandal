@@ -115,12 +115,12 @@ impl ComputeWork {
                 let mut cur_step = step;
                 if survived {
                     if let Some(slot) = state.satisfaction.get_mut(c_idx) {
-                        *slot = ConjunctSatisfaction::All;
-                    }
-                    if let Some(gens) = &runtime.conjunct_dyn_gens
-                        && let Some(Some(dg)) = gens.get(c_idx)
-                    {
-                        state.note_satisfied_dyn_gen(c_idx, *dg);
+                        *slot = ConjunctSatisfaction::satisfied_for(
+                            runtime
+                                .conjunct_dyn_gens
+                                .as_ref()
+                                .and_then(|g| g.get(c_idx).copied().flatten()),
+                        );
                     }
 
                     // Synchronous multi-conjunct loop: evaluate subsequent steps whose buffers
@@ -290,12 +290,12 @@ impl ComputeWork {
                         )?;
                         if survived {
                             if let Some(slot) = state.satisfaction.get_mut(c_idx) {
-                                *slot = ConjunctSatisfaction::All;
-                            }
-                            if let Some(gens) = &runtime.conjunct_dyn_gens
-                                && let Some(Some(dg)) = gens.get(c_idx)
-                            {
-                                state.note_satisfied_dyn_gen(c_idx, *dg);
+                                *slot = ConjunctSatisfaction::satisfied_for(
+                                    runtime
+                                        .conjunct_dyn_gens
+                                        .as_ref()
+                                        .and_then(|g| g.get(c_idx).copied().flatten()),
+                                );
                             }
                             let mut cur_step = step;
                             survived = run_sync_filter_loop(
@@ -405,12 +405,12 @@ impl ComputeWork {
                 )?;
                 if survived {
                     if let Some(slot) = state.satisfaction.get_mut(c_idx) {
-                        *slot = ConjunctSatisfaction::All;
-                    }
-                    if let Some(gens) = &runtime.conjunct_dyn_gens
-                        && let Some(Some(dg)) = gens.get(c_idx)
-                    {
-                        state.note_satisfied_dyn_gen(c_idx, *dg);
+                        *slot = ConjunctSatisfaction::satisfied_for(
+                            runtime
+                                .conjunct_dyn_gens
+                                .as_ref()
+                                .and_then(|g| g.get(c_idx).copied().flatten()),
+                        );
                     }
                     let mut cur_step = step;
                     let mut loop_survived = true;
@@ -1303,7 +1303,12 @@ fn run_sync_filter_loop(
                     return Ok(false);
                 }
                 if let Some(slot) = state.satisfaction.get_mut(next_c) {
-                    *slot = ConjunctSatisfaction::All;
+                    *slot = ConjunctSatisfaction::satisfied_for(
+                        runtime
+                            .conjunct_dyn_gens
+                            .as_ref()
+                            .and_then(|g| g.get(next_c).copied().flatten()),
+                    );
                 }
                 continue;
             }
@@ -1314,7 +1319,12 @@ fn run_sync_filter_loop(
             .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(active_rows));
         if next_eval_rows.is_empty() {
             if let Some(slot) = state.satisfaction.get_mut(next_c) {
-                *slot = ConjunctSatisfaction::All;
+                *slot = ConjunctSatisfaction::satisfied_for(
+                    runtime
+                        .conjunct_dyn_gens
+                        .as_ref()
+                        .and_then(|g| g.get(next_c).copied().flatten()),
+                );
             }
             *cur_step = next_step;
             continue;
@@ -1416,7 +1426,12 @@ fn run_sync_filter_loop(
             return Ok(false);
         }
         if let Some(slot) = state.satisfaction.get_mut(next_c) {
-            *slot = ConjunctSatisfaction::All;
+            *slot = ConjunctSatisfaction::satisfied_for(
+                runtime
+                    .conjunct_dyn_gens
+                    .as_ref()
+                    .and_then(|g| g.get(next_c).copied().flatten()),
+            );
         }
     }
     Ok(true)
