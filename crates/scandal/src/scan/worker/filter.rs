@@ -821,10 +821,10 @@ impl Worker {
                 }
                 if has_ready_list {
                     let mut next_bufs = bufs.clone();
-                for r in &reqs {
-                    let _ = next_bufs.ensure_subrange_entry(r);
-                }
-                let est_bytes = next_bufs.total_bytes();
+                    for r in &reqs {
+                        let _ = next_bufs.ensure_subrange_entry(r);
+                    }
+                    let est_bytes = next_bufs.total_bytes();
                     let work = ComputeWork::new(
                         true,
                         self.lease_runtime(),

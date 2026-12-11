@@ -1063,7 +1063,7 @@ impl Worker {
                 for r in &reqs {
                     let _ = next_bufs.ensure_subrange_entry(r);
                 }
-                return self.finish_project_io(state, &next_bufs, true, is_lookahead);
+                return self.finish_project_io(state, &next_bufs, false, is_lookahead);
             }
         }
 

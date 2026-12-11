@@ -751,11 +751,7 @@ impl Worker {
             if upd_opt.is_none() {
                 continue;
             }
-            let Some(cached) = self
-                .conjunct_dyn_proofs
-                .get(c_idx)
-                .and_then(Option::as_ref)
-            else {
+            let Some(cached) = self.conjunct_dyn_proofs.get(c_idx).and_then(Option::as_ref) else {
                 continue;
             };
             if let Some(sc) = cached.snap_eval.as_opt::<Literal>()
@@ -771,7 +767,8 @@ impl Worker {
                     }
                     Some(false) | None => {
                         self.ewma.record(c_idx, 0, state.lease.live_rows.len(), 0);
-                        self.ewma.record_dynamic_selectivity(c_idx, cached.dyn_gen, 0);
+                        self.ewma
+                            .record_dynamic_selectivity(c_idx, cached.dyn_gen, 0);
                         state.span_guard.take();
                         self.output.mark_pruned(state.lease.row_range.clone());
                         return false;
