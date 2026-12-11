@@ -12,7 +12,7 @@
 //!
 //! Measures scaling from `T = 1` up to `N` cores across four suites:
 //! 1. `scan`: End-to-end DataFusion (`df-parquet`, `scandal-pq`, `scandal-vx`, `vortex-v1`) and
-//!    direct core `SyncArrayScanner` (Parquet & Vortex) on TPC-H `lineitem`.
+//!    direct core `SyncPullScanner` (Parquet & Vortex) on TPC-H `lineitem`.
 //! 2. `contention`: Direct `std::thread::scope` micro-benchmarks on core primitives (`IoScheduler`,
 //!    `SegmentBudget`, `StealPool`, `S3FifoCache`, `SegmentCache`, `FlightTable`, `WaitQueue`).
 //! 3. `cloud`: `SharedIoPump` with an in-memory async `IoDriver` + CPU burn driven by `T` tasks.
@@ -40,7 +40,7 @@ use object_store::local::LocalFileSystem;
 use parquet::file::reader::FileReader;
 use scandal::budget::{CacheTier, PinnedKind, S3FifoCache, SegmentBudget};
 use scandal::compile::Blueprint;
-use scandal::host::{HostIoDriver, SharedIoPump, SyncArrayScanner};
+use scandal::host::HostIoDriver;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoScheduler, MemoryPlacement, ObjectIdentity, ObjectSpec,
     PhysicalRead, Priority, ReadResult, ReadTarget,
@@ -48,9 +48,11 @@ use scandal::io::{
 use scandal::scan::{BenchStealPool, OrderMode};
 use scandal::sync::{FlightAcquire, FlightTable, WaitQueue};
 use scandal::{ColMask, Scan};
+use scandal_bench::compat::SyncPullScanner;
 use scandal_bench::tpch_gen::SqlDatasetGen;
 use scandal_datafusion::{ScandalFormat, ScandalTableConfig, ScandalTableProvider};
 use scandal_parquet::ParquetPlanBuilder;
+use scandal_tokio::SharedIoPump;
 use scandal_vortex::VortexPlanBuilder;
 use tokio::runtime::Builder as RuntimeBuilder;
 use vortex::VortexSessionDefault;
@@ -545,9 +547,9 @@ fn run_sync_pull_scan(
                 let drv_c = Arc::clone(&driver);
                 let rows_ref = &total_rows;
                 s.spawn(move || {
-                    let mut scanner = SyncArrayScanner::new(scan_c, 1, drv_c);
+                    let mut scanner = SyncPullScanner::new(scan_c, 1, drv_c);
                     let mut local_rows = 0_u64;
-                    while let Some(batch) = scanner.next_array().expect("sync pull") {
+                    while let Some(batch) = scanner.next_batch().expect("sync pull") {
                         local_rows += batch.num_rows() as u64;
                     }
                     rows_ref.fetch_add(local_rows, Ordering::Relaxed);
@@ -667,7 +669,7 @@ fn run_scan_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
             .as_ref()
             .is_none_or(|f| f.iter().any(|e| e == "sync-pq" || e == "sync-vx"))
     {
-        println!("\n--- Direct Core SyncArrayScanner (zero Tokio, all_cols_unfiltered) ---");
+        println!("\n--- Direct Core SyncPullScanner (zero Tokio, all_cols_unfiltered) ---");
         println!(
             "{:<14} {:>4} {:>10} {:>12} {:>8} {:>10}",
             "engine", "T", "med_ms", "Mrows/s", "eff", "rss_d_mb"

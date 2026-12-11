@@ -1,5 +1,6 @@
 //! Standalone benchmark, simulation, and dataset generation harness for `scandal`.
 
+pub mod compat;
 pub mod r#gen;
 pub mod http_proxy;
 pub mod runner;

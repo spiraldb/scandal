@@ -41,7 +41,7 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::budget::S3FifoCache;
 use scandal::compile::Blueprint;
-use scandal::host::{HostIoDriver, LocalFileDriver, ObjectStoreDriver};
+use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{
     CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadBatchStep,
 };
@@ -56,6 +56,7 @@ use scandal_bench::ThrottledObjectStore;
 use scandal_parquet::{
     ParquetMetadataLoader, ParquetPlanBuilder, ParquetSession, ParquetStatsExtractor,
 };
+use scandal_tokio::ObjectStoreDriver;
 use scandal_vortex::{VortexPlanBuilder, VortexSemiJoinZones};
 use vortex::VortexSessionDefault;
 use vortex_array::VortexSessionExecute;

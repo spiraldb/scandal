@@ -33,7 +33,7 @@ use memchr::memmem;
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjPath;
-use scandal::host::{HostIoDriver, LocalFileDriver, ObjectStoreDriver};
+use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity,
     ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
@@ -41,6 +41,7 @@ use scandal::io::{
 use scandal::kernel::RowSet;
 use scandal::morsel::ConjunctEwmaTable;
 use scandal_bench::ThrottledObjectStore;
+use scandal_tokio::ObjectStoreDriver;
 use vortex_array::buffer::BufferHandle;
 
 const ZONE_ROWS: usize = 8_000;

@@ -2,7 +2,7 @@
 //!
 //! 1. **Suite 1 — Host Adapter Zero-Tax Proof** (`lineitem_sf1`, `6,000,000` rows, NVMe `8T` & `16T`):
 //!    `raw_scan` (`Worker::step`) vs `host::RecordBatchStream` (DataFusion async `SendableRecordBatchStream`
-//!    partition shape) vs `host::SyncArrayScanner` (DuckDB `TableFunction` / ClickHouse `ISource` shape)
+//!    partition shape) vs `host::SyncPullScanner` (DuckDB `TableFunction` / ClickHouse `ISource` shape)
 //!    across BOTH **Vortex** and **Parquet**.
 //! 2. **Suite 2 — Mid-Scan `DynamicFilter` HashJoin Pushdown** (`lineitem_sf1_orderkey`, `6,000,000` rows,
 //!    NVMe `8T` & `s3_50ms` `8T`):
@@ -42,7 +42,7 @@ use roaring::RoaringTreemap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::budget::SegmentBudget;
 use scandal::compile::{Blueprint, ZoneStats};
-use scandal::host::{HostIoDriver, ObjectStoreDriver, RecordBatchStream, SyncArrayScanner};
+use scandal::host::HostIoDriver;
 use scandal::io::{PhysicalRead, ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, DynamicExpression, DynamicExpressionOptions,
@@ -56,10 +56,12 @@ use scandal::{
     ReadResult, RowSet, Scan, SortOrder, ZoneKeySpan,
 };
 use scandal_bench::ThrottledObjectStore;
+use scandal_bench::compat::{RecordBatchStream, SyncPullScanner};
 use scandal_bench::runner::pread_exact_uninit;
 use scandal_iceberg::{PosDeleteSource, PuffinDv};
 use scandal_orc::{OrcBlockCache, OrcBlockKey, OrcRowIndexZoneSource, OrcStripeLayout};
 use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
+use scandal_tokio::ObjectStoreDriver;
 use scandal_vortex::{VortexPlanBuilder, VortexSemiJoinZones};
 use vortex::VortexSessionDefault;
 use vortex::buffer::Alignment;
@@ -300,7 +302,7 @@ impl HostShape {
         match self {
             Self::RawScan => "raw_scan",
             Self::AsyncStream => "RecordBatchStream",
-            Self::SyncPull => "SyncArrayScanner",
+            Self::SyncPull => "SyncPullScanner",
         }
     }
 }
@@ -556,9 +558,9 @@ async fn bench_host_shape_nvme(
                     let drv_p: Arc<dyn HostIoDriver> = Arc::clone(&driver) as _;
                     hs.push(tokio::task::spawn_blocking(
                         move || -> vortex::error::VortexResult<usize> {
-                            let mut scanner = SyncArrayScanner::new(scan_p, 1, drv_p);
+                            let mut scanner = SyncPullScanner::new(scan_p, 1, drv_p);
                             let mut count = 0usize;
-                            while let Some(rb) = scanner.next_array()? {
+                            while let Some(rb) = scanner.next_batch()? {
                                 count += rb.num_rows();
                             }
                             Ok(count)

@@ -1,11 +1,11 @@
-//! Phase 3 Host Engine Embedding Kit E2E Proof (`DynamicFilter` + `RecordBatchStream` + `SyncArrayScanner`):
+//! Phase 3 Host Engine Embedding Kit E2E Proof (`DynamicFilter` + `RecordBatchStream` + `SyncPullScanner`):
 //! 1. Mid-scan `DynamicFilter` published after Batch #0 prunes `8/9` (`88.9% >= 80%`) of remaining
 //!    Vortex AND Parquet zones in **0 extra leaf I/O**, while tightening Zone 1's active chunk filter.
 //! 2. `LIMIT 100` (`with_row_limit(100)` and early stream/scanner `Drop`) stops cleanly with bounded
 //!    I/O, `cancelled_early == true`, and **0 leaked `SegmentBudget` permits** (`in_use_bytes() == 0`).
 //! 3. A single heterogeneous `Plan::Concat([Vortex, Parquet])` streams **bit-identical** Arrow
 //!    `RecordBatch`es through both async `RecordBatchStream` (over `ObjectStoreDriver`) and sync
-//!    `SyncArrayScanner` (over `MemoryObjectDriver`).
+//!    `SyncPullScanner` (over `MemoryObjectDriver`).
 
 #![allow(
     clippy::expect_used,
@@ -53,10 +53,7 @@ use vortex_session::VortexSession;
 
 use scandal::budget::SegmentBudget;
 use scandal::compile::Blueprint;
-use scandal::host::{
-    HostIoDriver, LocalFileDriver, MemoryObjectDriver, ObjectStoreDriver, PartitionStream,
-    RecordBatchStream, SharedIoPump, SyncArrayScanner,
-};
+use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
     BoundExpression, ColMask, DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource,
@@ -64,7 +61,9 @@ use scandal::plan::{
     root,
 };
 use scandal::scan::{OrderMode, Scan};
+use scandal_bench::compat::{PartitionStream, RecordBatchStream, SyncPullScanner};
 use scandal_parquet::ParquetPlanBuilder;
+use scandal_tokio::{ObjectStoreDriver, SharedIoPump};
 use scandal_vortex::VortexPlanBuilder;
 
 fn open_vortex_plan_sync(
@@ -370,8 +369,8 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
                 sched,
                 OrderMode::RowOrdered,
             ));
-            let mut scanner = SyncArrayScanner::new(scan, 1, Arc::clone(&drv) as _);
-            while scanner.next_array()?.is_some() {}
+            let mut scanner = SyncPullScanner::new(scan, 1, Arc::clone(&drv) as _);
+            while scanner.next_batch()?.is_some() {}
             drv.object_gets(obj) - open_gets
         };
         let full_pq_gets = {
@@ -392,8 +391,8 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
                 sched,
                 OrderMode::RowOrdered,
             ));
-            let mut scanner = SyncArrayScanner::new(scan, 1, Arc::clone(&drv) as _);
-            while scanner.next_array()?.is_some() {}
+            let mut scanner = SyncPullScanner::new(scan, 1, Arc::clone(&drv) as _);
+            while scanner.next_batch()?.is_some() {}
             drv.object_gets(obj) - open_gets
         };
 
@@ -473,7 +472,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         assert_eq!(vx_rows.len(), ZONE_ROWS + 151);
         assert_eq!(vx_rows.last().map(|(id, _)| *id), Some(450));
 
-        // --- 1B. Mid-Scan `DynamicFilter` (`InSet` + bounds) on Parquet via `SyncArrayScanner` ---
+        // --- 1B. Mid-Scan `DynamicFilter` (`InSet` + bounds) on Parquet via `SyncPullScanner` ---
         let pq_sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let pq_obj = pq_sched.register(ObjectSpec {
             len: Some(pq_bytes.len() as u64),
@@ -503,10 +502,10 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             OrderMode::RowOrdered,
         ));
         let mut pq_scanner =
-            SyncArrayScanner::new(Arc::clone(&pq_scan), 1, Arc::clone(&pq_drv) as _);
+            SyncPullScanner::new(Arc::clone(&pq_scan), 1, Arc::clone(&pq_drv) as _);
 
         let first_pq = pq_scanner
-            .next_array()?
+            .next_batch()?
             .ok_or_else(|| vortex_error::vortex_err!("missing first pq batch"))?;
         assert_eq!(first_pq.num_rows(), ZONE_ROWS);
         let pq_gets_after_b0 = pq_drv.object_gets(pq_obj) - pq_open_gets;
@@ -530,7 +529,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         assert_eq!(pq_gen, 1);
 
         let mut pq_batches = vec![first_pq];
-        while let Some(rb) = pq_scanner.next_array()? {
+        while let Some(rb) = pq_scanner.next_batch()? {
             pq_batches.push(rb);
         }
         let pq_tel = pq_scanner.telemetry();
@@ -603,7 +602,7 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
         )?);
 
-        // 1. Engine-enforced `LIMIT 100` (`with_row_limit(100)`) via `SyncArrayScanner`:
+        // 1. Engine-enforced `LIMIT 100` (`with_row_limit(100)`) via `SyncPullScanner`:
         let scan_lim = Arc::new(
             Scan::open_with_scheduler(
                 Arc::clone(&plan),
@@ -613,9 +612,9 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
             )
             .with_row_limit(100),
         );
-        let mut scanner = SyncArrayScanner::new(Arc::clone(&scan_lim), 1, Arc::clone(&drv) as _);
+        let mut scanner = SyncPullScanner::new(Arc::clone(&scan_lim), 1, Arc::clone(&drv) as _);
         let mut lim_batches = Vec::new();
-        while let Some(rb) = scanner.next_array()? {
+        while let Some(rb) = scanner.next_batch()? {
             lim_batches.push(rb);
         }
         let lim_tel = scanner.telemetry();
@@ -817,7 +816,7 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
             stream_batches.push(rb?);
         }
 
-        // --- Path B: Sync `SyncArrayScanner` backed by `MemoryObjectDriver` ---
+        // --- Path B: Sync `SyncPullScanner` backed by `MemoryObjectDriver` ---
         let sync_sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let sync_vx_id = sync_sched.register(ObjectSpec {
             len: Some(vx_bytes.len() as u64),
@@ -864,9 +863,9 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
             sync_sched,
             OrderMode::RowOrdered,
         ));
-        let mut pull_scanner = SyncArrayScanner::new(sync_scan, 4, mem_driver as _);
+        let mut pull_scanner = SyncPullScanner::new(sync_scan, 4, mem_driver as _);
         let mut pull_batches = Vec::new();
-        while let Some(rb) = pull_scanner.next_array()? {
+        while let Some(rb) = pull_scanner.next_batch()? {
             pull_batches.push(rb);
         }
 
@@ -968,9 +967,9 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
             sched,
             OrderMode::RowOrdered,
         ));
-        let mut scanner = SyncArrayScanner::new(scan, 1, drv as _);
+        let mut scanner = SyncPullScanner::new(scan, 1, drv as _);
         let mut total = 0;
-        while let Some(rb) = scanner.next_array()? {
+        while let Some(rb) = scanner.next_batch()? {
             total += rb.num_rows();
         }
         assert_eq!(
@@ -1021,11 +1020,11 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
         .with_skip_unselective_dynamic(false),
     );
     let leaf_scan = Arc::new(Scan::open(leaf_plan, leaf_bp, OrderMode::RowOrdered));
-    let mut leaf_scanner = SyncArrayScanner::new(leaf_scan, 1, Arc::new(MemoryObjectDriver::new()));
+    let mut leaf_scanner = SyncPullScanner::new(leaf_scan, 1, Arc::new(MemoryObjectDriver::new()));
     let rb = leaf_scanner
-        .next_array()?
+        .next_batch()?
         .ok_or_else(|| vortex_error::vortex_err!("expected filtered leaf batch"))?;
-    assert!(leaf_scanner.next_array()?.is_none());
+    assert!(leaf_scanner.next_batch()?.is_none());
     assert_eq!(
         rb.column(0).as_primitive::<Int64Type>().values(),
         &[25_i64, 40, 55]
