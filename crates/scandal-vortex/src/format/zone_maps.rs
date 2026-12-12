@@ -95,6 +95,16 @@ impl VortexFileMetadata {
         }
     }
 
+    /// Rows per zone of column `col`'s zone map, when it has one.
+    pub(super) fn zone_len(&self, col: FieldId) -> Option<u64> {
+        self.field_layout(col)?
+            .as_opt::<Zoned>()?
+            .zone_maps()
+            .first()
+            .and_then(|zm| u64::try_from(zm.zone_len()).ok())
+            .filter(|&zl| zl > 0)
+    }
+
     /// Where column `col`'s zone map lives, or `None` when it has no usable one.
     fn locate_zone_map(&self, col: FieldId) -> VortexResult<Option<ZoneMap>> {
         let Some(field_layout) = self.field_layout(col) else {

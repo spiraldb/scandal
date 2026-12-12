@@ -51,7 +51,9 @@ use futures::future::try_join_all;
 use rustc_hash::FxHashMap;
 use scandal::ScanQuery;
 use scandal::budget::S3FifoCache;
-use scandal::io::{CoalesceConfig, IoLimits, IoRequest, IoScheduler, ReadTarget};
+use scandal::compile::Blueprint;
+use scandal::format::{FileMetadata, FileScanRequest, ScanHints};
+use scandal::io::{CoalesceConfig, IoLimits, IoRequest, IoScheduler, ObjectId, ReadTarget};
 use scandal::plan::{
     ColMask, EvalCx, Field as VxField, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx,
     LeafNode, Plan, PlanSequence, ReadBuffers, RowSet, SeekGranularity,
@@ -60,7 +62,7 @@ use scandal::probe::{PointProbeProgress, Probe, ProbeBatch, ProbeWave, RandomPro
 use scandal::scan::OrderMode;
 use scandal_parquet::ParquetPlanBuilder;
 use scandal_tokio::SharedIoPump;
-use scandal_vortex::{VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder, VortexSharedState};
+use scandal_vortex::VortexPlanBuilder;
 use vortex_array::arrays::{ConstantArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability, PType, StructFields};
@@ -68,9 +70,8 @@ use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, Canonical, IntoArray, VortexSessionExecute};
 use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
 use vortex_error::{VortexResult, vortex_err};
-use vortex_layout::segments::SegmentSource;
 
-use crate::exec::{ScandalExec, UnreachableVortexSegSource, reconcile_batch};
+use crate::exec::{ScandalExec, reconcile_batch};
 use crate::expr::extract_dynamic_field_ids;
 use crate::provider::{
     CachedFileMetadata, ScandalFormat, drive_with_pump, register_storage_objects, vortex_to_df_err,
@@ -564,20 +565,19 @@ async fn hydrate_deferred_columns_via_random_probe(
                     .as_ref()
                     .and_then(|arr| arr.get(file_idx).cloned());
                 async move {
+                    if let Some(file) = cached_item
+                        .as_ref()
+                        .and_then(CachedFileMetadata::file_metadata)
+                    {
+                        return plan_for_row_addresses(file, obj_id, &sched, &pmp).await;
+                    }
                     match fmt {
                         ScandalFormat::Parquet => {
                             let builder = ParquetPlanBuilder::new(s.clone(), obj_id)
                                 .with_object_identity(obj_ident)
                                 .with_file_len(file_len.unwrap_or(0))
                                 .with_target_morsel_rows(Some(1));
-                            if let Some(CachedFileMetadata::Parquet(file)) = cached_item {
-                                builder
-                                    .build_with_schema_map(
-                                        Arc::clone(file.metadata()),
-                                        file.schema_map().clone(),
-                                    )
-                                    .map_err(vortex_to_df_err)
-                            } else {
+                            {
                                 let scope = sched.scope();
                                 let mut io_sess = sched.session(&scope);
                                 let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
@@ -595,49 +595,16 @@ async fn hydrate_deferred_columns_via_random_probe(
                             }
                         }
                         ScandalFormat::Vortex => {
-                            if let Some(CachedFileMetadata::Vortex(file)) = cached_item {
-                                let (footer, zone_segments, decoded_zone_stats) = (
-                                    file.footer().clone(),
-                                    Arc::clone(file.zone_segments()),
-                                    Arc::clone(file.zone_stats_cache()),
-                                );
-                                let registry = VortexLowererRegistry::with_builtins();
-                                let shared_state = Arc::new(
-                                    VortexSharedState::with_preloaded_segments(
-                                        (*zone_segments).clone(),
-                                    )
-                                    .with_zone_stats_cache(Arc::clone(&decoded_zone_stats))
-                                    .with_defer_canonical(true),
-                                );
-                                let segments: Arc<dyn SegmentSource> =
-                                    Arc::new(UnreachableVortexSegSource);
-                                let cx = VortexLowerCx::new(
-                                    &registry,
-                                    segments,
-                                    Arc::clone(footer.segment_map()),
-                                    &s,
-                                    obj_id,
-                                    Arc::new(AtomicU64::new(1)),
-                                )
-                                .with_object_identity(Some(obj_ident))
-                                .with_window_and_state(None, shared_state);
-                                registry
-                                    .lower(footer.layout(), &cx)
-                                    .map_err(vortex_to_df_err)
-                            } else {
-                                let scope = sched.scope();
-                                let mut io_sess = sched.session(&scope);
-                                let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
-                                let builder = VortexPlanBuilder::new(s.clone(), obj_id)
-                                    .with_object_identity(obj_ident);
-                                let (_, plan) = drive_with_pump(
-                                    builder.open_sans_io(file_len, &mut io_cx),
-                                    &pmp,
-                                )
-                                .await
-                                .map_err(vortex_to_df_err)?;
-                                Ok(plan)
-                            }
+                            let scope = sched.scope();
+                            let mut io_sess = sched.session(&scope);
+                            let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
+                            let builder = VortexPlanBuilder::new(s.clone(), obj_id)
+                                .with_object_identity(obj_ident);
+                            let (_, plan) =
+                                drive_with_pump(builder.open_sans_io(file_len, &mut io_cx), &pmp)
+                                    .await
+                                    .map_err(vortex_to_df_err)?;
+                            Ok(plan)
                         }
                         other => Err(DataFusionError::Internal(format!(
                             "Unsupported ScandalFormat {other:?} in ScandalProbeHydrateExec"
@@ -1383,4 +1350,27 @@ impl LeafNode for EmptyExtendedLeaf {
     ) -> VortexResult<ArrayRef> {
         Canonical::try_empty(&self.dtype).map(IntoArray::into_array)
     }
+}
+
+/// Plans all of cached `file`, unpruned, for reading rows by address.
+async fn plan_for_row_addresses(
+    file: &dyn FileMetadata,
+    object: ObjectId,
+    scheduler: &Arc<IoScheduler>,
+    pump: &Arc<SharedIoPump>,
+) -> DFResult<Arc<Plan>> {
+    let blueprint =
+        Blueprint::compile(file.dtype(), None, ColMask::all()).map_err(vortex_to_df_err)?;
+    let request = FileScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
+        row_address: true,
+        random_access: true,
+        ..ScanHints::default()
+    });
+    let scope = scheduler.scope();
+    let mut session = scheduler.session(&scope);
+    let mut io = IoCx::new(scheduler, &mut session, Some(&scope));
+    Ok(drive_with_pump(file.plan(object, &request, &mut io), pump)
+        .await
+        .map_err(vortex_to_df_err)?
+        .plan)
 }

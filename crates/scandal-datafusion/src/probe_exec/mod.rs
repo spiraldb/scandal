@@ -44,9 +44,10 @@ use scandal_tokio::SharedIoPump;
 use scandal_vortex::{VortexPlanBuilder, VortexSemiJoinZones, VortexSortedProbeExt};
 use tokio::sync::OnceCell;
 use vortex_array::VortexSessionExecute;
-use vortex_array::buffer::BufferHandle;
 use vortex_arrow::{ArrowExportOptions, ExecuteArrowExt};
 use vortex_session::VortexSession;
+
+mod cached;
 
 use crate::exec::{ScandalExec, UnreachableVortexSegSource, reconcile_batch};
 use crate::provider::{
@@ -387,129 +388,88 @@ impl ScandalSortedProbeExec {
                 .probe_source
                 .cached_metadata()
                 .and_then(|arr| arr.get(file_idx).cloned());
+            if let Some(file) = cached_item
+                .as_ref()
+                .and_then(CachedFileMetadata::file_metadata)
+            {
+                let probes = self
+                    .plan_cached_probes::<K>(
+                        file,
+                        obj_id,
+                        &proj_mask,
+                        &sorted_keys,
+                        src_cfg.target_morsel_rows,
+                        splits_per_file,
+                        &scheduler,
+                        &pump,
+                    )
+                    .await?;
+                all_probes.extend(probes);
+                continue;
+            }
             match self.probe_source.format() {
                 ScandalFormat::Parquet => {
                     let len = file_len.unwrap_or(0);
-                    if let Some(CachedFileMetadata::Parquet(file)) = cached_item {
-                        let (metadata, schema_map) =
-                            (Arc::clone(file.metadata()), file.schema_map().clone());
-                        let num_rgs = metadata.num_row_groups();
-                        if num_rgs == 0 {
-                            continue;
-                        }
-                        let file_splits = splits_per_file.min(num_rgs).max(1);
-                        for s in 0..file_splits {
-                            let rg_lo = s * num_rgs / file_splits;
-                            let rg_hi = (s + 1) * num_rgs / file_splits;
-                            if rg_lo >= rg_hi {
-                                continue;
-                            }
-                            let probe = ParquetPlanBuilder::new(session.clone(), obj_id)
-                                .with_object_identity(obj_ident.clone())
-                                .with_file_len(len)
-                                .with_sorted_key_col(self.probe_key_col)
-                                .with_surviving_row_groups((rg_lo..rg_hi).collect())
-                                .build_semi_join_with_schema_map::<K>(
-                                    Arc::clone(&metadata),
-                                    schema_map.clone(),
-                                    self.probe_key_col,
-                                    proj_mask.clone(),
-                                    self.sort_order,
-                                    SortedProbeOrderMode::Unordered,
-                                    Arc::clone(&scheduler),
-                                )
-                                .map_err(vortex_to_df_err)?
-                                .with_match_mode(self.match_mode);
-                            all_probes.push(probe);
-                        }
-                    } else {
-                        let builder = ParquetPlanBuilder::new(session.clone(), obj_id)
-                            .with_object_identity(obj_ident.clone())
-                            .with_file_len(len)
-                            .with_sorted_key_col(self.probe_key_col);
+                    let builder = ParquetPlanBuilder::new(session.clone(), obj_id)
+                        .with_object_identity(obj_ident.clone())
+                        .with_file_len(len)
+                        .with_sorted_key_col(self.probe_key_col);
+                    let io_scope = scheduler.scope();
+                    let mut io_sess = scheduler.session(&io_scope);
+                    let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&io_scope));
+                    let probe = drive_with_pump(
+                        builder.open_semi_join::<K>(
+                            len,
+                            self.probe_key_col,
+                            proj_mask.clone(),
+                            self.sort_order,
+                            SortedProbeOrderMode::Unordered,
+                            Arc::clone(&scheduler),
+                            &mut io_cx,
+                        ),
+                        &pump,
+                    )
+                    .await
+                    .map_err(vortex_to_df_err)?
+                    .with_match_mode(self.match_mode);
+                    all_probes.push(probe);
+                }
+                ScandalFormat::Vortex => {
+                    let (footer, plan) = {
                         let io_scope = scheduler.scope();
                         let mut io_sess = scheduler.session(&io_scope);
                         let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&io_scope));
-                        let probe = drive_with_pump(
-                            builder.open_semi_join::<K>(
-                                len,
+                        let builder = VortexPlanBuilder::new(session.clone(), obj_id)
+                            .with_object_identity(obj_ident.clone())
+                            .with_target_morsel_rows(src_cfg.target_morsel_rows);
+                        let (footer, default_plan) =
+                            drive_with_pump(builder.open_sans_io(file_len, &mut io_cx), &pump)
+                                .await
+                                .map_err(vortex_to_df_err)?;
+                        let plan = if src_cfg.target_morsel_rows.is_none()
+                            && let Ok(Some(spec)) = VortexSemiJoinZones::resolve_spec(
+                                &footer,
                                 self.probe_key_col,
-                                proj_mask.clone(),
-                                self.sort_order,
-                                SortedProbeOrderMode::Unordered,
-                                Arc::clone(&scheduler),
-                                &mut io_cx,
-                            ),
-                            &pump,
-                        )
-                        .await
-                        .map_err(vortex_to_df_err)?
-                        .with_match_mode(self.match_mode);
-                        all_probes.push(probe);
-                    }
-                }
-                ScandalFormat::Vortex => {
-                    let (footer, plan, preloaded_zones) =
-                        if let Some(CachedFileMetadata::Vortex(file)) = cached_item {
-                            let (footer, zone_segments) =
-                                (file.footer().clone(), Arc::clone(file.zone_segments()));
-                            let zone_target = src_cfg.target_morsel_rows.or_else(|| {
-                                VortexSemiJoinZones::resolve_spec(
-                                    &footer,
-                                    self.probe_key_col,
-                                    obj_id,
-                                    session,
-                                )
-                                .ok()
-                                .flatten()
-                                .map(|s| s.zone_len)
-                            });
-                            let plan = VortexPlanBuilder::new(session.clone(), obj_id)
+                                obj_id,
+                                session,
+                            ) {
+                            VortexPlanBuilder::new(session.clone(), obj_id)
                                 .with_object_identity(obj_ident.clone())
-                                .with_target_morsel_rows(zone_target)
+                                .with_target_morsel_rows(Some(spec.zone_len))
                                 .build(
                                     footer.layout(),
                                     Arc::new(UnreachableVortexSegSource),
                                     Arc::clone(footer.segment_map()),
                                 )
-                                .map_err(vortex_to_df_err)?;
-                            (footer, plan, Some(zone_segments))
+                                .map_err(vortex_to_df_err)?
                         } else {
-                            let io_scope = scheduler.scope();
-                            let mut io_sess = scheduler.session(&io_scope);
-                            let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&io_scope));
-                            let builder = VortexPlanBuilder::new(session.clone(), obj_id)
-                                .with_object_identity(obj_ident.clone())
-                                .with_target_morsel_rows(src_cfg.target_morsel_rows);
-                            let (footer, default_plan) =
-                                drive_with_pump(builder.open_sans_io(file_len, &mut io_cx), &pump)
-                                    .await
-                                    .map_err(vortex_to_df_err)?;
-                            let plan = if src_cfg.target_morsel_rows.is_none()
-                                && let Ok(Some(spec)) = VortexSemiJoinZones::resolve_spec(
-                                    &footer,
-                                    self.probe_key_col,
-                                    obj_id,
-                                    session,
-                                ) {
-                                VortexPlanBuilder::new(session.clone(), obj_id)
-                                    .with_object_identity(obj_ident.clone())
-                                    .with_target_morsel_rows(Some(spec.zone_len))
-                                    .build(
-                                        footer.layout(),
-                                        Arc::new(UnreachableVortexSegSource),
-                                        Arc::clone(footer.segment_map()),
-                                    )
-                                    .map_err(vortex_to_df_err)?
-                            } else {
-                                default_plan
-                            };
-                            (footer, plan, None)
+                            default_plan
                         };
+                        (footer, plan)
+                    };
 
                     let resolved_spans = resolve_vortex_zone_spans::<K>(
                         &footer,
-                        preloaded_zones.as_deref(),
                         self.probe_key_col,
                         obj_id,
                         session,
@@ -1007,10 +967,8 @@ fn build_partition_probe_stream<K: ProbeKey + Send + Sync + 'static>(
     Box::pin(RecordBatchStreamAdapter::new(out_schema, stream))
 }
 
-#[expect(clippy::too_many_arguments)]
 async fn resolve_vortex_zone_spans<K: ProbeKey>(
     footer: &vortex_file::Footer,
-    preloaded_zones: Option<&rustc_hash::FxHashMap<u32, BufferHandle>>,
     key_col: FieldId,
     object_id: scandal::io::ObjectId,
     session: &VortexSession,
@@ -1025,14 +983,7 @@ async fn resolve_vortex_zone_spans<K: ProbeKey>(
     };
     let mut out = Vec::new();
     for spec in specs {
-        let cached_handle = preloaded_zones.and_then(|map| {
-            let seg_ids = spec.stats_layout.segment_ids();
-            let seg_id = seg_ids.first()?;
-            map.get(&(**seg_id)).cloned()
-        });
-        let handle = if let Some(h) = cached_handle {
-            h
-        } else {
+        let handle = {
             let scope = scheduler.scope();
             let mut io_sess = scheduler.session(&scope);
             let mut builder = ReadBatchBuilder::with_capacity(1);

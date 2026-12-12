@@ -173,7 +173,17 @@ impl FileMetadata for VortexFileMetadata {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<FilePlan>> {
         async move {
-            let params = VortexScanParams::for_request(request, self.dtype());
+            let mut params = VortexScanParams::for_request(request, self.dtype());
+            // An ordered scan over fine zones gets one morsel per zone of the key's zone map,
+            // so each morsel lines up with the zone statistics `zone_aggregates` answers from.
+            if let Some(ordered) = request.hints.ordered
+                && ordered.fine_zones
+                && params.target_morsel_rows.is_none()
+                && let Some(zone_len) = self.zone_len(ordered.column)
+            {
+                params.target_morsel_rows = Some(zone_len);
+                params.prefer_natural_chunks = false;
+            }
             let (plan, dynamic_zones_pruned) = self.plan_scan(object, &params, io).await?;
             Ok(FilePlan {
                 plan,

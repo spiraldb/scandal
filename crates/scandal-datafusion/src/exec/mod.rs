@@ -1272,6 +1272,7 @@ impl ScandalExec {
                                     }
                                 }),
                                 row_address: with_row_addr,
+                                random_access: false,
                             }),
                     );
                     let open_futs =

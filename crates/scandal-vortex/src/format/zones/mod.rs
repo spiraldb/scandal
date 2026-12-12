@@ -38,12 +38,11 @@ impl VortexFileMetadata {
                     let start = u64::try_from(z).ok()?.checked_mul(zone_len)?;
                     (start < rows).then(|| FileZone {
                         rows: zone_len.min(rows - start),
+                        // Bounds include truncated and byte-bounded ones; exactness still
+                        // needs both true extremes.
                         stats: ZoneStats {
-                            min: entry.min.as_ref().map(ZoneStats::widen_min_zero),
-                            max: entry.max.as_ref().map(ZoneStats::widen_max_zero),
-                            null_count: entry.null_count,
-                            nan_count: (!entry.has_nan).then_some(0),
                             is_exact: entry.min.is_some() && entry.max.is_some(),
+                            ..entry.zone_stats.clone()
                         },
                         sorted_descending: file_sorted.or(entry.is_sorted.then_some(false)),
                     })

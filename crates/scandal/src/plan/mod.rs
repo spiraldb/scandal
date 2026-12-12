@@ -6,6 +6,8 @@ pub mod traits;
 pub mod unnest;
 
 mod is_sorted_desc;
+mod runs;
+mod value_bound;
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -17,6 +19,7 @@ pub use combinators::{
 };
 pub use is_sorted_desc::IsSortedDescending;
 pub use query::ScanQuery;
+pub use runs::PlanRun;
 pub use traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
@@ -38,6 +41,7 @@ pub use traits::{
     select_exclude, var,
 };
 pub use unnest::{UnnestNullHandling, UnnestSpec};
+pub use value_bound::{ValueBound, ValueBoundOptions};
 
 /// ABA-safe identity map/set key pinning an [`Arc<T>`] for the key's entire lifetime.
 ///
