@@ -13,7 +13,7 @@ use scandal::plan::{
     EvalCx, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers, RowSet,
     SeekGranularity,
 };
-use vortex_array::arrays::{BoolArray, PrimitiveArray, VarBinViewArray};
+use vortex_array::arrays::{BoolArray, ExtensionArray, PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::DType;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
@@ -155,8 +155,13 @@ impl LeafNode for ColumnStreamLeaf {
             Validity::NonNullable
         };
         match self.column.kind {
-            OrcColumnKind::Int32 | OrcColumnKind::Date32 => {
-                fixed(payload, &rows, i32::from_le_bytes, validity)
+            OrcColumnKind::Int32 => fixed(payload, &rows, i32::from_le_bytes, validity),
+            OrcColumnKind::Date32 => {
+                let days = fixed(payload, &rows, i32::from_le_bytes, validity)?;
+                let DType::Extension(ext) = self.column.dtype() else {
+                    vortex_bail!("ORC dates are an extension type");
+                };
+                Ok(ExtensionArray::try_new(ext, days)?.into_array())
             }
             OrcColumnKind::Int64 => fixed(payload, &rows, i64::from_le_bytes, validity),
             OrcColumnKind::Float64 => fixed(payload, &rows, f64::from_le_bytes, validity),

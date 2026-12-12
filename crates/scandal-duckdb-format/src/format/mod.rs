@@ -22,7 +22,7 @@ use scandal::plan::{AggRequest, EvidenceSource, IoCx};
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::catalog::DuckDbTableMeta;
 use crate::deser::MetadataBlockStore;
@@ -91,6 +91,8 @@ pub struct DuckDbFileMetadata {
     meta_store: Arc<MetadataBlockStore>,
     lazy_row_groups: bool,
     live_rows: u64,
+    /// Rows across every `RowGroup`, deleted tuples included.
+    physical_rows: u64,
     /// Zone answers already computed, shared by clones.
     zone_answers: Arc<ZoneAnswerCache>,
 }
@@ -130,11 +132,13 @@ impl DuckDbFileMetadata {
         lazy_row_groups: bool,
     ) -> Self {
         let live_rows = table.live_row_count();
+        let physical_rows = table.row_groups.iter().map(|rg| rg.tuple_count).sum();
         Self {
             table,
             meta_store,
             lazy_row_groups,
             live_rows,
+            physical_rows,
             zone_answers: Arc::default(),
         }
     }
@@ -164,9 +168,10 @@ impl DuckDbFileMetadata {
         object: ObjectId,
         request: &FileScanRequest,
         io: &mut IoCx<'_>,
-    ) -> (Vec<usize>, u64) {
+    ) -> (Vec<usize>, u64, u64) {
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         let mut surviving = Vec::with_capacity(self.table.row_groups.len());
+        let mut static_pruned = 0_u64;
         let mut dynamic_pruned = 0_u64;
         for (rg, meta) in self.table.row_groups.iter().enumerate() {
             if meta.tuple_count == 0 {
@@ -184,9 +189,11 @@ impl DuckDbFileMetadata {
                 && !falsifies(&request.static_conjuncts, &evidence, io, &mut ctx)
             {
                 dynamic_pruned += 1;
+            } else {
+                static_pruned += 1;
             }
         }
-        (surviving, dynamic_pruned)
+        (surviving, static_pruned, dynamic_pruned)
     }
 }
 
@@ -213,10 +220,10 @@ impl FileMetadata for DuckDbFileMetadata {
         &self.table.struct_dtype
     }
 
-    /// Rows that survive the table's committed deletes. Plans and zones address physical rows,
-    /// deleted ones included, so they may hold more.
+    /// The table's physical rows, deleted tuples included, as its plans and zones address them.
+    /// The rows that survive its committed deletes are what `summarize` answers for `count`.
     fn row_count(&self) -> u64 {
-        self.live_rows
+        self.physical_rows
     }
 
     fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
@@ -240,6 +247,11 @@ impl FileMetadata for DuckDbFileMetadata {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<FilePlan>> {
         async move {
+            // A table's row groups are not placed in table rows when planned, so deletes from
+            // outside the file cannot be sliced; its own deleted tuples are applied as usual.
+            if request.deletes.is_some() {
+                vortex_bail!("DuckDB tables cannot apply deletes from outside the file");
+            }
             let builder = DuckDbPlanBuilder::new(
                 object,
                 Arc::clone(&self.table),
@@ -250,9 +262,11 @@ impl FileMetadata for DuckDbFileMetadata {
                 // Row addresses span the whole table, so nothing is pruned at open time.
                 return Ok(FilePlan::new(builder.build()?));
             }
-            let (surviving, dynamic_zones_pruned) = self.surviving_row_groups(object, request, io);
+            let (surviving, static_zones_pruned, dynamic_zones_pruned) =
+                self.surviving_row_groups(object, request, io);
             Ok(FilePlan {
                 plan: builder.with_surviving_row_groups(surviving).build()?,
+                static_zones_pruned,
                 dynamic_zones_pruned,
             })
         }

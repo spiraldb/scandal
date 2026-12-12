@@ -1,8 +1,10 @@
 //! The stripe's column descriptors and the byte codec of its `StripeFooter` and `IndexStreams`.
 
+use vortex_array::dtype::extension::ExtDType;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
-use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_error::{VortexExpect, VortexResult, vortex_bail, vortex_err};
+use vortex_temporal::datetime::{Date, TimeUnit};
 
 /// A column's physical type in a stripe.
 #[repr(u8)]
@@ -42,11 +44,17 @@ impl OrcColumnKind {
         self as u8
     }
 
-    /// The Vortex type a scan emits for this kind (dates as their `i32` day numbers).
+    /// The Vortex type a scan emits for this kind; dates are Vortex dates in days, stored as
+    /// `i32` day numbers.
     #[must_use]
-    pub const fn dtype(self, nullability: Nullability) -> DType {
+    pub fn dtype(self, nullability: Nullability) -> DType {
         match self {
-            Self::Int32 | Self::Date32 => DType::Primitive(PType::I32, nullability),
+            Self::Date32 => DType::Extension(
+                ExtDType::<Date>::try_new(TimeUnit::Days, nullability)
+                    .vortex_expect("days are a date unit")
+                    .erased(),
+            ),
+            Self::Int32 => DType::Primitive(PType::I32, nullability),
             Self::Int64 => DType::Primitive(PType::I64, nullability),
             Self::Float64 => DType::Primitive(PType::F64, nullability),
             Self::Utf8 => DType::Utf8(nullability),
@@ -60,7 +68,13 @@ impl OrcColumnKind {
             return Ok(None);
         }
         Ok(Some(match self {
-            Self::Int32 | Self::Date32 => Scalar::from(i32::from_le_bytes(cur.array()?)),
+            Self::Int32 => Scalar::from(i32::from_le_bytes(cur.array()?)),
+            Self::Date32 => {
+                let DType::Extension(ext) = self.dtype(Nullability::NonNullable) else {
+                    vortex_bail!("ORC dates are an extension type");
+                };
+                Scalar::extension_ref(ext, Scalar::from(i32::from_le_bytes(cur.array()?)))
+            }
             Self::Int64 => Scalar::from(i64::from_le_bytes(cur.array()?)),
             Self::Float64 => Scalar::from(f64::from_le_bytes(cur.array()?)),
             Self::Bool => Scalar::from(cur.u8()? != 0),

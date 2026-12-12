@@ -20,9 +20,8 @@ use futures::TryStreamExt;
 use object_store::local::LocalFileSystem;
 use tokio::runtime::{Handle, RuntimeFlavor};
 
-use crate::provider::{
-    ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
-};
+use crate::formats::ScandalFormat;
+use crate::provider::{ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider};
 
 /// Registers `scandal_parquet(path)`, `scandal_vortex(path)` and, with the `duckdb` feature,
 /// `scandal_duckdb(path, table)` on `ctx`, each with the default [`ScandalTableConfig`].
@@ -77,25 +76,13 @@ impl ScandalTableFunction {
     }
 
     /// Positional arguments after the path.
-    fn extra_arguments(&self) -> &'static [&'static str] {
-        match self.format {
-            #[cfg(feature = "duckdb")]
-            ScandalFormat::DuckDb => &["table"],
-            _ => &[],
-        }
+    const fn extra_arguments(&self) -> &'static [&'static str] {
+        self.format.table_function_arguments()
     }
 
     /// The provider config for one call: the function's config plus any per-call arguments.
     fn table_config(&self, args: &[String]) -> ScandalTableConfig {
-        #[cfg(feature = "duckdb")]
-        if self.format == ScandalFormat::DuckDb {
-            return ScandalTableConfig {
-                duckdb_table: args.first().cloned(),
-                ..self.config.clone()
-            };
-        }
-        let _ = args;
-        self.config.clone()
+        self.format.configure(self.config.clone(), args)
     }
 
     async fn open(
@@ -154,14 +141,6 @@ impl fmt::Debug for ScandalTableFunction {
 impl TableFunctionImpl for ScandalTableFunction {
     fn call_with_args(&self, args: TableFunctionArgs) -> DFResult<Arc<dyn TableProvider>> {
         let name = self.name();
-        match self.format {
-            ScandalFormat::Mixed => return plan_err!("{name}: mixed tables are not path-based"),
-            #[cfg(feature = "iceberg")]
-            ScandalFormat::Iceberg => {
-                return plan_err!("{name}: Iceberg tables are not path-based");
-            }
-            _ => {}
-        }
         let expected = 1 + self.extra_arguments().len();
         let exprs = args.exprs();
         if exprs.len() != expected {

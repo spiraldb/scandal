@@ -4,7 +4,6 @@
 use scandal_tokio::ScanRuntime;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_schema::{DataType, Field as ArrowField, Schema, SchemaRef, SortOptions};
 use datafusion::common::config::ConfigOptions;
@@ -26,7 +25,6 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use futures::future::try_join_all;
 use futures::stream::FuturesUnordered;
 use futures::{StreamExt, TryStreamExt};
-use object_store::ObjectStoreExt;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use scandal::compile::Blueprint;
@@ -35,10 +33,7 @@ use scandal::io::{IoIntent, IoLimits, IoScheduler, ObjectSpec};
 use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan, ScanQuery};
 use scandal::scan::{OrderMode, Scan};
 use scandal::{ScanKvCache, ScanOptions};
-use scandal_parquet::ParquetPlanBuilder;
-use scandal_parquet::format::dict_pushdown_cols;
 use scandal_tokio::SharedIoPump;
-use scandal_vortex::{DEFAULT_VORTEX_MORSEL_ROWS, VortexPlanBuilder};
 use tokio::sync::OnceCell;
 use vortex_array::dtype::DType;
 use vortex_arrow::ArrowSessionExt;
@@ -50,11 +45,8 @@ use crate::expr::{
     extract_open_time_dynamic_pruning_opts, remap_physical_expr_to_table, translate_physical_expr,
 };
 use crate::provider::{
-    CachedFileMetadata, RegisteredMixedPartition, ScandalFormat, ScandalStorage,
-    ScandalTableConfig, build_schema_statistics, drive_with_pump, object_identity_from_meta,
-    predicate_touches_struct_col, register_mixed_partitions,
-    register_mixed_partitions_with_runtime, register_storage_objects,
-    register_storage_objects_with_runtime, vortex_to_df_err,
+    ScandalFile, ScandalStorage, ScandalTableConfig, build_schema_statistics, format_names,
+    register_storage_objects, register_storage_objects_with_runtime, vortex_to_df_err,
 };
 
 // Combined `scandal` worker telemetry and `SharedIoPump` I/O wake-lag diagnostics for a [`ScandalExec`].
@@ -68,6 +60,7 @@ mod stream;
 pub(crate) use announce::infer_plan_dtype;
 use announce::*;
 use open_file::FilePlanner;
+pub(crate) use open_file::PlanningPruned;
 pub use shared::ScandalExecTelemetry;
 pub(crate) use shared::{ExecStreamTicket, GlobalScanCounters, SharedScanState, StreamSlotTracker};
 pub(crate) use stream::reconcile_batch;
@@ -93,7 +86,7 @@ impl OrderedScanSpec {
 
 #[derive(Debug)]
 pub struct ScandalExec {
-    format: ScandalFormat,
+    files: Arc<[ScandalFile]>,
     storage: ScandalStorage,
     table_schema: SchemaRef,
     projected_schema: SchemaRef,
@@ -108,6 +101,7 @@ pub struct ScandalExec {
     output_partitions: usize,
     total_rows: u64,
     total_bytes: u64,
+    rows_exact: bool,
     lazy_files: bool,
     order_mode: OrderMode,
     ordered_sort_spec: Option<OrderedScanSpec>,
@@ -116,7 +110,6 @@ pub struct ScandalExec {
     zone_sort_order: Option<(FieldId, SortOptions)>,
     nested_field_masks: Option<Arc<[FieldMask]>>,
     file_int_bounds: Arc<FxHashMap<FieldId, (i64, i64)>>,
-    cached_files: Option<Arc<[CachedFileMetadata]>>,
     kv_cache: Option<Arc<ScanKvCache>>,
     config: ScandalTableConfig,
     vortex_session: VortexSession,
@@ -131,10 +124,11 @@ pub struct ScandalExec {
 }
 
 impl ScandalExec {
-    /// Constructs a [`ScandalExec`] over `storage` with initial projection, filters, and limit.
+    /// Constructs a [`ScandalExec`] over `files`, one per object of `storage`, with initial
+    /// projection, filters, and limit.
     #[expect(clippy::too_many_arguments)]
     pub fn try_new(
-        format: ScandalFormat,
+        files: Arc<[ScandalFile]>,
         storage: ScandalStorage,
         table_schema: SchemaRef,
         projection: Vec<usize>,
@@ -198,7 +192,7 @@ impl ScandalExec {
             .map(Arc::clone);
 
         Ok(Self {
-            format,
+            files,
             storage,
             table_schema,
             projected_schema,
@@ -213,6 +207,7 @@ impl ScandalExec {
             output_partitions: partitions,
             total_rows,
             total_bytes,
+            rows_exact: true,
             lazy_files: false,
             order_mode: OrderMode::Unordered,
             ordered_sort_spec: None,
@@ -221,7 +216,6 @@ impl ScandalExec {
             zone_sort_order: None,
             nested_field_masks: None,
             file_int_bounds: Arc::new(FxHashMap::default()),
-            cached_files: None,
             kv_cache,
             config,
             vortex_session,
@@ -251,10 +245,11 @@ impl ScandalExec {
         self
     }
 
-    /// Attaches pre-parsed file footers & zone-index segments cached at table registration.
+    /// Marks whether `total_rows` counts the table's live rows exactly, rather than bounding
+    /// them because a file may delete rows its metadata cannot count.
     #[must_use]
-    pub fn with_cached_metadata(mut self, cached_files: Option<Arc<[CachedFileMetadata]>>) -> Self {
-        self.cached_files = cached_files;
+    pub const fn with_rows_exact(mut self, rows_exact: bool) -> Self {
+        self.rows_exact = rows_exact;
         self
     }
 
@@ -348,10 +343,24 @@ impl ScandalExec {
         ScandalExecTelemetry { scan, pump }
     }
 
-    /// Backing file format (`Vortex` or `Parquet`).
+    /// The scanned files, one per object of [`Self::storage`].
     #[must_use]
-    pub const fn format(&self) -> ScandalFormat {
-        self.format
+    pub const fn files(&self) -> &Arc<[ScandalFile]> {
+        &self.files
+    }
+
+    /// The scanned files' format names, distinct, in file order (`"parquet+vortex"`).
+    #[must_use]
+    pub fn format_names(&self) -> String {
+        format_names(&self.files)
+    }
+
+    /// Every file's metadata, when registration kept all of it.
+    pub(crate) fn all_file_metadata(&self) -> Option<Vec<Arc<dyn scandal::format::FileMetadata>>> {
+        self.files
+            .iter()
+            .map(|file| file.metadata().map(Arc::clone))
+            .collect()
     }
 
     /// Backing storage specification.
@@ -585,12 +594,6 @@ impl ScandalExec {
         next
     }
 
-    /// Pre-parsed file footers & zone-index cache, if present.
-    #[must_use]
-    pub const fn cached_metadata(&self) -> Option<&Arc<[CachedFileMetadata]>> {
-        self.cached_files.as_ref()
-    }
-
     /// Configured `VortexSession`.
     #[must_use]
     pub const fn vortex_session(&self) -> &VortexSession {
@@ -603,10 +606,11 @@ impl ScandalExec {
         &self.config
     }
 
-    /// Returns `true` iff any backing file or partition carries row-level delete vectors.
+    /// Returns `true` iff any file may hold rows its plans delete, so its metadata (row counts,
+    /// zone statistics) may describe rows a scan never returns.
     #[must_use]
     pub fn has_deletes(&self) -> bool {
-        self.storage.has_deletes() || self.config.has_deletes
+        self.config.has_deletes || self.files.iter().any(ScandalFile::may_have_deletes)
     }
 
     /// Static predicates pushed down into this scan.
@@ -656,7 +660,7 @@ impl ScandalExec {
         let metrics = ExecutionPlanMetricsSet::new();
         let global_counters = Arc::new(GlobalScanCounters::new(&metrics));
         Self {
-            format: self.format,
+            files: Arc::clone(&self.files),
             storage: self.storage.clone(),
             table_schema: Arc::clone(&self.table_schema),
             projected_schema: Arc::clone(&self.projected_schema),
@@ -671,6 +675,7 @@ impl ScandalExec {
             output_partitions: self.output_partitions,
             total_rows: self.total_rows,
             total_bytes: self.total_bytes,
+            rows_exact: self.rows_exact,
             lazy_files: self.lazy_files,
             order_mode: self.order_mode,
             ordered_sort_spec: self.ordered_sort_spec.clone(),
@@ -679,7 +684,6 @@ impl ScandalExec {
             zone_sort_order: self.zone_sort_order,
             nested_field_masks: self.nested_field_masks.as_ref().map(Arc::clone),
             file_int_bounds: Arc::clone(&self.file_int_bounds),
-            cached_files: self.cached_files.as_ref().map(Arc::clone),
             kv_cache: self.kv_cache.as_ref().map(Arc::clone),
             config: self.config.clone(),
             vortex_session: self.vortex_session.clone(),
@@ -745,7 +749,7 @@ impl ScandalExec {
         Arc<IoScheduler>,
         Arc<SharedIoPump>,
         bool,
-        u64,
+        Arc<PlanningPruned>,
     )>
     where
         F: Fn(&DType, &[PushedPredicate]) -> DFResult<Arc<Blueprint>> + Send + Sync,
@@ -777,7 +781,7 @@ impl ScandalExec {
         Arc<IoScheduler>,
         Arc<SharedIoPump>,
         bool,
-        u64,
+        Arc<PlanningPruned>,
     )> {
         let mut zone_cols = extra_zone_cols.to_vec();
         if let Some((sort_col, _)) = self.zone_sort_order
@@ -951,9 +955,8 @@ impl ScandalExec {
             &blueprint,
             &schema_fallback_dtype,
         ));
-        let vortex_scan_query = Some(Arc::clone(&scan_query));
         let has_open_dyn_preds = !open_dyn.predicates.is_empty();
-        let dyn_pruned_counter = Arc::new(AtomicU64::new(0));
+        let pruned = Arc::new(PlanningPruned::default());
 
         let mut open_cols = blueprint.masks.total_cols.clone();
         if !zone_cols.is_empty() {
@@ -1031,7 +1034,7 @@ impl ScandalExec {
                 scheduler,
                 pump,
                 is_cloud_coalesced,
-                pruned_est,
+                Arc::new(PlanningPruned::dynamic(pruned_est)),
             ));
         }
 
@@ -1067,317 +1070,42 @@ impl ScandalExec {
             file_request = file_request.with_index_probes(index_probes);
         }
         let planner = Arc::new(
-            FilePlanner::new(
-                self.format,
-                self.format.file_format(&self.vortex_session),
-                Arc::new(file_request),
-                Arc::clone(&dyn_pruned_counter),
-            )
-            .with_vortex_blooms(runtime_bloom_opt, vx_bloom_idx_opt),
+            FilePlanner::new(Arc::new(file_request), Arc::clone(&pruned))
+                .with_blooms(runtime_bloom_opt, vx_bloom_idx_opt),
         );
 
         let (pump, all_file_plans) = if self.lazy_files {
             self.expand_lazy_files_bounded(&scheduler, coalesce, &planner)
                 .await?
         } else {
-            match &self.storage {
-                ScandalStorage::Mixed { store, partitions } => {
-                    let (pump, reg_parts) = if let Some(ref rt) = rt_opt {
-                        let reg =
-                            register_mixed_partitions_with_runtime(store, partitions, rt, coalesce);
-                        (Arc::clone(rt.pump()), reg)
-                    } else {
-                        let (io_driver, reg_parts) =
-                            register_mixed_partitions(store, partitions, &scheduler, coalesce);
-                        let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
-                        (pump, reg_parts)
-                    };
-                    let filter_mask = dict_pushdown_cols(&blueprint.conjuncts, extra_dict_cols);
-                    let open_futs = reg_parts.into_iter().map(|reg| {
-                        let sched = Arc::clone(&scheduler);
-                        let pmp = Arc::clone(&pump);
-                        let sess = self.vortex_session.clone();
-                        let bp = Arc::clone(&blueprint);
-                        let cols_for_open = open_cols.clone();
-                        let f_mask = filter_mask.clone();
-                        let sq = vortex_scan_query.clone();
-                        let cfg_morsel = self.config.target_morsel_rows;
-                        #[cfg(feature = "iceberg")]
-                        let fb_dtype = schema_fallback_dtype.clone();
-                        async move {
-                            let io_scope = sched.scope();
-                            let mut io_session = sched.session(&io_scope);
-                            let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
-                            let target_rows = if is_cloud_coalesced {
-                                cfg_morsel
-                            } else {
-                                Some(cfg_morsel.unwrap_or(DEFAULT_VORTEX_MORSEL_ROWS))
-                            };
-                            match reg {
-                                RegisteredMixedPartition::Parquet {
-                                    object_id,
-                                    size,
-                                    object_identity,
-                                } => {
-                                    let builder = ParquetPlanBuilder::new(sess, object_id)
-                                        .with_object_identity(object_identity)
-                                        .with_dict_pushdown_cols(f_mask)
-                                        .with_projected_cols(cols_for_open.clone())
-                                        .with_expected_workers(self.output_partitions)
-                                        .with_target_morsel_rows(if one_zone {
-                                            Some(1)
-                                        } else {
-                                            cfg_morsel
-                                        });
-                                    drive_with_pump(
-                                        builder.open_pruned(
-                                            size.unwrap_or(0),
-                                            &cols_for_open,
-                                            &bp.conjuncts,
-                                            &mut io_cx,
-                                        ),
-                                        &pmp,
-                                    )
-                                    .await
-                                    .map_err(vortex_to_df_err)
-                                }
-                                RegisteredMixedPartition::Vortex {
-                                    object_id,
-                                    size,
-                                    object_identity,
-                                } => {
-                                    let builder = VortexPlanBuilder::new(sess, object_id)
-                                        .with_object_identity(object_identity)
-                                        .with_expected_workers(self.output_partitions)
-                                        .with_target_morsel_rows(target_rows)
-                                        .with_scan_query(sq);
-                                    let (_, plan) = drive_with_pump(
-                                        builder.open_pruned_sans_io(
-                                            size,
-                                            &bp.conjuncts,
-                                            &mut io_cx,
-                                        ),
-                                        &pmp,
-                                    )
-                                    .await
-                                    .map_err(vortex_to_df_err)?;
-                                    Ok::<Arc<Plan>, DataFusionError>(plan)
-                                }
-                                #[cfg(feature = "iceberg")]
-                                RegisteredMixedPartition::Iceberg {
-                                    entry,
-                                    data_object_id,
-                                    data_size,
-                                    data_identity,
-                                    dv_object_id,
-                                } => drive_with_pump(
-                                    crate::iceberg::open_iceberg_partition(
-                                        &entry,
-                                        data_object_id,
-                                        data_size,
-                                        data_identity,
-                                        dv_object_id,
-                                        &cols_for_open,
-                                        f_mask,
-                                        &bp.conjuncts,
-                                        if is_cloud_coalesced {
-                                            cfg_morsel
-                                        } else {
-                                            target_rows
-                                        },
-                                        fb_dtype,
-                                        &sess,
-                                        &mut io_cx,
-                                    ),
-                                    &pmp,
-                                )
-                                .await
-                                .map_err(vortex_to_df_err),
-                                #[cfg(feature = "orc")]
-                                RegisteredMixedPartition::Orc { object_id, size } => {
-                                    drive_with_pump(
-                                        crate::orc::open_orc_stripe(
-                                            object_id,
-                                            size,
-                                            &bp.conjuncts,
-                                            &mut io_cx,
-                                        ),
-                                        &pmp,
-                                    )
-                                    .await
-                                    .map_err(vortex_to_df_err)
-                                }
-                                #[cfg(feature = "duckdb")]
-                                RegisteredMixedPartition::DuckDb {
-                                    entry,
-                                    object_id,
-                                    size,
-                                } => {
-                                    if let Some((ref table, ref meta_store)) = entry.cached {
-                                        crate::duckdb::DuckDbFormatBridge::build_cached_plan(
-                                            object_id, table, meta_store,
-                                        )
-                                        .map_err(vortex_to_df_err)
-                                    } else {
-                                        let (plan, _) = drive_with_pump(
-                                            crate::duckdb::DuckDbFormatBridge::open_table_plan(
-                                                object_id,
-                                                size,
-                                                &entry.table_name,
-                                                true,
-                                                &bp.conjuncts,
-                                                &bp.conjuncts,
-                                                false,
-                                                &sess,
-                                                &mut io_cx,
-                                            ),
-                                            &pmp,
-                                        )
-                                        .await
-                                        .map_err(vortex_to_df_err)?;
-                                        Ok(plan)
-                                    }
-                                }
-                            }
-                        }
-                    });
-                    let plans = try_join_all(open_futs).await?;
-                    (pump, plans)
-                }
-                ScandalStorage::LocalFiles { .. } | ScandalStorage::ObjectStore { .. } => {
-                    let (pump, obj_specs) = if let Some(ref rt) = rt_opt {
-                        let specs =
-                            register_storage_objects_with_runtime(&self.storage, rt, coalesce)
-                                .map_err(vortex_to_df_err)?;
-                        (Arc::clone(rt.pump()), specs)
-                    } else {
-                        let (io_driver, obj_specs) =
-                            register_storage_objects(&self.storage, &scheduler, coalesce)
-                                .map_err(vortex_to_df_err)?;
-                        let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
-                        (pump, obj_specs)
-                    };
-                    #[cfg(feature = "duckdb")]
-                    let is_cloud_storage = !self.storage.is_local();
-                    let open_futs =
-                        obj_specs
-                            .iter()
-                            .enumerate()
-                            .map(|(file_idx, &(obj_id, file_len, _))| {
-                                let sched = Arc::clone(&scheduler);
-                                let pmp = Arc::clone(&pump);
-                                let planner = Arc::clone(&planner);
-                                #[cfg(any(feature = "orc", feature = "duckdb"))]
-                                let bp = Arc::clone(&blueprint);
-                                #[cfg(feature = "duckdb")]
-                                let (sess, open_bp, dyn_counter, duck_tbl) = (
-                                    self.vortex_session.clone(),
-                                    Arc::clone(&open_pruning_bp),
-                                    Arc::clone(&dyn_pruned_counter),
-                                    self.config.duckdb_table.clone(),
-                                );
-                                let fmt = self.format;
-                                let cached_item = self
-                                    .cached_files
-                                    .as_ref()
-                                    .and_then(|arr| arr.get(file_idx).cloned());
-                                async move {
-                                    let io_scope = sched.scope();
-                                    let mut io_session = sched.session(&io_scope);
-                                    let mut io_cx =
-                                        IoCx::new(&sched, &mut io_session, Some(&io_scope));
-                                    match fmt {
-                                        ScandalFormat::Parquet | ScandalFormat::Vortex => {
-                                            // The format reads the length off the scheduler.
-                                            let _ = file_len;
-                                            planner
-                                                .plan(
-                                                    file_idx,
-                                                    obj_id,
-                                                    cached_item.as_ref(),
-                                                    &mut io_cx,
-                                                    &pmp,
-                                                )
-                                                .await
-                                        }
-                                        #[cfg(feature = "orc")]
-                                        ScandalFormat::Orc => drive_with_pump(
-                                            crate::orc::open_orc_stripe(
-                                                obj_id,
-                                                file_len,
-                                                &bp.conjuncts,
-                                                &mut io_cx,
-                                            ),
-                                            &pmp,
-                                        )
-                                        .await
-                                        .map_err(vortex_to_df_err),
-                                        #[cfg(feature = "duckdb")]
-                                        ScandalFormat::DuckDb => {
-                                            let (plan, dyn_pruned) = if let Some(
-                                                CachedFileMetadata::DuckDb {
-                                                    ref table,
-                                                    ref meta_store,
-                                                    ..
-                                                },
-                                            ) = cached_item
-                                            {
-                                                crate::duckdb::DuckDbFormatBridge::build_pruned_plan(
-                                                    obj_id,
-                                                    table,
-                                                    meta_store,
-                                                    &bp.conjuncts,
-                                                    &open_bp.conjuncts,
-                                                    has_open_dyn_preds,
-                                                    &mut io_cx,
-                                                )
-                                                .map_err(vortex_to_df_err)?
-                                            } else {
-                                                let tbl_name =
-                                                    duck_tbl.as_deref().ok_or_else(|| {
-                                                        DataFusionError::Plan(
-                                                            "ScandalFormat::DuckDb requires config.duckdb_table"
-                                                                .to_string(),
-                                                        )
-                                                    })?;
-                                                drive_with_pump(
-                                                    crate::duckdb::DuckDbFormatBridge::open_table_plan(
-                                                        obj_id,
-                                                        file_len,
-                                                        tbl_name,
-                                                        is_cloud_storage,
-                                                        &bp.conjuncts,
-                                                        &open_bp.conjuncts,
-                                                        has_open_dyn_preds,
-                                                        &sess,
-                                                        &mut io_cx,
-                                                    ),
-                                                    &pmp,
-                                                )
-                                                .await
-                                                .map_err(vortex_to_df_err)?
-                                            };
-                                            if dyn_pruned > 0 {
-                                                dyn_counter.fetch_add(dyn_pruned, Ordering::Relaxed);
-                                            }
-                                            Ok(plan)
-                                        }
-                                        #[cfg(feature = "iceberg")]
-                                        ScandalFormat::Iceberg => Err(DataFusionError::Internal(
-                                            "Iceberg partitions must use ScandalStorage::Mixed"
-                                                .to_string(),
-                                        )),
-                                        ScandalFormat::Mixed => Err(DataFusionError::Internal(
-                                            "Mixed format must use ScandalStorage::Mixed"
-                                                .to_string(),
-                                        )),
-                                    }
-                                }
-                            });
-                    let plans = try_join_all(open_futs).await?;
-                    (pump, plans)
-                }
-            }
+            let (pump, obj_specs) = if let Some(ref rt) = rt_opt {
+                let specs = register_storage_objects_with_runtime(&self.storage, rt, coalesce)
+                    .map_err(vortex_to_df_err)?;
+                (Arc::clone(rt.pump()), specs)
+            } else {
+                let (io_driver, obj_specs) =
+                    register_storage_objects(&self.storage, &scheduler, coalesce)
+                        .map_err(vortex_to_df_err)?;
+                (
+                    SharedIoPump::new(Arc::clone(&scheduler), io_driver),
+                    obj_specs,
+                )
+            };
+            let open_futs = obj_specs.iter().zip(self.files.iter()).enumerate().map(
+                |(file_idx, (&(obj_id, ..), file))| {
+                    let sched = Arc::clone(&scheduler);
+                    let pmp = Arc::clone(&pump);
+                    let planner = Arc::clone(&planner);
+                    async move {
+                        let io_scope = sched.scope();
+                        let mut io_session = sched.session(&io_scope);
+                        let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
+                        planner.plan(file_idx, obj_id, file, &mut io_cx, &pmp).await
+                    }
+                },
+            );
+            let plans = try_join_all(open_futs).await?;
+            (pump, plans)
         };
 
         let fallback_dtype = all_file_plans
@@ -1456,7 +1184,7 @@ impl ScandalExec {
             scheduler,
             pump,
             is_cloud_coalesced,
-            dyn_pruned_counter.load(Ordering::Acquire),
+            pruned,
         ))
     }
 
@@ -1471,7 +1199,7 @@ impl ScandalExec {
         let max_conc = self.config.lazy_footer_concurrency.max(1);
         let rt_opt = self.config.runtime.clone();
         match &self.storage {
-            ScandalStorage::ObjectStore { store, objects } => {
+            ScandalStorage::ObjectStore { store, objects, .. } => {
                 let (pump, standalone_drv) = if let Some(ref rt) = rt_opt {
                     (Arc::clone(rt.pump()), None)
                 } else {
@@ -1502,25 +1230,10 @@ impl ScandalExec {
                         let sched = Arc::clone(scheduler);
                         let pmp = Arc::clone(&pump);
                         let planner = Arc::clone(planner);
-                        let fmt = self.format;
+                        let file = self.files[idx].clone();
                         futs.push(async move {
-                            let (resolved_len, obj_ident) = match (entry.size, &entry.version) {
-                                (Some(sz), Some(_)) => (Some(sz), entry.object_identity()),
-                                (Some(sz), None) => (Some(sz), entry.object_identity()),
-                                (None, _) if fmt == ScandalFormat::Parquet => {
-                                    let meta = st
-                                        .head(&entry.path)
-                                        .await
-                                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                                    let id = if entry.version.is_some() {
-                                        entry.object_identity()
-                                    } else {
-                                        object_identity_from_meta(&meta)
-                                    };
-                                    (Some(meta.size), id)
-                                }
-                                (None, _) => (None, entry.object_identity()),
-                            };
+                            // A format reads an unknown length off its first (suffix) read.
+                            let (resolved_len, obj_ident) = (entry.size, entry.object_identity());
                             let obj_id = if let Some(rt) = rt_inner {
                                 if obj_ident.version.is_some() {
                                     rt.register_object_store_with_spec(
@@ -1557,7 +1270,7 @@ impl ScandalExec {
                             let scope = sched.scope();
                             let mut session = sched.session(&scope);
                             let mut io = IoCx::new(&sched, &mut session, Some(&scope));
-                            let plan = planner.plan(idx, obj_id, None, &mut io, &pmp).await?;
+                            let plan = planner.plan(idx, obj_id, &file, &mut io, &pmp).await?;
                             Ok::<(usize, Arc<Plan>), DataFusionError>((idx, plan))
                         });
                     }
@@ -1594,11 +1307,12 @@ impl ScandalExec {
                         let sched = Arc::clone(scheduler);
                         let pmp = Arc::clone(&pump);
                         let planner = Arc::clone(planner);
+                        let file = self.files[idx].clone();
                         futs.push(async move {
                             let scope = sched.scope();
                             let mut session = sched.session(&scope);
                             let mut io = IoCx::new(&sched, &mut session, Some(&scope));
-                            let plan = planner.plan(idx, obj_id, None, &mut io, &pmp).await?;
+                            let plan = planner.plan(idx, obj_id, &file, &mut io, &pmp).await?;
                             Ok::<(usize, Arc<Plan>), DataFusionError>((idx, plan))
                         });
                     }
@@ -1610,9 +1324,6 @@ impl ScandalExec {
                 let plans = ordered.into_iter().flatten().collect();
                 Ok((pump, plans))
             }
-            ScandalStorage::Mixed { .. } => Err(DataFusionError::Plan(
-                "Lazy small-file expansion is supported on ObjectStore and LocalFiles".to_string(),
-            )),
         }
     }
 
@@ -1644,16 +1355,14 @@ impl ScandalExec {
         } else {
             raw_open_dyn
         };
-        let (
-            root_plan,
-            blueprint,
-            open_cols,
-            scheduler,
-            pump,
-            is_cloud_coalesced,
-            open_dyn_pruned_zones,
-        ) = self
-            .open_plan_with_zone_cols_and_dyn_pruning(&dyn_field_ids, &[], false, &open_dyn, None)
+        let (root_plan, blueprint, open_cols, scheduler, pump, is_cloud_coalesced, planning_pruned) =
+            self.open_plan_with_zone_cols_and_dyn_pruning(
+                &dyn_field_ids,
+                &[],
+                false,
+                &open_dyn,
+                None,
+            )
             .await?;
 
         let should_announce = is_cloud_coalesced
@@ -1671,42 +1380,23 @@ impl ScandalExec {
         let announce_scope = if should_announce {
             let scope = scheduler.scope();
             let mut announce_session = scheduler.session(&scope);
-            let _ = match self.format {
-                ScandalFormat::Vortex => VortexPlanBuilder::announce_plan_reads(
-                    &root_plan,
-                    &open_cols,
-                    &scheduler,
-                    &mut announce_session,
-                    &scope,
-                ),
-                _ => announce_generic_plan_reads(
-                    &root_plan,
-                    &open_cols,
-                    &scheduler,
-                    &mut announce_session,
-                    &scope,
-                ),
-            };
+            let _ = announce_generic_plan_reads(
+                &root_plan,
+                &open_cols,
+                &scheduler,
+                &mut announce_session,
+                &scope,
+            );
             if should_cloud_prefetch_all {
-                let staged = match self.format {
-                    ScandalFormat::Vortex => VortexPlanBuilder::prefetch_plan_reads(
-                        &root_plan,
-                        &open_cols,
-                        &scheduler,
-                        &mut announce_session,
-                        &scope,
-                    )
-                    .unwrap_or(0),
-                    _ => stage_generic_plan_reads(
-                        &root_plan,
-                        &open_cols,
-                        IoIntent::Prefetch,
-                        &scheduler,
-                        &mut announce_session,
-                        &scope,
-                    )
-                    .unwrap_or(0),
-                };
+                let staged = stage_generic_plan_reads(
+                    &root_plan,
+                    &open_cols,
+                    IoIntent::Prefetch,
+                    &scheduler,
+                    &mut announce_session,
+                    &scope,
+                )
+                .unwrap_or(0);
                 if staged > 0 {
                     pump.kick();
                 }
@@ -1742,9 +1432,7 @@ impl ScandalExec {
         if let Some(lim) = self.limit {
             scan = scan.with_row_limit(u64::try_from(lim).unwrap_or(u64::MAX));
         }
-        if open_dyn_pruned_zones > 0 {
-            scan.record_dynamic_zones_pruned(open_dyn_pruned_zones);
-        }
+        planning_pruned.credit(&scan);
         let scan = Arc::new(scan);
 
         Ok(SharedScanState {
@@ -1760,8 +1448,8 @@ impl DisplayAs for ScandalExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "ScandalExec: format={:?}, files={}, partitions={}, projection=[",
-            self.format,
+            "ScandalExec: format={}, files={}, partitions={}, projection=[",
+            self.format_names(),
             self.storage.num_files(),
             self.output_partitions,
         )?;
@@ -1947,32 +1635,20 @@ impl ExecutionPlan for ScandalExec {
                 continue;
             }
 
-            let decline_struct_preds =
-                matches!(updated.format, ScandalFormat::Vortex | ScandalFormat::Mixed);
             match translate_physical_expr(
                 &expr,
                 &updated.projection,
                 updated.table_schema.as_ref(),
                 &updated.vortex_session,
             ) {
-                TranslatedFilter::Exact(pred)
-                    if !(decline_struct_preds
-                        && predicate_touches_struct_col(&pred, updated.table_schema.as_ref())) =>
-                {
+                TranslatedFilter::Exact(pred) => {
                     if !updated.pushed_predicates.contains(&pred) {
                         updated.pushed_predicates.push(pred);
                     }
                     changed = true;
                     results.push(PushedDown::Yes);
                 }
-                TranslatedFilter::Inexact(pred)
-                    if updated.limit.is_none()
-                        && !(decline_struct_preds
-                            && predicate_touches_struct_col(
-                                &pred,
-                                updated.table_schema.as_ref(),
-                            )) =>
-                {
+                TranslatedFilter::Inexact(pred) if updated.limit.is_none() => {
                     if !updated.pushed_predicates.contains(&pred) {
                         updated.pushed_predicates.push(pred);
                     }
@@ -1980,9 +1656,7 @@ impl ExecutionPlan for ScandalExec {
                     changed = true;
                     results.push(PushedDown::No);
                 }
-                TranslatedFilter::Exact(_)
-                | TranslatedFilter::Inexact(_)
-                | TranslatedFilter::Unsupported => {
+                TranslatedFilter::Inexact(_) | TranslatedFilter::Unsupported => {
                     results.push(PushedDown::No);
                 }
             }
@@ -2016,7 +1690,7 @@ impl ExecutionPlan for ScandalExec {
             return Ok(Arc::new(Statistics::new_unknown(&self.projected_schema)));
         }
 
-        let has_del = self.storage.has_deletes();
+        let has_del = !self.rows_exact;
         let is_inexact =
             !self.pushed_predicates.is_empty() || !self.dynamic_filters.is_empty() || has_del;
         let mut stats = build_schema_statistics(

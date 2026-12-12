@@ -3549,6 +3549,7 @@ dependencies = [
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-temporal",
 ]
 
 [[package]]

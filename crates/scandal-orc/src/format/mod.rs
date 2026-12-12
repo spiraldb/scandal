@@ -21,7 +21,7 @@ use scandal::io::ObjectId;
 use scandal::plan::{AggRequest, IoCx};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_bail};
 
 pub use self::column::{OrcColumn, OrcColumnKind};
 use self::read::StripeMetadata;
@@ -120,6 +120,11 @@ impl FileMetadata for OrcFileMetadata {
         request: &'a FileScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<FilePlan>> {
+        // Stripes are not placed in file rows when planned, so outside deletes cannot be sliced.
+        if request.deletes.is_some() {
+            return async { vortex_bail!("ORC files cannot apply deletes from outside the file") }
+                .boxed();
+        }
         let plan = self.plan_request(object, request, io);
         async move { Ok(plan) }.boxed()
     }

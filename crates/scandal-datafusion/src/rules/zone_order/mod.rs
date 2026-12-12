@@ -7,10 +7,11 @@ mod bounds;
 mod tests;
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use arrow_schema::SortOptions;
 use scandal::compile::EvidenceEvaluator;
-use scandal::format::{ZoneAnswers, ZoneGrain};
+use scandal::format::{FileMetadata, ZoneAnswers, ZoneGrain};
 use scandal::plan::{AggRequest, FieldId, IsSortedDescending};
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -25,7 +26,6 @@ use vortex_error::VortexResult;
 
 use self::bounds::{BoundScan, Relation, Side, ZoneBounds, zone_bounds};
 use crate::expr::DynamicValue;
-use crate::provider::CachedFileMetadata;
 
 /// The per-zone aggregates the zone-order rules ask a file about one column, by index.
 struct ZoneQuestions;
@@ -80,7 +80,7 @@ impl TableZones {
     /// file is fully described: a proven null count (or a non-nullable column), a proven-zero
     /// `NaN` count for floats, and exact comparable bounds wherever it holds a value.
     pub(crate) fn read(
-        cached_files: &[CachedFileMetadata],
+        cached_files: &[Arc<dyn FileMetadata>],
         col: FieldId,
         grain: ZoneGrain,
         is_nullable: bool,
@@ -89,8 +89,7 @@ impl TableZones {
         let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
         let mut files = Vec::with_capacity(cached_files.len());
         let mut fine = true;
-        for item in cached_files {
-            let file = item.file_metadata()?;
+        for file in cached_files {
             let requests = ZoneQuestions::requests(file.dtype(), col)?;
             let answers = file.zone_aggregates(&requests, grain)?;
             fine &= answers.fine;

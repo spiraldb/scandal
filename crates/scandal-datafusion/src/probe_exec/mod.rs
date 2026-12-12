@@ -47,9 +47,7 @@ use vortex_session::VortexSession;
 mod cached;
 
 use crate::exec::{ScandalExec, reconcile_batch};
-use crate::provider::{
-    CachedFileMetadata, drive_with_pump, register_storage_objects, vortex_to_df_err,
-};
+use crate::provider::{drive_with_pump, register_storage_objects, vortex_to_df_err};
 
 /// Telemetry snapshot recorded by [`ScandalSortedProbeExec`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -374,22 +372,16 @@ impl ScandalSortedProbeExec {
                 .collect()
         };
         let proj_mask = ColMask::from_indices(proj_ids);
-        let session = self.probe_source.vortex_session();
         let target_parts = self.output_partitions.max(1);
         let splits_per_file = target_parts.div_ceil(obj_specs.len().max(1)).max(1);
 
         let mut all_probes: Vec<SortedProbe<K>> = Vec::with_capacity(target_parts);
 
-        let file_format = self.probe_source.format().file_format(session);
-        for (file_idx, &(obj_id, _, _)) in obj_specs.iter().enumerate() {
-            let cached = self
-                .probe_source
-                .cached_metadata()
-                .and_then(|arr| arr.get(file_idx))
-                .and_then(CachedFileMetadata::shared_file_metadata);
-            let file = match (cached, &file_format) {
-                (Some(file), _) => file,
-                (None, Some(format)) => {
+        for (&(obj_id, _, _), source_file) in obj_specs.iter().zip(self.probe_source.files().iter())
+        {
+            let file = match source_file.metadata() {
+                Some(file) => Arc::clone(file),
+                None => {
                     // A probe skips by the key's finest zones, so read what answers them now,
                     // for the key alone: planning reads the projection's page locations.
                     let scope = scheduler.scope();
@@ -397,16 +389,14 @@ impl ScandalSortedProbeExec {
                     let mut io = IoCx::new(&scheduler, &mut io_session, Some(&scope));
                     let options = FileOpenOptions {
                         finest_zones: vec![self.probe_key_col],
+                        ..FileOpenOptions::default()
                     };
-                    drive_with_pump(format.open_with(obj_id, options, &mut io), &pump)
-                        .await
-                        .map_err(vortex_to_df_err)?
-                }
-                (None, None) => {
-                    return Err(DataFusionError::Plan(format!(
-                        "Unsupported SortedProbe format: {:?}",
-                        self.probe_source.format()
-                    )));
+                    drive_with_pump(
+                        source_file.format().open_with(obj_id, options, &mut io),
+                        &pump,
+                    )
+                    .await
+                    .map_err(vortex_to_df_err)?
                 }
             };
             let probes = self
@@ -457,8 +447,8 @@ impl DisplayAs for ScandalSortedProbeExec {
             .map_or("?", |fl| fl.name().as_str());
         write!(
             f,
-            "ScandalSortedProbeExec: format={:?}, mode={:?}, key={key_name}({:?})",
-            self.probe_source.format(),
+            "ScandalSortedProbeExec: format={}, mode={:?}, key={key_name}({:?})",
+            self.probe_source.format_names(),
             self.match_mode,
             self.sort_order.direction
         )

@@ -5,6 +5,7 @@ pub mod query;
 pub mod traits;
 pub mod unnest;
 
+mod chunk_deletes;
 mod is_sorted_desc;
 mod runs;
 mod value_bound;
@@ -14,6 +15,7 @@ use std::sync::Arc;
 
 use vortex_array::dtype::DType;
 
+pub use chunk_deletes::ChunkDeletes;
 pub use combinators::{
     CastLeaf, ConstantEvidenceSource, ConstantLeaf, FieldMapping, RemapFieldTable, RowIdLeaf,
 };

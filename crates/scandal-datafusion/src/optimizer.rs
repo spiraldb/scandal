@@ -57,8 +57,6 @@ use crate::expr::is_pure_dynamic_filter;
 pub use crate::nested_proj::NestedFieldProjectionRule;
 #[cfg(feature = "probe")]
 use crate::probe_exec::ScandalSortedProbeExec;
-#[cfg(feature = "probe")]
-use crate::provider::ScandalFormat;
 pub use crate::unnest::ScandalUnnestRule;
 
 /// Hardened, safe-by-default physical optimizer rule bundle for [`ScandalExec`].
@@ -410,10 +408,7 @@ impl PhysicalOptimizerRule for SortedProbeJoinRule {
                 return Ok(Transformed::no(node));
             };
 
-            if !matches!(
-                scandal_exec.format(),
-                ScandalFormat::Vortex | ScandalFormat::Parquet
-            ) || scandal_exec.has_deletes()
+            if scandal_exec.has_deletes()
                 || scandal_exec.is_lazy_files()
                 || !scandal_exec.pushed_predicates().is_empty()
                 || scandal_exec.limit().is_some()

@@ -1,4 +1,4 @@
-//! DataFusion 56 [`TableProvider`] implementation (`ScandalTableProvider`) for Vortex and Parquet.
+//! Registering a table's objects for I/O, and the helpers registration and scans share.
 
 use std::future::{Future, poll_fn};
 use std::sync::Arc;
@@ -11,28 +11,21 @@ use datafusion::common::{
 };
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
-use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use rustc_hash::FxHashMap;
 use scandal::format::FileMetadata;
 use scandal::host::{HostIoDriver, LocalFileDriver};
-use scandal::io::{CoalesceConfig, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
+use scandal::io::{CoalesceConfig, IoScheduler, ObjectSpec};
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, IoCx,
+    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId,
     NumericalAggregateOpts,
 };
-use scandal_parquet::{ParquetMetadataLoader, ParquetSchemaMap};
 use scandal_tokio::ScanRuntime;
 use scandal_tokio::{ObjectStoreDriver, SharedIoPump};
-use scandal_vortex::VortexPlanBuilder;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::scalar::{PValue, Scalar};
-use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexError, VortexResult};
-use vortex_session::VortexSession;
-
-// Per-zone Vortex statistics extracted from a `ZonedLayout` auxiliary stats segment.
 
 use super::*;
 
@@ -59,11 +52,14 @@ pub(crate) fn register_storage_objects(
             let io_driver: Arc<dyn HostIoDriver> = Arc::new(driver);
             Ok((io_driver, specs))
         }
-        ScandalStorage::ObjectStore { store, objects } => {
+        ScandalStorage::ObjectStore {
+            store,
+            objects,
+            sidecars,
+        } => {
             let rt_handle = tokio::runtime::Handle::try_current().ok();
             let driver = ObjectStoreDriver::new(Arc::clone(store), rt_handle);
-            let mut specs = Vec::with_capacity(objects.len());
-            for entry in objects.iter() {
+            let mut register = |entry: &ScandalObjectEntry| {
                 let identity = entry.object_identity();
                 let obj_id = scheduler.register(ObjectSpec::new(
                     identity.clone(),
@@ -72,16 +68,14 @@ pub(crate) fn register_storage_objects(
                     entry.size,
                 ));
                 driver.register_path(obj_id, entry.path.clone());
-                specs.push((obj_id, entry.size, identity));
-            }
+                (obj_id, entry.size, identity)
+            };
+            let specs = objects.iter().map(&mut register).collect();
+            sidecars.iter().for_each(|entry| {
+                register(entry);
+            });
             let io_driver: Arc<dyn HostIoDriver> = Arc::new(driver);
             Ok((io_driver, specs))
-        }
-        ScandalStorage::Mixed { store, .. } => {
-            let rt_handle = tokio::runtime::Handle::try_current().ok();
-            let driver = ObjectStoreDriver::new(Arc::clone(store), rt_handle);
-            let io_driver: Arc<dyn HostIoDriver> = Arc::new(driver);
-            Ok((io_driver, Vec::new()))
         }
     }
 }
@@ -103,308 +97,45 @@ pub(crate) fn register_storage_objects_with_runtime(
             }
             Ok(specs)
         }
-        ScandalStorage::ObjectStore { store, objects } => {
-            let mut specs = Vec::with_capacity(objects.len());
-            for entry in objects.iter() {
-                let identity = entry.object_identity();
-                let obj_id = if identity.version.is_some() {
-                    runtime.register_object_store_with_spec(
-                        ObjectSpec::new(identity.clone(), 128, coalesce, entry.size),
-                        Arc::clone(store),
-                        entry.path.clone(),
-                    )
-                } else {
-                    runtime.register_object_store_path(
-                        Arc::clone(store),
-                        entry.path.clone(),
-                        entry.size,
-                        128,
-                        coalesce,
-                    )
-                };
-                specs.push((obj_id, entry.size, identity));
+        ScandalStorage::ObjectStore {
+            store,
+            objects,
+            sidecars,
+        } => {
+            let specs = objects
+                .iter()
+                .map(|entry| {
+                    let identity = entry.object_identity();
+                    let obj_id = if identity.version.is_some() {
+                        runtime.register_object_store_with_spec(
+                            ObjectSpec::new(identity.clone(), 128, coalesce, entry.size),
+                            Arc::clone(store),
+                            entry.path.clone(),
+                        )
+                    } else {
+                        runtime.register_object_store_path(
+                            Arc::clone(store),
+                            entry.path.clone(),
+                            entry.size,
+                            128,
+                            coalesce,
+                        )
+                    };
+                    (obj_id, entry.size, identity)
+                })
+                .collect();
+            // A sidecar keeps the identity its file's plans register it under, so both resolve
+            // to one object.
+            for entry in sidecars.iter() {
+                runtime.register_object_store_with_spec(
+                    ObjectSpec::new(entry.object_identity(), 128, coalesce, entry.size),
+                    Arc::clone(store),
+                    entry.path.clone(),
+                );
             }
             Ok(specs)
         }
-        ScandalStorage::Mixed { .. } => Ok(Vec::new()),
     }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum RegisteredMixedPartition {
-    Vortex {
-        object_id: ObjectId,
-        size: Option<u64>,
-        object_identity: ObjectIdentity,
-    },
-    Parquet {
-        object_id: ObjectId,
-        size: Option<u64>,
-        object_identity: ObjectIdentity,
-    },
-    #[cfg(feature = "iceberg")]
-    Iceberg {
-        entry: crate::iceberg::IcebergPartitionEntry,
-        data_object_id: ObjectId,
-        data_size: Option<u64>,
-        data_identity: ObjectIdentity,
-        dv_object_id: Option<ObjectId>,
-    },
-    #[cfg(feature = "orc")]
-    Orc {
-        object_id: ObjectId,
-        size: Option<u64>,
-    },
-    #[cfg(feature = "duckdb")]
-    DuckDb {
-        entry: crate::duckdb::DuckDbPartitionEntry,
-        object_id: ObjectId,
-        size: Option<u64>,
-    },
-}
-
-impl RegisteredMixedPartition {
-    pub(crate) const fn data_size(&self) -> Option<u64> {
-        match self {
-            Self::Vortex { size, .. } | Self::Parquet { size, .. } => *size,
-            #[cfg(feature = "iceberg")]
-            Self::Iceberg { data_size, .. } => *data_size,
-            #[cfg(feature = "orc")]
-            Self::Orc { size, .. } => *size,
-            #[cfg(feature = "duckdb")]
-            Self::DuckDb { size, .. } => *size,
-        }
-    }
-}
-
-pub(crate) fn register_mixed_partitions(
-    store: &Arc<dyn ObjectStore>,
-    partitions: &[ScandalPartition],
-    scheduler: &IoScheduler,
-    coalesce: Option<CoalesceConfig>,
-) -> (Arc<dyn HostIoDriver>, Vec<RegisteredMixedPartition>) {
-    let rt_handle = tokio::runtime::Handle::try_current().ok();
-    let driver = ObjectStoreDriver::new(Arc::clone(store), rt_handle);
-    let mut out = Vec::with_capacity(partitions.len());
-
-    for part in partitions {
-        match part {
-            ScandalPartition::Vortex(entry) => {
-                let identity = entry.object_identity();
-                let obj_id = scheduler.register(ObjectSpec::new(
-                    identity.clone(),
-                    128,
-                    coalesce,
-                    entry.size,
-                ));
-                driver.register_path(obj_id, entry.path.clone());
-                out.push(RegisteredMixedPartition::Vortex {
-                    object_id: obj_id,
-                    size: entry.size,
-                    object_identity: identity,
-                });
-            }
-            ScandalPartition::Parquet(entry) => {
-                let identity = entry.object_identity();
-                let obj_id = scheduler.register(ObjectSpec::new(
-                    identity.clone(),
-                    128,
-                    coalesce,
-                    entry.size,
-                ));
-                driver.register_path(obj_id, entry.path.clone());
-                out.push(RegisteredMixedPartition::Parquet {
-                    object_id: obj_id,
-                    size: entry.size,
-                    object_identity: identity,
-                });
-            }
-            #[cfg(feature = "iceberg")]
-            ScandalPartition::Iceberg(ice) => {
-                let data_identity = ice.data_file.object_identity();
-                let data_obj_id = scheduler.register(ObjectSpec::new(
-                    data_identity.clone(),
-                    128,
-                    coalesce,
-                    ice.data_file.size,
-                ));
-                driver.register_path(data_obj_id, ice.data_file.path.clone());
-                let dv_object_id = ice.puffin_dv.as_ref().map(|dv| {
-                    let dv_id = scheduler.register(ObjectSpec::new(
-                        ObjectIdentity::named(dv.path.as_ref()),
-                        128,
-                        coalesce,
-                        dv.object_size,
-                    ));
-                    driver.register_path(dv_id, dv.path.clone());
-                    dv_id
-                });
-                out.push(RegisteredMixedPartition::Iceberg {
-                    entry: ice.clone(),
-                    data_object_id: data_obj_id,
-                    data_size: ice.data_file.size,
-                    data_identity,
-                    dv_object_id,
-                });
-            }
-            #[cfg(feature = "orc")]
-            ScandalPartition::Orc(entry) => {
-                let obj_id = scheduler.register(ObjectSpec::new(
-                    ObjectIdentity::named(entry.path.as_ref()),
-                    128,
-                    coalesce,
-                    entry.size,
-                ));
-                driver.register_path(obj_id, entry.path.clone());
-                out.push(RegisteredMixedPartition::Orc {
-                    object_id: obj_id,
-                    size: entry.size,
-                });
-            }
-            #[cfg(feature = "duckdb")]
-            ScandalPartition::DuckDb(duck) => {
-                let obj_id = scheduler.register(ObjectSpec::new(
-                    ObjectIdentity::named(duck.file.path.as_ref()),
-                    128,
-                    coalesce,
-                    duck.file.size,
-                ));
-                driver.register_path(obj_id, duck.file.path.clone());
-                out.push(RegisteredMixedPartition::DuckDb {
-                    entry: duck.clone(),
-                    object_id: obj_id,
-                    size: duck.file.size,
-                });
-            }
-        }
-    }
-
-    let io_driver: Arc<dyn HostIoDriver> = Arc::new(driver);
-    (io_driver, out)
-}
-
-pub(crate) fn register_mixed_partitions_with_runtime(
-    store: &Arc<dyn ObjectStore>,
-    partitions: &[ScandalPartition],
-    runtime: &Arc<ScanRuntime>,
-    coalesce: Option<CoalesceConfig>,
-) -> Vec<RegisteredMixedPartition> {
-    let mut out = Vec::with_capacity(partitions.len());
-    for part in partitions {
-        match part {
-            ScandalPartition::Vortex(entry) => {
-                let identity = entry.object_identity();
-                let obj_id = if identity.version.is_some() {
-                    runtime.register_object_store_with_spec(
-                        ObjectSpec::new(identity.clone(), 128, coalesce, entry.size),
-                        Arc::clone(store),
-                        entry.path.clone(),
-                    )
-                } else {
-                    runtime.register_object_store_path(
-                        Arc::clone(store),
-                        entry.path.clone(),
-                        entry.size,
-                        128,
-                        coalesce,
-                    )
-                };
-                out.push(RegisteredMixedPartition::Vortex {
-                    object_id: obj_id,
-                    size: entry.size,
-                    object_identity: identity,
-                });
-            }
-            ScandalPartition::Parquet(entry) => {
-                let identity = entry.object_identity();
-                let obj_id = if identity.version.is_some() {
-                    runtime.register_object_store_with_spec(
-                        ObjectSpec::new(identity.clone(), 128, coalesce, entry.size),
-                        Arc::clone(store),
-                        entry.path.clone(),
-                    )
-                } else {
-                    runtime.register_object_store_path(
-                        Arc::clone(store),
-                        entry.path.clone(),
-                        entry.size,
-                        128,
-                        coalesce,
-                    )
-                };
-                out.push(RegisteredMixedPartition::Parquet {
-                    object_id: obj_id,
-                    size: entry.size,
-                    object_identity: identity,
-                });
-            }
-            #[cfg(feature = "iceberg")]
-            ScandalPartition::Iceberg(ice) => {
-                let data_identity = ice.data_file.object_identity();
-                let data_obj_id = if data_identity.version.is_some() {
-                    runtime.register_object_store_with_spec(
-                        ObjectSpec::new(data_identity.clone(), 128, coalesce, ice.data_file.size),
-                        Arc::clone(store),
-                        ice.data_file.path.clone(),
-                    )
-                } else {
-                    runtime.register_object_store_path(
-                        Arc::clone(store),
-                        ice.data_file.path.clone(),
-                        ice.data_file.size,
-                        128,
-                        coalesce,
-                    )
-                };
-                let dv_object_id = ice.puffin_dv.as_ref().map(|dv| {
-                    runtime.register_object_store_path(
-                        Arc::clone(store),
-                        dv.path.clone(),
-                        dv.object_size,
-                        128,
-                        coalesce,
-                    )
-                });
-                out.push(RegisteredMixedPartition::Iceberg {
-                    entry: ice.clone(),
-                    data_object_id: data_obj_id,
-                    data_size: ice.data_file.size,
-                    data_identity,
-                    dv_object_id,
-                });
-            }
-            #[cfg(feature = "orc")]
-            ScandalPartition::Orc(entry) => {
-                let obj_id = runtime.register_object_store_path(
-                    Arc::clone(store),
-                    entry.path.clone(),
-                    entry.size,
-                    128,
-                    coalesce,
-                );
-                out.push(RegisteredMixedPartition::Orc {
-                    object_id: obj_id,
-                    size: entry.size,
-                });
-            }
-            #[cfg(feature = "duckdb")]
-            ScandalPartition::DuckDb(duck) => {
-                let obj_id = runtime.register_object_store_path(
-                    Arc::clone(store),
-                    duck.file.path.clone(),
-                    duck.file.size,
-                    128,
-                    coalesce,
-                );
-                out.push(RegisteredMixedPartition::DuckDb {
-                    entry: duck.clone(),
-                    object_id: obj_id,
-                    size: duck.file.size,
-                });
-            }
-        }
-    }
-    out
 }
 
 pub(super) async fn resolve_entry_size(
@@ -427,177 +158,6 @@ pub(super) async fn resolve_entry_size(
         resolved.version = Some(ver);
     }
     Ok(resolved)
-}
-
-pub(super) async fn resolve_partition_sizes(
-    store: &Arc<dyn ObjectStore>,
-    part: ScandalPartition,
-) -> DFResult<ScandalPartition> {
-    match part {
-        ScandalPartition::Vortex(e) => Ok(ScandalPartition::Vortex(
-            resolve_entry_size(store, e).await?,
-        )),
-        ScandalPartition::Parquet(e) => Ok(ScandalPartition::Parquet(
-            resolve_entry_size(store, e).await?,
-        )),
-        #[cfg(feature = "iceberg")]
-        ScandalPartition::Iceberg(mut ice) => {
-            ice.data_file = resolve_entry_size(store, ice.data_file).await?;
-            Ok(ScandalPartition::Iceberg(ice))
-        }
-        #[cfg(feature = "orc")]
-        ScandalPartition::Orc(e) => Ok(ScandalPartition::Orc(resolve_entry_size(store, e).await?)),
-        #[cfg(feature = "duckdb")]
-        ScandalPartition::DuckDb(mut duck) => {
-            duck.file = resolve_entry_size(store, duck.file).await?;
-            Ok(ScandalPartition::DuckDb(duck))
-        }
-    }
-}
-
-pub(super) async fn inspect_registered_partition(
-    want_schema: bool,
-    cache_metadata: bool,
-    reg: &RegisteredMixedPartition,
-    session: &VortexSession,
-    io_cx: &mut IoCx<'_>,
-    pump: &Arc<SharedIoPump>,
-) -> DFResult<(Option<SchemaRef>, u64, Option<ScandalPartition>, bool)> {
-    let _ = cache_metadata;
-    match reg {
-        RegisteredMixedPartition::Parquet {
-            object_id, size, ..
-        } => {
-            let loader = ParquetMetadataLoader::new(*object_id, size.unwrap_or(0));
-            let meta = drive_with_pump(loader.load_footer(io_cx), pump)
-                .await
-                .map_err(vortex_to_df_err)?;
-            let rows = (0..meta.num_row_groups())
-                .map(|rg| u64::try_from(meta.row_group(rg).num_rows()).unwrap_or(0))
-                .sum();
-            let schema_opt = if want_schema {
-                let sm = ParquetSchemaMap::try_new(&meta, ArrowReaderOptions::new(), session)
-                    .map_err(vortex_to_df_err)?;
-                Some(normalize_exposed_schema(sm.arrow_schema()))
-            } else {
-                None
-            };
-            Ok((schema_opt, rows, None, false))
-        }
-        RegisteredMixedPartition::Vortex {
-            object_id,
-            size,
-            object_identity,
-        } => {
-            let builder = VortexPlanBuilder::new(session.clone(), *object_id)
-                .with_object_identity(object_identity.clone());
-            let (footer, _) = drive_with_pump(builder.open_sans_io(*size, io_cx), pump)
-                .await
-                .map_err(vortex_to_df_err)?;
-            let rows = footer.layout().row_count();
-            let schema_opt = if want_schema {
-                let arrow_schema = session
-                    .arrow()
-                    .to_arrow_schema(footer.layout().dtype())
-                    .map_err(vortex_to_df_err)?;
-                Some(normalize_exposed_schema(&Arc::new(arrow_schema)))
-            } else {
-                None
-            };
-            Ok((schema_opt, rows, None, false))
-        }
-        #[cfg(feature = "iceberg")]
-        RegisteredMixedPartition::Iceberg {
-            entry,
-            data_object_id,
-            data_size,
-            data_identity,
-            ..
-        } => {
-            let ice_has_deletes = entry.puffin_dv.is_some();
-            if !want_schema {
-                return Ok((None, entry.row_count, None, ice_has_deletes));
-            }
-            match entry.data_format {
-                crate::iceberg::IcebergDataFormat::Parquet => {
-                    let loader =
-                        ParquetMetadataLoader::new(*data_object_id, data_size.unwrap_or(0));
-                    let meta = drive_with_pump(loader.load_footer(io_cx), pump)
-                        .await
-                        .map_err(vortex_to_df_err)?;
-                    let sm = ParquetSchemaMap::try_new(&meta, ArrowReaderOptions::new(), session)
-                        .map_err(vortex_to_df_err)?;
-                    Ok((
-                        Some(normalize_exposed_schema(sm.arrow_schema())),
-                        entry.row_count,
-                        None,
-                        ice_has_deletes,
-                    ))
-                }
-                crate::iceberg::IcebergDataFormat::Vortex => {
-                    let builder = VortexPlanBuilder::new(session.clone(), *data_object_id)
-                        .with_object_identity(data_identity.clone());
-                    let (footer, _) =
-                        drive_with_pump(builder.open_sans_io(*data_size, io_cx), pump)
-                            .await
-                            .map_err(vortex_to_df_err)?;
-                    let arrow_schema = session
-                        .arrow()
-                        .to_arrow_schema(footer.layout().dtype())
-                        .map_err(vortex_to_df_err)?;
-                    Ok((
-                        Some(normalize_exposed_schema(&Arc::new(arrow_schema))),
-                        entry.row_count,
-                        None,
-                        ice_has_deletes,
-                    ))
-                }
-            }
-        }
-        #[cfg(feature = "orc")]
-        RegisteredMixedPartition::Orc { object_id, size } => {
-            let (raw_schema, rows) = drive_with_pump(
-                crate::orc::inspect_orc_stripe(*object_id, *size, io_cx),
-                pump,
-            )
-            .await
-            .map_err(vortex_to_df_err)?;
-            let schema_opt = want_schema.then(|| normalize_exposed_schema(&raw_schema));
-            Ok((schema_opt, rows, None, false))
-        }
-        #[cfg(feature = "duckdb")]
-        RegisteredMixedPartition::DuckDb {
-            entry,
-            object_id,
-            size,
-        } => {
-            let inspected = drive_with_pump(
-                crate::duckdb::DuckDbFormatBridge::inspect_table(
-                    *object_id,
-                    *size,
-                    &entry.table_name,
-                    true,
-                    session,
-                    io_cx,
-                ),
-                pump,
-            )
-            .await
-            .map_err(vortex_to_df_err)?;
-            let schema_opt = want_schema.then(|| normalize_exposed_schema(&inspected.schema));
-            let mut updated = entry.clone();
-            updated.has_deletes = inspected.has_deletes;
-            if cache_metadata {
-                updated.cached = Some((inspected.table, inspected.meta_store));
-            }
-            Ok((
-                schema_opt,
-                inspected.live_rows,
-                Some(ScandalPartition::DuckDb(updated)),
-                inspected.has_deletes,
-            ))
-        }
-    }
 }
 
 /// Drives a sans-IO `IoCx` open future via `pump`, running `pread` inline with zero async yield
@@ -626,18 +186,6 @@ where
 /// Maps `VortexError` to `DataFusionError::External`.
 pub(crate) fn vortex_to_df_err(err: VortexError) -> DataFusionError {
     DataFusionError::External(Box::new(err))
-}
-
-pub(crate) fn predicate_touches_struct_col(
-    pred: &crate::expr::PushedPredicate,
-    schema: &Schema,
-) -> bool {
-    pred.referenced_cols().iter().any(|fid| {
-        schema
-            .fields()
-            .get(fid.0)
-            .is_some_and(|f| matches!(f.data_type(), DataType::Struct(_)))
-    })
 }
 
 pub(super) fn normalize_exposed_schema(schema: &SchemaRef) -> SchemaRef {
@@ -741,77 +289,29 @@ pub(super) fn i64_to_df_scalar(val: i64, dt: &DataType) -> Option<ScalarValue> {
     }
 }
 
-/// Extracts exact non-null integer `[min, max]` bounds per column across all cached file footers
+/// Extracts exact non-null integer `[min, max]` bounds per column across every file's metadata
 /// (used internally to elide 100%-tautological runtime `DynamicFilter` bounds without altering
 /// DataFusion's join selection statistics).
 pub(super) fn extract_file_int_bounds(
     schema: &Schema,
-    cached_files: &[CachedFileMetadata],
+    files: &[Arc<dyn FileMetadata>],
 ) -> Arc<FxHashMap<FieldId, (i64, i64)>> {
     let mut out = FxHashMap::default();
-    if cached_files.is_empty() || schema.fields().is_empty() {
+    if files.is_empty() {
         return Arc::new(out);
     }
-
     for (col_idx, field) in schema.fields().iter().enumerate() {
-        let mut min_val: Option<i64> = None;
-        let mut max_val: Option<i64> = None;
-        let mut null_sum: u64 = 0;
-        let mut all_valid = true;
-
-        for cached in cached_files {
-            if let Some(file) = cached.file_metadata() {
-                let Some((lo, hi, nc)) = summarize_int_bounds(file, FieldId(col_idx), field) else {
-                    all_valid = false;
-                    break;
-                };
-                null_sum = null_sum.saturating_add(nc);
-                min_val = Some(min_val.map_or(lo, |cur| cur.min(lo)));
-                max_val = Some(max_val.map_or(hi, |cur| cur.max(hi)));
-                continue;
-            }
-            match cached {
-                CachedFileMetadata::Parquet(_) | CachedFileMetadata::Vortex(_) => {
-                    all_valid = false;
-                    break;
-                }
-                #[cfg(feature = "duckdb")]
-                CachedFileMetadata::DuckDb {
-                    table,
-                    meta_store,
-                    has_deletes,
-                } => {
-                    if *has_deletes {
-                        all_valid = false;
-                        break;
-                    }
-                    let Some((lo, hi, nc)) =
-                        crate::duckdb::DuckDbFormatBridge::extract_col_int_bounds(
-                            table,
-                            meta_store,
-                            col_idx,
-                            field.data_type(),
-                            vx_scalar_to_i64,
-                        )
-                    else {
-                        all_valid = false;
-                        break;
-                    };
-                    null_sum = null_sum.saturating_add(nc);
-                    min_val = Some(min_val.map_or(lo, |cur| cur.min(lo)));
-                    max_val = Some(max_val.map_or(hi, |cur| cur.max(hi)));
-                }
-            }
-        }
-
-        if all_valid
-            && null_sum == 0
-            && let (Some(lo), Some(hi)) = (min_val, max_val)
-        {
-            out.insert(FieldId(col_idx), (lo, hi));
+        let bounds = files
+            .iter()
+            .try_fold((i64::MAX, i64::MIN), |(lo, hi), file| {
+                let (file_lo, file_hi, nulls) =
+                    summarize_int_bounds(file.as_ref(), FieldId(col_idx), field)?;
+                (nulls == 0).then_some((lo.min(file_lo), hi.max(file_hi)))
+            });
+        if let Some(bounds) = bounds {
+            out.insert(FieldId(col_idx), bounds);
         }
     }
-
     Arc::new(out)
 }
 
@@ -838,7 +338,7 @@ fn summarize_int_bounds(
     Some((lo, hi, nulls))
 }
 
-pub(super) fn vx_scalar_u64(s: &Scalar) -> Option<u64> {
+pub(crate) fn vx_scalar_u64(s: &Scalar) -> Option<u64> {
     match s.as_primitive_opt()?.pvalue()? {
         PValue::U8(v) => Some(u64::from(v)),
         PValue::U16(v) => Some(u64::from(v)),

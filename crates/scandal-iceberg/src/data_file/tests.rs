@@ -307,6 +307,56 @@ fn puffin_dv_deletes_match_brute_force_past_pruned_row_groups() -> VortexResult<
     Ok(())
 }
 
+/// Deletes reach the inner format with the request, so it still prunes row groups by their
+/// statistics: the plan covers only the row groups the filter keeps, and those are all it reads.
+#[test]
+fn puffin_dv_file_still_prunes_row_groups() -> VortexResult<()> {
+    let format = parquet();
+    let bytes = data_file()?;
+    let dtype = table_dtype(&format, &bytes)?;
+    let dv = Bytes::from(PuffinDv::encode(&RoaringTreemap::from_iter([3_u64, 900]))?);
+    let dv_spec = ObjectSpec::new(
+        ObjectIdentity::versioned("s3://tbl/dv.puffin", "v1"),
+        4,
+        None,
+        None,
+    );
+    let location = PuffinDvLocation {
+        object: dv_spec.clone(),
+        offset: 0,
+        length: u32::try_from(dv.len()).map_err(|e| vortex_err!("{e}"))?,
+    };
+    let with_dv = IcebergDataFile::new(
+        manifest().with_deletes(IcebergDeletes::PuffinDv(location)),
+        dtype.clone(),
+        Arc::clone(&format),
+    );
+    let without_dv = IcebergDataFile::new(manifest(), dtype.clone(), format);
+
+    let req = request(&dtype, 800);
+    let mut data_gets = Vec::new();
+    for file in [&with_dv, &without_dv] {
+        let mut store = Store::new();
+        let data = store.put(data_spec(&bytes), bytes.clone());
+        let dv_obj = store.put(dv_spec.clone(), dv.clone());
+        let planned = store.plan(file, data, &req)?;
+        // Only the last row group (rows 750..1000) can hold `id >= 800`.
+        assert_eq!(planned.plan.row_count(), ROW_GROUP_ROWS as u64);
+        let got = store.scan_ids(planned.plan, Arc::clone(&req.blueprint))?;
+        let expected: Vec<i64> = (800..ROWS)
+            .filter(|&id| !(std::ptr::eq(file, &with_dv) && id == 900))
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(
+            store.gets(dv_obj),
+            usize::from(std::ptr::eq(file, &with_dv))
+        );
+        data_gets.push(store.gets(data));
+    }
+    assert_eq!(data_gets[0], data_gets[1], "the vector costs no data reads");
+    Ok(())
+}
+
 #[test]
 fn positional_deletes_match_brute_force() -> VortexResult<()> {
     let format = parquet();

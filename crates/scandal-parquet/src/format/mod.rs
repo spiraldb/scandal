@@ -72,6 +72,10 @@ impl FileFormat for ParquetFormat {
     ) -> BoxFuture<'a, VortexResult<Arc<dyn FileMetadata>>> {
         async move {
             let session = self.session.clone();
+            if options.all_finest_zones {
+                let file = ParquetFileMetadata::open_with_page_indexes(object, session, io).await?;
+                return Ok(Arc::new(file) as Arc<dyn FileMetadata>);
+            }
             let file = ParquetFileMetadata::open_with_column_page_indexes(
                 object,
                 &options.finest_zones,

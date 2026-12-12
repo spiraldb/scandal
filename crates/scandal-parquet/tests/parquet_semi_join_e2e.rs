@@ -196,6 +196,7 @@ fn open_parquet_semi_join_uncoalesced<K: ProbeKey>(
     let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&scope));
     let options = FileOpenOptions {
         finest_zones: vec![key_col],
+        ..FileOpenOptions::default()
     };
     let (file, open_io) = drive_sans_io(
         &scheduler,

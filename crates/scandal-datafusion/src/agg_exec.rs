@@ -817,8 +817,8 @@ impl DisplayAs for ScandalAggExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "ScandalAggExec: format={:?}, mode={:?}, aggs=[",
-            self.source.format(),
+            "ScandalAggExec: format={}, mode={:?}, aggs=[",
+            self.source.format_names(),
             self.mode
         )?;
         let tbl = self.source.table_schema();

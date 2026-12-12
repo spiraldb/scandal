@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
-use scandal::compile::{CompiledConjunct, ZoneStats};
+use scandal::compile::ZoneStats;
 use scandal::format::{
     FileFormat, FileMetadata, FilePlan, FileScanRequest, ZoneAnswers, ZoneGrain,
 };
@@ -116,11 +116,8 @@ impl IcebergDataFile {
         Ok(self.inner.get_or_init(|| opened))
     }
 
-    /// Plans the surviving file, wrapping the inner plan in the file's deletes.
-    ///
-    /// Delete positions are file row ordinals, so a plan under deletes must cover the whole
-    /// file: when the inner format prunes only part of it, the file is planned again without
-    /// open-time pruning and the scan's filter drops those rows instead.
+    /// Plans the surviving file through its inner format, which applies the file's deletes to
+    /// each chunk it keeps, so the inner format's pruning still applies.
     async fn plan_with_deletes(
         &self,
         deletes: &IcebergDeletes,
@@ -129,29 +126,10 @@ impl IcebergDataFile {
         io: &mut IoCx<'_>,
     ) -> VortexResult<FilePlan> {
         let inner = Arc::clone(self.inner(object, io).await?);
-        let mut file_plan = inner.plan(object, request, io).await?;
-        let rows = file_plan.plan.row_count();
-        if rows == 0 {
-            return Ok(file_plan);
-        }
-        if rows != self.bounds.row_count {
-            let none: Arc<[CompiledConjunct]> = Arc::from([]);
-            let whole = request.clone().with_pruning(Arc::clone(&none), none, false);
-            file_plan = inner.plan(object, &whole, io).await?;
-            if file_plan.plan.row_count() != self.bounds.row_count {
-                vortex_bail!(
-                    "{} planned {} of {} rows without pruning; Iceberg deletes need every row",
-                    self.format.name(),
-                    file_plan.plan.row_count(),
-                    self.bounds.row_count
-                );
-            }
-        }
-        file_plan.plan = Arc::new(Plan::Deleted {
-            data: file_plan.plan,
-            deletes: deletes.source(&self.deletion_vector),
-        });
-        Ok(file_plan)
+        let request = request
+            .clone()
+            .with_deletes(deletes.source(&self.deletion_vector));
+        inner.plan(object, &request, io).await
     }
 }
 
@@ -197,6 +175,7 @@ impl FileMetadata for IcebergDataFile {
                     plan: Arc::new(Plan::Empty {
                         dtype: self.bounds.dtype.clone(),
                     }),
+                    static_zones_pruned: u64::from(!dynamic),
                     dynamic_zones_pruned: u64::from(dynamic),
                 });
             }

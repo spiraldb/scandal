@@ -64,7 +64,8 @@ impl ParquetFileMetadata {
             .with_dict_pushdown_cols(dict_pushdown_cols(&blueprint.conjuncts, &hints.dict_cols))
             .with_dynamic_zone_cols(hints.dynamic_zone_cols.clone())
             .with_skip_runtime_zone_index(skip_runtime_zones)
-            .with_file_len(self.file_len);
+            .with_file_len(self.file_len)
+            .with_file_deletes(request.deletes.clone());
         if let Some(ordered) = hints.ordered {
             builder = if ordered.fine_zones {
                 builder.with_sorted_key_col(ordered.column)
@@ -142,14 +143,18 @@ impl ParquetFileMetadata {
             let plan = builder
                 .with_surviving_row_groups(Vec::new())
                 .build_with_schema_map(Arc::clone(metadata), self.schema_map.clone())?;
+            let static_survivors = static_rgs.unwrap_or_default();
             return Ok(FilePlan {
                 plan,
-                dynamic_zones_pruned: static_rgs.map_or(0, |rgs| self.zone_count(&rgs)),
+                static_zones_pruned: self.zones_outside(&static_survivors),
+                dynamic_zones_pruned: self.zone_count(&static_survivors),
             });
         }
         let surviving_rgs = ParquetBloomStore::new(object, Arc::clone(metadata))
             .prune_row_groups(&open_rgs, &request.open_conjuncts, &self.schema_map, io)
             .await?;
+        let static_zones_pruned =
+            self.zones_outside(static_rgs.as_deref().unwrap_or(&surviving_rgs));
         let mut dynamic_zones_pruned = static_rgs.map_or(0, |static_rgs| {
             let surviving: FxHashSet<usize> = surviving_rgs.iter().copied().collect();
             let dropped: Vec<usize> = static_rgs
@@ -201,8 +206,18 @@ impl ParquetFileMetadata {
         }
         Ok(FilePlan {
             plan,
+            static_zones_pruned,
             dynamic_zones_pruned,
         })
+    }
+
+    /// Zones in the row groups `row_groups` leaves out.
+    fn zones_outside(&self, row_groups: &[usize]) -> u64 {
+        let kept: FxHashSet<usize> = row_groups.iter().copied().collect();
+        let dropped: Vec<usize> = (0..self.metadata.num_row_groups())
+            .filter(|rg| !kept.contains(rg))
+            .collect();
+        self.zone_count(&dropped)
     }
 
     /// Zones in `row_groups`: each row group's page count, or 1 without a page index.

@@ -155,6 +155,7 @@ pub struct ParquetPlanBuilder {
     projected_cols: Option<ColMask>,
     dynamic_zone_cols: Vec<FieldId>,
     skip_runtime_zone_index: bool,
+    file_deletes: Option<Arc<dyn DeleteSource>>,
 }
 
 impl ParquetPlanBuilder {
@@ -220,6 +221,7 @@ impl ParquetPlanBuilder {
             projected_cols: None,
             dynamic_zone_cols: Vec::new(),
             skip_runtime_zone_index: false,
+            file_deletes: None,
         }
     }
 
@@ -249,6 +251,21 @@ impl ParquetPlanBuilder {
     pub const fn with_file_len(mut self, file_len: u64) -> Self {
         self.file_len = Some(file_len);
         self
+    }
+
+    /// Deletes `deletes`, in file row ordinals, from every window the plan keeps.
+    #[must_use]
+    pub fn with_file_deletes(mut self, deletes: Option<Arc<dyn DeleteSource>>) -> Self {
+        self.file_deletes = deletes;
+        self
+    }
+
+    /// The file row of row group `rg_idx`'s first row.
+    fn row_group_first_row(metadata: &ParquetMetaData, rg_idx: usize) -> u64 {
+        metadata.row_groups()[..rg_idx]
+            .iter()
+            .map(|rg| u64::try_from(rg.num_rows()).unwrap_or(0))
+            .sum()
     }
 
     /// Restricts lowering to pre-pruned `surviving_row_groups`.
@@ -630,6 +647,7 @@ impl ParquetPlanBuilder {
             if windows.is_empty() {
                 continue;
             }
+            let rg_first_row = Self::row_group_first_row(&metadata, rg_idx);
 
             for win in windows {
                 let win_len = win.end.saturating_sub(win.start);
@@ -637,6 +655,7 @@ impl ParquetPlanBuilder {
                     continue;
                 }
                 total_rows = total_rows.saturating_add(win_len);
+                let first_row = rg_first_row + win.start;
 
                 let need_zones =
                     !self.skip_runtime_zone_index || !self.dynamic_zone_cols.is_empty();
@@ -669,7 +688,8 @@ impl ParquetPlanBuilder {
                 let data_plan = Arc::new(Plan::Struct {
                     row_count: win_len,
                     fields: Arc::new(table),
-                });
+                })
+                .with_file_deletes(self.file_deletes.as_ref(), first_row);
 
                 if let Some(evidence) = zones.filter(|_| !self.skip_runtime_zone_index) {
                     rg_plans.push(Arc::new(Plan::Indexed {
@@ -1058,6 +1078,7 @@ impl PlanSequence for ParquetRowGroupSequence {
             !self.builder.skip_runtime_zone_index || !self.builder.dynamic_zone_cols.is_empty();
         let mut win_plans = Vec::with_capacity(windows.len());
         let mut win_total_rows = 0u64;
+        let rg_first_row = ParquetPlanBuilder::row_group_first_row(&self.metadata, rg_idx);
 
         for win in windows {
             let win_len = win.end.saturating_sub(win.start);
@@ -1065,6 +1086,7 @@ impl PlanSequence for ParquetRowGroupSequence {
                 continue;
             }
             win_total_rows = win_total_rows.saturating_add(win_len);
+            let first_row = rg_first_row + win.start;
 
             let zones = need_zones.then(|| {
                 Arc::new(
@@ -1095,7 +1117,8 @@ impl PlanSequence for ParquetRowGroupSequence {
             let data_plan = Arc::new(Plan::Struct {
                 row_count: win_len,
                 fields: Arc::new(table),
-            });
+            })
+            .with_file_deletes(self.builder.file_deletes.as_ref(), first_row);
 
             if let Some(evidence) = zones.filter(|_| !self.builder.skip_runtime_zone_index) {
                 win_plans.push(Arc::new(Plan::Indexed {

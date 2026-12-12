@@ -79,6 +79,47 @@ use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
+/// Writes `batch` as a single-stripe ORC file.
+#[cfg(all(feature = "iceberg", feature = "orc"))]
+fn encode_orc_stripe_bytes(batch: &RecordBatch) -> VortexResult<Bytes> {
+    use scandal_orc::writer::{OrcValues, OrcWriteColumn, encode_orc_stripe};
+
+    let columns = batch
+        .schema()
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .map(|(field, column)| {
+            let values = match field.data_type() {
+                DataType::Int32 => {
+                    OrcValues::Int32(column.as_primitive::<Int32Type>().iter().collect())
+                }
+                DataType::Int64 => {
+                    OrcValues::Int64(column.as_primitive::<Int64Type>().iter().collect())
+                }
+                DataType::Float64 => {
+                    OrcValues::Float64(column.as_primitive::<Float64Type>().iter().collect())
+                }
+                DataType::Utf8 => OrcValues::Utf8(
+                    column
+                        .as_string::<i32>()
+                        .iter()
+                        .map(|v| v.map(str::to_string))
+                        .collect(),
+                ),
+                DataType::Boolean => OrcValues::Bool(column.as_boolean().iter().collect()),
+                other => return Err(vortex_err!("no ORC column for {other}")),
+            };
+            Ok(OrcWriteColumn {
+                name: field.name().clone(),
+                nullable: field.is_nullable(),
+                values,
+            })
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+    encode_orc_stripe(&columns)
+}
+
 fn make_vortex_writer_session() -> VortexSession {
     let session = VortexSession::empty()
         .with::<DTypeSession>()
@@ -1284,7 +1325,8 @@ async fn iceberg_puffin_dv_sql_and_zero_delete_gets_on_pruned_files() -> VortexR
     use vortex_array::scalar::Scalar;
 
     let vx_session = make_vortex_writer_session();
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let counting = Arc::new(CountingObjectStore::new());
+    let store: Arc<dyn ObjectStore> = Arc::clone(&counting) as Arc<dyn ObjectStore>;
 
     // 3 disjoint partitions by `region_id`:
     //   - Part 0 (Parquet): rows 0..1000, fixed `region_id = 1`, Puffin DV deletes every 10th row
@@ -1299,7 +1341,8 @@ async fn iceberg_puffin_dv_sql_and_zero_delete_gets_on_pruned_files() -> VortexR
 
     let mut oracle_batches: Vec<RecordBatch> = Vec::new();
     let mut entries: Vec<IcebergPartitionEntry> = Vec::new();
-    let mut dv_locs: Vec<IcebergPuffinLocation> = Vec::new();
+    let mut data_paths: Vec<ObjectPath> = Vec::new();
+    let mut dv_paths: Vec<ObjectPath> = Vec::new();
 
     for (part_idx, (reg_val, del_mod, data_fmt)) in [
         (1_i64, 10_u64, IcebergDataFormat::Parquet),
@@ -1386,8 +1429,9 @@ async fn iceberg_puffin_dv_sql_and_zero_delete_gets_on_pruned_files() -> VortexR
             .await
             .map_err(|e| vortex_err!("{e}"))?;
 
-        let dv_loc = IcebergPuffinLocation::whole_object(dv_path, dv_len);
-        dv_locs.push(dv_loc.clone());
+        let dv_loc = IcebergPuffinLocation::whole_object(dv_path.clone(), dv_len);
+        dv_paths.push(dv_path);
+        data_paths.push(data_path.clone());
 
         let reg_bounds = ZoneStats {
             min: Some(Scalar::from(reg_val)),
@@ -1426,13 +1470,25 @@ async fn iceberg_puffin_dv_sql_and_zero_delete_gets_on_pruned_files() -> VortexR
         .register_table("dim", Arc::new(mem_dim))
         .map_err(|e| vortex_err!("{e}"))?;
 
+    // With the table schema from Iceberg metadata, registration reads no data or delete file:
+    // every file's metadata is built from its manifest entry.
+    counting.clear_recorded_ranges();
     let ice_prov = ScandalTableProvider::try_from_iceberg_partitions(
         Arc::clone(&store),
         entries,
-        ScandalTableConfig::new(),
+        ScandalTableConfig::new().with_arrow_schema(Arc::clone(&schema)),
     )
     .await
     .map_err(|e| vortex_err!("{e}"))?;
+    let registration_reads: usize = data_paths
+        .iter()
+        .chain(&dv_paths)
+        .map(|path| counting.take_recorded_ranges(path).len())
+        .sum();
+    vortex_ensure!(
+        registration_reads == 0,
+        "Expected Iceberg registration to read no file, read {registration_reads} ranges"
+    );
 
     let ctx = SessionContext::new_with_config(df_cfg);
     ctx.register_table("ice_fact", Arc::new(ice_prov))
@@ -1448,12 +1504,18 @@ async fn iceberg_puffin_dv_sql_and_zero_delete_gets_on_pruned_files() -> VortexR
     let pruned_sql = "SELECT COUNT(*), SUM(id), ROUND(SUM(amount), 2) \
                       FROM ice_fact WHERE region_id = 3";
     assert_sql_parity(&oracle_ctx, &ctx, pruned_sql, true).await?;
+    let dv_reads: Vec<usize> = dv_paths
+        .iter()
+        .map(|path| counting.take_recorded_ranges(path).len())
+        .collect();
+    let data_reads: Vec<usize> = data_paths
+        .iter()
+        .map(|path| counting.take_recorded_ranges(path).len())
+        .collect();
     vortex_ensure!(
-        dv_locs[0].fetches() == 0 && dv_locs[2].fetches() == 0 && dv_locs[1].fetches() == 1,
-        "R7 violated! Expected Puffin DV fetches [0, 1, 0], got [{}, {}, {}]",
-        dv_locs[0].fetches(),
-        dv_locs[1].fetches(),
-        dv_locs[2].fetches(),
+        dv_reads == [0, 1, 0] && data_reads[0] == 0 && data_reads[2] == 0,
+        "R7 violated! Expected Puffin DV reads [0, 1, 0] and no reads of pruned data files, \
+         got DV reads {dv_reads:?}, data reads {data_reads:?}",
     );
 
     // 2. Unfiltered `SELECT COUNT(*)` MUST NOT short-circuit via pre-delete manifest `total_rows`,
@@ -1485,7 +1547,6 @@ async fn heterogeneous_four_format_table_sql_single_scandal_exec() -> VortexResu
     use roaring::RoaringTreemap;
     use scandal_datafusion::{
         IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation, ScandalPartition,
-        encode_orc_stripe_bytes,
     };
     use scandal_iceberg::PuffinDv;
 
@@ -1523,7 +1584,7 @@ async fn heterogeneous_four_format_table_sql_single_scandal_exec() -> VortexResu
     let pq_bytes = write_parquet_bytes(&p1_pq_batch, 250)?;
     let ice_bytes = write_parquet_bytes(&p2_ice_raw, 250)?;
     let dv_bytes = Bytes::from(PuffinDv::encode(&dv_map)?);
-    let orc_bytes = encode_orc_stripe_bytes(&p3_orc_batch).map_err(|e| vortex_err!("{e}"))?;
+    let orc_bytes = encode_orc_stripe_bytes(&p3_orc_batch)?;
 
     let vx_path = ObjectPath::from("mixed/p0.vortex");
     let pq_path = ObjectPath::from("mixed/p1.parquet");
@@ -1612,9 +1673,13 @@ async fn heterogeneous_four_format_table_sql_single_scandal_exec() -> VortexResu
         .map_err(|e| vortex_err!("{e}"))?;
     let execs = collect_scandal_execs(&phys);
     vortex_ensure!(
-        execs.len() == 1 && execs[0].format() == ScandalFormat::Mixed,
-        "Expected strictly 1 ScandalExec(Mixed) for 4-format table, found {}",
-        execs.len()
+        execs.len() == 1
+            && ["vortex", "parquet", "orc"]
+                .iter()
+                .all(|name| execs[0].format_names().split('+').any(|n| n == *name)),
+        "Expected strictly 1 ScandalExec over every format of the 4-format table, found {}: {:?}",
+        execs.len(),
+        execs.iter().map(|e| e.format_names()).collect::<Vec<_>>()
     );
 
     let queries: &[(&str, bool)] = &[
@@ -1897,6 +1962,10 @@ impl ObjectStore for CountingObjectStore {
         location: &ObjectPath,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
+        // A HEAD reads no bytes, so only reads count.
+        if options.head {
+            return self.inner.get_opts(location, options).await;
+        }
         self.gets.fetch_add(1, Ordering::AcqRel);
         let res = self.inner.get_opts(location, options).await?;
         self.recorded_ranges
@@ -3232,7 +3301,6 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
 async fn sf10_high_span_hash_join_row_predicate_and_q6_zone_cache_sql_parity() -> VortexResult<()> {
     use arrow_array::{Date32Array, Float64Array, Int64Array};
     use arrow_schema::{DataType, Field, Schema};
-    use scandal_datafusion::CachedFileMetadata;
 
     let vx_session = make_vortex_writer_session();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -3376,16 +3444,10 @@ async fn sf10_high_span_hash_join_row_predicate_and_q6_zone_cache_sql_parity() -
     assert_sql_parity(&oracle_ctx, &vx_ctx, q6_sql, true).await?;
     assert_sql_parity(&oracle_ctx, &vx_ctx, q6_sql, true).await?;
 
-    if let Some(files) = vx_prov.cached_files()
-        && let Some(CachedFileMetadata::Vortex(file)) = files.first()
-    {
-        vortex_ensure!(
-            !file.zone_stats_cache().is_empty(),
-            "Expected DecodedZoneStatsCache to memoize decoded ZonedLayout stats segments"
-        );
-    } else {
-        vortex_error::vortex_bail!("Expected CachedFileMetadata::Vortex on vx_prov");
-    }
+    vortex_ensure!(
+        vx_prov.files().iter().all(|file| file.metadata().is_some()),
+        "Expected registration to keep every Vortex file's metadata"
+    );
 
     Ok(())
 }
@@ -3432,7 +3494,8 @@ fn assert_disjoint_from_sibling_ranges(
 async fn nested_struct_get_field_sql_prunes_sibling_leaves_with_zero_io_on_vortex_and_parquet()
 -> VortexResult<()> {
     use datafusion::arrow::buffer::NullBuffer;
-    use scandal_datafusion::CachedFileMetadata;
+    use parquet::file::metadata::ParquetMetaDataReader;
+    use vortex_file::OpenOptionsSessionExt;
 
     let vx_session = make_vortex_writer_session();
     let counting = Arc::new(CountingObjectStore::new());
@@ -3572,6 +3635,13 @@ async fn nested_struct_get_field_sql_prunes_sibling_leaves_with_zero_io_on_vorte
     let vx_bytes = write_vortex_bytes(&vx_session, &batch, 2_048)?;
     let pq_path = ObjectPath::from("nested_proj/users.parquet");
     let vx_path = ObjectPath::from("nested_proj/users.vortex");
+    // The tests read the footers themselves, to know which bytes each leaf occupies.
+    let pq_meta = ParquetMetaDataReader::new()
+        .parse_and_finish(&pq_bytes)
+        .map_err(|e| vortex_err!("{e}"))?;
+    let vx_file = scandal_datafusion::default_scandal_session()
+        .open_options()
+        .open_buffer(vx_bytes.clone())?;
     let pq_len = pq_bytes.len() as u64;
     let vx_len = vx_bytes.len() as u64;
     store
@@ -3606,11 +3676,6 @@ async fn nested_struct_get_field_sql_prunes_sibling_leaves_with_zero_io_on_vorte
     );
 
     // Extract exact physical byte ranges of unreferenced leaves on Parquet (`street`, `city`, `bio`, `payload`)!
-    let Some(CachedFileMetadata::Parquet(pq_file)) = pq_prov.cached_files().and_then(|f| f.first())
-    else {
-        vortex_error::vortex_bail!("Expected CachedFileMetadata::Parquet on pq_prov");
-    };
-    let pq_meta = pq_file.metadata();
     let pq_leaf_ranges = |leaf_idx: usize| -> Vec<Range<u64>> {
         (0..pq_meta.num_row_groups())
             .map(|rg| {
@@ -3625,10 +3690,6 @@ async fn nested_struct_get_field_sql_prunes_sibling_leaves_with_zero_io_on_vorte
     let pq_payload_ranges = pq_leaf_ranges(7);
 
     // Extract exact physical segment byte ranges of unreferenced leaves on Vortex (`street`, `city`, `bio`, `payload`)!
-    let Some(CachedFileMetadata::Vortex(vx_file)) = vx_prov.cached_files().and_then(|f| f.first())
-    else {
-        vortex_error::vortex_bail!("Expected CachedFileMetadata::Vortex on vx_prov");
-    };
     let vx_footer = vx_file.footer();
     let seg_map = vx_footer.segment_map();
     let root_layout = vx_footer.layout();
@@ -4054,7 +4115,7 @@ async fn heterogeneous_five_format_table_sql_single_scandal_exec() -> VortexResu
     use roaring::RoaringTreemap;
     use scandal_datafusion::{
         DuckDbPartitionEntry, IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation,
-        ScandalPartition, encode_orc_stripe_bytes,
+        ScandalPartition,
     };
     use scandal_iceberg::PuffinDv;
 
@@ -4098,7 +4159,7 @@ async fn heterogeneous_five_format_table_sql_single_scandal_exec() -> VortexResu
     let pq_bytes = write_parquet_bytes(&p1_pq_batch, 250)?;
     let ice_bytes = write_parquet_bytes(&p2_ice_raw, 250)?;
     let dv_bytes = Bytes::from(PuffinDv::encode(&dv_map)?);
-    let orc_bytes = encode_orc_stripe_bytes(&p3_orc_batch).map_err(|e| vortex_err!("{e}"))?;
+    let orc_bytes = encode_orc_stripe_bytes(&p3_orc_batch)?;
     let duck_file = tmp.path().join("p4.duckdb");
     let duck_bytes = write_duckdb_fact_file(
         &duck_file,
@@ -4160,6 +4221,30 @@ async fn heterogeneous_five_format_table_sql_single_scandal_exec() -> VortexResu
     .await
     .map_err(|e| vortex_err!("{e}"))?;
 
+    // Every format counts its live rows from metadata: DuckDB's deleted tuples come off its
+    // physical count. The Iceberg file's deletion vector is read only by scans, so its live
+    // count is unknown, the file may have deletes, and the table's row count is an estimate.
+    let live: Vec<(Option<u64>, bool)> = mixed_prov
+        .files()
+        .iter()
+        .map(|file| (file.live_row_count(), file.may_have_deletes()))
+        .collect();
+    vortex_ensure!(
+        live == [
+            (Some(500), false),
+            (Some(500), false),
+            (None, true),
+            (Some(500), false),
+            (Some(450), true),
+        ],
+        "Unexpected per-file live rows and deletes: {live:?}"
+    );
+    let num_rows = datafusion::catalog::TableProvider::statistics(&mixed_prov).map(|s| s.num_rows);
+    vortex_ensure!(
+        num_rows == Some(Precision::Inexact(2_450)),
+        "Expected an inexact 2,450-row estimate, got {num_rows:?}"
+    );
+
     let dim_batch = build_dim_batch()?;
     let df_cfg = SessionConfig::new().with_target_partitions(4);
 
@@ -4203,9 +4288,13 @@ async fn heterogeneous_five_format_table_sql_single_scandal_exec() -> VortexResu
         .map_err(|e| vortex_err!("{e}"))?;
     let execs = collect_scandal_execs(&phys);
     vortex_ensure!(
-        execs.len() == 1 && execs[0].format() == ScandalFormat::Mixed,
-        "Expected strictly 1 ScandalExec(Mixed) for 5-format table, found {}",
-        execs.len()
+        execs.len() == 1
+            && ["vortex", "parquet", "orc", "duckdb"]
+                .iter()
+                .all(|name| execs[0].format_names().split('+').any(|n| n == *name)),
+        "Expected strictly 1 ScandalExec over every format of the 5-format table, found {}: {:?}",
+        execs.len(),
+        execs.iter().map(|e| e.format_names()).collect::<Vec<_>>()
     );
 
     let queries: &[(&str, bool)] = &[

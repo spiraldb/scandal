@@ -1,11 +1,10 @@
 //! DataFusion 56 [`TableProvider`] implementation (`ScandalTableProvider`) for Vortex and Parquet.
 
-use scandal_tokio::ScanRuntime;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::stats::Precision;
@@ -17,37 +16,33 @@ use futures::future::try_join_all;
 use object_store::ObjectMeta;
 use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
-use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use rustc_hash::FxHashMap;
 use scandal::ScanKvCache;
 use scandal::budget::SegmentBudget;
 use scandal::compile::EvidenceEvaluator;
-use scandal::format::{FileFormat, FileMetadata};
-use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity};
-use scandal::plan::{FieldId, IoCx, SortOrder};
-use scandal_parquet::{
-    ParquetFileMetadata, ParquetFormat, ParquetMetadataLoader, ParquetSchemaMap,
-};
-use scandal_tokio::SharedIoPump;
-use scandal_vortex::{VortexFileMetadata, VortexFormat, VortexPlanBuilder};
+use scandal::io::{CoalesceConfig, IoLimits, ObjectId, ObjectIdentity};
+use scandal::plan::{FieldId, SortOrder};
+use scandal_tokio::ScanRuntime;
 use vortex::VortexSessionDefault;
-use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
 use crate::exec::ScandalExec;
 use crate::expr::{TranslatedFilter, translate_logical_expr};
+#[cfg(any(feature = "orc", feature = "duckdb"))]
+use crate::formats::ScandalFormat;
+use crate::formats::{PartitionFile, ScandalPartition, TableFormat};
 
 mod builder;
+mod file;
+mod register;
 use builder::*;
+use register::PendingFile;
 
 pub(crate) use builder::{
-    RegisteredMixedPartition, build_schema_statistics, drive_with_pump,
-    predicate_touches_struct_col, register_mixed_partitions,
-    register_mixed_partitions_with_runtime, register_storage_objects,
+    build_schema_statistics, drive_with_pump, register_storage_objects,
     register_storage_objects_with_runtime, vortex_to_df_err,
 };
-
-pub use scandal_vortex::format::{CachedVortexZoneBounds, VortexZoneStatEntry};
+pub use file::ScandalFile;
 
 /// Builds a full `VortexSession` pre-registered with all Vortex BtrBlocks/FastLanes/Zstd/FSST/ALP
 /// file encodings AND Parquet `Variant` / `UUID` / `Temporal` extensions.
@@ -59,101 +54,6 @@ pub fn default_scandal_session() -> VortexSession {
     vortex_uuid::initialize(&session);
     EvidenceEvaluator::register_rules(&session);
     session
-}
-
-/// Pre-parsed footer & zone-index metadata cached at table registration (matching DataFusion's
-/// `FileMetadataCache` and `vortex-datafusion`'s `CachedVortexMetadata` so queries avoid redundant
-/// Thrift/FlatBuffers decode and S3 footer RTTs).
-#[derive(Clone, Debug)]
-pub enum CachedFileMetadata {
-    /// An opened Parquet file: footer, page indexes and column mapping.
-    Parquet(Arc<ParquetFileMetadata>),
-    /// An opened Vortex file: footer and prefetched zone maps.
-    Vortex(Arc<VortexFileMetadata>),
-    /// Cached pure-Rust DuckDB (`.duckdb` v1.5.2) table catalog + `MetadataBlockStore`.
-    #[cfg(feature = "duckdb")]
-    DuckDb {
-        /// Parsed table catalog & RowGroup descriptors.
-        table: Arc<scandal_duckdb_format::DuckDbTableMeta>,
-        /// Loaded `MetadataManager` blocks (`BaseStatistics` + `PersistentColumnData`).
-        meta_store: Arc<scandal_duckdb_format::MetadataBlockStore>,
-        /// Whether any `RowGroup` has committed `RowVersionManager` delete vectors.
-        has_deletes: bool,
-    },
-}
-
-impl CachedFileMetadata {
-    /// The file's metadata behind the declarative format API, or `None` for a format not yet
-    /// behind it.
-    #[must_use]
-    pub fn file_metadata(&self) -> Option<&dyn FileMetadata> {
-        match self {
-            Self::Parquet(file) => Some(file.as_ref()),
-            Self::Vortex(file) => Some(file.as_ref()),
-            #[cfg(feature = "duckdb")]
-            Self::DuckDb { .. } => None,
-        }
-    }
-
-    /// Like [`Self::file_metadata`], shared.
-    #[must_use]
-    pub fn shared_file_metadata(&self) -> Option<Arc<dyn FileMetadata>> {
-        match self {
-            Self::Parquet(file) => Some(Arc::clone(file) as Arc<dyn FileMetadata>),
-            Self::Vortex(file) => Some(Arc::clone(file) as Arc<dyn FileMetadata>),
-            #[cfg(feature = "duckdb")]
-            Self::DuckDb { .. } => None,
-        }
-    }
-}
-
-/// File format backed by a [`ScandalTableProvider`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ScandalFormat {
-    /// Vortex (`core2025.05+`) columnar file format.
-    Vortex,
-    /// Apache Parquet (`v1` / `v2`) columnar file format.
-    Parquet,
-    /// Apache Iceberg v2/v3 table partitions (`DataFileEntry` + Puffin Deletion Vectors).
-    #[cfg(feature = "iceberg")]
-    Iceberg,
-    /// Apache ORC 1-RTT columnar stripe format (`StripeFooter + IndexStreams`).
-    #[cfg(feature = "orc")]
-    Orc,
-    /// Pure-Rust DuckDB (`.duckdb` v1.5.2) storage format (`BaseStatistics` + `RowVersionManager`).
-    #[cfg(feature = "duckdb")]
-    DuckDb,
-    /// Heterogeneous multi-format table combining Vortex, Parquet, Iceberg, ORC, and/or DuckDB partitions.
-    Mixed,
-}
-
-impl ScandalFormat {
-    /// The [`FileFormat`] that opens and plans this format's files, or `None` for a format not
-    /// yet behind the declarative API.
-    #[must_use]
-    pub fn file_format(self, session: &VortexSession) -> Option<Arc<dyn FileFormat>> {
-        match self {
-            Self::Parquet => Some(Arc::new(ParquetFormat::new(session.clone()))),
-            Self::Vortex => Some(Arc::new(VortexFormat::new(session.clone()))),
-            _ => None,
-        }
-    }
-
-    /// Default file extension (`"vortex"`, `"parquet"`, `"iceberg"`, `"orc"`, `"duckdb"`, or `"mixed"`).
-    #[must_use]
-    pub const fn extension(self) -> &'static str {
-        match self {
-            Self::Vortex => "vortex",
-            Self::Parquet => "parquet",
-            #[cfg(feature = "iceberg")]
-            Self::Iceberg => "iceberg",
-            #[cfg(feature = "orc")]
-            Self::Orc => "orc",
-            #[cfg(feature = "duckdb")]
-            Self::DuckDb => "duckdb",
-            Self::Mixed => "mixed",
-        }
-    }
 }
 
 /// Constructs a versioned [`ObjectIdentity`] from an `object_store` [`ObjectMeta`].
@@ -314,25 +214,6 @@ impl From<String> for ScandalObjectEntry {
     }
 }
 
-/// A single partition inside a heterogeneous [`ScandalTableProvider::try_from_mixed`] table.
-#[derive(Clone, Debug)]
-pub enum ScandalPartition {
-    /// Vortex file entry.
-    Vortex(ScandalObjectEntry),
-    /// Apache Parquet file entry.
-    Parquet(ScandalObjectEntry),
-    /// Apache Iceberg v3 partition entry (`data_file` + optional Puffin DV + `R7` manifest bounds).
-    #[cfg(feature = "iceberg")]
-    Iceberg(crate::iceberg::IcebergPartitionEntry),
-    /// Apache ORC 1-RTT stripe object entry.
-    #[cfg(feature = "orc")]
-    Orc(ScandalObjectEntry),
-    /// Pure-Rust DuckDB (`.duckdb` v1.5.2) database file + table entry.
-    #[cfg(feature = "duckdb")]
-    DuckDb(crate::duckdb::DuckDbPartitionEntry),
-}
-
-/// Backing storage specification for [`ScandalTableProvider`] and [`ScandalExec`].
 /// Pre-opened local file handle and byte length for zero-syscall `LocalFileDriver` registration.
 #[derive(Clone, Debug)]
 pub struct LocalFileEntry {
@@ -344,6 +225,7 @@ pub struct LocalFileEntry {
     pub file: Arc<std::fs::File>,
 }
 
+/// Backing storage specification for [`ScandalTableProvider`] and [`ScandalExec`].
 #[derive(Clone, Debug)]
 pub enum ScandalStorage {
     /// Local filesystem files served via zero-Tokio-hop `pread` (`LocalFileDriver`).
@@ -355,26 +237,33 @@ pub enum ScandalStorage {
     ObjectStore {
         /// Backing `ObjectStore` implementation (local, S3, GCS, Azure, `InMemory`, `ThrottledStore`).
         store: Arc<dyn ObjectStore>,
-        /// Ordered object entries comprising the table.
+        /// Ordered object entries comprising the table, one per file.
         objects: Arc<[ScandalObjectEntry]>,
-    },
-    /// Heterogeneous multi-format partitions on an `ObjectStore` (Vortex + Parquet + Iceberg + ORC).
-    Mixed {
-        /// Backing `ObjectStore` implementation.
-        store: Arc<dyn ObjectStore>,
-        /// Ordered heterogeneous partition entries comprising the table.
-        partitions: Arc<[ScandalPartition]>,
+        /// Other objects the files' plans read, such as Iceberg Puffin deletion vectors.
+        sidecars: Arc<[ScandalObjectEntry]>,
     },
 }
 
 impl ScandalStorage {
+    /// `objects` on `store`, with no sidecars.
+    #[must_use]
+    pub fn object_store(
+        store: Arc<dyn ObjectStore>,
+        objects: impl Into<Arc<[ScandalObjectEntry]>>,
+    ) -> Self {
+        Self::ObjectStore {
+            store,
+            objects: objects.into(),
+            sidecars: Arc::from([]),
+        }
+    }
+
     /// Number of backing files / objects in this table.
     #[must_use]
     pub fn num_files(&self) -> usize {
         match self {
             Self::LocalFiles { files } => files.len(),
             Self::ObjectStore { objects, .. } => objects.len(),
-            Self::Mixed { partitions, .. } => partitions.len(),
         }
     }
 
@@ -382,22 +271,6 @@ impl ScandalStorage {
     #[must_use]
     pub const fn is_local(&self) -> bool {
         matches!(self, Self::LocalFiles { .. })
-    }
-
-    /// Returns `true` iff any partition carries an unapplied deletion vector (e.g. Iceberg v3
-    /// Puffin DV), meaning manifest `total_rows` is an upper bound rather than an exact live count.
-    #[must_use]
-    pub fn has_deletes(&self) -> bool {
-        match self {
-            #[cfg(feature = "iceberg")]
-            Self::Mixed { partitions, .. } => partitions.iter().any(|p| {
-                matches!(
-                    p,
-                    ScandalPartition::Iceberg(entry) if entry.puffin_dv.is_some()
-                )
-            }),
-            _ => false,
-        }
     }
 }
 
@@ -429,7 +302,7 @@ pub struct ScandalTableConfig {
     /// Optional shared process-wide [`ScanRuntime`] coordinating `SegmentBudget`, `IoScheduler`,
     /// `S3FifoCache`, and `SharedIoPump` across concurrent scans and DataFusion `MemoryPool`s.
     pub runtime: Option<Arc<ScanRuntime>>,
-    /// Target table name inside `.duckdb` files when scanning [`ScandalFormat::DuckDb`].
+    /// Target table name inside `.duckdb` files when scanning [`ScandalFormat::DuckDb`](crate::ScandalFormat).
     #[cfg(feature = "duckdb")]
     pub duckdb_table: Option<String>,
     /// Whether any inspected table/partition carries committed row-level delete vectors.
@@ -572,6 +445,14 @@ impl ScandalTableConfig {
         self.kv_cache.as_ref()
     }
 
+    /// The session files decode with: [`Self::vortex_session`], or [`default_scandal_session`].
+    #[must_use]
+    pub fn session(&self) -> VortexSession {
+        self.vortex_session
+            .clone()
+            .unwrap_or_else(default_scandal_session)
+    }
+
     /// Effective `CoalesceConfig` for `storage`.
     #[must_use]
     pub const fn effective_coalesce(&self, storage: &ScandalStorage) -> Option<CoalesceConfig> {
@@ -580,7 +461,7 @@ impl ScandalTableConfig {
         }
         match storage {
             ScandalStorage::LocalFiles { .. } => Some(CoalesceConfig::nvme()),
-            ScandalStorage::ObjectStore { .. } | ScandalStorage::Mixed { .. } => Some(
+            ScandalStorage::ObjectStore { .. } => Some(
                 CoalesceConfig::new(256 * 1024, 16 * 1024 * 1024).with_unconditional_gap(64 * 1024),
             ),
         }
@@ -597,26 +478,28 @@ impl ScandalTableConfig {
     }
 }
 
-/// DataFusion 56 [`TableProvider`] backed by `scandal` over Vortex or Parquet files.
+/// DataFusion 56 [`TableProvider`] backed by `scandal` over files in any [`FileFormat`], each
+/// file in its own.
 #[derive(Clone, Debug)]
 pub struct ScandalTableProvider {
-    format: ScandalFormat,
+    files: Arc<[ScandalFile]>,
     storage: ScandalStorage,
     schema: SchemaRef,
     total_rows: u64,
+    rows_exact: bool,
     total_bytes: u64,
     lazy_files: bool,
     file_int_bounds: Arc<FxHashMap<FieldId, (i64, i64)>>,
-    cached_files: Option<Arc<[CachedFileMetadata]>>,
     config: ScandalTableConfig,
     vortex_session: VortexSession,
 }
 
 impl ScandalTableProvider {
-    /// Constructs a [`ScandalTableProvider`] with pre-resolved schema, row count, and byte size.
+    /// Constructs a [`ScandalTableProvider`] over `files`, one per object of `storage`, with
+    /// pre-resolved schema, row count, and byte size.
     #[must_use]
     pub fn new_with_metadata(
-        format: ScandalFormat,
+        files: Arc<[ScandalFile]>,
         storage: ScandalStorage,
         schema: SchemaRef,
         total_rows: u64,
@@ -627,39 +510,31 @@ impl ScandalTableProvider {
             .arrow_schema
             .as_ref()
             .map_or_else(|| schema, Arc::clone);
-        let session = config
-            .vortex_session
-            .clone()
-            .unwrap_or_else(default_scandal_session);
+        let session = config.session();
         Self {
-            format,
+            files,
             storage,
             schema: final_schema,
             total_rows,
+            rows_exact: true,
             total_bytes,
             lazy_files: false,
             file_int_bounds: Arc::new(FxHashMap::default()),
-            cached_files: None,
             config,
             vortex_session: session,
         }
     }
 
-    /// Registers 1,000+ small Vortex or Parquet files on `store` with **zero eager footer GETs**
-    /// (and zero `HEAD` calls), deferring all footer & page-index expansion to [`Plan::Lazy`](scandal::plan::Plan::Lazy)
-    /// with bounded concurrency inside [`ScandalExec`].
+    /// Registers 1,000+ small files on `store` with **zero eager footer GETs** (and zero `HEAD`
+    /// calls), deferring every file's open to [`Plan::Lazy`](scandal::plan::Plan::Lazy) with
+    /// bounded concurrency inside [`ScandalExec`].
     pub fn try_from_lazy_files(
-        format: ScandalFormat,
+        format: impl Into<TableFormat>,
         schema: SchemaRef,
         store: Arc<dyn ObjectStore>,
         objects: impl IntoIterator<Item = impl Into<ScandalObjectEntry>>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        if !matches!(format, ScandalFormat::Vortex | ScandalFormat::Parquet) {
-            return Err(DataFusionError::Plan(format!(
-                "ScandalTableProvider::try_from_lazy_files supports Vortex and Parquet, got {format:?}"
-            )));
-        }
         let entries: Vec<ScandalObjectEntry> = objects.into_iter().map(Into::into).collect();
         if entries.is_empty() {
             return Err(DataFusionError::Plan(
@@ -667,45 +542,18 @@ impl ScandalTableProvider {
             ));
         }
         let total_bytes: u64 = entries.iter().filter_map(|e| e.size).sum();
-        let final_schema = config
-            .arrow_schema
-            .as_ref()
-            .map_or_else(|| normalize_exposed_schema(&schema), Arc::clone);
-        let session = config
-            .vortex_session
-            .clone()
-            .unwrap_or_else(default_scandal_session);
-        let storage = ScandalStorage::ObjectStore {
-            store,
-            objects: Arc::from(entries),
-        };
-        Ok(Self {
-            format,
-            storage,
-            schema: final_schema,
-            total_rows: 0,
-            total_bytes,
-            lazy_files: true,
-            file_int_bounds: Arc::new(FxHashMap::default()),
-            cached_files: None,
-            config,
-            vortex_session: session,
-        })
+        let storage = ScandalStorage::object_store(store, entries);
+        Self::lazy(format.into(), schema, storage, total_bytes, config)
     }
 
-    /// Registers local Vortex or Parquet files with **zero footer reads** at registration time,
-    /// deferring footer & page-index expansion to [`Plan::Lazy`](scandal::plan::Plan::Lazy) inside [`ScandalExec`].
+    /// Registers local files with **zero footer reads** at registration time, deferring every
+    /// file's open to [`Plan::Lazy`](scandal::plan::Plan::Lazy) inside [`ScandalExec`].
     pub fn try_from_lazy_local_paths(
-        format: ScandalFormat,
+        format: impl Into<TableFormat>,
         schema: SchemaRef,
         paths: impl IntoIterator<Item = (PathBuf, u64)>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        if !matches!(format, ScandalFormat::Vortex | ScandalFormat::Parquet) {
-            return Err(DataFusionError::Plan(format!(
-                "ScandalTableProvider::try_from_lazy_local_paths supports Vortex and Parquet, got {format:?}"
-            )));
-        }
         let mut files = Vec::new();
         let mut total_bytes = 0_u64;
         for (path, len) in paths {
@@ -723,41 +571,50 @@ impl ScandalTableProvider {
                     .to_string(),
             ));
         }
+        let storage = ScandalStorage::LocalFiles {
+            files: Arc::from(files),
+        };
+        Self::lazy(format.into(), schema, storage, total_bytes, config)
+    }
+
+    fn lazy(
+        format: TableFormat,
+        schema: SchemaRef,
+        storage: ScandalStorage,
+        total_bytes: u64,
+        config: ScandalTableConfig,
+    ) -> DFResult<Self> {
+        let session = config.session();
+        let file = ScandalFile::new(format.file_format(&session, &config, !storage.is_local())?);
         let final_schema = config
             .arrow_schema
             .as_ref()
             .map_or_else(|| normalize_exposed_schema(&schema), Arc::clone);
-        let session = config
-            .vortex_session
-            .clone()
-            .unwrap_or_else(default_scandal_session);
-        let storage = ScandalStorage::LocalFiles {
-            files: Arc::from(files),
-        };
         Ok(Self {
-            format,
+            files: vec![file; storage.num_files()].into(),
             storage,
             schema: final_schema,
             total_rows: 0,
+            rows_exact: false,
             total_bytes,
             lazy_files: true,
             file_int_bounds: Arc::new(FxHashMap::default()),
-            cached_files: None,
             config,
             vortex_session: session,
         })
     }
 
-    /// Returns the cached per-file footer & zone-index metadata inspected at table registration, if eager.
+    /// The table's files, in scan order: each one's format and, when registration kept it,
+    /// its metadata.
     #[must_use]
-    pub const fn cached_files(&self) -> Option<&Arc<[CachedFileMetadata]>> {
-        self.cached_files.as_ref()
+    pub const fn files(&self) -> &Arc<[ScandalFile]> {
+        &self.files
     }
 
-    /// Opens a single local file via `LocalFileDriver` (`pread` fast path), inspecting its footer
-    /// sans-IO to resolve exact `SchemaRef`, `total_rows`, and `total_bytes`.
+    /// Opens a single local file via `LocalFileDriver` (`pread` fast path), reading its metadata
+    /// to resolve exact `SchemaRef`, `total_rows`, and `total_bytes`.
     pub async fn try_from_local_path(
-        format: ScandalFormat,
+        format: impl Into<TableFormat>,
         path: impl AsRef<Path>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
@@ -766,17 +623,14 @@ impl ScandalTableProvider {
 
     /// Opens one or more local files via `LocalFileDriver` (`pread` fast path).
     pub async fn try_from_local_paths(
-        format: ScandalFormat,
+        format: impl Into<TableFormat>,
         paths: impl IntoIterator<Item = PathBuf>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
         let mut files = Vec::new();
-        let mut total_bytes = 0_u64;
         for p in paths {
             let file = std::fs::File::open(&p).map_err(DataFusionError::IoError)?;
-            let meta = file.metadata().map_err(DataFusionError::IoError)?;
-            let len = meta.len();
-            total_bytes = total_bytes.saturating_add(len);
+            let len = file.metadata().map_err(DataFusionError::IoError)?.len();
             files.push(LocalFileEntry {
                 path: p,
                 len,
@@ -788,20 +642,27 @@ impl ScandalTableProvider {
                 "ScandalTableProvider requires at least one file".to_string(),
             ));
         }
+        let format = format
+            .into()
+            .file_format(&config.session(), &config, false)?;
+        let pending = vec![PendingFile::new(format); files.len()];
         let storage = ScandalStorage::LocalFiles {
             files: Arc::from(files),
         };
-        Self::open_and_inspect(format, storage, Some(total_bytes), config).await
+        Self::register(storage, pending, config).await
     }
 
-    /// Discovers all matching `.vortex` or `.parquet` files in `dir` (sorted lexicographically)
-    /// and opens them via `LocalFileDriver`.
+    /// Opens every file in `dir` with the format's extension (sorted lexicographically) via
+    /// `LocalFileDriver`.
     pub async fn try_from_local_dir(
-        format: ScandalFormat,
+        format: impl Into<TableFormat>,
         dir: impl AsRef<Path>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let ext = format.extension();
+        let format = format.into();
+        let ext = format
+            .file_format(&config.session(), &config, false)?
+            .extension();
         let mut paths = Vec::new();
         for entry in std::fs::read_dir(dir.as_ref()).map_err(DataFusionError::IoError)? {
             let entry = entry.map_err(DataFusionError::IoError)?;
@@ -820,42 +681,37 @@ impl ScandalTableProvider {
     }
 
     /// Opens one or more objects on an `ObjectStore` (`ObjectStoreDriver`), resolving missing
-    /// object sizes and inspecting footers concurrently via `SharedIoPump`.
+    /// object sizes and reading their metadata concurrently via `SharedIoPump`.
     pub async fn try_from_object_store(
-        format: ScandalFormat,
+        format: impl Into<TableFormat>,
         store: Arc<dyn ObjectStore>,
         objects: impl IntoIterator<Item = impl Into<ScandalObjectEntry>>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let raw_entries: Vec<ScandalObjectEntry> = objects.into_iter().map(Into::into).collect();
-        if raw_entries.is_empty() {
-            return Err(DataFusionError::Plan(
-                "ScandalTableProvider requires at least one ObjectStore entry".to_string(),
-            ));
-        }
-
-        let resolved_futs = raw_entries.into_iter().map(|entry| {
-            let st = Arc::clone(&store);
-            async move { resolve_entry_size(&st, entry).await }
-        });
-        let entries = try_join_all(resolved_futs).await?;
-        let total_bytes: u64 = entries.iter().filter_map(|e| e.size).sum();
-
-        let storage = ScandalStorage::ObjectStore {
-            store,
-            objects: Arc::from(entries),
-        };
-        Self::open_and_inspect(format, storage, Some(total_bytes), config).await
+        let format = format
+            .into()
+            .file_format(&config.session(), &config, true)?;
+        let files = objects
+            .into_iter()
+            .map(|object| PartitionFile::new(object.into(), Arc::clone(&format)))
+            .collect();
+        Self::try_from_partition_files(store, files, config).await
     }
 
-    /// Lists matching `.vortex` or `.parquet` objects under `prefix` on `store` and opens them.
+    /// Lists the objects under `prefix` on `store` with the format's extension and opens them.
     pub async fn try_from_object_store_prefix(
-        format: ScandalFormat,
+        format: impl Into<TableFormat>,
         store: Arc<dyn ObjectStore>,
         prefix: Option<&ObjectPath>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let ext = format!(".{}", format.extension());
+        let format = format.into();
+        let ext = format!(
+            ".{}",
+            format
+                .file_format(&config.session(), &config, true)?
+                .extension()
+        );
         let mut list_stream = store.list(prefix);
         let mut entries = Vec::new();
         while let Some(item) = list_stream.next().await {
@@ -868,22 +724,23 @@ impl ScandalTableProvider {
         Self::try_from_object_store(format, store, entries, config).await
     }
 
-    /// Opens an Apache Iceberg v3 table backed by [`IcebergPartitionEntry`](crate::IcebergPartitionEntry)
-    /// manifest entries (with `R7` 0-I/O manifest pruning and lazy Puffin Deletion Vectors).
+    /// Opens an Apache Iceberg v3 table from its manifest entries: files the manifest prunes are
+    /// never read, and deletion vectors are read only by scans that keep their file.
     #[cfg(feature = "iceberg")]
     pub async fn try_from_iceberg_partitions(
         store: Arc<dyn ObjectStore>,
-        entries: impl IntoIterator<Item = crate::iceberg::IcebergPartitionEntry>,
+        entries: impl IntoIterator<Item = crate::IcebergPartitionEntry>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let parts: Vec<ScandalPartition> =
-            entries.into_iter().map(ScandalPartition::Iceberg).collect();
-        let mut provider = Self::try_from_mixed(store, parts, config).await?;
-        provider.format = ScandalFormat::Iceberg;
-        Ok(provider)
+        Self::try_from_mixed(
+            store,
+            entries.into_iter().map(ScandalPartition::Iceberg),
+            config,
+        )
+        .await
     }
 
-    /// Opens an Apache ORC table backed by 1-RTT stripe objects on `store`.
+    /// Opens an Apache ORC table of single-stripe objects on `store`.
     #[cfg(feature = "orc")]
     pub async fn try_from_orc_object_store(
         store: Arc<dyn ObjectStore>,
@@ -893,8 +750,7 @@ impl ScandalTableProvider {
         Self::try_from_object_store(ScandalFormat::Orc, store, objects, config).await
     }
 
-    /// Opens a table inside a local `.duckdb` v1.5.2 database file via zero-Tokio-hop `pread`
-    /// (`LocalFileDriver`), honoring `BaseStatistics` RowGroup zone pruning and `RowVersionManager` deletes.
+    /// Opens table `table` of a local `.duckdb` v1.5.2 database file via `pread`.
     #[cfg(feature = "duckdb")]
     pub async fn try_from_duckdb_path(
         path: impl AsRef<Path>,
@@ -905,7 +761,7 @@ impl ScandalTableProvider {
         Self::try_from_local_path(ScandalFormat::DuckDb, path, config).await
     }
 
-    /// Opens a table across one or more local `.duckdb` v1.5.2 database files via `LocalFileDriver`.
+    /// Opens table `table` across one or more local `.duckdb` v1.5.2 database files.
     #[cfg(feature = "duckdb")]
     pub async fn try_from_duckdb_paths(
         paths: impl IntoIterator<Item = PathBuf>,
@@ -916,13 +772,11 @@ impl ScandalTableProvider {
         Self::try_from_local_paths(ScandalFormat::DuckDb, paths, config).await
     }
 
-    /// Opens a table inside one or more `.duckdb` v1.5.2 objects on `store` using
-    /// `DuckDbOpenOptions::s3()` (`1-RTT` pipelined tail + `1-batch` coalesced metadata open),
-    /// `BaseStatistics` RowGroup zone pruning, and `RowVersionManager` delete vectors.
+    /// Opens table `table` of one or more `.duckdb` v1.5.2 objects on `store`.
     #[cfg(feature = "duckdb")]
     pub async fn try_from_duckdb_object_store(
         store: Arc<dyn ObjectStore>,
-        objects: impl crate::duckdb::IntoDuckDbObjects,
+        objects: impl crate::IntoDuckDbObjects,
         table: impl Into<String>,
         mut config: ScandalTableConfig,
     ) -> DFResult<Self> {
@@ -936,129 +790,63 @@ impl ScandalTableProvider {
         .await
     }
 
-    /// Opens a heterogeneous multi-format table (`Vortex + Parquet + Iceberg + ORC + DuckDB`) served
-    /// through a single [`ScandalTableProvider`] and [`ScandalExec`].
+    /// Opens a table whose files on `store` each have their own format (Vortex, Parquet,
+    /// Iceberg, ORC, DuckDB, or a caller's), served through one [`ScandalExec`].
     pub async fn try_from_mixed(
         store: Arc<dyn ObjectStore>,
         partitions: impl IntoIterator<Item = ScandalPartition>,
-        mut config: ScandalTableConfig,
+        config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let raw_parts: Vec<ScandalPartition> = partitions.into_iter().collect();
-        if raw_parts.is_empty() {
-            return Err(DataFusionError::Plan(
-                "ScandalTableProvider::try_from_mixed requires at least one partition".to_string(),
-            ));
-        }
-
-        let resolved_futs = raw_parts.into_iter().map(|part| {
-            let st = Arc::clone(&store);
-            async move { resolve_partition_sizes(&st, part).await }
-        });
-        let mut resolved_parts = try_join_all(resolved_futs).await?;
-
-        let session = config
-            .vortex_session
-            .clone()
-            .unwrap_or_else(default_scandal_session);
-        let temp_storage = ScandalStorage::Mixed {
-            store: Arc::clone(&store),
-            partitions: Arc::from(resolved_parts.as_slice()),
-        };
-        let coalesce = config.effective_coalesce(&temp_storage);
-        let (scheduler, pump, reg_parts, _rt_guard) = if let Some(ref rt) = config.runtime {
-            let guard = rt.acquire_io_guard();
-            let reg = register_mixed_partitions_with_runtime(&store, &resolved_parts, rt, coalesce);
-            (
-                Arc::clone(rt.scheduler()),
-                Arc::clone(rt.pump()),
-                reg,
-                Some(guard),
-            )
-        } else {
-            let scheduler = Arc::new(IoScheduler::new(
-                config.io_limits.unwrap_or_default(),
-                config.build_budget(),
-            ));
-            let (io_driver, reg_parts) =
-                register_mixed_partitions(&store, &resolved_parts, &scheduler, coalesce);
-            let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
-            (scheduler, pump, reg_parts, None)
-        };
-
-        let cache_meta = config.cache_metadata;
-        let inspect_futs = reg_parts.iter().enumerate().map(|(idx, reg)| {
-            let sched = Arc::clone(&scheduler);
-            let pmp = Arc::clone(&pump);
-            let sess = session.clone();
-            let reg_clone = reg.clone();
-            async move {
-                let io_scope = sched.scope();
-                let mut io_session = sched.session(&io_scope);
-                let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
-                inspect_registered_partition(
-                    idx == 0,
-                    cache_meta,
-                    &reg_clone,
-                    &sess,
-                    &mut io_cx,
-                    &pmp,
-                )
-                .await
-            }
-        });
-        let inspected = try_join_all(inspect_futs).await?;
-
-        let mut resolved_schema: Option<SchemaRef> = None;
-        let mut total_rows = 0_u64;
-        for (idx, (schema_opt, rows, updated_part, part_has_deletes)) in
-            inspected.into_iter().enumerate()
-        {
-            if resolved_schema.is_none() {
-                resolved_schema = schema_opt;
-            }
-            total_rows = total_rows.saturating_add(rows);
-            if part_has_deletes {
-                config.has_deletes = true;
-            }
-            if let Some(updated) = updated_part
-                && let Some(slot) = resolved_parts.get_mut(idx)
-            {
-                *slot = updated;
-            }
-        }
-        let storage = ScandalStorage::Mixed {
-            store: Arc::clone(&store),
-            partitions: Arc::from(resolved_parts),
-        };
-        let total_bytes: u64 = reg_parts
-            .iter()
-            .filter_map(RegisteredMixedPartition::data_size)
-            .sum();
-        let schema = config
-            .arrow_schema
-            .as_ref()
-            .map(Arc::clone)
-            .or(resolved_schema)
-            .unwrap_or_else(|| Arc::new(Schema::empty()));
-
-        Ok(Self {
-            format: ScandalFormat::Mixed,
-            storage,
-            schema,
-            total_rows,
-            total_bytes,
-            lazy_files: false,
-            file_int_bounds: Arc::new(FxHashMap::default()),
-            cached_files: None,
-            config,
-            vortex_session: session,
-        })
+        let session = config.session();
+        let files = partitions
+            .into_iter()
+            .map(|partition| partition.into_file(&session, &config))
+            .collect::<DFResult<Vec<_>>>()?;
+        Self::try_from_partition_files(store, files, config).await
     }
 
-    /// File format (`Vortex` or `Parquet`).
+    async fn try_from_partition_files(
+        store: Arc<dyn ObjectStore>,
+        files: Vec<PartitionFile>,
+        config: ScandalTableConfig,
+    ) -> DFResult<Self> {
+        if files.is_empty() {
+            return Err(DataFusionError::Plan(
+                "ScandalTableProvider requires at least one ObjectStore entry".to_string(),
+            ));
+        }
+        let resolved = try_join_all(files.into_iter().map(|mut file| {
+            let store = Arc::clone(&store);
+            async move {
+                file.object = resolve_entry_size(&store, file.object).await?;
+                Ok::<_, DataFusionError>(file)
+            }
+        }))
+        .await?;
+        let mut objects = Vec::with_capacity(resolved.len());
+        let mut sidecars = Vec::new();
+        let mut pending = Vec::with_capacity(resolved.len());
+        for file in resolved {
+            objects.push(file.object);
+            sidecars.extend(file.sidecars);
+            pending.push(PendingFile {
+                format: file.format,
+                describe: file.describe,
+                has_deletes: file.has_deletes,
+            });
+        }
+        let storage = ScandalStorage::ObjectStore {
+            store,
+            objects: objects.into(),
+            sidecars: sidecars.into(),
+        };
+        Self::register(storage, pending, config).await
+    }
+
+    /// The table's files' format names, distinct, in file order (`"parquet+vortex"`).
     #[must_use]
-    pub const fn format(&self) -> ScandalFormat {
-        self.format
+    pub fn format_names(&self) -> String {
+        format_names(&self.files)
     }
 
     /// Backing storage specification.
@@ -1073,7 +861,8 @@ impl ScandalTableProvider {
         &self.config
     }
 
-    /// Total row count across all files in the table.
+    /// Total live row count across all files in the table; an upper bound when a file's
+    /// metadata cannot count its live rows exactly.
     #[must_use]
     pub const fn total_rows(&self) -> u64 {
         self.total_rows
@@ -1103,248 +892,18 @@ impl ScandalTableProvider {
     pub const fn runtime(&self) -> Option<&Arc<ScanRuntime>> {
         self.config.runtime()
     }
+}
 
-    async fn open_and_inspect(
-        format: ScandalFormat,
-        storage: ScandalStorage,
-        known_total_bytes: Option<u64>,
-        #[cfg_attr(not(feature = "duckdb"), allow(unused_mut))] mut config: ScandalTableConfig,
-    ) -> DFResult<Self> {
-        let session = config
-            .vortex_session
-            .clone()
-            .unwrap_or_else(default_scandal_session);
-        let coalesce = config.effective_coalesce(&storage);
-        let is_cloud = !storage.is_local();
-        #[cfg(feature = "duckdb")]
-        let duckdb_table_opt = config.duckdb_table.clone();
-        let (scheduler, pump, obj_specs, _rt_guard) = if let Some(ref rt) = config.runtime {
-            let guard = rt.acquire_io_guard();
-            let specs = register_storage_objects_with_runtime(&storage, rt, coalesce)
-                .map_err(vortex_to_df_err)?;
-            (
-                Arc::clone(rt.scheduler()),
-                Arc::clone(rt.pump()),
-                specs,
-                Some(guard),
-            )
-        } else {
-            let scheduler = Arc::new(IoScheduler::new(
-                config.io_limits.unwrap_or_default(),
-                config.build_budget(),
-            ));
-            let (io_driver, obj_specs) = register_storage_objects(&storage, &scheduler, coalesce)
-                .map_err(vortex_to_df_err)?;
-            let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
-            (scheduler, pump, obj_specs, None)
-        };
-        let cache_meta = config.cache_metadata;
-        let _ = is_cloud;
-
-        let inspect_futs =
-            obj_specs
-                .iter()
-                .enumerate()
-                .map(|(idx, &(obj_id, file_len, ref obj_ident))| {
-                    let sched = Arc::clone(&scheduler);
-                    let pmp = Arc::clone(&pump);
-                    let sess = session.clone();
-                    let obj_ident = obj_ident.clone();
-                    #[cfg(feature = "duckdb")]
-                    let duck_tbl = duckdb_table_opt.clone();
-                    async move {
-                        let io_scope = sched.scope();
-                        let mut io_session = sched.session(&io_scope);
-                        let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
-                        match format {
-                            ScandalFormat::Parquet if cache_meta => {
-                                let file = drive_with_pump(
-                                    ParquetFileMetadata::open_with_page_indexes(
-                                        obj_id,
-                                        sess.clone(),
-                                        &mut io_cx,
-                                    ),
-                                    &pmp,
-                                )
-                                .await
-                                .map_err(vortex_to_df_err)?;
-                                let schema_opt = (idx == 0).then(|| {
-                                    normalize_exposed_schema(file.schema_map().arrow_schema())
-                                });
-                                Ok::<
-                                    (Option<SchemaRef>, u64, Option<CachedFileMetadata>),
-                                    DataFusionError,
-                                >((
-                                    schema_opt,
-                                    file.row_count(),
-                                    Some(CachedFileMetadata::Parquet(Arc::new(file))),
-                                ))
-                            }
-                            ScandalFormat::Parquet => {
-                                let loader =
-                                    ParquetMetadataLoader::new(obj_id, file_len.unwrap_or(0));
-                                let metadata =
-                                    drive_with_pump(loader.load_footer(&mut io_cx), &pmp)
-                                        .await
-                                        .map_err(vortex_to_df_err)?;
-                                let rows = (0..metadata.num_row_groups())
-                                    .map(|rg| {
-                                        u64::try_from(metadata.row_group(rg).num_rows())
-                                            .unwrap_or(0)
-                                    })
-                                    .sum::<u64>();
-                                let schema_opt = if idx == 0 {
-                                    let sm = ParquetSchemaMap::try_new(
-                                        &metadata,
-                                        ArrowReaderOptions::new(),
-                                        &sess,
-                                    )
-                                    .map_err(vortex_to_df_err)?;
-                                    Some(normalize_exposed_schema(sm.arrow_schema()))
-                                } else {
-                                    None
-                                };
-                                Ok((schema_opt, rows, None))
-                            }
-                            ScandalFormat::Vortex => {
-                                let (footer, cached) = if cache_meta {
-                                    let file = drive_with_pump(
-                                        VortexFileMetadata::open(obj_id, sess.clone(), &mut io_cx),
-                                        &pmp,
-                                    )
-                                    .await
-                                    .map_err(vortex_to_df_err)?;
-                                    let file = Arc::new(file);
-                                    (
-                                        file.footer().clone(),
-                                        Some(CachedFileMetadata::Vortex(Arc::clone(&file))),
-                                    )
-                                } else {
-                                    let builder = VortexPlanBuilder::new(sess.clone(), obj_id)
-                                        .with_object_identity(obj_ident);
-                                    let (footer, _) = drive_with_pump(
-                                        builder.open_sans_io(file_len, &mut io_cx),
-                                        &pmp,
-                                    )
-                                    .await
-                                    .map_err(vortex_to_df_err)?;
-                                    (footer, None)
-                                };
-                                let rows = footer.layout().row_count();
-                                let schema_opt = if idx == 0 {
-                                    let arrow_schema = sess
-                                        .arrow()
-                                        .to_arrow_schema(footer.layout().dtype())
-                                        .map_err(vortex_to_df_err)?;
-                                    Some(normalize_exposed_schema(&Arc::new(arrow_schema)))
-                                } else {
-                                    None
-                                };
-                                Ok((schema_opt, rows, cached))
-                            }
-                            #[cfg(feature = "orc")]
-                            ScandalFormat::Orc => {
-                                let (raw_schema, rows) = drive_with_pump(
-                                    crate::orc::inspect_orc_stripe(obj_id, file_len, &mut io_cx),
-                                    &pmp,
-                                )
-                                .await
-                                .map_err(vortex_to_df_err)?;
-                                let schema_opt =
-                                    (idx == 0).then(|| normalize_exposed_schema(&raw_schema));
-                                Ok((schema_opt, rows, None))
-                            }
-                            #[cfg(feature = "duckdb")]
-                            ScandalFormat::DuckDb => {
-                                let tbl_name = duck_tbl.as_deref().ok_or_else(|| {
-                                    DataFusionError::Plan(
-                                        "ScandalFormat::DuckDb requires config.duckdb_table"
-                                            .to_string(),
-                                    )
-                                })?;
-                                let inspected = drive_with_pump(
-                                    crate::duckdb::DuckDbFormatBridge::inspect_table(
-                                        obj_id, file_len, tbl_name, is_cloud, &sess, &mut io_cx,
-                                    ),
-                                    &pmp,
-                                )
-                                .await
-                                .map_err(vortex_to_df_err)?;
-                                let schema_opt =
-                                    (idx == 0).then(|| normalize_exposed_schema(&inspected.schema));
-                                let cached = Some(CachedFileMetadata::DuckDb {
-                                    table: inspected.table,
-                                    meta_store: inspected.meta_store,
-                                    has_deletes: inspected.has_deletes,
-                                });
-                                Ok((schema_opt, inspected.live_rows, cached))
-                            }
-                            #[cfg(feature = "iceberg")]
-                            ScandalFormat::Iceberg => Err(DataFusionError::Plan(
-                                "Use ScandalTableProvider::try_from_iceberg_partitions for Iceberg"
-                                    .to_string(),
-                            )),
-                            ScandalFormat::Mixed => Err(DataFusionError::Plan(
-                                "Use ScandalTableProvider::try_from_mixed for Mixed tables"
-                                    .to_string(),
-                            )),
-                        }
-                    }
-                });
-
-        let inspected = try_join_all(inspect_futs).await?;
-        let mut resolved_schema: Option<SchemaRef> = None;
-        let mut total_rows = 0_u64;
-        let mut cached_vec = Vec::with_capacity(inspected.len());
-        let mut all_cached = cache_meta;
-        for (schema_opt, rows, cached_opt) in inspected {
-            if resolved_schema.is_none() {
-                resolved_schema = schema_opt;
-            }
-            total_rows = total_rows.saturating_add(rows);
-            if let Some(c) = cached_opt {
-                #[cfg(feature = "duckdb")]
-                if let CachedFileMetadata::DuckDb {
-                    has_deletes: true, ..
-                } = &c
-                {
-                    config.has_deletes = true;
-                }
-                if cache_meta {
-                    cached_vec.push(c);
-                } else {
-                    all_cached = false;
-                }
-            } else {
-                all_cached = false;
-            }
+/// The distinct format names of `files`, in file order, joined by `+`.
+pub(crate) fn format_names(files: &[ScandalFile]) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for file in files {
+        let name = file.format().name();
+        if !names.contains(&name) {
+            names.push(name);
         }
-
-        let schema = config
-            .arrow_schema
-            .as_ref()
-            .map(Arc::clone)
-            .or(resolved_schema)
-            .unwrap_or_else(|| Arc::new(Schema::empty()));
-        let file_int_bounds = if all_cached {
-            extract_file_int_bounds(schema.as_ref(), &cached_vec)
-        } else {
-            Arc::new(FxHashMap::default())
-        };
-
-        Ok(Self {
-            format,
-            storage,
-            schema,
-            total_rows,
-            total_bytes: known_total_bytes.unwrap_or(0),
-            lazy_files: false,
-            file_int_bounds,
-            cached_files: all_cached.then(|| Arc::from(cached_vec)),
-            config,
-            vortex_session: session,
-        })
     }
+    names.join("+")
 }
 
 #[async_trait]
@@ -1375,7 +934,7 @@ impl TableProvider for ScandalTableProvider {
             total_byte_size,
             column_statistics: vec![ColumnStatistics::new_unknown(); self.schema.fields().len()],
         };
-        if self.storage.has_deletes() {
+        if !self.rows_exact {
             stats = stats.to_inexact();
         }
         Some(stats)
@@ -1385,27 +944,13 @@ impl TableProvider for ScandalTableProvider {
         &self,
         filters: &[&Expr],
     ) -> DFResult<Vec<TableProviderFilterPushDown>> {
-        let decline_struct_preds =
-            matches!(self.format, ScandalFormat::Vortex | ScandalFormat::Mixed);
         Ok(filters
             .iter()
             .map(
                 |f| match translate_logical_expr(f, self.schema.as_ref(), &self.vortex_session) {
-                    TranslatedFilter::Exact(p)
-                        if !(decline_struct_preds
-                            && predicate_touches_struct_col(&p, self.schema.as_ref())) =>
-                    {
-                        TableProviderFilterPushDown::Exact
-                    }
-                    TranslatedFilter::Inexact(p)
-                        if !(decline_struct_preds
-                            && predicate_touches_struct_col(&p, self.schema.as_ref())) =>
-                    {
-                        TableProviderFilterPushDown::Inexact
-                    }
-                    TranslatedFilter::Exact(_)
-                    | TranslatedFilter::Inexact(_)
-                    | TranslatedFilter::Unsupported => TableProviderFilterPushDown::Unsupported,
+                    TranslatedFilter::Exact(_) => TableProviderFilterPushDown::Exact,
+                    TranslatedFilter::Inexact(_) => TableProviderFilterPushDown::Inexact,
+                    TranslatedFilter::Unsupported => TableProviderFilterPushDown::Unsupported,
                 },
             )
             .collect())
@@ -1423,30 +968,16 @@ impl TableProvider for ScandalTableProvider {
             None => (0..self.schema.fields().len()).collect(),
         };
 
-        let decline_struct_preds =
-            matches!(self.format, ScandalFormat::Vortex | ScandalFormat::Mixed);
         let mut pushed_predicates = Vec::new();
         let mut all_filters_exact = true;
         for f in filters {
             match translate_logical_expr(f, self.schema.as_ref(), &self.vortex_session) {
-                TranslatedFilter::Exact(p)
-                    if !(decline_struct_preds
-                        && predicate_touches_struct_col(&p, self.schema.as_ref())) =>
-                {
-                    pushed_predicates.push(p);
-                }
-                TranslatedFilter::Inexact(p)
-                    if !(decline_struct_preds
-                        && predicate_touches_struct_col(&p, self.schema.as_ref())) =>
-                {
+                TranslatedFilter::Exact(p) => pushed_predicates.push(p),
+                TranslatedFilter::Inexact(p) => {
                     all_filters_exact = false;
                     pushed_predicates.push(p);
                 }
-                TranslatedFilter::Exact(_)
-                | TranslatedFilter::Inexact(_)
-                | TranslatedFilter::Unsupported => {
-                    all_filters_exact = false;
-                }
+                TranslatedFilter::Unsupported => all_filters_exact = false,
             }
         }
 
@@ -1464,14 +995,8 @@ impl TableProvider for ScandalTableProvider {
         } else {
             target_partitions
         };
-        let cached = if self.config.cache_metadata {
-            self.cached_files.as_ref().map(Arc::clone)
-        } else {
-            None
-        };
-
         let exec = ScandalExec::try_new(
-            self.format,
+            Arc::clone(&self.files),
             self.storage.clone(),
             Arc::clone(&self.schema),
             proj_vec,
@@ -1486,7 +1011,7 @@ impl TableProvider for ScandalTableProvider {
         .with_lazy_files(self.lazy_files)
         .with_has_inexact_pushed_filter(!all_filters_exact)
         .with_file_int_bounds(Arc::clone(&self.file_int_bounds))
-        .with_cached_metadata(cached);
+        .with_rows_exact(self.rows_exact);
         Ok(Arc::new(exec))
     }
 }
@@ -1515,10 +1040,11 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use super::{
-        ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
-        local_file_object_identity, object_identity_from_local_metadata, object_identity_from_meta,
+        ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider, local_file_object_identity,
+        object_identity_from_local_metadata, object_identity_from_meta,
     };
     use crate::exec::ScandalExec;
+    use crate::formats::ScandalFormat;
 
     fn collect_cache_identities(plan: &Arc<Plan>, out: &mut Vec<PlanCacheIdentity>) {
         if let Some(id) = plan.cache_identity() {

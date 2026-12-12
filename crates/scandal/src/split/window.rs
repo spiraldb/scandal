@@ -153,16 +153,7 @@ impl WindowedLeaf {
     fn shift_rows(&self, local_rows: &RowSet) -> RowSet {
         let win_len = self.row_count();
         let bounded = local_rows.intersect(&RowSet::from_range(0..win_len));
-        if bounded.is_empty() || self.window.start == 0 {
-            return bounded;
-        }
-        let base = self.window.start;
-        let shifted_runs: Vec<Range<u64>> = bounded
-            .to_runs_vec()
-            .into_iter()
-            .map(|r| (r.start + base)..(r.end + base))
-            .collect();
-        RowSet::from_ranges(shifted_runs)
+        bounded.shifted_forward(self.window.start)
     }
 }
 

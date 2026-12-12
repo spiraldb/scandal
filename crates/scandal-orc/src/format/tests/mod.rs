@@ -17,10 +17,12 @@ use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, P
 use scandal::plan::IoCx;
 use scandal::scan::{OrderMode, Progress, Scan};
 use vortex_array::ArrayRef;
+use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::{OrcFileMetadata, OrcFormat};
+use crate::OrcColumnKind;
 use crate::writer::{OrcValues, OrcWriteColumn, encode_orc_stripe};
 
 /// Three strides, the last one short.
@@ -108,7 +110,14 @@ fn columns(nulls: Nulls) -> Vec<OrcWriteColumn> {
 /// Row `row` of `values` as a scalar, `None` for null.
 fn value(values: &OrcValues, row: usize) -> Option<Scalar> {
     match values {
-        OrcValues::Int32(v) | OrcValues::Date32(v) => v[row].map(Scalar::from),
+        OrcValues::Int32(v) => v[row].map(Scalar::from),
+        OrcValues::Date32(v) => v[row].map(|days| {
+            let DType::Extension(ext) = OrcColumnKind::Date32.dtype(Nullability::NonNullable)
+            else {
+                unreachable!("ORC dates are an extension type")
+            };
+            Scalar::extension_ref(ext, Scalar::from(days))
+        }),
         OrcValues::Int64(v) => v[row].map(Scalar::from),
         OrcValues::Float64(v) => v[row].map(Scalar::from),
         OrcValues::Utf8(v) => v[row].as_deref().map(Scalar::from),

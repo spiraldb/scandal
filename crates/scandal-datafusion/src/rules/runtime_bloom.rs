@@ -65,7 +65,6 @@ use vortex_session::VortexSession;
 
 use crate::exec::ScandalExec;
 use crate::expr::{PushedPredicate, extract_dynamic_field_ids};
-use crate::provider::CachedFileMetadata;
 
 /// Default maximum number of distinct build-side join keys collected into a runtime discrete
 /// `IN`-list predicate for secondary-index (`Sbbf`) zone pruning.
@@ -249,17 +248,17 @@ fn downcast_plan<T: 'static>(plan: &Arc<dyn ExecutionPlan>) -> Option<&T> {
 /// Whether any file of the scan could answer a membership probe: a format-owned index in its
 /// cached metadata, or the host-built Vortex sidecar.
 fn supports_bloom_format(scandal: &ScandalExec) -> bool {
-    scandal.cached_metadata().is_some() || scandal.config().vortex_bloom_index.is_some()
+    scandal.files().iter().any(|file| file.metadata().is_some())
+        || scandal.config().vortex_bloom_index.is_some()
 }
 
 /// Whether some file keeps a membership index on `col`.
 fn has_bloom_index_for_col(scandal: &ScandalExec, col: FieldId) -> bool {
-    let format_owned = scandal.cached_metadata().is_some_and(|files| {
-        files
-            .iter()
-            .filter_map(CachedFileMetadata::file_metadata)
-            .any(|meta| meta.has_membership_index(col))
-    });
+    let format_owned = scandal
+        .files()
+        .iter()
+        .filter_map(|file| file.metadata())
+        .any(|meta| meta.has_membership_index(col));
     let sidecar = scandal
         .config()
         .vortex_bloom_index

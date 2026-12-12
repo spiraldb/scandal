@@ -78,6 +78,22 @@ pub struct FileOpenOptions {
     /// footer alone answers. Only these columns' zone metadata is read up front; planning still
     /// reads what each scan needs of the others.
     pub finest_zones: Vec<FieldId>,
+    /// Read every column's finest zone metadata up front, however the format reads it cheapest
+    /// (Parquet reads all page indexes in one range), so planning reads no metadata. A host
+    /// that keeps opened files across queries asks for this; one that opens a file per query
+    /// does not.
+    pub all_finest_zones: bool,
+}
+
+impl FileOpenOptions {
+    /// Asks for every column's finest zones, read up front.
+    #[must_use]
+    pub fn all_finest_zones() -> Self {
+        Self {
+            finest_zones: Vec::new(),
+            all_finest_zones: true,
+        }
+    }
 }
 
 /// An opened file's metadata, cached across queries.
@@ -85,11 +101,18 @@ pub trait FileMetadata: Send + Sync + fmt::Debug + 'static {
     /// The file's rows, a struct.
     fn dtype(&self) -> &DType;
 
-    /// Number of rows in the file.
+    /// The rows the file's plans address, before any deletes: the row space that row addresses,
+    /// [`FileScanRequest::deletes`] and an unpruned plan's [`crate::plan::Plan::row_count`] all
+    /// count in.
+    ///
+    /// A file that deletes some of its own rows (a DuckDB table's deleted tuples, say) counts
+    /// them here too. Its live rows are what [`Self::summarize`] answers for a `count` request,
+    /// and only when it knows them exactly; an engine that finds the two differ, or gets no
+    /// answer, must treat the file as possibly holding deleted rows.
     fn row_count(&self) -> u64;
 
-    /// Answers a whole-file aggregate (`min`, `max`, `null_count`, `count`, ...) from metadata, or
-    /// `None` when the metadata cannot answer it exactly.
+    /// Answers a whole-file aggregate (`min`, `max`, `null_count`, `count`, ...) over the file's
+    /// live rows from metadata, or `None` when the metadata cannot answer it exactly.
     fn summarize(&self, request: &AggRequest) -> Option<Scalar>;
 
     /// Whether the file keeps a membership index (such as a bloom filter) on top-level column
@@ -128,7 +151,10 @@ pub trait FileMetadata: Send + Sync + fmt::Debug + 'static {
 pub struct FilePlan {
     /// The plan to scan.
     pub plan: Arc<Plan>,
-    /// Zones the request's dynamic conjuncts pruned while planning, for scan telemetry.
+    /// Zones the request's static conjuncts pruned while planning, for scan telemetry.
+    pub static_zones_pruned: u64,
+    /// Zones the request's dynamic conjuncts pruned while planning, beyond what the static
+    /// ones pruned, for scan telemetry.
     pub dynamic_zones_pruned: u64,
 }
 
@@ -138,6 +164,7 @@ impl FilePlan {
     pub const fn new(plan: Arc<Plan>) -> Self {
         Self {
             plan,
+            static_zones_pruned: 0,
             dynamic_zones_pruned: 0,
         }
     }

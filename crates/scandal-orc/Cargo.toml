@@ -18,6 +18,7 @@ rustc-hash.workspace = true
 vortex-array.workspace = true
 vortex-buffer.workspace = true
 vortex-error.workspace = true
+vortex-temporal.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

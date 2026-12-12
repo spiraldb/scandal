@@ -733,7 +733,7 @@ pub(crate) fn try_prune_elem_zones_sync(
                     };
                     total_pruned += pruned;
                     if !surv.is_empty() {
-                        acc_rows = acc_rows.union(&shift_rows_right(&surv, cr.start));
+                        acc_rows = acc_rows.union(&surv.shifted_forward(cr.start));
                     }
                 }
             }
@@ -769,7 +769,7 @@ pub(crate) fn try_prune_elem_zones_sync(
                     };
                     total_pruned += pruned;
                     if !surv.is_empty() {
-                        acc_rows = acc_rows.union(&shift_rows_right(&surv, offset));
+                        acc_rows = acc_rows.union(&surv.shifted_forward(offset));
                     }
                 }
                 offset = end;
@@ -939,7 +939,7 @@ pub(crate) fn prune_elem_zones_async<'a>(
                                 .await?;
                         total_pruned += pruned;
                         if !surv.is_empty() {
-                            acc_rows = acc_rows.union(&shift_rows_right(&surv, cr.start));
+                            acc_rows = acc_rows.union(&surv.shifted_forward(cr.start));
                         }
                     }
                 }
@@ -968,7 +968,7 @@ pub(crate) fn prune_elem_zones_async<'a>(
                                 .await?;
                         total_pruned += pruned;
                         if !surv.is_empty() {
-                            acc_rows = acc_rows.union(&shift_rows_right(&surv, offset));
+                            acc_rows = acc_rows.union(&surv.shifted_forward(offset));
                         }
                     }
                     offset = end;
@@ -978,18 +978,6 @@ pub(crate) fn prune_elem_zones_async<'a>(
             _ => Ok((elem_rows, 0)),
         }
     })
-}
-
-fn shift_rows_right(rows: &RowSet, offset: u64) -> RowSet {
-    if offset == 0 || rows.is_empty() {
-        return rows.clone();
-    }
-    let shifted: Vec<Range<u64>> = rows
-        .to_runs_vec()
-        .into_iter()
-        .map(|r| r.start.saturating_add(offset)..r.end.saturating_add(offset))
-        .collect();
-    RowSet::from_ranges(shifted)
 }
 
 /// Evaluates `elem_conjuncts` against a 1-row `NULL` element of `elem_dtype`.
