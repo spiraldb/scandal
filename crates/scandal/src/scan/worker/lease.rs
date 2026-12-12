@@ -141,7 +141,7 @@ impl Worker {
                         return Ok(());
                     }
                     if !(self.planner.request.deletes().is_some() && self.is_lazy_root(lazy))
-                        && let Some(files) = lazy.file_layout()
+                        && let Some(files) = Self::directory(lazy.as_ref())?
                     {
                         files.check_extent(lazy.row_count())?;
                         state.lease.plan = Arc::clone(files);

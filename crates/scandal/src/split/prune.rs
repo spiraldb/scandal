@@ -135,7 +135,9 @@ impl IndexedPruneDriver {
 
     fn advance_conjunct(&mut self, mut c_idx: usize, scheduler: &Arc<IoScheduler>) {
         while c_idx < self.request.open_conjuncts().len() {
-            if let Some(proof) = &self.request.open_conjuncts()[c_idx].falsify_proof {
+            if self.evidence.zone_stat_cost().is_some()
+                && let Some(proof) = &self.request.open_conjuncts()[c_idx].falsify_proof
+            {
                 let ev = Arc::clone(&self.evidence);
                 let arg = (
                     proof.clone(),

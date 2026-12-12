@@ -248,6 +248,10 @@ impl ProjectedIndex {
 }
 
 impl EvidenceSource for ProjectedIndex {
+    fn zone_stat_cost(&self) -> Option<EvidenceCost> {
+        None
+    }
+
     fn zone_bounds(&self) -> ZoneBounds {
         self.source.zone_bounds()
     }

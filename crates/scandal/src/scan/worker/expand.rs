@@ -310,7 +310,10 @@ impl Worker {
                     self.shared.frontier.finish_scout();
                     return Ok(());
                 }
-                if !pending_deletes && let Some(files) = lazy.file_layout() {
+                if !pending_deletes
+                    && let Some(files) = Self::directory(lazy.as_ref())
+                        .inspect_err(|_| self.shared.frontier.finish_scout())?
+                {
                     // A directory can resolve an unplaced lazy node without
                     // going through the pending expansion path.
                     let row_range = scout.plan.row_domain().visit_range(scout.row_range, files);

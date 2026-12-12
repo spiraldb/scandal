@@ -1112,7 +1112,7 @@ impl LazyNode for ParquetLazyFileNode {
             // A listed file's schema was taken from another file: hold it to that schema.
             if self.loader.is_none() {
                 vortex_ensure!(
-                    matches_table_schema(file.dtype(), &self.dtype),
+                    request.accepts_expansion(&self.dtype, file.dtype()),
                     "Parquet file schema {} does not match the table schema {}",
                     file.dtype(),
                     self.dtype
@@ -1129,18 +1129,4 @@ impl LazyNode for ParquetLazyFileNode {
             Ok(plan.into_plan(request))
         })
     }
-}
-
-/// Whether a file's pruned schema fits the table's: the same columns by name, and the same type
-/// for every column the file decodes. A pruned schema types the columns it skips as `Null`.
-fn matches_table_schema(file: &DType, table: &DType) -> bool {
-    let (Some(file), Some(table)) = (file.as_struct_fields_opt(), table.as_struct_fields_opt())
-    else {
-        return file == table;
-    };
-    file.names() == table.names()
-        && file
-            .fields()
-            .zip(table.fields())
-            .all(|(file, table)| matches!(file, DType::Null) || file == table)
 }
