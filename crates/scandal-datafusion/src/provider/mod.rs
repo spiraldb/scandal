@@ -19,14 +19,14 @@ use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
 use parking_lot::RwLock;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
-use parquet::file::metadata::ParquetMetaData;
 use rustc_hash::FxHashMap;
 use scandal::ScanKvCache;
 use scandal::budget::SegmentBudget;
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
+use scandal::format::FileMetadata as _;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity};
 use scandal::plan::{FieldId, IoCx, SortOrder};
-use scandal_parquet::{ParquetMetadataLoader, ParquetSchemaMap};
+use scandal_parquet::{ParquetFileMetadata, ParquetMetadataLoader, ParquetSchemaMap};
 use scandal_tokio::SharedIoPump;
 use scandal_vortex::VortexPlanBuilder;
 use vortex::VortexSessionDefault;
@@ -88,13 +88,8 @@ pub fn default_scandal_session() -> VortexSession {
 /// Thrift/FlatBuffers decode and S3 footer RTTs).
 #[derive(Clone, Debug)]
 pub enum CachedFileMetadata {
-    /// Cached `ParquetMetaData` (including `ColumnIndex` & `OffsetIndex` when present) + `ParquetSchemaMap`.
-    Parquet {
-        /// Parsed Parquet footer + page indexes.
-        metadata: Arc<ParquetMetaData>,
-        /// Precomputed root-to-leaf column mapping.
-        schema_map: ParquetSchemaMap,
-    },
+    /// An opened Parquet file: footer, page indexes and column mapping.
+    Parquet(Arc<ParquetFileMetadata>),
     /// Cached Vortex `Footer` + pre-fetched `ZonedLayout` auxiliary stats segments (`< 4 KiB`).
     Vortex {
         /// Parsed Vortex file footer.
@@ -1157,59 +1152,50 @@ impl ScandalTableProvider {
                         let mut io_session = sched.session(&io_scope);
                         let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
                         match format {
-                            ScandalFormat::Parquet => {
-                                let len = file_len.unwrap_or(0);
-                                let loader = ParquetMetadataLoader::new(obj_id, len);
-                                let base_meta =
-                                    drive_with_pump(loader.load_footer(&mut io_cx), &pmp)
-                                        .await
-                                        .map_err(vortex_to_df_err)?;
-                                let rows = (0..base_meta.num_row_groups())
-                                    .map(|rg| {
-                                        u64::try_from(base_meta.row_group(rg).num_rows())
-                                            .unwrap_or(0)
-                                    })
-                                    .sum::<u64>();
-
-                                let final_meta = if cache_meta && base_meta.num_row_groups() > 0 {
-                                    let all_rgs: Vec<usize> =
-                                        (0..base_meta.num_row_groups()).collect();
-                                    let num_leaves =
-                                        base_meta.file_metadata().schema_descr().num_columns();
-                                    let all_leaves: Vec<usize> = (0..num_leaves).collect();
-                                    drive_with_pump(
-                                        loader.load_page_indexes(
-                                            base_meta,
-                                            &all_rgs,
-                                            &all_leaves,
-                                            &all_leaves,
-                                            &mut io_cx,
-                                        ),
-                                        &pmp,
-                                    )
-                                    .await
-                                    .map_err(vortex_to_df_err)?
-                                } else {
-                                    base_meta
-                                };
-
-                                let mut sm = ParquetSchemaMap::try_new(
-                                    &final_meta,
-                                    ArrowReaderOptions::new(),
-                                    &sess,
+                            ScandalFormat::Parquet if cache_meta => {
+                                let file = drive_with_pump(
+                                    ParquetFileMetadata::open(obj_id, sess.clone(), &mut io_cx),
+                                    &pmp,
                                 )
+                                .await
                                 .map_err(vortex_to_df_err)?;
-                                let _ = sm.refresh_metadata(&final_meta);
-                                let schema_opt =
-                                    (idx == 0).then(|| normalize_exposed_schema(sm.arrow_schema()));
-                                let cached = cache_meta.then_some(CachedFileMetadata::Parquet {
-                                    metadata: final_meta,
-                                    schema_map: sm,
+                                let schema_opt = (idx == 0).then(|| {
+                                    normalize_exposed_schema(file.schema_map().arrow_schema())
                                 });
                                 Ok::<
                                     (Option<SchemaRef>, u64, Option<CachedFileMetadata>),
                                     DataFusionError,
-                                >((schema_opt, rows, cached))
+                                >((
+                                    schema_opt,
+                                    file.row_count(),
+                                    Some(CachedFileMetadata::Parquet(Arc::new(file))),
+                                ))
+                            }
+                            ScandalFormat::Parquet => {
+                                let loader =
+                                    ParquetMetadataLoader::new(obj_id, file_len.unwrap_or(0));
+                                let metadata =
+                                    drive_with_pump(loader.load_footer(&mut io_cx), &pmp)
+                                        .await
+                                        .map_err(vortex_to_df_err)?;
+                                let rows = (0..metadata.num_row_groups())
+                                    .map(|rg| {
+                                        u64::try_from(metadata.row_group(rg).num_rows())
+                                            .unwrap_or(0)
+                                    })
+                                    .sum::<u64>();
+                                let schema_opt = if idx == 0 {
+                                    let sm = ParquetSchemaMap::try_new(
+                                        &metadata,
+                                        ArrowReaderOptions::new(),
+                                        &sess,
+                                    )
+                                    .map_err(vortex_to_df_err)?;
+                                    Some(normalize_exposed_schema(sm.arrow_schema()))
+                                } else {
+                                    None
+                                };
+                                Ok((schema_opt, rows, None))
                             }
                             ScandalFormat::Vortex => {
                                 let builder = VortexPlanBuilder::new(sess.clone(), obj_id)

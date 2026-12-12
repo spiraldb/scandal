@@ -653,10 +653,8 @@ pub(crate) fn extract_all_table_zones(
 
     for item in cached_files {
         match item {
-            CachedFileMetadata::Parquet {
-                metadata,
-                schema_map,
-            } => {
+            CachedFileMetadata::Parquet(file) => {
+                let (metadata, schema_map) = (file.metadata(), file.schema_map());
                 let (file_zones, is_page_gran) = extract_parquet_file_zones(
                     metadata,
                     schema_map,
@@ -1202,10 +1200,8 @@ fn extract_topk_reorderable_zones(
     let mut all_zones = Vec::new();
     for item in cached_files {
         match item {
-            CachedFileMetadata::Parquet {
-                metadata,
-                schema_map,
-            } => {
+            CachedFileMetadata::Parquet(file) => {
+                let (metadata, schema_map) = (file.metadata(), file.schema_map());
                 let num_rgs = metadata.num_row_groups();
                 if num_rgs == 0 {
                     continue;

@@ -29,12 +29,16 @@ use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStoreExt;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use scandal::compile::Blueprint;
+use scandal::compile::{Blueprint, CompiledConjunct};
+use scandal::format::{
+    FileMetadata as _, FileScanRequest, OrderedScanHint, ScanHints, ZoneOrderHint,
+};
 use scandal::io::{IoIntent, IoLimits, IoScheduler, ObjectSpec};
 use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan, ScanQuery};
 use scandal::scan::{OrderMode, Scan};
 use scandal::{ScanKvCache, ScanOptions};
 use scandal_parquet::ParquetPlanBuilder;
+use scandal_parquet::format::dict_pushdown_cols;
 use scandal_tokio::SharedIoPump;
 use scandal_vortex::{DEFAULT_VORTEX_MORSEL_ROWS, VortexPlanBuilder};
 use tokio::sync::OnceCell;
@@ -78,6 +82,13 @@ pub(crate) struct OrderedScanSpec {
     pub(crate) page_granular_parquet: bool,
     pub(crate) verify_intra_zone: bool,
     pub(crate) output_ordering: LexOrdering,
+}
+
+impl OrderedScanSpec {
+    /// Whether the lead column sorts descending.
+    fn descending(&self) -> bool {
+        self.output_ordering.first().options.descending
+    }
 }
 
 #[derive(Debug)]
@@ -939,10 +950,11 @@ impl ScandalExec {
                 }
             }
         };
-        let vortex_scan_query = Some(Arc::new(ScanQuery::from_blueprint(
+        let scan_query = Arc::new(ScanQuery::from_blueprint(
             &blueprint,
             &schema_fallback_dtype,
-        )));
+        ));
+        let vortex_scan_query = Some(Arc::clone(&scan_query));
         let has_open_dyn_preds = !open_dyn.predicates.is_empty();
         let dyn_pruned_counter = Arc::new(AtomicU64::new(0));
 
@@ -1053,10 +1065,7 @@ impl ScandalExec {
                         let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
                         (pump, reg_parts)
                     };
-                    let filter_mask = eligible_dict_pushdown_cols_with_extra(
-                        &blueprint.conjuncts,
-                        extra_dict_cols,
-                    );
+                    let filter_mask = dict_pushdown_cols(&blueprint.conjuncts, extra_dict_cols);
                     let open_futs = reg_parts.into_iter().map(|reg| {
                         let sched = Arc::clone(&scheduler);
                         let pmp = Arc::clone(&pump);
@@ -1223,6 +1232,40 @@ impl ScandalExec {
                     };
                     let is_cloud_storage = !self.storage.is_local();
                     let _ = is_cloud_storage;
+                    let parquet_request = Arc::new(
+                        FileScanRequest::new(Arc::clone(&blueprint))
+                            .with_pruning(
+                                Arc::from(static_bp.conjuncts.as_slice()),
+                                Arc::from(open_pruning_bp.conjuncts.as_slice()),
+                                has_open_dyn_preds,
+                            )
+                            .with_scan_query(Arc::clone(&scan_query))
+                            .with_hints(ScanHints {
+                                expected_workers: self.output_partitions,
+                                target_morsel_rows: self.config.target_morsel_rows,
+                                coarse_morsels: is_cloud_coalesced,
+                                zone_aggregation: one_zone_per_morsel,
+                                index_probe: has_runtime_bloom,
+                                dynamic_zone_cols: zone_cols.clone(),
+                                dict_cols: extra_dict_cols.to_vec(),
+                                ordered: self.ordered_sort_spec.as_ref().map(|spec| {
+                                    OrderedScanHint {
+                                        column: spec.lead_col,
+                                        descending: spec.descending(),
+                                        verify_within_zones: spec.verify_intra_zone,
+                                        fine_zones: spec.page_granular_parquet,
+                                    }
+                                }),
+                                zone_order: self.zone_sort_order.map(|(column, options)| {
+                                    ZoneOrderHint {
+                                        column,
+                                        descending: options.descending,
+                                        nulls_first: options.nulls_first,
+                                    }
+                                }),
+                                row_address: with_row_addr,
+                            }),
+                    );
                     let open_futs =
                         obj_specs
                             .iter()
@@ -1246,6 +1289,7 @@ impl ScandalExec {
                                 let duck_tbl = self.config.duckdb_table.clone();
                                 let rb_for_file = runtime_bloom_opt.clone();
                                 let vx_idx_for_file = vx_bloom_idx_opt.clone();
+                                let pq_request = Arc::clone(&parquet_request);
                                 let cached_item = self
                                     .cached_files
                                     .as_ref()
@@ -1257,124 +1301,90 @@ impl ScandalExec {
                                         IoCx::new(&sched, &mut io_session, Some(&io_scope));
                                     match fmt {
                                         ScandalFormat::Parquet => {
-                                            let len = file_len.unwrap_or(0);
-                                            let skip_runtime_zones = dyn_cols.is_empty()
-                                                && rb_for_file.is_none()
-                                                && !is_topk_zone_order
-                                                && !one_zone
-                                                && !with_row_addr
-                                                && !bp.is_aggregate();
-                                            let mut builder =
-                                                ParquetPlanBuilder::new(sess.clone(), obj_id)
-                                                    .with_object_identity(obj_ident)
-                                                    .with_projected_cols(cols_for_open.clone())
-                                                    .with_expected_workers(self.output_partitions)
-                                                    .with_dict_pushdown_cols(
-                                                        eligible_dict_pushdown_cols_with_extra(
-                                                            &bp.conjuncts,
-                                                            &dict_extra,
-                                                        ),
-                                                    )
-                                                    .with_dynamic_zone_cols(dyn_cols)
-                                                    .with_skip_runtime_zone_index(
-                                                        skip_runtime_zones,
-                                                    );
-                                            let multi_rg_cached = matches!(
-                                                cached_item,
-                                                Some(CachedFileMetadata::Parquet {
-                                                    ref metadata,
-                                                    ..
-                                                }) if metadata.num_row_groups() > 1
-                                            );
-                                            if is_ordered_scan {
-                                                if ordered_page_pq
-                                                    && let Some(lead) = ordered_lead_col
-                                                {
-                                                    builder = builder.with_sorted_key_col(lead);
-                                                } else {
-                                                    builder = builder.with_target_morsel_rows(None);
-                                                }
-                                            } else if is_topk_zone_order && !multi_rg_cached {
-                                                builder = builder.with_target_morsel_rows(Some(1));
-                                            } else if one_zone {
-                                                builder = builder.with_target_morsel_rows(None);
-                                            } else if let Some(rows) = cfg_morsel {
-                                                builder =
-                                                    builder.with_target_morsel_rows(Some(rows));
-                                            } else if is_cloud_coalesced {
-                                                builder = builder.with_target_morsel_rows(None);
-                                            }
-                                            let raw_plan = if with_row_addr {
-                                                if let Some(CachedFileMetadata::Parquet {
-                                                    metadata,
-                                                    schema_map,
-                                                }) = cached_item.clone()
-                                                {
-                                                    builder
-                                                        .with_file_len(len)
-                                                        .build_with_schema_map(metadata, schema_map)
-                                                        .map_err(vortex_to_df_err)?
-                                                } else {
-                                                    drive_with_pump(
-                                                        builder.open_pruned(
-                                                            len,
-                                                            &cols_for_open,
-                                                            &[],
-                                                            &mut io_cx,
-                                                        ),
-                                                        &pmp,
-                                                    )
-                                                    .await
-                                                    .map_err(vortex_to_df_err)?
-                                                }
-                                            } else if let Some(CachedFileMetadata::Parquet {
-                                                metadata,
-                                                schema_map,
-                                            }) = cached_item.clone()
+                                            let raw_plan = if let Some(CachedFileMetadata::Parquet(
+                                                file,
+                                            )) = cached_item.as_ref()
                                             {
-                                                let (plan, dyn_pruned) = drive_with_pump(
-                                                    build_parquet_from_cached(
-                                                        builder,
-                                                        obj_id,
-                                                        len,
-                                                        metadata,
-                                                        schema_map,
-                                                        &st_bp.conjuncts,
-                                                        &open_bp.conjuncts,
-                                                        has_open_dyn_preds,
-                                                        one_zone && !is_ordered_scan && !has_runtime_bloom,
-                                                        &sess,
-                                                        &mut io_cx,
-                                                    ),
+                                                let file_plan = drive_with_pump(
+                                                    file.plan(obj_id, &pq_request, &mut io_cx),
                                                     &pmp,
                                                 )
                                                 .await
                                                 .map_err(vortex_to_df_err)?;
-                                                if dyn_pruned > 0 {
-                                                    dyn_counter
-                                                        .fetch_add(dyn_pruned, Ordering::Relaxed);
+                                                if file_plan.dynamic_zones_pruned > 0 {
+                                                    dyn_counter.fetch_add(
+                                                        file_plan.dynamic_zones_pruned,
+                                                        Ordering::Relaxed,
+                                                    );
                                                 }
-                                                plan
+                                                file_plan.plan
                                             } else {
-                                                let static_rows = if has_open_dyn_preds {
-                                                    let mut st_scope = sched.scope();
-                                                    let _ = &mut st_scope;
-                                                    file_len
-                                                } else {
-                                                    None
-                                                };
+                                                let len = file_len.unwrap_or(0);
+                                                let skip_runtime_zones = dyn_cols.is_empty()
+                                                    && rb_for_file.is_none()
+                                                    && !is_topk_zone_order
+                                                    && !one_zone
+                                                    && !with_row_addr
+                                                    && !bp.is_aggregate();
+                                                let mut builder =
+                                                    ParquetPlanBuilder::new(sess.clone(), obj_id)
+                                                        .with_object_identity(obj_ident)
+                                                        .with_projected_cols(cols_for_open.clone())
+                                                        .with_expected_workers(
+                                                            self.output_partitions,
+                                                        )
+                                                        .with_dict_pushdown_cols(
+                                                            dict_pushdown_cols(
+                                                                &bp.conjuncts,
+                                                                &dict_extra,
+                                                            ),
+                                                        )
+                                                        .with_dynamic_zone_cols(dyn_cols)
+                                                        .with_skip_runtime_zone_index(
+                                                            skip_runtime_zones,
+                                                        );
+                                                if is_ordered_scan {
+                                                    if ordered_page_pq
+                                                        && let Some(lead) = ordered_lead_col
+                                                    {
+                                                        builder = builder.with_sorted_key_col(lead);
+                                                    } else {
+                                                        builder =
+                                                            builder.with_target_morsel_rows(None);
+                                                    }
+                                                } else if is_topk_zone_order {
+                                                    builder =
+                                                        builder.with_target_morsel_rows(Some(1));
+                                                } else if one_zone {
+                                                    builder = builder.with_target_morsel_rows(None);
+                                                } else if let Some(rows) = cfg_morsel {
+                                                    builder =
+                                                        builder.with_target_morsel_rows(Some(rows));
+                                                } else if is_cloud_coalesced {
+                                                    builder = builder.with_target_morsel_rows(None);
+                                                }
+                                                let conjuncts: &[CompiledConjunct] =
+                                                    if with_row_addr {
+                                                        &[]
+                                                    } else {
+                                                        &open_bp.conjuncts
+                                                    };
                                                 let plan = drive_with_pump(
                                                     builder.open_pruned(
                                                         len,
                                                         &cols_for_open,
-                                                        &open_bp.conjuncts,
+                                                        conjuncts,
                                                         &mut io_cx,
                                                     ),
                                                     &pmp,
                                                 )
                                                 .await
                                                 .map_err(vortex_to_df_err)?;
-                                                if static_rows.is_some() && plan.row_count() == 0 {
+                                                if has_open_dyn_preds
+                                                    && !with_row_addr
+                                                    && file_len.is_some()
+                                                    && plan.row_count() == 0
+                                                {
                                                     dyn_counter.fetch_add(1, Ordering::Relaxed);
                                                 }
                                                 plan

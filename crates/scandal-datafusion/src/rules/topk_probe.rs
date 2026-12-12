@@ -570,13 +570,12 @@ async fn hydrate_deferred_columns_via_random_probe(
                                 .with_object_identity(obj_ident)
                                 .with_file_len(file_len.unwrap_or(0))
                                 .with_target_morsel_rows(Some(1));
-                            if let Some(CachedFileMetadata::Parquet {
-                                metadata,
-                                schema_map,
-                            }) = cached_item
-                            {
+                            if let Some(CachedFileMetadata::Parquet(file)) = cached_item {
                                 builder
-                                    .build_with_schema_map(metadata, schema_map)
+                                    .build_with_schema_map(
+                                        Arc::clone(file.metadata()),
+                                        file.schema_map().clone(),
+                                    )
                                     .map_err(vortex_to_df_err)
                             } else {
                                 let scope = sched.scope();

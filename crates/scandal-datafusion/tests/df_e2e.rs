@@ -3600,12 +3600,11 @@ async fn nested_struct_get_field_sql_prunes_sibling_leaves_with_zero_io_on_vorte
     );
 
     // Extract exact physical byte ranges of unreferenced leaves on Parquet (`street`, `city`, `bio`, `payload`)!
-    let Some(CachedFileMetadata::Parquet {
-        metadata: pq_meta, ..
-    }) = pq_prov.cached_files().and_then(|f| f.first())
+    let Some(CachedFileMetadata::Parquet(pq_file)) = pq_prov.cached_files().and_then(|f| f.first())
     else {
         vortex_error::vortex_bail!("Expected CachedFileMetadata::Parquet on pq_prov");
     };
+    let pq_meta = pq_file.metadata();
     let pq_leaf_ranges = |leaf_idx: usize| -> Vec<Range<u64>> {
         (0..pq_meta.num_row_groups())
             .map(|rg| {
