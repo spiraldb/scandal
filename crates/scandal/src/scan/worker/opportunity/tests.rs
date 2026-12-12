@@ -83,6 +83,7 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     assert_eq!(estimate.cold_bytes, 1024);
     assert!(estimate.overlap.is_none());
     assert_eq!(price(read, true, &filter).overlap, Some(read));
+    assert!(price(read, true, &filter).complete_input);
 
     // Either order exposes the smaller page. Capacity changes should
     // change its price without forcing projection or a second preview.
@@ -101,6 +102,7 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
         offer.price_race(&scheduler, Some(1));
         assert_eq!(offer.race(1), Some(read));
         assert_eq!(offer.cold_bytes, 3072);
+        assert!(!offer.complete_input);
     }
 
     let missing = DType::struct_(

@@ -12,13 +12,13 @@ use scandal::plan::{ColMask, FieldId, LazyNode, Plan, bound};
 use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions};
 use vortex_error::{VortexResult, vortex_err};
 
-use super::{PROBE, Trace, open_file, write_keys};
+use super::{PROBE, Timing, Trace, open_file, write_keys};
 use crate::ParquetSession;
 
 fn run(
     bytes: &Bytes,
     resident: bool,
-    delayed: bool,
+    timing: Timing,
     probe: u64,
     policy: EvidencePolicy,
 ) -> VortexResult<Trace> {
@@ -45,10 +45,10 @@ fn run(
     .with_options(options)
     .with_session(ParquetSession::new())
     .start();
-    let trace = Trace::drive_timed(&scan, object, bytes.clone(), delayed, |_| {})?;
+    let trace = Trace::drive_timed(&scan, object, bytes.clone(), timing, |_| {})?;
     let present = probe == PROBE + 1;
     eprintln!(
-        "resident={resident} delayed={delayed} present={present} {policy:?} requests={} bytes={} before_first_completion={}",
+        "resident={resident} timing={timing:?} present={present} {policy:?} requests={} bytes={} before_first_completion={}",
         trace.reads.len(),
         trace.bytes(),
         trace.before_first_completion,
@@ -68,7 +68,7 @@ fn run(
         EvidencePolicy::AlwaysRead => false,
         EvidencePolicy::Adaptive => resident,
     };
-    let race = resident && delayed && policy == EvidencePolicy::Adaptive;
+    let race = resident && timing != Timing::Immediate && policy == EvidencePolicy::Adaptive;
     let needs_data = !acquire || present;
     assert_eq!(trace.touches(bloom..bloom + 1), acquire);
     assert_eq!(trace.touches(index), !resident && needs_data);
@@ -97,13 +97,30 @@ fn paired_bloom_acquisition_measures_physical_dispatch() -> VortexResult<()> {
     for (resident, delayed) in [(false, false), (true, false), (true, true)] {
         for (probe, expected) in [(PROBE, &[][..]), (PROBE + 1, hits.as_slice())] {
             let trial = |policy| -> VortexResult<Trace> {
-                let trace = run(&bytes, resident, delayed, probe, policy)?;
+                let timing = if delayed {
+                    Timing::Delayed
+                } else {
+                    Timing::Immediate
+                };
+                let trace = run(&bytes, resident, timing, probe, policy)?;
                 assert_eq!(trace.payload, expected, "{policy:?}");
                 Ok(trace)
             };
             let read = trial(EvidencePolicy::AlwaysRead)?;
             let wait = trial(EvidencePolicy::AlwaysWait)?;
             let adaptive = trial(EvidencePolicy::Adaptive)?;
+            if resident && delayed {
+                let first = run(
+                    &bytes,
+                    true,
+                    Timing::PageFirst,
+                    probe,
+                    EvidencePolicy::Adaptive,
+                )?;
+                assert_eq!(first.payload, expected);
+                // Exactly one Bloom plus the same key and payload reads as bypass.
+                assert_eq!(&first.reads[1..], read.reads.as_slice());
+            }
             if expected.is_empty() {
                 assert_eq!(wait.reads.len(), 1);
                 assert!(wait.bytes() < read.bytes());

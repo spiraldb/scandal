@@ -14,6 +14,7 @@ mod admission;
 mod dependencies;
 mod dispatch;
 pub use dependencies::WorkerDependencies;
+mod alternative;
 mod completion;
 mod evidence;
 mod expand;
@@ -136,7 +137,7 @@ impl Wake for WorkerWakeBridge {
 struct PreFilterEvidenceTask {
     c_idx: usize,
     bounds: ZoneBounds,
-    task: NodeTask<VortexResult<EvidenceProgress>>,
+    task: evidence::EvidenceTask,
 }
 
 #[derive(Debug)]
@@ -145,31 +146,22 @@ enum PendingEvidence {
         lease: Lease,
         index: evidence::IndexScope,
         satisfaction: SatisfactionVec,
-        overlap: opportunity::Overlap,
-        task: NodeTask<VortexResult<EvidenceProgress>>,
+        task: evidence::EvidenceTask,
     },
     Lease {
         state: LeaseState,
         index: evidence::IndexScope,
-        overlap: opportunity::Overlap,
-        task: NodeTask<VortexResult<EvidenceProgress>>,
+        task: evidence::EvidenceTask,
     },
-    Column {
+    /// Resume at the same filter step after one path probe or a coalesced
+    /// wave. Each task identifies its conjunct independently of completion order.
+    Fields {
         state: LeaseState,
         order: Vec<usize>,
         step: usize,
         active_rows: RowSet,
         carried_bufs: ReadBuffers,
-        bounds: ZoneBounds,
-        task: NodeTask<VortexResult<EvidenceProgress>>,
-    },
-    /// Parallel 1-RTT wave evaluating all ROI-approved `Plan::Indexed` columns concurrently so
-    /// `IoScheduler` coalesces their zone-stat segments into one physical read before leaf I/O.
-    PreFilterWave {
-        state: LeaseState,
-        order: Vec<usize>,
-        active_rows: RowSet,
-        tasks: Vec<PreFilterEvidenceTask>,
+        tasks: SmallVec<[PreFilterEvidenceTask; 1]>,
     },
 }
 

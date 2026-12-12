@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use hashbrown::HashSet;
+use hashbrown::{HashMap, HashSet};
 use parking_lot::Mutex;
 use rustc_hash::FxBuildHasher;
 use vortex_error::VortexResult;
@@ -27,6 +27,25 @@ pub trait ObjectBinding: Send + Sync + fmt::Debug + 'static {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ScopeId(pub u32);
 
+// An empty set can be reused after clear. None permanently closes publication.
+type Interests = Arc<Mutex<Option<HashSet<ObjectId, FxBuildHasher>>>>;
+type Members = HashMap<ScopeId, Interests, FxBuildHasher>;
+
+/// Only registration, scope drop and cancellation take the group lock.
+/// Published reads continue to synchronize through their own scope.
+struct CancellationGroup {
+    root: (ScopeId, Interests),
+    children: Mutex<Option<Members>>,
+}
+
+/// Which fetches a scope may publish when it flushes a session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FetchAdmission {
+    Normal,
+    Speculative,
+    ExistingOnly,
+}
+
 /// RAII scope tracking every `ObjectId` touched by sessions under a morsel, worker, or scan (`R20`).
 ///
 /// When an `IoScope` drops (e.g., morsel completion, `LIMIT` early stop, or worker cancellation),
@@ -34,17 +53,21 @@ pub struct ScopeId(pub u32);
 /// and `EntryState::Held` buffers — preventing leaked pinned memory (`S9`).
 pub struct IoScope {
     id: ScopeId,
-    pub(super) prefetch_only: bool,
+    pub(super) admission: FetchAdmission,
     scheduler: Arc<IoScheduler>,
     binding: Option<Arc<dyn ObjectBinding>>,
-    touched: Mutex<HashSet<ObjectId, FxBuildHasher>>,
+    touched: Interests,
+    group: Option<Arc<CancellationGroup>>,
 }
 
 impl fmt::Debug for IoScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IoScope")
             .field("id", &self.id)
-            .field("touched_objects", &self.touched.lock().len())
+            .field(
+                "touched_objects",
+                &self.touched.lock().as_ref().map_or(0, HashSet::len),
+            )
             .finish()
     }
 }
@@ -55,8 +78,9 @@ impl IoScope {
             id,
             scheduler,
             binding: None,
-            prefetch_only: false,
-            touched: Mutex::new(HashSet::with_hasher(FxBuildHasher)),
+            admission: FetchAdmission::Normal,
+            touched: Arc::new(Mutex::new(Some(HashSet::with_hasher(FxBuildHasher)))),
+            group: None,
         }
     }
 
@@ -67,12 +91,54 @@ impl IoScope {
         self
     }
 
-    /// Create an independent cancellation scope with the same host and scheduler.
+    pub(crate) fn with_cancellation_group(mut self) -> Self {
+        // Allocate the table only on the first child.
+        self.group = Some(Arc::new(CancellationGroup {
+            root: (self.id, Arc::clone(&self.touched)),
+            children: Mutex::new(Some(Members::with_hasher(FxBuildHasher))),
+        }));
+        self
+    }
+
+    /// A racing child either appears in the snapshot or starts closed.
+    /// Release both locks before withdrawing interests and waking consumers.
+    pub(crate) fn cancel_group(&self) {
+        let Some(group) = &self.group else {
+            self.clear();
+            return;
+        };
+        let Some(children) = group.children.lock().take() else {
+            return;
+        };
+        // Close every scope before any withdrawal can re-enter a sibling
+        // through a wake callback.
+        let withdrawals = std::iter::once(group.root.clone())
+            .chain(children)
+            .filter_map(|(id, touched)| {
+                let objects = touched.lock().take()?;
+                (!objects.is_empty()).then_some((id, objects))
+            })
+            .collect::<Vec<_>>();
+        for (id, objects) in withdrawals {
+            self.scheduler
+                .drop_scope(id, &objects.into_iter().collect::<Vec<_>>());
+        }
+    }
+
+    /// A child clears independently and inherits scan cancellation.
     #[must_use]
     pub fn child(&self) -> Self {
         let mut child = self.scheduler.scope();
         child.binding.clone_from(&self.binding);
-        child.prefetch_only = self.prefetch_only;
+        child.admission = self.admission;
+        if let Some(group) = &self.group {
+            child.group = Some(Arc::clone(group));
+            if let Some(members) = group.children.lock().as_mut() {
+                members.insert(child.id, Arc::clone(&child.touched));
+            } else {
+                child.touched.lock().take();
+            }
+        }
         child
     }
 
@@ -80,7 +146,17 @@ impl IoScope {
     /// credit, including direct batch submissions and nested operations.
     pub(crate) fn speculative_child(&self) -> Self {
         let mut child = self.child();
-        child.prefetch_only = true;
+        if child.admission == FetchAdmission::Normal {
+            child.admission = FetchAdmission::Speculative;
+        }
+        child
+    }
+
+    /// Subscribe to an existing fetch or retained result. If the original
+    /// interest goes away before flush, fail the slot without seeding I/O.
+    pub(crate) fn subscribing_child(&self) -> Self {
+        let mut child = self.child();
+        child.admission = FetchAdmission::ExistingOnly;
         child
     }
 
@@ -121,15 +197,27 @@ impl IoScope {
         self.scheduler.flush(session, self);
     }
 
-    /// Records that `object` had interests registered under this scope.
-    pub(super) fn record_touched(&self, object: ObjectId) {
-        self.touched.lock().insert(object);
+    /// Called under the stripe demand lock. Cancellation either observes
+    /// this registration and withdraws the run, or prevents publication.
+    pub(super) fn record_touched(&self, object: ObjectId) -> bool {
+        let mut touched = self.touched.lock();
+        let Some(objects) = touched.as_mut() else {
+            return false;
+        };
+        objects.insert(object);
+        true
     }
 
     /// Synchronously purges all `Announce`, `Prefetch`, `EntryState::Held`, and gap-slab interests
     /// recorded under this scope and fails outstanding published fetches.
     pub fn clear(&self) {
-        let objects: Vec<ObjectId> = self.touched.lock().drain().collect();
+        let objects: Vec<ObjectId> = {
+            let mut touched = self.touched.lock();
+            let Some(objects) = touched.as_mut() else {
+                return;
+            };
+            objects.drain().collect()
+        };
         if !objects.is_empty() {
             self.scheduler.drop_scope(self.id, &objects);
         }
@@ -138,9 +226,11 @@ impl IoScope {
 
 impl Drop for IoScope {
     fn drop(&mut self) {
-        let objects: Vec<ObjectId> = self.touched.get_mut().drain().collect();
-        if !objects.is_empty() {
-            self.scheduler.drop_scope(self.id, &objects);
+        self.clear();
+        if let Some(group) = &self.group
+            && let Some(members) = group.children.lock().as_mut()
+        {
+            members.remove(&self.id);
         }
     }
 }

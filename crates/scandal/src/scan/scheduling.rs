@@ -24,6 +24,8 @@ pub(super) struct Opportunity {
     pub independent_work: bool,
     pub overlap: Option<IoRequest>,
     pub probe_headroom: Option<usize>,
+    /// The alternative covers every physical input of this filter.
+    pub complete_input: bool,
 }
 
 /// A pending probe needs an I/O-capable slot. In-memory probes run inline
@@ -228,6 +230,7 @@ impl Opportunity {
             independent_work: false,
             overlap: None,
             probe_headroom: Some(usize::MAX),
+            complete_input: true,
         }
     }
 
@@ -235,22 +238,34 @@ impl Opportunity {
     /// before using overlap to justify an otherwise serial metadata lookup.
     pub(super) fn price_race(&mut self, scheduler: &crate::io::IoScheduler, peers: Option<usize>) {
         self.probe_headroom = self.overlap.and_then(|request| {
-            let peers = peers?;
-            let bytes = request.target.read.len();
-            let profile = scheduler.latency_profile(request.target.object)?;
-            self.profile = profile;
+            self.profile = scheduler.latency_profile(request.target.object)?;
             let slots = scheduler
                 .limits()
                 .concurrency
                 .saturating_sub(scheduler.in_flight_reads());
-            if slots < 2
-                || !profile.is_high_latency()
-                || bytes as u64 > Self::round_trip_bytes(profile)
-            {
+            if slots < 2 {
                 return None;
             }
-            (scheduler.prefetch_headroom_bytes() / peers).checked_sub(bytes)
+            Self::room(scheduler, request, peers?)
         });
+    }
+
+    pub(super) fn room(
+        scheduler: &crate::io::IoScheduler,
+        request: IoRequest,
+        peers: usize,
+    ) -> Option<usize> {
+        let bytes = request.target.read.len();
+        let profile = scheduler.latency_profile(request.target.object)?;
+        if !profile.is_high_latency()
+            || bytes as u64 > Self::round_trip_bytes(profile)
+            || scheduler
+                .budget()
+                .is_some_and(|budget| !budget.can_cache_segment(bytes))
+        {
+            return None;
+        }
+        (scheduler.prefetch_headroom_bytes() / peers).checked_sub(bytes)
     }
 
     pub(super) fn race(&self, estimated_bytes: usize) -> Option<IoRequest> {
