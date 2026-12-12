@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use scandal::format::{ScanRequest, ZoneAnswers, ZoneGrain};
+use scandal::format::{PlanPart, ScanRequest, ZoneAnswers, ZoneGrain};
 use scandal::plan::{AggRequest, FieldId, IoCx, LazyNode, Plan};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -19,6 +19,8 @@ const EXPAND_CONCURRENCY: usize = 16;
 ///
 /// It answers from the manifests alone: whole-table aggregates combine the files', and its
 /// zones at [`ZoneGrain::Reorderable`] are its files, each answered from its manifest bounds.
+/// Its rows are one domain, each file at the prefix sum of the manifests' record counts, and a
+/// host addresses them only through [`LazyNode::expand_parts`]: its files stay its own.
 /// Expanding it drops the files the manifests prove the request's conjuncts false for, at no
 /// reads (neither their footers nor their deletes), and expands the rest through their own
 /// formats with their own deletes.
@@ -49,24 +51,20 @@ impl IcebergTable {
         }
     }
 
-    async fn expand_files(
-        &self,
-        request: &ScanRequest,
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<Arc<Plan>> {
-        // Manifest pruning first, so pruned files are never opened.
-        let kept: Vec<Arc<Plan>> = self
-            .data_files
-            .iter()
-            .filter(|file| !file.pruned_by_manifest(request, io))
-            .map(|file| Arc::new(Plan::Lazy(Arc::clone(file) as Arc<dyn LazyNode>)))
-            .collect();
-        let plan = Arc::new(Plan::Concat {
-            row_count: kept.iter().map(|child| child.row_count()).sum(),
-            dtype: self.dtype.clone(),
-            children: kept,
-        });
-        plan.expand_files(request, io, EXPAND_CONCURRENCY).await
+    /// The table's data files expanded for `request` in parts, one per file at the prefix sums
+    /// of the manifests' record counts: a file the manifest prunes is an empty part, never
+    /// opened, and the rest expand through their own formats with their own deletes.
+    async fn parts(&self, request: &ScanRequest, io: &mut IoCx<'_>) -> VortexResult<Vec<PlanPart>> {
+        self.files
+            .expand_parts(request, io, EXPAND_CONCURRENCY)
+            .await
+    }
+
+    async fn plan(&self, request: &ScanRequest, io: &mut IoCx<'_>) -> VortexResult<Arc<Plan>> {
+        Ok(PlanPart::into_plan(
+            self.parts(request, io).await?,
+            &self.dtype,
+        ))
     }
 }
 
@@ -106,6 +104,14 @@ impl LazyNode for IcebergTable {
         request: &'a ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        self.expand_files(request, io).boxed()
+        self.plan(request, io).boxed()
+    }
+
+    fn expand_parts<'a>(
+        &'a self,
+        request: &'a ScanRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
+        self.parts(request, io).boxed()
     }
 }

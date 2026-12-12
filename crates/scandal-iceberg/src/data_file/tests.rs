@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::task::{Context, Poll, Waker};
@@ -94,6 +95,27 @@ impl Store {
             &mut self.objects,
             FilePlan::expand(file, request, &mut io).boxed(),
         )?
+    }
+
+    /// Plans `request` against `node` in parts, as `(rows, planned rows)`.
+    fn parts(
+        &mut self,
+        node: &dyn LazyNode,
+        request: &ScanRequest,
+    ) -> VortexResult<Vec<(Range<u64>, u64)>> {
+        let scheduler = Arc::clone(&self.scheduler);
+        let scope = scheduler.scope();
+        let mut session = scheduler.session(&scope);
+        let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+        let parts = drive(
+            &scheduler,
+            &mut self.objects,
+            node.expand_parts(request, &mut io),
+        )??;
+        Ok(parts
+            .into_iter()
+            .map(|part| (part.rows, part.plan.row_count()))
+            .collect())
     }
 
     /// Scans `plan` with `blueprint`, returning the `id` column in row order.
@@ -499,6 +521,14 @@ fn table_prunes_files_by_manifest_without_reading_them() -> VortexResult<()> {
         (500..ROWS).collect::<Vec<_>>()
     );
     assert!(store.gets(kept_obj) > 0);
+    assert_eq!((store.gets(pruned_obj), store.gets(dv_obj)), (0, 0));
+
+    // In parts, each file keeps its place in the table's rows; the pruned one is still unread.
+    let rows = ROWS as u64;
+    assert_eq!(
+        store.parts(&table, &req)?,
+        [(0..rows, rows / 2), (rows..2 * rows, 0)]
+    );
     assert_eq!((store.gets(pruned_obj), store.gets(dv_obj)), (0, 0));
 
     let min = AggRequest::top_field(
