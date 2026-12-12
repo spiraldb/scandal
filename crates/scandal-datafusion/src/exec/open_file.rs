@@ -12,7 +12,7 @@ use scandal::scan::Scan;
 use scandal::source::FilePlan;
 use scandal_tokio::SharedIoPump;
 
-use crate::provider::{ScandalFile, drive_with_pump, vortex_to_df_err};
+use crate::provider::{ScandalFile, drive_with_pump, registered_spec, vortex_to_df_err};
 use crate::rules::runtime_bloom::wrap_vortex_plan_with_bloom_index;
 use crate::rules::topk_probe::wrap_file_plan_with_row_address;
 use crate::rules::{RuntimeBloomAttachment, VortexZoneBloomIndex};
@@ -90,11 +90,14 @@ impl FilePlanner {
     ) -> DFResult<Arc<Plan>> {
         let metadata = match file.metadata() {
             Some(metadata) => Arc::clone(metadata),
-            None => drive_with_pump(file.format().open(object, io), pump)
-                .await
-                .map_err(vortex_to_df_err)?,
+            None => {
+                let spec = registered_spec(io.scheduler(), object)?;
+                drive_with_pump(file.format().open(&spec, io), pump)
+                    .await
+                    .map_err(vortex_to_df_err)?
+            }
         };
-        let file_plan = drive_with_pump(metadata.plan(object, &self.request, io), pump)
+        let file_plan = drive_with_pump(metadata.plan(&self.request, io), pump)
             .await
             .map_err(vortex_to_df_err)?;
         self.pruned.record(&file_plan);

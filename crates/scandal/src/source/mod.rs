@@ -27,7 +27,6 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::format::{FileScanRequest, ZoneAnswers, ZoneGrain};
-use crate::io::ObjectId;
 use crate::plan::{AggRequest, FieldId, IoCx, Plan};
 
 /// Something a host scans: a file, a directory of files, or a table format's table.
@@ -76,10 +75,10 @@ pub trait ScanSource: Send + Sync + fmt::Debug + 'static {
         None
     }
 
-    /// Plans this query's scan of the file, whose reads go to `object` on `io`'s scheduler.
+    /// Plans this query's scan of the source, registering the objects it reads on `io`'s
+    /// scheduler.
     fn plan<'a>(
         &'a self,
-        object: ObjectId,
         request: &'a FileScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<FilePlan>>;
@@ -95,6 +94,11 @@ pub struct FilePlan {
     /// Zones the request's dynamic conjuncts pruned while planning, beyond what the static
     /// ones pruned, for scan telemetry.
     pub dynamic_zones_pruned: u64,
+    /// The source as planning saw it, when planning read zone metadata the source does not keep
+    /// ([`crate::format::ScanHints::finest_zones`] of a file opened without them): it answers
+    /// [`ScanSource::zone_aggregates`] over the planned rows with that metadata too. `None` when
+    /// the source itself answers as well.
+    pub zones: Option<Arc<dyn ScanSource>>,
 }
 
 impl FilePlan {
@@ -105,6 +109,22 @@ impl FilePlan {
             plan,
             static_zones_pruned: 0,
             dynamic_zones_pruned: 0,
+            zones: None,
+        }
+    }
+
+    /// Answers `requests` zone by zone at `grain` over `source`, planned as `self`: with what
+    /// planning read when it read zone metadata, otherwise from `source` itself.
+    #[must_use]
+    pub fn zone_aggregates(
+        &self,
+        source: &dyn ScanSource,
+        requests: &[AggRequest],
+        grain: ZoneGrain,
+    ) -> Option<ZoneAnswers> {
+        match &self.zones {
+            Some(zones) => zones.zone_aggregates(requests, grain),
+            None => source.zone_aggregates(requests, grain),
         }
     }
 }

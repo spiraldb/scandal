@@ -149,6 +149,7 @@ fn read_back(bytes: Bytes, n: usize, page_index: bool) -> VortexResult<Written> 
     let mut schema_map = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?;
     let _ = schema_map.refresh_metadata(&metadata);
     let file = ParquetFileMetadata {
+        object: scandal::io::ObjectSpec::nvme("test.parquet", None),
         metadata,
         schema_map,
         file_len: u64::try_from(bytes.len()).unwrap_or(0),

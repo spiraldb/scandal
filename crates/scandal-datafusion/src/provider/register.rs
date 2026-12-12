@@ -19,7 +19,7 @@ use super::file::LiveRows;
 use super::{
     ScandalFile, ScandalStorage, ScandalTableConfig, ScandalTableProvider, drive_with_pump,
     extract_file_int_bounds, normalize_exposed_schema, register_storage_objects,
-    register_storage_objects_with_runtime, vortex_to_df_err,
+    register_storage_objects_with_runtime, registered_spec, vortex_to_df_err,
 };
 use crate::formats::DescribeFile;
 
@@ -86,7 +86,8 @@ impl RegistrationIo {
         let scope = self.scheduler.scope();
         let mut session = self.scheduler.session(&scope);
         let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));
-        drive_with_pump(format.open_with(object, options, &mut io), &self.pump)
+        let spec = registered_spec(&self.scheduler, object)?;
+        drive_with_pump(format.open_with(&spec, options, &mut io), &self.pump)
             .await
             .map_err(vortex_to_df_err)
     }

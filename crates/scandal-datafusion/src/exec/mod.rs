@@ -1051,6 +1051,7 @@ impl ScandalExec {
                 coarse_morsels: is_cloud_coalesced,
                 zone_aggregation: one_zone_per_morsel,
                 dynamic_zone_cols: zone_cols.clone(),
+                finest_zones: Vec::new(),
                 dict_cols: extra_dict_cols.to_vec(),
                 ordered: self.ordered_sort_spec.as_ref().map(|spec| OrderedScanHint {
                     column: spec.lead_col,

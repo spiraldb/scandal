@@ -33,7 +33,6 @@ use datafusion::physical_plan::{
 use futures::TryStreamExt;
 use futures::future::try_join_all;
 use parking_lot::Mutex;
-use scandal::format::FileOpenOptions;
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::kernel::{ProbeKey, SortDirection, SortOrder, ZoneKeySpan};
 use scandal::plan::{ColMask, FieldId, IoCx};
@@ -47,7 +46,9 @@ use vortex_session::VortexSession;
 mod cached;
 
 use crate::exec::{ScandalExec, reconcile_batch};
-use crate::provider::{drive_with_pump, register_storage_objects, vortex_to_df_err};
+use crate::provider::{
+    drive_with_pump, register_storage_objects, registered_spec, vortex_to_df_err,
+};
 
 /// Telemetry snapshot recorded by [`ScandalSortedProbeExec`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -382,27 +383,20 @@ impl ScandalSortedProbeExec {
             let file = match source_file.metadata() {
                 Some(file) => Arc::clone(file),
                 None => {
-                    // A probe skips by the key's finest zones, so read what answers them now,
-                    // for the key alone: planning reads the projection's page locations.
+                    // The footer alone: planning reads the key's finest zones, which the probe
+                    // asks for in its request.
                     let scope = scheduler.scope();
                     let mut io_session = scheduler.session(&scope);
                     let mut io = IoCx::new(&scheduler, &mut io_session, Some(&scope));
-                    let options = FileOpenOptions {
-                        finest_zones: vec![self.probe_key_col],
-                        ..FileOpenOptions::default()
-                    };
-                    drive_with_pump(
-                        source_file.format().open_with(obj_id, options, &mut io),
-                        &pump,
-                    )
-                    .await
-                    .map_err(vortex_to_df_err)?
+                    let spec = registered_spec(&scheduler, obj_id)?;
+                    drive_with_pump(source_file.format().open(&spec, &mut io), &pump)
+                        .await
+                        .map_err(vortex_to_df_err)?
                 }
             };
             let probes = self
                 .plan_cached_probes::<K>(
                     file.as_ref(),
-                    obj_id,
                     &proj_mask,
                     &sorted_keys,
                     src_cfg.target_morsel_rows,

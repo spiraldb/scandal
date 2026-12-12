@@ -146,11 +146,18 @@ impl IcebergPartitionEntry {
             }));
         }
         let data_format = Arc::clone(&format);
+        let data_object = ObjectSpec::new(
+            self.data_file.object_identity(),
+            128,
+            None,
+            self.data_file.size,
+        );
         Ok(PartitionFile {
             object: self.data_file,
             format,
             describe: Some(Arc::new(move |dtype| {
                 Arc::new(IcebergDataFile::new(
+                    data_object.clone(),
                     manifest.clone(),
                     dtype.clone(),
                     Arc::clone(&data_format),

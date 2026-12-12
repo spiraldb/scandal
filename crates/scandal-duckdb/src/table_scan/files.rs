@@ -64,13 +64,17 @@ impl TableFiles {
             Some(metadata) => metadata,
             None => {
                 let version = MetadataCache::version(&first_path);
-                let object = io.register_object(file_spec(&first_path));
+                // Registered for as long as the open reads: the handle maps the object to the file.
+                let _object = io.register_object(file_spec(&first_path));
                 let scheduler = Arc::clone(io.scheduler());
                 let scope = scheduler.scope();
                 let mut session = scheduler.session(&scope);
                 let mut cx = IoCx::new(&scheduler, &mut session, Some(&scope));
-                let metadata =
-                    io.block_on(format.open_with(object.id(), open_options(), &mut cx))?;
+                let metadata = io.block_on(format.open_with(
+                    &file_spec(&first_path),
+                    open_options(),
+                    &mut cx,
+                ))?;
                 opened.insert(&first_path, version, &metadata);
                 metadata
             }
@@ -110,7 +114,7 @@ impl TableFiles {
             .get(path)
             .filter(|metadata| metadata.dtype() == &self.dtype)
         {
-            Some(metadata) => Arc::new(OpenedFile::new(metadata, object, Arc::clone(request))),
+            Some(metadata) => Arc::new(OpenedFile::new(metadata, Arc::clone(request))),
             None => Arc::new(UnopenedFile {
                 table: Arc::clone(self),
                 path: Arc::clone(path),
@@ -138,7 +142,7 @@ impl UnopenedFile {
         let version = MetadataCache::version(&self.path);
         let metadata = table
             .format
-            .open_with(self.object, open_options(), io)
+            .open_with(&file_spec(&self.path), open_options(), io)
             .await?;
         if metadata.dtype() != &table.dtype {
             vortex_bail!(
@@ -149,7 +153,7 @@ impl UnopenedFile {
             );
         }
         table.opened.insert(&self.path, version, &metadata);
-        OpenedFile::new(metadata, self.object, Arc::clone(&self.request))
+        OpenedFile::new(metadata, Arc::clone(&self.request))
             .into_plan(Some(Arc::new(query.clone())), io)
             .await
     }

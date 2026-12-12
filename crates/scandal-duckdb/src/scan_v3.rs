@@ -213,7 +213,7 @@ impl V3FileScan {
         let blueprint = Arc::clone(&request.blueprint);
 
         let registered_object = io.register_object(file_spec(path));
-        let file = OpenedFile::new(metadata, registered_object.id(), Arc::new(request));
+        let file = OpenedFile::new(metadata, Arc::new(request));
         let plan = {
             let scheduler = Arc::clone(io.scheduler());
             let scope = scheduler.scope();
@@ -674,7 +674,7 @@ mod tests {
         let request = request(Some(filter), projection, 4);
 
         let v3_scan = V3FileScan::try_new(
-            vortex_file_metadata(multi_file.footer(), &*multi_file.scan_file().segments).unwrap(),
+            vortex_file_metadata(&multi_path, multi_file.footer(), &*multi_file.scan_file().segments).unwrap(),
             &multi_path,
             test_duckdb_io(4),
             request.clone(),
@@ -741,7 +741,7 @@ mod tests {
         let (tiny_tmp, tiny_file) = write_test_file(1_000);
         let tiny_path = tiny_tmp.path().to_string_lossy().into_owned();
         let tiny_v3 = V3FileScan::try_new(
-            vortex_file_metadata(tiny_file.footer(), &*tiny_file.scan_file().segments).unwrap(),
+            vortex_file_metadata(&tiny_path, tiny_file.footer(), &*tiny_file.scan_file().segments).unwrap(),
             &tiny_path,
             test_duckdb_io(4),
             request,
@@ -895,7 +895,7 @@ mod tests {
         // 1. Dropping `V3FileScan` must unregister its `ObjectId` from the shared `IoScheduler`.
         let io = test_duckdb_io(4);
         let v3_scan = V3FileScan::try_new(
-            vortex_file_metadata(file.footer(), &*file.scan_file().segments).unwrap(),
+            vortex_file_metadata(&path, file.footer(), &*file.scan_file().segments).unwrap(),
             &path,
             io.clone(),
             request.clone(),
@@ -920,8 +920,7 @@ mod tests {
         let registered = lazy_io.register_object(ObjectSpec::nvme(path.as_str(), None));
         let blueprint = Arc::clone(&request.blueprint);
         let lazy_node = Arc::new(OpenedFile::new(
-            vortex_file_metadata(file.footer(), &*file.scan_file().segments).unwrap(),
-            registered.id(),
+            vortex_file_metadata(&path, file.footer(), &*file.scan_file().segments).unwrap(),
             Arc::new(request),
         ));
         let lazy_plan = Arc::new(Plan::Lazy(lazy_node));

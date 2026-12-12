@@ -80,9 +80,9 @@ impl OrcFileMetadata {
             }),
         };
         FilePlan {
-            plan,
             static_zones_pruned,
             dynamic_zones_pruned,
+            ..FilePlan::new(plan)
         }
     }
 

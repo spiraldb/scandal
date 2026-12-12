@@ -15,7 +15,7 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use scandal::format::{FileFormat, FileScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
-use scandal::io::ObjectId;
+use scandal::io::ObjectSpec;
 use scandal::plan::{AggRequest, IoCx};
 use scandal::source::{FilePlan, ScanSource};
 use vortex_array::dtype::{DType, Nullability};
@@ -41,7 +41,7 @@ impl FileFormat for OrcFormat {
 
     fn open<'a>(
         &'a self,
-        object: ObjectId,
+        object: &'a ObjectSpec,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn ScanSource>>> {
         async move {
@@ -55,6 +55,8 @@ impl FileFormat for OrcFormat {
 /// An ORC stripe file's columns and per-stride statistics.
 #[derive(Debug)]
 pub struct OrcFileMetadata {
+    /// The file, registered on each plan's scheduler.
+    object: ObjectSpec,
     row_count: u64,
     dtype: DType,
     columns: Arc<[OrcColumn]>,
@@ -64,9 +66,11 @@ pub struct OrcFileMetadata {
 }
 
 impl OrcFileMetadata {
-    /// Reads the `PostScript`, `StripeFooter` and `IndexStreams` of the file registered as
-    /// `object`, in two round trips.
-    pub async fn open(object: ObjectId, io: &mut IoCx<'_>) -> VortexResult<Self> {
+    /// Reads the `PostScript`, `StripeFooter` and `IndexStreams` of the file `object`,
+    /// registering it on `io`'s scheduler, in two round trips.
+    pub async fn open(object: &ObjectSpec, io: &mut IoCx<'_>) -> VortexResult<Self> {
+        let spec = object.clone();
+        let object = io.scheduler().register(spec.clone());
         let StripeMetadata {
             row_count,
             columns,
@@ -77,6 +81,7 @@ impl OrcFileMetadata {
             Nullability::NonNullable,
         );
         Ok(Self {
+            object: spec,
             row_count,
             dtype,
             columns: columns.into(),
@@ -115,7 +120,6 @@ impl ScanSource for OrcFileMetadata {
 
     fn plan<'a>(
         &'a self,
-        object: ObjectId,
         request: &'a FileScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<FilePlan>> {
@@ -124,6 +128,7 @@ impl ScanSource for OrcFileMetadata {
             return async { vortex_bail!("ORC files cannot apply deletes from outside the file") }
                 .boxed();
         }
+        let object = io.scheduler().register(self.object.clone());
         let plan = self.plan_request(object, request, io);
         async move { Ok(plan) }.boxed()
     }

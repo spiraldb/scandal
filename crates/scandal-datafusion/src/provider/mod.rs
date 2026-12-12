@@ -40,7 +40,7 @@ use register::PendingFile;
 
 pub(crate) use builder::{
     build_schema_statistics, drive_with_pump, register_storage_objects,
-    register_storage_objects_with_runtime, vortex_to_df_err,
+    register_storage_objects_with_runtime, registered_spec, vortex_to_df_err,
 };
 pub use file::ScandalFile;
 

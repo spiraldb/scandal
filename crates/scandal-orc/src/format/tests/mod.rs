@@ -187,16 +187,24 @@ impl Fixture {
         vortex_bail!("ORC future did not resolve")
     }
 
+    fn spec(&self) -> ObjectSpec {
+        self.scheduler
+            .object_spec(self.object)
+            .expect("the fixture registers its object")
+    }
+
     fn open(&self) -> VortexResult<Arc<dyn ScanSource>> {
-        self.with_io(|io| self.block_on(OrcFormat.open(self.object, io)))
+        let spec = self.spec();
+        self.with_io(|io| self.block_on(OrcFormat.open(&spec, io)))
     }
 
     fn open_concrete(&self) -> VortexResult<OrcFileMetadata> {
-        self.with_io(|io| self.block_on(OrcFileMetadata::open(self.object, io)))
+        let spec = self.spec();
+        self.with_io(|io| self.block_on(OrcFileMetadata::open(&spec, io)))
     }
 
     fn plan(&self, file: &dyn ScanSource, request: &FileScanRequest) -> VortexResult<FilePlan> {
-        self.with_io(|io| self.block_on(file.plan(self.object, request, io)))
+        self.with_io(|io| self.block_on(file.plan(request, io)))
     }
 
     /// Scans `plan` with `blueprint`, in row order.

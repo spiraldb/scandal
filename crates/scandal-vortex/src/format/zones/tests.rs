@@ -137,7 +137,12 @@ fn write_zoned(
                 Some((u32::try_from(id).ok()?, BufferHandle::new_host(segment)))
             })
             .collect();
-        Ok(VortexFileMetadata::new(footer, segments, session.clone()))
+        Ok(VortexFileMetadata::new(
+            scandal::io::ObjectSpec::nvme("test.vortex", None),
+            footer,
+            segments,
+            session.clone(),
+        ))
     })
 }
 

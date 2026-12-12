@@ -97,7 +97,11 @@ impl Fixture {
 
     pub(super) fn open(&self, table: &str) -> VortexResult<Arc<dyn ScanSource>> {
         let format = DuckDbFormat::table(table);
-        with_io!(self, io, self.block_on(format.open(self.object, &mut io)))
+        let spec = self
+            .scheduler
+            .object_spec(self.object)
+            .expect("the fixture registers its object");
+        with_io!(self, io, self.block_on(format.open(&spec, &mut io)))
     }
 
     pub(super) fn plan(
@@ -106,11 +110,7 @@ impl Fixture {
         request: &FileScanRequest,
     ) -> VortexResult<(Arc<Plan>, u64)> {
         let metadata = self.open(table)?;
-        let file_plan = with_io!(
-            self,
-            io,
-            self.block_on(metadata.plan(self.object, request, &mut io))
-        )?;
+        let file_plan = with_io!(self, io, self.block_on(metadata.plan(request, &mut io)))?;
         Ok((file_plan.plan, file_plan.dynamic_zones_pruned))
     }
 

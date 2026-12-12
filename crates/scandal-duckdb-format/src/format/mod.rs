@@ -15,7 +15,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator};
 use scandal::format::{FileFormat, FileScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
-use scandal::io::ObjectId;
+use scandal::io::{ObjectId, ObjectSpec};
 use scandal::plan::{AggRequest, EvidenceSource, IoCx};
 use scandal::source::{FilePlan, ScanSource};
 use vortex_array::ExecutionCtx;
@@ -72,7 +72,7 @@ impl FileFormat for DuckDbFormat {
 
     fn open<'a>(
         &'a self,
-        object: ObjectId,
+        object: &'a ObjectSpec,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn ScanSource>>> {
         async move {
@@ -86,6 +86,8 @@ impl FileFormat for DuckDbFormat {
 /// One table of an opened `.duckdb` file: its catalog entry and the metadata blocks read so far.
 #[derive(Clone, Debug)]
 pub struct DuckDbFileMetadata {
+    /// The file, registered on each plan's scheduler.
+    object: ObjectSpec,
     table: Arc<DuckDbTableMeta>,
     meta_store: Arc<MetadataBlockStore>,
     lazy_row_groups: bool,
@@ -97,13 +99,16 @@ pub struct DuckDbFileMetadata {
 }
 
 impl DuckDbFileMetadata {
-    /// Reads the catalog of the file registered as `object` and table `table`'s metadata.
+    /// Reads the catalog of the file `object`, registering it on `io`'s scheduler, and table
+    /// `table`'s metadata.
     pub async fn open(
-        object: ObjectId,
+        object: &ObjectSpec,
         table: &str,
         options: DuckDbOpenOptions,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Self> {
+        let spec = object.clone();
+        let object = io.scheduler().register(spec.clone());
         let db = DuckDbDatabase::open_with_options(object, options, io).await?;
         let meta = db.catalog().table(table).ok_or_else(|| {
             vortex_err!(
@@ -116,16 +121,18 @@ impl DuckDbFileMetadata {
             )
         })?;
         Ok(Self::new(
+            spec,
             Arc::new(meta.clone()),
             Arc::clone(db.metadata_store()),
             options.lazy_row_groups,
         ))
     }
 
-    /// Metadata for `table`, whose blocks are in `meta_store`; `lazy_row_groups` defers each
-    /// `RowGroup`'s column metadata to scan time.
+    /// Metadata for `table` of the file `object`, whose blocks are in `meta_store`;
+    /// `lazy_row_groups` defers each `RowGroup`'s column metadata to scan time.
     #[must_use]
     pub fn new(
+        object: ObjectSpec,
         table: Arc<DuckDbTableMeta>,
         meta_store: Arc<MetadataBlockStore>,
         lazy_row_groups: bool,
@@ -133,6 +140,7 @@ impl DuckDbFileMetadata {
         let live_rows = table.live_row_count();
         let physical_rows = table.row_groups.iter().map(|rg| rg.tuple_count).sum();
         Self {
+            object,
             table,
             meta_store,
             lazy_row_groups,
@@ -241,11 +249,11 @@ impl ScanSource for DuckDbFileMetadata {
     /// and keeps statistics for, so every layout a hint asks for is the same plan.
     fn plan<'a>(
         &'a self,
-        object: ObjectId,
         request: &'a FileScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<FilePlan>> {
         async move {
+            let object = io.scheduler().register(self.object.clone());
             // A table's row groups are not placed in table rows when planned, so deletes from
             // outside the file cannot be sliced; its own deleted tuples are applied as usual.
             if request.deletes.is_some() {
@@ -264,9 +272,9 @@ impl ScanSource for DuckDbFileMetadata {
             let (surviving, static_zones_pruned, dynamic_zones_pruned) =
                 self.surviving_row_groups(object, request, io);
             Ok(FilePlan {
-                plan: builder.with_surviving_row_groups(surviving).build()?,
                 static_zones_pruned,
                 dynamic_zones_pruned,
+                ..FilePlan::new(builder.with_surviving_row_groups(surviving).build()?)
             })
         }
         .boxed()

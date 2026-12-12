@@ -37,6 +37,7 @@ fn write_file(file_stats: bool) -> VortexResult<VortexFileMetadata> {
         let file = session.open_options().open_buffer(out.freeze())?;
         // Summaries read only the footer, so no zone-map segment is prefetched.
         Ok(VortexFileMetadata::new(
+            scandal::io::ObjectSpec::nvme("test.vortex", None),
             file.footer().clone(),
             FxHashMap::default(),
             session.clone(),

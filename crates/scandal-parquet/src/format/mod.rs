@@ -18,7 +18,7 @@ use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
 use scandal::format::{
     FileFormat, FileOpenOptions, FileScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain,
 };
-use scandal::io::ObjectId;
+use scandal::io::{ObjectId, ObjectSpec};
 use scandal::plan::{AggRequest, ColMask, FieldId, IoCx};
 use scandal::source::{FilePlan, ScanSource};
 use vortex_array::dtype::DType;
@@ -54,7 +54,7 @@ impl FileFormat for ParquetFormat {
 
     fn open<'a>(
         &'a self,
-        object: ObjectId,
+        object: &'a ObjectSpec,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn ScanSource>>> {
         async move {
@@ -66,23 +66,17 @@ impl FileFormat for ParquetFormat {
 
     fn open_with<'a>(
         &'a self,
-        object: ObjectId,
+        object: &'a ObjectSpec,
         options: FileOpenOptions,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn ScanSource>>> {
+        if !options.all_finest_zones {
+            return self.open(object, io);
+        }
         async move {
-            let session = self.session.clone();
-            if options.all_finest_zones {
-                let file = ParquetFileMetadata::open_with_page_indexes(object, session, io).await?;
-                return Ok(Arc::new(file) as Arc<dyn ScanSource>);
-            }
-            let file = ParquetFileMetadata::open_with_column_page_indexes(
-                object,
-                &options.finest_zones,
-                session,
-                io,
-            )
-            .await?;
+            let file =
+                ParquetFileMetadata::open_with_page_indexes(object, self.session.clone(), io)
+                    .await?;
             Ok(Arc::new(file) as Arc<dyn ScanSource>)
         }
         .boxed()
@@ -93,11 +87,14 @@ impl FileFormat for ParquetFormat {
 ///
 /// Opened with [`Self::open`], only the footer is in memory: zone answers come from row-group
 /// statistics, and each [`ScanSource::plan`] reads the page indexes of the row groups and
-/// columns it keeps, without keeping them here. [`Self::open_with_column_page_indexes`] also
+/// columns it keeps (and of the columns its request asks finest zones of, answering their zones
+/// through [`FilePlan::zones`]), without keeping them here. [`Self::open_with_column_page_indexes`] also
 /// keeps the named columns' page indexes, so their zone answers come from pages; and
 /// [`Self::open_with_page_indexes`] keeps every page index, so planning reads no metadata.
 #[derive(Clone, Debug)]
 pub struct ParquetFileMetadata {
+    /// The file, registered on each plan's scheduler.
+    object: ObjectSpec,
     metadata: Arc<ParquetMetaData>,
     schema_map: ParquetSchemaMap,
     file_len: u64,
@@ -110,6 +107,7 @@ pub struct ParquetFileMetadata {
 
 impl ParquetFileMetadata {
     fn new(
+        object: ObjectSpec,
         metadata: Arc<ParquetMetaData>,
         file_len: u64,
         session: VortexSession,
@@ -124,6 +122,7 @@ impl ParquetFileMetadata {
             .map(|rg| u64::try_from(metadata.row_group(rg).num_rows()).unwrap_or(0))
             .sum();
         Ok(Self {
+            object,
             metadata,
             schema_map,
             file_len,
@@ -174,11 +173,10 @@ impl ScanSource for ParquetFileMetadata {
 
     fn plan<'a>(
         &'a self,
-        object: ObjectId,
         request: &'a FileScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<FilePlan>> {
-        self.plan_file(object, request, io).boxed()
+        self.plan_file(request, io).boxed()
     }
 
     fn has_membership_index(&self, column: FieldId) -> bool {

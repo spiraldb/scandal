@@ -17,7 +17,7 @@ use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
 use scandal::format::{FileFormat, FileScanRequest, ZoneAnswers, ZoneGrain};
-use scandal::io::ObjectId;
+use scandal::io::ObjectSpec;
 use scandal::plan::{AggRequest, FieldId, IoCx, Plan, RowSet};
 use scandal::source::{FilePlan, ScanSource};
 use vortex_array::dtype::DType;
@@ -64,6 +64,8 @@ impl IcebergManifestEntry {
 /// One Iceberg data file: answers from its manifest entry, and plans through its inner format.
 #[derive(Debug)]
 pub struct IcebergDataFile {
+    /// The data file.
+    object: ObjectSpec,
     bounds: ManifestBounds,
     deletes: Option<IcebergDeletes>,
     format: Arc<dyn FileFormat>,
@@ -74,14 +76,17 @@ pub struct IcebergDataFile {
 }
 
 impl IcebergDataFile {
-    /// The data file `entry` describes, stored in `format`, of table type `table_dtype`.
+    /// The data file `object` that `entry` describes, stored in `format`, of table type
+    /// `table_dtype`.
     #[must_use]
     pub fn new(
+        object: ObjectSpec,
         entry: IcebergManifestEntry,
         table_dtype: DType,
         format: Arc<dyn FileFormat>,
     ) -> Self {
         Self {
+            object,
             bounds: ManifestBounds {
                 row_count: entry.row_count,
                 dtype: table_dtype,
@@ -95,15 +100,11 @@ impl IcebergDataFile {
     }
 
     /// The inner file's metadata, opening it through `io` on first use.
-    async fn inner(
-        &self,
-        object: ObjectId,
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<&Arc<dyn ScanSource>> {
+    async fn inner(&self, io: &mut IoCx<'_>) -> VortexResult<&Arc<dyn ScanSource>> {
         if let Some(inner) = self.inner.get() {
             return Ok(inner);
         }
-        let opened = self.format.open(object, io).await?;
+        let opened = self.format.open(&self.object, io).await?;
         if opened.row_count() != self.bounds.row_count {
             vortex_bail!(
                 "Iceberg manifest lists {} rows but the {} data file holds {}",
@@ -120,15 +121,14 @@ impl IcebergDataFile {
     async fn plan_with_deletes(
         &self,
         deletes: &IcebergDeletes,
-        object: ObjectId,
         request: &FileScanRequest,
         io: &mut IoCx<'_>,
     ) -> VortexResult<FilePlan> {
-        let inner = Arc::clone(self.inner(object, io).await?);
+        let inner = Arc::clone(self.inner(io).await?);
         let request = request
             .clone()
             .with_deletes(deletes.source(&self.deletion_vector));
-        inner.plan(object, &request, io).await
+        inner.plan(&request, io).await
     }
 }
 
@@ -162,7 +162,6 @@ impl ScanSource for IcebergDataFile {
 
     fn plan<'a>(
         &'a self,
-        object: ObjectId,
         request: &'a FileScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<FilePlan>> {
@@ -171,18 +170,18 @@ impl ScanSource for IcebergDataFile {
                 let dynamic = request.has_open_dynamic_conjuncts
                     && !self.bounds.prunes(&request.static_conjuncts, io);
                 return Ok(FilePlan {
-                    plan: Arc::new(Plan::Empty {
-                        dtype: self.bounds.dtype.clone(),
-                    }),
                     static_zones_pruned: u64::from(!dynamic),
                     dynamic_zones_pruned: u64::from(dynamic),
+                    ..FilePlan::new(Arc::new(Plan::Empty {
+                        dtype: self.bounds.dtype.clone(),
+                    }))
                 });
             }
             match &self.deletes {
-                Some(deletes) => self.plan_with_deletes(deletes, object, request, io).await,
+                Some(deletes) => self.plan_with_deletes(deletes, request, io).await,
                 None => {
-                    let inner = Arc::clone(self.inner(object, io).await?);
-                    inner.plan(object, request, io).await
+                    let inner = Arc::clone(self.inner(io).await?);
+                    inner.plan(request, io).await
                 }
             }
         }

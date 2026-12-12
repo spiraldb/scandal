@@ -66,6 +66,7 @@ fn open(keys: &[String]) -> VortexResult<ParquetFileMetadata> {
     let mut schema_map = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?;
     let _ = schema_map.refresh_metadata(&metadata);
     Ok(ParquetFileMetadata {
+        object: scandal::io::ObjectSpec::nvme("test.parquet", None),
         metadata,
         schema_map,
         file_len: 0,

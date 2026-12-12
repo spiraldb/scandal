@@ -7,7 +7,7 @@ use std::sync::Arc;
 use datafusion::common::Result as DFResult;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::format::{FileScanRequest, OrderedScanHint, ScanHints};
-use scandal::io::{IoScheduler, ObjectId};
+use scandal::io::IoScheduler;
 use scandal::kernel::{ProbeKey, SortDirection, ZoneKeySpan};
 use scandal::plan::{ColMask, IoCx};
 use scandal::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode};
@@ -27,7 +27,6 @@ impl ScandalSortedProbeExec {
     pub(super) async fn plan_cached_probes<K: ProbeKey + 'static>(
         &self,
         file: &dyn ScanSource,
-        object: ObjectId,
         proj_cols: &ColMask,
         keys: &[K],
         target_morsel_rows: Option<u64>,
@@ -52,17 +51,20 @@ impl ScandalSortedProbeExec {
                 verify_within_zones: false,
                 fine_zones: true,
             }),
+            // The probe skips by the key's finest zones.
+            finest_zones: vec![key],
             ..ScanHints::default()
         });
         let scope = scheduler.scope();
         let mut session = scheduler.session(&scope);
         let mut io = IoCx::new(scheduler, &mut session, Some(&scope));
-        let plan = drive_with_pump(file.plan(object, &request, &mut io), pump)
+        let planned = drive_with_pump(file.plan(&request, &mut io), pump)
             .await
-            .map_err(vortex_to_df_err)?
-            .plan;
+            .map_err(vortex_to_df_err)?;
         let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
-        let spans = ZoneKeySpan::<K>::for_file(file, key, self.sort_order, &mut ctx);
+        let zones = planned.zones.as_deref().unwrap_or(file);
+        let spans = ZoneKeySpan::<K>::for_file(zones, key, self.sort_order, &mut ctx);
+        let plan = planned.plan;
         // An anti-join emits every row, so only a semi-join weighs zones by its keys.
         let candidates: Option<Vec<Range<u64>>> = spans
             .as_ref()

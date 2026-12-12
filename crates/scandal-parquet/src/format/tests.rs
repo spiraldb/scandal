@@ -101,7 +101,8 @@ impl File {
         let scope = self.scheduler.scope();
         let mut session = self.scheduler.session(&scope);
         let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));
-        let (object, session) = (self.object, ParquetSession::new());
+        let object = &self.scheduler.object_spec(self.object).expect("registered");
+        let session = ParquetSession::new();
         let open = async {
             match how {
                 Open::FooterOnly => ParquetFileMetadata::open(object, session, &mut io).await,
@@ -143,11 +144,8 @@ impl File {
         let scope = self.scheduler.scope();
         let mut session = self.scheduler.session(&scope);
         let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));
-        let (file_plan, gets, bytes) = run_sans_io(
-            &self.scheduler,
-            &self.bytes,
-            file.plan(self.object, &request, &mut io),
-        )?;
+        let (file_plan, gets, bytes) =
+            run_sans_io(&self.scheduler, &self.bytes, file.plan(&request, &mut io))?;
         Ok((file_plan.plan.row_count(), gets, bytes))
     }
 
@@ -163,11 +161,8 @@ impl File {
         let scope = self.scheduler.scope();
         let mut session = self.scheduler.session(&scope);
         let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));
-        let (file_plan, gets, _) = run_sans_io(
-            &self.scheduler,
-            &self.bytes,
-            file.plan(self.object, &request, &mut io),
-        )?;
+        let (file_plan, gets, _) =
+            run_sans_io(&self.scheduler, &self.bytes, file.plan(&request, &mut io))?;
         Ok((morsels(&file_plan.plan)?, gets))
     }
 }

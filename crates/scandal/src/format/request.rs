@@ -127,6 +127,14 @@ pub struct ScanHints {
     /// Columns whose dynamic filters (join keys, top-k thresholds) tighten during the scan; the
     /// plan must keep per-zone evidence for them even when the open-time conjuncts need none.
     pub dynamic_zone_cols: Vec<FieldId>,
+    /// Columns the engine will ask [`ScanSource::zone_aggregates`] of at
+    /// [`ZoneGrain::Finest`](super::ZoneGrain::Finest) about the planned rows, wanting the finest
+    /// zones the source keeps (Parquet pages, say) rather than whatever it answers from what it
+    /// holds. A file opened without them reads them while planning and answers through
+    /// [`FilePlan::zones`](crate::source::FilePlan::zones), for every row the plan keeps.
+    ///
+    /// [`ScanSource::zone_aggregates`]: crate::source::ScanSource::zone_aggregates
+    pub finest_zones: Vec<FieldId>,
     /// Extra columns to keep dictionary-encoded, such as a group-by key.
     pub dict_cols: Vec<FieldId>,
     /// The engine reads rows in this order, so zones must come out in it.

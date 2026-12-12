@@ -53,7 +53,7 @@ use scandal::ScanQuery;
 use scandal::budget::S3FifoCache;
 use scandal::compile::Blueprint;
 use scandal::format::{FileScanRequest, ScanHints};
-use scandal::io::{CoalesceConfig, IoLimits, IoRequest, IoScheduler, ObjectId, ReadTarget};
+use scandal::io::{CoalesceConfig, IoLimits, IoRequest, IoScheduler, ReadTarget};
 use scandal::plan::{
     ColMask, EvalCx, Field as VxField, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx,
     LeafNode, Plan, PlanSequence, ReadBuffers, RowSet, SeekGranularity,
@@ -72,7 +72,9 @@ use vortex_error::{VortexResult, vortex_err};
 
 use crate::exec::{ScandalExec, reconcile_batch};
 use crate::expr::extract_dynamic_field_ids;
-use crate::provider::{drive_with_pump, register_storage_objects, vortex_to_df_err};
+use crate::provider::{
+    drive_with_pump, register_storage_objects, registered_spec, vortex_to_df_err,
+};
 
 pub(crate) const ROW_ADDR_FILE_ID_COL: &str = "__scandal_file_id";
 pub(crate) const ROW_ADDR_ROW_IDX_COL: &str = "__scandal_row_idx";
@@ -560,12 +562,13 @@ async fn hydrate_deferred_columns_via_random_probe(
                         let scope = sched.scope();
                         let mut io_sess = sched.session(&scope);
                         let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
-                        drive_with_pump(file.format().open(obj_id, &mut io_cx), &pmp)
+                        let spec = registered_spec(&sched, obj_id)?;
+                        drive_with_pump(file.format().open(&spec, &mut io_cx), &pmp)
                             .await
                             .map_err(vortex_to_df_err)?
                     }
                 };
-                plan_for_row_addresses(metadata.as_ref(), obj_id, &sched, &pmp).await
+                plan_for_row_addresses(metadata.as_ref(), &sched, &pmp).await
             }
         });
     let file_plans = try_join_all(open_futs).await?;
@@ -1307,7 +1310,6 @@ impl LeafNode for EmptyExtendedLeaf {
 /// Plans all of cached `file`, unpruned, for reading rows by address.
 async fn plan_for_row_addresses(
     file: &dyn ScanSource,
-    object: ObjectId,
     scheduler: &Arc<IoScheduler>,
     pump: &Arc<SharedIoPump>,
 ) -> DFResult<Arc<Plan>> {
@@ -1321,7 +1323,7 @@ async fn plan_for_row_addresses(
     let scope = scheduler.scope();
     let mut session = scheduler.session(&scope);
     let mut io = IoCx::new(scheduler, &mut session, Some(&scope));
-    Ok(drive_with_pump(file.plan(object, &request, &mut io), pump)
+    Ok(drive_with_pump(file.plan(&request, &mut io), pump)
         .await
         .map_err(vortex_to_df_err)?
         .plan)

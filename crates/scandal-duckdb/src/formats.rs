@@ -28,6 +28,7 @@ use vortex::layout::segments::SegmentSource;
 
 use crate::RUNTIME;
 use crate::SESSION;
+use crate::table_scan::file_spec;
 
 /// A file format this workspace implements, by name.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -157,14 +158,16 @@ pub(crate) const TABLE_SCAN_FUNCTIONS: [(&str, FormatRef); 4] = [
     ("scandal_duckdb", &DUCKDB),
 ];
 
-/// The metadata of a Vortex file `read_vortex` already opened through DuckDB's multi-file
-/// reader, from that reader's `footer` and `segments`, so the V3 scan plans it without reading
-/// the footer again.
+/// The metadata of the Vortex file at `path`, which `read_vortex` already opened through DuckDB's
+/// multi-file reader, from that reader's `footer` and `segments`, so the V3 scan plans it without
+/// reading the footer again.
 pub(crate) fn vortex_file_metadata(
+    path: &str,
     footer: &Footer,
     segments: &dyn SegmentSource,
 ) -> VortexResult<Arc<dyn ScanSource>> {
     let metadata = RUNTIME.block_on(VortexFileMetadata::from_reader(
+        file_spec(path),
         footer.clone(),
         segments,
         SESSION.clone(),

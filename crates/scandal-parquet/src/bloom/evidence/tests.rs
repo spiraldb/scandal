@@ -68,19 +68,20 @@ impl BloomFile {
         let bytes = Bytes::from(out);
 
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let object = scheduler.register(ObjectSpec::new(
+        let spec = ObjectSpec::new(
             ObjectIdentity::unique("pq-bloom-evidence"),
             16,
             None,
             Some(u64::try_from(bytes.len()).unwrap_or(0)),
-        ));
+        );
+        let object = scheduler.register(spec.clone());
         let scope = scheduler.scope();
         let mut session = scheduler.session(&scope);
         let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
         let (file, _, _) = run_sans_io(
             &scheduler,
             &bytes,
-            ParquetFileMetadata::open(object, ParquetSession::new(), &mut io),
+            ParquetFileMetadata::open(&spec, ParquetSession::new(), &mut io),
         )?;
         assert_eq!(file.metadata().num_row_groups(), GROUPS);
         Ok(Self {
@@ -111,7 +112,7 @@ impl BloomFile {
         let (file_plan, _, _) = run_sans_io(
             &self.scheduler,
             &self.bytes,
-            self.file.plan(self.object, &request, &mut io),
+            self.file.plan(&request, &mut io),
         )?;
         Ok(file_plan.plan)
     }
@@ -260,7 +261,7 @@ fn attach_leaves_a_plan_that_no_longer_covers_the_file_untouched() -> VortexResu
     let pruned = run_sans_io(
         &file.scheduler,
         &file.bytes,
-        file.file.plan(file.object, &request, &mut io),
+        file.file.plan(&request, &mut io),
     )?
     .0
     .plan;

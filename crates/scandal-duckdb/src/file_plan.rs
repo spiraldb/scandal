@@ -9,7 +9,6 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use scandal::source::ScanSource;
 use scandal::format::FileScanRequest;
-use scandal::io::ObjectId;
 use scandal::plan::AggRequest;
 use scandal::plan::IoCx;
 use scandal::plan::LazyNode;
@@ -27,22 +26,13 @@ use vortex::scalar::Scalar;
 #[derive(Debug)]
 pub(crate) struct OpenedFile {
     metadata: Arc<dyn ScanSource>,
-    object: ObjectId,
     request: Arc<FileScanRequest>,
 }
 
 impl OpenedFile {
-    /// `metadata`'s file, registered as `object` on the query's scheduler, scanned for `request`.
-    pub(crate) const fn new(
-        metadata: Arc<dyn ScanSource>,
-        object: ObjectId,
-        request: Arc<FileScanRequest>,
-    ) -> Self {
-        Self {
-            metadata,
-            object,
-            request,
-        }
+    /// `metadata`'s file, scanned for `request`.
+    pub(crate) const fn new(metadata: Arc<dyn ScanSource>, request: Arc<FileScanRequest>) -> Self {
+        Self { metadata, request }
     }
 
     /// Whether the scan answers the request from the file's metadata alone: an aggregate over
@@ -67,9 +57,9 @@ impl OpenedFile {
         let planned = match query {
             Some(query) => {
                 let request = (*self.request).clone().with_scan_query(query);
-                self.metadata.plan(self.object, &request, io).await?
+                self.metadata.plan(&request, io).await?
             }
-            None => self.metadata.plan(self.object, &self.request, io).await?,
+            None => self.metadata.plan(&self.request, io).await?,
         };
         Ok(planned.plan)
     }
