@@ -97,7 +97,7 @@ impl Worker {
             self.scheduling.rtt_ns = spec.latency_profile().rtt_ns;
         }
 
-        let priority = if self.is_pioneer(state.lease.row_range.start) {
+        let priority = if self.is_pioneer(state.lease.row_range().start) {
             Priority::Pioneer
         } else {
             Priority::Demand

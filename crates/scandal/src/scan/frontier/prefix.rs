@@ -1,4 +1,4 @@
-//! Ordered LIMIT admission. Index only the next child of each open run, never its tail.
+//! Ordered admission. Index only the next child of each open run, never its tail.
 //! A worker removes that head under the frontier lock, then discovers and publishes its
 //! successor outside the lock before doing any I/O. A format callback cannot stall peers.
 
@@ -10,7 +10,7 @@ use super::{DiscoveryHold, Frontier, FrontierState, LazyScoutPermit, PartitionRu
 
 #[derive(Debug)]
 pub(crate) enum PrefixWork {
-    Ready(Box<Visit>),
+    Ready(Box<Visit>, bool),
     Run(Arc<PartitionRun>, usize),
 }
 
@@ -61,14 +61,15 @@ impl PrefixQueue {
 }
 
 impl FrontierState {
-    /// Only ordered scans with a row limit call this. Other scans keep the DFS queue
+    /// Only ordered scans call this. Other scans keep the DFS queue
     /// and bisect-on-steal policy, without paying for a heap or ordered comparisons.
     fn index_new_work(&mut self) {
         for visit in self.queue.drain(..) {
             let item = visit.work;
             let start = item.context.placement.delivery().start;
             self.prefix.unclaimed += 1;
-            self.prefix.push(start, PrefixWork::Ready(Box::new(item)));
+            self.prefix
+                .push(start, PrefixWork::Ready(Box::new(item), visit.needs_grant));
         }
         for run in self.runs.drain(..) {
             let (first, end) = run.cursor.snapshot();
@@ -91,6 +92,9 @@ impl Frontier {
         expected: u64,
         allows: impl FnOnce(u64) -> bool,
     ) -> Option<(PrefixWork, Option<LazyScoutPermit>, DiscoveryHold)> {
+        // Keep the pioneer charged through reservation, including the
+        // unsuccessful path. Drop the pin only after releasing the mutex.
+        let pioneer;
         let (work, permit, hold) = {
             let mut state = self.state.lock();
             state.index_new_work();
@@ -99,24 +103,25 @@ impl Frontier {
             }
             let next = state.prefix.heads.peek()?;
             let needs = match &next.work {
-                PrefixWork::Ready(item) => item.needs_grant(),
+                PrefixWork::Ready(_, needs) => *needs,
                 PrefixWork::Run(run, index) => run.needs_grant(*index),
             };
             // Reserve space for undiscovered work at the ordered head.
             // Once that file is active, all remaining slots can overlap it.
-            let pioneer_active = state
+            pioneer = state
                 .prefix
                 .pioneer
                 .as_ref()
-                .is_some_and(|(start, grant)| *start == expected && grant.strong_count() != 0);
-            let mut permit = self.reserve(needs, next.start > expected && !pioneer_active)?;
+                .filter(|(start, _)| *start == expected)
+                .and_then(|(_, grant)| grant.upgrade());
+            let mut permit = self.reserve(needs, next.start > expected && pioneer.is_none())?;
             if next.start == expected
                 && let Some(grant) = &permit
             {
                 state.prefix.pioneer = Some((expected, Arc::downgrade(grant)));
             }
             let mut head = state.prefix.heads.pop()?;
-            if let PrefixWork::Ready(item) = &mut head.work
+            if let PrefixWork::Ready(item, _) = &mut head.work
                 && let Some(grant) = permit.take()
             {
                 item.context.grant = Some(grant);
@@ -129,21 +134,25 @@ impl Frontier {
             // to advance the same cursor outside this path.
             let claimed = run.cursor.claim_at(*index);
             debug_assert_eq!(claimed, Some(*index));
-            if run.cursor.remaining() > 0 {
-                let next = *index + 1;
-                if let Some(range) = run.row_range(next) {
-                    let mut state = self.state.lock();
-                    if !state.closed {
-                        state
-                            .prefix
-                            .push(range.start, PrefixWork::Run(Arc::clone(run), next));
-                        drop(state);
-                        let _ = self.waiters.notify_one();
-                    }
-                }
-            }
         }
         Some((work, permit, hold))
+    }
+
+    /// Derive the next head from the validated current end and any proven
+    /// sparse gap. No speculative lookup can strand an unclaimed suffix.
+    pub(crate) fn advance_prefix(&self, run: &Arc<PartitionRun>, start: u64) {
+        let (next, end) = run.cursor.snapshot();
+        if next == end {
+            return;
+        }
+        let mut state = self.state.lock();
+        if !state.closed {
+            state
+                .prefix
+                .push(start, PrefixWork::Run(Arc::clone(run), next));
+            drop(state);
+            let _ = self.waiters.notify_one();
+        }
     }
 }
 
@@ -299,6 +308,7 @@ mod tests {
                 panic!("missing ordered child {index}")
             };
             assert_eq!(ordinal, index);
+            frontier.advance_prefix(&run, run.child(index).unwrap().placement.delivery().end);
             assert_eq!(run.cursor.snapshot(), (index + 1, end));
         }
         assert!(frontier.is_exhausted());

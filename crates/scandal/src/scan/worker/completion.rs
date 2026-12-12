@@ -53,12 +53,24 @@ impl Worker {
                     tasks,
                 }
             }
-            PendingEvidence::Index { region, mut task } => {
+            PendingEvidence::Index {
+                mut visit,
+                index,
+                hold,
+                mut task,
+            } => {
                 if let Poll::Ready(result) = task.poll(&mut cx) {
-                    self.resolve_index(region, Some(result?))?;
+                    if self.resolve_index(&mut visit, &index, Some(result?))? {
+                        self.shared.frontier.publish(visit, None);
+                    }
                     return Ok(true);
                 }
-                PendingEvidence::Index { region, task }
+                PendingEvidence::Index {
+                    visit,
+                    index,
+                    hold,
+                    task,
+                }
             }
         };
         self.slots

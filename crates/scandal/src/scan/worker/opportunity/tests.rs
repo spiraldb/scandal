@@ -6,7 +6,7 @@ use crate::io::{
     ReadResult, ReadTarget,
 };
 use crate::plan::{FieldTable, col, gt, lit};
-use crate::scan::{OrderMode, Scan};
+use crate::scan::{Lease, OrderMode, Scan};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{Nullability, PType};
 use vortex_buffer::ByteBuffer;
@@ -116,7 +116,8 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     let lease = |reads, exact| Lease::new(0..20, live.clone(), Arc::new(plan(reads, exact)));
     let price = |read, exact, expr: &BoundExpression| {
         worker.opportunity(
-            &lease([read; 2], exact),
+            &plan([read; 2], exact),
+            &RegionContext::default(),
             &live,
             FilterInput::Root(expr, &ColMask::all()),
         )
@@ -131,7 +132,12 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
 
     let mut nested = lease([read; 2], true);
     nested.lease_evidence.speculative = Some(Arc::new(scheduler.scope()));
-    let occupied = worker.opportunity(&nested, &live, FilterInput::Root(&filter, &ColMask::all()));
+    let occupied = worker.opportunity(
+        &nested.plan,
+        &nested.lease_evidence,
+        &live,
+        FilterInput::Root(&filter, &ColMask::all()),
+    );
     assert_eq!(occupied.cold_bytes, 1024);
     assert!(occupied.overlap.is_none());
 
@@ -141,7 +147,8 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     wide.target.read = ByteRead::range(1536, 2048);
     for pair in [[wide, read], [read, wide]] {
         let mut offer = worker.opportunity(
-            &lease(pair, true),
+            &plan(pair, true),
+            &RegionContext::default(),
             &live,
             FilterInput::Root(&filter, &ColMask::all()),
         );

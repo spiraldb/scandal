@@ -10,13 +10,6 @@ use std::sync::Arc;
 use vortex_error::VortexResult;
 
 impl Worker {
-    pub(super) fn uses_ordered_prefix(&self) -> bool {
-        self.shared.output.order_buffer().is_some()
-            && (self.shared.output.segments().is_some()
-                || self.shared.output.has_row_limit()
-                || self.shared.frontier.lazy_scout_limit() != usize::MAX)
-    }
-
     pub(super) fn admit_prefix(&mut self, purpose: Purpose) -> VortexResult<bool> {
         let Some(buffer) = self.shared.output.order_buffer() else {
             return Ok(false);
@@ -34,7 +27,7 @@ impl Worker {
             PrefixWork::Run(run, index) => {
                 self.start_claimed_child(&run, Some(index), purpose, permit, hold)
             }
-            PrefixWork::Ready(item) => {
+            PrefixWork::Ready(item, _) => {
                 self.advance_visit(*item, hold, purpose.lookahead())?;
                 Ok(true)
             }
@@ -47,11 +40,7 @@ impl Worker {
         admitted: usize,
         purpose: Purpose,
     ) -> VortexResult<bool> {
-        let Some((permit, hold)) =
-            self.shared
-                .frontier
-                .begin_child(run, admitted, self.planner.ordered_reduction)
-        else {
+        let Some((permit, hold)) = self.shared.frontier.begin_child(run, admitted) else {
             return Ok(false);
         };
         self.start_claimed_child(run, run.cursor.claim_at(admitted), purpose, permit, hold)
@@ -119,7 +108,7 @@ impl Worker {
 
     fn start_claimed_child(
         &mut self,
-        run: &PartitionRun,
+        run: &Arc<PartitionRun>,
         claimed: Option<usize>,
         purpose: Purpose,
         permit: Option<LazyScoutPermit>,
@@ -135,10 +124,16 @@ impl Worker {
         context.placement = child.placement;
         let mut satisfaction = run.satisfaction.clone();
         let mut selection = child.selection(&mut context, &mut satisfaction)?;
-        if self.shared.output.order_buffer().is_some()
-            && let Some(gap) = run.gap_after(i)
-        {
-            self.shared.output.mark_pruned(gap);
+        if self.shared.output.order_buffer().is_some() {
+            let mut next = child.placement.delivery().end;
+            if let Some(gap) = run.gap_after(i) {
+                debug_assert_eq!(gap.start, next);
+                next = gap.end;
+                self.shared.output.mark_pruned(gap);
+            }
+            if self.shared.frontier.uses_prefix() {
+                self.shared.frontier.advance_prefix(run, next);
+            }
         }
         if !self.recheck_region(&mut context, &mut selection)? {
             self.shared.output.mark_pruned(child.placement.delivery());
@@ -165,6 +160,7 @@ impl Worker {
                 context,
                 satisfaction,
                 selection,
+                cache: None,
             },
             hold,
             purpose.lookahead(),

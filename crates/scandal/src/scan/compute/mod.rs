@@ -172,7 +172,7 @@ impl ComputeWork {
         bufs: ReadBuffers,
         kind: ComputeKind,
     ) -> Self {
-        let row_start = state.lease.row_range.start;
+        let row_start = state.lease.row_range().start;
         Self {
             unlocks_io,
             row_start,

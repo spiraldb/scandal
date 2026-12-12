@@ -73,7 +73,7 @@ impl Worker {
         let mut pipeline = self.pipeline();
         let mut turn = self.scheduling.begin(pipeline);
         let demand = self.planner.region_demand(
-            self.uses_ordered_prefix(),
+            self.shared.frontier.uses_prefix(),
             self.shared.output.has_row_limit(),
             self.priority_order.as_ref(),
         );

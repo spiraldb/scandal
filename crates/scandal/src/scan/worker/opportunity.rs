@@ -51,7 +51,8 @@ impl Worker {
 
     pub(super) fn opportunity(
         &self,
-        lease: &Lease,
+        plan: &Plan,
+        context: &RegionContext,
         live: &RowSet,
         input: FilterInput<'_>,
     ) -> Opportunity {
@@ -68,9 +69,9 @@ impl Worker {
             return offer;
         }
         let mut requests = Vec::new();
-        let mut can_overlap = lease.lease_evidence.speculative.is_none();
+        let mut can_overlap = context.speculative.is_none();
         let (mut data, columns) = match input {
-            FilterInput::Root(_, columns) => (lease.plan.as_ref(), columns),
+            FilterInput::Root(_, columns) => (plan, columns),
             FilterInput::Field { data, can_race } => {
                 can_overlap &= can_race;
                 (data, &ColMask::all())
@@ -204,7 +205,7 @@ impl Worker {
                 .len()
                 .saturating_mul(Self::leaf_row_elem_bytes(data, columns));
             if matches!(input, FilterInput::Field { .. })
-                && let Plan::Struct { fields, .. } = lease.plan.as_ref()
+                && let Plan::Struct { fields, .. } = plan
                 && let Some(ids) = fields.object_ids()
                 && let [id] = ids.as_slice()
             {

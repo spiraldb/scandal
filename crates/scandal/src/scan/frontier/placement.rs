@@ -82,10 +82,32 @@ impl Placement {
         })
     }
 
+    /// Query-independent discovery cannot retire rows. A descriptor can
+    /// inherit a stronger extent from the directory's validated seams.
+    pub(crate) fn check_discovery(self, descriptor: &Plan, opened: &Plan) -> VortexResult<()> {
+        let expected = self
+            .count()
+            .or_else(|| descriptor.row_domain().exact_count());
+        if let Some(expected) = expected
+            && let Some(actual) = opened.row_domain().exact_count()
+            && actual != expected
+        {
+            vortex_bail!("discovery changed physical extent from {expected} to {actual}");
+        }
+        Ok(())
+    }
+
     /// A pruned child retires its original span. A compacting expansion
     /// without positional demand may instead start a new local domain.
     pub(crate) fn resolve(&mut self, plan: &Plan, required: bool) -> VortexResult<()> {
         let count = plan.row_domain().exact_count();
+        if count.is_none()
+            && self.count().is_some()
+            && matches!(plan,Plan::Lazy(node) if node.discovery().is_some())
+        {
+            // The exact directory span remains in force until metadata arrives.
+            return Ok(());
+        }
         if count == Some(0) {
             return Ok(());
         }

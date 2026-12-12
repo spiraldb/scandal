@@ -59,7 +59,7 @@ impl Worker {
             let batch =
                 LeaseState::combine_unnest_pages(chunks, self.shared.output.is_reverse_rows())?;
             let span_guard = state.span_guard.take();
-            return self.stage_folded_batch(state.lease.row_range, span_guard, batch);
+            return self.stage_folded_batch(state.lease.row_range(), span_guard, batch);
         }
         self.prune_lease(state);
         Ok(())

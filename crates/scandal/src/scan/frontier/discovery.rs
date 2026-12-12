@@ -266,7 +266,7 @@ mod tests {
     #[test]
     fn nested_reduction_orders_sparse_visits_by_source_then_slice() {
         let sequence = RowSequence::OnDemand(Arc::new(SparseDirectory));
-        let run = || PartitionRun::from_sequence(0, &sequence, false, SeekGranularity::Row);
+        let run = |context| PartitionRun::for_region(&sequence, context);
         let last = 1_usize << 32;
         let (reverse, _) = PartitionRun::from_sequence(0, &sequence, true, SeekGranularity::Row)
             .with_selection(RowSet::from_indices(vec![0, last as u64]), false)
@@ -275,19 +275,17 @@ mod tests {
             position: crate::scan::frontier::SourcePosition::root(),
             ..Default::default()
         };
-        let reverse = reverse.with_retained_evidence(context.clone());
+        let mut reverse = reverse;
+        reverse.retained_evidence.position = context.position.clone();
         let later = reverse.child_context(reverse.physical_index(0), None);
         let earlier = reverse.child_context(reverse.physical_index(1), None);
         assert!(earlier.partitioned);
         assert_eq!(
             later.position,
-            run()
-                .with_retained_evidence(context)
-                .child_context(last, None)
-                .position
+            run(context).child_context(last, None).position
         );
-        let first_file = run().with_retained_evidence(earlier);
-        let second_file = run().with_retained_evidence(later);
+        let first_file = run(earlier);
+        let second_file = run(later);
         let a = first_file.child_context(last, None).position;
         let b = second_file.child_context(0, None).position;
         assert!(a.at_row(0) < a.at_row(u64::MAX));

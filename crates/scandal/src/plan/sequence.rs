@@ -217,6 +217,19 @@ impl RowSequence {
         }
     }
 
+    /// A format can accelerate lookup, but a single false hit would
+    /// silently remove selected rows before a worker can claim them.
+    pub(crate) fn locate(&self, row: u64) -> VortexResult<(usize, RowSpan)> {
+        let index = self
+            .child_index_at_row(row)
+            .ok_or_else(|| vortex_err!("no partition covers physical row {row}"))?;
+        let span = self.partition_span(index)?;
+        if !span.rows().contains(&row) {
+            vortex_bail!("invalid partition lookup for physical row {row}");
+        }
+        Ok((index, span))
+    }
+
     /// Iterate only partitions touched by a selection, in physical order.
     /// Advance directly for contiguous work. Seek across sparse gaps without
     /// visiting descriptors between the hits. No child is opened here.
@@ -249,11 +262,8 @@ impl RowSequence {
         {
             (adjacent, span)
         } else {
-            let index = self
-                .child_index_at_row(row)
-                .ok_or_else(|| vortex_err!("no partition covers physical row {row}"))?;
-            let span = self.partition_span(index)?;
-            if index < adjacent || !span.rows().contains(&row) {
+            let (index, span) = self.locate(row)?;
+            if index < adjacent {
                 vortex_bail!("invalid partition lookup for physical row {row}");
             }
             (index, span)

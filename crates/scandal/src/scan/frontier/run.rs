@@ -12,9 +12,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use super::visits::{Visits, ZoneHints};
 use super::{Lease, Placement, RegionContext, SatisfactionVec, admission};
 use crate::kernel::Cursor;
-use crate::plan::{
-    LazyNode, Plan, RowDomain, RowSequence, RowSet, RowSpan, ScanQuery, SeekGranularity,
-};
+use crate::plan::{LazyNode, Plan, RowSequence, RowSet, RowSpan, ScanQuery, SeekGranularity};
 use crate::scan::PriorityOrder;
 use crate::scan::planner::regions::RegionStep;
 
@@ -31,6 +29,7 @@ struct Selection {
 struct Group {
     visit_end: usize,
     physical_end: usize,
+    gap: Option<RowSpan>,
 }
 
 #[derive(Clone, Debug)]
@@ -88,21 +87,6 @@ pub struct PartitionRun {
 }
 
 impl PartitionRun {
-    pub(crate) fn for_plan(
-        start: u64,
-        plan: &Plan,
-        reverse: bool,
-        priority: Option<&PriorityOrder>,
-    ) -> Option<Self> {
-        let Plan::RowSequence(sequence) = plan else {
-            return None;
-        };
-        (sequence.region_count() > 0).then(|| {
-            Self::from_sequence(start, sequence, reverse, SeekGranularity::Row)
-                .prioritized(priority)
-        })
-    }
-
     /// Bind traversal order without copying children or rebuilding their offsets.
     #[must_use]
     pub fn from_sequence(
@@ -111,21 +95,27 @@ impl PartitionRun {
         reverse: bool,
         seek_granularity: SeekGranularity,
     ) -> Self {
+        let context = RegionContext {
+            placement: Placement::root(base_offset, sequence.domain(), reverse),
+            ..Default::default()
+        };
         Self::new(
-            base_offset,
             Visits::Children(sequence.clone()),
-            reverse,
+            context,
             seek_granularity,
         )
     }
 
-    fn new(
-        base_offset: u64,
-        source: Visits,
-        reverse: bool,
-        seek_granularity: SeekGranularity,
-    ) -> Self {
-        let (count, domain, is_lazy_parent) = match &source {
+    pub(crate) fn for_region(sequence: &RowSequence, context: RegionContext) -> Self {
+        Self::new(
+            Visits::Children(sequence.clone()),
+            context,
+            SeekGranularity::Row,
+        )
+    }
+
+    fn new(source: Visits, context: RegionContext, seek_granularity: SeekGranularity) -> Self {
+        let (count, is_lazy_parent) = match &source {
             Visits::Children(seq) => {
                 // Only children which can themselves require a grant need discovery
                 // lanes. Descendant files are admitted when their own run is exposed.
@@ -133,11 +123,9 @@ impl PartitionRun {
                     RowSequence::Stored(children) => children.unopened_files() != 0,
                     RowSequence::OnDemand(source) => source.may_open_files(),
                 };
-                (seq.region_count(), seq.domain(), directly)
+                (seq.region_count(), directly)
             }
-            Visits::Spans { owner, bounds } => {
-                (bounds.len(), RowDomain::Exact(owner.row_count()), false)
-            }
+            Visits::Spans { bounds, .. } => (bounds.len(), false),
         };
         Self {
             cursor: Cursor::new(0, count, seek_granularity),
@@ -150,10 +138,7 @@ impl PartitionRun {
             visits: VisitMap::Direct,
             window: None,
             selection: None,
-            retained_evidence: RegionContext {
-                placement: Placement::root(base_offset, domain, reverse),
-                ..Default::default()
-            },
+            retained_evidence: context,
             grant: None,
         }
     }
@@ -174,29 +159,20 @@ impl PartitionRun {
                 owner: lease.plan.clone(),
                 bounds: hints.bounds.clone(),
             };
-            let (run, _) = Self::new(0, source, false, SeekGranularity::Row)
-                .at(lease.lease_evidence.placement)
+            let (run, _) = Self::new(source, lease.lease_evidence.clone(), SeekGranularity::Row)
                 .with_selection(lease.live_rows.clone(), lease.has_opaque_deletes)?;
             let run = run.rank_window(Some(order), Some(hints), WindowStage::Initial);
             if run.ranked() {
-                return Ok(Some(run));
+                return Ok(Some(run.share_grant()));
             }
         }
         Ok(None)
     }
 
-    pub(crate) fn bind_region(
-        self,
-        mut context: RegionContext,
-        priority: Option<&PriorityOrder>,
-    ) -> Self {
-        let hints = context.hints.take();
+    pub(crate) fn bind_region(mut self, priority: Option<&PriorityOrder>) -> Self {
+        let hints = self.retained_evidence.hints.take();
         self.rank_window(priority, hints, WindowStage::Initial)
-            .with_retained_evidence(context)
-    }
-
-    pub(crate) fn prioritized(self, priority: Option<&PriorityOrder>) -> Self {
-        self.rank_window(priority, None, WindowStage::Initial)
+            .share_grant()
     }
 
     fn rank_window(
@@ -313,11 +289,6 @@ impl PartitionRun {
         self.retained_evidence.placement
     }
 
-    pub(crate) fn at(mut self, placement: Placement) -> Self {
-        self.retained_evidence.placement = placement;
-        self
-    }
-
     /// Resolve endpoints only. Keep the most recent group inline so a
     /// contiguous mask does not allocate a map, even with many partitions.
     fn selected_groups(
@@ -332,31 +303,32 @@ impl PartitionRun {
         let mut current = Group {
             visit_end: 1,
             physical_end: physical.start + 1,
+            gap: None,
         };
         let mut row_end = self.source.partition_span(physical.start)?.rows().end;
-        let locate = |row| {
-            self.source
-                .child_index_at_row(row)
-                .ok_or_else(|| vortex_err!("no sequence child covers row {row}"))
-        };
         rows.try_visit_candidate_spans(|span| -> VortexResult<()> {
             if span.end <= row_end {
                 return Ok(());
             }
-            let last = locate(span.end - 1)?;
-            let next = self.source.partition_span(last)?.rows();
-            let first = if span.start <= row_end {
-                current.physical_end
+            let (last, last_span) = self.source.locate(span.end - 1)?;
+            let next = last_span.rows();
+            let (first, start) = if span.start <= row_end {
+                (current.physical_end, row_end)
             } else if next.contains(&span.start) {
-                last
+                (last, next.start)
             } else {
-                locate(span.start)?
+                let (index, span) = self.source.locate(span.start)?;
+                (index, span.rows().start)
             };
-            if first < current.physical_end || first > last || !next.contains(&(span.end - 1)) {
+            if first < current.physical_end || first > last || start < row_end {
                 vortex_bail!("inconsistent partition lookup for {span:?}");
             }
             if first > current.physical_end {
-                groups.push(current);
+                let gap = self.placement().child(Some(RowSpan::new(row_end..start)))?;
+                groups.push(Group {
+                    gap: Some(RowSpan::new(gap.delivery())),
+                    ..current
+                });
             }
             current.visit_end += last + 1 - first;
             current.physical_end = last + 1;
@@ -387,23 +359,20 @@ impl PartitionRun {
         if bounds.end > total {
             vortex_bail!("selection exceeds sequence extent");
         }
-        let locate = |row| {
-            self.source
-                .child_index_at_row(row)
-                .ok_or_else(|| vortex_err!("no sequence child covers row {row}"))
-        };
         let mut covered = 0..total;
         let mut physical = 0..self.visit_count;
         if bounds != covered || live_rows.needs_candidate_spans() {
-            let first = locate(bounds.start)?;
-            let last = if bounds.end - bounds.start == 1 {
-                first
+            let (first, head) = self.source.locate(bounds.start)?;
+            let (last, tail) = if head.rows().contains(&(bounds.end - 1)) {
+                (first, head)
             } else {
-                locate(bounds.end - 1)?
+                self.source.locate(bounds.end - 1)?
             };
+            if first > last {
+                vortex_bail!("invalid selection boundaries");
+            }
             physical = first..last + 1;
-            covered = self.source.partition_span(first)?.rows().start
-                ..self.source.partition_span(last)?.rows().end;
+            covered = head.rows().start..tail.rows().end;
         }
         let covered = self
             .placement()
@@ -445,12 +414,13 @@ impl PartitionRun {
         } else {
             ordinal + 1
         };
-        groups
+        let i = groups
             .binary_search_by_key(&boundary, |g| g.visit_end)
             .ok()?;
-        let next = self.row_range(ordinal + 1)?;
-        let end = self.row_range(ordinal)?.end;
-        (end < next.start).then_some(end..next.start)
+        groups[i]
+            .gap
+            .map(RowSpan::rows)
+            .filter(|rows| !rows.is_empty())
     }
 
     /// Resolve the ordinal and validate physical seams before inspecting

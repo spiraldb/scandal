@@ -81,7 +81,7 @@ pub(crate) fn execute_decode_lease(
             .lease
             .lease_evidence
             .position
-            .at_row(state.lease.row_range.start);
+            .at_row(state.lease.row_range().start);
         let mut rows = live_rows_orig;
         let inputs = state.aggregate_inputs.take();
         if !residual && let Some(inputs) = inputs {
@@ -249,7 +249,7 @@ pub(crate) fn execute_decode_lease(
                 let applied = apply_bound_rebound(decoded, &proj_expr)?;
                 execute_projected_array(applied, exec_ctx)?
             };
-            if runtime.bindings.crosses_segment(&state.lease.row_range) {
+            if runtime.bindings.crosses_segment(&state.lease.row_range()) {
                 return Ok(DecodedOutput::AcrossSegments(arr, Box::new(live_rows)));
             }
             Ok(DecodedOutput::Project(arr))

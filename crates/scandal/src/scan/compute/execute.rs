@@ -85,7 +85,7 @@ impl ComputeWork {
                         .is_some_and(|b| b.value() != Some(true))
                     {
                         runtime.record_conjunct_ewma(c_idx, 100, 0);
-                        let row_range = state.lease.row_range.clone();
+                        let row_range = state.lease.row_range();
                         let span_guard = state.span_guard.take();
                         drop(bufs);
                         drop(state);
@@ -178,7 +178,7 @@ impl ComputeWork {
                             kv_filter_bitmap,
                         }
                     } else {
-                        let row_range = state.lease.row_range.clone();
+                        let row_range = state.lease.row_range();
                         let span_guard = state.span_guard.take();
                         let result_cache = state.pending_result_cache.take();
                         drop(bufs);
@@ -191,7 +191,7 @@ impl ComputeWork {
                         }
                     }
                 } else {
-                    let row_range = state.lease.row_range.clone();
+                    let row_range = state.lease.row_range();
                     let span_guard = state.span_guard.take();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
@@ -349,7 +349,7 @@ impl ComputeWork {
                                 });
                             }
                         }
-                        let row_range = state.lease.row_range.clone();
+                        let row_range = state.lease.row_range();
                         let span_guard = state.span_guard.take();
                         let result_cache = state.pending_result_cache.take();
                         drop(bufs);
@@ -467,7 +467,7 @@ impl ComputeWork {
                             kv_filter_bitmap,
                         }
                     } else {
-                        let row_range = state.lease.row_range.clone();
+                        let row_range = state.lease.row_range();
                         let span_guard = state.span_guard.take();
                         let result_cache = state.pending_result_cache.take();
                         drop(bufs);
@@ -480,7 +480,7 @@ impl ComputeWork {
                         }
                     }
                 } else {
-                    let row_range = state.lease.row_range.clone();
+                    let row_range = state.lease.row_range();
                     let span_guard = state.span_guard.take();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
@@ -584,7 +584,7 @@ impl ComputeWork {
                     .into_array();
                     DecodedOutput::Project(st)
                 };
-                let row_range = state.lease.row_range.clone();
+                let row_range = state.lease.row_range();
                 let span_guard = state.span_guard.take();
                 let result_cache = state.pending_result_cache.take();
                 drop(bufs);
@@ -598,7 +598,7 @@ impl ComputeWork {
             }
             ComputeKind::DecodeLease => {
                 let decoded = execute_decode_lease(&mut state, &runtime, &bufs, exec_ctx)?;
-                let row_range = state.lease.row_range.clone();
+                let row_range = state.lease.row_range();
                 let span_guard = state.span_guard.take();
                 let result_cache = state.pending_result_cache.take();
                 // Drop `bufs` and per-lease caches immediately so `SegmentBudget` permits return
@@ -619,7 +619,7 @@ impl ComputeWork {
                 let offsets_plan =
                     resolve_unnest_offsets(&mut state, &runtime, &target, &spec, &bufs, exec_ctx)?;
                 if offsets_plan.raw_elem_rows.is_empty() && !offsets_plan.has_any_synth_null {
-                    let row_range = state.lease.row_range.clone();
+                    let row_range = state.lease.row_range();
                     let span_guard = state.span_guard.take();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
@@ -707,7 +707,7 @@ impl ComputeWork {
                         DecodedOutput::Empty,
                         runtime.bindings.reverse_row_count.is_some(),
                     )?;
-                    let row_range = state.lease.row_range.clone();
+                    let row_range = state.lease.row_range();
                     let span_guard = state.span_guard.take();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
@@ -771,7 +771,7 @@ impl ComputeWork {
                     state.pending_result_cache = None;
                     let next_uncompleted_parent = next_offsets.next_parent_offset(
                         runtime.bindings.reverse_row_count.is_some(),
-                        state.lease.row_range.end - state.lease.row_range.start,
+                        state.lease.row_range().end - state.lease.row_range().start,
                     );
                     state.finish_unnest_page();
                     drop(bufs);
@@ -788,7 +788,7 @@ impl ComputeWork {
                         decoded,
                         runtime.bindings.reverse_row_count.is_some(),
                     )?;
-                    let row_range = state.lease.row_range.clone();
+                    let row_range = state.lease.row_range();
                     let span_guard = state.span_guard.take();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
@@ -1531,7 +1531,7 @@ fn try_chain_decode_lease(
     }
     state.lease.live_rows = active_rows.clone();
     let decoded = execute_decode_lease(state, runtime, bufs, exec_ctx)?;
-    let row_range = state.lease.row_range.clone();
+    let row_range = state.lease.row_range();
     let span_guard = state.span_guard.take();
     let result_cache = state.pending_result_cache.take();
     Ok(Some(ComputeOutcome::Decoded {

@@ -10,7 +10,7 @@ impl Worker {
         if let Some(guard) = state.span_guard {
             drop(guard);
         } else {
-            self.shared.output.mark_pruned(state.lease.row_range);
+            self.shared.output.mark_pruned(state.lease.row_range());
         }
     }
 
@@ -30,22 +30,19 @@ impl Worker {
             &mut lease.live_rows,
             &mut lease.lease_evidence,
         )? {
-            self.shared.output.mark_pruned(lease.row_range);
+            self.shared.output.mark_pruned(lease.row_range());
             return Ok(());
         }
         if let Some(order) = self.visit_order()
             && let Some(run) = PartitionRun::ranked_spans(&mut lease, order)?
         {
-            self.adopt_partition_run(Arc::new(
-                run.with_satisfaction(satisfaction)
-                    .with_retained_evidence(lease.lease_evidence),
-            ));
+            self.adopt_partition_run(Arc::new(run.with_satisfaction(satisfaction)));
             return Ok(());
         }
         let mut state = LeaseState::new(lease, satisfaction);
         state.pending_result_cache = cache;
         if let Some(ob) = self.shared.output.order_buffer() {
-            state.span_guard = Some(ob.guard(state.lease.row_range.clone()));
+            state.span_guard = Some(ob.guard(state.lease.row_range()));
         }
 
         if !state.lease.lease_evidence.aggregates.shared() {

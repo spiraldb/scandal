@@ -121,6 +121,8 @@ impl ScanShape {
         &self,
         request: &ScanRequest,
         index: Option<Arc<dyn crate::plan::RegionIndex>>,
+        output: &super::OutputControl,
+        file_limit: usize,
     ) -> Arc<Frontier> {
         let bp = request.blueprint();
         let reduction = bp.is_reduction();
@@ -130,22 +132,21 @@ impl ScanShape {
             context.position = SourcePosition::root();
         }
         let plan = &self.root;
-        let frontier = Arc::new(Frontier::new());
+        let frontier = Arc::new(Frontier::for_output(
+            output,
+            request.needs_sequential_fold(),
+            file_limit,
+        ));
         if plan.is_proven_empty() {
             return frontier;
         }
-        if let Some(run) =
-            PartitionRun::for_plan(0, plan, reverse_rows, self.priority_order.as_ref())
+        if let Plan::RowSequence(sequence) = plan.as_ref()
+            && sequence.region_count() != 0
         {
-            let run = run.with_retained_evidence(context);
-            if !request.needs_sequential_fold()
-                && (reduction || !self.order_mode.requires_order_buffer())
-                && run.needs_admission()
-            {
-                frontier.push_discovery(Arc::new(run));
-            } else {
-                frontier.push_partition_run(Arc::new(run));
-            }
+            let ordered = output.order_buffer().is_some();
+            let priority = self.priority_order.as_ref().filter(|_| !ordered);
+            let run = PartitionRun::for_region(sequence, context).bind_region(priority);
+            frontier.publish_run(Arc::new(run), false);
         } else {
             frontier.publish(
                 Visit::whole(plan.clone(), Default::default(), context),

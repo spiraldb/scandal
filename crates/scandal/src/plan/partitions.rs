@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_mask::Mask;
 
 use super::{Plan, RowDomain, RowSequence};
 
@@ -20,7 +21,7 @@ struct Partitions {
     domain: RowDomain,
     ends: Box<[u64]>,
     /// Direct file visits determine which children need a grant at claim time.
-    files: usize,
+    files: Mask,
     /// A manifest must release its grant even when files are several runs below it.
     may_open_files: bool,
     may_require_nested_stage: bool,
@@ -73,7 +74,7 @@ impl Plan {
         }
         let mut rows = 0_u64;
         let mut ends = Vec::with_capacity(children.len());
-        let mut files = 0;
+        let files = Mask::from_iter(children.iter().map(|child| child.is_unopened_file()));
         let mut may_open_files = false;
         let mut may_require_nested_stage = false;
         let mut has_lazy_nodes = false;
@@ -89,8 +90,8 @@ impl Plan {
                 .ok_or_else(|| vortex_err!("partition {i} exceeds the u64 row domain"))?;
             exact &= domain.exact_count().is_some();
             ends.push(rows);
-            files += usize::from(child.is_unopened_file());
-            may_open_files = may_open_files || files != 0 || child.may_open_descendant_files();
+            may_open_files =
+                may_open_files || files.true_count() != 0 || child.may_open_descendant_files();
             may_require_nested_stage |= child.may_require_nested_stage();
             has_lazy_nodes |= child.has_lazy_nodes();
             preserves_physical_rows &= child.preserves_physical_rows() && child.dtype() == &dtype;
@@ -166,7 +167,11 @@ impl PartitionList {
     }
 
     pub(crate) fn unopened_files(&self) -> usize {
-        self.0.files
+        self.0.files.true_count()
+    }
+
+    pub(crate) fn needs_file_grant(&self, index: usize) -> bool {
+        self.0.files.value(index)
     }
 
     pub(super) fn may_open_files(&self) -> bool {

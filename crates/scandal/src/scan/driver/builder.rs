@@ -364,11 +364,7 @@ impl BoundScan {
             mut config,
         } = self;
         let reduction = request.blueprint().is_reduction();
-        let frontier = shape.frontier(&request, config.index.take());
         let file_limit = config.options.max_scan_lazy_scouts;
-        if file_limit != usize::MAX {
-            frontier.set_lazy_scout_limit(file_limit);
-        }
         let output = OutputControl::new(
             &shape,
             reduction,
@@ -376,6 +372,7 @@ impl BoundScan {
             file_limit != usize::MAX,
             segment_ends,
         );
+        let frontier = shape.frontier(&request, config.index.take(), &output, file_limit);
         let mut work = Work::configured(frontier, request, scheduler, output, config);
         work.partials = partials;
         if !reduction && shape.requested_limit == Some(0) && shape.root.row_count() > 0 {

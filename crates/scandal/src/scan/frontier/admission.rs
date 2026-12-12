@@ -89,7 +89,7 @@ impl SourcePosition {
     }
 }
 
-/// Values inherited by scouts, leases, pending operations and stolen work.
+/// Values inherited by visits, payloads, pending operations and stolen work.
 /// Only the evidence vector determines whether proofs need revalidation.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RegionContext {
@@ -156,7 +156,7 @@ pub(super) struct RunGrant {
 }
 
 impl PartitionRun {
-    pub(crate) fn with_retained_evidence(mut self, mut context: RegionContext) -> Self {
+    pub(super) fn share_grant(mut self) -> Self {
         // A lazy manifest initially needs a file slot itself. Once it
         // reveals independent files, each child competes for its own slot.
         // Only partitions inside the same open file share its grant.
@@ -165,16 +165,14 @@ impl PartitionRun {
             .children()
             .is_some_and(RowSequence::may_open_files)
         {
-            context.grant = None;
+            self.retained_evidence.grant = None;
         }
-        self.grant = context.grant.take().map(|grant| {
+        self.grant = self.retained_evidence.grant.take().map(|grant| {
             Arc::new(Mutex::new(RunGrant {
                 remaining: self.grant_count(),
                 grant: Some(grant),
             }))
         });
-        context.placement = self.placement();
-        self.retained_evidence = context;
         self
     }
 
@@ -210,7 +208,7 @@ impl PartitionRun {
             && match self.source.children() {
                 None => false,
                 Some(RowSequence::Stored(children)) => {
-                    children[self.physical_index(idx)].is_unopened_file()
+                    children.needs_file_grant(self.physical_index(idx))
                 }
                 // A sequence may reveal a file only after materialization. Reserve
                 // before advancing its cursor to bound discovery on virtual tables.

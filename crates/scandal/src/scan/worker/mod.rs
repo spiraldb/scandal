@@ -70,8 +70,7 @@ use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{
     AggRequest, Chunking, ColMask, ConjunctSatisfaction, DeleteSource, EvidenceCost,
     EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, IndexEvidence, IoCx,
-    LazyNode, NestedNode, NodeTask, Plan, ReadBuffers, RowSet, SeekGranularity, ShareId,
-    ZoneBounds, ZoneSelection,
+    LazyNode, NestedNode, NodeTask, Plan, ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSelection,
 };
 use crate::scan::ScanAggState;
 use crate::scan::agg::PartialWindow;
@@ -90,7 +89,7 @@ use super::compute::{
 };
 use super::driver::{OutputControl, PriorityOrder, Progress, Work};
 use super::frontier::{
-    DiscoveryHold, FoldTurn, Lease, PartitionRun, RegionContext, RetainedEvidence, SatisfactionVec,
+    DiscoveryHold, FoldTurn, PartitionRun, RegionContext, RetainedEvidence, SatisfactionVec,
     Selection, Visit,
 };
 use super::steal::{StealableSlot, WorkerDeque};
@@ -141,22 +140,15 @@ struct PreFilterEvidenceTask {
 }
 
 #[derive(Debug)]
-struct IndexedVisit {
-    lease: Lease,
-    selected: bool,
-    satisfaction: SatisfactionVec,
-    index: evidence::IndexScope,
-    hold: DiscoveryHold,
-}
-
-#[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,
     reason = "PipelineSlot already stores inline payload state for other phases. Keep field waves allocation-free."
 )]
 enum PendingEvidence {
     Index {
-        region: IndexedVisit,
+        visit: Visit,
+        index: evidence::IndexScope,
+        hold: DiscoveryHold,
         task: evidence::EvidenceTask,
     },
     /// Resume at the same filter step after one path probe or a coalesced
@@ -534,9 +526,7 @@ impl Worker {
                             .ewma
                             .record_dynamic_selectivity(c_idx, cached.dyn_gen, 0);
                         if state.span_guard.take().is_none() {
-                            self.shared
-                                .output
-                                .mark_pruned(state.lease.row_range.clone());
+                            self.shared.output.mark_pruned(state.lease.row_range());
                         }
                         return false;
                     }
@@ -1054,7 +1044,7 @@ impl Worker {
                 .shared
                 .output
                 .order_buffer()
-                .filter(|_| self.uses_ordered_prefix())
+                .filter(|_| self.shared.frontier.uses_prefix())
                 .map(|ob| ob.progress_waiter());
 
             // 2. Drain any zero-I/O folded batches or ready contiguous `OrderBuffer` batches before extra planning.
@@ -1429,7 +1419,7 @@ impl Worker {
                             && let OutputControl::RowOrdered { .. } = &self.shared.output
                             && let Some(next_p) = next_uncompleted_parent
                         {
-                            let sub_end = state.lease.row_range.start.saturating_add(next_p);
+                            let sub_end = state.lease.row_range().start.saturating_add(next_p);
                             if let Some(guard) = &mut state.span_guard
                                 && sub_end > guard.range().start
                                 && sub_end < guard.range().end
@@ -1519,7 +1509,7 @@ impl Worker {
                             Ok(out)
                         }
                         OutputControl::RowOrdered { buffer: ob, .. } => {
-                            let lease_range = state.lease.row_range.clone();
+                            let lease_range = state.lease.row_range();
                             let sub_end_opt = next_uncompleted_parent
                                 .map(|p| lease_range.start.saturating_add(p));
                             let guard_range = state
@@ -2150,7 +2140,7 @@ impl Worker {
             if let Some(guard) = state.span_guard.take() {
                 drop(guard);
             } else {
-                self.shared.output.mark_pruned(state.lease.row_range);
+                self.shared.output.mark_pruned(state.lease.row_range());
             }
             return Ok(());
         }
@@ -2305,19 +2295,9 @@ impl Worker {
     }
 
     fn adopt_partition_run(&mut self, run: Arc<PartitionRun>) {
-        if !self.planner.ordered_reduction
-            && self.shared.output.order_buffer().is_none()
-            && run.needs_admission()
-        {
-            self.shared.frontier.push_discovery(run);
+        let Some(run) = self.shared.frontier.publish_run(run, true) else {
             return;
-        }
-        if self.uses_ordered_prefix() {
-            self.shared.frontier.push_partition_run(run);
-            return;
-        }
-        run.owned.store(true, Ordering::Release);
-        self.shared.frontier.push_partition_run(Arc::clone(&run));
+        };
         // Within a run, the cursor already encodes visit order. Across
         // runs only ordered output needs the earliest pioneer.
         if self.shared.output.order_buffer().is_none() {

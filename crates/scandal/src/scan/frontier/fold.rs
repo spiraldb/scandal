@@ -216,10 +216,12 @@ impl Frontier {
         self: &Arc<Self>,
         run: &PartitionRun,
         index: usize,
-        sequential: bool,
     ) -> Option<(Option<LazyScoutPermit>, super::DiscoveryHold)> {
         let mut state = self.state.lock();
-        let permit = self.reserve(sequential && run.needs_grant(index), false)?;
+        let permit = self.reserve(
+            self.route == super::Route::SequentialFold && run.needs_grant(index),
+            false,
+        )?;
         Some((permit, self.hold(&mut state)))
     }
 }

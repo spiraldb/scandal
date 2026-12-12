@@ -1,5 +1,6 @@
 use super::*;
 use crate::format::ScanNeeds;
+mod traversal;
 use crate::scan::{DriveStep, InlineExecutor};
 
 /// A directory knows the number of visits but no physical offsets.
@@ -246,109 +247,4 @@ fn synchronous_pruning_yields_and_observes_cancellation() -> VortexResult<()> {
     ));
     assert_eq!(manifest.0.load(Ordering::Relaxed), first_turn);
     Ok(())
-}
-
-#[derive(Debug)]
-struct SelectedGroups(IoBlockingLazy);
-
-impl LazyNode for SelectedGroups {
-    fn is_unopened_file(&self) -> bool {
-        false
-    }
-    fn row_count(&self) -> u64 {
-        2
-    }
-    fn has_exact_row_count(&self) -> bool {
-        true
-    }
-    fn dtype(&self) -> &DType {
-        self.0.dtype()
-    }
-    fn expand<'a>(
-        &'a self,
-        request: &'a ScanRequest,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        self.0.expand(request, io)
-    }
-}
-
-#[test]
-fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
-    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    let object = scheduler.register(ObjectSpec::nvme("mem://selected", Some(16)));
-    let dtype = DType::Struct(
-        StructFields::new(
-            FieldNames::from(["x"]),
-            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
-        ),
-        Nullability::NonNullable,
-    );
-    let groups = SelectedGroups(IoBlockingLazy {
-        split: true,
-        object,
-        dtype: dtype.clone(),
-    });
-    let file = Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
-        dtype,
-        recorded_filters: Arc::default(),
-        inner: Arc::new(Plan::Deleted {
-            data: Arc::new(Plan::Lazy(Arc::new(groups))),
-            deletes: Arc::new(StaticDeleteSource(RowSet::from_range(0..1))),
-        }),
-    })));
-    let scan = Scan::builder_with_scheduler(
-        file.clone(),
-        request(&file),
-        scheduler.clone(),
-        OrderMode::Unordered,
-    )?
-    .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
-    .start();
-    let mut owner = scan.worker();
-    let mut peer = scan.worker();
-    assert!(matches!(owner.step()?, Progress::Blocked(_)));
-    let mut reads = Vec::new();
-    assert_eq!(scheduler.take_reads(2, &mut reads), 1);
-    assert_eq!(scan.admission().active_file_count, 1);
-    let Progress::Blocked(wait) = peer.step()? else {
-        panic!("pending selected discovery can still publish work");
-    };
-    assert!(!wait.has_advanced());
-    drop(owner);
-    assert!(wait.has_advanced());
-    assert!(matches!(peer.step()?, Progress::Blocked(_)));
-    assert_eq!(scan.admission().active_file_count, 1);
-    scheduler.complete(
-        reads[0].id,
-        Ok(ReadResult::new(
-            BufferHandle::new_host(ByteBuffer::zeroed(16)),
-            None,
-        )),
-    );
-    let mut ctx = ExecutionCtx::new(scan.session().clone());
-    let mut actual = Vec::new();
-    for _ in 0..32 {
-        match peer.step()? {
-            Progress::Batch(batch) => {
-                let fields = batch.execute::<StructArray>(&mut ctx)?;
-                let x = fields
-                    .unmasked_field(0)
-                    .clone()
-                    .execute::<PrimitiveArray>(&mut ctx)?;
-                actual.extend_from_slice(x.as_slice::<i64>());
-            }
-            Progress::Yield => continue,
-            Progress::Blocked(_) => panic!("only read already completed"),
-            Progress::Done => {
-                assert_eq!(actual, [20]);
-                let drained = scan.admission();
-                assert_eq!(drained.active_file_count, 0);
-                assert_eq!(drained.peak_file_count, 1);
-                assert_eq!(drained.scheduler.submitted_bytes, 0);
-                return Ok(());
-            }
-        }
-    }
-    panic!("selected run did not drain")
 }

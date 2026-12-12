@@ -51,7 +51,10 @@ impl Worker {
             self.shared.output.mark_pruned(range);
             return Ok(());
         }
-        loop {
+        // Only a lazy head was admitted as an open. Wrappers may reveal
+        // one, in which case it must compete for opening capacity.
+        let admitted_open = matches!(visit.plan.as_ref(), Plan::Lazy(_));
+        for _ in 0..dispatch::PLANNING_QUANTUM {
             if visit.plan.is_proven_empty() {
                 self.shared.output.mark_pruned(range);
                 return Ok(());
@@ -59,6 +62,7 @@ impl Worker {
             visit
                 .context
                 .bind_index(&mut visit.plan, self.planner.request.deletes().is_some());
+            let cache = visit.cache.take();
             let plan = visit.plan.clone();
             match plan.as_ref() {
                 Plan::Empty { .. } => {
@@ -66,9 +70,15 @@ impl Worker {
                     return Ok(());
                 }
                 Plan::RowSequence(sequence) => {
-                    let mut run =
-                        PartitionRun::from_sequence(0, sequence, false, SeekGranularity::Row)
-                            .at(visit.context.placement);
+                    if sequence.region_count() == 0 {
+                        if !range.is_empty() {
+                            vortex_error::vortex_bail!(
+                                "empty directory declares a nonempty physical extent"
+                            );
+                        }
+                        return Ok(());
+                    }
+                    let mut run = PartitionRun::for_region(sequence, visit.context);
                     if let Some(selection) = visit.selection {
                         let covered;
                         (run, covered) = run.with_selection(selection.rows, selection.opaque)?;
@@ -81,7 +91,7 @@ impl Worker {
                     }
                     self.adopt_partition_run(Arc::new(
                         run.with_satisfaction(visit.satisfaction)
-                            .bind_region(visit.context, self.visit_order()),
+                            .bind_region(self.visit_order()),
                     ));
                     return Ok(());
                 }
@@ -133,38 +143,44 @@ impl Worker {
                         }
                         ZoneDemand::Evaluate | ZoneDemand::FoldOnly => {}
                     }
-                    let selected = visit.selection.is_some();
-                    let (lease, satisfaction) = visit.into_lease();
                     let index = self.index_scope(evidence, bounds);
-                    let acquired = self.acquire_index(&lease, &index, &satisfaction, demand)?;
-                    let region = IndexedVisit {
-                        lease,
-                        selected,
-                        satisfaction,
-                        index,
-                        hold,
-                    };
-                    match acquired {
-                        Acquisition::Ready(progress) => self.resolve_index(region, progress)?,
+                    match self.acquire_index(&visit, &index, demand)? {
+                        Acquisition::Ready(progress) => {
+                            if !self.resolve_index(&mut visit, &index, progress)? {
+                                return Ok(());
+                            }
+                            if !self.ready_batches.is_empty() {
+                                self.shared.frontier.publish(visit, None);
+                                return Ok(());
+                            }
+                        }
                         Acquisition::Pending { task, bytes } => {
                             self.poll_pending_evidence_slot(
-                                PendingEvidence::Index { region, task },
+                                PendingEvidence::Index {
+                                    visit,
+                                    index,
+                                    hold,
+                                    task,
+                                },
                                 bytes,
                             )?;
+                            return Ok(());
                         }
                     }
-                    return Ok(());
                 }
+                Plan::Lazy(_) if !admitted_open => break,
                 Plan::Lazy(lazy) => return self.open_visit(visit, hold, lazy, ahead),
                 Plan::Struct { .. }
                 | Plan::Leaf(_)
                 | Plan::Dict { .. }
                 | Plan::List { .. }
                 | Plan::Nested(_) => {
-                    return self.start_payload(visit, None);
+                    return self.start_payload(visit, cache);
                 }
             }
         }
+        self.shared.frontier.publish(visit, None);
+        Ok(())
     }
 
     fn open_visit(
@@ -178,6 +194,20 @@ impl Worker {
         let range = visit.context.placement.delivery();
         let whole = visit.selection.is_none();
         if !pending_deletes && lazy.discovery().is_some() {
+            // A descriptor can reject the region before a required open.
+            // Speculation does not bind the query or commit a proof.
+            if !whole || !ahead || self.shared.output.order_buffer().is_some() {
+                let query = self.planner.lazy_scan_query(
+                    lazy.dtype(),
+                    &visit.satisfaction,
+                    !whole || !visit.context.evidence.is_empty(),
+                    &visit.context.aggregates,
+                );
+                if query.is_empty() || lazy.prune(&query) == crate::plan::PruneDecision::Prune {
+                    self.shared.output.mark_pruned(range);
+                    return Ok(());
+                }
+            }
             let speculative = whole && ahead && self.shared.output.order_buffer().is_none();
             let task = self.open_metadata(lazy.clone(), speculative);
             let step = if speculative {
@@ -269,6 +299,10 @@ impl Worker {
             return Ok(());
         }
         if !pending_deletes && let Some(files) = Self::directory(lazy.as_ref())? {
+            visit
+                .context
+                .placement
+                .check_discovery(&visit.plan, files)?;
             visit.plan = files.clone();
             self.resolve_placement(&mut visit)?;
             self.shared.frontier.publish(visit, None);

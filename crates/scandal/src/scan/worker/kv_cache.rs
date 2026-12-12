@@ -260,10 +260,10 @@ impl Worker {
         };
         let lease = &state.lease;
         let whole_input = !lease.lease_evidence.partitioned
-            && lease.row_range == (0..lease.plan.row_count())
+            && lease.row_range() == (0..lease.plan.row_count())
             && lease.live_rows.len() == lease.plan.row_count();
         if !self.cacheable_result(Some(lease.live_rows.len()), whole_input)
-            || self.bindings.crosses_segment(&state.lease.row_range)
+            || self.bindings.crosses_segment(&state.lease.row_range())
             || state.lease.has_opaque_deletes
         {
             return Ok(false);
@@ -574,7 +574,7 @@ impl Worker {
                         .unwrap_or(0);
                     self.bindings.ewma.record(c_idx, 0, 100, sel_ppm);
                     if next_rows.is_empty() {
-                        let row_range = state.lease.row_range.clone();
+                        let row_range = state.lease.row_range();
                         let span_guard = state.span_guard.take();
                         let result_cache = state.pending_result_cache.take();
                         drop(carried_bufs);
@@ -683,16 +683,14 @@ impl Worker {
                 .lease
                 .lease_evidence
                 .position
-                .at_row(state.lease.row_range.start);
+                .at_row(state.lease.row_range().start);
             if !self.try_fold_cached_aggregate(&position, bytes)? {
                 return Ok(false);
             }
             if let Some(guard) = state.span_guard.take() {
                 drop(guard);
             } else {
-                self.shared
-                    .output
-                    .mark_pruned(state.lease.row_range.clone());
+                self.shared.output.mark_pruned(state.lease.row_range());
             }
             return Ok(true);
         }
@@ -704,7 +702,7 @@ impl Worker {
             return Ok(false);
         };
         let span_guard = state.span_guard.take();
-        let row_range = state.lease.row_range.clone();
+        let row_range = state.lease.row_range();
         self.stage_folded_batch(row_range, span_guard, arr)?;
         Ok(true)
     }

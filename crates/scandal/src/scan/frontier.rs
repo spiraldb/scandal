@@ -14,6 +14,7 @@ pub(crate) use admission::{LazyScoutPermit, RegionContext, SourcePosition};
 pub(crate) use prefix::PrefixWork;
 pub use run::PartitionRun;
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
@@ -70,10 +71,9 @@ impl RetainedEvidence {
     }
 }
 
-/// A pruned work unit at the front of the `Frontier` (DFS priority for TTFB / `LIMIT`).
+/// A terminal payload with physical live rows and inherited region facts.
 #[derive(Clone, Debug)]
 pub struct Lease {
-    pub row_range: Range<u64>,
     pub live_rows: RowSet,
     pub plan: Arc<Plan>,
     pub(crate) lease_evidence: RegionContext,
@@ -86,36 +86,23 @@ impl Lease {
     #[must_use]
     pub fn new(row_range: Range<u64>, live_rows: RowSet, plan: Arc<Plan>) -> Self {
         Self {
-            row_range,
             live_rows,
             plan,
-            lease_evidence: RegionContext::default(),
+            lease_evidence: RegionContext {
+                placement: Placement::Root {
+                    span: crate::plan::RowSpan::new(row_range),
+                    reverse: None,
+                },
+                ..Default::default()
+            },
             has_opaque_deletes: false,
         }
     }
 
-    #[inline]
+    /// Positions in delivery order. Live rows are always physical ordinals.
     #[must_use]
-    pub(crate) fn with_evidence(
-        row_range: Range<u64>,
-        live_rows: RowSet,
-        plan: Arc<Plan>,
-        lease_evidence: RegionContext,
-    ) -> Self {
-        Self {
-            row_range,
-            live_rows,
-            plan,
-            lease_evidence,
-            has_opaque_deletes: false,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn with_opaque_deletes(mut self, has_opaque_deletes: bool) -> Self {
-        self.has_opaque_deletes |= has_opaque_deletes;
-        self
+    pub fn row_range(&self) -> Range<u64> {
+        self.lease_evidence.placement.delivery()
     }
 }
 
@@ -133,6 +120,7 @@ pub(crate) struct Visit {
     pub context: RegionContext,
     pub satisfaction: SatisfactionVec,
     pub selection: Option<Selection>,
+    pub cache: Option<super::compute::PendingResultCacheMeta>,
 }
 
 impl Visit {
@@ -146,6 +134,7 @@ impl Visit {
             context,
             satisfaction,
             selection: None,
+            cache: None,
         }
     }
 
@@ -153,20 +142,46 @@ impl Visit {
         self.context.grant.is_none() && self.plan.is_unopened_file()
     }
 
+    pub(crate) fn rows(&self) -> Cow<'_, RowSet> {
+        match &self.selection {
+            Some(selected) => Cow::Borrowed(&selected.rows),
+            None => Cow::Owned(RowSet::from_range(0..self.plan.row_count())),
+        }
+    }
+
+    /// A residual with earlier folds or partial proofs is addressable
+    /// even if the row count did not change.
+    pub(crate) fn restrict(&mut self, rows: RowSet) {
+        if let Some(selection) = &mut self.selection {
+            selection.rows = rows;
+        } else if rows.len() != self.plan.row_count()
+            || !self.context.aggregates.shared()
+            || self
+                .satisfaction
+                .iter()
+                .any(|s| matches!(s, ConjunctSatisfaction::Partial(_)))
+        {
+            self.selection = Some(Selection {
+                rows,
+                opaque: false,
+            });
+        }
+    }
+
     pub(crate) fn into_lease(self) -> (Lease, SatisfactionVec) {
-        let Self {
-            plan,
-            context,
-            satisfaction,
-            selection,
-        } = self;
-        let Selection { rows, opaque } = selection.unwrap_or_else(|| Selection {
-            rows: RowSet::from_range(0..plan.row_count()),
+        let Selection { rows, opaque } = self.selection.unwrap_or_else(|| Selection {
+            rows: RowSet::from_range(0..self.plan.row_count()),
             opaque: false,
         });
-        let lease = Lease::with_evidence(context.placement.delivery(), rows, plan, context)
-            .with_opaque_deletes(opaque);
-        (lease, satisfaction)
+        (
+            Lease {
+                live_rows: rows,
+                plan: self.plan,
+                lease_evidence: self.context,
+                has_opaque_deletes: opaque,
+            },
+            self.satisfaction,
+        )
     }
 }
 
@@ -194,6 +209,7 @@ impl Drop for DiscoveryHold {
 
 #[derive(Debug)]
 struct ReadyVisit {
+    needs_grant: bool,
     rank: Option<Rank>,
     work: Visit,
     step: RegionStep,
@@ -230,9 +246,22 @@ impl FrontierState {
     }
 }
 
+/// The output contract fixes run admission once, for root and descendants.
+/// An unbounded ordered scan can still bisect a run, but resumed visits
+/// must always offer its earliest missing delivery span first.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    #[default]
+    Independent,
+    SequentialFold,
+    Ordered,
+    Prefix,
+}
+
 /// Claims and publication share the same lock as exhaustion checks.
 #[derive(Debug, Default)]
 pub struct Frontier {
+    route: Route,
     state: Mutex<FrontierState>,
     has_discovery: AtomicBool,
     waiters: WaitQueue,
@@ -246,6 +275,34 @@ impl Frontier {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn for_output(
+        output: &super::driver::OutputControl,
+        sequential: bool,
+        file_limit: usize,
+    ) -> Self {
+        let route = if output.order_buffer().is_some() {
+            if output.has_row_limit() || output.segments().is_some() || file_limit != usize::MAX {
+                Route::Prefix
+            } else {
+                Route::Ordered
+            }
+        } else if sequential {
+            Route::SequentialFold
+        } else {
+            Route::Independent
+        };
+        let frontier = Self {
+            route,
+            ..Self::default()
+        };
+        frontier.set_lazy_scout_limit(file_limit);
+        frontier
+    }
+
+    pub(crate) fn uses_prefix(&self) -> bool {
+        self.route == Route::Prefix
     }
 
     /// Snapshots the current frontier notification epoch before checking for work.
@@ -279,6 +336,7 @@ impl Frontier {
         // Score resident metadata before acquiring the lock. Preserve grant
         // precedence even when the best file has no estimate.
         let rank = order.map(|po| po.rank(&work.plan));
+        let needs_grant = work.needs_grant();
         let mut state = self.state.lock();
         if state.closed {
             return;
@@ -286,11 +344,22 @@ impl Frontier {
         // A live grant must never wait behind a visit needing that grant.
         // When multiple grants exist, prefer completed opens to retries.
         let admitted = work.context.grant.is_some();
-        let selected = work.selection.is_some()
-            && (self.lazy_scout_limit() == usize::MAX || !work.needs_grant());
-        let entry = ReadyVisit { rank, step, work };
+        let selected =
+            work.selection.is_some() && (self.lazy_scout_limit() == usize::MAX || !needs_grant);
+        let entry = ReadyVisit {
+            rank,
+            step,
+            work,
+            needs_grant,
+        };
         if step == RegionStep::RetryOpen {
             state.retries.push_back(entry);
+        } else if self.route == Route::Ordered {
+            let start = entry.work.context.placement.delivery().start;
+            let i = state
+                .queue
+                .partition_point(|other| other.work.context.placement.delivery().start <= start);
+            state.queue.insert(i, entry);
         } else if selected {
             state.queue.push_front(entry);
         } else if let (Some(order), Some(rank)) = (order, &entry.rank) {
@@ -302,7 +371,7 @@ impl Frontier {
                     .iter()
                     .take(PriorityOrder::WINDOW)
                     .take_while(|other| {
-                        !other.work.needs_grant()
+                        !other.needs_grant
                             && other
                                 .rank
                                 .as_ref()
@@ -333,6 +402,25 @@ impl Frontier {
         }
         drop(state);
         let _ = self.waiters.notify_one();
+    }
+
+    /// A positioned prefix stays on the heap. Only independent files
+    /// may enter the discovery lanes. Other runs can keep a local owner.
+    pub(crate) fn publish_run(
+        &self,
+        run: Arc<PartitionRun>,
+        local: bool,
+    ) -> Option<Arc<PartitionRun>> {
+        if self.route == Route::Independent && run.needs_admission() {
+            self.push_discovery(run);
+            return None;
+        }
+        let owner = (local && !self.uses_prefix()).then(|| {
+            run.owned.store(true, Ordering::Release);
+            Arc::clone(&run)
+        });
+        self.push_partition_run(run);
+        owner
     }
 
     /// Registers a multi-child `PartitionRun` for `Cursor::claim_next` + `try_split` stealing.
@@ -371,7 +459,7 @@ impl Frontier {
         if !predicate(visit.work.context.placement.delivery().start, visit.step) {
             return None;
         }
-        let permit = self.reserve(visit.work.needs_grant(), false)?;
+        let permit = self.reserve(visit.needs_grant, false)?;
         let mut work = queue.pop_front()?.work;
         if let Some(grant) = permit {
             work.context.grant = Some(grant);
@@ -635,6 +723,7 @@ mod tests {
                         ..Default::default()
                     },
                     satisfaction: Default::default(),
+                    cache: None,
                     selection: Some(Selection {
                         rows: RowSet::from_range(0..1),
                         opaque: false,
@@ -715,8 +804,10 @@ mod tests {
                 .into_plan()
         });
         let plan = Plan::from_partitions(children[0].dtype().clone(), Vec::from(children));
-        let (run, covered) = PartitionRun::for_plan(100, &plan, true, None)
-            .unwrap()
+        let Plan::RowSequence(sequence) = plan.as_ref() else {
+            panic!("expected sequence")
+        };
+        let (run, covered) = PartitionRun::from_sequence(100, sequence, true, SeekGranularity::Row)
             .with_selection(RowSet::from_indices(vec![4, 66]), true)
             .unwrap();
         // The retained physical children are 3..13 and 63..68 in a 75-row parent.
@@ -819,69 +910,5 @@ mod tests {
         assert_eq!(peer.cursor.claim_next(), Some(1));
         assert_eq!(owner.cursor.claim_batch(4), Some((2, 4)));
         assert!(frontier.is_exhausted());
-    }
-}
-
-#[cfg(all(test, loom, feature = "loom"))]
-mod loom_tests {
-    use loom::sync::Arc;
-    use loom::sync::Mutex;
-    use loom::sync::atomic::{AtomicUsize, Ordering};
-    use loom::thread;
-
-    /// Verifies the exact linearizability contract of `Frontier::pop_with_satisfaction`,
-    /// `push_lease`, `finish_scout`, and `is_exhausted`: an observer thread must NEVER see
-    /// `is_exhausted() == true` while a scout is transitioning a queued scout into a queued lease.
-    #[test]
-    fn loom_frontier_pop_scout_and_is_exhausted_linearizable() {
-        loom::model(|| {
-            struct ModelFrontier {
-                inner: Mutex<Vec<u8>>, // 1 = Scout, 2 = Lease
-                discovering: AtomicUsize,
-            }
-
-            let f = Arc::new(ModelFrontier {
-                inner: Mutex::new(vec![1]),
-                discovering: AtomicUsize::new(0),
-            });
-
-            // Thread 1: pop Scout (holding `inner` across `discovering += 1`), push Lease, finish_scout.
-            let f1 = Arc::clone(&f);
-            let t1 = thread::spawn(move || {
-                let popped = {
-                    let mut g = f1.inner.lock().unwrap();
-                    let item = g.pop();
-                    if item == Some(1) {
-                        f1.discovering.fetch_add(1, Ordering::AcqRel);
-                    }
-                    item
-                };
-                if popped == Some(1) {
-                    f1.inner.lock().unwrap().push(2);
-                    f1.discovering.fetch_sub(1, Ordering::AcqRel);
-                }
-            });
-
-            // Thread 2: check `is_exhausted()` concurrently — because a Lease is always produced
-            // and never popped by anyone, `is_exhausted()` MUST NEVER return true!
-            let f2 = Arc::clone(&f);
-            let t2 = thread::spawn(move || {
-                let exhausted = if f2.discovering.load(Ordering::Acquire) != 0 {
-                    false
-                } else {
-                    let g = f2.inner.lock().unwrap();
-                    g.is_empty() && f2.discovering.load(Ordering::Acquire) == 0
-                };
-                assert!(
-                    !exhausted,
-                    "is_exhausted falsely returned true while scout/lease work existed"
-                );
-            });
-
-            t1.join().unwrap();
-            t2.join().unwrap();
-            assert_eq!(f.discovering.load(Ordering::Acquire), 0);
-            assert_eq!(*f.inner.lock().unwrap(), vec![2]);
-        });
     }
 }

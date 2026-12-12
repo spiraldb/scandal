@@ -206,7 +206,8 @@ impl Worker {
                 |predicate| source.index_cost(predicate),
                 || {
                     self.opportunity(
-                        &state.lease,
+                        &state.lease.plan,
+                        &state.lease.lease_evidence,
                         active_rows,
                         FilterInput::Field {
                             data: &data,
@@ -243,7 +244,7 @@ impl Worker {
         idx: usize,
         binding: EvidenceBinding,
         source: &Arc<dyn EvidenceSource>,
-        lease: &Lease,
+        visit: &Visit,
         zone_cost: Option<EvidenceCost>,
     ) -> EvidencePlan {
         let prepared = if binding.can_prepare {
@@ -262,8 +263,9 @@ impl Worker {
             self.binding_trace(idx, false, self.bound_generation(idx)),
             |predicate, columns| {
                 self.opportunity(
-                    lease,
-                    &lease.live_rows,
+                    &visit.plan,
+                    &visit.context,
+                    &visit.rows(),
                     FilterInput::Root(predicate, columns),
                 )
             },
@@ -315,9 +317,8 @@ impl Worker {
 
     pub(super) fn acquire_index(
         &mut self,
-        lease: &Lease,
+        visit: &Visit,
         index: &IndexScope,
-        satisfaction: &[ConjunctSatisfaction],
         demand: ZoneDemand,
     ) -> VortexResult<Acquisition> {
         let IndexScope { source, bounds, .. } = index;
@@ -333,8 +334,7 @@ impl Worker {
                 }),
             ));
         }
-        let data = lease.plan.as_ref();
-        let live_rows = &lease.live_rows;
+        let data = visit.plan.as_ref();
         self.refresh_all_dynamic_proofs();
         let n = self.planner.request.blueprint().conjuncts.len();
         let mut progress = EvidenceProgress::new(bounds.len(), n);
@@ -355,7 +355,7 @@ impl Worker {
         for idx in 0..n {
             let Some(mut binding) =
                 self.planner
-                    .evidence_binding(idx, EvidenceScope::Root, satisfaction)
+                    .evidence_binding(idx, EvidenceScope::Root, &visit.satisfaction)
             else {
                 continue;
             };
@@ -368,13 +368,13 @@ impl Worker {
                     continue;
                 }
             }
-            let plan = self.plan_index(idx, binding, source, lease, zone_cost);
+            let plan = self.plan_index(idx, binding, source, visit, zone_cost);
             pending.push(idx, plan);
         }
         if pending.is_empty() {
             return Ok(Acquisition::Ready(Some(progress)));
         }
-        progress.restrict_acquisition(live_rows, data.row_count());
+        progress.restrict_acquisition(&visit.rows(), data.row_count());
         if progress.exhausted_in(bounds) {
             return Ok(Acquisition::Ready(Some(progress)));
         }

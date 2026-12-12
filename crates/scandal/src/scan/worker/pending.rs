@@ -55,6 +55,15 @@ impl Worker {
                         else {
                             unreachable!()
                         };
+                        let result = result.and_then(|plan| {
+                            if !matches!(step, LazyStep::Expand(_)) {
+                                visit
+                                    .context
+                                    .placement
+                                    .check_discovery(&visit.plan, &plan)?;
+                            }
+                            Ok(plan)
+                        });
                         visit.plan = match result {
                             Err(_) if matches!(step, LazyStep::Prefetch) => {
                                 self.shared.frontier.retry_open(visit);
@@ -70,20 +79,12 @@ impl Worker {
                             self.shared
                                 .output
                                 .mark_pruned(visit.context.placement.delivery());
-                        } else if let LazyStep::Expand(Some(meta)) = step
-                            && visit.plan.cache_identity().is_none()
-                            && matches!(
-                                visit.plan.as_ref(),
-                                Plan::Struct { .. }
-                                    | Plan::Leaf(_)
-                                    | Plan::Dict { .. }
-                                    | Plan::List { .. }
-                                    | Plan::Nested(_)
-                            )
-                        {
-                            self.revalidate_satisfaction(&mut visit.satisfaction);
-                            self.start_payload(visit, Some(meta))?;
                         } else {
+                            if let LazyStep::Expand(meta) = step
+                                && visit.plan.cache_identity().is_none()
+                            {
+                                visit.cache = meta;
+                            }
                             self.shared.frontier.publish(visit, self.visit_order());
                         }
                         return Ok(true);
