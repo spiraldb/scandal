@@ -6,7 +6,6 @@
 //! [`ConversionCache`](crate::exporter::ConversionCache), filter/aggregate pushdown, and
 //! multi-file locking.
 
-use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -15,32 +14,30 @@ use std::sync::atomic::Ordering;
 
 use scandal::budget::SegmentBudget;
 use scandal::compile::Blueprint;
+use scandal::format::FileMetadata;
+use scandal::format::FileScanRequest;
 use scandal::io::IoLimits;
-use scandal::io::ObjectSpec;
+use scandal::plan::IoCx;
 use scandal::plan::Plan;
 use scandal::scan::OrderMode;
 use scandal::scan::Scan;
 use scandal::scan::ScanAggState;
 use scandal::scan::Worker;
-use scandal_vortex::SelectionDeletes;
-use scandal_vortex::VortexFileZoneSource;
-use scandal_vortex::VortexQueryPlan;
-use scandal_vortex::VortexSharedState;
-use scandal_vortex::selection_to_deletes;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
-use vortex::file::VortexFile;
-use vortex::layout::segments::SegmentSource;
-use vortex::scan::selection::Selection;
 
 use crate::SESSION;
+use crate::file_plan::OpenedFile;
+use crate::formats::release_thread_caches;
 use crate::native_io::DuckDbIo;
 use crate::native_io::Polled;
 use crate::native_io::RegisteredObject;
 use crate::native_io::Waiting;
 use crate::native_io::WorkerWaitState;
+use crate::scan_request::FileRows;
+use crate::table_scan::file_spec;
 
 /// A joined V3 worker handle that releases its one-shot pending-claimer token on first step or
 /// drop so extra DuckDB threads stop joining as soon as all frontier units are covered.
@@ -183,100 +180,49 @@ impl Drop for V3FileScan {
 }
 
 impl V3FileScan {
-    /// Lowers `file` into a `scandal` [`Scan`] over `row_range` and `selection`,
-    /// reusing the query-wide compiled `query_plan` and registering reads on `io`.
-    #[expect(clippy::too_many_arguments)]
+    /// Plans the file at `path`, whose format opened `metadata`, for `request` with the rows
+    /// `rows` keeps, and opens a [`Scan`] of it that reads through `io` with up to `max_threads`
+    /// DuckDB threads.
+    ///
+    /// The file is planned here, before any thread joins, so its parallelism is known up front;
+    /// only a scan its metadata answers alone stays lazy.
     pub(crate) fn try_new(
-        file: &VortexFile,
+        metadata: Arc<dyn FileMetadata>,
         path: &str,
-        segment_source: Arc<dyn SegmentSource>,
         io: DuckDbIo,
-        query_plan: &VortexQueryPlan,
-        row_range: Option<Range<u64>>,
-        selection: &Selection,
+        request: FileScanRequest,
+        rows: FileRows,
         max_threads: usize,
     ) -> VortexResult<Self> {
-        let file_rows = file.row_count();
-        let active_range = row_range.as_ref().map_or(0..file_rows, |r| {
-            r.start.min(file_rows)..r.end.min(file_rows)
-        });
-        let total_rows = active_range.end.saturating_sub(active_range.start);
-
-        let selection_deletes = selection_to_deletes(selection, &active_range);
-        if matches!(selection_deletes, SelectionDeletes::Empty) {
-            let empty_plan = Arc::new(Plan::Concat {
-                children: Vec::new(),
-                row_count: 0,
-                dtype: file.dtype().clone(),
-            });
-            let scan = Arc::new(
-                Scan::open_with_scheduler(
-                    empty_plan,
-                    Arc::clone(query_plan.blueprint()),
-                    Arc::clone(io.scheduler()),
-                    OrderMode::Unordered,
-                )
-                .with_session(SESSION.clone())
-                .with_expected_workers(1),
-            );
-            return Ok(Self {
-                scan,
-                io,
-                _registered_object: None,
-                total_rows: 0,
-                rows_emitted: AtomicU64::new(0),
-                initial_unit_hint: 0,
-                max_workers: 1,
-                has_lazy: false,
-                joined_workers: AtomicUsize::new(0),
-                pending_claimers: Arc::new(AtomicUsize::new(0)),
-                scout_expanded: AtomicBool::new(true),
-                exhausted: AtomicBool::new(true),
-            });
-        }
-
-        let spec = if is_remote_path(path) {
-            ObjectSpec::object_storage(path, None)
-        } else {
-            ObjectSpec::nvme(path, None)
+        let file_rows = metadata.row_count();
+        let (request, total_rows) = match rows {
+            FileRows::All => (request, file_rows),
+            FileRows::Some(deletes) => {
+                let kept = file_rows.saturating_sub(deletes.deleted().len());
+                (request.with_deletes(deletes), kept)
+            }
+            FileRows::None => {
+                let empty_plan = Arc::new(Plan::Concat {
+                    children: Vec::new(),
+                    row_count: 0,
+                    dtype: metadata.dtype().clone(),
+                });
+                return Ok(Self::finished(empty_plan, &request, io));
+            }
         };
-        let registered_object = io.register_object(spec);
-        let object_id = registered_object.id();
+        let blueprint = Arc::clone(&request.blueprint);
+
+        let registered_object = io.register_object(file_spec(path));
+        let file = OpenedFile::new(metadata, registered_object.id(), Arc::new(request));
+        let plan = {
+            let scheduler = Arc::clone(io.scheduler());
+            let scope = scheduler.scope();
+            let mut session = scheduler.session(&scope);
+            let mut cx = IoCx::new(&scheduler, &mut session, Some(&scope));
+            io.block_on(file.into_plan(None, &mut cx))?
+        };
 
         let max_workers = max_threads.max(1);
-        let shared_state = Arc::new(
-            VortexSharedState::new()
-                .with_defer_canonical(true)
-                .with_expected_workers(max_workers),
-        );
-        let canonical_slots = Arc::clone(shared_state.canonical_slots());
-        let row_idx_offset = active_range.start;
-        let is_full_file = active_range.start == 0
-            && active_range.end == file_rows
-            && selection_deletes.is_keep_all();
-        let mut plan = query_plan.lower_file_with_selection(
-            file,
-            &SESSION,
-            segment_source,
-            object_id,
-            Some(active_range),
-            selection_deletes,
-            shared_state,
-        )?;
-        if is_full_file
-            && query_plan.blueprint().is_aggregate()
-            && file.footer().statistics().is_some()
-        {
-            plan = Arc::new(Plan::Indexed {
-                data: plan,
-                evidence: Arc::new(VortexFileZoneSource::new(
-                    file_rows,
-                    file.footer().statistics().cloned().map(Arc::new),
-                    file.dtype().clone(),
-                )),
-            });
-        }
-
         let has_lazy = contains_lazy(&plan);
         let initial_unit_hint = if total_rows == 0 {
             0
@@ -294,13 +240,11 @@ impl V3FileScan {
         let scan = Arc::new(
             Scan::open_with_scheduler(
                 plan,
-                Arc::clone(query_plan.blueprint()),
+                blueprint,
                 Arc::clone(io.scheduler()),
                 OrderMode::Unordered,
             )
             .with_session(SESSION.clone())
-            .with_canonical_slots(canonical_slots)
-            .with_row_idx_offset(row_idx_offset)
             .with_expected_workers(expected_workers),
         );
         Ok(Self {
@@ -317,6 +261,34 @@ impl V3FileScan {
             scout_expanded: AtomicBool::new(scout_expanded),
             exhausted: AtomicBool::new(total_rows == 0),
         })
+    }
+
+    /// A scan of `plan`, which has no rows.
+    fn finished(plan: Arc<Plan>, request: &FileScanRequest, io: DuckDbIo) -> Self {
+        let scan = Arc::new(
+            Scan::open_with_scheduler(
+                plan,
+                Arc::clone(&request.blueprint),
+                Arc::clone(io.scheduler()),
+                OrderMode::Unordered,
+            )
+            .with_session(SESSION.clone())
+            .with_expected_workers(1),
+        );
+        Self {
+            scan,
+            io,
+            _registered_object: None,
+            total_rows: 0,
+            rows_emitted: AtomicU64::new(0),
+            initial_unit_hint: 0,
+            max_workers: 1,
+            has_lazy: false,
+            joined_workers: AtomicUsize::new(0),
+            pending_claimers: Arc::new(AtomicUsize::new(0)),
+            scout_expanded: AtomicBool::new(true),
+            exhausted: AtomicBool::new(true),
+        }
     }
 
     /// Joins a new work-stealing worker to this file while work remains.
@@ -430,7 +402,7 @@ impl V3FileScan {
             }
             Polled::Ready(None) => {
                 self.exhausted.store(true, Ordering::Release);
-                scandal_parquet::pages::trim_thread_local_page_caches();
+                release_thread_caches();
             }
             Polled::Ready(Some(Err(_))) | Polled::Blocked(_) => {}
         }
@@ -570,21 +542,24 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::thread;
 
+    use scandal::compile::Blueprint;
+    use scandal::format::FileScanRequest;
+    use scandal::format::ScanHints;
     use scandal::io::ByteRead;
     use scandal::io::IoLimits;
     use scandal::io::IoScheduler;
     use scandal::io::ObjectSpec;
     use scandal::io::ReadResult;
+    use scandal::plan::Emit;
     use scandal::plan::Plan;
     use scandal::scan::OrderMode;
     use scandal::scan::Scan;
-    use scandal_vortex::VortexLazyTableFile;
-    use scandal_vortex::VortexQueryPlan;
     use tempfile::NamedTempFile;
     use vortex::array::IntoArray as _;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::StructArray;
     use vortex::error::VortexResult;
+    use vortex::expr::BoundExpression;
     use vortex::expr::col;
     use vortex::expr::lit;
     use vortex::expr::lt;
@@ -594,7 +569,6 @@ mod tests {
     use vortex::file::VortexFile;
     use vortex::file::WriteOptionsSessionExt as _;
     use vortex::io::runtime::BlockingRuntime as _;
-    use vortex::scan::selection::Selection;
 
     use super::V3FileScan;
     use super::V3TableScan;
@@ -604,6 +578,9 @@ mod tests {
     use super::is_remote_path;
     use crate::RUNTIME;
     use crate::SESSION;
+    use crate::file_plan::OpenedFile;
+    use crate::formats::ScandalFormat;
+    use crate::formats::vortex_file_metadata;
     use crate::native_io::DuckDbIo;
     use crate::native_io::IoWait;
     use crate::native_io::ObjectReader;
@@ -611,7 +588,9 @@ mod tests {
     use crate::native_io::RegisteredObject;
     use crate::native_io::Waiting;
     use crate::native_io::read_with;
+    use crate::scan_request::FileRows;
     use crate::table_function::optimize_and_bind;
+    use crate::table_scan::TableFiles;
 
     struct LocalFileReader;
 
@@ -669,6 +648,20 @@ mod tests {
         DuckDbIo::new(scheduler, Arc::new(LocalFileReader))
     }
 
+    /// A request projecting `projection` of the rows `filter` keeps, scanned by `workers`.
+    fn request(
+        filter: Option<BoundExpression>,
+        projection: BoundExpression,
+        workers: usize,
+    ) -> FileScanRequest {
+        let blueprint =
+            Blueprint::compile_emit_with_session(filter, Emit::Project(projection), &SESSION);
+        FileScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
+            expected_workers: workers,
+            ..ScanHints::default()
+        })
+    }
+
     #[test]
     fn test_filtered_single_file_allows_parallel_worker_joins_and_caps_tiny_file() {
         let (_multi_tmp, multi_file) = write_test_file(700_000);
@@ -678,22 +671,14 @@ mod tests {
         let filter = optimize_and_bind(lt(col("b"), lit(250i64)), &dtype).unwrap();
         let projection =
             optimize_and_bind(pack([("a", col("a"))], dtype.nullability()), &dtype).unwrap();
-        let query_plan = VortexQueryPlan::compile_project_with_session(
-            Some(filter),
-            projection,
-            &dtype,
-            &SESSION,
-        );
+        let request = request(Some(filter), projection, 4);
 
-        let scan_file = multi_file.scan_file();
         let v3_scan = V3FileScan::try_new(
-            &multi_file,
+            vortex_file_metadata(multi_file.footer(), &*multi_file.scan_file().segments).unwrap(),
             &multi_path,
-            Arc::clone(&scan_file.segments),
             test_duckdb_io(4),
-            &query_plan,
-            None,
-            &Selection::All,
+            request.clone(),
+            FileRows::All,
             4,
         )
         .unwrap();
@@ -755,15 +740,12 @@ mod tests {
         // A single-morsel tiny file (`1_000` rows) must remain capped at 1 worker.
         let (tiny_tmp, tiny_file) = write_test_file(1_000);
         let tiny_path = tiny_tmp.path().to_string_lossy().into_owned();
-        let tiny_scan_file = tiny_file.scan_file();
         let tiny_v3 = V3FileScan::try_new(
-            &tiny_file,
+            vortex_file_metadata(tiny_file.footer(), &*tiny_file.scan_file().segments).unwrap(),
             &tiny_path,
-            Arc::clone(&tiny_scan_file.segments),
             test_duckdb_io(4),
-            &query_plan,
-            None,
-            &Selection::All,
+            request,
+            FileRows::All,
             4,
         )
         .unwrap();
@@ -800,26 +782,21 @@ mod tests {
         ];
         let dtype = f0.dtype().clone();
         let projection = optimize_and_bind(root(), &dtype).unwrap();
-        let query_plan = Arc::new(VortexQueryPlan::compile_project_with_session(
-            None, projection, &dtype, &SESSION,
-        ));
+        let request = Arc::new(request(None, projection, 4));
         let io = test_duckdb_io(4);
+        let format = ScandalFormat::Vortex.file_format(&[], false).unwrap();
+        let table =
+            Arc::new(TableFiles::bind(format, Arc::from("progress-test"), &paths[0], &io).unwrap());
         let registered: Vec<RegisteredObject> = paths
             .iter()
             .map(|path| io.register_object(ObjectSpec::nvme(path.as_ref(), None)))
             .collect();
         let files = registered
             .iter()
-            .map(|object| {
-                Arc::new(Plan::Lazy(Arc::new(VortexLazyTableFile::new(
-                    object.id(),
-                    dtype.clone(),
-                    SESSION.clone(),
-                    Arc::clone(&query_plan),
-                ))))
-            })
+            .zip(&paths)
+            .map(|(object, path)| table.lazy_file(path, object.id(), &request))
             .collect();
-        let blueprint = Arc::clone(query_plan.blueprint());
+        let blueprint = Arc::clone(&request.blueprint);
         let table_scan = V3TableScan::open(files, registered, dtype, io, blueprint, 4);
 
         let mut worker = table_scan.worker();
@@ -913,21 +890,16 @@ mod tests {
         let path = tmp.path().to_string_lossy().into_owned();
         let dtype = file.dtype().clone();
         let projection = optimize_and_bind(root(), &dtype).unwrap();
-        let query_plan = Arc::new(VortexQueryPlan::compile_project_with_session(
-            None, projection, &dtype, &SESSION,
-        ));
+        let request = request(None, projection, 4);
 
         // 1. Dropping `V3FileScan` must unregister its `ObjectId` from the shared `IoScheduler`.
         let io = test_duckdb_io(4);
-        let scan_file = file.scan_file();
         let v3_scan = V3FileScan::try_new(
-            &file,
+            vortex_file_metadata(file.footer(), &*file.scan_file().segments).unwrap(),
             &path,
-            Arc::clone(&scan_file.segments),
             io.clone(),
-            &query_plan,
-            None,
-            &Selection::All,
+            request.clone(),
+            FileRows::All,
             4,
         )
         .unwrap();
@@ -946,21 +918,18 @@ mod tests {
         //    the worker cap to `max_workers` once expansion reveals multiple chunks.
         let lazy_io = test_duckdb_io(4);
         let registered = lazy_io.register_object(ObjectSpec::nvme(path.as_str(), None));
-        let lazy_node = Arc::new(
-            VortexLazyTableFile::new(
-                registered.id(),
-                dtype,
-                SESSION.clone(),
-                Arc::clone(&query_plan),
-            )
-            .with_cached_footer(file.footer().clone()),
-        );
+        let blueprint = Arc::clone(&request.blueprint);
+        let lazy_node = Arc::new(OpenedFile::new(
+            vortex_file_metadata(file.footer(), &*file.scan_file().segments).unwrap(),
+            registered.id(),
+            Arc::new(request),
+        ));
         let lazy_plan = Arc::new(Plan::Lazy(lazy_node));
         assert!(contains_lazy(&lazy_plan));
         let scan = Arc::new(
             Scan::open_with_scheduler(
                 lazy_plan,
-                Arc::clone(query_plan.blueprint()),
+                blueprint,
                 Arc::clone(lazy_io.scheduler()),
                 OrderMode::Unordered,
             )

@@ -28,6 +28,7 @@ use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_file::Footer;
+use vortex_layout::segments::SegmentSource;
 use vortex_session::VortexSession;
 
 pub use self::zone_stats::{CachedVortexZoneBounds, VortexZoneStatEntry};
@@ -108,6 +109,18 @@ impl VortexFileMetadata {
             .open_sans_io(scheduler.object_len(object), io)
             .await?;
         let zone_segments = Self::prefetch_zone_segments(&footer, object, io).await?;
+        Ok(Self::new(footer, zone_segments, session))
+    }
+
+    /// The metadata of a file a host already opened through its own Vortex reader, from the
+    /// reader's `footer`, with every zoned column's zone-map segment requested from the reader's
+    /// `segments` (which often holds them from the footer read), so the file is not read twice.
+    pub async fn from_reader(
+        footer: Footer,
+        segments: &dyn SegmentSource,
+        session: VortexSession,
+    ) -> VortexResult<Self> {
+        let zone_segments = Self::request_zone_segments(&footer, segments).await?;
         Ok(Self::new(footer, zone_segments, session))
     }
 

@@ -46,6 +46,7 @@ use crate::duckdb::BindResultRef;
 use crate::duckdb::DataChunkRef;
 use crate::exporter::ArrayExporter;
 use crate::exporter::ConversionCache;
+use crate::formats::vortex_file_metadata;
 use crate::native_io::IoWait;
 use crate::native_io::Polled;
 use crate::native_io::Waiting;
@@ -233,20 +234,11 @@ pub fn reader_initialize(file: &mut OpenFileReader, global: &GlobalState) -> Vor
             .as_ref()
             .vortex_expect("scan_v3 global state missing native_io")
             .clone();
-        let query_plan = global
-            .v3_query_plan
-            .as_deref()
-            .vortex_expect("scan_v3 global state missing v3_query_plan");
-        let scan = V3FileScan::try_new(
-            &state.file,
-            &state.path,
-            Arc::clone(&state.scan_file.segments),
-            io,
-            query_plan,
-            global.filter.row_range.clone(),
-            &global.filter.row_selection,
-            global.max_threads,
-        )?;
+        let metadata = vortex_file_metadata(state.file.footer(), &*state.scan_file.segments)?;
+        let rows = global.filter.file_rows(metadata.row_count());
+        let request = global.file_scan_request(global.max_threads, is_remote_path(&state.path));
+        let scan =
+            V3FileScan::try_new(metadata, &state.path, io, request, rows, global.max_threads)?;
         if state.v3.set(scan).is_err() {
             vortex_panic!("file initialized twice");
         }
@@ -388,9 +380,9 @@ fn next_split_item(
                     Polled::Ready(None) => {
                         if !global.aggregates.is_empty()
                             && global
-                                .v3_query_plan
+                                .v3_blueprint
                                 .as_ref()
-                                .is_some_and(|qp| qp.blueprint().is_aggregate())
+                                .is_some_and(|blueprint| blueprint.is_aggregate())
                         {
                             let mut worker_agg = worker.take_agg_state();
                             let mut agg_guard = global.aggregate_state.lock();

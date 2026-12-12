@@ -156,6 +156,7 @@ pub struct ParquetPlanBuilder {
     dynamic_zone_cols: Vec<FieldId>,
     skip_runtime_zone_index: bool,
     file_deletes: Option<Arc<dyn DeleteSource>>,
+    bloom_store: Option<Arc<ParquetBloomStore>>,
 }
 
 impl ParquetPlanBuilder {
@@ -222,6 +223,7 @@ impl ParquetPlanBuilder {
             dynamic_zone_cols: Vec::new(),
             skip_runtime_zone_index: false,
             file_deletes: None,
+            bloom_store: None,
         }
     }
 
@@ -258,6 +260,22 @@ impl ParquetPlanBuilder {
     pub fn with_file_deletes(mut self, deletes: Option<Arc<dyn DeleteSource>>) -> Self {
         self.file_deletes = deletes;
         self
+    }
+
+    /// Reads bloom filters through `store`, which may already hold those an earlier pruning pass
+    /// of the same file read, rather than through a store of the plan's own.
+    #[must_use]
+    pub fn with_bloom_store(mut self, store: Arc<ParquetBloomStore>) -> Self {
+        self.bloom_store = Some(store);
+        self
+    }
+
+    /// The bloom store the plan reads through: the one [`Self::with_bloom_store`] gave, or a new
+    /// one over `metadata`.
+    fn take_bloom_store(&mut self, metadata: &Arc<ParquetMetaData>) -> Arc<ParquetBloomStore> {
+        self.bloom_store.take().unwrap_or_else(|| {
+            Arc::new(ParquetBloomStore::new(self.object_id, Arc::clone(metadata)))
+        })
     }
 
     /// The file row of row group `rg_idx`'s first row.
@@ -473,10 +491,7 @@ impl ParquetPlanBuilder {
         if !needs_bloom_io {
             return self.build_with_schema_map(metadata, schema_map);
         }
-        let bloom_store = Arc::new(ParquetBloomStore::new(
-            self.object_id,
-            Arc::clone(&metadata),
-        ));
+        let bloom_store = self.take_bloom_store(&metadata);
         let mut live_per_rg = Vec::with_capacity(rg_indices.len());
         for &rg_idx in &rg_indices {
             if rg_idx >= metadata.num_row_groups() {
@@ -513,14 +528,11 @@ impl ParquetPlanBuilder {
 
     /// Lowers `metadata` with a precomputed `ParquetSchemaMap` into `scandal::Plan`.
     pub fn build_with_schema_map(
-        self,
+        mut self,
         metadata: Arc<ParquetMetaData>,
         schema_map: ParquetSchemaMap,
     ) -> VortexResult<Arc<Plan>> {
-        let bloom_store = Arc::new(ParquetBloomStore::new(
-            self.object_id,
-            Arc::clone(&metadata),
-        ));
+        let bloom_store = self.take_bloom_store(&metadata);
         let rg_indices: Vec<usize> = match self.surviving_row_groups {
             Some(ref rgs) => rgs
                 .iter()

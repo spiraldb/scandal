@@ -7,14 +7,12 @@
 //! `read_vortex` uses DuckDB's multi-file reader (one file scan at a time). Here all files form a
 //! single `Plan::Concat` of lazy per-file nodes inside one `Scan`: binding reads only the first
 //! file's metadata, and every DuckDB thread runs one `Worker` across the whole scan, opening files
-//! on DuckDB's async pool and stealing chunks across files. A [`TableFormat`] supplies the
-//! format-specific part; [`TABLE_SCAN_FUNCTIONS`] lists the built-in functions, and
-//! [`DatabaseRef::register_table_scan`](crate::DatabaseRef::register_table_scan) adds custom ones.
+//! on DuckDB's async pool and stealing chunks across files. Every file is opened and planned
+//! through the [`FileFormat`](scandal::format::FileFormat) its function's
+//! [`TableFormat`](crate::formats::TableFormat) names.
 
-mod duckdb;
-mod format;
-mod parquet;
-mod vortex;
+mod cache;
+mod files;
 
 use std::sync::Arc;
 
@@ -22,19 +20,14 @@ use ::vortex::array::ExecutionCtx;
 use ::vortex::array::VortexSessionExecute as _;
 use ::vortex::error::VortexExpect;
 use ::vortex::error::VortexResult;
+use ::vortex::error::vortex_bail;
 use ::vortex::error::vortex_err;
+use ::vortex::scan::selection::Selection;
 use scandal::io::IoScheduler;
 use scandal::plan::Plan;
 
-pub use self::duckdb::DuckDbTableFormat;
-pub use self::format::BoundTable;
-pub(crate) use self::format::FormatRef;
-pub(crate) use self::format::TABLE_SCAN_FUNCTIONS;
-pub use self::format::TableFormat;
-pub use self::format::TableQuery;
-pub use self::format::file_spec;
-pub use self::parquet::ParquetFormat;
-pub use self::vortex::VortexFormat;
+pub(crate) use self::files::TableFiles;
+pub(crate) use self::files::file_spec;
 use crate::SESSION;
 use crate::cpp;
 use crate::duckdb::BindResultRef;
@@ -43,6 +36,7 @@ use crate::duckdb::TableInitInput;
 use crate::exporter::ArrayExporter;
 use crate::exporter::ConversionCache;
 use crate::file_reader::ReaderScan;
+use crate::formats::FormatRef;
 use crate::native_io::DuckDbFileSystem;
 use crate::native_io::DuckDbIo;
 use crate::native_io::Polled;
@@ -71,8 +65,8 @@ pub(crate) struct TableBindState {
     pub bind: BindState,
     /// The table's files as DuckDB names them, in table order.
     paths: Vec<Arc<str>>,
-    /// The table's schema and per-file plans, with whatever metadata the format caches.
-    table: Arc<dyn BoundTable>,
+    /// The table's files, bound to the first one's type.
+    table: Arc<TableFiles>,
 }
 
 impl TableBindState {
@@ -101,17 +95,25 @@ pub(crate) fn table_scan_bind(
         Arc::new(IoScheduler::new(default_io_limits(is_remote), None)),
         Arc::new(reader),
     );
-    let table = format.bind(first_path, args, &io)?;
+    let file_format = format.file_format(&args, is_remote)?;
+    // The cache key: the format, and the arguments that pick what it reads of each file.
+    let reader: Arc<str> = Arc::from(
+        std::iter::once(file_format.name())
+            .chain(args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("\0"),
+    );
+    let table = TableFiles::bind(file_format, reader, first_path, &io)?;
     let bind = BindState::from_dtype(
         table.dtype().clone(),
-        table.first_file_row_count(),
+        table.first_file_rows(),
         is_remote,
         result,
     )?;
     Ok(TableBindState {
         bind,
         paths: paths.into_iter().map(Arc::from).collect(),
-        table,
+        table: Arc::new(table),
     })
 }
 
@@ -146,16 +148,17 @@ pub(crate) fn table_scan_init_global(
         .as_ref()
         .vortex_expect("table scan missing native_io")
         .clone();
-    let query_plan = global
-        .v3_query_plan
-        .as_ref()
-        .vortex_expect("table scan missing v3_query_plan");
+    let blueprint = Arc::clone(
+        global
+            .v3_blueprint
+            .as_ref()
+            .vortex_expect("table scan missing v3_blueprint"),
+    );
     let rows = table
         .bind
         .first_file_row_count
         .saturating_mul(table.file_count());
-    let projected_dtype = query_plan
-        .blueprint()
+    let projected_dtype = blueprint
         .projection()
         .map_or(&table.bind.dtype, |expr| expr.dtype());
     let projected_cols = projected_dtype
@@ -172,21 +175,16 @@ pub(crate) fn table_scan_init_global(
         .min(global.max_threads)
         .max(1);
 
-    let query = TableQuery {
-        plan: query_plan,
-        row_range: global.filter.row_range.clone(),
-        selection: &global.filter.row_selection,
-        expected_workers,
-    };
+    ensure_whole_files(&global)?;
+    let request = Arc::new(global.file_scan_request(expected_workers, table.bind.is_remote));
     let mut registered = Vec::with_capacity(table.paths.len());
     let mut files: Vec<Arc<Plan>> = Vec::with_capacity(table.paths.len());
     for path in &table.paths {
         let object = io.register_object(file_spec(path));
-        files.push(table.table.lazy_file(path, object.id(), &query)?);
+        files.push(table.table.lazy_file(path, object.id(), &request));
         registered.push(object);
     }
 
-    let blueprint = Arc::clone(query_plan.blueprint());
     let scan = V3TableScan::open(
         files,
         registered,
@@ -200,6 +198,15 @@ pub(crate) fn table_scan_init_global(
         scan,
         max_threads,
     })
+}
+
+/// Fails unless the query scans whole files: the table-scan functions advertise no
+/// `file_row_number` column, so no per-file row filter should arrive.
+fn ensure_whole_files(global: &GlobalState) -> VortexResult<()> {
+    if global.filter.row_range.is_some() || !matches!(global.filter.row_selection, Selection::All) {
+        vortex_bail!("table scans do not support file row filters");
+    }
+    Ok(())
 }
 
 /// Per-thread state for a table scan: one Scan v3 [`V3TableWorker`] kept across files.
