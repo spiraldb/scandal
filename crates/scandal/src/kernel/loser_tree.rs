@@ -9,7 +9,8 @@ use std::cmp::Ordering;
 use smallvec::SmallVec;
 
 /// Duplicate-key resolution policy across $K$ sorted runs (ordered `0..K` from oldest to newest,
-/// or carrying explicit sequence numbers; higher `stream_idx` = newer write in `LastWriteWins`).
+/// with higher `stream_idx` representing newer writes in `LastWriteWins`).
+/// `LastWriteWins` and `Combine` require keys to be unique within each input run.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MergePolicy {
     /// Emit every row from every stream in `(key, stream_idx)` stable order.

@@ -31,6 +31,9 @@ use crate::registry::{
 use crate::splits::inspect_field_splits;
 use crate::stats::{VortexFileZoneSource, VortexZonePruner};
 
+#[cfg(feature = "probe")]
+pub(crate) mod run;
+
 /// Workers a plan's natural chunk windows are split for.
 const EXPECTED_WORKERS: usize = 16;
 
@@ -227,7 +230,7 @@ impl VortexPlanBuilder {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "probe"))]
     /// Configures intra-chunk morsel target rows (`None` aligns morsels strictly to natural
     /// `ChunkedLayout` boundaries — ideal for high-latency cloud object storage so zero chunks
     /// are split across separate round-trips!).

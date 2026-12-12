@@ -1,0 +1,270 @@
+//! Batched acquisition of sorted key bounds across runs and physical groups.
+
+use std::fmt;
+use std::sync::Arc;
+
+use vortex_array::buffer::BufferHandle;
+use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+
+use super::ZoneKeySpans;
+use crate::io::{
+    IoScheduler, IoScope, IoSession, Priority, ReadBatch, ReadBatchBuilder, ReadBatchStep,
+    ReadTarget,
+};
+use crate::kernel::{CompositeKeySpec, SortOrder};
+use crate::plan::{FieldId, Plan};
+use crate::sync::Waiter;
+
+type Decoder<K> =
+    Box<dyn FnOnce(BufferHandle, SortOrder) -> VortexResult<Option<ZoneKeySpans<K>>> + Send>;
+
+/// Statistics reads for one sorted run. The physical plan and scheduler identify
+/// the open file. The format must derive the plan, read targets and decoders
+/// from the same snapshot and physical key. The scheduler checks object
+/// consistency across reads but cannot verify a decoder's provenance. Keep
+/// this construction private to the opened format object.
+pub struct KeySpanFetch<K> {
+    plan: Arc<Plan>,
+    scheduler: Arc<IoScheduler>,
+    key: FieldId,
+    composite: Option<CompositeKeySpec>,
+    groups: Vec<(ReadTarget, Decoder<K>)>,
+}
+
+impl<K> KeySpanFetch<K> {
+    /// Starts a description without submitting I/O. Empty descriptions cost no reads.
+    #[must_use]
+    pub fn new(
+        plan: Arc<Plan>,
+        scheduler: Arc<IoScheduler>,
+        key: FieldId,
+        composite: Option<CompositeKeySpec>,
+    ) -> Self {
+        Self {
+            plan,
+            scheduler,
+            key,
+            composite,
+            groups: Vec::new(),
+        }
+    }
+
+    /// Adds a physical group in row order. Return file-relative ranges, or
+    /// `None` for unknown bounds. A gap prevents whole-run merge passthrough.
+    pub fn push(
+        &mut self,
+        target: ReadTarget,
+        decode: impl FnOnce(BufferHandle, SortOrder) -> VortexResult<Option<ZoneKeySpans<K>>>
+        + Send
+        + 'static,
+    ) {
+        self.groups.push((target, Box::new(decode)));
+    }
+}
+
+pub(crate) struct KeySpanWave<K> {
+    batch: ReadBatch,
+    runs: Vec<(usize, Vec<Decoder<K>>)>,
+}
+
+impl<K> fmt::Debug for KeySpanWave<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeySpanWave")
+            .field("batch", &self.batch)
+            .field("runs", &self.runs.len())
+            .finish()
+    }
+}
+
+impl<K> KeySpanWave<K> {
+    pub(crate) fn submit<'a>(
+        fetches: Vec<(usize, KeySpanFetch<K>)>,
+        plan: impl Fn(usize) -> Option<&'a Arc<Plan>>,
+        key: FieldId,
+        composite: Option<&CompositeKeySpec>,
+        scope: &IoScope,
+        session: &mut IoSession,
+        requests: &mut usize,
+    ) -> VortexResult<Option<Self>> {
+        let mut builder = ReadBatchBuilder::default();
+        let mut runs = Vec::new();
+        for (index, fetch) in fetches {
+            let Some((first, _)) = fetch.groups.first() else {
+                continue;
+            };
+            vortex_ensure!(
+                plan(index).is_some_and(|p| Arc::ptr_eq(p, &fetch.plan))
+                    && Arc::ptr_eq(scope.scheduler(), &fetch.scheduler)
+                    && fetch.key == key
+                    && fetch.composite.as_ref() == composite
+                    && fetch
+                        .groups
+                        .iter()
+                        .all(|(target, _)| target.object == first.object),
+                "Key metadata does not belong to sorted run {index}"
+            );
+            let mut decoders = Vec::with_capacity(fetch.groups.len());
+            for (target, decode) in fetch.groups {
+                builder.add_fetch(target);
+                decoders.push(decode);
+            }
+            runs.push((index, decoders));
+        }
+        if runs.is_empty() {
+            return Ok(None);
+        }
+        *requests += builder.fetch_len();
+        let batch = session.submit_batch(builder, Priority::Pioneer);
+        scope.flush(session);
+        Ok(Some(Self { batch, runs }))
+    }
+
+    /// ReadBatch returns handles in slot order, including duplicate targets.
+    /// Consume every slot even when a group is unknown. The probe accepts
+    /// sparse coverage and merge validates a complete partition before use.
+    pub(crate) fn poll(
+        &mut self,
+        order: SortOrder,
+        mut install: impl FnMut(usize, ZoneKeySpans<K>) -> VortexResult<()>,
+    ) -> VortexResult<Option<Waiter>> {
+        let mut handles = match self.batch.poll() {
+            ReadBatchStep::Blocked(waiter) => return Ok(Some(waiter)),
+            ReadBatchStep::Ready(result) => result.map_err(|e| vortex_err!("{e}"))?.into_iter(),
+        };
+        for (index, groups) in self.runs.drain(..) {
+            let mut spans = Vec::new();
+            for decode in groups {
+                let handle = handles
+                    .next()
+                    .ok_or_else(|| vortex_err!("Missing key metadata slot"))?;
+                if let Some(group) = decode(handle, order)? {
+                    if spans.is_empty() {
+                        spans = group;
+                    } else {
+                        spans.extend(group);
+                    }
+                }
+            }
+            if !spans.is_empty() {
+                install(index, spans)?;
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use vortex_array::buffer::BufferHandle;
+    use vortex_array::dtype::DType;
+    use vortex_buffer::ByteBuffer;
+    use vortex_error::VortexResult;
+
+    use super::{Decoder, KeySpanFetch, KeySpanWave};
+    use crate::io::{BatchSlotId, ByteRead, IoScheduler, ObjectId, ReadBatch, ReadTarget};
+    use crate::kernel::{SortOrder, ZoneKeySpan};
+    use crate::plan::{FieldId, Plan};
+
+    #[test]
+    fn rejects_misbound_groups_before_submitting_any_run() {
+        let scheduler = Arc::new(IoScheduler::default());
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let plan = Arc::new(Plan::Empty { dtype: DType::Null });
+        let key = FieldId(0);
+        let fetch = || {
+            let mut fetch =
+                KeySpanFetch::<i64>::new(Arc::clone(&plan), Arc::clone(&scheduler), key, None);
+            fetch.push(
+                ReadTarget::new(ObjectId(0), ByteRead::range(0, 8)),
+                |_, _| Ok(None),
+            );
+            fetch
+        };
+        let mut wrong_file = fetch();
+        wrong_file.plan = Arc::new(Plan::Empty { dtype: DType::Null });
+        let mut wrong_namespace = fetch();
+        wrong_namespace.scheduler = Arc::new(IoScheduler::default());
+        let mut wrong_key = fetch();
+        wrong_key.key = FieldId(1);
+        let mut mixed_objects = fetch();
+        mixed_objects.push(
+            ReadTarget::new(ObjectId(1), ByteRead::range(8, 8)),
+            |_, _| Ok(None),
+        );
+        for mismatch in [wrong_file, wrong_namespace, wrong_key, mixed_objects] {
+            let mut requests = 0;
+            let result = KeySpanWave::submit(
+                vec![(0, fetch()), (1, mismatch)],
+                |_| Some(&plan),
+                key,
+                None,
+                &scope,
+                &mut session,
+                &mut requests,
+            );
+            assert!(result.is_err());
+            assert_eq!(requests, 0);
+        }
+    }
+
+    fn group(row: u64) -> Decoder<i64> {
+        Box::new(move |handle, _| {
+            let key = handle.as_host().as_slice()[0];
+            Ok((key != 0).then(|| {
+                let value = i64::from(key);
+                vec![(
+                    row..row + 1,
+                    ZoneKeySpan::Bounded {
+                        min: value,
+                        max: value,
+                        has_nulls: false,
+                    },
+                )]
+            }))
+        })
+    }
+
+    #[test]
+    fn missing_middle_group_preserves_slot_order_and_other_runs() -> VortexResult<()> {
+        let batch = ReadBatch::with_slots(5);
+        let mut wave = KeySpanWave {
+            batch: batch.clone(),
+            runs: vec![
+                (0, vec![group(0), group(1), group(2)]),
+                (2, vec![group(0), group(1)]),
+            ],
+        };
+        let mut installed = Vec::new();
+        let mut install = |run, spans| {
+            installed.push((run, spans));
+            Ok(())
+        };
+        let order = SortOrder::ascending_sql();
+        for (slot, key) in [(4, 52), (2, 33), (0, 11), (3, 41), (1, 0)] {
+            assert!(wave.poll(order, &mut install)?.is_some());
+            batch.complete_slot(
+                BatchSlotId(slot),
+                Ok(BufferHandle::new_host(ByteBuffer::full(key, 1))),
+            );
+        }
+        assert!(wave.poll(order, install)?.is_none());
+        assert_eq!(installed.len(), 2);
+        assert_eq!(installed[0].0, 0);
+        assert_eq!(installed[1].0, 2);
+        let sparse = &installed[0].1;
+        assert_eq!(sparse.len(), 2);
+        assert_eq!(sparse[1].0, 2..3);
+        assert!(matches!(sparse[1].1, ZoneKeySpan::Bounded { min: 33, .. }));
+        assert!(!ZoneKeySpan::covers(sparse, 3, order));
+        let complete = &installed[1].1;
+        assert!(ZoneKeySpan::covers(complete, 2, order));
+        assert!(matches!(
+            complete[0].1,
+            ZoneKeySpan::Bounded { min: 41, .. }
+        ));
+        Ok(())
+    }
+}

@@ -5,10 +5,11 @@ use std::cmp::Ordering;
 
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::{Chunked, ChunkedArray, PrimitiveArray};
+use vortex_array::dtype::{DType, NativePType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::BufferMut;
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_bail};
 use vortex_row::{RowEncoder, RowSortField};
 
 use crate::kernel::{NullsOrder, ProbeKey, RowKey, RowKeyTable, SortDirection, SortOrder};
@@ -26,6 +27,12 @@ pub enum ExtractedKeys<K> {
 
 /// Ordered sort-key contract for $K$-way `Merge` (`LoserTree` + `ZoneKeySpan` passthrough).
 pub trait MergeKey: ProbeKey + Send + Sync + 'static {
+    /// Whether this key implementation can compare values of the given column type.
+    /// Custom keys with a restricted physical representation should override this.
+    fn accepts_dtype(_dtype: &DType) -> bool {
+        true
+    }
+
     /// Extracts a vector of `Option<Self>` (`None` = SQL `NULL`) from a decoded key column array.
     fn extract_column(arr: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<Self>>> {
         Self::from_column(arr, ctx)
@@ -124,9 +131,24 @@ impl<K: MergeKey> NullableKey<K> {
     }
 }
 
+fn checked_primitive<T: NativePType>(
+    arr: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<PrimitiveArray> {
+    let prim = arr.clone().execute::<PrimitiveArray>(ctx)?;
+    if prim.ptype() != T::PTYPE {
+        vortex_bail!("Merge expected {} keys, decoded {}", T::PTYPE, prim.ptype());
+    }
+    Ok(prim)
+}
+
 macro_rules! impl_prim_merge_key {
     ($t:ty) => {
         impl MergeKey for $t {
+            fn accepts_dtype(dtype: &DType) -> bool {
+                matches!(dtype, DType::Primitive(ptype, _) if *ptype == Self::PTYPE)
+            }
+
             fn extract_keys_fast(
                 arr: &ArrayRef,
                 ctx: &mut ExecutionCtx,
@@ -138,7 +160,7 @@ macro_rules! impl_prim_merge_key {
                 {
                     let mut buf = BufferMut::<$t>::with_capacity(len);
                     for ch in chunked.iter_chunks() {
-                        let p = ch.clone().execute::<PrimitiveArray>(ctx)?;
+                        let p = checked_primitive::<$t>(ch, ctx)?;
                         buf.extend_from_slice(p.as_slice::<$t>());
                     }
                     let validity = if !arr.dtype().is_nullable() {
@@ -150,7 +172,7 @@ macro_rules! impl_prim_merge_key {
                     };
                     PrimitiveArray::new(buf.freeze(), validity)
                 } else {
-                    arr.clone().execute::<PrimitiveArray>(ctx)?
+                    checked_primitive::<$t>(arr, ctx)?
                 };
                 if mask.all_true() {
                     return Ok(ExtractedKeys::NonNullPrim(prim));
@@ -187,7 +209,7 @@ macro_rules! impl_prim_merge_key {
                         all_valid = false;
                     }
                     masks.push(m);
-                    let p = ch.clone().execute::<PrimitiveArray>(ctx)?;
+                    let p = checked_primitive::<$t>(ch, ctx)?;
                     buf.extend_from_slice(p.as_slice::<$t>());
                 }
                 if all_valid {
@@ -219,7 +241,7 @@ macro_rules! impl_prim_merge_key {
 
             #[inline]
             fn borrow_prim_slice(prim: &PrimitiveArray) -> Option<&[Self]> {
-                Some(prim.as_slice::<$t>())
+                (prim.ptype() == Self::PTYPE).then(|| prim.as_slice::<$t>())
             }
         }
     };
@@ -232,6 +254,10 @@ impl_prim_merge_key!(u64);
 impl_prim_merge_key!(f64);
 
 impl MergeKey for String {
+    fn accepts_dtype(dtype: &DType) -> bool {
+        dtype.is_utf8()
+    }
+
     fn extract_keys_ordered_from_chunks(
         chunks: &[ArrayRef],
         order: SortOrder,
@@ -243,6 +269,10 @@ impl MergeKey for String {
 }
 
 impl MergeKey for Vec<u8> {
+    fn accepts_dtype(dtype: &DType) -> bool {
+        dtype.is_binary() || dtype.is_utf8()
+    }
+
     fn extract_keys_ordered_from_chunks(
         chunks: &[ArrayRef],
         order: SortOrder,
@@ -254,6 +284,22 @@ impl MergeKey for Vec<u8> {
 }
 
 impl MergeKey for RowKey {
+    fn accepts_dtype(dtype: &DType) -> bool {
+        // RowEncoder requires a well-defined ordering on every nested field.
+        match dtype {
+            DType::Null
+            | DType::Bool(_)
+            | DType::Primitive(..)
+            | DType::Decimal(..)
+            | DType::Utf8(_)
+            | DType::Binary(_) => true,
+            DType::List(elem, _) | DType::FixedSizeList(elem, ..) => Self::accepts_dtype(elem),
+            DType::Struct(fields, _) => fields.fields().all(|field| Self::accepts_dtype(&field)),
+            DType::Map(map, _) => Self::accepts_dtype(&map.entries_dtype()),
+            _ => false,
+        }
+    }
+
     fn extract_column(arr: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<Self>>> {
         let table = encode_single_col_chunks_to_row_table(
             std::slice::from_ref(arr),

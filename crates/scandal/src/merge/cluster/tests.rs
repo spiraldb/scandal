@@ -90,11 +90,29 @@ fn uncertain_replacement_cannot_be_treated_as_an_exhausted_run() {
     ] {
         let order = SortOrder::ascending_sql();
         let mut runs = [run([1, 3]), run([2])];
+        let known = replacement.is_some();
         runs[0].zones[1].1 = replacement;
         let mut cached = None;
         let first = ZoneClusterPlanner::try_pop_passthrough(&mut runs, &mut cached, order);
         assert_eq!(first.map(|(s, _, _)| s), Some(0));
-        assert!(ZoneClusterPlanner::try_pop_passthrough(&mut runs, &mut cached, order).is_none());
-        assert_eq!(runs.map(|r| r.zone_cursor), [1, 0]);
+        let second = ZoneClusterPlanner::try_pop_passthrough(&mut runs, &mut cached, order);
+        assert_eq!(second.map(|(s, _, _)| s), known.then_some(1));
+        assert_eq!(runs.map(|r| r.zone_cursor), [1, usize::from(known)]);
     }
+}
+
+#[test]
+fn nulls_last_does_not_seed_a_cluster_before_non_null_keys() {
+    let mut runs = [run([0]), run([1, 3]), run([1, 4])];
+    runs[0].zones[0].1 = Some(ZoneKeySpan::NullOnly);
+    let order = SortOrder::ascending_sql();
+    assert_eq!(
+        ZoneClusterPlanner::pop_connected_overlap_cluster(&mut runs, order),
+        [None, Some(0..1), Some(0..1)]
+    );
+    runs[2].zones[1].1 = None;
+    assert_eq!(
+        ZoneClusterPlanner::pop_connected_overlap_cluster(&mut runs, order),
+        [Some(0..1), Some(1..2), Some(1..2)]
+    );
 }

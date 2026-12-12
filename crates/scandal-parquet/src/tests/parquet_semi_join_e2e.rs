@@ -36,7 +36,9 @@ use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{NullsOrder, SortDirection, SortOrder, ZoneKeySpan};
 use scandal::plan::{ColMask, FieldId, IoCx};
 use scandal::scan::{OrderMode, Progress, Scan};
-use scandal::semi_join::{ProbeKey, ProbeProgress, SemiJoin, SemiJoinOrderMode, SemiJoinStats};
+use scandal::semi_join::{
+    ProbeKey, ProbeProgress, SemiJoin, SemiJoinOrderMode, SemiJoinStats, ZoneKeySpans,
+};
 
 const PAGE_ROWS: usize = 1_024;
 const PAGES_PER_RG: usize = 4;
@@ -186,6 +188,19 @@ fn open_parquet_semi_join_uncoalesced<K: ProbeKey>(
     order: SortOrder,
     order_mode: SemiJoinOrderMode,
 ) -> VortexResult<(Arc<IoScheduler>, SemiJoin<K>, PumpStats)> {
+    open_with_spans(file_bytes, key_col, proj_cols, order, order_mode, |spans| {
+        spans
+    })
+}
+
+fn open_with_spans<K: ProbeKey>(
+    file_bytes: &Bytes,
+    key_col: FieldId,
+    proj_cols: ColMask,
+    order: SortOrder,
+    order_mode: SemiJoinOrderMode,
+    select: impl FnOnce(Option<ZoneKeySpans<K>>) -> Option<ZoneKeySpans<K>>,
+) -> VortexResult<(Arc<IoScheduler>, SemiJoin<K>, PumpStats)> {
     let format = ParquetFormat::new(ParquetSession::new());
     let (scheduler, obj_id) = make_uncoalesced_scheduler(file_bytes);
 
@@ -229,7 +244,7 @@ fn open_parquet_semi_join_uncoalesced<K: ProbeKey>(
         order_mode,
         Arc::clone(&scheduler),
     );
-    let sj = match spans {
+    let sj = match select(spans) {
         Some(spans) if !spans.is_empty() => sj.with_zone_spans(spans),
         _ => sj,
     };
@@ -277,7 +292,96 @@ fn run_semi_join_batches<K: ProbeKey>(
 
 #[cfg(test)]
 mod tests {
+    use scandal::host::{HostIoDriver, MemoryObjectDriver};
+    use scandal::kernel::CompositeKeySpec;
+    use scandal::semi_join::MatchMode;
+    use vortex_array::dtype::{FieldNames, FieldPath};
+
     use super::*;
+
+    #[test]
+    fn key_ordered_exclude_merges_on_unprojected_struct_child() -> VortexResult<()> {
+        let session = ParquetSession::new();
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
+        let driver = MemoryObjectDriver::new();
+        let mut runs = Vec::new();
+        // The projected keys tie. Only the hidden child b reverses run order.
+        for (name, b, v) in [("first.parquet", 2_i64, 20_i64), ("second.parquet", 1, 10)] {
+            let key = arrow_array::StructArray::from(vec![
+                (
+                    Arc::new(Field::new("a", DataType::Int64, false)),
+                    Arc::new(Int64Array::from(vec![0_i64])) as ArrowArrayRef,
+                ),
+                (
+                    Arc::new(Field::new("b", DataType::Int64, false)),
+                    Arc::new(Int64Array::from(vec![b])) as ArrowArrayRef,
+                ),
+            ]);
+            let batch = RecordBatch::try_from_iter([
+                ("k", Arc::new(key) as ArrowArrayRef),
+                ("v", Arc::new(Int64Array::from(vec![v])) as ArrowArrayRef),
+            ])
+            .map_err(|e| vortex_err!("{e}"))?;
+            let bytes = write_parquet_batches(&[batch], false)?;
+            let len = bytes.len() as u64;
+            let id = scheduler.register(ObjectSpec::new(
+                ObjectIdentity::named(name),
+                64,
+                None,
+                Some(len),
+            ));
+            let metadata = ParquetMetaDataReader::new()
+                .parse_and_finish(&bytes)
+                .map_err(|e| vortex_err!("{e}"))?;
+            driver.insert(id, bytes);
+            let plan = ParquetPlanBuilder::new(session.clone(), id)
+                .with_file_len(len)
+                .build(Arc::new(metadata))?;
+            runs.push((plan, None));
+        }
+
+        let mut probe = SemiJoin::open_composite_runs(
+            runs,
+            CompositeKeySpec::single(FieldId(0), SortOrder::ascending_sql()),
+            ColMask::from_paths([
+                FieldPath::from_name("k").push("a"),
+                FieldPath::from_name("v"),
+            ]),
+            SemiJoinOrderMode::KeyOrdered,
+            Arc::clone(&scheduler),
+        )
+        .with_match_mode(MatchMode::Exclude);
+        probe.finish_keys();
+
+        let mut ctx = session.create_execution_ctx();
+        let mut values = Vec::new();
+        loop {
+            match probe.step()? {
+                ProbeProgress::Batch(batch) => {
+                    let rows = batch.execute::<StructArray>(&mut ctx)?;
+                    assert_eq!(rows.names(), &FieldNames::from(["k", "v"]));
+                    let key = rows
+                        .unmasked_field(0)
+                        .clone()
+                        .execute::<StructArray>(&mut ctx)?;
+                    assert_eq!(key.names(), &FieldNames::from(["a"]));
+                    let v = rows
+                        .unmasked_field(1)
+                        .clone()
+                        .execute::<PrimitiveArray>(&mut ctx)?;
+                    values.extend_from_slice(v.as_slice::<i64>());
+                }
+                ProbeProgress::Blocked(_) => {
+                    driver.drive_sync(&scheduler, 64);
+                }
+                ProbeProgress::Yield => {}
+                ProbeProgress::NeedKeys { .. } => vortex_bail!("keys already finished"),
+                ProbeProgress::Done => break,
+            }
+        }
+        assert_eq!(values, [10, 20]);
+        Ok(())
+    }
 
     #[test]
     fn parquet_semi_join_sorted_int64_plain_and_dict_selectivities() -> VortexResult<()> {
@@ -475,6 +579,103 @@ mod tests {
                     full_io.bytes
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parquet_sorted_nan_matches_probe_without_evidence() -> VortexResult<()> {
+        check_nan_probe(SortDirection::Ascending, f64::NAN)?;
+        check_nan_probe(SortDirection::Descending, -f64::NAN)
+    }
+
+    fn check_nan_probe(direction: SortDirection, nan: f64) -> VortexResult<()> {
+        enum Evidence {
+            None,
+            Direct,
+            Planned,
+        }
+
+        let session = ParquetSession::new();
+        let n = RG_ROWS + PAGE_ROWS;
+        let mut keys = (0..n)
+            .map(|i| if i + 3 >= n { nan } else { i as f64 })
+            .collect::<Vec<_>>();
+        let first = if direction == SortDirection::Descending {
+            keys.reverse();
+            0
+        } else {
+            n as i64 - 3
+        };
+        let batch = RecordBatch::try_from_iter([
+            ("key", Arc::new(Float64Array::from(keys)) as ArrowArrayRef),
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(0..n as i64)) as ArrowArrayRef,
+            ),
+        ])
+        .map_err(|e| vortex_err!("{e}"))?;
+        let bytes = write_parquet_batches(&[batch], false)?;
+        let metadata = Arc::new(
+            ParquetMetaDataReader::new()
+                .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Required)
+                .parse_and_finish(&bytes)
+                .map_err(|e| vortex_err!("{e}"))?,
+        );
+        let schema = ParquetSchemaMap::try_new(&metadata, Default::default(), &session)?;
+        let order = SortOrder {
+            direction,
+            nan_eq: true,
+            ..SortOrder::ascending_sql()
+        };
+        let key = FieldId(0);
+        let spans = ParquetStatsExtractor::extract_semi_join_spans::<f64>(
+            &metadata, &schema, key, order, &session,
+        )?;
+        assert!(
+            ParquetStatsExtractor::extract_semi_join_spans_for_row_groups::<f64>(
+                &metadata,
+                &schema,
+                key,
+                Some(&[0, 2]),
+                order,
+                &session,
+            )?
+            .is_empty()
+        );
+        assert!(!spans.is_empty(), "missing direct Parquet spans");
+        for source in [Evidence::None, Evidence::Direct, Evidence::Planned] {
+            let (scheduler, mut probe, _) = open_with_spans::<f64>(
+                &bytes,
+                key,
+                ColMask::from_indices(vec![key, FieldId(1)]),
+                order,
+                SemiJoinOrderMode::KeyOrdered,
+                |planned| match source {
+                    Evidence::None => None,
+                    Evidence::Direct => Some(spans.clone()),
+                    Evidence::Planned => {
+                        assert!(
+                            planned.as_ref().is_some_and(|s| !s.is_empty()),
+                            "missing plan spans"
+                        );
+                        planned
+                    }
+                },
+            )?;
+            let (batches, _, _) =
+                run_semi_join_batches(&mut probe, &scheduler, &[vec![f64::NAN]], &bytes)?;
+            let mut ctx = session.create_execution_ctx();
+            let mut ids = Vec::new();
+            for batch in batches {
+                let rows = batch.execute::<StructArray>(&mut ctx)?;
+                let values = rows
+                    .unmasked_field(1)
+                    .clone()
+                    .execute::<PrimitiveArray>(&mut ctx)?;
+                ids.extend_from_slice(values.as_slice::<i64>());
+            }
+            assert_eq!(ids, [first, first + 1, first + 2]);
         }
         Ok(())
     }

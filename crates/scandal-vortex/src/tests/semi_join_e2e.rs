@@ -54,16 +54,17 @@ use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
-use crate::{VortexCompositeSortedProbeExt, VortexPlanBuilder, VortexSortedProbeExt};
+use crate::{
+    VortexCompositeSortedProbeExt, VortexPlanBuilder, VortexRun, VortexSemiJoinZones,
+    VortexSortedProbeExt,
+};
 use scandal::compile::Blueprint;
 use scandal::format::ScanRequest;
-use scandal::io::{
-    ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
-};
+use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult};
 use scandal::kernel::{
     CompositeKeySpec, NullsOrder, RowKey, SortDirection, SortKeyColumn, SortOrder, ZoneKeySpan,
 };
-use scandal::plan::{ColMask, FieldId, IoCx, Plan};
+use scandal::plan::{ColMask, FieldId, IoCx};
 use scandal::scan::{OrderMode, Progress, Scan};
 use scandal::semi_join::{
     MatchMode, ProbeKey, ProbeProgress, SemiJoin, SemiJoinOrderMode, SemiJoinStats,
@@ -167,13 +168,7 @@ fn open_vortex_uncoalesced(
     session: &VortexSession,
     file_bytes: &ByteBuffer,
     target_morsel_rows: Option<u64>,
-) -> VortexResult<(
-    Arc<IoScheduler>,
-    ObjectId,
-    vortex_file::Footer,
-    Arc<Plan>,
-    PumpStats,
-)> {
+) -> VortexResult<(Arc<IoScheduler>, VortexRun, PumpStats)> {
     let file_size = u64::try_from(file_bytes.len()).unwrap_or(0);
     let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     // Direct uncoalesced spec (`coalesce: None`) + small 512 B initial tail read so data segments
@@ -190,12 +185,12 @@ fn open_vortex_uncoalesced(
         .with_initial_read_size(512);
 
     let mut open_io = PumpStats::default();
-    let (footer, plan) = futures::executor::block_on(async {
+    let run = futures::executor::block_on(async {
         let scope = scheduler.scope();
         let mut io_sess = scope.session();
         let mut fut = Box::pin(async {
             let mut io_cx = IoCx::new(&scope, &mut io_sess);
-            builder.open_sans_io(Some(file_size), &mut io_cx).await
+            builder.open_run(&mut io_cx).await
         });
         loop {
             let polled = poll_fn(|cx| match fut.as_mut().poll(cx) {
@@ -212,7 +207,7 @@ fn open_vortex_uncoalesced(
         }
     })?;
 
-    Ok((scheduler, obj_id, footer, plan, open_io))
+    Ok((scheduler, run, open_io))
 }
 
 fn measure_full_scan_io(
@@ -220,8 +215,9 @@ fn measure_full_scan_io(
     file_bytes: &ByteBuffer,
     proj_cols: ColMask,
 ) -> VortexResult<(usize, PumpStats)> {
-    let (scheduler, _obj_id, _footer, plan, mut io_stats) =
+    let (scheduler, file, mut io_stats) =
         open_vortex_uncoalesced(session, file_bytes, Some(ZONE_ROWS as u64))?;
+    let plan = file.plan_on(&scheduler)?;
     let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_cols)?);
     let scan = Scan::open_with_scheduler(
         plan,
@@ -281,6 +277,35 @@ fn run_semi_join_batches<K: ProbeKey>(
         }
     }
     Ok((out_batches, io_stats, seek_hints))
+}
+
+#[test]
+fn sorted_run_rejects_same_shape_file_on_another_scheduler() -> VortexResult<()> {
+    let session = make_vortex_session();
+    let open = |base: i64| {
+        let keys = PrimitiveArray::from_iter(base..base + ZONE_ROWS as i64);
+        let rows = StructArray::try_new(
+            FieldNames::from(["k"]),
+            vec![keys.into_array()],
+            ZONE_ROWS,
+            Validity::NonNullable,
+        )?;
+        let bytes = write_vortex_chunked(&session, rows, ZONE_ROWS)?;
+        open_vortex_uncoalesced(&session, &bytes, None)
+    };
+    // Both schedulers assign the first object ID to "sorted.vortex".
+    let (_, run, _) = open(0)?;
+    let (other, _, _) = open(10_000)?;
+    let result = SemiJoin::<i64>::open_vortex(
+        run,
+        FieldId(0),
+        ColMask::all(),
+        SortOrder::ascending_sql(),
+        SemiJoinOrderMode::KeyOrdered,
+        other,
+    );
+    assert!(result.is_err());
+    Ok(())
 }
 
 #[test]
@@ -348,13 +373,10 @@ fn semi_join_sorted_vortex_integers_selectivities_and_dups() -> VortexResult<()>
             .map(|c| c.to_vec())
             .collect();
 
-        let (scheduler, obj_id, footer, plan, open_io) =
+        let (scheduler, file, open_io) =
             open_vortex_uncoalesced(&session, &file_bytes, Some(ZONE_ROWS as u64))?;
         let mut sj: SemiJoin<i64> = SemiJoin::open_vortex(
-            &footer,
-            plan,
-            obj_id,
-            &session,
+            file,
             FieldId(0),
             proj.clone(),
             SortOrder::ascending_sql(),
@@ -427,6 +449,73 @@ fn semi_join_sorted_vortex_integers_selectivities_and_dups() -> VortexResult<()>
     Ok(())
 }
 
+/// Numeric bounds omit NaNs, even in a zone with ordinary finite keys.
+#[test]
+fn vortex_sorted_nan_tail_matches_probe_without_evidence() -> VortexResult<()> {
+    let session = make_vortex_session();
+    let n = 2 * ZONE_ROWS;
+    let keys = (0..n).map(|i| if i + 3 >= n { f64::NAN } else { i as f64 });
+    let array = StructArray::try_new(
+        FieldNames::from(["key", "id"]),
+        vec![
+            PrimitiveArray::from_iter(keys).into_array(),
+            PrimitiveArray::from_iter(0..n as i64).into_array(),
+        ],
+        n,
+        Validity::NonNullable,
+    )?;
+    let bytes = write_vortex_chunked(&session, array, ZONE_ROWS)?;
+    let order = SortOrder {
+        nan_eq: true,
+        ..SortOrder::ascending_sql()
+    };
+    let run = |use_stats| -> VortexResult<Vec<i64>> {
+        let (scheduler, file, _) =
+            open_vortex_uncoalesced(&session, &bytes, Some(ZONE_ROWS as u64))?;
+        let mode = SemiJoinOrderMode::KeyOrdered;
+        let key = FieldId(0);
+        let proj = ColMask::from_indices(vec![key, FieldId(1)]);
+        let mut probe = if use_stats {
+            let mut spec = file
+                .zone_spec(key)?
+                .ok_or_else(|| vortex_err!("expected zoned key"))?;
+            let ByteRead::Range {
+                offset,
+                len,
+                alignment,
+            } = spec.target.read
+            else {
+                return Err(vortex_err!("expected a zone segment"));
+            };
+            let start = offset as usize;
+            let handle =
+                BufferHandle::new_host(bytes.slice(start..start + len as usize).aligned(alignment));
+            // A missing final zone must disable the optimization for the entire run.
+            spec.row_count += spec.zone_len;
+            assert!(VortexSemiJoinZones::decode_spec::<f64>(&spec, handle, order)?.is_none());
+            SemiJoin::open_vortex(file, key, proj, order, mode, scheduler)?
+        } else {
+            SemiJoin::open(file.plan_on(&scheduler)?, key, proj, order, mode, scheduler)
+        };
+        let (batches, _, _) = run_semi_join_batches(&mut probe, &[vec![f64::NAN]], &bytes)?;
+        let mut ids = Vec::new();
+        let mut ctx = session.create_execution_ctx();
+        for batch in batches {
+            let rows = batch.execute::<StructArray>(&mut ctx)?;
+            let values = rows
+                .unmasked_field(1)
+                .clone()
+                .execute::<PrimitiveArray>(&mut ctx)?;
+            ids.extend_from_slice(values.as_slice::<i64>());
+        }
+        Ok(ids)
+    };
+    let expected = run(false)?;
+    assert_eq!(expected, (n as i64 - 3..n as i64).collect::<Vec<_>>());
+    assert_eq!(run(true)?, expected);
+    Ok(())
+}
+
 #[test]
 fn semi_join_sorted_vortex_alp_floats_minus_zero_and_outlier_patches() -> VortexResult<()> {
     let session = make_vortex_session();
@@ -465,13 +554,10 @@ fn semi_join_sorted_vortex_alp_floats_minus_zero_and_outlier_patches() -> Vortex
     let batch1 = vec![-21.00_f64, -0.0_f64];
     let batch2 = vec![0.0_f64, outlier_val, 55.25_f64];
 
-    let (scheduler, obj_id, footer, plan, open_io) =
+    let (scheduler, file, open_io) =
         open_vortex_uncoalesced(&session, &file_bytes, Some(ZONE_ROWS as u64))?;
     let mut sj: SemiJoin<f64> = SemiJoin::open_vortex(
-        &footer,
-        plan,
-        obj_id,
-        &session,
+        file,
         FieldId(0),
         proj,
         SortOrder::ascending_sql(),
@@ -599,13 +685,10 @@ fn semi_join_sorted_vortex_fsst_strings_sparse_and_dense() -> VortexResult<()> {
         let split = probe_keys.len() / 2;
         let batches_in = vec![probe_keys[..split].to_vec(), probe_keys[split..].to_vec()];
 
-        let (scheduler, obj_id, footer, plan, open_io) =
+        let (scheduler, file, open_io) =
             open_vortex_uncoalesced(&session, &file_bytes, Some(ZONE_ROWS as u64))?;
         let mut sj: SemiJoin<String> = SemiJoin::open_vortex(
-            &footer,
-            plan,
-            obj_id,
-            &session,
+            file,
             FieldId(0),
             proj.clone(),
             SortOrder::ascending_sql(),
@@ -857,13 +940,10 @@ fn semi_join_vortex_dict_runend_and_descending_sort_order() -> VortexResult<()> 
     let dict_bytes = write_vortex_chunked(&session, st_dict, ZONE_ROWS)?;
     let proj = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
 
-    let (sched_d, obj_d, footer_d, plan_d, _) =
+    let (sched_d, file, _) =
         open_vortex_uncoalesced(&session, &dict_bytes, Some(ZONE_ROWS as u64))?;
     let mut sj_d: SemiJoin<String> = SemiJoin::open_vortex(
-        &footer_d,
-        plan_d,
-        obj_d,
-        &session,
+        file,
         FieldId(0),
         proj.clone(),
         SortOrder::ascending_sql(),
@@ -941,10 +1021,10 @@ fn semi_join_vortex_dict_runend_and_descending_sort_order() -> VortexResult<()> 
         ));
     }
 
-    let (sched_r, _obj_r, _footer_r, plan_r, _) =
+    let (sched_r, file, _) =
         open_vortex_uncoalesced(&session, &desc_bytes, Some(ZONE_ROWS as u64))?;
     let mut sj_r: SemiJoin<i64> = SemiJoin::open(
-        plan_r,
+        file.plan_on(&sched_r)?,
         FieldId(0),
         proj.clone(),
         desc_order,
@@ -987,13 +1067,10 @@ fn semi_join_vortex_dict_runend_and_descending_sort_order() -> VortexResult<()> 
         Validity::NonNullable,
     )?;
     let desc_zoned_bytes = write_vortex_chunked(&session, st_desc_zoned, ZONE_ROWS)?;
-    let (sched_dz, obj_dz, footer_dz, plan_dz, _) =
+    let (sched_dz, file, _) =
         open_vortex_uncoalesced(&session, &desc_zoned_bytes, Some(ZONE_ROWS as u64))?;
     let mut sj_dz: SemiJoin<i64> = SemiJoin::open_vortex(
-        &footer_dz,
-        plan_dz,
-        obj_dz,
-        &session,
+        file,
         FieldId(0),
         proj,
         desc_order,
@@ -1064,8 +1141,7 @@ fn semi_join_composite_vortex_row_zone_gallop_and_anti_join() -> VortexResult<()
         Validity::NonNullable,
     )?;
     let bytes = write_vortex_chunked(&session, st, zone_rows)?;
-    let (sched, obj, footer, plan, _) =
-        open_vortex_uncoalesced(&session, &bytes, Some(zone_rows as u64))?;
+    let (sched, file, _) = open_vortex_uncoalesced(&session, &bytes, Some(zone_rows as u64))?;
 
     let key_spec = CompositeKeySpec::try_new([
         SortKeyColumn::ascending(FieldId(0)),
@@ -1086,10 +1162,7 @@ fn semi_join_composite_vortex_row_zone_gallop_and_anti_join() -> VortexResult<()
     )?;
 
     let mut sj: SemiJoin<RowKey> = SemiJoin::open_vortex_composite(
-        &footer,
-        Arc::clone(&plan),
-        obj,
-        &session,
+        file,
         key_spec.clone(),
         ColMask::from_indices(vec![FieldId(2)]),
         SemiJoinOrderMode::KeyOrdered,
@@ -1111,13 +1184,9 @@ fn semi_join_composite_vortex_row_zone_gallop_and_anti_join() -> VortexResult<()
     assert_eq!(sj.stats().zones_probed, 2);
 
     // Also verify `MatchMode::Exclude` anti-join on composite keys emits `512 - 2 = 510` rows!
-    let (sched_ex, obj_ex, footer_ex, plan_ex, _) =
-        open_vortex_uncoalesced(&session, &bytes, Some(zone_rows as u64))?;
+    let (sched_ex, file, _) = open_vortex_uncoalesced(&session, &bytes, Some(zone_rows as u64))?;
     let mut sj_ex: SemiJoin<RowKey> = SemiJoin::open_vortex_composite(
-        &footer_ex,
-        plan_ex,
-        obj_ex,
-        &session,
+        file,
         key_spec,
         ColMask::from_indices(vec![FieldId(2)]),
         SemiJoinOrderMode::KeyOrdered,

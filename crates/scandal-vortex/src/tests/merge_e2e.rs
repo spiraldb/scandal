@@ -63,8 +63,7 @@ use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
 use crate::{
-    PassthroughRunSource, VortexCompositeMergeExt, VortexMergeExt, VortexMergeRun,
-    VortexPassthroughWriter, VortexPlanBuilder,
+    VortexCompositeMergeExt, VortexMergeExt, VortexPassthroughWriter, VortexPlanBuilder, VortexRun,
 };
 use scandal::compile::Blueprint;
 use scandal::format::ScanRequest;
@@ -192,12 +191,12 @@ fn open_vortex_runs_on_shared_scheduler(
 ) -> VortexResult<(
     Arc<IoScheduler>,
     FxHashMap<String, ByteBuffer>,
-    Vec<VortexMergeRun>,
+    Vec<VortexRun>,
     PumpMetrics,
 )> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let mut obj_map = FxHashMap::default();
-    let mut obj_ids: Vec<(String, ObjectId, u64)> = Vec::new();
+    let mut obj_ids: Vec<ObjectId> = Vec::new();
 
     for (name, bytes) in files {
         let sz = u64::try_from(bytes.len()).unwrap_or(0);
@@ -210,12 +209,12 @@ fn open_vortex_runs_on_shared_scheduler(
             Some(sz),
         ));
         obj_map.insert(name.clone(), bytes.clone());
-        obj_ids.push((name.clone(), oid, sz));
+        obj_ids.push(oid);
     }
 
     let mut open_pump = PumpMetrics::default();
     let mut runs = Vec::with_capacity(files.len());
-    for (_name, oid, sz) in obj_ids {
+    for oid in obj_ids {
         let scope = scheduler.scope();
         let mut io_sess = scope.session();
         let builder = VortexPlanBuilder::new(session.clone(), oid)
@@ -223,9 +222,9 @@ fn open_vortex_runs_on_shared_scheduler(
             .with_target_morsel_rows(None);
         let mut fut = Box::pin(async {
             let mut io_cx = IoCx::new(&scope, &mut io_sess);
-            builder.open_sans_io(Some(sz), &mut io_cx).await
+            builder.open_run(&mut io_cx).await
         });
-        let (footer, plan) = vx_block_on(|_h| async {
+        let run = vx_block_on(|_h| async {
             loop {
                 let maybe = poll_fn(|cx| match fut.as_mut().poll(cx) {
                     Poll::Ready(r) => Poll::Ready(Some(r)),
@@ -240,12 +239,7 @@ fn open_vortex_runs_on_shared_scheduler(
                 open_pump.bytes += step_m.bytes;
             }
         })?;
-        runs.push(VortexMergeRun {
-            footer,
-            plan,
-            object_id: oid,
-            session: session.clone(),
-        });
+        runs.push(run);
     }
 
     Ok((scheduler, obj_map, runs, open_pump))
@@ -431,9 +425,10 @@ fn measure_full_3file_scan_io(
     let (scheduler, obj_map, runs, _open_m) = open_vortex_runs_on_shared_scheduler(session, files)?;
     let mut total = PumpMetrics::default();
     for vr in runs {
-        let bp = Arc::new(Blueprint::project_all(vr.plan.dtype(), None));
+        let plan = vr.plan_on(&scheduler)?;
+        let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
         let scan = Scan::open_with_scheduler(
-            vr.plan,
+            plan,
             ScanRequest::new(bp),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
@@ -1422,12 +1417,10 @@ fn composite_vortex_row_merge_policies_mixed_nulls_and_passthrough_soundness() -
         (MergePolicy::Combine, CombineMode::LatestNonNull),
     ] {
         let (sched, obj_map, runs, _) = open_vortex_runs_on_shared_scheduler(&session, &files)?;
-        let pt_sources: Vec<PassthroughRunSource> =
-            runs.iter().map(PassthroughRunSource::from).collect();
-        let dtype = pt_sources[0].footer.dtype().clone();
+        let dtype = runs[0].footer().dtype().clone();
 
         let mut merge = Merge::<RowKey>::open_vortex_composite_runs(
-            runs,
+            runs.clone(),
             key_spec.clone(),
             ColMask::all(),
             policy,
@@ -1438,14 +1431,14 @@ fn composite_vortex_row_merge_policies_mixed_nulls_and_passthrough_soundness() -
         let mem_driver = MemoryObjectDriver::new();
         for (i, (_, buf)) in files.iter().enumerate() {
             mem_driver.insert(
-                pt_sources[i].object_id,
+                runs[i].object_id(),
                 bytes::Bytes::copy_from_slice(buf.as_slice()),
             );
         }
 
         let writer = VortexPassthroughWriter::try_with_zone_block_rows(
             session.clone(),
-            pt_sources,
+            runs,
             dtype,
             zone_rows,
         )?;
@@ -1459,7 +1452,7 @@ fn composite_vortex_row_merge_policies_mixed_nulls_and_passthrough_soundness() -
             async move {
                 let mut out_buf = ByteBufferMut::empty();
                 let res = writer
-                    .compact(&mut merge, &sched, &mem_driver, &mut out_buf)
+                    .compact(&mut merge, &mem_driver, &mut out_buf)
                     .await?;
                 std::fs::write(&out_p, out_buf.freeze().as_slice())
                     .map_err(|e| vortex_err!("{e}"))?;
@@ -1571,12 +1564,10 @@ fn composite_low_cardinality_dict_layout_passthrough_writer_roundtrip() -> Vorte
 
     for policy in [MergePolicy::KeepAll, MergePolicy::LastWriteWins] {
         let (sched, _map, runs, _) = open_vortex_runs_on_shared_scheduler(&session, &files)?;
-        let pt_sources: Vec<PassthroughRunSource> =
-            runs.iter().map(PassthroughRunSource::from).collect();
-        let dtype = pt_sources[0].footer.dtype().clone();
+        let dtype = runs[0].footer().dtype().clone();
 
         let mut merge = Merge::<RowKey>::open_vortex_composite_runs(
-            runs,
+            runs.clone(),
             key_spec.clone(),
             ColMask::all(),
             policy,
@@ -1585,7 +1576,7 @@ fn composite_low_cardinality_dict_layout_passthrough_writer_roundtrip() -> Vorte
         let mem_driver = MemoryObjectDriver::new();
         for (i, (_, buf)) in files.iter().enumerate() {
             mem_driver.insert(
-                pt_sources[i].object_id,
+                runs[i].object_id(),
                 bytes::Bytes::copy_from_slice(buf.as_slice()),
             );
         }
@@ -1599,11 +1590,11 @@ fn composite_low_cardinality_dict_layout_passthrough_writer_roundtrip() -> Vorte
             let out_p = out_path.clone();
             async move {
                 let writer = VortexPassthroughWriter::try_with_zone_block_rows(
-                    sess, pt_sources, dtype, zone_rows,
+                    sess, runs, dtype, zone_rows,
                 )?;
                 let mut out_buf = ByteBufferMut::empty();
                 let res = writer
-                    .compact(&mut merge, &sched, &mem_driver, &mut out_buf)
+                    .compact(&mut merge, &mem_driver, &mut out_buf)
                     .await?;
                 std::fs::write(&out_p, out_buf.freeze().as_slice())
                     .map_err(|e| vortex_err!("{e}"))?;

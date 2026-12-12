@@ -3,17 +3,16 @@
 #![allow(clippy::type_complexity)]
 
 use std::collections::VecDeque;
-use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{
-    BoolArray, ChunkedArray, DictArray, PrimitiveArray, Struct, StructArray,
-};
+use vortex_array::arrays::{BoolArray, ChunkedArray, DictArray, PrimitiveArray, StructArray};
 use vortex_array::buffer::BufferHandle;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
@@ -25,45 +24,28 @@ use crate::io::{
 };
 use crate::kernel::{
     CompositeKeySpec, CompressedProbe, ProbeKey, RowKey, SortDirection, SortOrder, SortedNullSpan,
-    ZoneGallop, ZoneKeySpan,
+    ZoneKeySpan,
 };
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{
-    ColMask, EvalCx, FieldId, FieldMaskOps, IoRequest, KeySlice, Plan, ReadBuffers, RowSet,
+    ColMask, EvalCx, Field, FieldId, FieldMaskOps, IoRequest, KeySlice, Plan, ReadBuffers, RowSet,
 };
+use crate::probe::sorted::key_spans::{KeySpanFetch, KeySpanWave};
 
 use super::file_cursor::{FileCursor, SortedFileState};
 use super::key_stream::KeyStream;
 use super::state::{
     MatchMode, SortedProbeOrderMode, SortedProbeProgress, SortedProbeState, SortedProbeStats,
 };
+use super::wave_keys::WaveKeys;
 
 const DEFAULT_KEY_ORDERED_WAVE_KEYS: usize = 64;
-
-/// Format-agnostic callback decoding a fetched zone-metadata `BufferHandle` into per-zone [`ZoneKeySpan`]s.
-pub type ZoneSpanDecoder<K> = Box<
-    dyn FnOnce(BufferHandle, SortOrder) -> VortexResult<Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>>
-        + Send,
->;
-
-struct LazyZoneMetaFetch<K> {
-    batch: ReadBatch,
-    decode: ZoneSpanDecoder<K>,
-}
-
-impl<K> fmt::Debug for LazyZoneMetaFetch<K> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LazyZoneMetaFetch")
-            .field("batch", &self.batch)
-            .finish_non_exhaustive()
-    }
-}
 
 #[derive(Debug)]
 struct ChunkProbeTask {
     file_idx: usize,
     chunk_idx: usize,
-    key_bytes: Vec<u8>,
+    key_bytes: Bytes,
     key_count: usize,
 }
 
@@ -77,7 +59,7 @@ struct MatchedChunk {
 #[derive(Debug)]
 enum ActiveWave<K> {
     Idle,
-    LazyZoneMeta(LazyZoneMetaFetch<K>),
+    LazyZoneMeta(KeySpanWave<K>),
     FetchingKeys {
         tasks: Vec<ChunkProbeTask>,
         batch: ReadBatch,
@@ -94,7 +76,7 @@ enum ActiveWave<K> {
         remaining: VecDeque<MatchedChunk>,
         bufs: ReadBuffers,
     },
-    DrainingBatches(VecDeque<ArrayRef>),
+    OrderedBatch(ArrayRef),
 }
 
 /// Sorted key-stream probe driver (`MatchMode::Include` semi-join & `MatchMode::Exclude` anti-join)
@@ -104,6 +86,7 @@ pub struct SortedProbe<K = i64> {
     plan: Arc<Plan>,
     files: Vec<SortedFileState<K>>,
     open_error: Option<VortexError>,
+    metadata_locked: bool,
     key_col: FieldId,
     composite_spec: Option<CompositeKeySpec>,
     proj_cols: ColMask,
@@ -133,6 +116,9 @@ pub type SemiJoin<K = i64> = SortedProbe<K>;
 
 impl SortedProbe<RowKey> {
     /// Opens a `SortedProbe<RowKey>` over a single sorted `Plan` ordered by `key_spec` (`vortex-row`).
+    ///
+    /// Composite keys require byte identity, including signed zeros and NaN payloads.
+    /// Each column can further exclude nulls and NaNs via its `null_eq` and `nan_eq` flags.
     #[must_use]
     pub fn open_composite(
         plan: Arc<Plan>,
@@ -141,28 +127,19 @@ impl SortedProbe<RowKey> {
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> Self {
-        let runs = vec![(Arc::clone(&plan), None)];
-        Self::open_composite_runs_inner(plan, runs, key_spec, proj_cols, order_mode, scheduler)
+        Self::open_composite_runs(
+            vec![(plan, None)],
+            key_spec,
+            proj_cols,
+            order_mode,
+            scheduler,
+        )
     }
 
-    /// Opens a `SortedProbe<RowKey>` over multiple sorted `Plan` runs ordered by `key_spec`.
+    /// Opens a probe over multiple sorted runs with the same encoded equality contract as
+    /// [`Self::open_composite`].
     #[must_use]
     pub fn open_composite_runs(
-        runs: Vec<(Arc<Plan>, Option<Vec<(Range<u64>, ZoneKeySpan<RowKey>)>>)>,
-        key_spec: CompositeKeySpec,
-        proj_cols: ColMask,
-        order_mode: SortedProbeOrderMode,
-        scheduler: Arc<IoScheduler>,
-    ) -> Self {
-        let root_plan = runs
-            .first()
-            .map(|(p, _)| Arc::clone(p))
-            .unwrap_or_else(|| Arc::new(Plan::Empty { dtype: DType::Null }));
-        Self::open_composite_runs_inner(root_plan, runs, key_spec, proj_cols, order_mode, scheduler)
-    }
-
-    fn open_composite_runs_inner(
-        root_plan: Arc<Plan>,
         runs: Vec<(Arc<Plan>, Option<Vec<(Range<u64>, ZoneKeySpan<RowKey>)>>)>,
         key_spec: CompositeKeySpec,
         proj_cols: ColMask,
@@ -176,8 +153,12 @@ impl SortedProbe<RowKey> {
             null_eq: leading.order.null_eq,
             nan_eq: leading.order.nan_eq,
         };
+        let null_prefix = key_spec.bind_probe_runs(
+            runs.iter().map(|(plan, _)| plan.dtype()),
+            &mut ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone()),
+        );
         let mut probe = Self::open_runs_inner(
-            root_plan,
+            null_prefix,
             runs,
             leading.field,
             proj_cols,
@@ -220,8 +201,14 @@ impl<K: ProbeKey> SortedProbe<K> {
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> Self {
-        let runs = vec![(Arc::clone(&plan), None)];
-        Self::open_runs_inner(plan, runs, key_col, proj_cols, order, order_mode, scheduler)
+        Self::open_runs(
+            vec![(plan, None)],
+            key_col,
+            proj_cols,
+            order,
+            order_mode,
+            scheduler,
+        )
     }
 
     /// Opens a `SortedProbe` driver over multiple sorted `Plan` runs (e.g. LSM / Iceberg runs).
@@ -234,17 +221,19 @@ impl<K: ProbeKey> SortedProbe<K> {
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> Self {
-        let root_plan = runs
-            .first()
-            .map(|(p, _)| Arc::clone(p))
-            .unwrap_or_else(|| Arc::new(Plan::Empty { dtype: DType::Null }));
         Self::open_runs_inner(
-            root_plan, runs, key_col, proj_cols, order, order_mode, scheduler,
+            Ok(None),
+            runs,
+            key_col,
+            proj_cols,
+            order,
+            order_mode,
+            scheduler,
         )
     }
 
     fn open_runs_inner(
-        root_plan: Arc<Plan>,
+        null_prefix: VortexResult<Option<K>>,
         runs: Vec<(Arc<Plan>, Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>)>,
         key_col: FieldId,
         proj_cols: ColMask,
@@ -252,12 +241,20 @@ impl<K: ProbeKey> SortedProbe<K> {
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> Self {
+        let root_plan = runs
+            .first()
+            .map(|(p, _)| Arc::clone(p))
+            .unwrap_or_else(|| Arc::new(Plan::Empty { dtype: DType::Null }));
         let io_scope = scheduler.scope();
         let io_session = io_scope.session();
-        let files = runs
-            .into_iter()
-            .map(|(p, spans)| SortedFileState::from_plan(&p, spans, order))
-            .collect::<VortexResult<Vec<_>>>();
+        let files = null_prefix.and_then(|prefix| {
+            runs.into_iter()
+                .map(|(p, spans)| {
+                    FieldMaskOps::check_names(p.dtype())?;
+                    SortedFileState::from_plan(&p, spans, order, prefix.clone())
+                })
+                .collect::<VortexResult<Vec<_>>>()
+        });
         let (files, open_error) = match files {
             Ok(files) => (files, None),
             Err(error) => (Vec::new(), Some(error)),
@@ -275,6 +272,7 @@ impl<K: ProbeKey> SortedProbe<K> {
             plan: root_plan,
             files,
             open_error,
+            metadata_locked: false,
             key_col,
             composite_spec: None,
             proj_cols,
@@ -300,24 +298,30 @@ impl<K: ProbeKey> SortedProbe<K> {
         }
     }
 
-    /// Queues a sans-IO `Priority::Pioneer` fetch of `target` through `scheduler` and decodes
-    /// per-zone [`ZoneKeySpan`]s on run `0` before probing begins.
+    /// Loads physical groups for the first run in one metadata wave.
+    /// Metadata cannot replace an outstanding wave or change an active cursor.
     #[must_use]
-    pub fn with_pending_zone_fetch(
-        mut self,
-        target: ReadTarget,
-        decode: ZoneSpanDecoder<K>,
-    ) -> Self {
-        if self.open_error.is_some() {
+    pub fn with_pending_zone_fetches(mut self, fetch: KeySpanFetch<K>) -> Self {
+        if self.metadata_locked || self.open_error.is_some() || self.files.is_empty() {
             return self;
         }
-        let mut builder = ReadBatchBuilder::with_capacity(1);
-        builder.add_fetch(target);
-        let batch = self.io_session.submit_batch(builder, Priority::Pioneer);
-        self.io_scope.flush(&mut self.io_session);
-        self.key_io_requests += 1;
-        self.state = SortedProbeState::LoadingZones;
-        self.wave = ActiveWave::LazyZoneMeta(LazyZoneMetaFetch { batch, decode });
+        match KeySpanWave::submit(
+            vec![(0, fetch)],
+            |_| Some(&self.plan),
+            self.key_col,
+            self.composite_spec.as_ref(),
+            &self.io_scope,
+            &mut self.io_session,
+            &mut self.key_io_requests,
+        ) {
+            Ok(Some(wave)) => {
+                self.metadata_locked = true;
+                self.state = SortedProbeState::LoadingZones;
+                self.wave = ActiveWave::LazyZoneMeta(wave);
+            }
+            Ok(None) => {}
+            Err(error) => self.open_error = Some(error),
+        }
         self
     }
 
@@ -337,9 +341,10 @@ impl<K: ProbeKey> SortedProbe<K> {
     /// Attaches explicit `(row_range, ZoneKeySpan<K>)` zone bounds to run `0`.
     #[must_use]
     pub fn with_zone_spans(mut self, spans: Vec<(Range<u64>, ZoneKeySpan<K>)>) -> Self {
-        let order = self.order;
-        if let Some(first) = self.files.first_mut() {
-            first.install_zone_spans(&spans, order);
+        if !self.metadata_locked
+            && let Some(first) = self.files.first_mut()
+        {
+            first.install_zone_spans(&spans);
         }
         self
     }
@@ -377,24 +382,11 @@ impl<K: ProbeKey> SortedProbe<K> {
     /// Returns the global `FileCursor` (`min` `seek_hint` across all sorted runs).
     #[must_use]
     pub fn cursor(&self) -> FileCursor {
-        if self.files.is_empty() {
-            return FileCursor::new();
-        }
-        let mut min_hint = u64::MAX;
-        let mut zone_idx = 0usize;
-        for (i, f) in self.files.iter().enumerate() {
-            let c = f.cursor();
-            if c.seek_hint < min_hint {
-                min_hint = c.seek_hint;
-                if i == 0 {
-                    zone_idx = c.zone_idx;
-                }
-            }
-        }
-        FileCursor {
-            zone_idx,
-            seek_hint: if min_hint == u64::MAX { 0 } else { min_hint },
-        }
+        self.files
+            .iter()
+            .map(SortedFileState::cursor)
+            .min_by_key(|cursor| cursor.seek_hint)
+            .unwrap_or_default()
     }
 
     /// Global minimum unscanned zone `min` key across all active `FileCursor`s (`R9`).
@@ -406,7 +398,7 @@ impl<K: ProbeKey> SortedProbe<K> {
             best = Some(match best {
                 None => k,
                 Some(cur) => {
-                    if k.cmp_order(cur, self.order).is_lt() {
+                    if k.cmp_lower(cur, self.order).is_lt() {
                         k
                     } else {
                         cur
@@ -466,6 +458,7 @@ impl<K: ProbeKey> SortedProbe<K> {
     /// Advances the `SortedProbe` state machine by one sans-IO step.
     /// The first step reports any failure to materialize the sorted runs.
     pub fn step(&mut self) -> VortexResult<SortedProbeProgress> {
+        self.metadata_locked = true;
         if let Some(error) = self.open_error.take() {
             self.state = SortedProbeState::Done;
             return Err(error);
@@ -473,33 +466,21 @@ impl<K: ProbeKey> SortedProbe<K> {
         loop {
             match self.state {
                 SortedProbeState::LoadingZones => {
-                    match std::mem::replace(&mut self.wave, ActiveWave::Idle) {
-                        ActiveWave::LazyZoneMeta(meta) => match meta.batch.poll() {
-                            ReadBatchStep::Ready(res) => {
-                                let mut handles = res.map_err(|e| vortex_err!("{e}"))?;
-                                let order = self.order;
-                                if let Some(handle) = handles.pop()
-                                    && let Some(spans) = (meta.decode)(handle, order)?
-                                    && let Some(first_file) = self.files.first_mut()
-                                {
-                                    first_file.install_zone_spans(&spans, order);
-                                }
-                                self.state = if self.keys.has_pending() || self.keys.is_done() {
-                                    SortedProbeState::Probing
-                                } else {
-                                    SortedProbeState::NeedKeys
-                                };
-                            }
-                            ReadBatchStep::Blocked(waiter) => {
-                                self.wave = ActiveWave::LazyZoneMeta(meta);
-                                return Ok(SortedProbeProgress::Blocked(waiter));
-                            }
-                        },
-                        other => {
-                            self.wave = other;
-                            self.state = SortedProbeState::NeedKeys;
-                        }
+                    let ActiveWave::LazyZoneMeta(meta) = &mut self.wave else {
+                        vortex_bail!("Missing sorted probe metadata wave");
+                    };
+                    if let Some(waiter) = meta.poll(self.order, |index, spans| {
+                        self.files[index].install_zone_spans(&spans);
+                        Ok(())
+                    })? {
+                        return Ok(SortedProbeProgress::Blocked(waiter));
                     }
+                    self.wave = ActiveWave::Idle;
+                    self.state = if self.keys.has_pending() || self.keys.is_done() {
+                        SortedProbeState::Probing
+                    } else {
+                        SortedProbeState::NeedKeys
+                    };
                 }
                 SortedProbeState::NeedKeys => {
                     if self.keys.is_done() {
@@ -566,22 +547,14 @@ impl<K: ProbeKey> SortedProbe<K> {
                         };
                     }
                 }
-                ActiveWave::DrainingBatches(mut queue) => {
-                    if let Some(batch) = queue.pop_front() {
-                        if !queue.is_empty() {
-                            self.wave = ActiveWave::DrainingBatches(queue);
-                        } else if !self.keys.has_pending() {
-                            self.state =
-                                if self.keys.is_done() && !self.has_unsealed_exclude_chunks() {
-                                    SortedProbeState::Done
-                                } else if self.keys.is_done() {
-                                    SortedProbeState::Probing
-                                } else {
-                                    SortedProbeState::NeedKeys
-                                };
-                        }
-                        return Ok(SortedProbeProgress::Batch(batch));
+                ActiveWave::OrderedBatch(batch) => {
+                    if !self.keys.has_pending()
+                        && self.keys.is_done()
+                        && !self.has_unsealed_exclude_chunks()
+                    {
+                        self.state = SortedProbeState::Done;
                     }
+                    return Ok(SortedProbeProgress::Batch(batch));
                 }
                 ActiveWave::Idle => {
                     let wave_runs = self.keys.drain_wave(self.max_wave_keys);
@@ -601,27 +574,17 @@ impl<K: ProbeKey> SortedProbe<K> {
                     }
                     self.key_runs_probed += wave_runs.len();
 
-                    let key_col_mask = match &self.composite_spec {
-                        Some(spec) => spec.col_mask(),
-                        None => ColMask::from_indices(vec![self.key_col]),
-                    };
+                    let key_col_mask = self.key_mask();
                     let is_composite = self.composite_spec.is_some();
-                    let order = self.order;
+                    let mut encoding = WaveKeys::new(&wave_runs);
                     let mut tasks = Vec::new();
                     let mut unique_targets = Vec::new();
                     let mut carried_entries = Vec::new();
                     let mut seen_targets = FxHashSet::default();
 
                     for (file_idx, file_state) in self.files.iter_mut().enumerate() {
-                        let candidate_chunks = if is_composite {
-                            file_state.probe_wave_with_cmp(&wave_runs, order, |bound, probe_k| {
-                                cmp_composite_prefix_encoded(bound, probe_k, order)
-                            })
-                        } else {
-                            file_state.probe_wave(&wave_runs, order)
-                        };
+                        let candidate_chunks = file_state.probe_wave(&wave_runs);
                         for (chunk_idx, key_indices) in candidate_chunks {
-                            let mut key_bytes = Vec::with_capacity(key_indices.len() * 8);
                             let chunk_plan = &file_state.chunks()[chunk_idx].plan;
                             let field;
                             let dtype = if !is_composite
@@ -637,23 +600,13 @@ impl<K: ProbeKey> SortedProbe<K> {
                             } else {
                                 chunk_plan.dtype()
                             };
-                            let key_count = K::encode_batch(
-                                key_indices.iter().map(|&ki| &wave_runs[ki].key),
-                                dtype,
-                                &mut key_bytes,
-                            )?;
+                            let (key_bytes, key_count) = encoding.encode(key_indices, dtype)?;
                             if key_count == 0 {
                                 continue;
                             }
                             let all_rows = RowSet::from_range(0..chunk_plan.row_count());
                             let mut reqs = Vec::new();
-                            collect_plan_reads(
-                                chunk_plan,
-                                &all_rows,
-                                &key_col_mask,
-                                false,
-                                &mut reqs,
-                            )?;
+                            collect_plan_reads(chunk_plan, &all_rows, &key_col_mask, &mut reqs)?;
                             for req in reqs {
                                 if seen_targets.insert(req.target) {
                                     if let Some(h) = self.hot_buffers.get(&req.target) {
@@ -765,55 +718,18 @@ impl<K: ProbeKey> SortedProbe<K> {
         }
     }
 
-    fn required_key_fids(&self) -> Vec<FieldId> {
-        match &self.composite_spec {
-            Some(spec) => {
-                let mut ids = Vec::with_capacity(spec.len());
-                for c in spec.columns() {
-                    if !ids.contains(&c.field) {
-                        ids.push(c.field);
-                    }
-                }
-                ids
-            }
-            None => vec![self.key_col],
-        }
+    fn key_mask(&self) -> ColMask {
+        self.composite_spec.as_ref().map_or_else(
+            || ColMask::from_indices(vec![self.key_col]),
+            CompositeKeySpec::col_mask,
+        )
     }
 
-    fn missing_key_fids_for_merge(&self, chunk_plan: &Plan) -> Vec<FieldId> {
-        if self.order_mode != SortedProbeOrderMode::KeyOrdered || self.files.len() <= 1 {
-            return Vec::new();
-        }
-        let Some(dt) = chunk_struct_dtype(chunk_plan) else {
-            return Vec::new();
-        };
-        self.required_key_fids()
-            .into_iter()
-            .filter(|&fid| !self.proj_cols.contains_in_dtype(fid, dt))
-            .collect()
-    }
-
-    fn effective_payload_cols(&self, chunk_plan: &Plan) -> (ColMask, bool) {
-        let missing = self.missing_key_fids_for_merge(chunk_plan);
-        if missing.is_empty() {
-            return (self.proj_cols.clone(), false);
-        }
-        let Some(dt) = chunk_struct_dtype(chunk_plan) else {
-            return (self.proj_cols.clone(), false);
-        };
-        if let Some(ids) = self.proj_cols.indices() {
-            let mut with_keys = ids.to_vec();
-            for fid in missing {
-                if !with_keys.contains(&fid) {
-                    with_keys.push(fid);
-                }
-            }
-            return (ColMask::from_indices(with_keys), true);
-        }
-        let mut masks = self.proj_cols.to_field_masks(dt);
-        let raw_indices: Vec<usize> = missing.into_iter().map(|f| f.0).collect();
-        masks.extend(FieldMaskOps::from_field_indices(dt, &raw_indices));
-        (ColMask::from_masks(masks), true)
+    fn ordering_mask(&self, matches: &[MatchedChunk]) -> Option<ColMask> {
+        let first = matches.first()?;
+        (self.order_mode == SortedProbeOrderMode::KeyOrdered
+            && matches.iter().any(|m| m.file_idx != first.file_idx))
+        .then(|| self.key_mask())
     }
 
     fn evaluate_key_tasks(
@@ -845,22 +761,8 @@ impl<K: ProbeKey> SortedProbe<K> {
                     if matched.is_empty() {
                         continue;
                     }
-                    if matches!(chunk_plan.as_ref(), Plan::Leaf(_)) {
-                        self.files[task.file_idx].advance_leaf_hint(matched.len());
-                    }
+                    self.files[task.file_idx].record_matches(task.chunk_idx, &matched);
 
-                    let (read_cols, _) = self.effective_payload_cols(&chunk_plan);
-                    let mut reqs = Vec::new();
-                    collect_plan_reads(&chunk_plan, &matched, &read_cols, true, &mut reqs)?;
-                    for req in reqs {
-                        if key_bufs.get(&req.target).is_none() && seen_targets.insert(req.target) {
-                            if let Some(h) = self.hot_buffers.get(&req.target) {
-                                extra_carried.push((req.target, h.clone()));
-                            } else {
-                                payload_targets.push(req.target);
-                            }
-                        }
-                    }
                     matches.push(MatchedChunk {
                         file_idx: task.file_idx,
                         chunk_idx: task.chunk_idx,
@@ -878,23 +780,28 @@ impl<K: ProbeKey> SortedProbe<K> {
                     };
                     let matched = self.probe_chunk_plan(&chunk_plan, &key_slice, &key_bufs)?;
                     if !matched.is_empty() {
-                        if matches!(chunk_plan.as_ref(), Plan::Leaf(_)) {
-                            self.files[task.file_idx].advance_leaf_hint(matched.len());
-                        }
+                        self.files[task.file_idx].record_matches(task.chunk_idx, &matched);
                         let cur = &mut self.exclude_matched[task.file_idx][task.chunk_idx];
                         *cur = cur.union(&matched);
                     }
                 }
 
                 let stream_done = self.keys.is_done();
+                // A sealed zone can still follow survivors in another run's
+                // open zone. Until we have a cross-run frontier, merge these
+                // complements together once the final probe wave completes.
+                if !stream_done
+                    && self.order_mode == SortedProbeOrderMode::KeyOrdered
+                    && self.files.len() > 1
+                {
+                    return Ok(());
+                }
                 for file_idx in 0..self.files.len() {
                     let num_zones = self.files[file_idx].num_zones();
                     let seal_end = if stream_done {
                         num_zones
-                    } else if self.files[file_idx].has_dense_spans() {
-                        self.files[file_idx].cursor().zone_idx.min(num_zones)
                     } else {
-                        0
+                        self.files[file_idx].cursor().zone_idx.min(num_zones)
                     };
                     let start = self.exclude_emitted_upto[file_idx];
                     if seal_end <= start {
@@ -915,20 +822,6 @@ impl<K: ProbeKey> SortedProbe<K> {
                         if surviving.is_empty() {
                             continue;
                         }
-                        let (read_cols, _) = self.effective_payload_cols(&chunk_plan);
-                        let mut reqs = Vec::new();
-                        collect_plan_reads(&chunk_plan, &surviving, &read_cols, true, &mut reqs)?;
-                        for req in reqs {
-                            if key_bufs.get(&req.target).is_none()
-                                && seen_targets.insert(req.target)
-                            {
-                                if let Some(h) = self.hot_buffers.get(&req.target) {
-                                    extra_carried.push((req.target, h.clone()));
-                                } else {
-                                    payload_targets.push(req.target);
-                                }
-                            }
-                        }
                         matches.push(MatchedChunk {
                             file_idx,
                             chunk_idx,
@@ -942,6 +835,28 @@ impl<K: ProbeKey> SortedProbe<K> {
 
         if matches.is_empty() {
             return Ok(());
+        }
+        // Ordering consumes whole keys even if the projection names only
+        // one nested child of a key. Share targets, never partial values.
+        let order_keys = self
+            .ordering_mask(&matches)
+            .filter(|mask| !self.proj_cols.is_all() && *mask != self.proj_cols);
+        let mut reqs = Vec::new();
+        for m in &matches {
+            let plan = &self.files[m.file_idx].chunks()[m.chunk_idx].plan;
+            collect_plan_reads(plan, &m.matched, &self.proj_cols, &mut reqs)?;
+            if let Some(keys) = &order_keys {
+                collect_plan_reads(plan, &m.matched, keys, &mut reqs)?;
+            }
+            for req in reqs.drain(..) {
+                if key_bufs.get(&req.target).is_none() && seen_targets.insert(req.target) {
+                    if let Some(h) = self.hot_buffers.get(&req.target) {
+                        extra_carried.push((req.target, h.clone()));
+                    } else {
+                        payload_targets.push(req.target);
+                    }
+                }
+            }
         }
         let mut base_entries = key_bufs.into_entries();
         base_entries.extend(extra_carried);
@@ -971,221 +886,79 @@ impl<K: ProbeKey> SortedProbe<K> {
         matches: Vec<MatchedChunk>,
         bufs: ReadBuffers,
     ) -> VortexResult<()> {
-        // When `KeyOrdered` runs over > 1 overlapping sorted runs in the same wave, merge batches
-        // stably by `(key_col, self.order)` so output strictly honors `SortOrder` (`R9`)!
-        if self.order_mode == SortedProbeOrderMode::KeyOrdered
-            && self.files.len() > 1
-            && matches.len() > 1
-        {
-            let mut batches = Vec::with_capacity(matches.len());
-            let mut merge_cols = self.proj_cols.clone();
-            let mut strip_synthetic_key = false;
-            let mut root_struct_dt: Option<DType> = None;
-            for m in matches {
-                self.col_cache.clear();
-                let chunk_plan = Arc::clone(&self.files[m.file_idx].chunks()[m.chunk_idx].plan);
-                if root_struct_dt.is_none() {
-                    root_struct_dt = chunk_struct_dtype(&chunk_plan).cloned();
-                }
-                let (eff_cols, added_key) = self.effective_payload_cols(&chunk_plan);
-                merge_cols = eff_cols;
-                strip_synthetic_key |= added_key;
-                let arr =
-                    self.decode_chunk_plan_with_cols(&chunk_plan, &m.matched, &bufs, &merge_cols)?;
-                let n = u64::try_from(arr.len()).unwrap_or(0);
-                if n > 0 {
-                    self.rows_matched = self.rows_matched.saturating_add(n);
-                    batches.push(arr);
-                }
-            }
-            if batches.len() > 1 {
-                let merged = self.merge_key_ordered_wave(
-                    batches,
-                    &merge_cols,
-                    strip_synthetic_key,
-                    root_struct_dt.as_ref(),
-                )?;
-                let mut single = VecDeque::with_capacity(1);
-                single.push_back(merged);
-                self.wave = ActiveWave::DrainingBatches(single);
-            } else if let Some(only) = batches.pop() {
-                let out = if strip_synthetic_key {
-                    self.strip_synthetic_key_column(only, &merge_cols, root_struct_dt.as_ref())?
-                } else {
-                    only
-                };
-                let mut single = VecDeque::with_capacity(1);
-                single.push_back(out);
-                self.wave = ActiveWave::DrainingBatches(single);
-            }
-            return Ok(());
-        }
-
-        if !matches.is_empty() {
+        let Some(key_mask) = self.ordering_mask(&matches) else {
             self.wave = ActiveWave::DecodingMatches {
                 remaining: VecDeque::from(matches),
                 bufs,
             };
+            return Ok(());
+        };
+
+        let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+        let mut keys = Vec::with_capacity(matches.len());
+        let mut batches = Vec::with_capacity(matches.len());
+        for m in matches {
+            self.col_cache.clear();
+            let plan = Arc::clone(&self.files[m.file_idx].chunks()[m.chunk_idx].plan);
+            let payload = self.decode_chunk_plan(&plan, &m.matched, &bufs)?;
+            let key_batch = if self.proj_cols.is_all() || self.proj_cols == key_mask {
+                payload.clone()
+            } else {
+                self.decode_chunk_plan_with_cols(&plan, &m.matched, &bufs, &key_mask)?
+            };
+            if payload.len() != key_batch.len() || payload.len() as u64 != m.matched.len() {
+                vortex_bail!("ordered key and payload selection differ");
+            }
+            keys.push(self.key_columns(key_batch, &plan, &mut ctx)?);
+            batches.push(payload);
         }
+
+        let indices = crate::kernel::ordered_rows::merge_positions::<K>(
+            &keys,
+            self.composite_spec.as_ref(),
+            self.order,
+            &mut ctx,
+        )?;
+        let dtype = batches[0].dtype().clone();
+        let sorted = ChunkedArray::try_new(batches, dtype)?
+            .into_array()
+            .take(PrimitiveArray::from_iter(indices).into_array())?
+            .execute::<Canonical>(&mut ctx)?
+            .into_array();
+        self.rows_matched += sorted.len() as u64;
+        self.wave = ActiveWave::OrderedBatch(sorted);
         Ok(())
     }
 
-    fn resolve_field_pos_in_decoded_struct(
-        field_id: FieldId,
-        merge_cols: &ColMask,
-        root_struct_dt: Option<&DType>,
-        st: &vortex_array::ArrayView<'_, Struct>,
-    ) -> usize {
-        if let Some(ids) = merge_cols.indices()
-            && let Some(pos) = ids.iter().position(|&id| id == field_id)
-        {
-            return pos;
-        }
-        if let Some(dt) = root_struct_dt {
-            let masks = merge_cols.to_field_masks(dt);
-            let resolved = FieldMaskOps::resolve_struct_indices(dt, &masks);
-            if let Some(pos) = resolved.iter().position(|&idx| idx == field_id.0) {
-                return pos;
-            }
-            if let Some(sf) = dt.as_struct_fields_opt()
-                && let Some(key_name) = sf.field_name(field_id.0)
-                && let Some(pos) = st.names().iter().position(|n| n == key_name)
-            {
-                return pos;
-            }
-        }
-        field_id
-            .0
-            .min(st.struct_fields().nfields().saturating_sub(1))
-    }
-
-    fn strip_synthetic_key_column(
+    fn key_columns(
         &self,
-        arr: ArrayRef,
-        merge_cols: &ColMask,
-        root_struct_dt: Option<&DType>,
-    ) -> VortexResult<ArrayRef> {
-        let Some(st) = arr.as_opt::<Struct>() else {
-            return Ok(arr);
+        batch: ArrayRef,
+        plan: &Plan,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Vec<ArrayRef>> {
+        let Some(fields) = plan.dtype().as_struct_fields_opt() else {
+            return Ok(vec![batch]);
         };
-        let mut strip_positions = Vec::new();
-        if let Some(dt) = root_struct_dt {
-            for fid in self.required_key_fids() {
-                if !self.proj_cols.contains_in_dtype(fid, dt) {
-                    strip_positions.push(Self::resolve_field_pos_in_decoded_struct(
-                        fid,
-                        merge_cols,
-                        root_struct_dt,
-                        &st,
-                    ));
-                }
-            }
-        } else {
-            strip_positions.push(Self::resolve_field_pos_in_decoded_struct(
-                self.key_col,
-                merge_cols,
-                root_struct_dt,
-                &st,
-            ));
-        }
-        let nfields = st.struct_fields().nfields();
-        let len = arr.len();
+        let st = batch.execute::<StructArray>(ctx)?;
         let validity = st.struct_validity();
-        let mut names = Vec::with_capacity(nfields.saturating_sub(strip_positions.len()));
-        let mut fields = Vec::with_capacity(nfields.saturating_sub(strip_positions.len()));
-        for idx in 0..nfields {
-            if strip_positions.contains(&idx) {
-                continue;
+        let parent = (!validity.definitely_no_nulls()).then(|| validity.to_array(st.len()));
+        let logical = |field: FieldId| {
+            let name = fields
+                .field_name(field.0)
+                .ok_or_else(|| vortex_err!("missing key field {}", field.0))?;
+            let column = st.unmasked_field_by_name(name)?.clone();
+            match &parent {
+                Some(valid) => column.mask(valid.clone()),
+                None => Ok(column),
             }
-            if let Some(name) = st.names().get(idx) {
-                names.push(name.clone());
-                fields.push(st.unmasked_field(idx).clone());
-            }
-        }
-        Ok(StructArray::try_new(FieldNames::from(names), fields, len, validity)?.into_array())
-    }
-
-    fn merge_key_ordered_wave(
-        &self,
-        batches: Vec<ArrayRef>,
-        merge_cols: &ColMask,
-        strip_synthetic_key: bool,
-        root_struct_dt: Option<&DType>,
-    ) -> VortexResult<ArrayRef> {
-        let mut exec_ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
-        let first_dtype = batches[0].dtype().clone();
-        let concatenated = ChunkedArray::try_new(batches, first_dtype)?
-            .into_array()
-            .execute::<Canonical>(&mut exec_ctx)?
-            .into_array();
-        let total = concatenated.len();
-        if total <= 1 {
-            return if strip_synthetic_key {
-                self.strip_synthetic_key_column(concatenated, merge_cols, root_struct_dt)
-            } else {
-                Ok(concatenated)
-            };
-        }
-
-        let indices: Vec<u64> = if let Some(spec) = &self.composite_spec {
-            let mut encode_cols = Vec::with_capacity(spec.len());
-            if let Some(st) = concatenated.as_opt::<Struct>() {
-                for skc in spec.columns() {
-                    let pos = Self::resolve_field_pos_in_decoded_struct(
-                        skc.field,
-                        merge_cols,
-                        root_struct_dt,
-                        &st,
-                    );
-                    encode_cols.push(st.unmasked_field(pos).clone());
-                }
-            } else {
-                encode_cols.push(concatenated.clone());
-            }
-            let table = spec.encode_columns(&encode_cols, &mut exec_ctx)?;
-            let mut order_perm: Vec<usize> = (0..total).collect();
-            order_perm.sort_by(|&a, &b| table.bytes_at(a).cmp(table.bytes_at(b)));
-            order_perm
-                .into_iter()
-                .map(|idx| u64::try_from(idx).unwrap_or(0))
-                .collect()
-        } else {
-            let key_arr = if let Some(st) = concatenated.as_opt::<Struct>() {
-                let key_pos = Self::resolve_field_pos_in_decoded_struct(
-                    self.key_col,
-                    merge_cols,
-                    root_struct_dt,
-                    &st,
-                );
-                st.unmasked_field(key_pos).clone()
-            } else {
-                concatenated.clone()
-            };
-
-            let mut keyed_rows: Vec<(usize, K)> = Vec::with_capacity(total);
-            for row_idx in 0..total {
-                let s = key_arr.execute_scalar(row_idx, &mut exec_ctx)?;
-                let k = K::from_scalar(&s).ok_or_else(|| {
-                    vortex_err!("unable to extract ProbeKey during KeyOrdered merge")
-                })?;
-                keyed_rows.push((row_idx, k));
-            }
-            keyed_rows.sort_by(|(_, a), (_, b)| a.cmp_order(b, self.order));
-            keyed_rows
-                .into_iter()
-                .map(|(idx, _)| u64::try_from(idx).unwrap_or(0))
-                .collect()
         };
-
-        let idx_arr = PrimitiveArray::from_iter(indices).into_array();
-        let sorted = concatenated
-            .take(idx_arr)?
-            .execute::<Canonical>(&mut exec_ctx)
-            .map(IntoArray::into_array)?;
-        if strip_synthetic_key {
-            self.strip_synthetic_key_column(sorted, merge_cols, root_struct_dt)
-        } else {
-            Ok(sorted)
+        match &self.composite_spec {
+            Some(spec) => spec
+                .columns()
+                .iter()
+                .map(|key| logical(key.field))
+                .collect(),
+            None => Ok(vec![logical(self.key_col)?]),
         }
     }
 
@@ -1207,41 +980,21 @@ impl<K: ProbeKey> SortedProbe<K> {
         let key_mask = spec.col_mask();
         let decoded = self.decode_chunk_plan_with_cols(plan, &all_rows, bufs, &key_mask)?;
         let mut exec_ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
-        let canon = decoded.execute::<Canonical>(&mut exec_ctx)?.into_array();
+        let encode_cols = self.key_columns(decoded, plan, &mut exec_ctx)?;
+        spec.probe_sorted(&encode_cols, &probe_bytes, &mut exec_ctx)
+    }
 
-        let mut encode_cols = Vec::with_capacity(spec.len());
-        if let Some(st) = canon.as_opt::<Struct>() {
-            let root_dt = chunk_struct_dtype(plan);
-            for skc in spec.columns() {
-                let pos =
-                    Self::resolve_field_pos_in_decoded_struct(skc.field, &key_mask, root_dt, &st);
-                encode_cols.push(st.unmasked_field(pos).clone());
-            }
-        } else {
-            encode_cols.push(canon);
-        }
-
-        let table = spec.encode_columns(&encode_cols, &mut exec_ctx)?;
-        let n = table.len();
-        let mut runs: Vec<Range<u64>> = Vec::with_capacity(probe_bytes.len());
-        let mut cursor = 0usize;
-
-        for &target_key in &probe_bytes {
-            if cursor >= n {
-                break;
-            }
-            let lo =
-                ZoneGallop::partition_point_from(cursor, n, |idx| table.bytes_at(idx) < target_key);
-            cursor = lo;
-            if lo < n && table.bytes_at(lo) == target_key {
-                let hi = ZoneGallop::partition_point_from(lo, n, |idx| {
-                    table.bytes_at(idx) == target_key
-                });
-                runs.push(lo as u64..hi as u64);
-                cursor = hi;
-            }
-        }
-        Ok(RowSet::from_ranges(runs))
+    fn probe_values(&self, values: ArrayRef, keys: &KeySlice<'_>) -> VortexResult<RowSet> {
+        let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+        let nulls = SortedNullSpan {
+            row_count: values.len(),
+            null_count: values
+                .validity()?
+                .execute_mask(values.len(), &mut ctx)?
+                .false_count(),
+        };
+        let array = values.execute::<Canonical>(&mut ctx)?;
+        CompressedProbe::probe_array(&array, nulls, keys, self.order, &mut ctx)
     }
 
     fn probe_chunk_plan(
@@ -1263,16 +1016,7 @@ impl<K: ProbeKey> SortedProbe<K> {
                 let rows = RowSet::from_range(0..plan.row_count());
                 let values =
                     self.decode_chunk_plan_with_cols(plan, &rows, bufs, &ColMask::all())?;
-                let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
-                let nulls = SortedNullSpan {
-                    row_count: values.len(),
-                    null_count: values
-                        .validity()?
-                        .execute_mask(values.len(), &mut ctx)?
-                        .false_count(),
-                };
-                let array = values.execute::<Canonical>(&mut ctx)?;
-                CompressedProbe::probe_array(&array, nulls, keys, self.order, &mut ctx)
+                self.probe_values(values, keys)
             }
             Plan::Indexed { data, .. } => self.probe_chunk_plan(data, keys, bufs),
             Plan::Struct { fields, .. } => {
@@ -1284,6 +1028,15 @@ impl<K: ProbeKey> SortedProbe<K> {
                         self.key_col.0
                     );
                 };
+                if let Some(validity) = fields.validity()? {
+                    // Values under null parents need not be ordered. The
+                    // physical search is valid only after applying the mask.
+                    let rows = RowSet::from_range(0..plan.row_count());
+                    let all = ColMask::all();
+                    let valid = self.decode_chunk_plan_with_cols(&validity, &rows, bufs, &all)?;
+                    let column = self.decode_chunk_plan_with_cols(&key_plan, &rows, bufs, &all)?;
+                    return self.probe_values(column.mask(valid)?, keys);
+                }
                 self.probe_chunk_plan(&key_plan, keys, bufs)
             }
             Plan::RowSequence(seq) => {
@@ -1328,7 +1081,17 @@ impl<K: ProbeKey> SortedProbe<K> {
         match plan {
             Plan::Leaf(leaf) => {
                 let mut cx = EvalCx::new(&self.canonical_slots, &mut self.col_cache);
-                leaf.decode(rows, bufs, &mut cx)
+                let arr = leaf.decode(rows, bufs, &mut cx)?;
+                if cols_mask.is_all() || !arr.dtype().is_struct() {
+                    return Ok(arr);
+                }
+                let masks = cols_mask.to_field_masks(arr.dtype());
+                let projected = FieldMaskOps::project_dtype(arr.dtype(), &masks);
+                if arr.dtype() == &projected {
+                    return Ok(arr);
+                }
+                let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+                FieldMaskOps::project_struct(arr, &projected, &mut ctx)
             }
             Plan::Indexed { data, .. } => {
                 self.decode_chunk_plan_with_cols(data, rows, bufs, cols_mask)
@@ -1344,8 +1107,9 @@ impl<K: ProbeKey> SortedProbe<K> {
                     let name = sf_opt
                         .and_then(|sf| sf.field_name(idx).cloned())
                         .unwrap_or_else(|| format!("c_{idx}").into());
+                    let nested = child_mask(cols_mask, fields.dtype(), idx)?;
                     names.push(name);
-                    let arr = self.decode_chunk_plan_with_cols(&child, rows, bufs, &all_cols)?;
+                    let arr = self.decode_chunk_plan_with_cols(&child, rows, bufs, &nested)?;
                     cols.push(arr);
                 }
                 let len = cols
@@ -1412,11 +1176,24 @@ fn chunk_struct_dtype(plan: &Plan) -> Option<&DType> {
     }
 }
 
+fn child_mask(cols: &ColMask, dtype: &DType, idx: usize) -> VortexResult<ColMask> {
+    let Some(paths) = cols.field_masks() else {
+        return Ok(ColMask::all());
+    };
+    let name = dtype
+        .as_struct_fields_opt()
+        .and_then(|fields| fields.field_name(idx))
+        .ok_or_else(|| vortex_err!("missing projected field {idx}"))?;
+    Ok(ColMask::from_masks(FieldMaskOps::step(
+        paths,
+        &Field::Name(name.clone()),
+    )))
+}
+
 fn collect_plan_reads(
     plan: &Plan,
     rows: &RowSet,
     cols: &ColMask,
-    include_struct_validity: bool,
     out: &mut Vec<IoRequest>,
 ) -> VortexResult<()> {
     match plan {
@@ -1425,56 +1202,32 @@ fn collect_plan_reads(
             vortex_bail!("sorted probes cannot apply deletes inside a column")
         }
         Plan::Indexed { data, .. } => {
-            collect_plan_reads(data, rows, cols, include_struct_validity, out)?;
+            collect_plan_reads(data, rows, cols, out)?;
         }
         Plan::Struct { fields, .. } => {
             let all = ColMask::all();
-            if include_struct_validity && let Some(val_plan) = fields.validity()? {
-                collect_plan_reads(&val_plan, rows, &all, true, out)?;
+            if let Some(val_plan) = fields.validity()? {
+                collect_plan_reads(&val_plan, rows, &all, out)?;
             }
             let masks = cols.to_field_masks(fields.dtype());
-            for (_, child) in fields.fields(&masks)? {
-                collect_plan_reads(&child, rows, &all, true, out)?;
+            for (idx, child) in fields.fields(&masks)? {
+                let nested = child_mask(cols, fields.dtype(), idx)?;
+                collect_plan_reads(&child, rows, &nested, out)?;
             }
         }
         Plan::Dict { codes, values, .. } => {
-            collect_plan_reads(codes, rows, cols, include_struct_validity, out)?;
+            collect_plan_reads(codes, rows, cols, out)?;
             let val_rows = values.dictionary_value_rows()?;
-            collect_plan_reads(values, &val_rows, cols, include_struct_validity, out)?;
+            collect_plan_reads(values, &val_rows, cols, out)?;
         }
         Plan::RowSequence(seq) => {
             for part in seq.selected(rows) {
                 let part = part?;
                 let child = part.materialize(None)?;
-                collect_plan_reads(&child, &part.rows, cols, include_struct_validity, out)?;
+                collect_plan_reads(&child, &part.rows, cols, out)?;
             }
         }
         _ => {}
     }
     Ok(())
-}
-
-/// Compares a composite zone boundary `bound` (which may be a 1-column leading `vortex-row` prefix
-/// of length `B` or a full composite `RowKey`) against a full composite `probe_key` (`len >= B`):
-/// - Because `vortex-row` concatenates each column's self-delimiting byte encoding left-to-right,
-///   the first `bound_bytes.len()` bytes of `probe_bytes` are **byte-for-byte identical** to the
-///   leading column(s) of `probe_key`!
-/// - Comparing `bound_bytes` against `&probe_bytes[..bound_bytes.len()]` therefore yields
-///   `Ordering::Equal` whenever `probe_key.k0 == bound.k0`, ensuring `ZoneGallop` NEVER falsely
-///   skips a zone whose leading key ties `probe_key.k0`!
-fn cmp_composite_prefix_encoded<K: ProbeKey>(
-    bound: &K,
-    probe_key: &K,
-    order: SortOrder,
-) -> std::cmp::Ordering {
-    if let (Some(b_raw), Some(p_raw)) = (bound.as_row_key_bytes(), probe_key.as_row_key_bytes())
-        && b_raw.len() <= p_raw.len()
-    {
-        let p_prefix = &p_raw[..b_raw.len()];
-        return match order.direction {
-            SortDirection::Ascending => b_raw.cmp(p_prefix),
-            SortDirection::Descending => p_prefix.cmp(b_raw),
-        };
-    }
-    bound.cmp_order(probe_key, order)
 }

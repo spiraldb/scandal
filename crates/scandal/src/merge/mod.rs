@@ -5,11 +5,12 @@ pub(crate) mod combine;
 pub mod driver;
 pub mod key;
 pub(crate) mod plan_io;
+mod projection;
 pub(crate) mod slice_merger;
 pub mod state;
 
 pub use crate::kernel::{CompositeKeySpec, RowKey, RowKeyTable, RowKeyView, SortKeyColumn};
-pub use driver::{Merge, RunZoneSpanDecoder};
+pub use driver::Merge;
 pub use key::MergeKey;
 pub use state::{CombineMode, MergeProgress, MergeState, MergeStats};
 

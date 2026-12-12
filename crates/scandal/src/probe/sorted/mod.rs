@@ -6,10 +6,11 @@ pub mod file_cursor;
 pub mod key_spans;
 pub mod key_stream;
 pub mod state;
+mod wave_keys;
 
-pub use driver::{SemiJoin, SortedProbe, ZoneSpanDecoder};
+pub use driver::{SemiJoin, SortedProbe};
 pub use file_cursor::{FileCursor, SortedChunkPlan, SortedFileState};
-pub use key_spans::ZoneKeySpans;
+pub use key_spans::{KeySpanFetch, KeySpanRequest, ZoneKeySpans};
 pub use key_stream::{KeyEncode, KeyStream, ProbeKey};
 pub use state::{
     MatchMode, ProbeProgress, SemiJoinOrderMode, SemiJoinState, SemiJoinStats,
@@ -18,6 +19,8 @@ pub use state::{
 
 #[cfg(test)]
 mod tests {
+    mod composite;
+    mod nullable;
     mod partitions;
 
     use std::sync::Arc;

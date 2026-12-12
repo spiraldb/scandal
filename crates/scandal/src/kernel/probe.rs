@@ -193,7 +193,7 @@ impl SortOrder {
     /// Compares two non-null ordered values respecting `self.direction`.
     #[must_use]
     #[inline]
-    pub fn cmp_ord<T: Ord>(&self, a: &T, b: &T) -> Ordering {
+    pub fn cmp_ord<T: Ord + ?Sized>(&self, a: &T, b: &T) -> Ordering {
         match self.direction {
             SortDirection::Ascending => a.cmp(b),
             SortDirection::Descending => b.cmp(a),
@@ -324,16 +324,49 @@ pub trait ProbeKey: Clone + fmt::Debug + KeyEncode {
             .collect()
     }
 
-    /// Borrows raw `vortex-row` composite key bytes without allocation when `Self` is `RowKey`.
+    /// Stable row order in a concatenation of sorted physical columns.
+    /// Anti-join survivors may exceed the lookup domain. Narrow numeric
+    /// probes override this method to compare at full physical width.
+    #[cfg(feature = "probe")]
+    fn merge_indices<'a>(
+        columns: impl ExactSizeIterator<Item = &'a ArrayRef>,
+        order: SortOrder,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Vec<u64>> {
+        super::ordered_rows::merge_scalar::<Self>(columns, order, ctx)
+    }
+
+    /// Lower endpoints in scan order. A prefix starts before all of its extensions.
     #[inline]
-    fn as_row_key_bytes(&self) -> Option<&[u8]> {
-        None
+    fn cmp_lower(&self, other: &Self, order: SortOrder) -> Ordering {
+        self.cmp_order(other, order)
+    }
+
+    /// Upper endpoints in scan order. A prefix ends after all of its extensions.
+    #[inline]
+    fn cmp_upper(&self, other: &Self, order: SortOrder) -> Ordering {
+        self.cmp_order(other, order)
+    }
+
+    /// Whether every key covered by this upper bound strictly precedes `lower`.
+    #[inline]
+    fn upper_before(&self, lower: &Self, order: SortOrder) -> bool {
+        self.cmp_order(lower, order).is_lt()
     }
 }
 
 macro_rules! impl_int_probe_key {
-    ($t:ty, $extract:expr) => {
+    ($t:ty, $wide:ty, $extract:expr) => {
         impl ProbeKey for $t {
+            #[cfg(feature = "probe")]
+            fn merge_indices<'a>(
+                columns: impl ExactSizeIterator<Item = &'a ArrayRef>,
+                order: SortOrder,
+                ctx: &mut ExecutionCtx,
+            ) -> VortexResult<Vec<u64>> {
+                super::ordered_rows::merge_scalar::<$wide>(columns, order, ctx)
+            }
+
             fn encode_batch<'a>(
                 keys: impl Iterator<Item = &'a Self>,
                 dtype: &DType,
@@ -395,7 +428,7 @@ macro_rules! impl_int_probe_key {
     };
 }
 
-impl_int_probe_key!(i32, |pv| match pv {
+impl_int_probe_key!(i32, i64, |pv| match pv {
     PValue::I8(v) => Some(i32::from(v)),
     PValue::I16(v) => Some(i32::from(v)),
     PValue::I32(v) => Some(v),
@@ -403,7 +436,7 @@ impl_int_probe_key!(i32, |pv| match pv {
     _ => None,
 });
 
-impl_int_probe_key!(i64, |pv| match pv {
+impl_int_probe_key!(i64, i64, |pv| match pv {
     PValue::I8(v) => Some(i64::from(v)),
     PValue::I16(v) => Some(i64::from(v)),
     PValue::I32(v) => Some(i64::from(v)),
@@ -411,7 +444,7 @@ impl_int_probe_key!(i64, |pv| match pv {
     _ => None,
 });
 
-impl_int_probe_key!(u32, |pv| match pv {
+impl_int_probe_key!(u32, u64, |pv| match pv {
     PValue::U8(v) => Some(u32::from(v)),
     PValue::U16(v) => Some(u32::from(v)),
     PValue::U32(v) => Some(v),
@@ -419,7 +452,7 @@ impl_int_probe_key!(u32, |pv| match pv {
     _ => None,
 });
 
-impl_int_probe_key!(u64, |pv| match pv {
+impl_int_probe_key!(u64, u64, |pv| match pv {
     PValue::U8(v) => Some(u64::from(v)),
     PValue::U16(v) => Some(u64::from(v)),
     PValue::U32(v) => Some(u64::from(v)),
@@ -452,6 +485,15 @@ fn encode_floats(
 }
 
 impl ProbeKey for f32 {
+    #[cfg(feature = "probe")]
+    fn merge_indices<'a>(
+        columns: impl ExactSizeIterator<Item = &'a ArrayRef>,
+        order: SortOrder,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Vec<u64>> {
+        super::ordered_rows::merge_scalar::<f64>(columns, order, ctx)
+    }
+
     fn encode_batch<'a>(
         keys: impl Iterator<Item = &'a Self>,
         dtype: &DType,

@@ -124,6 +124,47 @@ impl MergeRecipePlan {
         self.ops.push((s_u64 << 32) | u64::from(len));
     }
 
+    /// Record contributors before fetching payloads. A null struct sorts with
+    /// a valid struct whose keys are all null, but its children cannot be folded
+    /// into the valid struct. Keep the newest null if the whole group is null.
+    pub(crate) fn push_group(
+        &mut self,
+        rows: impl Iterator<Item = (usize, usize)>,
+        validity: &[Option<BoolArray>],
+        counts: &mut [usize],
+        indices: &mut [Vec<u64>],
+        entries: &mut Vec<(u32, u32)>,
+    ) {
+        entries.clear();
+        let mut fallback = None;
+        for (stream, row) in rows {
+            if validity[stream]
+                .as_ref()
+                .is_some_and(|bits| !bits.bit_buffer_view().value(row))
+            {
+                fallback = Some((stream, row));
+                continue;
+            }
+            entries.push((
+                u32::try_from(stream).unwrap_or(0),
+                u32::try_from(counts[stream]).unwrap_or(0),
+            ));
+            counts[stream] += 1;
+            indices[stream].push(row as u64);
+        }
+        match entries.as_slice() {
+            [] => {
+                if let Some((stream, row)) = fallback {
+                    counts[stream] += 1;
+                    indices[stream].push(row as u64);
+                    self.push_span(stream, 1);
+                }
+            }
+            [(stream, _)] => self.push_span(*stream as usize, 1),
+            _ => self.push_combined(entries),
+        }
+    }
+
     #[inline]
     pub(crate) fn push_combined(&mut self, entries: &[(u32, u32)]) {
         if entries.is_empty() {

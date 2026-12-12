@@ -36,12 +36,17 @@ use vortex_session::VortexSession;
 
 use scandal::compile::evidence::ZoneFacts;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
+#[cfg(feature = "probe")]
+use scandal::format::{FileZone, FileZones};
 use scandal::io::{IoLimits, IoScheduler};
+#[cfg(feature = "probe")]
 use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use scandal::plan::{
     ColMask, DynamicExprUpdates, EvidenceCost, EvidenceSource, FieldId, FieldMaskOps,
     IndexEvidence, IoCx, RowSet, ZoneBounds,
 };
+#[cfg(feature = "probe")]
+use scandal::probe::sorted::KeySpanRequest;
 
 use super::bloom::ParquetBloomStore;
 use super::metadata::ParquetSchemaMap;
@@ -571,6 +576,7 @@ impl ParquetStatsExtractor {
     /// `NaN` rejection, float `±0.0` widening, `NullOnly` detection, and `Direction::Descending`
     /// bound ordering). Returns an empty `Vec` if any non-empty RowGroup lacks sound bounds so
     /// `SemiJoin` conservatively probes without skipping.
+    #[cfg(feature = "probe")]
     pub fn extract_semi_join_spans<K: ProbeKey>(
         metadata: &ParquetMetaData,
         schema_map: &ParquetSchemaMap,
@@ -585,6 +591,7 @@ impl ParquetStatsExtractor {
 
     /// Extracts sorted `(plan_row_range, ZoneKeySpan<K>)` intervals across `surviving_row_groups`
     /// (or `0..num_row_groups()` when `None`), mapping row offsets into dense `0..plan_rows` space.
+    #[cfg(feature = "probe")]
     pub fn extract_semi_join_spans_for_row_groups<K: ProbeKey>(
         metadata: &ParquetMetaData,
         schema_map: &ParquetSchemaMap,
@@ -602,79 +609,77 @@ impl ParquetStatsExtractor {
             return Ok(Vec::new());
         };
 
+        let root = schema_map.vortex_dtype();
+        let Some(dtype) = root
+            .as_struct_fields_opt()
+            .and_then(|sf| sf.field_by_index(key_col.0))
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(request) = KeySpanRequest::new(root, key_col) else {
+            return Ok(Vec::new());
+        };
         let default_rgs: Vec<usize>;
-        let rg_indices: &[usize] = match surviving_row_groups {
-            Some(s) => s,
+        let rg_indices = match surviving_row_groups {
+            Some(indices) => indices,
             None => {
                 default_rgs = (0..num_rgs).collect();
                 &default_rgs
             }
         };
 
-        let mut spans: Vec<(Range<u64>, ZoneKeySpan<K>)> = Vec::new();
-        let mut plan_row_base = 0u64;
-
-        for &rg_idx in rg_indices {
-            if rg_idx >= num_rgs {
+        // Preserve the plan's dense row coordinates. A page without usable bounds
+        // may inherit its row group's bounds, but not whole-group counts.
+        let mut zones = FileZones::default();
+        let mut plan_rows = 0_u64;
+        for &rg in rg_indices {
+            let Some(stats) = rg_stats.get(rg) else {
+                return Ok(Vec::new());
+            };
+            let Ok(rows) = u64::try_from(metadata.row_group(rg).num_rows()) else {
+                return Ok(Vec::new());
+            };
+            if rows == 0 {
                 continue;
             }
-            let rg_rows = u64::try_from(metadata.row_group(rg_idx).num_rows()).unwrap_or(0);
-            if rg_rows == 0 {
-                continue;
-            }
-            let rg_fallback = rg_stats
-                .get(rg_idx)
-                .and_then(|st| Self::zone_stats_to_key_span(st, rg_rows, order));
-
-            if let Some((page_ranges, page_stats)) =
-                Self::extract_page_stats(metadata, schema_map, rg_idx, key_col, session)?
+            let Some(total) = plan_rows.checked_add(rows) else {
+                return Ok(Vec::new());
+            };
+            plan_rows = total;
+            if let Some((ranges, pages)) =
+                Self::extract_page_stats(metadata, schema_map, rg, key_col, session)?
             {
-                for (local_r, p_st) in page_ranges.iter().zip(page_stats.iter()) {
-                    let p_len = local_r.end.saturating_sub(local_r.start);
-                    if p_len == 0 {
-                        continue;
-                    }
-                    let Some(span) = Self::zone_stats_to_key_span(p_st, p_len, order)
-                        .or_else(|| rg_fallback.clone())
-                    else {
+                for (range, page) in ranges.iter().zip(pages) {
+                    let len = range.end - range.start;
+                    if len == 0 {
                         return Ok(Vec::new());
+                    }
+                    let stats = if page.null_count == Some(len)
+                        || (page.min.is_some() && page.upper_bound().is_some())
+                    {
+                        page
+                    } else {
+                        stats.project_to_subrange(len, rows)
                     };
-                    let abs_start = plan_row_base.saturating_add(local_r.start);
-                    let abs_end = plan_row_base.saturating_add(local_r.end);
-                    spans.push((abs_start..abs_end, span));
+                    zones.zones.push(FileZone {
+                        rows: len,
+                        stats,
+                        sorted_descending: None,
+                    });
                 }
             } else {
-                let Some(span) = rg_fallback else {
-                    return Ok(Vec::new());
-                };
-                spans.push((plan_row_base..plan_row_base.saturating_add(rg_rows), span));
+                zones.zones.push(FileZone {
+                    rows,
+                    stats: stats.clone(),
+                    sorted_descending: None,
+                });
             }
-
-            plan_row_base = plan_row_base.saturating_add(rg_rows);
         }
-
-        Ok(spans)
-    }
-
-    fn zone_stats_to_key_span<K: ProbeKey>(
-        st: &ZoneStats,
-        zone_rows: u64,
-        order: SortOrder,
-    ) -> Option<ZoneKeySpan<K>> {
-        if zone_rows > 0 && st.null_count == Some(zone_rows) {
-            return Some(ZoneKeySpan::NullOnly);
-        }
-        let (min_s, max_s) = (st.min.as_ref()?, st.max.as_ref()?);
-        let (mut min_k, mut max_k) = (K::from_scalar(min_s)?, K::from_scalar(max_s)?);
-        if min_k.cmp_order(&max_k, order).is_gt() {
-            std::mem::swap(&mut min_k, &mut max_k);
-        }
-        let has_nulls = st.null_count != Some(0);
-        Some(ZoneKeySpan::Bounded {
-            min: min_k,
-            max: max_k,
-            has_nulls,
-        })
+        let answers = zones.answer(request.aggregates(), &dtype)?;
+        let mut ctx = session.create_execution_ctx();
+        Ok(request
+            .resolve(&answers, plan_rows, order, &mut ctx)?
+            .unwrap_or_default())
     }
 
     fn effective_nan_count(

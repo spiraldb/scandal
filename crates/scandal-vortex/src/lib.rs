@@ -102,6 +102,8 @@ pub(crate) mod layout_ids {
 pub(crate) use builder::UnreachableSegmentSource;
 pub(crate) use builder::VortexPlanBuilder;
 pub use builder::open_footer_sans_io;
+#[cfg(feature = "probe")]
+pub use builder::run::VortexRun;
 pub use data_source::{VortexV3DataSource, VortexV3FileEntry};
 pub use dict::DictLowerer;
 pub use field_table::VortexFieldTable;
@@ -110,10 +112,10 @@ pub use leaf::{FlatLowerer, VortexFlatLeaf};
 pub use list_pack::{ListLowerer, ListViewLowerer};
 pub use lowerer::{ChunkedLowerer, IndexedLowerer, StructLowerer};
 #[cfg(feature = "merge")]
-pub use merge::{VortexCompositeMergeExt, VortexMergeExt, VortexMergeRun};
+pub use merge::{VortexCompositeMergeExt, VortexMergeExt};
 #[cfg(feature = "merge")]
 pub use passthrough_writer::{
-    PassthroughRunSource, PassthroughWriteResult, PassthroughWriteStats, VortexPassthroughWriter,
+    PassthroughWriteResult, PassthroughWriteStats, VortexPassthroughWriter,
 };
 pub use query_plan::{
     DEFAULT_QUERY_PLAN_CACHE_CAPACITY, SelectionDeletes, VortexLazyTableFile, VortexQueryPlan,

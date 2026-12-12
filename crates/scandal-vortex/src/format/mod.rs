@@ -33,7 +33,7 @@ use vortex_layout::segments::SegmentSource;
 use vortex_session::VortexSession;
 
 pub use self::zone_stats::{CachedVortexZoneBounds, VortexZoneStatEntry};
-use self::zone_table::VortexZoneTable;
+pub(crate) use self::zone_table::VortexZoneTable;
 use crate::{DecodedZoneStatsCache, VortexPlanBuilder};
 
 /// The Vortex file format.

@@ -1313,6 +1313,7 @@ pub(crate) fn execute_unnest_decode(
                     cached,
                     &projected_elem_dtype,
                     &cu.masks.elem_project_masks,
+                    exec_ctx,
                 )?),
                 (Some(cached), Some(rem)) => Some(merge_elem_structs(
                     &projected_elem_dtype,
@@ -1386,42 +1387,12 @@ fn project_cached_elem_to_masks(
     cached: ArrayRef,
     projected_elem_dtype: &DType,
     elem_project_masks: &[FieldMask],
+    exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     if elem_project_masks.iter().any(FieldMask::matches_all) {
         return Ok(cached);
     }
-    project_cached_elem_to_dtype(cached, projected_elem_dtype)
-}
-
-fn project_cached_elem_to_dtype(
-    cached: ArrayRef,
-    projected_elem_dtype: &DType,
-) -> VortexResult<ArrayRef> {
-    if cached.dtype() == projected_elem_dtype {
-        return Ok(cached);
-    }
-    let Some(st) = cached.as_opt::<vortex_array::arrays::Struct>() else {
-        return Ok(cached);
-    };
-    let DType::Struct(want_sf, _) = projected_elem_dtype else {
-        return Ok(cached);
-    };
-    let mut fields = Vec::with_capacity(want_sf.nfields());
-    for (idx, fname) in want_sf.names().iter().enumerate() {
-        let f = st.unmasked_field_by_name(fname)?.clone();
-        if let Some(want_ft) = want_sf.field_by_index(idx) {
-            fields.push(project_cached_elem_to_dtype(f, &want_ft)?);
-        } else {
-            fields.push(f);
-        }
-    }
-    Ok(StructArray::try_new(
-        want_sf.names().clone(),
-        fields,
-        cached.len(),
-        st.struct_validity(),
-    )?
-    .into_array())
+    FieldMaskOps::project_struct(cached, projected_elem_dtype, exec_ctx)
 }
 
 fn merge_elem_structs(
@@ -1458,7 +1429,7 @@ fn merge_elem_structs(
                 if let Some(ft) = want_ft
                     && matches!(ft, DType::Struct(..))
                 {
-                    fields.push(project_cached_elem_to_dtype(cf.clone(), &ft)?);
+                    fields.push(FieldMaskOps::project_struct(cf.clone(), &ft, exec_ctx)?);
                 } else {
                     fields.push(cf.clone());
                 }

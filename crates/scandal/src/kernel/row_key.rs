@@ -14,13 +14,17 @@ use std::ops::Range;
 use smallvec::SmallVec;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::{ConstantArray, ListViewArray, PrimitiveArray};
+use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_float_ptype};
 use vortex_buffer::{Buffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_mask::Mask;
 use vortex_row::{RowEncoder, RowEncodingOptions, RowSortField};
 
 use crate::kernel::{KeyEncode, NullsOrder, ProbeKey, SortDirection, SortOrder, ZoneKeySpan};
+#[cfg(feature = "probe")]
+use crate::kernel::{RowSet, ZoneGallop};
 use crate::plan::{ColMask, FieldId};
 
 /// Per-column sort-key descriptor (`field` + independent `order`: `ASC/DESC` and `NULLS FIRST/LAST`).
@@ -184,6 +188,114 @@ impl CompositeKeySpec {
         }
         let lv = self.encoder.encode(cols, ctx)?;
         RowKeyTable::from_list_view(lv, ctx)
+    }
+
+    /// A byte-encoded probe wave is shared by all runs. A different field
+    /// width changes both the key and the padding of a null prefix.
+    #[cfg(feature = "probe")]
+    pub(crate) fn bind_probe_runs<'a>(
+        &self,
+        mut roots: impl Iterator<Item = &'a DType>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<RowKey>> {
+        let Some(first) = roots.next() else {
+            return Ok(None);
+        };
+        let resolve = |root: &DType, field: FieldId| {
+            match root {
+                DType::Struct(fields, _) => fields.field_by_index(field.0),
+                _ if field.0 == 0 => Some(root.clone()),
+                _ => None,
+            }
+            .ok_or_else(|| vortex_err!("missing composite key field {}", field.0))
+        };
+        let types = self
+            .columns
+            .iter()
+            .map(|key| resolve(first, key.field))
+            .collect::<VortexResult<SmallVec<[_; 4]>>>()?;
+        for root in roots {
+            for (column, expected) in self.columns.iter().zip(&types) {
+                let actual = resolve(root, column.field)?;
+                vortex_ensure!(
+                    expected.eq_ignore_nullability(&actual),
+                    "inconsistent composite key field {}: expected {expected}, got {actual}",
+                    column.field.0
+                );
+            }
+        }
+        if self.leading().order.null_eq {
+            return self
+                .encode_prefix_scalars(&[Scalar::null(types[0].as_nullable())], ctx)
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Match sorted distinct encoded keys against the complete sorted row
+    /// domain, including ineligible rows in the ordering.
+    #[cfg(feature = "probe")]
+    pub(crate) fn probe_sorted(
+        &self,
+        cols: &[ArrayRef],
+        probe_bytes: &[&[u8]],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<RowSet> {
+        let (table, eligible) = self.encode_probe_columns(cols, ctx)?;
+        let n = table.len();
+        let mut runs: Vec<Range<u64>> = Vec::with_capacity(probe_bytes.len());
+        let mut cursor = 0usize;
+
+        for &target_key in probe_bytes {
+            if cursor >= n {
+                break;
+            }
+            let lo =
+                ZoneGallop::partition_point_from(cursor, n, |idx| table.bytes_at(idx) < target_key);
+            cursor = lo;
+            if lo < n && table.bytes_at(lo) == target_key {
+                let hi = ZoneGallop::partition_point_from(lo, n, |idx| {
+                    table.bytes_at(idx) == target_key
+                });
+                // Equal encodings share null and NaN status in every key column.
+                if eligible.value(lo) {
+                    runs.push(lo as u64..hi as u64);
+                }
+                cursor = hi;
+            }
+        }
+        Ok(RowSet::from_ranges(runs))
+    }
+
+    /// Keep the full physical order for seeking, including nonmatching rows.
+    /// Build the match mask once per batch. Non-nullable integer keys need no bitmap.
+    pub(crate) fn encode_probe_columns(
+        &self,
+        cols: &[ArrayRef],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<(RowKeyTable, Mask)> {
+        let table = self.encode_columns(cols, ctx)?;
+        let mut eligible = Mask::new_true(table.len());
+        for (key, col) in self.columns.iter().zip(cols) {
+            let reject_nan = !key.order.nan_eq && col.dtype().is_float();
+            if !reject_nan && (key.order.null_eq || !col.dtype().is_nullable()) {
+                continue;
+            }
+            let valid = col.validity()?.execute_mask(table.len(), ctx)?;
+            if !key.order.null_eq {
+                eligible = eligible & &valid;
+            }
+            if reject_nan {
+                let values = col.clone().execute::<PrimitiveArray>(ctx)?;
+                let nan = match_each_float_ptype!(values.ptype(), |F| {
+                    Mask::from_iter(values.as_slice::<F>().iter().map(|x| x.is_nan()))
+                });
+                // A null slot can contain arbitrary bits, including a NaN.
+                let rejected = if key.order.null_eq { nan & &valid } else { nan };
+                eligible = eligible.bitand_not(&rejected);
+            }
+        }
+        Ok((table, eligible))
     }
 
     /// Encodes a single-row composite tuple of [`Scalar`]s into an owned [`RowKey`].
@@ -364,6 +476,14 @@ impl<'a> RowKeyView<'a> {
 pub struct RowKey(ByteBuffer);
 
 impl RowKey {
+    // RowEncoder concatenates self-delimiting columns. If one bound ends
+    // at a column boundary inside the other, their intervals intersect.
+    #[inline]
+    fn compare_prefix(&self, other: &Self, order: SortOrder) -> Ordering {
+        let n = self.0.len().min(other.0.len());
+        order.cmp_ord(&self.as_bytes()[..n], &other.as_bytes()[..n])
+    }
+
     /// Wraps an already-encoded [`ByteBuffer`].
     #[must_use]
     #[inline]
@@ -418,19 +538,27 @@ impl ProbeKey for RowKey {
         }
     }
 
-    fn from_scalar(s: &Scalar) -> Option<Self> {
-        let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
-        let arr = ConstantArray::new(s.clone(), 1).into_array();
-        let lv = RowEncoder::new([RowSortField::ascending().nulls_last()])
-            .encode(&[arr], &mut ctx)
-            .ok()?;
-        let tbl = RowKeyTable::from_list_view(lv, &mut ctx).ok()?;
-        Some(tbl.key_at(0))
+    // Scalar metadata carries neither the row encoder nor its sort fields.
+    // Only KeySpanRequest::resolve_prefix can turn it into encoded bounds.
+    fn from_scalar(_: &Scalar) -> Option<Self> {
+        None
     }
 
     #[inline]
-    fn as_row_key_bytes(&self) -> Option<&[u8]> {
-        Some(self.as_bytes())
+    fn cmp_lower(&self, other: &Self, order: SortOrder) -> Ordering {
+        self.compare_prefix(other, order)
+            .then_with(|| self.0.len().cmp(&other.0.len()))
+    }
+
+    #[inline]
+    fn cmp_upper(&self, other: &Self, order: SortOrder) -> Ordering {
+        self.compare_prefix(other, order)
+            .then_with(|| other.0.len().cmp(&self.0.len()))
+    }
+
+    #[inline]
+    fn upper_before(&self, lower: &Self, order: SortOrder) -> bool {
+        self.compare_prefix(lower, order).is_lt()
     }
 }
 

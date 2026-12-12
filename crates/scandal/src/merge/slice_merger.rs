@@ -2,6 +2,8 @@
 
 use std::cmp::Ordering;
 
+use vortex_array::arrays::BoolArray;
+
 use crate::kernel::{MergePolicy, RowKeyTable, SortOrder};
 
 use super::combine::MergeRecipePlan;
@@ -338,6 +340,7 @@ impl SliceMerger {
     pub(crate) fn merge_row_tables(
         tables: &[Option<&RowKeyTable>],
         policy: MergePolicy,
+        validity: &[Option<BoolArray>],
     ) -> SliceMergeOutcome {
         let k = tables.len();
         let is_keep_all = policy == MergePolicy::KeepAll;
@@ -472,6 +475,7 @@ impl SliceMerger {
                 }
             }
             MergePolicy::Combine => {
+                let mut group = Vec::with_capacity(k);
                 while tree[0] != Self::SENTINEL {
                     let win = tree[0] as usize;
                     let popped_idx = cursors[win];
@@ -479,15 +483,8 @@ impl SliceMerger {
                     cursors[win] = popped_idx + 1;
                     Self::replay_row_from(&mut tree, tables, &cursors, &lens, cap, win, policy);
 
-                    let win_pos_0 = winning_counts[win];
-                    winning_counts[win] = win_pos_0 + 1;
-                    winning_local_indices[win].push(popped_idx as u64);
-
-                    combined_buf.clear();
-                    combined_buf.push((
-                        u32::try_from(win).unwrap_or(0),
-                        u32::try_from(win_pos_0).unwrap_or(0),
-                    ));
+                    group.clear();
+                    group.push((win, popped_idx));
                     let mut last_stream = win;
 
                     while tree[0] != Self::SENTINEL {
@@ -506,22 +503,18 @@ impl SliceMerger {
                             &mut tree, tables, &cursors, &lens, cap, next_s, policy,
                         );
 
-                        let wp = winning_counts[next_s];
-                        winning_counts[next_s] = wp + 1;
-                        winning_local_indices[next_s].push(n_popped as u64);
-                        combined_buf.push((
-                            u32::try_from(next_s).unwrap_or(0),
-                            u32::try_from(wp).unwrap_or(0),
-                        ));
+                        group.push((next_s, n_popped));
                         last_stream = next_s;
                     }
 
-                    if combined_buf.len() == 1 {
-                        plan.push_span(win, 1);
-                    } else {
-                        combined_groups += 1;
-                        plan.push_combined(&combined_buf);
-                    }
+                    combined_groups += u64::from(group.len() > 1);
+                    plan.push_group(
+                        group.iter().copied(),
+                        validity,
+                        &mut winning_counts,
+                        &mut winning_local_indices,
+                        &mut combined_buf,
+                    );
                 }
             }
         }
