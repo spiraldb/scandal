@@ -399,13 +399,20 @@ impl V3TableScan {
         expected_workers: usize,
     ) -> Self {
         let initial_units = plan.work_units().max(1);
-        // Local reads run inline. For remote tables, overlap at most one
-        // additional footer per worker within the host's concurrency allowance.
-        let scouts = if io.has_remote_objects() {
-            (io.scheduler().limits().concurrency / expected_workers.max(1)).clamp(1, 2)
-        } else {
-            1
-        };
+        // Local reads run inline. Remote directory runs share the host's allowance,
+        // so a worker can overlap two opens even when other workers are idle.
+        let mut options = ScanOptions::new();
+        if io.has_remote_objects() {
+            let budget = io.scheduler().limits().concurrency.max(1);
+            if matches!(plan.as_ref(), Plan::Concat { .. }) {
+                options = options
+                    .with_max_concurrent_lazy_scouts(budget.min(2))
+                    .with_max_scan_lazy_scouts(budget);
+            } else {
+                options = options
+                    .with_max_concurrent_lazy_scouts((budget / expected_workers.max(1)).clamp(1, 2));
+            }
+        }
         let scan = Arc::new(
             Scan::open_with_scheduler(
                 plan,
@@ -413,7 +420,7 @@ impl V3TableScan {
                 Arc::clone(io.scheduler()),
                 OrderMode::Unordered,
             )
-            .with_options(ScanOptions::new().with_max_concurrent_lazy_scouts(scouts))
+            .with_options(options)
             .with_session(SESSION.clone())
             .with_expected_workers(expected_workers.max(1)),
         );

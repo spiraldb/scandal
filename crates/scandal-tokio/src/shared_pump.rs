@@ -417,7 +417,7 @@ impl SharedIoPump {
         let telem = Arc::clone(&self.telemetry);
         if let Ok(rt_handle) = TokioHandle::try_current() {
             rt_handle.spawn(async move {
-                let res = drv.execute_read(pr).await;
+                let res = drv.execute_read_with_scheduler(pr, Some(&sched)).await;
                 let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
                 telem.on_complete_one(nbytes);
                 sched.complete(id, res);
@@ -427,7 +427,7 @@ impl SharedIoPump {
         match fallback_runtime() {
             Ok(rt) => {
                 rt.spawn(async move {
-                    let res = drv.execute_read(pr).await;
+                    let res = drv.execute_read_with_scheduler(pr, Some(&sched)).await;
                     let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
                     telem.on_complete_one(nbytes);
                     sched.complete(id, res);
@@ -703,7 +703,9 @@ async fn run_pump_loop(
                     let telem = Arc::clone(&telem);
                     let guard = InFlightReadGuard::new(Arc::clone(&sched), id);
                     let join = rt_handle.spawn(async move {
-                        let res = drv.execute_read(pr).await;
+                        let res = drv
+                            .execute_read_with_scheduler(pr, Some(&guard.sched))
+                            .await;
                         let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
                         telem.on_complete_one(nbytes);
                         guard.complete(res);
@@ -713,7 +715,9 @@ async fn run_pump_loop(
                     let drv = Arc::clone(&driver);
                     let guard = InFlightReadGuard::new(Arc::clone(&sched), id);
                     in_flight.push(async move {
-                        let res = drv.execute_read(pr).await;
+                        let res = drv
+                            .execute_read_with_scheduler(pr, Some(&guard.sched))
+                            .await;
                         (guard, res)
                     });
                 }

@@ -85,6 +85,81 @@ fn assert_same(conn: &ConnectionRef, source: &str, query: &str) -> VortexResult<
 }
 
 #[test]
+fn local_metadata_eviction() -> Result<(), Box<dyn std::error::Error>> {
+    // Isolate the process cache and bound the wait if eviction deadlocks.
+    const CHILD: &str = "SCANDAL_EVICTION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempdir()?;
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "local_metadata_eviction"])
+            .env(CHILD, dir.path())
+            .spawn()?;
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                assert!(status.success(), "eviction subprocess failed: {status}");
+                return Ok(());
+            }
+            if start.elapsed() > Duration::from_secs(60) {
+                child.kill()?;
+                child.wait()?;
+                return Err("metadata eviction timed out".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let dir = PathBuf::from(std::env::var_os(CHILD).ok_or("missing test directory")?);
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    let d = dir.display();
+    conn.query(&format!(
+        "COPY (SELECT 42 AS id) TO '{d}/0.parquet' (FORMAT parquet)"
+    ))?;
+    let expected = rows(&conn, "SELECT 257::BIGINT")?;
+    for threads in [1, 4] {
+        for i in 0..257 {
+            let link = dir.join(format!("{threads}-{i}.parquet"));
+            std::fs::hard_link(dir.join("0.parquet"), link)?;
+        }
+        conn.query(&format!("SET threads={threads}"))?;
+        let actual = rows(
+            &conn,
+            &format!(
+                "SELECT count(*) FROM scandal_parquet('{d}/{threads}-*.parquet') WHERE id = 42"
+            ),
+        )?;
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn custom_readers_of_one_database_have_separate_metadata() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    let path = dir.path().join("tables.duckdb");
+    let path = path.display();
+    conn.query(&format!("ATTACH '{path}' AS fixture"))?;
+    conn.query("CREATE TABLE fixture.a AS SELECT 1 AS id")?;
+    conn.query("CREATE TABLE fixture.b AS SELECT 2 AS id FROM range(2)")?;
+    conn.query("DETACH fixture")?;
+    for name in ["a", "b"] {
+        let format = scandal_duckdb_format::DuckDbFormat::table(name);
+        db.register_table_scan(
+            &format!("scan_{name}"),
+            scandal_duckdb::TableFormat::Custom(Arc::new(format)),
+        )?;
+        let actual = rows(&conn, &format!("SELECT id FROM scan_{name}('{path}')"))?;
+        assert_eq!(actual.len(), if name == "a" { 1 } else { 2 });
+    }
+    Ok(())
+}
+
+#[test]
 fn table_scans_match_native_across_files() -> VortexResult<()> {
     let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
     let db = Database::open_in_memory()?;

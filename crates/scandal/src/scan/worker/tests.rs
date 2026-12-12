@@ -6030,3 +6030,169 @@ fn limit_can_use_second_file_while_first_footer_stalls() -> VortexResult<()> {
     assert!(matches!(worker.step()?, Progress::Done));
     Ok(())
 }
+
+#[test]
+fn lazy_footer_admission_is_shared_and_refills_across_workers() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let children = (0..12)
+        .map(|i| {
+            let object = scheduler.register(ObjectSpec::nvme(format!("mem://grant/{i}"), Some(16)));
+            Arc::new(Plan::Lazy(Arc::new(IoBlockingLazy {
+                split: false,
+                object,
+                dtype: dtype.clone(),
+            })))
+        })
+        .collect();
+    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let root = Arc::new(Plan::Concat {
+        row_count: 0,
+        dtype,
+        children,
+    });
+    let scan =
+        Scan::open_with_scheduler(root, request, Arc::clone(&scheduler), OrderMode::Unordered)
+            .with_options(
+                crate::scan::ScanOptions::new()
+                    .with_max_concurrent_lazy_scouts(2)
+                    .with_max_scan_lazy_scouts(4),
+            );
+    let mut workers: Vec<_> = (0..8).map(|_| scan.worker()).collect();
+    for worker in &mut workers {
+        assert!(matches!(worker.step()?, Progress::Blocked(_)));
+    }
+    let mut pending = Vec::new();
+    scheduler.take_reads(12, &mut pending);
+    assert_eq!(pending.len(), 4, "workers must share the four footer slots");
+    assert_eq!(scan.admission().active_file_count, 4);
+
+    let finish = |id| {
+        scheduler.complete(
+            id,
+            Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::zeroed(16)),
+                None,
+            )),
+        );
+    };
+    // Leave three original reads stalled and repeatedly recycle the fourth slot.
+    for _ in 0..2 {
+        let ready = pending.pop().unwrap();
+        finish(ready.id);
+        let mut rows = 0;
+        for _ in 0..16 {
+            for worker in &mut workers {
+                match worker.step()? {
+                    Progress::Batch(batch) => rows += batch.len(),
+                    Progress::Yield | Progress::Blocked(_) => {}
+                    Progress::Done => panic!("worker finished with stalled files"),
+                }
+            }
+            scheduler.take_reads(12, &mut pending);
+            assert!(pending.len() <= 4, "one completion freed too many slots");
+            if rows == 2 && pending.len() == 4 {
+                break;
+            }
+        }
+        assert_eq!(rows, 2, "stalled footers blocked the ready file");
+        assert_eq!(pending.len(), 4, "released slot was never reused");
+        assert!(pending.iter().all(|read| read.object != ready.object));
+    }
+
+    scan.cancel();
+    for read in pending.drain(..) {
+        finish(read.id);
+    }
+    for worker in &mut workers {
+        assert!(matches!(worker.step()?, Progress::Done));
+    }
+    assert_eq!(scheduler.take_reads(12, &mut pending), 0);
+    let drained = scan.admission();
+    assert_eq!(drained.active_file_count, 0);
+    assert_eq!(drained.peak_file_count, 4);
+    assert_eq!(drained.scheduler_in_flight_bytes, 0);
+    Ok(())
+}
+
+#[test]
+fn busy_footer_permit_does_not_hide_ready_child_between_lazy_files() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let lazy = |key| {
+        let object = scheduler.register(ObjectSpec::nvme(format!("mem://mixed/{key}"), Some(16)));
+        Arc::new(Plan::Lazy(Arc::new(IoBlockingLazy {
+            split: false,
+            object,
+            dtype: dtype.clone(),
+        })))
+    };
+    let eager = Arc::new(Plan::Struct {
+        row_count: 1,
+        fields: Arc::new(VecFieldTable {
+            dtype: dtype.clone(),
+            cols: vec![Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
+                arr: PrimitiveArray::from_iter([42_i64]).into_array(),
+                object: None,
+                byte_len: 0,
+                decodes: Arc::new(AtomicUsize::new(0)),
+            })))],
+        }),
+    });
+    let plan = Arc::new(Plan::Concat {
+        children: vec![lazy(0), eager, lazy(1)],
+        row_count: 1,
+        dtype: dtype.clone(),
+    });
+    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let scan =
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::Unordered)
+            .with_options(crate::scan::ScanOptions::new().with_max_scan_lazy_scouts(1))
+            .with_expected_workers(2)
+            .with_row_limit(1);
+    let mut first = scan.worker();
+    let mut peer = scan.worker();
+    let Progress::Blocked(stalled) = first.step()? else {
+        return Err(vortex_error::vortex_err!("footer should be pending"));
+    };
+    let mut reads = Vec::new();
+    assert_eq!(scheduler.take_reads(3, &mut reads), 1);
+    let mut count = 0;
+    for _ in 0..8 {
+        match peer.step()? {
+            Progress::Batch(batch) => {
+                count += batch.len();
+                break;
+            }
+            Progress::Yield => continue,
+            other => return Err(vortex_error::vortex_err!("ready child starved: {other:?}")),
+        }
+    }
+    assert_eq!(count, 1);
+    assert!(
+        stalled.has_advanced(),
+        "LIMIT must wake the worker behind the held footer"
+    );
+    assert!(matches!(first.step()?, Progress::Done));
+    scheduler.complete(
+        reads[0].id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::zeroed(16)),
+            None,
+        )),
+    );
+    assert!(matches!(first.step()?, Progress::Done));
+    Ok(())
+}

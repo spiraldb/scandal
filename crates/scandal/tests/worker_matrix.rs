@@ -28,6 +28,7 @@ const LIMIT: u64 = 2 * CHILD_ROWS + 7;
 #[derive(Debug, Default)]
 struct MillionChildren {
     opened: AtomicUsize,
+    prune_first: bool,
 }
 
 impl PlanSequence for MillionChildren {
@@ -53,6 +54,15 @@ impl PlanSequence for MillionChildren {
         let base = self.child_row_range(idx).start;
         assert!(base < LIMIT, "materialized poisoned tail child {idx}");
         self.opened.fetch_add(1, Ordering::Relaxed);
+        if self.prune_first && idx == 0 {
+            return Ok(Arc::new(Plan::Concat {
+                row_count: 0,
+                dtype: self.dtype().clone(),
+                children: vec![Arc::new(Plan::Empty {
+                    dtype: self.dtype().clone(),
+                })],
+            }));
+        }
         Ok(RowIdLeaf::new(base, CHILD_ROWS).into_plan())
     }
 }
@@ -191,9 +201,10 @@ impl Host {
         let blueprint = Arc::new(Blueprint::project_all(plan.dtype(), None));
         let scan = Scan::open(plan, ScanRequest::new(blueprint), OrderMode::RowOrdered);
         let (scan, roles) = if let Some(limit) = limit {
-            // A second consumer can legitimately steal the upper half of a
-            // sequence. Isolate sequential demand for the strict prefix check.
-            (scan.with_row_limit(limit), vec![Rendezvous::Solo])
+            (
+                scan.with_row_limit(limit).with_expected_workers(4),
+                (0..4).map(|_| Rendezvous::Solo).collect(),
+            )
         } else {
             let (claimed_tx, claimed_rx) = oneshot::channel();
             let (registered_tx, registered_rx) = oneshot::channel();
@@ -210,6 +221,10 @@ impl Host {
         for batch in self.run(&scan, roles) {
             let array = batch.execute::<PrimitiveArray>(&mut ctx).expect("row IDs");
             ids.extend_from_slice(array.as_slice::<u64>());
+        }
+        // Worker join order is independent of the order buffer's publication order.
+        if limit.is_some() {
+            ids.sort_unstable();
         }
         assert!(ids.into_iter().eq(0..expected), "wrong row ID sequence");
     }
@@ -229,5 +244,54 @@ fn million_child_limit_stops_mid_child_on_both_hosts() {
         let sequence: Arc<dyn PlanSequence> = Arc::<MillionChildren>::clone(&children);
         host.check(Arc::new(Plan::Sequence(sequence)), Some(LIMIT));
         assert_eq!(children.opened.load(Ordering::Relaxed), 3);
+    }
+}
+
+#[test]
+fn ordered_limit_skips_deleted_children_without_opening_the_tail() {
+    let children = Arc::new(MillionChildren::default());
+    let plan = Arc::new(Plan::Deleted {
+        data: Arc::new(Plan::Sequence(Arc::<MillionChildren>::clone(&children))),
+        deletes: Arc::new(scandal::split::ResolvedDeleteSource::new(
+            scandal::plan::RowSet::from_range(0..CHILD_ROWS + 5),
+        )),
+    });
+    let blueprint = Arc::new(Blueprint::project_all(plan.dtype(), None));
+    let scan = Scan::open(plan, ScanRequest::new(blueprint), OrderMode::RowOrdered)
+        .with_row_limit(CHILD_ROWS);
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    let mut ids = Vec::new();
+    for batch in Host::Fixed.run(&scan, vec![Rendezvous::Solo]) {
+        let array = batch.execute::<PrimitiveArray>(&mut ctx).expect("row IDs");
+        ids.extend_from_slice(array.as_slice::<u64>());
+    }
+    assert!(ids.into_iter().eq(CHILD_ROWS + 5..2 * CHILD_ROWS + 5));
+    assert_eq!(children.opened.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn empty_concat_retires_its_declared_span_and_reopens_the_limit_window() {
+    for host in [Host::Tokio, Host::Fixed] {
+        let children = Arc::new(MillionChildren {
+            prune_first: true,
+            ..Default::default()
+        });
+        let sequence: Arc<dyn PlanSequence> = Arc::<MillionChildren>::clone(&children);
+        let plan = Arc::new(Plan::Sequence(sequence));
+        let blueprint = Arc::new(Blueprint::project_all(plan.dtype(), None));
+        let scan = Scan::open(plan, ScanRequest::new(blueprint), OrderMode::RowOrdered)
+            .with_expected_workers(2)
+            .with_row_limit(1);
+        let mut ctx = ExecutionCtx::new(scan.session().clone());
+        let batches = host.run(&scan, vec![Rendezvous::Solo, Rendezvous::Solo]);
+        assert_eq!(batches.len(), 1);
+        let ids = batches
+            .into_iter()
+            .next()
+            .expect("one batch")
+            .execute::<PrimitiveArray>(&mut ctx)
+            .expect("row IDs");
+        assert_eq!(ids.as_slice::<u64>(), &[CHILD_ROWS]);
+        assert_eq!(children.opened.load(Ordering::Relaxed), 2);
     }
 }

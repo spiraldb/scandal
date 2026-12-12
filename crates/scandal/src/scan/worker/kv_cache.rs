@@ -27,7 +27,7 @@ use crate::plan::{
 };
 use crate::scan::ScanAggState;
 use crate::scan::compute::{LeaseState, PendingResultCacheMeta, expr_contains_row_idx, plan_dtype};
-use crate::scan::frontier::{LeaseEvidenceVec, SatisfactionVec};
+use crate::scan::frontier::{LazyScoutPermit, LeaseEvidenceVec, SatisfactionVec};
 use crate::split::WindowedPlan;
 
 use super::{PendingNode, PipelineSlot, Worker};
@@ -63,6 +63,7 @@ impl fmt::Debug for ActiveKvLookup {
 #[derive(Debug)]
 pub(super) enum KvLookupContinuation {
     ScoutLazyResult {
+        permit: Option<LazyScoutPermit>,
         row_range: Range<u64>,
         lazy: Arc<dyn LazyNode>,
         query: Arc<ScanQuery>,
@@ -171,6 +172,7 @@ impl Worker {
         lazy: &Arc<dyn LazyNode>,
         satisfaction: &SatisfactionVec,
         retained_evidence: &LeaseEvidenceVec,
+        permit: &mut Option<LazyScoutPermit>,
     ) -> VortexResult<bool> {
         let Some(kv) = self.kv_cache.clone() else {
             return Ok(false);
@@ -223,6 +225,7 @@ impl Worker {
             &kv,
             key,
             KvLookupContinuation::ScoutLazyResult {
+                permit: permit.take(),
                 row_range: row_range.clone(),
                 lazy: Arc::clone(lazy),
                 query,
@@ -534,6 +537,7 @@ impl Worker {
     ) -> VortexResult<()> {
         match continuation {
             KvLookupContinuation::ScoutLazyResult {
+                permit,
                 row_range,
                 lazy,
                 query,
@@ -542,13 +546,16 @@ impl Worker {
                 meta,
             } => {
                 if let Some(bytes) = hit_opt
-                    && self.try_apply_cached_scan_output_scout(row_range.clone(), bytes)?
+                    && self
+                        .try_apply_cached_scan_output_scout(row_range.clone(), bytes)
+                        .inspect_err(|_| self.frontier.finish_scout())?
                 {
                     self.frontier.finish_scout();
                     return Ok(());
                 }
                 let task = self.spawn_lazy_task(lazy, query);
                 let pending_node = PendingNode::ScoutLazy {
+                    _permit: permit,
                     row_range,
                     satisfaction,
                     retained_evidence,

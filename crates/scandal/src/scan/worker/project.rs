@@ -649,6 +649,12 @@ impl Worker {
 
         loop {
             let cur_plan = Arc::clone(&state.lease.plan);
+            if !state.lease.row_range.is_empty() && cur_plan.is_proven_empty() {
+                if state.span_guard.is_none() {
+                    self.output.mark_pruned(state.lease.row_range);
+                }
+                return Ok(());
+            }
             match cur_plan.as_ref() {
                 Plan::Empty { .. } => {
                     if let Some(guard) = state.span_guard.take() {

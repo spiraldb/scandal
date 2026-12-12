@@ -112,8 +112,8 @@ pub(crate) struct OpenedPlan {
     pub(crate) pump: Arc<SharedIoPump>,
     /// Whether reads coalesce over cloud-sized gaps.
     pub(crate) is_cloud_coalesced: bool,
-    /// Present when stream workers open the directory themselves.
-    lazy_scouts_per_worker: Option<usize>,
+    /// Scan-wide footer budget when stream workers open the directory themselves.
+    lazy_footer_budget: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -1011,7 +1011,7 @@ impl ScandalExec {
             pruned.record(0, pruned_est);
             return Ok(OpenedPlan {
                 root: empty_plan,
-                lazy_scouts_per_worker: None,
+                lazy_footer_budget: None,
                 parts: Vec::new(),
                 request: Arc::new(ScanRequest::new(blueprint).with_pruned(pruned)),
                 open_cols,
@@ -1072,8 +1072,8 @@ impl ScandalExec {
                 obj_specs,
             )
         };
-        // ScanOptions limits scouts per worker. Fall back to bounded expansion when
-        // even one scout per partition would exceed the table's footer budget.
+        // Exact lazy directories build a concat of direct lazy file nodes for multiple
+        // files. Only those runs share admission across partitions.
         let footer_budget = self.config.lazy_footer_concurrency.max(1);
         if matches!(consumer, PlanConsumer::Stream)
             && self.lazy_files
@@ -1085,7 +1085,8 @@ impl ScandalExec {
             && !one_zone
             && !with_row_addr
             && self.table.plan().dtype() == &schema_fallback_dtype
-            && (1..=footer_budget).contains(&self.output_partitions)
+            && (matches!(self.table.plan().as_ref(), Plan::Concat { .. })
+                || self.output_partitions <= footer_budget)
         {
             // Unopened files may estimate zero rows. Only expansion knows what survives.
             return Ok(OpenedPlan {
@@ -1096,7 +1097,7 @@ impl ScandalExec {
                 scheduler,
                 pump,
                 is_cloud_coalesced,
-                lazy_scouts_per_worker: Some(footer_budget / self.output_partitions),
+                lazy_footer_budget: Some(footer_budget),
             });
         }
         let planner = Arc::new(
@@ -1199,7 +1200,7 @@ impl ScandalExec {
         };
         Ok(OpenedPlan {
             root: root_plan,
-            lazy_scouts_per_worker: None,
+            lazy_footer_budget: None,
             parts,
             request,
             open_cols,
@@ -1244,7 +1245,7 @@ impl ScandalExec {
             scheduler,
             pump,
             is_cloud_coalesced,
-            lazy_scouts_per_worker,
+            lazy_footer_budget,
             ..
         } = self
             .open_plan_with_zone_cols_and_dyn_pruning(
@@ -1256,7 +1257,7 @@ impl ScandalExec {
             )
             .await?;
 
-        let should_announce = lazy_scouts_per_worker.is_none()
+        let should_announce = lazy_footer_budget.is_none()
             && is_cloud_coalesced
             && self.limit.is_none()
             && self.zone_sort_order.is_none()
@@ -1300,8 +1301,15 @@ impl ScandalExec {
 
         let expected_workers = self.output_partitions.max(1);
         let mut scan_options = ScanOptions::new();
-        if let Some(scouts) = lazy_scouts_per_worker {
-            scan_options = scan_options.with_max_concurrent_lazy_scouts(scouts);
+        if let Some(budget) = lazy_footer_budget {
+            let per_worker = if matches!(root_plan.as_ref(), Plan::Concat { .. }) {
+                budget.div_ceil(expected_workers)
+            } else {
+                budget / expected_workers
+            };
+            scan_options = scan_options
+                .with_max_concurrent_lazy_scouts(per_worker)
+                .with_max_scan_lazy_scouts(budget);
         }
         if let Some(kv) = self.kv_cache.as_ref() {
             scan_options = scan_options.with_kv_cache(Arc::clone(kv));

@@ -338,6 +338,27 @@ impl<T: ByteWeighted> OrderBuffer<T> {
         Self::lock_state(&self.inner.state).next_expected_row
     }
 
+    /// Observe progress before testing admission so a concurrent prefix
+    /// advance cannot be missed between a failed check and `pop_next`.
+    pub(crate) fn progress_waiter(&self) -> Waiter {
+        self.inner.queue.waiter()
+    }
+
+    /// A dense prefix could satisfy LIMIT by this exclusive row. Filtering
+    /// and pruning move the horizon forward, so defer later runs without
+    /// consuming their cursors or tightening the permanent cutoff.
+    pub(crate) fn can_start_run_child(&self, row_start: u64) -> bool {
+        let guard = Self::lock_state(&self.inner.state);
+        if let Some(remaining) = guard.remaining_limit
+            && (guard.exhausted || row_start >= guard.next_expected_row.saturating_add(remaining))
+        {
+            return false;
+        }
+        guard.exhausted
+            || row_start <= guard.next_expected_row
+            || guard.buffered_bytes < self.reorder_ceiling_bytes()
+    }
+
     /// Returns bytes currently buffered out-of-order inside `OrderBuffer`.
     #[must_use]
     pub fn buffered_bytes(&self) -> usize {
@@ -559,9 +580,9 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                     }
                     Self::maybe_tighten_speculative_cutoff(&guard, &inner.limit);
                     let ceiling = inner.reorder_ceiling_bytes.load(Ordering::Acquire);
-                    let frontier_advanced_under_backpressure =
-                        guard.next_expected_row > prev_expected && guard.buffered_bytes >= ceiling;
-                    frontier_advanced_under_backpressure
+                    let admission_changed = guard.next_expected_row > prev_expected
+                        && (guard.remaining_limit.is_some() || guard.buffered_bytes >= ceiling);
+                    admission_changed
                         || guard.next_expected_row >= guard.total_rows
                         || guard
                             .ready

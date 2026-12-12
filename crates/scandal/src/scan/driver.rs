@@ -175,6 +175,9 @@ pub struct ScanOptions {
     /// Increasing this value allows high-RTT object stores to overlap metadata opens across
     /// multiple lazy files/partitions simultaneously.
     pub max_concurrent_lazy_scouts: usize,
+    /// Scan-wide limit on concurrent lazy file opens in unordered concat runs.
+    /// Includes cache lookup and metadata expansion. Defaults to unlimited.
+    pub max_scan_lazy_scouts: usize,
 }
 
 impl PartialEq for ScanOptions {
@@ -194,6 +197,7 @@ impl PartialEq for ScanOptions {
                 _ => false,
             }
             && self.max_concurrent_lazy_scouts == other.max_concurrent_lazy_scouts
+            && self.max_scan_lazy_scouts == other.max_scan_lazy_scouts
     }
 }
 
@@ -217,6 +221,7 @@ impl ScanOptions {
             kv_cache: None,
             metadata_cache: None,
             max_concurrent_lazy_scouts: 1,
+            max_scan_lazy_scouts: usize::MAX,
         }
     }
 
@@ -278,6 +283,13 @@ impl ScanOptions {
     #[must_use]
     pub const fn with_max_concurrent_lazy_scouts(mut self, max_scouts: usize) -> Self {
         self.max_concurrent_lazy_scouts = if max_scouts == 0 { 1 } else { max_scouts };
+        self
+    }
+
+    /// Bounds lazy file opens across workers in unordered concat runs (minimum one).
+    #[must_use]
+    pub const fn with_max_scan_lazy_scouts(mut self, max_scouts: usize) -> Self {
+        self.max_scan_lazy_scouts = if max_scouts == 0 { 1 } else { max_scouts };
         self
     }
 }
@@ -429,6 +441,24 @@ impl PlanSequence for ReversedPlanSequence {
     }
 }
 
+/// Point-in-time admission diagnostics. Scan-local counts and shared scheduler
+/// counters have different scopes. Their byte totals can overlap and must not be summed.
+#[derive(Clone, Copy, Debug)]
+pub struct ScanAdmission {
+    /// File-opening permits held by this scan, including cache lookups.
+    pub active_file_count: usize,
+    /// Peak simultaneous file-opening permits, zero when the cap is disabled.
+    pub peak_file_count: usize,
+    /// Bytes behind the current prefix in this scan's order buffer.
+    pub ordered_bytes: usize,
+    /// Physical requests across all scans sharing this scheduler.
+    pub scheduler_read_count: usize,
+    pub scheduler_in_flight_bytes: usize,
+    /// Live permits and evictable cache charges in the shared segment budget.
+    pub segment_bytes: Option<usize>,
+    pub cached_bytes: Option<usize>,
+}
+
 /// Driver 1: parallel work-stealing `Scan` over a `Plan` + `Blueprint`.
 pub struct Scan {
     plan: Arc<Plan>,
@@ -553,7 +583,13 @@ impl Scan {
                 });
             }
         }
-        let output = Self::build_output_control(rows, order_mode, None, blueprint.is_reduction());
+        let output = Self::build_output_control(
+            rows,
+            order_mode,
+            None,
+            blueprint.is_reduction(),
+            &scheduler,
+        );
         let io_scope = Arc::new(scheduler.scope());
         let conjunct_dyn_updates: Arc<[Option<DynamicExprUpdates>]> = blueprint
             .conjuncts
@@ -594,6 +630,7 @@ impl Scan {
         order_mode: OrderMode,
         requested_limit: Option<u64>,
         is_reduction: bool,
+        scheduler: &IoScheduler,
     ) -> OutputControl {
         if is_reduction {
             return OutputControl::Unordered {
@@ -602,8 +639,18 @@ impl Scan {
             };
         }
         if matches!(order_mode, OrderMode::RowOrdered | OrderMode::Reverse) {
+            let buffer = OrderBuffer::new(total_rows, requested_limit);
+            // Reordering is optional. Respect small host grants, while the
+            // earliest required span remains eligible even at zero headroom.
+            if requested_limit.is_some()
+                && let Some(budget) = scheduler.budget()
+            {
+                buffer.set_reorder_ceiling_bytes(
+                    buffer.reorder_ceiling_bytes().min(budget.capacity_bytes()),
+                );
+            }
             OutputControl::RowOrdered {
-                buffer: Arc::new(OrderBuffer::new(total_rows, requested_limit)),
+                buffer: Arc::new(buffer),
                 reverse_rows: order_mode == OrderMode::Reverse,
             }
         } else {
@@ -627,6 +674,7 @@ impl Scan {
             self.order_mode,
             self.requested_limit,
             is_reduction,
+            &self.scheduler,
         );
         if !is_reduction && self.requested_limit == Some(0) && self.plan.row_count() > 0 {
             self.telemetry.mark_cancelled_early();
@@ -646,6 +694,7 @@ impl Scan {
             && let Some(ordered) = order.order_concat_children(0, children)
         {
             let fresh_frontier = Arc::new(Frontier::new());
+            fresh_frontier.set_lazy_scout_limit(self.frontier.lazy_scout_limit());
             fresh_frontier.push_concat_run(Arc::new(ConcatRun::from_ordered_children(
                 ordered,
                 SeekGranularity::Row,
@@ -734,6 +783,8 @@ impl Scan {
             sched.set_metadata_cache(cache);
         }
         self.max_concurrent_lazy_scouts = options.max_concurrent_lazy_scouts.max(1);
+        self.frontier
+            .set_lazy_scout_limit(options.max_scan_lazy_scouts);
         self
     }
 
@@ -748,6 +799,7 @@ impl Scan {
             kv_cache: self.kv_cache.clone(),
             metadata_cache: Some(Arc::clone(self.scheduler.metadata_cache())),
             max_concurrent_lazy_scouts: self.max_concurrent_lazy_scouts,
+            max_scan_lazy_scouts: self.frontier.lazy_scout_limit(),
         }
     }
 
@@ -960,6 +1012,25 @@ impl Scan {
     #[must_use]
     pub fn is_exhausted(&self) -> bool {
         self.is_cancelled() || (self.frontier.is_exhausted() && self.steal_pool.total_len() == 0)
+    }
+
+    /// Reads counters on demand without adding a clock or a metrics sink to the worker.
+    #[must_use]
+    pub fn admission(&self) -> ScanAdmission {
+        let (active_file_count, peak_file_count) = self.frontier.lazy_scout_counts();
+        let budget = self.scheduler.budget();
+        ScanAdmission {
+            active_file_count,
+            peak_file_count,
+            ordered_bytes: self
+                .output
+                .order_buffer()
+                .map_or(0, |buffer| buffer.buffered_bytes()),
+            scheduler_read_count: self.scheduler.in_flight_reads(),
+            scheduler_in_flight_bytes: self.scheduler.in_flight_bytes(),
+            segment_bytes: budget.map(|b| b.in_use_bytes()),
+            cached_bytes: budget.map(|b| b.cached_bytes()),
+        }
     }
 
     /// Returns a live [`HostScanTelemetry`] snapshot aggregated across all workers.

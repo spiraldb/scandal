@@ -14,7 +14,7 @@ use scandal::cache::{
     ScanKvCache,
 };
 use scandal::host::HostIoDriver;
-use scandal::io::{ByteRead, ObjectIdentity, PhysicalRead, ReadResult};
+use scandal::io::{ByteRead, IoScheduler, ObjectIdentity, PhysicalRead, ReadResult};
 
 use super::router::{RegisteredObjectMeta, RuntimeBlockCache, RuntimeIoRouter};
 
@@ -175,6 +175,7 @@ impl RuntimeIoRouter {
         block_size: u64,
         meta: RegisteredObjectMeta,
         pr: PhysicalRead,
+        scheduler: Option<&'a IoScheduler>,
     ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
         let obj = pr.object;
         let kv_opt = self.kv_cache.as_ref().map(|(kv, _)| Arc::clone(kv));
@@ -196,7 +197,9 @@ impl RuntimeIoRouter {
             };
 
             let Some(req_range) = req_range_opt else {
-                let res = drv.execute_read(pr.clone()).await?;
+                let res = drv
+                    .execute_read_with_scheduler(pr.clone(), scheduler)
+                    .await?;
                 if let Some(sz) = res.object_len {
                     self.record_known_size(obj, sz);
                     if let ByteRead::Suffix { len } = pr.read {
@@ -329,11 +332,11 @@ impl RuntimeIoRouter {
                     None => ((m_last + 1) * block_size).max(req_range.end),
                 };
                 let Ok(fetch_len) = u32::try_from(fetch_end.saturating_sub(fetch_start)) else {
-                    return drv.execute_read(pr).await;
+                    return drv.execute_read_with_scheduler(pr, scheduler).await;
                 };
                 let mut fetch_pr = pr.clone();
                 fetch_pr.read = ByteRead::range_aligned(fetch_start, fetch_len, Alignment::new(1));
-                let fetched_res = drv.execute_read(fetch_pr).await?;
+                let fetched_res = drv.execute_read_with_scheduler(fetch_pr, scheduler).await?;
                 if effective_size.is_none()
                     && let Some(sz) = fetched_res.object_len
                 {

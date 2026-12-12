@@ -20,7 +20,8 @@ vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+object_store = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 vortex-expr = { workspace = true }
 
 [lints]

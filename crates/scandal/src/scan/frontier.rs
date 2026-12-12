@@ -1,5 +1,8 @@
 //! Coarse lock-amortized `Frontier` (`Scout` back / pruned `Lease` front) with `ConcatRun` bisect-on-steal.
 
+mod prefix;
+pub(crate) use prefix::PrefixWork;
+
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
@@ -105,7 +108,15 @@ enum RunSource {
     Sequence {
         base_offset: u64,
         sequence: Arc<dyn PlanSequence>,
+        selection: Option<Arc<SequenceSelection>>,
     },
+}
+
+/// Selection in the original sequence's row coordinates, shared across stolen cursors.
+#[derive(Debug)]
+pub(crate) struct SequenceSelection {
+    pub(crate) live_rows: RowSet,
+    pub(crate) has_opaque_deletes: bool,
 }
 
 /// Shared multi-child `Plan::Concat` / `Plan::Sequence` run backed by a single-`AtomicU64`
@@ -171,11 +182,45 @@ impl ConcatRun {
             source: RunSource::Sequence {
                 base_offset,
                 sequence,
+                selection: None,
             },
             owned: AtomicBool::new(false),
             satisfaction: SatisfactionVec::new(),
             retained_evidence: LeaseEvidenceVec::new(),
         }
+    }
+
+    pub(crate) fn with_selection(mut self, live_rows: RowSet, has_opaque_deletes: bool) -> Self {
+        if let RunSource::Sequence { selection, .. } = &mut self.source {
+            *selection = Some(Arc::new(SequenceSelection {
+                live_rows,
+                has_opaque_deletes,
+            }));
+        }
+        self
+    }
+
+    /// Map a reverse scan's reflected child range back to physical row coordinates
+    /// before slicing both the selection and its ancestor predicate proofs.
+    pub(crate) fn child_selection(
+        &self,
+        idx: usize,
+        reverse: bool,
+    ) -> Option<(Range<u64>, &SequenceSelection)> {
+        let RunSource::Sequence {
+            sequence,
+            selection: Some(selection),
+            ..
+        } = &self.source
+        else {
+            return None;
+        };
+        let mut range = sequence.child_row_range(idx);
+        if reverse {
+            let rows = sequence.row_count();
+            range = rows - range.end..rows - range.start;
+        }
+        Some((range, selection))
     }
 
     /// Creates a new `ConcatRun` over pre-ordered `(row_range, plan)` children (e.g. best-first
@@ -230,6 +275,7 @@ impl ConcatRun {
             RunSource::Sequence {
                 base_offset,
                 sequence,
+                ..
             } => (idx < sequence.len()).then(|| {
                 let r = sequence.child_row_range(idx);
                 base_offset.saturating_add(r.start)..base_offset.saturating_add(r.end)
@@ -274,6 +320,7 @@ impl ConcatRun {
             RunSource::Sequence {
                 base_offset,
                 sequence,
+                ..
             } => {
                 if idx >= sequence.len() {
                     return Ok(None);
@@ -289,9 +336,36 @@ impl ConcatRun {
 
 #[derive(Debug, Default)]
 struct FrontierState {
+    prefix: prefix::PrefixQueue,
     queue: VecDeque<(FrontierWork, SatisfactionVec, LeaseEvidenceVec)>,
     runs: Vec<Arc<ConcatRun>>,
     active_scouts: usize,
+    lazy_scout_limit: Option<usize>,
+    active_lazy_scouts: usize,
+    peak_lazy_scouts: usize,
+}
+
+pub(crate) enum LazyRunClaim {
+    Blocked,
+    Exhausted,
+    Claimed(u32, Option<LazyScoutPermit>),
+}
+
+/// Moves with the lazy scout across cache and footer polls. Never held by the frontier itself.
+#[derive(Debug)]
+pub(crate) struct LazyScoutPermit(Arc<Frontier>);
+
+impl Drop for LazyScoutPermit {
+    fn drop(&mut self) {
+        let available = {
+            let mut state = self.0.state.lock();
+            state.active_lazy_scouts -= 1;
+            state.lazy_scout_limit == Some(state.active_lazy_scouts + 1)
+        };
+        if available {
+            self.0.notify_waiters();
+        }
+    }
 }
 
 /// Coarse lock-amortized `Frontier` (`Lease`s at front, `Scout`s at back, `ConcatRun`s for bisect-on-steal).
@@ -495,6 +569,63 @@ impl Frontier {
             .map(|r| (Arc::clone(r), r.owned.swap(true, Ordering::AcqRel)))
     }
 
+    pub(crate) fn set_lazy_scout_limit(&self, limit: usize) {
+        let limit = limit.max(1);
+        self.state.lock().lazy_scout_limit = (limit != usize::MAX).then_some(limit);
+        self.notify_waiters();
+    }
+
+    pub(crate) fn lazy_scout_counts(&self) -> (usize, usize) {
+        let state = self.state.lock();
+        (state.active_lazy_scouts, state.peak_lazy_scouts)
+    }
+
+    pub(crate) fn lazy_scout_limit(&self) -> usize {
+        self.state.lock().lazy_scout_limit.unwrap_or(usize::MAX)
+    }
+
+    /// Check the exact child before advancing the cursor, including on mixed eager/lazy runs.
+    /// Serialize with splitting and scout accounting, then release the lock before expansion.
+    pub(crate) fn claim_lazy_run(self: &Arc<Self>, run: &ConcatRun) -> LazyRunClaim {
+        let mut state = self.state.lock();
+        loop {
+            let (head, end) = run.cursor.snapshot();
+            if head >= end {
+                return LazyRunClaim::Exhausted;
+            }
+            let limited = state.lazy_scout_limit.is_some() && run.is_lazy_child(head as usize);
+            if limited {
+                if state.active_lazy_scouts >= state.lazy_scout_limit.unwrap_or(usize::MAX) {
+                    return LazyRunClaim::Blocked;
+                }
+                state.active_lazy_scouts += 1;
+            }
+            if run.cursor.claim_at(head).is_some() {
+                state.active_scouts += 1;
+                state.peak_lazy_scouts = state.peak_lazy_scouts.max(state.active_lazy_scouts);
+                let permit = limited.then(|| LazyScoutPermit(Arc::clone(self)));
+                return LazyRunClaim::Claimed(head, permit);
+            }
+            if limited {
+                state.active_lazy_scouts -= 1;
+            }
+        }
+    }
+
+    /// Let workers waiting for a lazy open help process already expanded files.
+    pub(crate) fn steal_non_lazy_run(&self) -> Option<(Arc<ConcatRun>, bool)> {
+        let mut state = self.state.lock();
+        state.runs.retain(|r| r.cursor.remaining() > 0);
+        Self::try_steal_tier(&mut state.runs, false).or_else(|| {
+            // A mixed run inherits the lazy-parent tag after splitting. Sharing
+            // its eager head lets a peer make progress behind a held footer.
+            state.runs.iter().find_map(|run| {
+                let (head, end) = run.cursor.snapshot();
+                (head < end && !run.is_lazy_child(head as usize)).then(|| (Arc::clone(run), true))
+            })
+        })
+    }
+
     /// Marks a `Scout` expansion as started.
     pub fn begin_scout(&self) {
         self.state.lock().active_scouts += 1;
@@ -516,7 +647,7 @@ impl Frontier {
     #[must_use]
     pub fn unclaimed_work(&self) -> usize {
         let state = self.state.lock();
-        let queued = state.queue.len();
+        let queued = state.queue.len().saturating_add(state.prefix.unclaimed);
         let run_rem: usize = state
             .runs
             .iter()
@@ -536,6 +667,7 @@ impl Frontier {
     pub fn is_exhausted(&self) -> bool {
         let state = self.state.lock();
         state.active_scouts == 0
+            && state.prefix.unclaimed == 0
             && state.queue.is_empty()
             && state.runs.iter().all(|r| r.cursor.remaining() == 0)
     }

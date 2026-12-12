@@ -10,6 +10,7 @@
 #[cfg(test)]
 mod tests;
 
+mod admission;
 mod evidence;
 mod filter;
 mod kv_cache;
@@ -75,8 +76,8 @@ use super::compute::{
 };
 use super::driver::{OutputControl, PriorityOrder, Progress};
 use super::frontier::{
-    ConcatRun, Frontier, FrontierWork, Lease, LeaseEvidenceVec, RetainedEvidence, SatisfactionVec,
-    Scout,
+    ConcatRun, Frontier, FrontierWork, LazyScoutPermit, Lease, LeaseEvidenceVec, RetainedEvidence,
+    SatisfactionVec, Scout,
 };
 use super::steal::{StealPool, StealableSlot, WorkerDeque};
 
@@ -233,6 +234,8 @@ enum PendingNode {
         retained_evidence: LeaseEvidenceVec,
         lazy_cache_meta: Option<super::compute::PendingResultCacheMeta>,
         task: PinnedNodeFuture<dyn LazyNode, Arc<ScanRequest>, VortexResult<Arc<Plan>>>,
+        // Drop the expansion future before releasing capacity on cancellation.
+        _permit: Option<LazyScoutPermit>,
     },
     LeaseDelete {
         state: LeaseState,
@@ -385,7 +388,7 @@ impl PipelineSlot {
         matches!(
             self,
             Self::PendingNode {
-                pending: PendingNode::ScoutLazy { .. },
+                pending: PendingNode::ScoutLazy { .. } | PendingNode::LeaseLazy { .. },
                 ..
             }
         ) || matches!(
@@ -451,6 +454,7 @@ pub struct Worker {
     /// Set during `admit_pipeline_slots` when a non-Pioneer work unit was deferred by
     /// `OrderBuffer::try_admit` (`reorder_ceiling_bytes`).
     order_buffer_backpressured: bool,
+    lazy_scout_blocked: bool,
     canonical_slots: Arc<CanonicalSlots>,
     ewma: Arc<ConjunctEwmaTable>,
     output: OutputControl,
@@ -657,6 +661,7 @@ impl Worker {
             wave_in_flight: false,
             last_slot_est_bytes: 0,
             order_buffer_backpressured: false,
+            lazy_scout_blocked: false,
             canonical_slots,
             ewma,
             output,
@@ -1373,6 +1378,12 @@ impl Worker {
             // 4. Snapshot frontier epoch BEFORE admission so we never miss a wake if empty.
             let frontier_epoch = self.frontier.epoch();
 
+            let limit_waiter = self
+                .output
+                .order_buffer()
+                .filter(|ob| ob.row_limit().initial_limit().is_some())
+                .map(|ob| ob.progress_waiter());
+
             // 5. Unified planner = stealable lookahead: admit demand + budget-bounded lookahead
             //    slots into our stealable `WorkerDeque` (including 1-ahead `Plan::Lazy` footer
             //    overlap) and flush ONCE so `IoScheduler` coalesces the entire wave.
@@ -1405,7 +1416,12 @@ impl Worker {
 
             // 7. All active local / deque slots are blocked on I/O/async, or all are empty.
             if !self.slots.is_empty() || !self.deque.is_empty() {
-                if let Some(waiter) = self.build_blocked_waiter(wake_waiter, steal_waiter) {
+                if let Some(waiter) = self.build_blocked_waiter(
+                    wake_waiter,
+                    steal_waiter,
+                    frontier_epoch,
+                    limit_waiter.as_ref(),
+                ) {
                     // Closed-loop AIMD stall feedback: we hit an I/O stall while our wave was
                     // capped by `runahead_bytes` (not memory budget), so double `runahead_bytes`
                     // up to our live `SegmentBudget` fair share (except while `runahead_initialized`
@@ -1451,6 +1467,9 @@ impl Worker {
                         continue;
                     }
                     OrderedStep::Blocked(waiter) => {
+                        if limit_waiter.as_ref().is_some_and(Waiter::has_advanced) {
+                            continue;
+                        }
                         if self.order_buffer_backpressured && !self.frontier.is_exhausted() {
                             let bridge_waker = Waker::from(Arc::clone(&self.wake_bridge));
                             if waiter.register(bridge_waker.clone())
@@ -2156,11 +2175,25 @@ impl Worker {
 
     /// Builds a single [`Waiter`] that fires as soon as ANY active local or stealable deque slot
     /// makes progress. Returns `None` if a slot already became ready during registration.
-    fn build_blocked_waiter(&self, worker_waiter: Waiter, steal_waiter: Waiter) -> Option<Waiter> {
+    fn build_blocked_waiter(
+        &self,
+        worker_waiter: Waiter,
+        steal_waiter: Waiter,
+        frontier_epoch: u64,
+        ordered_limit: Option<&Waiter>,
+    ) -> Option<Waiter> {
+        // A sibling can satisfy LIMIT while this worker is waiting for a slow
+        // footer. Register against the epochs captured before admission.
+        let limited = self.output.has_row_limit();
+        if limited && self.output.is_done() {
+            return None;
+        }
         let has_deque = !self.deque.is_empty();
         // Fast path: 1 local `PendingIo` slot and empty deque returns its `ReadBatch` waiter
         // directly (zero bridging, zero draining).
-        if !has_deque
+        if !limited
+            && !self.lazy_scout_blocked
+            && !has_deque
             && self.slots.len() == 1
             && let PipelineSlot::PendingIo { pending, .. } = &self.slots[0]
         {
@@ -2169,7 +2202,7 @@ impl Worker {
         if !has_deque && self.slots.is_empty() {
             return None;
         }
-        if has_deque && self.slots.is_empty() {
+        if !limited && !self.lazy_scout_blocked && has_deque && self.slots.is_empty() {
             if steal_waiter.has_advanced() || self.deque.has_any_ready() {
                 return None;
             }
@@ -2180,6 +2213,17 @@ impl Worker {
             return None;
         }
         let bridge_waker = Waker::from(Arc::clone(&self.wake_bridge));
+        if ordered_limit.is_some_and(|waiter| waiter.register(bridge_waker.clone())) {
+            return None;
+        }
+        if (self.lazy_scout_blocked || (limited && ordered_limit.is_none()))
+            && self
+                .frontier
+                .waiter_at(frontier_epoch)
+                .register(bridge_waker.clone())
+        {
+            return None;
+        }
         if has_deque && (self.deque.has_any_ready() || steal_waiter.register(bridge_waker.clone()))
         {
             return None;
@@ -2546,6 +2590,7 @@ impl Worker {
         let mut admitted_any = false;
         let mut zero_io_lookahead_admits = 0usize;
         let mut wave_lookahead_claims = 0u64;
+        self.lazy_scout_blocked = false;
         self.runahead_capped = false;
         self.order_buffer_backpressured = false;
         let initial_has_pending_io = self.slots.iter().any(PipelineSlot::is_pending)
@@ -2739,6 +2784,21 @@ impl Worker {
                     break;
                 }
 
+                if self.output.has_row_limit() && self.output.order_buffer().is_some() {
+                    // Prefix claims share the demand path. Never bypass the limit via a
+                    // queued tail lease, and never issue optional work past a dynamic update.
+                    if self.has_any_dynamic_conjunct()
+                        || active_lazy_scouts >= self.max_concurrent_lazy_scouts
+                        || wave_lookahead_claims > 0
+                        || !self.admit_prefix(true)?
+                    {
+                        break;
+                    }
+                    wave_lookahead_claims += 1;
+                    admitted_any = true;
+                    continue;
+                }
+
                 // First drain any ready `Lease` or non-lazy `Scout` on `self.frontier` (such as
                 // `Plan::Indexed` children unwrapped during lookahead or sliced zone `Lease`s
                 // pushed by an enclosing `Plan::Indexed`) into our stealable `WorkerDeque` so
@@ -2770,7 +2830,7 @@ impl Worker {
                             self.start_lease(LeaseState::new(lease, satisfaction), true)?;
                         }
                         FrontierWork::Scout(scout) => {
-                            self.expand_scout(scout, satisfaction, retained_evidence, true)?;
+                            self.expand_scout(scout, satisfaction, retained_evidence, true, None)?;
                         }
                     }
                     let now_pending = self
@@ -2827,19 +2887,23 @@ impl Worker {
                     }
                 }
                 let next_i = usize::try_from(claimed).unwrap_or(usize::MAX);
-                if let Some(range) = top_run.row_range(next_i)
-                    && (self.is_past_limit_cutoff(range.start)
-                        || self
-                            .output
-                            .order_buffer()
-                            .is_some_and(|ob| ob.try_admit(range.start).is_err()))
+                let Some(range) = top_run.row_range(next_i) else {
+                    break;
+                };
+                if self.is_past_limit_cutoff(range.start) {
+                    break;
+                }
+                if self
+                    .output
+                    .order_buffer()
+                    .is_some_and(|ob| !ob.can_admit(range.start))
                 {
                     break;
                 }
                 // Cap concurrent `Plan::Lazy` scouts per worker according to `ScanOptions`
                 // (default `1`, configurable higher for high-RTT object stores).
                 if active_lazy_scouts >= self.max_concurrent_lazy_scouts
-                    && top_run.is_lazy_child(next_i)
+                    && (top_run.is_lazy_parent || top_run.sequence_dtype().is_some())
                 {
                     break;
                 }
@@ -2866,6 +2930,15 @@ impl Worker {
                 continue;
             }
 
+            if self.output.has_row_limit() && self.output.order_buffer().is_some() {
+                if !self.admit_prefix(false)? {
+                    self.order_buffer_backpressured = true;
+                    break;
+                }
+                admitted_any = true;
+                continue;
+            }
+
             // Demand admission (`self.slots.is_empty()`):
             // 1. Pop pruned `Lease` or `Scout` from `Frontier` first (DFS priority), gating
             //    non-Pioneer spans behind `OrderBuffer::reorder_ceiling_bytes`.
@@ -2888,7 +2961,7 @@ impl Worker {
                             self.start_lease(LeaseState::new(lease, satisfaction), false)?;
                         }
                         FrontierWork::Scout(scout) => {
-                            self.expand_scout(scout, satisfaction, retained_evidence, false)?;
+                            self.expand_scout(scout, satisfaction, retained_evidence, false, None)?;
                         }
                     }
                     continue;
@@ -2911,6 +2984,17 @@ impl Worker {
                 }
                 if self.claim_from_run(&top_run, false)? {
                     admitted_any = true;
+                    continue;
+                }
+                if self.lazy_scout_blocked && top_run.cursor.remaining() > 0 {
+                    // Keep the unclaimed run in place. Re-adopting it here would spin.
+                    let Some((run, stolen)) = self.frontier.steal_non_lazy_run() else {
+                        break;
+                    };
+                    if stolen {
+                        self.stats.steals += 1;
+                    }
+                    self.local_runs.push(run);
                     continue;
                 }
                 // `top_run` was concurrently drained by a peer; pop it and fall through to steal!
@@ -2939,40 +3023,11 @@ impl Worker {
         Ok(admitted_any)
     }
 
-    fn claim_from_run(&mut self, run: &Arc<ConcatRun>, is_lookahead: bool) -> VortexResult<bool> {
-        let run_sat = run.satisfaction.clone();
-        let run_ev = run.retained_evidence.clone();
-        self.frontier.begin_scout();
-        if let Some(idx) = run.cursor.claim_next() {
-            let i = usize::try_from(idx).unwrap_or(usize::MAX);
-            // Fast path: when no ancestor conjunct satisfaction was propagated, pass `None` so
-            // `PlanSequence` reuses its pre-compiled `ScanQuery` with zero per-chunk allocation.
-            let runtime_query = if let Some(seq_dtype) = run.sequence_dtype()
-                && (!run_sat.iter().all(ConjunctSatisfaction::is_none)
-                    || self.has_any_dynamic_conjunct())
-            {
-                Some(self.lazy_scan_query(seq_dtype, &run_sat, false))
-            } else {
-                None
-            };
-            let materialized = match run.materialize_child(i, runtime_query.as_deref()) {
-                Ok(m) => m,
-                Err(e) => {
-                    self.frontier.finish_scout();
-                    return Err(e);
-                }
-            };
-            if let Some((row_range, plan)) = materialized {
-                let scout = Scout { row_range, plan };
-                self.expand_scout(scout, run_sat, run_ev, is_lookahead)?;
-                return Ok(true);
-            }
-        }
-        self.frontier.finish_scout();
-        Ok(false)
-    }
-
     fn adopt_concat_run(&mut self, run: Arc<ConcatRun>) {
+        if self.output.has_row_limit() && self.output.order_buffer().is_some() {
+            self.frontier.push_concat_run(run);
+            return;
+        }
         // Mark owned on this worker and register in `Frontier` so idle peers can still bisect-steal
         // via `Cursor::try_split()`, while preserving Pioneer order on `local_runs`: if an
         // existing unexhausted run on top of `local_runs` has an earlier unclaimed `row_range.start`,

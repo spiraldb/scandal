@@ -211,16 +211,25 @@ impl Worker {
         mut satisfaction: SatisfactionVec,
         retained_evidence: LeaseEvidenceVec,
         is_lookahead: bool,
+        mut permit: Option<LazyScoutPermit>,
     ) -> VortexResult<()> {
         self.ensure_satisfaction_len(&mut satisfaction);
         self.revalidate_satisfaction(&mut satisfaction);
+        if !scout.row_range.is_empty() && scout.plan.is_proven_empty() {
+            self.output.mark_pruned(scout.row_range);
+            self.frontier.finish_scout();
+            return Ok(());
+        }
         if self.is_past_limit_cutoff(scout.row_range.start) {
             self.telemetry.mark_cancelled_early();
             self.output.mark_pruned(scout.row_range);
             self.frontier.finish_scout();
             return Ok(());
         }
-        if self.is_scout_pruned_by_retained_evidence(&scout.row_range, &retained_evidence)? {
+        if self
+            .is_scout_pruned_by_retained_evidence(&scout.row_range, &retained_evidence)
+            .inspect_err(|_| self.frontier.finish_scout())?
+        {
             self.output.mark_pruned(scout.row_range);
             self.frontier.finish_scout();
             return Ok(());
@@ -233,7 +242,10 @@ impl Worker {
                 Ok(())
             }
             Plan::Concat { children, .. } => {
-                if children.len() > 1 {
+                if children.is_empty() {
+                    // Materialization can prune an entire declared sequence range.
+                    self.output.mark_pruned(scout.row_range);
+                } else if children.len() > 1 {
                     let run = if self.output.order_buffer().is_none()
                         && let Some(ordered) = self.priority_order.as_ref().and_then(|po| {
                             po.order_concat_children(scout.row_range.start, children)
@@ -507,7 +519,9 @@ impl Worker {
                     if summaries.iter().all(Option::is_some) {
                         for (idx, part_opt) in summaries.into_iter().enumerate() {
                             if let Some(partial) = &part_opt {
-                                self.agg_state.fold_partial(idx, partial)?;
+                                self.agg_state
+                                    .fold_partial(idx, partial)
+                                    .inspect_err(|_| self.frontier.finish_scout())?;
                             }
                         }
                         self.stats.zones_folded_zero_io += 1;
@@ -523,6 +537,7 @@ impl Worker {
                         lazy,
                         &satisfaction,
                         &retained_evidence,
+                        &mut permit,
                     )?
                 {
                     return Ok(());
@@ -540,6 +555,7 @@ impl Worker {
                 };
                 let task = self.spawn_lazy_task(Arc::clone(lazy), query);
                 let pending = PendingNode::ScoutLazy {
+                    _permit: permit,
                     row_range: scout.row_range,
                     satisfaction,
                     retained_evidence,
@@ -2043,71 +2059,20 @@ impl Worker {
                 return Ok(());
             }
 
-            let reverse_rows = self.output.is_reverse_rows();
-            let total_seq_rows = seq.row_count();
-            let mut sub_leases: Vec<(Range<u64>, Arc<Plan>, RowSet, SatisfactionVec)> = Vec::new();
-            for i in 0..seq.len() {
-                let cr = seq.child_row_range(i);
-                let offset = cr.start;
-                let end = cr.end;
-                let child_len = end.saturating_sub(offset);
-                let global_range = if reverse_rows {
-                    row_range
-                        .start
-                        .saturating_add(total_seq_rows.saturating_sub(end))
-                        ..row_range
-                            .start
-                            .saturating_add(total_seq_rows.saturating_sub(offset))
-                            .min(row_range.end)
-                } else {
-                    row_range.start.saturating_add(offset)
-                        ..row_range.start.saturating_add(end).min(row_range.end)
-                };
-                let local_rows = live_rows.intersect(&RowSet::from_range(offset..end));
-                if local_rows.is_empty() {
-                    if global_range.start < global_range.end {
-                        self.output.mark_pruned(global_range);
-                    }
-                } else {
-                    let shifted = local_rows.shifted_back(offset);
-                    let sub_sat: SatisfactionVec = satisfaction
-                        .iter()
-                        .map(|s| s.slice_to_window(offset, end, &shifted))
-                        .collect();
-                    let has_row_restriction = shifted.len() < child_len;
-                    let runtime_query = if has_row_restriction
-                        || !sub_sat.iter().all(ConjunctSatisfaction::is_none)
-                        || self.has_any_dynamic_conjunct()
-                    {
-                        Some(self.lazy_scan_query(seq.dtype(), &sub_sat, has_row_restriction))
-                    } else {
-                        None
-                    };
-                    let child = seq.materialize(i, runtime_query.as_deref())?;
-                    sub_leases.push((global_range, child, shifted, sub_sat));
-                }
-            }
-            if reverse_rows {
-                for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases {
-                    self.push_sliced_leases(
-                        sub_range,
-                        &sub_plan,
-                        sub_rows,
-                        &sub_sat,
-                        retained_evidence,
-                    )?;
-                }
+            // Defer mask and proof slicing until a worker claims the child. In particular,
+            // an ordered LIMIT may never reach most of a preloaded delete vector's sequence.
+            let sequence: Arc<dyn crate::plan::PlanSequence> = if self.output.is_reverse_rows() {
+                Arc::new(crate::scan::driver::ReversedPlanSequence::new(Arc::clone(
+                    seq,
+                )))
             } else {
-                for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases.into_iter().rev() {
-                    self.push_sliced_leases(
-                        sub_range,
-                        &sub_plan,
-                        sub_rows,
-                        &sub_sat,
-                        retained_evidence,
-                    )?;
-                }
-            }
+                Arc::clone(seq)
+            };
+            let run = ConcatRun::from_sequence(row_range.start, sequence, SeekGranularity::Row)
+                .with_selection(live_rows, has_opaque_deletes)
+                .with_satisfaction(satisfaction.iter().cloned().collect())
+                .with_retained_evidence(retained_evidence.clone());
+            self.adopt_concat_run(Arc::new(run));
             return Ok(());
         }
 

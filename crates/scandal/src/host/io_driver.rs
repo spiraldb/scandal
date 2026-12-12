@@ -48,6 +48,16 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
         pr: PhysicalRead,
     ) -> BoxFuture<'a, SharedVortexResult<ReadResult>>;
 
+    /// Executes a read with an optional scheduler for reporting physical transfer samples.
+    /// Wrappers should forward the scheduler on cache misses. Completion stays with the caller.
+    fn execute_read_with_scheduler<'a>(
+        &'a self,
+        pr: PhysicalRead,
+        _scheduler: Option<&'a IoScheduler>,
+    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+        self.execute_read(pr)
+    }
+
     /// Submits a batch of popped [`PhysicalRead`]s together and yields each `(PhysicalReadId, result)`
     /// as soon as it completes (avoiding per-read async task spawns when the underlying storage
     /// supports multi-range batching such as `VortexReadAt::read_ranges`).
@@ -88,7 +98,10 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
                 .into_iter()
                 .map(|pr| {
                     let id = pr.id;
-                    async move { (id, self.execute_read(pr).await) }
+                    async move {
+                        let res = self.execute_read_with_scheduler(pr, Some(scheduler)).await;
+                        (id, res)
+                    }
                 })
                 .collect();
             while let Some((id, res)) = futs.next().await {

@@ -4,15 +4,17 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use futures::TryStreamExt;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use object_store::path::Path as ObjectPath;
-use object_store::{GetOptions, GetRange, ObjectStore};
+use object_store::{GetOptions, GetRange, GetResultPayload, ObjectStore, collect_bytes};
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use scandal::host::HostIoDriver;
 use scandal::io::{ByteRead, IoScheduler, ObjectId, PhysicalRead, ReadResult};
 use tokio::runtime::Handle as TokioHandle;
+use tokio::time::Instant;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{SharedVortexResult, vortex_err};
@@ -79,7 +81,11 @@ impl ObjectStoreDriver {
         self.total_bytes.load(Ordering::Acquire)
     }
 
-    async fn fetch_result(&self, pr: PhysicalRead) -> SharedVortexResult<ReadResult> {
+    async fn fetch_result(
+        &self,
+        pr: PhysicalRead,
+        scheduler: Option<&IoScheduler>,
+    ) -> SharedVortexResult<ReadResult> {
         let path_opt = self.paths.read().get(&pr.object).cloned();
         let path = path_opt.unwrap_or_else(|| ObjectPath::from(pr.identity.location.as_ref()));
         self.total_gets.fetch_add(1, Ordering::AcqRel);
@@ -94,23 +100,56 @@ impl ObjectStoreDriver {
             range: Some(range),
             ..GetOptions::default()
         };
-        match self.store.get_opts(&path, opts).await {
-            Ok(get_res) => {
-                let obj_len = get_res.meta.size;
-                match get_res.bytes().await {
-                    Ok(bytes) => {
-                        let nbytes = u64::try_from(bytes.len()).unwrap_or(0);
-                        self.total_bytes.fetch_add(nbytes, Ordering::AcqRel);
-                        Ok(ReadResult {
-                            bytes: BufferHandle::new_host(ByteBuffer::from(bytes).aligned(align)),
-                            object_len: Some(obj_len),
-                        })
-                    }
-                    Err(e) => Err(Arc::new(vortex_err!("{e}"))),
+        let dispatch = Instant::now();
+        let mut result = self
+            .store
+            .get_opts(&path, opts)
+            .await
+            .map_err(|e| Arc::new(vortex_err!("{e}")))?;
+        let obj_len = result.meta.size;
+        let bytes = if let (Some(scheduler), GetResultPayload::Stream(stream)) =
+            (scheduler, &mut result.payload)
+        {
+            // Response headers can arrive well before the first payload. Measure only nonempty
+            // chunks, excluding the first chunk from the bytes timed between first and last.
+            let expected = match pr.read {
+                ByteRead::Range { offset, len, .. } => offset..offset + u64::from(len),
+                ByteRead::Suffix { len } => obj_len.saturating_sub(u64::from(len))..obj_len,
+            };
+            let mut first = None;
+            let mut last_ns = 0;
+            let stream = stream.inspect_ok(|chunk| {
+                if !chunk.is_empty() {
+                    last_ns = u64::try_from(dispatch.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    first.get_or_insert((last_ns, chunk.len()));
                 }
+            });
+            let bytes = collect_bytes(stream, Some(result.range.end - result.range.start))
+                .await
+                .map_err(|e| Arc::new(vortex_err!("{e}")))?;
+            if let Some((first_ns, first_len)) = first
+                && result.range == expected
+                && u64::try_from(bytes.len()).ok() == Some(expected.end - expected.start)
+            {
+                // Single-chunk responses supply RTT alone. EOF polling and alignment copies
+                // must never be treated as payload transfer time.
+                let remaining = u64::try_from(bytes.len() - first_len).unwrap_or(0);
+                scheduler.observe_transfer_sample_ns(pr.object, 0, first_ns, last_ns, remaining);
             }
-            Err(e) => Err(Arc::new(vortex_err!("{e}"))),
-        }
+            bytes
+        } else {
+            // Preserve the object_store file fast path (one blocking read).
+            result
+                .bytes()
+                .await
+                .map_err(|e| Arc::new(vortex_err!("{e}")))?
+        };
+        self.total_bytes
+            .fetch_add(u64::try_from(bytes.len()).unwrap_or(0), Ordering::AcqRel);
+        Ok(ReadResult {
+            bytes: BufferHandle::new_host(ByteBuffer::from(bytes).aligned(align)),
+            object_len: Some(obj_len),
+        })
     }
 }
 
@@ -119,7 +158,15 @@ impl HostIoDriver for ObjectStoreDriver {
         &'a self,
         pr: PhysicalRead,
     ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
-        Box::pin(self.fetch_result(pr))
+        self.execute_read_with_scheduler(pr, None)
+    }
+
+    fn execute_read_with_scheduler<'a>(
+        &'a self,
+        pr: PhysicalRead,
+        scheduler: Option<&'a IoScheduler>,
+    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+        Box::pin(self.fetch_result(pr, scheduler))
     }
 
     fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {
@@ -137,7 +184,7 @@ impl HostIoDriver for ObjectStoreDriver {
                 .into_iter()
                 .map(|pr| {
                     let id = pr.id;
-                    async move { (id, self.fetch_result(pr).await) }
+                    async move { (id, self.fetch_result(pr, Some(scheduler)).await) }
                 })
                 .collect();
             let mut done = Vec::with_capacity(count);
