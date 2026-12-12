@@ -199,6 +199,24 @@ pub enum Plan {
 }
 
 impl Plan {
+    /// Whether physical zone statistics cover the same rows as this plan. Deferred
+    /// children can introduce deletes, so let them expand before folding a zone.
+    pub(crate) fn preserves_physical_rows(&self) -> bool {
+        match self {
+            Self::Deleted { .. } | Self::Lazy(_) | Self::Sequence(_) => false,
+            Self::Indexed { data, .. } => data.preserves_physical_rows(),
+            Self::Concat { children, .. } => {
+                children.iter().all(|child| child.preserves_physical_rows())
+            }
+            Self::Struct { .. }
+            | Self::Dict { .. }
+            | Self::List { .. }
+            | Self::Nested(_)
+            | Self::Leaf(_)
+            | Self::Empty { .. } => true,
+        }
+    }
+
     /// Constructs a [`Plan::Dict`] computing `dtype = values.dtype().union_nullability(codes.dtype().nullability())`
     /// so `Plan::dtype` strictly matches `DictArray` nullability when `codes` is nullable and `values` is non-nullable.
     #[must_use]

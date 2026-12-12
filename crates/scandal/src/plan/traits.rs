@@ -1843,6 +1843,14 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>>;
 
+    /// Locates the independently expandable pieces containing physical `rows` without I/O.
+    /// Return each piece once, in increasing row order, with its exact range before deletes.
+    /// The pieces must accept the node's row-address request directly. Return `None` when
+    /// any row cannot be placed exactly or the node requires whole-plan expansion.
+    fn locate_rows(&self, _rows: &[u64]) -> Option<Vec<PlanPart>> {
+        None
+    }
+
     /// Plans the node for `request` like [`Self::expand`], as parts placed in the node's row
     /// domain `0..row_count()`: their ranges partition it in row order, and their plans,
     /// concatenated, are the node's plan. A host that addresses the node's rows (row addresses,

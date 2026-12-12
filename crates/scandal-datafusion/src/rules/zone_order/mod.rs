@@ -334,6 +334,12 @@ impl ZoneOrder {
                 order.any_non_constant |= rows > 1 && value && !constant;
                 order.max_rows = order.max_rows.max(rows);
                 order.mixed |= value && nulls > 0;
+                // Two adjacent null zones tie on the primary key in either
+                // direction. Sorting each zone cannot establish secondary order.
+                if !value && order.runs.last() == Some(&true) {
+                    order.max_to_next_min = order.max_to_next_min.max(Relation::Ties);
+                    order.min_to_next_max = order.min_to_next_max.max(Relation::Ties);
+                }
                 if order.runs.last() != Some(&!value) {
                     order.runs.push(!value);
                 }

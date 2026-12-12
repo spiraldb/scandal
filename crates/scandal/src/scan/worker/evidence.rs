@@ -496,7 +496,10 @@ impl Worker {
                     return Ok(());
                 }
                 let has_any_filter = self.has_unsatisfied_conjuncts(&satisfaction);
-                if self.blueprint.is_aggregate() && !has_any_filter {
+                // Neither the node's summary nor its cache identity includes
+                // deletes supplied by the caller at expansion time.
+                let pending_deletes = self.request.deletes.is_some() && self.is_lazy_root(lazy);
+                if !pending_deletes && self.blueprint.is_aggregate() && !has_any_filter {
                     let bp = Arc::clone(&self.blueprint);
                     let reqs = bp.aggregates();
                     let summaries: Vec<Option<Scalar>> =
@@ -514,12 +517,14 @@ impl Worker {
                         return Ok(());
                     }
                 }
-                if self.try_start_scout_lazy_kv_lookup(
-                    &scout.row_range,
-                    lazy,
-                    &satisfaction,
-                    &retained_evidence,
-                )? {
+                if !pending_deletes
+                    && self.try_start_scout_lazy_kv_lookup(
+                        &scout.row_range,
+                        lazy,
+                        &satisfaction,
+                        &retained_evidence,
+                    )?
+                {
                     return Ok(());
                 }
                 let query = self.lazy_scan_query(lazy.dtype(), &satisfaction, false);
@@ -528,8 +533,11 @@ impl Worker {
                     self.frontier.finish_scout();
                     return Ok(());
                 }
-                let lazy_cache_meta =
-                    self.build_scout_lazy_fallback_cache_meta(lazy, &satisfaction);
+                let lazy_cache_meta = if pending_deletes {
+                    None
+                } else {
+                    self.build_scout_lazy_fallback_cache_meta(lazy, &satisfaction)
+                };
                 let task = self.spawn_lazy_task(Arc::clone(lazy), query);
                 let pending = PendingNode::ScoutLazy {
                     row_range: scout.row_range,
@@ -711,6 +719,7 @@ impl Worker {
 
         // 3. Zero-I/O aggregate summaries on per-zone satisfied zones.
         if self.blueprint.is_aggregate()
+            && data.preserves_physical_rows()
             && resolved
                 .index_per_conjunct
                 .iter()
@@ -811,6 +820,7 @@ impl Worker {
         if let crate::plan::Emit::GroupBy { keys, aggs } = self.blueprint.emit.clone()
             && keys.len() == 1
             && !keys[0].dtype().is_float()
+            && data.preserves_physical_rows()
             && resolved
                 .index_per_conjunct
                 .iter()

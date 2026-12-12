@@ -212,20 +212,23 @@ impl VortexFileNode {
                 children.push(data);
                 continue;
             }
-            let zone_aligned = pos.is_multiple_of(base_zl) && rows >= base_zl;
+            let zone_aligned = pos.is_multiple_of(base_zl);
+            let whole_zones =
+                zone_aligned && (end.is_multiple_of(base_zl) || end == root.row_count());
             let fixed = ZoneBounds::Fixed {
                 zone_len: base_zl,
                 row_count: rows,
             };
             let evidence = match &uniform_cols {
-                Some(cols) if zone_aligned => VortexWindowZoneStats {
+                Some(cols) if whole_zones => VortexWindowZoneStats {
                     bounds: fixed,
                     zone_offset: usize::try_from(pos / base_zl).unwrap_or(0),
                     struct_dtype: root.dtype().clone(),
                     cols: Arc::clone(cols),
                 },
                 _ => {
-                    let (sub_ranges, cols) = window_zone_stats(&decoded, pos, end, base_zl);
+                    let (sub_ranges, cols) =
+                        window_zone_stats(&decoded, pos, end, base_zl, root.row_count());
                     VortexWindowZoneStats {
                         bounds: if zone_aligned {
                             fixed
@@ -377,11 +380,12 @@ impl VortexFileNode {
 
 /// Per-zone statistics of `decoded` columns for the window `pos..end`, split at `zone_len`
 /// boundaries, with zones of coarser columns unioned to fit.
-fn window_zone_stats(
+pub(super) fn window_zone_stats(
     decoded: &[ZoneStatColumn],
     pos: u64,
     end: u64,
     zone_len: u64,
+    file_rows: u64,
 ) -> WindowZoneStats {
     let mut sub_ranges = Vec::new();
     let mut per_col: FxHashMap<FieldId, Vec<VortexZoneStatEntry>> = FxHashMap::default();
@@ -390,12 +394,23 @@ fn window_zone_stats(
         let sub_end = ((sub_pos / zone_len) + 1).saturating_mul(zone_len).min(end);
         sub_ranges.push((sub_pos - pos)..(sub_end - pos));
         for (col, col_zl, entries) in decoded {
-            let first = usize::try_from(sub_pos / col_zl).unwrap_or(usize::MAX);
-            let last = usize::try_from((sub_end - 1) / col_zl).unwrap_or(usize::MAX);
-            let entry = entries
-                .get(first..=last)
-                .and_then(VortexZoneStatEntry::union)
-                .unwrap_or_else(VortexZoneStatEntry::unknown);
+            // The base zone is the shortest, so at most two source zones overlap.
+            // Project each overlap before combining counts and bounds.
+            let project = |start: u64, stop: u64| {
+                let index = start / col_zl;
+                let parent_rows = (*col_zl).min(file_rows - index * col_zl);
+                let entry = entries.get(usize::try_from(index).ok()?)?;
+                Some(entry.project_to_subrange(stop - start, parent_rows))
+            };
+            let boundary = sub_pos.saturating_add(col_zl - sub_pos % col_zl);
+            let entry = if boundary >= sub_end {
+                project(sub_pos, sub_end)
+            } else {
+                project(sub_pos, boundary)
+                    .zip(project(boundary, sub_end))
+                    .and_then(|(left, right)| VortexZoneStatEntry::union(&[left, right]))
+            }
+            .unwrap_or_else(VortexZoneStatEntry::unknown);
             per_col.entry(*col).or_default().push(entry);
         }
         sub_pos = sub_end;
