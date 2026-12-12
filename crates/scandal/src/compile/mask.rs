@@ -257,6 +257,25 @@ impl QueryMasks {
         Self::masks_to_col_mask(&Self::aggregate_masks(requests), Some(root))
     }
 
+    /// Add residual predicates to a narrowed payload, retaining nested paths.
+    pub(crate) fn with_filters(
+        &self,
+        columns: &ColMask,
+        root: &DType,
+        residuals: impl Iterator<Item = usize>,
+    ) -> ColMask {
+        let mut masks = columns.to_field_masks(root);
+        let mut all = columns.is_all();
+        for idx in residuals {
+            Self::merge_masks(
+                &mut masks,
+                &mut all,
+                &self.filter_cols[idx].to_field_masks(root),
+            );
+        }
+        Self::masks_to_col_mask(&masks, Some(root))
+    }
+
     fn merge_masks(acc: &mut Vec<FieldMask>, acc_all: &mut bool, incoming: &[FieldMask]) {
         if *acc_all {
             return;

@@ -185,6 +185,9 @@ impl Worker {
                     run_ev.visit_offset = range.start;
                     0
                 } else {
+                    run_ev
+                        .aggregates
+                        .descend(crate::plan::RowSpan::new(range.clone()));
                     range.start
                 };
                 for proof in &mut run_sat {

@@ -27,6 +27,7 @@ impl FieldBatches {
     pub(in crate::scan) fn bind(
         plan: &Arc<Plan>,
         requests: &[AggRequest],
+        eligible: impl Fn(usize) -> bool,
     ) -> VortexResult<Option<Self>> {
         if !matches!(plan.as_ref(), Plan::Struct { .. }) {
             return Ok(None);
@@ -35,6 +36,9 @@ impl FieldBatches {
         let mut batches = Vec::new();
         let mut counts = Vec::new();
         for (slot, request) in requests.iter().enumerate() {
+            if !eligible(slot) {
+                continue;
+            }
             if request.is_row_count() {
                 counts.push(slot);
                 continue;

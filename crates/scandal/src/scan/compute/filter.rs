@@ -18,6 +18,7 @@ use crate::plan::{
     ColMask, ConjunctSatisfaction, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet,
     ShareId,
 };
+use crate::scan::planner::fields::FieldDemand;
 
 use super::{
     CachedDictFilter, LeaseRuntime, LeaseState, col_mask_contains_path, decode_column_plan,
@@ -372,9 +373,9 @@ pub(crate) fn apply_dict_codes_filter(
     if surv == 0 {
         return Ok(false);
     }
-    let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
+    let decode_cols = FieldDemand::payload(bp, &state.lease);
     let root_dtype = state.lease.plan.dtype();
-    let in_decode = col_mask_contains_path(decode_cols, target_path, root_dtype);
+    let in_decode = col_mask_contains_path(&decode_cols, target_path, root_dtype);
     let still_needed = in_decode
         || order[step + 1..].iter().any(|&next_c| {
             state.satisfaction.get(next_c).is_none_or(|s| !s.is_all())
@@ -396,7 +397,7 @@ pub(crate) fn apply_dict_codes_filter(
         if !state.col_cache.is_empty() {
             let live_slots = compute_live_slots(
                 bp,
-                decode_cols,
+                &decode_cols,
                 &order[step + 1..],
                 &state.satisfaction,
                 root_dtype,

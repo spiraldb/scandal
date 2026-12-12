@@ -291,7 +291,7 @@ impl ScanBuilder {
         // which value a First accumulator sees.
         let reduction = bindings.blueprint.is_reduction();
         if shape.order_mode != OrderMode::Unordered
-            || (reduction && !bindings.blueprint.reorder_partials)
+            || (reduction && !bindings.blueprint.can_reorder_all())
         {
             shape.priority_order = None;
             bindings.spec.tuning.zone_order = None;

@@ -323,10 +323,7 @@ impl Scan {
         Worker::bind(
             &self.work,
             self.shape.priority_order.clone(),
-            match self.shape.root.as_ref() {
-                Plan::Lazy(root) => Some(Arc::clone(root)),
-                _ => None,
-            },
+            &self.shape.root,
         )
     }
 

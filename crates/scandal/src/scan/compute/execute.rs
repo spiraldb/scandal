@@ -16,6 +16,7 @@ use crate::plan::{
     ConjunctSatisfaction, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet,
 };
 use crate::scan::group_by::group_by_field_names;
+use crate::scan::planner::fields::FieldDemand;
 use crate::scan::unnest::{eval_unnest_elem_filter, execute_unnest_decode, resolve_unnest_offsets};
 
 use super::{
@@ -92,7 +93,7 @@ impl ComputeWork {
                         });
                     }
                 }
-                let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
+                let decode_cols = &FieldDemand::payload(&bp, &state.lease);
                 let mut survived = execute_single_filter_step(
                     &mut state,
                     &runtime,
@@ -1225,7 +1226,7 @@ fn run_sync_filter_loop(
     if fields.validity()?.is_some() {
         return Ok(true);
     }
-    let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
+    let decode_cols = &FieldDemand::payload(bp, &state.lease);
     let morsel_rows = plan_arc.row_count();
 
     while *cur_step + 1 < order.len() {

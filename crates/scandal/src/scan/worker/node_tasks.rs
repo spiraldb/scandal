@@ -22,7 +22,7 @@ impl Worker {
     pub(super) fn is_lazy_root(&self, lazy: &Arc<dyn LazyNode>) -> bool {
         self.root
             .as_ref()
-            .is_some_and(|root| std::ptr::addr_eq(Arc::as_ptr(root), Arc::as_ptr(lazy)))
+            .is_some_and(|root| Arc::ptr_eq(root, lazy))
     }
 
     pub(super) fn open_metadata(

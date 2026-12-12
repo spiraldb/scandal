@@ -35,20 +35,34 @@ impl Worker {
             &self.planner.request.blueprint,
             self.planner.residuals(&state.satisfaction),
         );
-        match projection {
-            Projection::RowsOnly => {
-                self.queue_decode(state, bufs.clone(), ComputeKind::DecodeLease);
+        if projection == Projection::FoldAggregates
+            || !state.lease.lease_evidence.aggregates.shared()
+        {
+            let residual = projection == Projection::Decode;
+            if self.plan_aggregate_inputs(&mut state, residual)? {
+                let _ = state.span_guard.take();
                 return Ok(());
             }
-            Projection::FoldAggregates => {
-                if self.try_fold_struct_indexed_aggregates(&mut state)? {
-                    let _ = state.span_guard.take();
-                    return Ok(());
+            if let Some(inputs) = &mut state.aggregate_inputs {
+                if residual {
+                    // Read and decode the same shared batch across I/O resumes.
+                    inputs.columns = self.planner.request.blueprint.masks.with_filters(
+                        &inputs.columns,
+                        state.lease.plan.dtype(),
+                        self.planner.residuals(&state.satisfaction).remaining(),
+                    );
                 }
-                if let Some(inputs) = &state.aggregate_inputs {
-                    needed_cols = inputs.columns.clone();
-                }
+                needed_cols = inputs.columns.clone();
             }
+        }
+        if projection == Projection::RowsOnly
+            || (projection == Projection::FoldAggregates && needed_cols.is_empty())
+        {
+            self.queue_decode(state, bufs.clone(), ComputeKind::DecodeLease);
+            return Ok(());
+        }
+        match projection {
+            Projection::RowsOnly | Projection::FoldAggregates => {}
             Projection::FoldGroups => {
                 if self.try_fold_struct_indexed_group_by(&mut state)? {
                     return Ok(());
@@ -132,13 +146,31 @@ impl Worker {
 
         if check_missing_reads {
             let mut reqs = Vec::new();
-            state.collect_reads_masked(
-                &self.planner.request.blueprint,
-                &state.lease.plan,
-                &state.lease.live_rows,
-                &needed_cols,
-                &mut reqs,
-            )?;
+            let bp = &self.planner.request.blueprint;
+            if let Some(inputs) = &state.aggregate_inputs
+                && !self.planner.residuals(&state.satisfaction).any_remaining()
+            {
+                for projection in &inputs.projections {
+                    if projection.columns.is_empty() {
+                        continue;
+                    }
+                    state.collect_reads_masked(
+                        bp,
+                        &state.lease.plan,
+                        &projection.rows,
+                        &projection.columns,
+                        &mut reqs,
+                    )?;
+                }
+            } else {
+                state.collect_reads_masked(
+                    bp,
+                    &state.lease.plan,
+                    &state.lease.live_rows,
+                    &needed_cols,
+                    &mut reqs,
+                )?;
+            }
             if !reqs.is_empty() {
                 let (carried, mut missing) = bufs.prepare_reads(reqs);
                 if missing.is_empty() {

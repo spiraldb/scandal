@@ -4,6 +4,7 @@ mod dict_projection;
 mod dynamic;
 pub mod eq_set;
 mod intervals;
+mod partials;
 mod residual;
 pub(crate) use residual::ResidualConjuncts;
 #[cfg(test)]
@@ -42,6 +43,7 @@ use super::dict_pushdown::{
 use super::evidence::EvidenceEvaluator;
 use super::mask::{QueryMasks, UnnestMaskSplit, apply_bound_rebound};
 use super::stats_expr::{CompiledConjunct, CompiledSubStructExpr};
+use partials::PartialPolicy;
 
 #[derive(Clone)]
 struct SharedDynamicUpdates(Arc<[Option<DynamicExprUpdates>]>);
@@ -83,8 +85,8 @@ pub struct Blueprint {
     pub(crate) conjunct_priors: Vec<u64>,
     pub(crate) masks: QueryMasks,
     pub(crate) emit: Emit,
-    /// True only when every aggregate accepts partials in arbitrary order.
-    pub(crate) reorder_partials: bool,
+    /// Aligned with aggregate requests, independent of interned field paths.
+    partials: Box<[PartialPolicy]>,
     /// Precompiled element conjuncts and mask split when `self.emit` is [`Emit::Unnest`].
     pub(crate) unnest: Option<CompiledUnnest>,
     /// Deterministic ordered table of interned [`FieldPath`]s (`SlotId(0..slots.len())`).
@@ -316,14 +318,8 @@ impl Blueprint {
             Emit::Project(_) | Emit::Aggregate(_) | Emit::GroupBy { .. } => None,
         };
 
-        let reorder_partials = match &emit {
-            Emit::Aggregate(aggs) | Emit::GroupBy { aggs, .. } => {
-                aggs.iter().all(AggRequest::permits_reordered_partials)
-            }
-            _ => false,
-        };
         Self {
-            reorder_partials,
+            partials: PartialPolicy::compile(&emit),
             raw_filter: filter,
             conjuncts,
             conjunct_priors,
@@ -677,23 +673,8 @@ impl Blueprint {
     pub fn with_filter(&self, filter: Option<BoundExpression>) -> Self {
         let mut compiled = Self::compile_emit(filter, self.emit.clone())
             .with_skip_unselective_dynamic(self.skip_unselective_dynamic);
-        compiled.reorder_partials = self.reorder_partials;
+        compiled.partials.copy_from_slice(&self.partials);
         compiled
-    }
-
-    /// Declare additional host aggregates that can combine partial states in
-    /// arbitrary order, including across a mix of metadata and decoded rows.
-    /// The declaration must preserve values, nulls and overflow behavior for
-    /// the bound input and function options. Unrecognized functions default
-    /// to requiring complete coverage. Replacing the emit resets this decision.
-    #[must_use]
-    pub fn with_commutative_aggregates(mut self, accepts: impl Fn(&AggRequest) -> bool) -> Self {
-        self.reorder_partials = self.is_reduction()
-            && self
-                .aggregates()
-                .iter()
-                .all(|req| req.permits_reordered_partials() || accepts(req));
-        self
     }
 
     /// Returns a copy of this `Blueprint` re-compiled for `emit` while preserving `self.raw_filter`.
@@ -771,7 +752,11 @@ impl Blueprint {
     #[inline]
     #[must_use]
     pub fn aggregates(&self) -> &[AggRequest] {
-        match &self.emit {
+        Self::aggregate_requests(&self.emit)
+    }
+
+    fn aggregate_requests(emit: &Emit) -> &[AggRequest] {
+        match emit {
             Emit::Project(_) | Emit::Unnest(_) => &[],
             Emit::Aggregate(reqs) | Emit::GroupBy { aggs: reqs, .. } => reqs,
         }

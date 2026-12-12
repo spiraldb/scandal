@@ -30,6 +30,7 @@ pub enum AdmissionStop {
     NoCandidate,
     FileGrant,
     OrderedHead,
+    ReductionOrder,
     RetryHead,
     ReadyCompute,
     Memory,
@@ -254,6 +255,12 @@ impl RunScheduler {
         resources: Resources,
         cold_filter: impl FnOnce() -> bool,
     ) -> Result<Admission, AdmissionStop> {
+        // An open claims a visit and republishes it in completion order.
+        // Until a claim has a separate retirement position even metadata
+        // lookahead can let a later contribution win FIRST.
+        if demand.ordered_reduction && !pipeline.idle() {
+            return Err(AdmissionStop::ReductionOrder);
+        }
         let work = pipeline.work;
         let retained = work.pending_bytes.saturating_add(work.ready_bytes);
         if work.has_ready_unlock

@@ -12,6 +12,7 @@ use std::task::{Context, Poll, Waker};
 use futures::future::BoxFuture;
 use vortex_array::arrays::StructArray;
 use vortex_array::dtype::FieldNames;
+use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::ByteBuffer;
@@ -625,24 +626,40 @@ impl Worker {
         }
     }
 
+    // A result key covers every measure for the entire selection. A typed
+    // null is a partial state, but an absent slot leaves work to do.
+    fn is_complete_aggregate_result(&self, partials: &[Option<Scalar>]) -> bool {
+        partials.len() == self.planner.request.blueprint.aggregates().len()
+            && partials.iter().all(Option::is_some)
+    }
+
+    fn try_fold_cached_aggregate(&mut self, bytes: ByteBuffer) -> VortexResult<bool> {
+        let requests = self.planner.request.blueprint.aggregates();
+        let Some(dtypes) = ScanAggState::expected_partial_dtypes(requests) else {
+            return Ok(false);
+        };
+        let Ok(partials) = decode_aggregate_partials(bytes, &dtypes, &self.session) else {
+            return Ok(false);
+        };
+        // Validate before folding even the first slot. A miss retries the
+        // full tuple, which would count an already applied prefix twice.
+        if !self.is_complete_aggregate_result(&partials) {
+            return Ok(false);
+        }
+        for (idx, partial) in partials.iter().flatten().enumerate() {
+            self.agg_state.fold_partial(idx, partial)?;
+        }
+        Ok(true)
+    }
+
     fn try_apply_cached_scan_output_scout(
         &mut self,
         row_range: Range<u64>,
         bytes: ByteBuffer,
     ) -> VortexResult<bool> {
         if self.planner.request.blueprint.is_aggregate() {
-            let reqs = self.planner.request.blueprint.aggregates();
-            let Some(expected_dtypes) = ScanAggState::expected_partial_dtypes(reqs) else {
+            if !self.try_fold_cached_aggregate(bytes)? {
                 return Ok(false);
-            };
-            let Ok(partials) = decode_aggregate_partials(bytes, &expected_dtypes, &self.session)
-            else {
-                return Ok(false);
-            };
-            for (idx, part_opt) in partials.into_iter().enumerate() {
-                if let Some(partial) = &part_opt {
-                    self.agg_state.fold_partial(idx, partial)?;
-                }
             }
             self.output.mark_pruned(row_range);
             return Ok(true);
@@ -664,18 +681,8 @@ impl Worker {
         bytes: ByteBuffer,
     ) -> VortexResult<bool> {
         if self.planner.request.blueprint.is_aggregate() {
-            let reqs = self.planner.request.blueprint.aggregates();
-            let Some(expected_dtypes) = ScanAggState::expected_partial_dtypes(reqs) else {
+            if !self.try_fold_cached_aggregate(bytes)? {
                 return Ok(false);
-            };
-            let Ok(partials) = decode_aggregate_partials(bytes, &expected_dtypes, &self.session)
-            else {
-                return Ok(false);
-            };
-            for (idx, part_opt) in partials.into_iter().enumerate() {
-                if let Some(partial) = &part_opt {
-                    self.agg_state.fold_partial(idx, partial)?;
-                }
             }
             if let Some(guard) = state.span_guard.take() {
                 drop(guard);
@@ -823,13 +830,15 @@ impl Worker {
     pub(super) fn maybe_enqueue_agg_partials_cache(
         &self,
         meta: PendingResultCacheMeta,
-        partials: Vec<Option<vortex_array::scalar::Scalar>>,
+        partials: Vec<Option<Scalar>>,
         rows_output: u64,
     ) {
         let Some(kv) = &self.kv_cache else {
             return;
         };
-        if meta.key.namespace != CacheNamespace::AggregatePartial {
+        if meta.key.namespace != CacheNamespace::AggregatePartial
+            || !self.is_complete_aggregate_result(&partials)
+        {
             return;
         }
         let payload = CacheWritePayload::AggregatePartials {

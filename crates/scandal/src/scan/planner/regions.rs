@@ -52,6 +52,8 @@ pub(in crate::scan) struct RegionDemand {
     pub prefix: bool,
     pub limited: bool,
     pub feedback: Feedback,
+    /// This worker must retire one contribution before starting the next.
+    pub ordered_reduction: bool,
 }
 
 impl Planner {
@@ -72,6 +74,7 @@ impl Planner {
             prefix,
             limited,
             feedback,
+            ordered_reduction: self.ordered_reduction,
         }
     }
 }

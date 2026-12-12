@@ -28,6 +28,7 @@ type Prepared = (EvidenceCost, Arc<dyn PreparedIndex>);
 /// advancing it, so dynamic snapshot changes require no global coordination.
 pub(in crate::scan) struct Planner {
     pub(in crate::scan) request: Arc<ScanRequest>,
+    pub(in crate::scan) ordered_reduction: bool,
     pub(in crate::scan) updates: Arc<[Option<DynamicExprUpdates>]>,
     pub(in crate::scan) proofs: Vec<Option<CachedDynamicProofs>>,
     cached_lazy_query: Option<(DType, Vec<Option<u64>>, Expansion)>,
@@ -45,6 +46,8 @@ impl Planner {
     ) -> Self {
         let updates = Arc::clone(request.blueprint.dyn_updates());
         let mut planner = Self {
+            ordered_reduction: request.blueprint.is_aggregate()
+                && !request.blueprint.can_reorder_all(),
             request,
             proofs: vec![None; updates.len()],
             updates,

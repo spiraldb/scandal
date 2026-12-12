@@ -6,6 +6,7 @@ mod coverage;
 mod fields;
 mod groups;
 mod ordering;
+mod projections;
 mod slots;
 #[cfg(test)]
 mod tests;
@@ -13,7 +14,8 @@ mod tests;
 pub(in crate::scan) use fields::FieldBatches;
 pub(in crate::scan) use groups::GroupRequest;
 pub(in crate::scan) use ordering::SumBounds;
-pub(crate) use slots::AggregateInputs;
+pub(in crate::scan) use slots::MeasureRequests;
+pub(crate) use slots::{AggregateDemand, AggregateInputs};
 
 use std::ops::Range;
 

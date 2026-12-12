@@ -9,6 +9,7 @@ const QUERY: RegionDemand = RegionDemand {
     prefix: false,
     limited: false,
     feedback: Feedback::None,
+    ordered_reduction: false,
 };
 
 fn pending(bytes: usize) -> Pipeline {
@@ -104,5 +105,28 @@ fn repolling_cannot_reset_fair_share() {
         let turn = scheduler.begin(pipeline);
         assert!(turn.local_share_used(100, 2, true));
         assert!(!turn.local_share_used(100, 2, false));
+    }
+}
+
+#[test]
+fn a_footer_claim_can_reorder_contributions_even_before_payload_admission() {
+    let mut scheduler = RunScheduler::default();
+    let demand = RegionDemand {
+        ordered_reduction: true,
+        ..QUERY
+    };
+    for pipeline in [
+        pending(4096),
+        Pipeline {
+            opening: 1,
+            metadata: 1,
+            ..pending(4096)
+        },
+    ] {
+        let turn = scheduler.begin(pipeline);
+        assert!(matches!(
+            scheduler.choose(&turn, pipeline, demand, RESOURCES, || false),
+            Err(AdmissionStop::ReductionOrder)
+        ));
     }
 }

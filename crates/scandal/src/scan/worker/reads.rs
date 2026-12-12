@@ -6,6 +6,7 @@ mod tests;
 
 use super::*;
 use crate::io::scheduler::ReadAhead;
+use crate::scan::planner::fields::FieldDemand;
 pub(super) use batch::ReadDependencies;
 
 impl Worker {
@@ -187,7 +188,7 @@ impl Worker {
                     blueprint,
                     &state.lease.plan,
                     active_rows,
-                    blueprint.masks.decode_cols(blueprint.is_aggregate()),
+                    &FieldDemand::payload(blueprint, &state.lease),
                     out,
                 )
             });

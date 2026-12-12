@@ -11,8 +11,29 @@ use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
+use super::compute::subset_positional_mask;
 use super::planner::fold::AggregateInputs;
 use crate::plan::{AccumulatorRef, AggRequest, AggregateFnRef};
+
+/// Projection batches are aligned with the input plan, not with the
+/// output schema. The ordinary case retains one encoded array.
+pub(crate) enum AggregateBatch {
+    Dense(ArrayRef),
+    Projected {
+        inputs: Box<AggregateInputs>,
+        batches: Vec<ArrayRef>,
+        row_count: u64,
+    },
+}
+
+impl AggregateBatch {
+    pub(super) fn row_count(&self) -> u64 {
+        match self {
+            Self::Dense(batch) => batch.len() as u64,
+            Self::Projected { row_count, .. } => *row_count,
+        }
+    }
+}
 
 /// Overflow checking policy applied before `AccumulatorRef::finish`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -175,61 +196,92 @@ impl ScanAggState {
         requests: &[AggRequest],
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        self.fold_inputs(batch, requests, None, ctx)
-    }
-
-    /// Each slot consumes exactly one source. On a result cache miss the
-    /// caller stages this entire tuple in a lease-local accumulator.
-    pub(super) fn fold_inputs(
-        &mut self,
-        batch: &ArrayRef,
-        requests: &[AggRequest],
-        inputs: Option<&AggregateInputs>,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<()> {
-        let n = u64::try_from(batch.len()).unwrap_or(u64::MAX);
         if self.slots.len() != requests.len() {
             vortex_bail!("aggregate slot count does not match the request count");
         }
-        for (idx, req) in requests.iter().enumerate() {
-            if let Some(inputs) = inputs
-                && !inputs.values(idx).is_empty()
-            {
-                for partial in inputs.values(idx) {
-                    self.fold_partial(idx, partial)?;
-                }
-                continue;
+        for (idx, request) in requests.iter().enumerate() {
+            self.fold_array(idx, request, batch, ctx)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn fold_partials(&mut self, inputs: &AggregateInputs) -> VortexResult<()> {
+        for (slot, states) in inputs.partials.iter().enumerate() {
+            for partial in states {
+                self.fold_partial(slot, partial)?;
             }
-            let slot = &mut self.slots[idx];
-            match slot {
-                ScanAggSlot::CountStar(total) => {
-                    *total = total.saturating_add(n);
+        }
+        Ok(())
+    }
+
+    pub(super) fn fold_inputs(
+        &mut self,
+        output: &AggregateBatch,
+        requests: &[AggRequest],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
+        match output {
+            AggregateBatch::Dense(array) => self.fold_batch(array, requests, ctx),
+            AggregateBatch::Projected {
+                inputs, batches, ..
+            } => {
+                self.fold_partials(inputs)?;
+                for (group, batch) in inputs.projections.iter().zip(batches) {
+                    for &slot in &group.slots {
+                        let rows = &inputs.remaining[slot];
+                        if rows.is_empty() {
+                            continue;
+                        }
+                        // Restrict before evaluating the expression. Even a discarded
+                        // row could otherwise raise an overflow or conversion error.
+                        if rows.len() == group.rows.len() {
+                            self.fold_array(slot, &requests[slot], batch, ctx)?;
+                        } else {
+                            let selected =
+                                batch.filter(subset_positional_mask(&group.rows, rows))?;
+                            self.fold_array(slot, &requests[slot], &selected, ctx)?;
+                        }
+                    }
                 }
-                ScanAggSlot::Accumulator {
-                    input_dtype, acc, ..
-                } => {
-                    let Some(expr) = &req.input else {
-                        continue;
-                    };
-                    let evaluated = if expr.is_root() {
-                        batch.clone()
-                    } else {
-                        crate::compile::apply_bound_rebound(batch.clone(), expr)?
-                    };
-                    let typed_batch = if evaluated.dtype() != input_dtype
-                        && evaluated.dtype().eq_ignore_nullability(input_dtype)
-                    {
-                        vortex_array::builtins::ArrayBuiltins::cast(
-                            &evaluated,
-                            input_dtype.clone(),
-                        )?
-                    } else {
-                        evaluated
-                    };
-                    acc.accumulate(&typed_batch, ctx)?;
-                }
-                ScanAggSlot::Invalid(msg) => vortex_bail!("{msg}"),
+                Ok(())
             }
+        }
+    }
+
+    fn fold_array(
+        &mut self,
+        idx: usize,
+        req: &AggRequest,
+        batch: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
+        let n = batch.len() as u64;
+        let slot = &mut self.slots[idx];
+        match slot {
+            ScanAggSlot::CountStar(total) => {
+                *total = total.saturating_add(n);
+            }
+            ScanAggSlot::Accumulator {
+                input_dtype, acc, ..
+            } => {
+                let Some(expr) = &req.input else {
+                    return Ok(());
+                };
+                let evaluated = if expr.is_root() {
+                    batch.clone()
+                } else {
+                    crate::compile::apply_bound_rebound(batch.clone(), expr)?
+                };
+                let typed_batch = if evaluated.dtype() != input_dtype
+                    && evaluated.dtype().eq_ignore_nullability(input_dtype)
+                {
+                    vortex_array::builtins::ArrayBuiltins::cast(&evaluated, input_dtype.clone())?
+                } else {
+                    evaluated
+                };
+                acc.accumulate(&typed_batch, ctx)?;
+            }
+            ScanAggSlot::Invalid(msg) => vortex_bail!("{msg}"),
         }
         Ok(())
     }
