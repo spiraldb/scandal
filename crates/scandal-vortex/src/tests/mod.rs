@@ -1,6 +1,17 @@
+mod custom_vortex_layout;
 mod decoded_cache;
+mod late_mat_s3_e2e;
+#[cfg(feature = "merge")]
+mod merge_e2e;
 mod nested;
+mod partial_satisfaction_e2e;
+#[cfg(feature = "merge")]
+mod passthrough_writer_e2e;
+#[cfg(feature = "probe")]
+mod semi_join_e2e;
 mod splits;
+mod subtree_expr_pushdown_e2e;
+mod vortex_custom_agg_e2e;
 
 use std::future::poll_fn;
 use std::sync::Arc;
@@ -492,20 +503,6 @@ fn open_sans_io_preloads_tail_and_announces_coalesced_reads() -> VortexResult<()
         );
 
         let proj = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
-        let scan_scope = scheduler.scope();
-        let mut scan_sess = scheduler.session(&scan_scope);
-        let announced = VortexPlanBuilder::announce_plan_reads(
-            &plan,
-            &proj,
-            &scheduler,
-            &mut scan_sess,
-            &scan_scope,
-        )?;
-        assert_eq!(
-            announced, 0,
-            "all segments were already covered by tail Suffix GET"
-        );
-
         let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj)?);
         let scan = Scan::open_with_scheduler(
             plan,
@@ -531,7 +528,6 @@ fn open_sans_io_preloads_tail_and_announces_coalesced_reads() -> VortexResult<()
             scan_gets, 0,
             "tail-preloaded scan must issue 0 additional GETs"
         );
-        drop(scan_scope);
         Ok(())
     })
 }

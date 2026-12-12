@@ -42,8 +42,9 @@ use parquet::arrow::arrow_reader::{ArrowPredicateFn, ArrowReaderOptions, RowFilt
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
 use parquet::file::metadata::PageIndexPolicy;
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::{ScanRequest, ScanTuning};
 use scandal::io::ReadBatchBuilder;
+use scandal::plan::LazyNode;
 use scandal::plan::{
     CompareOperator, FloatOrder, ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
@@ -53,12 +54,13 @@ use scandal::{
     ObjectId, ObjectIdentity, ObjectSpec, OrderBuffer, OrderMode, Plan, Priority, Progress,
     ReadBuffers, ReadResult, ReadTarget, RowLimit, RowSet, Scan, Scout, Worker,
 };
+use scandal_bench::open::open_planned;
 use scandal_bench::{
     ClientMetrics, DatasetGen, DatasetKind, HttpRangeObjectStore, HttpRangeProxyServer,
     ScandalRunner, SimObjectStore, ToxicConfig,
 };
-use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
-use scandal_vortex::VortexPlanBuilder;
+use scandal_parquet::{ParquetFormat, ParquetSession};
+use scandal_vortex::VortexFileNode;
 use vortex::VortexSessionDefault;
 use vortex::buffer::ByteBuffer;
 use vortex::error::{VortexResult, vortex_err};
@@ -743,7 +745,7 @@ async fn bench_rung2_native_vs_http_range() -> BenchResult {
             spec.expected_rows,
         );
 
-        // 3. scandal-parquet (`ParquetPlanBuilder::open_pruned` + `IoIntent::Announce` + `Scan`)
+        // 3. scandal-parquet (`ParquetFormat` + `IoIntent::Announce` + `Scan`)
         let (ms, cm, sum_ret) = measure_rung2_3x(&http_store, spec.expected_rows, || {
             let st = Arc::clone(&http_store) as Arc<dyn ObjectStore>;
             let p = pq_rel.clone();
@@ -761,7 +763,7 @@ async fn bench_rung2_native_vs_http_range() -> BenchResult {
             spec.expected_rows,
         );
 
-        // 4. scandal-vortex (`VortexPlanBuilder::open_pruned_sans_io` 1-RTT `Suffix` + `announce_plan_reads`)
+        // 4. scandal-vortex (`VortexFileNode::open` 1-RTT `Suffix`)
         let (ms, cm, sum_ret) = measure_rung2_3x(&http_store, spec.expected_rows, || {
             let st = Arc::clone(&http_store) as Arc<dyn ObjectStore>;
             let p = vx_rel.clone();
@@ -1047,12 +1049,12 @@ async fn run_scandal_parquet_once(
     file_len: u64,
 ) -> BenchResult<usize> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let obj_id = scheduler.register(ObjectSpec::new(
+    let obj_spec = ObjectSpec::new(
         ObjectIdentity::unique(location.as_ref()),
         32,
         Some(CoalesceConfig::object_store()),
         Some(file_len),
-    ));
+    );
     let proj_mask = ColMask::from_indices(spec.project_cols.iter().map(|&c| FieldId(c)).collect());
     let pre_blueprint = build_pre_open_scandal_blueprint(spec, &proj_mask)?;
 
@@ -1060,15 +1062,26 @@ async fn run_scandal_parquet_once(
     let mut open_sess = scheduler.session(&open_scope);
     let plan = {
         let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&open_scope));
-        let open_cols = pre_blueprint
-            .as_ref()
-            .map_or(&proj_mask, |bp| &bp.masks.total_cols);
-        let open_conjuncts = pre_blueprint
-            .as_ref()
-            .map_or(&[][..], |bp| bp.conjuncts.as_slice());
-        let open_fut = ParquetPlanBuilder::new(session.clone(), obj_id)
-            .with_target_morsel_rows(Some(65_536))
-            .open_pruned(file_len, open_cols, open_conjuncts, &mut io_cx);
+        let format = ParquetFormat::new(session.clone());
+        let open_fut = async {
+            let (_, plan) = open_planned(
+                &format,
+                &obj_spec,
+                |dtype| {
+                    let blueprint = match &pre_blueprint {
+                        Some(bp) => Arc::clone(bp),
+                        None => Arc::new(Blueprint::compile(dtype, None, proj_mask.clone())?),
+                    };
+                    Ok(ScanRequest::new(blueprint).with_tuning(ScanTuning {
+                        target_morsel_rows: Some(65_536),
+                        ..ScanTuning::default()
+                    }))
+                },
+                &mut io_cx,
+            )
+            .await?;
+            Ok(plan)
+        };
         drive_sans_io_future(open_fut, &scheduler, &store, &location, 32).await?
     };
     let blueprint = match pre_blueprint {
@@ -1109,35 +1122,27 @@ async fn run_scandal_vortex_once(
     location: ObjPath,
 ) -> BenchResult<usize> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let obj_id = scheduler.register(ObjectSpec::object_storage(location.as_ref(), None));
+    let obj_spec = ObjectSpec::object_storage(location.as_ref(), None);
     let proj_mask = ColMask::from_indices(spec.project_cols.iter().map(|&c| FieldId(c)).collect());
     let pre_blueprint = build_pre_open_scandal_blueprint(spec, &proj_mask)?;
 
     let open_scope = scheduler.scope();
     let mut open_sess = scheduler.session(&open_scope);
-    let (footer, plan) = {
+    let (footer, blueprint, plan) = {
         let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&open_scope));
-        let open_conjuncts = pre_blueprint
-            .as_ref()
-            .map_or(&[][..], |bp| bp.conjuncts.as_slice());
-        let builder = VortexPlanBuilder::new(session.clone(), obj_id).with_target_morsel_rows(None);
-        let open_fut = builder.open_pruned_sans_io(None, open_conjuncts, &mut io_cx);
+        let open_fut = async {
+            let node = VortexFileNode::open(&obj_spec, session.clone(), &mut io_cx).await?;
+            let blueprint = match pre_blueprint {
+                Some(bp) => bp,
+                None => Arc::new(Blueprint::compile(node.dtype(), None, proj_mask)?),
+            };
+            let plan = node
+                .expand(&ScanRequest::new(Arc::clone(&blueprint)), &mut io_cx)
+                .await?;
+            Ok((node.footer().clone(), blueprint, plan))
+        };
         drive_sans_io_future(open_fut, &scheduler, &store, &location, 64).await?
     };
-    let blueprint = match pre_blueprint {
-        Some(bp) => bp,
-        None => Arc::new(Blueprint::compile(footer.dtype(), None, proj_mask)?),
-    };
-
-    let retain_scope = scheduler.scope();
-    let mut retain_sess = scheduler.session(&retain_scope);
-    let _ = VortexPlanBuilder::announce_plan_reads(
-        &plan,
-        &blueprint.masks.total_cols,
-        &scheduler,
-        &mut retain_sess,
-        &retain_scope,
-    )?;
 
     let sf = footer
         .dtype()
@@ -1178,7 +1183,6 @@ async fn run_scandal_vortex_once(
         64,
     )
     .await?;
-    drop(retain_scope);
     Ok(rows)
 }
 

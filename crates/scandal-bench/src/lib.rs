@@ -3,6 +3,7 @@
 pub mod compat;
 pub mod r#gen;
 pub mod http_proxy;
+pub mod open;
 pub mod runner;
 pub mod sim_s3;
 pub mod throttled_store;

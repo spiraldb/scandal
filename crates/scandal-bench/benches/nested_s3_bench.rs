@@ -30,17 +30,17 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::{FileFormat, ScanRequest};
 use scandal::kernel::LateMaterializationMode;
-use scandal::plan::{col, lit, lt};
+use scandal::plan::{LazyNode, Plan, col, lit, lt};
 use scandal::{
     ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, OrderMode, Scan, ScanOptions,
 };
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::compat::PartitionStream;
-use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
+use scandal_parquet::{ParquetFormat, ParquetSession};
 use scandal_tokio::{ObjectStoreDriver, SharedIoPump};
-use scandal_vortex::{VortexPlanBuilder, open_footer_sans_io};
+use scandal_vortex::VortexFormat;
 use vortex::VortexSessionDefault;
 use vortex_array::dtype::FieldPath;
 use vortex_arrow::ArrowSessionExt;
@@ -224,6 +224,44 @@ fn build_large_payload_list_batch(num_rows: usize) -> BenchResult<RecordBatch> {
     )?)
 }
 
+/// Opens the object at `obj_path` through `format` once, as a host that keeps opened files does:
+/// each scan expands the node on its own scheduler.
+async fn open_warm(
+    format: &dyn FileFormat,
+    os: &Arc<dyn ObjectStore>,
+    obj_path: &ObjPath,
+    file_len: u64,
+) -> BenchResult<Arc<dyn LazyNode>> {
+    let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+    let spec = ObjectSpec::object_storage(format!("s3://bench/{obj_path}"), Some(file_len));
+    let obj = sched.register(spec.clone());
+    let drv = Arc::new(ObjectStoreDriver::new(
+        Arc::clone(os),
+        tokio::runtime::Handle::try_current().ok(),
+    ));
+    drv.register_path(obj, obj_path.clone());
+    let pump = SharedIoPump::new(
+        Arc::clone(&sched),
+        Arc::clone(&drv) as Arc<dyn scandal::host::HostIoDriver>,
+    );
+    let node = {
+        let scope = sched.scope();
+        let mut io_sess = sched.session(&scope);
+        let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
+        let mut fut = format.open(&spec, &mut io_cx);
+        futures::future::poll_fn(|cx| {
+            let poll = fut.as_mut().poll(cx);
+            if poll.is_pending() {
+                pump.kick();
+            }
+            poll
+        })
+        .await?
+    };
+    pump.shutdown();
+    Ok(node)
+}
+
 async fn bench_scandal_vortex(
     session: &VortexSession,
     store: &Arc<ThrottledObjectStore>,
@@ -235,42 +273,7 @@ async fn bench_scandal_vortex(
 ) -> BenchResult<BenchStat> {
     let os: Arc<dyn ObjectStore> = Arc::clone(store) as Arc<dyn ObjectStore>;
     // Warmup footer once (matching steady-state metadata-cached methodology).
-    let warmup_sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let warmup_obj = warmup_sched.register(ObjectSpec::object_storage(
-        format!("s3://bench/{obj_path}"),
-        Some(file_len),
-    ));
-    let warmup_drv = Arc::new(ObjectStoreDriver::new(
-        Arc::clone(&os),
-        tokio::runtime::Handle::try_current().ok(),
-    ));
-    warmup_drv.register_path(warmup_obj, obj_path.clone());
-    let warmup_pump = SharedIoPump::new(
-        Arc::clone(&warmup_sched),
-        Arc::clone(&warmup_drv) as Arc<dyn scandal::host::HostIoDriver>,
-    );
-    let footer = {
-        let scope = warmup_sched.scope();
-        let mut io_sess = warmup_sched.session(&scope);
-        let mut io_cx = IoCx::new(&warmup_sched, &mut io_sess, Some(&scope));
-        let mut fut = Box::pin(open_footer_sans_io(
-            warmup_obj,
-            Some(file_len),
-            None,
-            session,
-            &mut io_cx,
-        ));
-        futures::future::poll_fn(|cx| {
-            let poll = fut.as_mut().poll(cx);
-            if poll.is_pending() {
-                warmup_pump.kick();
-            }
-            poll
-        })
-        .await?
-        .0
-    };
-    warmup_pump.shutdown();
+    let node = open_warm(&VortexFormat::new(session.clone()), &os, obj_path, file_len).await?;
 
     let mut times = Vec::with_capacity(iters);
     let mut last_gets = 0u64;
@@ -295,7 +298,7 @@ async fn bench_scandal_vortex(
         );
 
         let t0 = Instant::now();
-        let plan = VortexPlanBuilder::new(session.clone(), obj_id).build_footer(&footer)?;
+        let plan = Arc::new(Plan::Lazy(Arc::clone(&node)));
         let pred = match filter_lt {
             Some(bound) => Some(lt(col("tag"), lit(bound)).bind(plan.dtype())?),
             None => None,
@@ -349,11 +352,13 @@ async fn bench_scandal_parquet(
 ) -> BenchResult<BenchStat> {
     let os: Arc<dyn ObjectStore> = Arc::clone(store) as Arc<dyn ObjectStore>;
     // Warmup Parquet footer + PageIndex once.
-    let reader =
-        ParquetObjectReader::new(Arc::clone(&os), obj_path.clone()).with_file_size(file_len);
-    let opts = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
-    let arrow_meta = ParquetRecordBatchStreamBuilder::new_with_options(reader, opts).await?;
-    let metadata = Arc::clone(arrow_meta.metadata());
+    let node = open_warm(
+        &ParquetFormat::new(pq_session.clone()).with_eager_page_indexes(true),
+        &os,
+        obj_path,
+        file_len,
+    )
+    .await?;
 
     let mut times = Vec::with_capacity(iters);
     let mut last_gets = 0u64;
@@ -378,8 +383,7 @@ async fn bench_scandal_parquet(
         );
 
         let t0 = Instant::now();
-        let plan =
-            ParquetPlanBuilder::new(pq_session.clone(), obj_id).build(Arc::clone(&metadata))?;
+        let plan = Arc::new(Plan::Lazy(Arc::clone(&node)));
         let pred = match filter_lt {
             Some(bound) => Some(lt(col("tag"), lit(bound)).bind(plan.dtype())?),
             None => None,

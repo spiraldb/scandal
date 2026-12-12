@@ -62,6 +62,10 @@ use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
+use crate::{
+    PassthroughRunSource, VortexCompositeMergeExt, VortexMergeExt, VortexMergeRun,
+    VortexPassthroughWriter, VortexPlanBuilder,
+};
 use scandal::compile::Blueprint;
 use scandal::format::ScanRequest;
 use scandal::host::MemoryObjectDriver;
@@ -74,10 +78,6 @@ use scandal::kernel::{
 use scandal::merge::{CombineMode, Merge, MergeKey, MergeProgress, MergeState, MergeStats};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan};
 use scandal::scan::{OrderMode, Progress, Scan};
-use scandal_vortex::{
-    PassthroughRunSource, VortexCompositeMergeExt, VortexMergeExt, VortexMergeRun,
-    VortexPassthroughWriter, VortexPlanBuilder,
-};
 
 const ZONE_ROWS: usize = 512;
 

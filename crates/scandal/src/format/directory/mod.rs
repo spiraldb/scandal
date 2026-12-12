@@ -149,7 +149,7 @@ impl UnopenedFile {
         let plan = file.expand(request, io).await?;
         // The caller asked for finest zones, which the file it cannot see answers: unless its
         // plan already does, the plan answers them from the file.
-        if request.hints.finest_zones.is_empty() || matches!(plan.as_ref(), Plan::Lazy(_)) {
+        if request.needs.finest_zones.is_empty() || matches!(plan.as_ref(), Plan::Lazy(_)) {
             return Ok(plan);
         }
         Ok(FilePlan {

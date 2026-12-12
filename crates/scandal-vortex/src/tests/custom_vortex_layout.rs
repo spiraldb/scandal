@@ -73,6 +73,10 @@ use vortex_layout::{LayoutId, LayoutRef};
 use vortex_session::VortexSession;
 
 // Strictly public `scandal` imports (compiled as an external integration test crate):
+use crate::{
+    FlatLowerer, VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
+    VortexSharedState,
+};
 use scandal::compile::{Blueprint, ZoneStats};
 use scandal::format::ScanRequest;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
@@ -85,10 +89,6 @@ use scandal::plan::{
 use scandal::scan::{OrderMode, Scan};
 use scandal::split::SplitProgress;
 use scandal_tokio::{ScanArrayStream, SharedIoPump};
-use scandal_vortex::{
-    FlatLowerer, VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
-    VortexSharedState,
-};
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;

@@ -49,18 +49,17 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use scandal::budget::SegmentBudget;
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::{FileFormat, ScanRequest, ScanTuning};
 use scandal::host::LocalFileDriver;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan, and_collect, col, gt_eq, lit, lt, lt_eq};
 use scandal::scan::{OrderMode, Scan};
 use scandal_bench::compat::PartitionStream;
+use scandal_bench::open::open_planned;
 use scandal_datafusion::{
     ScandalExec, ScandalFormat, ScandalTableConfig, ScandalTableProvider, default_scandal_session,
 };
-use scandal_parquet::ParquetPlanBuilder;
 use scandal_tokio::SharedIoPump;
-use scandal_vortex::VortexPlanBuilder;
 use tpchgen::generators::{
     CustomerGenerator, LineItemGenerator, NationGenerator, OrderGenerator, PartGenerator,
     PartSuppGenerator, RegionGenerator, SupplierGenerator,
@@ -964,7 +963,7 @@ async fn run_direct_segment_budget_suite(
                         coalesce: Some(CoalesceConfig::nvme()),
                     });
                     driver.register_file(oid, abs)?;
-                    obj_ids.push((oid, flen));
+                    obj_ids.push(oid);
                 }
 
                 let pump = SharedIoPump::new(Arc::clone(&scheduler), driver);
@@ -1001,39 +1000,29 @@ async fn run_direct_segment_budget_suite(
                     )
                 };
                 let blueprint = Arc::new(Blueprint::compile(&li_dtype, pred_opt, proj_cols)?);
-                let open_cols = blueprint.masks.total_cols.clone();
-                let filter_mask = {
-                    let mut all = Vec::new();
-                    for m in &blueprint.masks.filter_cols {
-                        if let Some(ids) = m.indices() {
-                            all.extend_from_slice(ids);
-                        }
-                    }
-                    ColMask::from_indices(all)
+                let format: Arc<dyn FileFormat> = if is_pq {
+                    Arc::new(scandal_parquet::ParquetFormat::new(vx_session.clone()))
+                } else {
+                    Arc::new(scandal_vortex::VortexFormat::new(vx_session.clone()))
                 };
+                let request = ScanRequest::new(Arc::clone(&blueprint)).with_tuning(ScanTuning {
+                    target_morsel_rows: Some(65_536),
+                    ..ScanTuning::default()
+                });
 
                 let mut child_plans: Vec<Arc<Plan>> = Vec::with_capacity(obj_ids.len());
-                for &(oid, flen) in &obj_ids {
+                for &oid in &obj_ids {
+                    let spec = scheduler
+                        .object_spec(oid)
+                        .ok_or("lineitem file is not registered")?;
                     let scope = scheduler.scope();
                     let mut sess_io = scheduler.session(&scope);
                     let mut io_cx = IoCx::new(&scheduler, &mut sess_io, Some(&scope));
-                    let p = if is_pq {
-                        let builder = ParquetPlanBuilder::new(vx_session.clone(), oid)
-                            .with_dict_pushdown_cols(filter_mask.clone())
-                            .with_target_morsel_rows(Some(65_536));
-                        drive_with_io_pump(
-                            builder.open_pruned(flen, &open_cols, &blueprint.conjuncts, &mut io_cx),
-                            &pump,
-                        )
-                        .await?
-                    } else {
-                        let builder = VortexPlanBuilder::new(vx_session.clone(), oid)
-                            .with_target_morsel_rows(Some(65_536));
-                        let (_footer, vx_plan) =
-                            drive_with_io_pump(builder.open_sans_io(Some(flen), &mut io_cx), &pump)
-                                .await?;
-                        vx_plan
-                    };
+                    let (_node, p) = drive_with_io_pump(
+                        open_planned(format.as_ref(), &spec, |_| Ok(request.clone()), &mut io_cx),
+                        &pump,
+                    )
+                    .await?;
                     if p.row_count() > 0 {
                         child_plans.push(p);
                     }
@@ -1045,19 +1034,6 @@ async fn run_direct_segment_budget_suite(
                     dtype: li_dtype.clone(),
                     children: child_plans,
                 });
-
-                let announce_scope = {
-                    let scope = scheduler.scope();
-                    let mut announce_sess = scheduler.session(&scope);
-                    let _ = VortexPlanBuilder::announce_plan_reads(
-                        &root_plan,
-                        &open_cols,
-                        &scheduler,
-                        &mut announce_sess,
-                        &scope,
-                    );
-                    scope
-                };
 
                 let scan = Arc::new(
                     Scan::open_with_scheduler(
@@ -1099,7 +1075,6 @@ async fn run_direct_segment_budget_suite(
                 let wall_sec = t0.elapsed().as_secs_f64();
                 let wall_ms = wall_sec * 1_000.0;
                 drop(scan);
-                drop(announce_scope);
                 drop(pump);
                 let leaked_inf = scheduler.in_flight_bytes();
                 drop(scheduler);

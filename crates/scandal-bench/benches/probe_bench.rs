@@ -41,23 +41,23 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::budget::S3FifoCache;
 use scandal::compile::Blueprint;
+use scandal::format::{OrderedScanHint, ScanNeeds, ScanTuning};
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{
     CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadBatchStep,
 };
-use scandal::kernel::{SortOrder, ZoneKeySpan};
-use scandal::plan::{ColMask, FieldId, IoCx, Plan};
+use scandal::kernel::{SortDirection, SortOrder, ZoneKeySpan};
+use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan};
 use scandal::probe::{
     MatchMode, PointProbeProgress, Probe, ProbeBatch, ProbeWave, RowAddress, SortedProbe,
     SortedProbeOrderMode, SortedProbeProgress,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 use scandal_bench::ThrottledObjectStore;
-use scandal_parquet::{
-    ParquetMetadataLoader, ParquetPlanBuilder, ParquetSession, ParquetStatsExtractor,
-};
+use scandal_bench::open::{full_request, open_full, open_planned};
+use scandal_parquet::{ParquetFile, ParquetFormat, ParquetSession, ParquetStatsExtractor};
 use scandal_tokio::ObjectStoreDriver;
-use scandal_vortex::{VortexPlanBuilder, VortexSemiJoinZones};
+use scandal_vortex::{VortexFileNode, VortexFormat, VortexSemiJoinZones};
 use vortex::VortexSessionDefault;
 use vortex_array::VortexSessionExecute;
 use vortex_array::stream::ArrayStreamAdapter;
@@ -319,7 +319,7 @@ where
 }
 
 use scandal::format::ScanRequest;
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_err};
 
 async fn drive_single_probe_wave(
     probe: &mut Probe,
@@ -424,20 +424,28 @@ async fn open_vortex_probe_plan(
     scheduler: &Arc<IoScheduler>,
     driver: &dyn HostIoDriver,
     obj_id: ObjectId,
-    file_size: u64,
-    is_cloud: bool,
 ) -> VortexResult<Arc<Plan>> {
     let scope = scheduler.scope();
     let mut io_sess = scheduler.session(&scope);
-    let builder = VortexPlanBuilder::new(session.clone(), obj_id)
-        .with_target_morsel_rows(Some(BLOCK_ROWS))
-        .with_initial_read_size(if is_cloud { 256 * 1024 } else { 65_536 });
+    let spec = registered_spec(scheduler, obj_id)?;
+    let format = VortexFormat::new(session.clone());
     let fut = async {
         let mut io_cx = IoCx::new(scheduler, &mut io_sess, Some(&scope));
-        let (_footer, plan) = builder.open_sans_io(Some(file_size), &mut io_cx).await?;
+        let tuning = ScanTuning {
+            target_morsel_rows: Some(BLOCK_ROWS),
+            ..ScanTuning::default()
+        };
+        let (_, plan) = open_full(&format, &spec, tuning, &mut io_cx).await?;
         Ok(plan)
     };
     drive_io_future(fut, scheduler, driver).await
+}
+
+/// The spec `obj_id` was registered with on `scheduler`.
+fn registered_spec(scheduler: &IoScheduler, obj_id: ObjectId) -> VortexResult<ObjectSpec> {
+    scheduler
+        .object_spec(obj_id)
+        .ok_or_else(|| vortex_err!("object {obj_id:?} is not registered"))
 }
 
 async fn open_parquet_probe_plan(
@@ -445,26 +453,28 @@ async fn open_parquet_probe_plan(
     scheduler: &Arc<IoScheduler>,
     driver: &dyn HostIoDriver,
     obj_id: ObjectId,
-    file_size: u64,
     proj_mask: &ColMask,
-    is_cloud: bool,
 ) -> VortexResult<Arc<Plan>> {
     let scope = scheduler.scope();
     let mut io_sess = scheduler.session(&scope);
-    let loader = ParquetMetadataLoader::new(obj_id, file_size).with_tail_prefetch(if is_cloud {
-        512 * 1024
-    } else {
-        128 * 1024
-    });
+    let spec = registered_spec(scheduler, obj_id)?;
+    let format = ParquetFormat::new(session.clone());
     let fut = async {
         let mut io_cx = IoCx::new(scheduler, &mut io_sess, Some(&scope));
-        let (meta, schema_map, surviving_rgs) = loader
-            .load_pruned_with_options(proj_mask, &[], true, session, &mut io_cx)
-            .await?;
-        ParquetPlanBuilder::new(session.clone(), obj_id)
-            .with_file_len(file_size)
-            .with_surviving_row_groups(surviving_rgs)
-            .build_with_schema_map(meta, schema_map)
+        let (_, plan) = open_planned(
+            &format,
+            &spec,
+            |dtype| {
+                Ok(ScanRequest::new(Arc::new(Blueprint::compile(
+                    dtype,
+                    None,
+                    proj_mask.clone(),
+                )?)))
+            },
+            &mut io_cx,
+        )
+        .await?;
+        Ok(plan)
     };
     drive_io_future(fut, scheduler, driver).await
 }
@@ -567,26 +577,10 @@ async fn bench_random_probe_mode(
 
         // Pre-open file metadata once (steady-state table handle), then time the 10 streaming waves!
         let plan = if is_vortex {
-            open_vortex_probe_plan(
-                session,
-                &scheduler,
-                driver.as_ref(),
-                obj_id,
-                file_size,
-                is_cloud,
-            )
-            .await?
+            open_vortex_probe_plan(session, &scheduler, driver.as_ref(), obj_id).await?
         } else {
-            open_parquet_probe_plan(
-                session,
-                &scheduler,
-                driver.as_ref(),
-                obj_id,
-                file_size,
-                &proj_mask,
-                is_cloud,
-            )
-            .await?
+            open_parquet_probe_plan(session, &scheduler, driver.as_ref(), obj_id, &proj_mask)
+                .await?
         };
         if let Some(t) = s3_store {
             t.reset_metrics();
@@ -719,48 +713,42 @@ async fn bench_full_scan_single_pass(
 
     let t0 = Instant::now();
     let keep_scope = scheduler.scope();
-    let mut keep_ann_sess = scheduler.session(&keep_scope);
     let plan = if is_vortex {
         let mut io_sess = scheduler.session(&keep_scope);
-        let builder = VortexPlanBuilder::new(session.clone(), obj_id)
-            .with_target_morsel_rows(if is_cloud { None } else { Some(16_384) })
-            .with_initial_read_size(if is_cloud { 1 << 20 } else { 65_536 });
+        let spec = registered_spec(&scheduler, obj_id)?;
+        let format = VortexFormat::new(session.clone());
         let fut = async {
             let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&keep_scope));
-            builder.open_sans_io(Some(file_size), &mut io_cx).await
+            let tuning = ScanTuning {
+                target_morsel_rows: if is_cloud { None } else { Some(16_384) },
+                ..ScanTuning::default()
+            };
+            let (_, plan) = open_full(&format, &spec, tuning, &mut io_cx).await?;
+            Ok(plan)
         };
-        let (_f, p) = drive_io_future(fut, &scheduler, driver.as_ref()).await?;
-        if is_cloud {
-            let _ = VortexPlanBuilder::announce_plan_reads(
-                &p,
-                &proj_mask,
-                &scheduler,
-                &mut keep_ann_sess,
-                &keep_scope,
-            );
-        }
-        p
+        drive_io_future(fut, &scheduler, driver.as_ref()).await?
     } else {
         let mut io_sess = scheduler.session(&keep_scope);
-        let builder = ParquetPlanBuilder::new(session.clone(), obj_id)
-            .with_tail_prefetch(if is_cloud { 512 * 1024 } else { 128 * 1024 });
+        let spec = registered_spec(&scheduler, obj_id)?;
+        let format = ParquetFormat::new(session.clone());
         let fut = async {
             let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&keep_scope));
-            builder
-                .open_pruned(file_size, &proj_mask, &[], &mut io_cx)
-                .await
+            let (_, plan) = open_planned(
+                &format,
+                &spec,
+                |dtype| {
+                    Ok(ScanRequest::new(Arc::new(Blueprint::compile(
+                        dtype,
+                        None,
+                        proj_mask.clone(),
+                    )?)))
+                },
+                &mut io_cx,
+            )
+            .await?;
+            Ok(plan)
         };
-        let p = drive_io_future(fut, &scheduler, driver.as_ref()).await?;
-        if is_cloud {
-            let _ = VortexPlanBuilder::announce_plan_reads(
-                &p,
-                &proj_mask,
-                &scheduler,
-                &mut keep_ann_sess,
-                &keep_scope,
-            );
-        }
-        p
+        drive_io_future(fut, &scheduler, driver.as_ref()).await?
     };
 
     let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask)?);
@@ -1191,13 +1179,17 @@ async fn bench_sorted_probe_mode(
         let (plan, spans): (Arc<Plan>, ZoneSpanList) = if is_vortex {
             let scope = scheduler.scope();
             let mut io_sess = scheduler.session(&scope);
-            let builder = VortexPlanBuilder::new(session.clone(), obj_id)
-                .with_target_morsel_rows(Some(BLOCK_ROWS))
-                .with_initial_read_size(if is_cloud { 256 * 1024 } else { 65_536 });
+            let spec = registered_spec(&scheduler, obj_id)?;
             let (footer, plan) = drive_io_future(
                 async {
                     let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
-                    builder.open_sans_io(Some(file_size), &mut io_cx).await
+                    let node = VortexFileNode::open(&spec, session.clone(), &mut io_cx).await?;
+                    let request = full_request(node.dtype())?.with_tuning(ScanTuning {
+                        target_morsel_rows: Some(BLOCK_ROWS),
+                        ..ScanTuning::default()
+                    });
+                    let plan = node.expand(&request, &mut io_cx).await?;
+                    Ok((node.footer().clone(), plan))
                 },
                 &scheduler,
                 driver.as_ref(),
@@ -1234,35 +1226,31 @@ async fn bench_sorted_probe_mode(
         } else {
             let scope = scheduler.scope();
             let mut io_sess = scheduler.session(&scope);
-            let loader = ParquetMetadataLoader::new(obj_id, file_size)
-                .with_tail_prefetch(if is_cloud { 512 * 1024 } else { 128 * 1024 });
+            let spec = registered_spec(&scheduler, obj_id)?;
             drive_io_future(
                 async {
                     let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
-                    let (meta, schema_map, surviving_rgs) = loader
-                        .load_pruned_with_extra_cols(
-                            &proj_mask,
-                            &[],
-                            &[FieldId(0)],
-                            true,
-                            session,
-                            &mut io_cx,
-                        )
-                        .await?;
+                    let file = ParquetFile::open(&spec, session.clone(), &mut io_cx).await?;
                     let spans =
                         ParquetStatsExtractor::extract_semi_join_spans_for_row_groups::<i64>(
-                            &meta,
-                            &schema_map,
+                            file.metadata(),
+                            file.schema_map(),
                             FieldId(0),
-                            Some(&surviving_rgs),
+                            None,
                             order,
                             session,
                         )?;
-                    let plan = ParquetPlanBuilder::new(session.clone(), obj_id)
-                        .with_file_len(file_size)
-                        .with_surviving_row_groups(surviving_rgs)
-                        .with_sorted_key_col(FieldId(0))
-                        .build_with_schema_map(meta, schema_map)?;
+                    let blueprint = Blueprint::compile(file.dtype(), None, proj_mask.clone())?;
+                    let request = ScanRequest::new(Arc::new(blueprint)).with_needs(ScanNeeds {
+                        ordered: Some(OrderedScanHint {
+                            column: FieldId(0),
+                            descending: order.direction == SortDirection::Descending,
+                            verify_within_zones: false,
+                            fine_zones: true,
+                        }),
+                        ..ScanNeeds::default()
+                    });
+                    let plan = file.expand(&request, &mut io_cx).await?;
                     Ok((plan, spans))
                 },
                 &scheduler,

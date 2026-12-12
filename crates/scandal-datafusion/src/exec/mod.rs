@@ -26,7 +26,9 @@ use futures::TryStreamExt;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use scandal::compile::Blueprint;
-use scandal::format::{OrderedScanHint, PrunedZones, ScanHints, ScanRequest, ZoneOrderHint};
+use scandal::format::{
+    OrderedScanHint, PrunedZones, ScanNeeds, ScanRequest, ScanTuning, ZoneOrderHint,
+};
 use scandal::io::{IoIntent, IoLimits, IoScheduler};
 use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan, ScanQuery};
 use scandal::scan::{OrderMode, Scan};
@@ -92,7 +94,7 @@ pub(crate) struct OpenedPlan {
     pub(crate) root: Arc<Plan>,
     /// The plans of the table's parts that kept rows, in row order.
     pub(crate) parts: Vec<Arc<Plan>>,
-    /// The request the parts were planned for, which the scan runs: its blueprint, hints and
+    /// The request the parts were planned for, which the scan runs: its blueprint, needs, tuning and
     /// pruned-zone counter.
     pub(crate) request: Arc<ScanRequest>,
     /// The columns the plan opened.
@@ -1011,14 +1013,9 @@ impl ScandalExec {
                 has_open_dyn_preds,
             )
             .with_scan_query(Arc::clone(&scan_query))
-            .with_hints(ScanHints {
-                expected_workers: self.output_partitions,
-                target_morsel_rows: self.config.target_morsel_rows,
-                coarse_morsels: is_cloud_coalesced,
-                zone_aggregation: one_zone_per_morsel,
+            .with_needs(ScanNeeds {
                 dynamic_zone_cols: zone_cols.clone(),
                 finest_zones: Vec::new(),
-                dict_cols: extra_dict_cols.to_vec(),
                 ordered: self.ordered_sort_spec.as_ref().map(|spec| OrderedScanHint {
                     column: spec.lead_col,
                     descending: spec.descending(),
@@ -1031,7 +1028,14 @@ impl ScandalExec {
                     nulls_first: options.nulls_first,
                 }),
                 row_address: with_row_addr,
+            })
+            .with_tuning(ScanTuning {
+                expected_workers: self.output_partitions,
+                target_morsel_rows: self.config.target_morsel_rows,
+                coarse_morsels: is_cloud_coalesced,
                 random_access: false,
+                zone_aggregation: one_zone_per_morsel,
+                dict_cols: extra_dict_cols.to_vec(),
             });
         if has_runtime_bloom {
             file_request = file_request.with_index_probes(index_probes);
@@ -1143,7 +1147,7 @@ impl ScandalExec {
         }
 
         // The scan runs the request the parts were planned for, recompiled when the plan's
-        // type turned out to differ, so a node it expands late sees the same hints and counts
+        // type turned out to differ, so a node it expands late sees the same needs and tuning and counts
         // its pruned zones in the same place.
         let request = if Arc::ptr_eq(&blueprint, &file_request.blueprint) {
             file_request

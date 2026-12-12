@@ -25,7 +25,7 @@ use parquet::arrow::ProjectionMask;
 #[allow(deprecated)]
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::{ScanRequest, ScanTuning};
 use scandal::host::HostIoDriver;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
@@ -35,9 +35,10 @@ use scandal::{
     ByteRead, ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, OrderMode, Progress,
     ReadResult, Scan,
 };
+use scandal_bench::open::{open_full, open_planned};
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
 use scandal_tokio::ObjectStoreDriver;
-use scandal_vortex::VortexPlanBuilder;
+use scandal_vortex::VortexFormat;
 use vortex::VortexSessionDefault;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::stream::ArrayStreamAdapter;
@@ -669,11 +670,11 @@ async fn measure_scandal_vortex_median(
                 Some(file_size),
             )
         };
-        let obj_id = scheduler.register(spec);
-        let builder = if is_cloud {
-            VortexPlanBuilder::new(session.clone(), obj_id).with_target_morsel_rows(None)
-        } else {
-            VortexPlanBuilder::new(session.clone(), obj_id)
+        scheduler.register(spec.clone());
+        let format = VortexFormat::new(session.clone());
+        let tuning = ScanTuning {
+            coarse_morsels: is_cloud,
+            ..ScanTuning::default()
         };
 
         #[cfg(unix)]
@@ -687,12 +688,11 @@ async fn measure_scandal_vortex_median(
         let (dtype, plan) = {
             let scope = scheduler.scope();
             let mut io_sess = scheduler.session(&scope);
-            let known_sz = local_fs_path.map(|_| file_size);
             let mut open_fut = Box::pin(async {
                 let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
-                builder.open_sans_io(known_sz, &mut io_cx).await
+                open_full(&format, &spec, tuning, &mut io_cx).await
             });
-            let (footer, plan) = loop {
+            let (node, plan) = loop {
                 let drv_waiter = scheduler.driver_waiter();
                 let poll_res = poll_fn(|cx| match open_fut.as_mut().poll(cx) {
                     Poll::Ready(r) => Poll::Ready(Some(r)),
@@ -726,30 +726,10 @@ async fn measure_scandal_vortex_median(
                     .await;
                 }
             };
-            (footer.layout().dtype().clone(), plan)
+            (node.dtype().clone(), plan)
         };
 
         let proj_mask = ColMask::from_indices(cols.iter().map(|&c| FieldId(c)).collect());
-        let stage_scope = scheduler.scope();
-        let mut stage_sess = scheduler.session(&stage_scope);
-        if is_cloud {
-            let _ = VortexPlanBuilder::announce_plan_reads(
-                &plan,
-                &proj_mask,
-                &scheduler,
-                &mut stage_sess,
-                &stage_scope,
-            )?;
-        } else {
-            let _ = VortexPlanBuilder::prefetch_plan_reads(
-                &plan,
-                &proj_mask,
-                &scheduler,
-                &mut stage_sess,
-                &stage_scope,
-            )?;
-        }
-
         let effective_workers = if clamp_to_morsels {
             num_workers.min(plan_parallelism(&plan)).max(1)
         } else {
@@ -789,7 +769,6 @@ async fn measure_scandal_vortex_median(
             )
             .await?
         };
-        drop(stage_scope);
 
         // Include full open + footer + scan + Arrow RecordBatch materialization in `wall_ms`!
         let total_elapsed = t0.elapsed();
@@ -1586,18 +1565,14 @@ async fn bench_scandal_vortex_filtered_or_agg(
                 Some(file_size),
             )
         };
-        let obj_id = scheduler.register(spec);
-        let mut builder = if is_cloud {
-            VortexPlanBuilder::new(session.clone(), obj_id).with_target_morsel_rows(None)
-        } else if matches!(qkind, FilteredQueryKind::ClickbenchLike) {
-            VortexPlanBuilder::new(session.clone(), obj_id).with_target_morsel_rows(Some(65_536))
-        } else {
-            VortexPlanBuilder::new(session.clone(), obj_id)
+        scheduler.register(spec.clone());
+        let format = VortexFormat::new(session.clone());
+        let tuning = ScanTuning {
+            coarse_morsels: is_cloud,
+            target_morsel_rows: (!is_cloud && matches!(qkind, FilteredQueryKind::ClickbenchLike))
+                .then_some(65_536),
+            ..ScanTuning::default()
         };
-        if is_agg {
-            // Aggregate-only scan needs ONLY the 64 KiB footer (`0` data bytes!).
-            builder = builder.with_initial_read_size(65_536);
-        }
 
         let proj_mask = ColMask::from_indices(proj_cols.iter().map(|&c| FieldId(c)).collect());
         let blueprint = match qkind {
@@ -1657,14 +1632,17 @@ async fn bench_scandal_vortex_filtered_or_agg(
         let (dtype, plan) = {
             let scope = scheduler.scope();
             let mut io_sess = scheduler.session(&scope);
-            let known_sz = local_fs_path.map(|_| file_size);
             let mut open_fut = Box::pin(async {
                 let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
-                builder
-                    .open_pruned_sans_io(known_sz, &blueprint.conjuncts, &mut io_cx)
-                    .await
+                open_planned(
+                    &format,
+                    &spec,
+                    |_| Ok(ScanRequest::new(Arc::clone(&blueprint)).with_tuning(tuning)),
+                    &mut io_cx,
+                )
+                .await
             });
-            let (footer, plan) = loop {
+            let (node, plan) = loop {
                 let drv_waiter = scheduler.driver_waiter();
                 let poll_res = poll_fn(|cx| match open_fut.as_mut().poll(cx) {
                     Poll::Ready(r) => Poll::Ready(Some(r)),
@@ -1698,7 +1676,7 @@ async fn bench_scandal_vortex_filtered_or_agg(
                     .await;
                 }
             };
-            (footer.layout().dtype().clone(), plan)
+            (node.dtype().clone(), plan)
         };
 
         if is_agg {
@@ -1749,37 +1727,8 @@ async fn bench_scandal_vortex_filtered_or_agg(
             continue;
         }
 
-        let stage_scope = scheduler.scope();
-        let mut stage_sess = scheduler.session(&stage_scope);
         let max_workers = if is_cloud { 8 } else { 16 };
         let effective_workers = max_workers.min(plan_parallelism(&plan)).max(1);
-        if is_cloud {
-            if matches!(qkind, FilteredQueryKind::ClickbenchLike) {
-                let _ = VortexPlanBuilder::prefetch_plan_reads(
-                    &plan,
-                    &blueprint.masks.total_cols,
-                    &scheduler,
-                    &mut stage_sess,
-                    &stage_scope,
-                )?;
-            } else {
-                let _ = VortexPlanBuilder::announce_plan_reads(
-                    &plan,
-                    &blueprint.masks.total_cols,
-                    &scheduler,
-                    &mut stage_sess,
-                    &stage_scope,
-                )?;
-            }
-        } else {
-            let _ = VortexPlanBuilder::prefetch_plan_reads(
-                &plan,
-                &blueprint.masks.total_cols,
-                &scheduler,
-                &mut stage_sess,
-                &stage_scope,
-            )?;
-        }
 
         let arrow_target_field = build_arrow_target_field(session, &dtype, proj_cols)?;
         let scan = Arc::new(Scan::open_with_scheduler(
@@ -1812,7 +1761,6 @@ async fn bench_scandal_vortex_filtered_or_agg(
             )
             .await?
         };
-        drop(stage_scope);
 
         let got_rows = usize::try_from(run_metrics.rows).unwrap_or(0);
         if got_rows != expected_rows {

@@ -46,6 +46,3 @@ tempfile.workspace = true
 [lints]
 workspace = true
 
-[[test]]
-name = "parquet_semi_join_e2e"
-required-features = ["probe"]

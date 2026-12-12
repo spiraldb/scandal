@@ -15,9 +15,7 @@ use futures::future::BoxFuture;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
-use scandal::format::{
-    FileFormat, FileOpenOptions, ScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain,
-};
+use scandal::format::{FileFormat, ScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::{ObjectId, ObjectSpec};
 use scandal::plan::{AggRequest, ColMask, FieldId, IoCx, LazyNode, Plan};
 use vortex_array::dtype::DType;
@@ -32,13 +30,28 @@ use crate::{ParquetBloomIndex, ParquetSchemaMap};
 #[derive(Clone, Debug)]
 pub struct ParquetFormat {
     session: VortexSession,
+    eager_page_indexes: bool,
 }
 
 impl ParquetFormat {
-    /// Parquet read with `session`'s Vortex types and functions.
+    /// Parquet read with `session`'s Vortex types and functions, opening each file's footer
+    /// alone: each scan reads the page indexes its plan needs.
     #[must_use]
     pub const fn new(session: VortexSession) -> Self {
-        Self { session }
+        Self {
+            session,
+            eager_page_indexes: false,
+        }
+    }
+
+    /// Whether to read every page index when a file opens ([`ParquetFile::open_with_page_indexes`]),
+    /// so the opened file answers zone questions per page and its scans plan without reading
+    /// metadata. A host that keeps opened files across queries wants this; one that opens a file
+    /// per scan does not.
+    #[must_use]
+    pub const fn with_eager_page_indexes(mut self, eager: bool) -> Self {
+        self.eager_page_indexes = eager;
+        self
     }
 }
 
@@ -57,24 +70,12 @@ impl FileFormat for ParquetFormat {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         async move {
-            let file = ParquetFile::open(object, self.session.clone(), io).await?;
-            Ok(Arc::new(file) as Arc<dyn LazyNode>)
-        }
-        .boxed()
-    }
-
-    fn open_with<'a>(
-        &'a self,
-        object: &'a ObjectSpec,
-        options: FileOpenOptions,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
-        if !options.all_finest_zones {
-            return self.open(object, io);
-        }
-        async move {
-            let file =
-                ParquetFile::open_with_page_indexes(object, self.session.clone(), io).await?;
+            let session = self.session.clone();
+            let file = if self.eager_page_indexes {
+                ParquetFile::open_with_page_indexes(object, session, io).await?
+            } else {
+                ParquetFile::open(object, session, io).await?
+            };
             Ok(Arc::new(file) as Arc<dyn LazyNode>)
         }
         .boxed()

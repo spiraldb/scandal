@@ -7,7 +7,7 @@ use arrow_schema::SchemaRef;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use futures::future::try_join_all;
 use rustc_hash::FxHashMap;
-use scandal::format::{Directory, FileFormat, FileOpenOptions};
+use scandal::format::{Directory, FileFormat};
 use scandal::io::{IoScheduler, ObjectId};
 use scandal::plan::IoCx;
 use scandal::plan::LazyNode;
@@ -77,13 +77,12 @@ impl RegistrationIo {
         &self,
         format: &dyn FileFormat,
         object: ObjectId,
-        options: FileOpenOptions,
     ) -> DFResult<Arc<dyn LazyNode>> {
         let scope = self.scheduler.scope();
         let mut session = self.scheduler.session(&scope);
         let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));
         let spec = registered_spec(&self.scheduler, object)?;
-        drive_with_pump(format.open_with(&spec, options, &mut io), &self.pump)
+        drive_with_pump(format.open(&spec, &mut io), &self.pump)
             .await
             .map_err(vortex_to_df_err)
     }
@@ -107,16 +106,11 @@ impl ScandalTableProvider {
                 io.objects.len()
             )));
         }
-        let options = if config.cache_metadata {
-            FileOpenOptions::all_finest_zones()
-        } else {
-            FileOpenOptions::default()
-        };
         let opened = try_join_all(
             files
                 .iter()
                 .zip(&io.objects)
-                .map(|(file, &object)| io.open(file.format.as_ref(), object, options.clone())),
+                .map(|(file, &object)| io.open(file.format.as_ref(), object)),
         )
         .await?;
 

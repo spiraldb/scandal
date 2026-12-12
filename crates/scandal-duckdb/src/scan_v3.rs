@@ -493,7 +493,7 @@ mod tests {
 
     use scandal::compile::Blueprint;
     use scandal::format::ScanRequest;
-    use scandal::format::ScanHints;
+    use scandal::format::ScanTuning;
     use scandal::io::ByteRead;
     use scandal::io::IoLimits;
     use scandal::io::IoScheduler;
@@ -603,9 +603,9 @@ mod tests {
     ) -> ScanRequest {
         let blueprint =
             Blueprint::compile_emit_with_session(filter, Emit::Project(projection), &SESSION);
-        ScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
+        ScanRequest::new(Arc::new(blueprint)).with_tuning(ScanTuning {
             expected_workers: workers,
-            ..ScanHints::default()
+            ..ScanTuning::default()
         })
     }
 

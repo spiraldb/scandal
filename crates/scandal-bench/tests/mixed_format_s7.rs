@@ -1,7 +1,7 @@
 //! `S7` Mixed-Format Single-Query Proof ($M + N$):
 //! Executes ONE `scandal::Scan` over a `Plan::Concat` combining:
-//!   1. A real Vortex file (`VortexPlanBuilder::open_sans_io`)
-//!   2. A real Parquet file (`ParquetPlanBuilder`)
+//!   1. A real Vortex file (`VortexFormat`)
+//!   2. A real Parquet file (`ParquetFormat`)
 //!   3. An Iceberg `Plan::Deleted` child (`PuffinDvSource`)
 //!   4. An ORC `OrcGroup` child
 //!
@@ -22,16 +22,17 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use scandal::compile::Blueprint;
 use scandal::compile::ZoneStats;
-use scandal::format::ScanRequest;
+use scandal::format::{ScanRequest, ScanTuning};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
-use scandal::plan::{ColMask, Plan};
+use scandal::plan::Plan;
 use scandal::{OrderMode, Progress, Scan};
+use scandal_bench::open::open_full;
 use scandal_iceberg::PosDeleteSource;
 use scandal_orc::OrcRowIndexZoneSource;
-use scandal_parquet::ParquetPlanBuilder;
-use scandal_vortex::VortexPlanBuilder;
+use scandal_parquet::ParquetFormat;
+use scandal_vortex::VortexFormat;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::buffer::BufferHandle;
@@ -179,13 +180,12 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
     let io_scope = scheduler.scope();
     let mut io_session = scheduler.session(&io_scope);
 
-    // Lower Vortex child via open_sans_io
+    // Lower Vortex child through VortexFormat
     let (_, vx_plan) = {
         let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_session, Some(&io_scope));
-        let builder = VortexPlanBuilder::new(session.clone(), vx_id);
-        let mut fut = Box::pin(
-            builder.open_sans_io(Some(u64::try_from(vx_bytes.len()).unwrap_or(0)), &mut io_cx),
-        );
+        let format = VortexFormat::new(session.clone());
+        let spec = scheduler.object_spec(vx_id).expect("registered");
+        let mut fut = Box::pin(open_full(&format, &spec, ScanTuning::default(), &mut io_cx));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         loop {
@@ -199,19 +199,14 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
     // Lower Parquet child
     let pq_plan = {
         let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_session, Some(&io_scope));
-        let builder = ParquetPlanBuilder::new(session.clone(), pq_id);
-        let all_cols = ColMask::all();
-        let mut fut = Box::pin(builder.open_pruned(
-            u64::try_from(pq_bytes.len()).unwrap_or(0),
-            &all_cols,
-            &[],
-            &mut io_cx,
-        ));
+        let format = ParquetFormat::new(session.clone());
+        let spec = scheduler.object_spec(pq_id).expect("registered");
+        let mut fut = Box::pin(open_full(&format, &spec, ScanTuning::default(), &mut io_cx));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         loop {
             match fut.as_mut().poll(&mut cx) {
-                std::task::Poll::Ready(res) => break res.expect("open pq"),
+                std::task::Poll::Ready(res) => break res.expect("open pq").1,
                 std::task::Poll::Pending => drive_scheduler(&scheduler, &objects),
             }
         }
@@ -220,11 +215,9 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
     // Lower Iceberg Plan::Deleted child
     let (_, ice_inner) = {
         let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_session, Some(&io_scope));
-        let builder = VortexPlanBuilder::new(session.clone(), ice_id);
-        let mut fut = Box::pin(builder.open_sans_io(
-            Some(u64::try_from(ice_bytes.len()).unwrap_or(0)),
-            &mut io_cx,
-        ));
+        let format = VortexFormat::new(session.clone());
+        let spec = scheduler.object_spec(ice_id).expect("registered");
+        let mut fut = Box::pin(open_full(&format, &spec, ScanTuning::default(), &mut io_cx));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         loop {
@@ -408,10 +401,9 @@ fn s3_nullable_vortex_struct_validity_propagation() {
 
     let (_, vx_plan) = {
         let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_session, Some(&io_scope));
-        let builder = VortexPlanBuilder::new(session.clone(), vx_id);
-        let mut fut = Box::pin(
-            builder.open_sans_io(Some(u64::try_from(vx_bytes.len()).unwrap_or(0)), &mut io_cx),
-        );
+        let format = VortexFormat::new(session.clone());
+        let spec = scheduler.object_spec(vx_id).expect("registered");
+        let mut fut = Box::pin(open_full(&format, &spec, ScanTuning::default(), &mut io_cx));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         loop {

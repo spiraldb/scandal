@@ -10,8 +10,9 @@ use super::IndexProbeCounters;
 use crate::compile::{Blueprint, CompiledConjunct};
 use crate::plan::{ColMask, DeleteSource, FieldId, LazyNode, ScanQuery};
 
-/// One query's request to expand a plan node (a file, a directory, a table): the compiled query
-/// plus the engine's [`ScanHints`], what to delete and what to count.
+/// One query's request to expand a plan node (a file, a directory, a table): the compiled query,
+/// what the engine needs of the plan ([`ScanNeeds`]) and how it would like it laid out
+/// ([`ScanTuning`]), what to delete and what to count.
 ///
 /// The scan hands each [`crate::plan::LazyNode`] it expands the query's request with
 /// [`Self::scan_query`] narrowed to that node; a node that expands its own children (a table
@@ -19,8 +20,9 @@ use crate::plan::{ColMask, DeleteSource, FieldId, LazyNode, ScanQuery};
 ///
 /// The [`Blueprint`] carries the projection, the filter the scan evaluates (including dynamic
 /// conjuncts that tighten while it runs), and the emitted shape. A format prunes at open time with
-/// [`Self::open_conjuncts`]. A format must return the same rows for a
-/// request whatever its hints say; hints only change how the plan is laid out.
+/// [`Self::open_conjuncts`]. A format must honour [`Self::needs`], some of which change what the
+/// plan holds ([`ScanNeeds::row_address`]); [`Self::tuning`] only changes how the plan is laid
+/// out, never which rows it returns.
 #[derive(Clone, Debug)]
 pub struct ScanRequest {
     /// The compiled projection, filter and emit.
@@ -40,8 +42,10 @@ pub struct ScanRequest {
     /// `IN`-lists): the format keeps per-zone evidence addressable, attaches its own membership
     /// indexes (Parquet bloom filters, say) to it, and counts their probes here.
     pub index_probes: Option<Arc<IndexProbeCounters>>,
-    /// How the engine will consume the plan.
-    pub hints: ScanHints,
+    /// What the engine needs of the plan: a format honours each or fails the plan.
+    pub needs: ScanNeeds,
+    /// How the engine would like the plan laid out: a format may ignore any of it.
+    pub tuning: ScanTuning,
     /// Rows deleted from the file by something outside it (an Iceberg deletion vector, say), as
     /// node row ordinals: row `n` is the `n`th row of [`LazyNode::row_count`].
     ///
@@ -57,7 +61,7 @@ pub struct ScanRequest {
 }
 
 impl ScanRequest {
-    /// A request for `blueprint` with default hints that prunes with all its conjuncts.
+    /// A request for `blueprint` that needs nothing beyond its rows, with default tuning, and prunes with all its conjuncts.
     #[must_use]
     pub fn new(blueprint: Arc<Blueprint>) -> Self {
         let conjuncts: Arc<[CompiledConjunct]> = Arc::from(blueprint.conjuncts.as_slice());
@@ -68,7 +72,8 @@ impl ScanRequest {
             has_open_dynamic_conjuncts: false,
             scan_query: None,
             index_probes: None,
-            hints: ScanHints::default(),
+            needs: ScanNeeds::default(),
+            tuning: ScanTuning::default(),
             deletes: None,
             pruned: None,
         }
@@ -90,7 +95,7 @@ impl ScanRequest {
     }
 
     /// The request for a node below the one this request was made for, that the scan needs only
-    /// `query` of: the same hints and counters, without deletes, which address the rows of the
+    /// `query` of: the same needs, tuning and counters, without deletes, which address the rows of the
     /// node the request was made for.
     #[must_use]
     pub fn below(&self, query: Arc<ScanQuery>) -> Self {
@@ -117,13 +122,14 @@ impl ScanRequest {
     }
 
     /// The request for `blueprint` instead, pruning with all its conjuncts and resolving its
-    /// query against each node's type, while keeping the hints, deletes, index probes and
+    /// query against each node's type, while keeping the needs, tuning, deletes, index probes and
     /// pruned-zone counter: for a host that recompiles its blueprint once the plan's type is known.
     #[must_use]
     pub fn with_blueprint(self, blueprint: Arc<Blueprint>) -> Self {
         Self {
             index_probes: self.index_probes,
-            hints: self.hints,
+            needs: self.needs,
+            tuning: self.tuning,
             deletes: self.deletes,
             pruned: self.pruned,
             ..Self::new(blueprint)
@@ -175,10 +181,17 @@ impl ScanRequest {
         self
     }
 
-    /// Replaces the request's hints.
+    /// Replaces what the request needs of the plan.
     #[must_use]
-    pub fn with_hints(mut self, hints: ScanHints) -> Self {
-        self.hints = hints;
+    pub fn with_needs(mut self, needs: ScanNeeds) -> Self {
+        self.needs = needs;
+        self
+    }
+
+    /// Replaces how the request would like the plan laid out.
+    #[must_use]
+    pub fn with_tuning(mut self, tuning: ScanTuning) -> Self {
+        self.tuning = tuning;
         self
     }
 
@@ -218,23 +231,23 @@ impl PrunedZones {
     }
 }
 
-/// What the engine knows about how it will consume a plan, which the format cannot derive from
-/// the [`Blueprint`].
+/// What the engine needs of a plan beyond the rows its [`Blueprint`] selects: an order, zone
+/// evidence it will ask for, row addresses.
+///
+/// The contract: a format honours every need, is trivially satisfied by its layout (a file of a
+/// single zone is ordered on any column), or fails the plan. Ignoring a need can return wrong
+/// rows (an unordered merge, addresses that skip pruned rows) or leave the engine without the
+/// evidence it plans its next step from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ScanHints {
-    /// Workers that will scan the plan concurrently; formats size morsels to keep them busy.
-    pub expected_workers: usize,
-    /// Rows per morsel the engine prefers, overriding the format's default.
-    pub target_morsel_rows: Option<u64>,
-    /// Reads are expensive per request (object storage), so prefer few large morsels over many
-    /// small ones.
-    pub coarse_morsels: bool,
-    /// The engine answers aggregates zone by zone from per-zone statistics where it can, so a
-    /// format may keep zones whole in their own morsels.
-    pub zone_aggregation: bool,
-    /// The engine reads the plan by row address, a few rows at a time, rather than scanning it:
-    /// the format should keep the finest units it can address (Parquet pages) separate.
-    pub random_access: bool,
+pub struct ScanNeeds {
+    /// The engine reads rows in this order, so zones must come out in it.
+    pub ordered: Option<OrderedScanHint>,
+    /// The engine reorders zones by this column (top-k), so zones must keep per-zone evidence on
+    /// it, at the finest grain the format splits.
+    pub zone_order: Option<ZoneOrderHint>,
+    /// Emit each row's address in the file; implies no open-time pruning, because addresses must
+    /// cover the whole file.
+    pub row_address: bool,
     /// Columns whose dynamic filters (join keys, top-k thresholds) tighten during the scan; the
     /// plan must keep per-zone evidence for them even when the open-time conjuncts need none.
     pub dynamic_zone_cols: Vec<FieldId>,
@@ -246,15 +259,31 @@ pub struct ScanHints {
     ///
     /// [`Plan::zone_aggregates`]: crate::plan::Plan::zone_aggregates
     pub finest_zones: Vec<FieldId>,
-    /// Extra columns to keep dictionary-encoded, such as a group-by key.
+}
+
+/// How the engine would like a plan laid out: morsel sizes, encodings, access pattern.
+///
+/// The contract: a format may honour any of these or ignore them all. Each changes only how the
+/// plan is cut and encoded, never which rows or values it returns, so a format that ignores one
+/// is slower at worst.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanTuning {
+    /// Workers that will scan the plan concurrently; formats size morsels to keep them busy.
+    pub expected_workers: usize,
+    /// Rows per morsel the engine prefers, overriding the format's default.
+    pub target_morsel_rows: Option<u64>,
+    /// Reads are expensive per request (object storage), so prefer few large morsels over many
+    /// small ones.
+    pub coarse_morsels: bool,
+    /// The engine reads the plan by row address, a few rows at a time, rather than scanning it:
+    /// the format should keep the finest units it can address (Parquet pages) separate.
+    pub random_access: bool,
+    /// The engine answers aggregates zone by zone from per-zone statistics where it can, so a
+    /// format may keep zones whole in their own morsels; it folds whatever morsels it gets.
+    pub zone_aggregation: bool,
+    /// Extra columns to keep dictionary-encoded where the file is (a group-by key, say), so the
+    /// engine can work on codes; it decodes whatever it gets.
     pub dict_cols: Vec<FieldId>,
-    /// The engine reads rows in this order, so zones must come out in it.
-    pub ordered: Option<OrderedScanHint>,
-    /// The engine reorders zones by this column (top-k), so zones must be fine-grained on it.
-    pub zone_order: Option<ZoneOrderHint>,
-    /// Emit each row's address in the file; implies no open-time pruning, because addresses must
-    /// cover the whole file.
-    pub row_address: bool,
 }
 
 /// An ordered scan: zones come out sorted on `column`.

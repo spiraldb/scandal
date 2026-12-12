@@ -22,10 +22,10 @@ use crate::{
 pub(super) struct PageIndexed {
     pub(super) metadata: Arc<ParquetMetaData>,
     pub(super) schema_map: ParquetSchemaMap,
-    /// Leaves whose page indexes the plan read for [`ScanHints::finest_zones`], beyond those
+    /// Leaves whose page indexes the plan read for [`ScanNeeds::finest_zones`], beyond those
     /// resident.
     ///
-    /// [`ScanHints::finest_zones`]: scandal::format::ScanHints::finest_zones
+    /// [`ScanNeeds::finest_zones`]: scandal::format::ScanNeeds::finest_zones
     finest_read: Vec<usize>,
 }
 
@@ -159,7 +159,7 @@ impl ParquetFile {
 
     /// The footer and column mapping to plan `row_groups` with: as opened, plus the page indexes
     /// the scan needs that are not resident, read for just those row groups, and those of the
-    /// columns [`ScanHints::finest_zones`](scandal::format::ScanHints::finest_zones) names. The
+    /// columns [`ScanNeeds::finest_zones`](scandal::format::ScanNeeds::finest_zones) names. The
     /// read indexes are not kept, so this file's zone answers stay what it answered when opened.
     pub(super) async fn page_indexed(
         &self,
@@ -184,7 +184,7 @@ impl ParquetFile {
                 .collect()
         };
         let mut finest: Vec<usize> = request
-            .hints
+            .needs
             .finest_zones
             .iter()
             .filter_map(|&col| self.single_leaf(col))
@@ -256,13 +256,13 @@ impl ParquetFile {
         })
     }
 
-    /// Columns the hints keep per-page evidence on though no conjunct filters them: those
+    /// Columns the needs keep per-page evidence on though no conjunct filters them: those
     /// dynamic filters tighten on, and the columns zones are ordered or reordered by.
     fn indexed_hint_cols(request: &ScanRequest) -> Vec<FieldId> {
-        let hints = &request.hints;
-        let mut cols = hints.dynamic_zone_cols.clone();
-        cols.extend(hints.ordered.map(|ordered| ordered.column));
-        cols.extend(hints.zone_order.map(|order| order.column));
+        let needs = &request.needs;
+        let mut cols = needs.dynamic_zone_cols.clone();
+        cols.extend(needs.ordered.map(|ordered| ordered.column));
+        cols.extend(needs.zone_order.map(|order| order.column));
         cols.sort_unstable();
         cols.dedup();
         cols

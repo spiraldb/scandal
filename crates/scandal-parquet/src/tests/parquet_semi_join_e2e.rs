@@ -11,8 +11,6 @@
 //!   0-false-positive / 0-false-negative parity against brute-force oracles, and verified
 //!   RowGroup, page/zone, physical GET, and byte skipping vs full [`Scan`].
 
-#![cfg(feature = "probe")]
-
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
@@ -28,17 +26,17 @@ use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
 use vortex_array::{ExecutionCtx, VortexSessionExecute};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
+use crate::{
+    ParquetFormat, ParquetIoPump, ParquetPlanBuilder, ParquetSchemaMap, ParquetSession,
+    ParquetStatsExtractor,
+};
 use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::format::{FileFormat, OrderedScanHint, ScanHints, ScanRequest};
+use scandal::format::{FileFormat, OrderedScanHint, ScanNeeds, ScanRequest, ScanTuning};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{NullsOrder, SortDirection, SortOrder, ZoneKeySpan};
 use scandal::plan::{ColMask, FieldId, IoCx};
 use scandal::scan::{OrderMode, Progress, Scan};
 use scandal::semi_join::{ProbeKey, ProbeProgress, SemiJoin, SemiJoinOrderMode, SemiJoinStats};
-use scandal_parquet::{
-    ParquetFormat, ParquetIoPump, ParquetPlanBuilder, ParquetSchemaMap, ParquetSession,
-    ParquetStatsExtractor,
-};
 
 const PAGE_ROWS: usize = 1_024;
 const PAGES_PER_RG: usize = 4;
@@ -147,9 +145,9 @@ fn measure_full_parquet_scan_io(
     let (file, mut total_io) =
         drive_sans_io(&scheduler, file_bytes, format.open(&spec, &mut io_cx))?;
     let bp = Arc::new(Blueprint::compile(file.dtype(), None, proj)?);
-    let request = ScanRequest::new(Arc::clone(&bp)).with_hints(ScanHints {
+    let request = ScanRequest::new(Arc::clone(&bp)).with_tuning(ScanTuning {
         target_morsel_rows: Some(PAGE_ROWS as u64),
-        ..ScanHints::default()
+        ..ScanTuning::default()
     });
     let (planned, plan_io) =
         drive_sans_io(&scheduler, file_bytes, file.expand(&request, &mut io_cx))?;
@@ -203,7 +201,7 @@ fn open_parquet_semi_join_uncoalesced<K: ProbeKey>(
         None => ColMask::all(),
     };
     let blueprint = Blueprint::compile(file.dtype(), None, read_cols)?;
-    let request = ScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
+    let request = ScanRequest::new(Arc::new(blueprint)).with_needs(ScanNeeds {
         ordered: Some(OrderedScanHint {
             column: key_col,
             descending: order.direction == SortDirection::Descending,
@@ -211,7 +209,7 @@ fn open_parquet_semi_join_uncoalesced<K: ProbeKey>(
             fine_zones: true,
         }),
         finest_zones: vec![key_col],
-        ..ScanHints::default()
+        ..ScanNeeds::default()
     });
     let (planned, plan_io) =
         drive_sans_io(&scheduler, file_bytes, file.expand(&request, &mut io_cx))?;

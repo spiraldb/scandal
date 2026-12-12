@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use scandal::compile::{Blueprint, CompiledConjunct};
-use scandal::format::{ScanHints, ScanRequest};
+use scandal::format::{ScanNeeds, ScanRequest};
 use scandal::plan::LazyNode;
 use scandal::plan::{ColMask, FieldId, bound};
 use vortex_array::ArrayRef;
@@ -114,9 +114,9 @@ fn dynamic_pruning_is_counted_and_row_addresses_disable_pruning() -> VortexResul
     assert_eq!(plan.plan.row_count(), (ROWS - 10_000) as u64);
     assert_eq!(plan.dynamic_zones_pruned, 1);
 
-    let addressed = ScanRequest::new(Arc::clone(&bp)).with_hints(ScanHints {
+    let addressed = ScanRequest::new(Arc::clone(&bp)).with_needs(ScanNeeds {
         row_address: true,
-        ..ScanHints::default()
+        ..ScanNeeds::default()
     });
     let plan = fixture.plan(file.as_ref(), &addressed)?;
     assert_eq!(plan.plan.row_count(), ROWS as u64);

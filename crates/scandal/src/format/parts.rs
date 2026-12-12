@@ -23,7 +23,7 @@ use crate::plan::{IoCx, LazyNode, Plan};
 pub struct PlanPart {
     /// The node's rows the piece holds, before the request pruned any.
     pub rows: Range<u64>,
-    /// The piece's plan: all of `rows` under [`super::ScanHints::row_address`], otherwise
+    /// The piece's plan: all of `rows` under [`super::ScanNeeds::row_address`], otherwise
     /// possibly fewer, or none ([`Plan::Empty`]) when the request pruned the whole piece.
     pub plan: Arc<Plan>,
 }

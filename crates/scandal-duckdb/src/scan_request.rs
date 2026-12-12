@@ -7,15 +7,14 @@
 //! DuckDB pushes a projection (or aggregates, or an unnest) and a filter into the scan; `init_global`
 //! compiles them into one [`Blueprint`]. This splits the blueprint's conjuncts into the static ones
 //! and the dynamic ones DuckDB tightens while the query runs (top-N thresholds, join keys), and
-//! states in [`ScanHints`] how the scan will consume each plan. A `file_row_number` filter becomes
+//! states in [`ScanNeeds`] and [`ScanTuning`] how the scan will consume each plan. A `file_row_number` filter becomes
 //! the request's deletes, in file rows.
 
 use std::ops::Range;
 use std::sync::Arc;
 
 use scandal::compile::CompiledConjunct;
-use scandal::format::ScanRequest;
-use scandal::format::ScanHints;
+use scandal::format::{ScanNeeds, ScanRequest, ScanTuning};
 use scandal::kernel::RowSet;
 use scandal::plan::DynamicExprUpdates;
 use scandal::plan::FieldId;
@@ -61,19 +60,23 @@ impl GlobalState {
         // file opens.
         let open_conjuncts: Arc<[CompiledConjunct]> = Arc::from(blueprint.conjuncts.as_slice());
         let has_dynamic = static_conjuncts.len() < open_conjuncts.len();
-        let hints = ScanHints {
-            expected_workers: expected_workers.max(1),
-            coarse_morsels: remote,
-            zone_aggregation: blueprint.is_aggregate(),
+        let needs = ScanNeeds {
             dynamic_zone_cols,
             // `file_row_number` counts rows by their place in the plan, so the plan must cover the
             // whole file: no zone may be pruned before the scan.
             row_address: self.file_row_number_column_pos.is_some(),
-            ..ScanHints::default()
+            ..ScanNeeds::default()
+        };
+        let tuning = ScanTuning {
+            expected_workers: expected_workers.max(1),
+            coarse_morsels: remote,
+            zone_aggregation: blueprint.is_aggregate(),
+            ..ScanTuning::default()
         };
         ScanRequest::new(blueprint)
             .with_pruning(static_conjuncts, open_conjuncts, has_dynamic)
-            .with_hints(hints)
+            .with_needs(needs)
+            .with_tuning(tuning)
     }
 }
 

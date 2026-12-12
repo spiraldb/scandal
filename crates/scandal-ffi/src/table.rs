@@ -10,17 +10,16 @@ use std::task::{Context, Poll, Waker};
 
 use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_schema::SchemaRef;
-use parquet::file::metadata::ParquetMetaDataReader;
+use scandal::compile::Blueprint;
+use scandal::format::{FileFormat, ScanNeeds, ScanRequest};
 use scandal::host::HostIoDriver;
-use scandal::io::{
-    ByteRead, IoScheduler, MemoryPlacement, ObjectId, ObjectIdentity, PhysicalRead, PhysicalReadId,
-    Priority,
-};
+use scandal::io::IoScheduler;
+use scandal::plan::{ColMask, FieldId};
 use scandal::{IoCx, Plan};
-use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
+use scandal_parquet::{ParquetFormat, ParquetSession};
 use scandal_tokio::ScanRuntime;
 use scandal_tokio::runtime::ObjectLease;
-use scandal_vortex::{VortexPlanBuilder, open_footer_sans_io};
+use scandal_vortex::VortexFormat;
 use vortex::VortexSessionDefault;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
@@ -70,156 +69,66 @@ where
     }
 }
 
-fn read_sync_range(
-    driver: &dyn HostIoDriver,
-    object_id: ObjectId,
-    start: u64,
-    end: u64,
-) -> FfiResult<vortex_buffer::ByteBuffer> {
-    let len_u32 = u32::try_from(end.saturating_sub(start)).map_err(|_| {
-        (
-            ScandalStatus::InvalidArg,
-            "sync read range exceeds u32::MAX".to_owned(),
-        )
-    })?;
-    let pr = PhysicalRead {
-        id: PhysicalReadId::pack(object_id, 1),
-        object: object_id,
-        identity: ObjectIdentity::unique("scandal-ffi"),
-        read: ByteRead::range(start, len_u32),
-        priority: Priority::Demand,
-        placement: MemoryPlacement::default(),
-    };
-    let res = driver.execute_read_sync(pr).ok_or_else(|| {
+/// Opens the file at `path` through `format` and plans every row of every column, with per-zone
+/// evidence on each, ready for splitting, scanning, or probing.
+fn open_impl(rt: &ScandalRuntime, path: &str, format: &dyn FileFormat) -> FfiResult<ScandalTable> {
+    let (object_lease, file_size) = rt.register_path(path)?;
+    let io_driver = rt.io_driver();
+    let scheduler = rt.inner.scheduler();
+    let spec = scheduler.object_spec(object_lease.id()).ok_or_else(|| {
         (
             ScandalStatus::Internal,
-            "IoDriver does not support synchronous reads".to_owned(),
+            format!("'{path}' is not registered"),
         )
     })?;
-    let read_res = res.map_err(|e| (ScandalStatus::Io, format!("I/O read failed: {e}")))?;
-    Ok(read_res.bytes.to_host_sync())
-}
-
-fn open_vortex_impl(rt: &ScandalRuntime, path: &str) -> FfiResult<ScandalTable> {
-    let (object_lease, file_size) = rt.register_path(path)?;
-    let object_id = object_lease.id();
-    let io_driver = rt.io_driver();
-    let session = VortexSession::default();
-    let scheduler = rt.inner.scheduler();
     let scope = scheduler.scope();
     let mut io_session = scheduler.session(&scope);
-
-    let footer = {
-        let mut io_cx = IoCx::new(scheduler, &mut io_session, None);
-        let fut = open_footer_sans_io(object_id, Some(file_size), None, &session, &mut io_cx);
-        let (footer, _) = drive_future_sync(scheduler, io_driver.as_ref(), fut)?;
-        footer
+    let plan = {
+        let mut io_cx = IoCx::new(scheduler, &mut io_session, Some(&scope));
+        let fut = async {
+            let node = format.open(&spec, &mut io_cx).await?;
+            let blueprint = Blueprint::compile(node.dtype(), None, ColMask::all())?;
+            // Splits, scans and probes all reuse this plan, and probes prune zones by whatever
+            // columns they look up: keep per-zone evidence on every column.
+            let fields = node
+                .dtype()
+                .as_struct_fields_opt()
+                .map_or(0, |f| f.nfields());
+            let needs = ScanNeeds {
+                dynamic_zone_cols: (0..fields).map(FieldId).collect(),
+                ..ScanNeeds::default()
+            };
+            let request = ScanRequest::new(Arc::new(blueprint)).with_needs(needs);
+            node.expand(&request, &mut io_cx).await
+        };
+        drive_future_sync(scheduler, io_driver.as_ref(), fut)?
     };
 
-    let arrow_schema = vortex_arrow::ArrowSessionExt::arrow(&session)
-        .to_arrow_schema(footer.dtype())
-        .map_err(|e| (ScandalStatus::Format, format!("invalid Vortex schema: {e}")))?;
-    let schema = Arc::new(arrow_schema);
-
-    let plan = VortexPlanBuilder::new(session, object_id)
-        .build_footer(&footer)
-        .map_err(|e| {
-            (
-                ScandalStatus::Format,
-                format!("failed to build Vortex plan: {e}"),
-            )
-        })?;
-
-    Ok(ScandalTable {
-        plan,
-        schema,
-        io_driver,
-        _object_lease: object_lease,
-        _file_size: file_size,
-        runtime: Arc::clone(&rt.inner),
-    })
-}
-
-fn open_parquet_impl(rt: &ScandalRuntime, path: &str) -> FfiResult<ScandalTable> {
-    let (object_lease, file_size) = rt.register_path(path)?;
-    let object_id = object_lease.id();
-    if file_size < 8 {
-        return Err((
-            ScandalStatus::Format,
-            format!("Parquet file '{path}' is too small ({file_size} bytes)"),
-        ));
-    }
-    let io_driver = rt.io_driver();
-
-    // Read 8-byte Parquet footer suffix: [4-byte metadata_len LE][4-byte "PAR1"].
-    let tail = read_sync_range(io_driver.as_ref(), object_id, file_size - 8, file_size)?;
-    let tail_bytes = tail.as_ref();
-    if tail_bytes.len() != 8 {
-        return Err((
-            ScandalStatus::Io,
-            format!(
-                "short read on Parquet trailer for '{path}': expected 8 bytes, got {}",
-                tail_bytes.len()
-            ),
-        ));
-    }
-    if &tail_bytes[4..8] != b"PAR1" {
-        return Err((
-            ScandalStatus::Format,
-            format!("'{path}' is not a valid Parquet file (missing PAR1 magic)"),
-        ));
-    }
-    let meta_len = u64::from(u32::from_le_bytes([
-        tail_bytes[0],
-        tail_bytes[1],
-        tail_bytes[2],
-        tail_bytes[3],
-    ]));
-    if meta_len + 8 > file_size {
-        return Err((
-            ScandalStatus::Format,
-            format!("Parquet metadata length {meta_len} exceeds file size {file_size}"),
-        ));
-    }
-    let meta_start = file_size - 8 - meta_len;
-    let meta_buf = read_sync_range(io_driver.as_ref(), object_id, meta_start, file_size - 8)?;
-    let metadata = ParquetMetaDataReader::decode_metadata(meta_buf.as_ref()).map_err(|e| {
-        (
-            ScandalStatus::Format,
-            format!("invalid Parquet metadata: {e}"),
-        )
-    })?;
-    let metadata = Arc::new(metadata);
-
-    let session = ParquetSession::new();
-    let plan = ParquetPlanBuilder::new(session, object_id)
-        .build(metadata)
-        .map_err(|e| {
-            (
-                ScandalStatus::Format,
-                format!("failed to build Parquet plan: {e}"),
-            )
-        })?;
-
-    let vx_session = VortexSession::default();
-    let arrow_schema = vortex_arrow::ArrowSessionExt::arrow(&vx_session)
+    let arrow_schema = vortex_arrow::ArrowSessionExt::arrow(&VortexSession::default())
         .to_arrow_schema(plan.dtype())
         .map_err(|e| {
             (
                 ScandalStatus::Format,
-                format!("invalid Parquet schema: {e}"),
+                format!("invalid {} schema: {e}", format.name()),
             )
         })?;
-    let schema = Arc::new(arrow_schema);
 
     Ok(ScandalTable {
         plan,
-        schema,
+        schema: Arc::new(arrow_schema),
         io_driver,
         _object_lease: object_lease,
         _file_size: file_size,
         runtime: Arc::clone(&rt.inner),
     })
+}
+
+fn open_vortex_impl(rt: &ScandalRuntime, path: &str) -> FfiResult<ScandalTable> {
+    open_impl(rt, path, &VortexFormat::new(VortexSession::default()))
+}
+
+fn open_parquet_impl(rt: &ScandalRuntime, path: &str) -> FfiResult<ScandalTable> {
+    open_impl(rt, path, &ParquetFormat::new(ParquetSession::new()))
 }
 
 /// Opens a Vortex file and returns an opaque `ScandalTable*`.

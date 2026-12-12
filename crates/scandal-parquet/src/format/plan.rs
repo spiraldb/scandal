@@ -30,7 +30,7 @@ impl ParquetFile {
     ) -> VortexResult<FilePlan> {
         let object = io.scheduler().register(self.object.clone());
         let builder = self.builder(object, request, io);
-        let mut file_plan = if request.hints.row_address {
+        let mut file_plan = if request.needs.row_address {
             // Row addresses span the whole file, so nothing is pruned at open time.
             let all: Vec<usize> = (0..self.metadata.num_row_groups()).collect();
             let indexed = self.page_indexed(object, request, &[], &all, io).await?;
@@ -56,49 +56,49 @@ impl ParquetFile {
         request: &ScanRequest,
         io: &IoCx<'_>,
     ) -> ParquetPlanBuilder {
-        let hints = &request.hints;
+        let (needs, tuning) = (&request.needs, &request.tuning);
         let blueprint = &request.blueprint;
         let one_zone =
-            hints.zone_aggregation || hints.ordered.is_some() || request.index_probes.is_some();
-        let skip_runtime_zones = hints.dynamic_zone_cols.is_empty()
-            && hints.zone_order.is_none()
+            tuning.zone_aggregation || needs.ordered.is_some() || request.index_probes.is_some();
+        let skip_runtime_zones = needs.dynamic_zone_cols.is_empty()
+            && needs.zone_order.is_none()
             && !one_zone
-            && !hints.row_address
+            && !needs.row_address
             && !blueprint.is_aggregate();
         let mut builder = ParquetPlanBuilder::new(self.session.clone(), object)
             .with_object_identity_opt(io.scheduler().object_identity(object))
             .with_projected_cols(self.open_cols(request))
-            .with_expected_workers(hints.expected_workers)
-            .with_dict_pushdown_cols(dict_pushdown_cols(&blueprint.conjuncts, &hints.dict_cols))
-            .with_dynamic_zone_cols(hints.dynamic_zone_cols.clone())
+            .with_expected_workers(tuning.expected_workers)
+            .with_dict_pushdown_cols(dict_pushdown_cols(&blueprint.conjuncts, &tuning.dict_cols))
+            .with_dynamic_zone_cols(needs.dynamic_zone_cols.clone())
             .with_skip_runtime_zone_index(skip_runtime_zones)
             .with_file_len(self.file_len)
             .with_file_deletes(request.deletes.clone());
-        if let Some(ordered) = hints.ordered {
+        if let Some(ordered) = needs.ordered {
             builder = if ordered.fine_zones {
                 builder.with_sorted_key_col(ordered.column)
             } else {
                 builder.with_target_morsel_rows(None)
             };
-        } else if hints.random_access
-            || (hints.zone_order.is_some() && self.metadata.num_row_groups() <= 1)
+        } else if tuning.random_access
+            || (needs.zone_order.is_some() && self.metadata.num_row_groups() <= 1)
         {
             // Page-sized morsels: the smallest units a zone order or a row lookup addresses.
             builder = builder.with_target_morsel_rows(Some(1));
         } else if one_zone {
             builder = builder.with_target_morsel_rows(None);
-        } else if let Some(rows) = hints.target_morsel_rows {
+        } else if let Some(rows) = tuning.target_morsel_rows {
             builder = builder.with_target_morsel_rows(Some(rows));
-        } else if hints.coarse_morsels {
+        } else if tuning.coarse_morsels {
             builder = builder.with_target_morsel_rows(None);
         }
         builder
     }
 
-    /// The projected columns plus every column the hints need zone evidence on.
+    /// The projected columns plus every column the needs ask zone evidence on.
     pub(super) fn open_cols(&self, request: &ScanRequest) -> ColMask {
         let total = &request.blueprint.masks.total_cols;
-        let zone_cols = &request.hints.dynamic_zone_cols;
+        let zone_cols = &request.needs.dynamic_zone_cols;
         if zone_cols.is_empty() {
             return total.clone();
         }
@@ -182,9 +182,9 @@ impl ParquetFile {
         let builder = builder
             .with_surviving_row_groups(surviving_rgs)
             .with_bloom_store(bloom_store);
-        let hints = &request.hints;
+        let (needs, tuning) = (&request.needs, &request.tuning);
         let fold_zones =
-            hints.zone_aggregation && hints.ordered.is_none() && request.index_probes.is_none();
+            tuning.zone_aggregation && needs.ordered.is_none() && request.index_probes.is_none();
         let all_kept = surviving.len() == metadata.num_row_groups();
         let mut zones = None;
         let plan = if fold_zones {

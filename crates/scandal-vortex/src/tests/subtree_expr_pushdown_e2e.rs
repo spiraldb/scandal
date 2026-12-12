@@ -81,6 +81,10 @@ use vortex_layout::{
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
+use crate::{
+    SelectionDeletes, VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
+    VortexQueryPlan, VortexSharedState,
+};
 use scandal::ScanQuery;
 use scandal::compile::{Blueprint, EvidenceEvaluator, ZoneStats};
 use scandal::format::ScanRequest;
@@ -91,10 +95,6 @@ use scandal::plan::{
     AggRequest, ConstantLeaf, Emit, EvidenceSource, IoCx, Plan, ZoneBounds, ZoneMask,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
-use scandal_vortex::{
-    SelectionDeletes, VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
-    VortexQueryPlan, VortexSharedState,
-};
 
 const ZONE_LEN: usize = 64;
 
@@ -1730,7 +1730,7 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
         );
 
         // 4. `VortexLazyTableFile::expand_query` with an empty `ScanQuery` performs 0 I/O!
-        let lazy_file = scandal_vortex::VortexLazyTableFile::new(
+        let lazy_file = crate::VortexLazyTableFile::new(
             obj_id,
             root_dtype.clone(),
             session.clone(),

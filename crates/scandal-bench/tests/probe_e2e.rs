@@ -29,7 +29,6 @@ use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
-use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
@@ -54,6 +53,7 @@ use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
 use scandal::budget::S3FifoCache;
+use scandal::format::{FileFormat, ScanNeeds, ScanTuning};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
     ReadResult,
@@ -63,8 +63,9 @@ use scandal::plan::{ColMask, DeleteSource, FieldId, IoCx, Plan, RowSet};
 use scandal::probe::{
     CompositeKey, KeySchema, PointProbeProgress, Probe, ProbeBatch, ProbeWave, RowAddress,
 };
-use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
-use scandal_vortex::VortexPlanBuilder;
+use scandal_bench::open::{full_request, open_planned};
+use scandal_parquet::{ParquetFormat, ParquetSession};
+use scandal_vortex::VortexFormat;
 
 const ZONE_ROWS: usize = 512;
 const NUM_ZONES: usize = 16;
@@ -255,24 +256,33 @@ fn build_parquet_table_bytes() -> VortexResult<Bytes> {
     Ok(Bytes::from(raw))
 }
 
-fn open_vortex_zoned_plan(
-    session: &VortexSession,
+/// Opens `obj_id` (`file_bytes`) through `format` and plans every row for `needs` and `tuning`,
+/// serving its reads from memory.
+fn open_plan(
+    format: &dyn FileFormat,
     scheduler: &Arc<IoScheduler>,
     obj_id: ObjectId,
     file_bytes: &Bytes,
-    indexed_cols: &[FieldId],
+    needs: ScanNeeds,
+    tuning: ScanTuning,
 ) -> VortexResult<Arc<Plan>> {
     let mut objs = FxHashMap::default();
     objs.insert(obj_id, file_bytes.clone());
-    let file_len = file_bytes.len() as u64;
-    let builder = VortexPlanBuilder::new(session.clone(), obj_id).with_initial_read_size(512);
-
-    let (footer, _) = futures::executor::block_on(async {
+    let spec = scheduler
+        .object_spec(obj_id)
+        .ok_or_else(|| vortex_err!("object {obj_id:?} is not registered"))?;
+    let (_, plan) = futures::executor::block_on(async {
         let scope = scheduler.scope();
         let mut io_sess = scheduler.session(&scope);
         let mut fut = Box::pin(async {
             let mut io_cx = IoCx::new(scheduler, &mut io_sess, Some(&scope));
-            builder.open_sans_io(Some(file_len), &mut io_cx).await
+            open_planned(
+                format,
+                &spec,
+                |dtype| Ok(full_request(dtype)?.with_needs(needs).with_tuning(tuning)),
+                &mut io_cx,
+            )
+            .await
         });
         loop {
             let done = poll_fn(|cx| match fut.as_mut().poll(cx) {
@@ -286,25 +296,53 @@ fn open_vortex_zoned_plan(
             let _ = pump_multi_objects(scheduler, &objs);
         }
     })?;
-
-    let _ = (file_bytes, indexed_cols);
-    VortexPlanBuilder::new(session.clone(), obj_id).build_footer(&footer)
+    Ok(plan)
 }
 
+/// Opens the Vortex file with per-zone evidence on `indexed_cols`, the key columns the probes
+/// prune zones by.
+fn open_vortex_zoned_plan(
+    session: &VortexSession,
+    scheduler: &Arc<IoScheduler>,
+    obj_id: ObjectId,
+    file_bytes: &Bytes,
+    indexed_cols: &[FieldId],
+) -> VortexResult<Arc<Plan>> {
+    open_plan(
+        &VortexFormat::new(session.clone()),
+        scheduler,
+        obj_id,
+        file_bytes,
+        ScanNeeds {
+            dynamic_zone_cols: indexed_cols.to_vec(),
+            ..ScanNeeds::default()
+        },
+        ScanTuning::default(),
+    )
+}
+
+/// Opens the Parquet file with its page indexes, page-sized morsels, and per-page evidence on the
+/// key columns the probes look up.
 fn open_parquet_plan(
     pq_session: &VortexSession,
+    scheduler: &Arc<IoScheduler>,
     obj_id: ObjectId,
     file_bytes: &Bytes,
 ) -> VortexResult<Arc<Plan>> {
-    let meta = ParquetMetaDataReader::new()
-        .with_column_index_policy(PageIndexPolicy::Required)
-        .with_offset_index_policy(PageIndexPolicy::Required)
-        .parse_and_finish(file_bytes)
-        .map_err(|e| vortex_err!("ParquetMetaDataReader failed: {e}"))?;
-    ParquetPlanBuilder::new(pq_session.clone(), obj_id)
-        .with_file_len(file_bytes.len() as u64)
-        .with_target_morsel_rows(Some(ZONE_ROWS as u64))
-        .build(Arc::new(meta))
+    open_plan(
+        &ParquetFormat::new(pq_session.clone()).with_eager_page_indexes(true),
+        scheduler,
+        obj_id,
+        file_bytes,
+        ScanNeeds {
+            dynamic_zone_cols: vec![FieldId(0), FieldId(1)],
+            ..ScanNeeds::default()
+        },
+        ScanTuning {
+            target_morsel_rows: Some(ZONE_ROWS as u64),
+            ..ScanTuning::default()
+        },
+    )
 }
 
 #[derive(Debug)]
@@ -358,7 +396,7 @@ fn unsorted_multi_file_row_id_probe_vortex_and_parquet_with_deletes_and_coalesci
             deleted: RowSet::from_indices(vec![500]),
         }),
     });
-    let pq_plan = open_parquet_plan(&pq_sess, pq_obj, &pq_bytes)?;
+    let pq_plan = open_parquet_plan(&pq_sess, &scheduler, pq_obj, &pq_bytes)?;
     // Wrap multi-RowGroup `pq_plan` (`RG_ROWS = 2,048`) in `Plan::Deleted` with a deleted row in
     // RG 1 (`file_row = 2_500`, chunk-local offset `452` inside `2048..2560`), while keeping the
     // SAME chunk-local offset `452` in RG 0 (`file_row = 452`) LIVE!
@@ -466,7 +504,7 @@ fn composite_key_waves_prune_zones_and_warm_s3_fifo_under_zipf_and_cold_bursts()
         objects.insert(obj, raw.clone());
 
         let plan = if is_parquet {
-            open_parquet_plan(&pq_sess, obj, raw)?
+            open_parquet_plan(&pq_sess, &scheduler, obj, raw)?
         } else {
             open_vortex_zoned_plan(&vx_sess, &scheduler, obj, raw, &[FieldId(0), FieldId(1)])?
         };
@@ -631,7 +669,7 @@ fn non_ascending_composite_key_schema_and_deleted_key_filtering() -> VortexResul
     let mut objects = FxHashMap::default();
     objects.insert(obj, pq_bytes.clone());
 
-    let pq_plan = open_parquet_plan(&pq_sess, obj, &pq_bytes)?;
+    let pq_plan = open_parquet_plan(&pq_sess, &scheduler, obj, &pq_bytes)?;
     // Delete row `3_000` (in RG 1: `sub_id = (3000 % 7) * 100 = 400, tenant_id = 30_000`) while
     // keeping row `952` (`3000 - 2048 = 952`, same local offset in RG 0!) live!
     let deleted_plan = Arc::new(Plan::Deleted {

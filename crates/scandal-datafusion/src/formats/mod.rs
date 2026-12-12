@@ -66,10 +66,25 @@ impl ScandalFormat {
         config: &ScandalTableConfig,
         remote: bool,
     ) -> datafusion::common::Result<Arc<dyn FileFormat>> {
+        self.file_format_kept(session, config, remote, false)
+    }
+
+    /// [`Self::file_format`] for a table that keeps the files it opens across scans (`kept`),
+    /// which reads up front what its scans would otherwise read each time (Parquet's page
+    /// indexes).
+    fn file_format_kept(
+        self,
+        session: &VortexSession,
+        config: &ScandalTableConfig,
+        remote: bool,
+        kept: bool,
+    ) -> datafusion::common::Result<Arc<dyn FileFormat>> {
         let _ = (config, remote);
         Ok(match self {
             Self::Vortex => Arc::new(VortexFormat::new(session.clone())),
-            Self::Parquet => Arc::new(ParquetFormat::new(session.clone())),
+            Self::Parquet => {
+                Arc::new(ParquetFormat::new(session.clone()).with_eager_page_indexes(kept))
+            }
             #[cfg(feature = "orc")]
             Self::Orc => Arc::new(scandal_orc::OrcFormat),
             #[cfg(feature = "duckdb")]
@@ -132,6 +147,23 @@ impl TableFormat {
     ) -> datafusion::common::Result<Arc<dyn FileFormat>> {
         match self {
             Self::Named(format) => format.file_format(session, config, remote),
+            Self::Custom(format) => Ok(Arc::clone(format)),
+        }
+    }
+
+    /// The format registration opens the table's files with: one that reads up front what
+    /// later scans need when `config` keeps the opened files ([`ScandalTableConfig::cache_metadata`]),
+    /// and [`Self::file_format`] otherwise, whose files each scan opens again.
+    pub(crate) fn registered_file_format(
+        &self,
+        session: &VortexSession,
+        config: &ScandalTableConfig,
+        remote: bool,
+    ) -> datafusion::common::Result<Arc<dyn FileFormat>> {
+        match self {
+            Self::Named(format) => {
+                format.file_format_kept(session, config, remote, config.cache_metadata)
+            }
             Self::Custom(format) => Ok(Arc::clone(format)),
         }
     }
@@ -205,7 +237,8 @@ impl PartitionFile {
 }
 
 impl ScandalPartition {
-    /// The partition's file, read from object storage with `session`'s encodings.
+    /// The partition's file, read from object storage with `session`'s encodings, as
+    /// registration opens it.
     pub(crate) fn into_file(
         self,
         session: &VortexSession,
@@ -214,7 +247,7 @@ impl ScandalPartition {
         let plain = |object, format: ScandalFormat| {
             Ok(PartitionFile::new(
                 object,
-                format.file_format(session, config, true)?,
+                TableFormat::from(format).registered_file_format(session, config, true)?,
             ))
         };
         match self {

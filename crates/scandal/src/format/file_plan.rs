@@ -21,7 +21,7 @@ pub struct FilePlan {
     /// Zones the request's dynamic conjuncts pruned beyond what the static ones pruned.
     pub dynamic_zones_pruned: u64,
     /// The file as expanding saw it, when expanding read zone metadata the file's node does not
-    /// keep ([`super::ScanHints::finest_zones`] of a file opened without them): it answers zone
+    /// keep ([`super::ScanNeeds::finest_zones`] of a file opened without them): it answers zone
     /// questions over the planned rows with that metadata too.
     pub zones: Option<Arc<dyn LazyNode>>,
 }
