@@ -16,6 +16,7 @@ use crate::kernel::{NullsOrder, ProbeKey, RowKey, RowKeyTable, SortDirection, So
 
 /// Zero-copy non-null primitive slice, zero-per-row-alloc `vortex-row` table, or nullable fallback
 /// for decoded `MergeKey` columns.
+#[derive(Debug)]
 pub enum ExtractedKeys<K> {
     /// Zero-copy `PrimitiveArray` slice when `mask.all_true()` (zero heap allocation!).
     NonNullPrim(PrimitiveArray),

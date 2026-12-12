@@ -1,0 +1,188 @@
+use std::ops::Range;
+use std::sync::Arc;
+
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::scalar::Scalar;
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_buffer::ByteBuffer;
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
+
+use crate::budget::SegmentBudget;
+use crate::io::{
+    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectSpec, Priority,
+    ReadResult, ReadTarget,
+};
+use crate::kernel::{MergePolicy, SortOrder};
+use crate::plan::combinators::ConstantLeaf;
+use crate::plan::{ColMask, EvalCx, FieldId, LeafNode, Plan, ReadBuffers, RowSet};
+use crate::scan::worker::WORKER_SESSION;
+
+use super::{Merge, MergeProgress};
+
+static KEY: DType = DType::Primitive(PType::I64, Nullability::NonNullable);
+
+/// One byte per key, with optional padding. Every slice needs the same segment.
+#[derive(Debug)]
+struct Segment(ReadTarget, u64);
+
+impl LeafNode for Segment {
+    fn row_count(&self) -> u64 {
+        self.1
+    }
+
+    fn dtype(&self) -> &DType {
+        &KEY
+    }
+
+    fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
+        out.push(IoRequest::new(
+            IoRequestId(0),
+            self.0,
+            IoIntent::Fetch(Priority::Demand),
+        ));
+    }
+
+    fn decode(
+        &self,
+        rows: &RowSet,
+        buffers: &ReadBuffers,
+        _: &mut EvalCx<'_>,
+    ) -> VortexResult<ArrayRef> {
+        let bytes = buffers
+            .get(&self.0)
+            .ok_or_else(|| vortex_err!("missing segment"))?
+            .as_host();
+        let keys = rows
+            .to_runs_vec()
+            .into_iter()
+            .flatten()
+            .map(|i| i64::from(bytes.as_slice()[i as usize]));
+        Ok(PrimitiveArray::from_iter(keys).into_array())
+    }
+}
+
+fn expect_keys(merge: &mut Merge<i64>, expected: &[i64]) -> VortexResult<()> {
+    let MergeProgress::Batch(batch) = merge.step_io()? else {
+        vortex_bail!("expected {expected:?} without another physical read");
+    };
+    let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
+    let keys = batch.execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(keys.as_slice::<i64>(), expected);
+    Ok(())
+}
+
+#[test]
+fn refills_reuse_one_segment_then_yield_the_entire_budget_to_the_tail() -> VortexResult<()> {
+    enum Exit {
+        DropPrefix,
+        FailTail,
+        Finish,
+    }
+    for exit in [Exit::DropPrefix, Exit::FailTail, Exit::Finish] {
+        let budget = SegmentBudget::new(128).with_host_io_reservation(true);
+        let scheduler = Arc::new(IoScheduler::new(
+            IoLimits::new(128, 1),
+            Some(budget.clone()),
+        ));
+        let object = scheduler.register(ObjectSpec::nvme("segments", Some(144)));
+        let head = ByteRead::range(0, 16);
+        let tail = ByteRead::range(16, 128);
+        let segment = |read, rows| {
+            Arc::new(Plan::Leaf(Arc::new(Segment(
+                ReadTarget::new(object, read),
+                rows,
+            ))))
+        };
+        let run = Plan::from_partitions(KEY.clone(), vec![segment(head, 16), segment(tail, 2)]);
+        let last = ConstantLeaf::new(Scalar::from(18_i64), 1).into_plan();
+        let mut merge = Merge::<i64>::open_runs(
+            vec![(run, None), (last, None)],
+            FieldId(0),
+            ColMask::all(),
+            SortOrder::ascending_sql(),
+            MergePolicy::KeepAll,
+            Arc::clone(&scheduler),
+        )
+        .with_window_rows(2);
+
+        let dispatch = |expected| {
+            let mut reads = Vec::new();
+            assert_eq!(scheduler.take_reads(2, &mut reads), 1);
+            assert_eq!(reads[0].read, expected);
+            reads[0].id
+        };
+        let complete = |id, keys: Range<u8>| {
+            let bytes = ByteBuffer::from(keys.collect::<Vec<_>>());
+            scheduler.complete(id, Ok(ReadResult::new(BufferHandle::new_host(bytes), None)));
+        };
+        assert!(matches!(merge.step_io()?, MergeProgress::Blocked(_)));
+        complete(dispatch(head), 0..16);
+        for key in (0..16).step_by(2) {
+            expect_keys(&mut merge, &[key, key + 1])?;
+            assert!(!scheduler.has_pending_io());
+        }
+        assert_eq!(budget.cached_bytes(), head.len());
+        if matches!(exit, Exit::DropPrefix) {
+            drop(merge);
+        } else {
+            assert!(matches!(merge.step_io()?, MergeProgress::Blocked(_)));
+            let id = dispatch(tail);
+            assert_eq!(budget.total_bytes(), 128);
+            if matches!(exit, Exit::FailTail) {
+                scheduler.complete(id, Err(Arc::new(vortex_err!("tail failure"))));
+                assert!(
+                    matches!(merge.step_io(), Err(e) if e.to_string().contains("tail failure"))
+                );
+            } else {
+                complete(id, 16..144);
+                expect_keys(&mut merge, &[16, 17, 18])?;
+            }
+            assert!(matches!(merge.step_io()?, MergeProgress::Done));
+            assert_eq!(budget.total_bytes(), 0);
+            drop(merge);
+        }
+        assert_eq!(scheduler.active_sessions(), 0);
+        assert!(!scheduler.has_pending_io());
+        assert_eq!(budget.total_bytes(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn previous_pages_release_slabs_across_objects_without_budget_pressure() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::new(128, 1), None));
+    let mut children = Vec::new();
+    for index in 0..12 {
+        let object = scheduler.register(ObjectSpec::nvme(format!("run-{index}"), Some(16)));
+        let target = ReadTarget::new(object, ByteRead::range(0, 16));
+        children.push(Arc::new(Plan::Leaf(Arc::new(Segment(target, 1)))));
+    }
+    let run = Plan::from_partitions(KEY.clone(), children);
+    let mut merge = Merge::<i64>::open_runs(
+        vec![(run, None)],
+        FieldId(0),
+        ColMask::all(),
+        SortOrder::ascending_sql(),
+        MergePolicy::KeepAll,
+        Arc::clone(&scheduler),
+    )
+    .with_window_rows(1);
+    for index in 0_u8..12 {
+        assert!(matches!(merge.step_io()?, MergeProgress::Blocked(_)));
+        assert_eq!(scheduler.admission().retained_bytes, 0);
+        let mut reads = Vec::new();
+        assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+        let bytes = ByteBuffer::from(vec![index; 16]);
+        scheduler.complete(
+            reads[0].id,
+            Ok(ReadResult::new(BufferHandle::new_host(bytes), None)),
+        );
+        expect_keys(&mut merge, &[i64::from(index)])?;
+        assert!(scheduler.admission().retained_bytes <= 16);
+    }
+    assert!(matches!(merge.step_io()?, MergeProgress::Done));
+    assert_eq!(scheduler.admission().retained_bytes, 0);
+    Ok(())
+}

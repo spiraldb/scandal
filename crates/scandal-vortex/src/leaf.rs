@@ -317,12 +317,27 @@ impl LeafNode for VortexFlatLeaf {
         bufs: &ReadBuffers,
         _cx: &mut EvalCx<'_>,
     ) -> VortexResult<ArrayRef> {
-        let Some(mask) = rows.slice_to_mask(0..self.row_count) else {
+        // A page of a large flat segment needs a page-sized selection.
+        // Slice the dictionary codes or raw array in segment coordinates,
+        // then apply any holes in the page's own coordinates.
+        let selection = rows.bounds().and_then(|bounds| {
+            let range = bounds.start..bounds.end.min(self.row_count);
+            rows.slice_to_mask(range.clone()).map(|mask| (range, mask))
+        });
+        let Some((range, mask)) = selection.filter(|(_, mask)| !mask.all_false()) else {
             return Canonical::try_empty(&self.dtype).map(IntoArray::into_array);
         };
-        if mask.all_false() {
-            return Canonical::try_empty(&self.dtype).map(IntoArray::into_array);
-        }
+        let window = (self.row_window.start + range.start)..(self.row_window.start + range.end);
+        let slice = |a: ArrayRef| -> VortexResult<ArrayRef> {
+            if window.start == 0 && window.end == self.full_row_count {
+                return Ok(a);
+            }
+            let lo = usize::try_from(window.start)
+                .map_err(|e| vortex_error::vortex_err!("window start overflow: {e}"))?;
+            let hi = usize::try_from(window.end)
+                .map_err(|e| vortex_error::vortex_err!("window end overflow: {e}"))?;
+            a.slice(lo..hi)
+        };
 
         let mut array = self.decode_raw_segment(Some(rows), bufs)?;
         // Handle embedded `DictArray` BEFORE `slice`/`filter` so lazy `SliceArray`/`FilterArray`
@@ -348,14 +363,7 @@ impl LeafNode for VortexFlatLeaf {
                     None => inner,
                 }
             };
-            let mut codes = dict.codes().clone();
-            if self.row_window.start > 0 || self.row_window.end < self.full_row_count {
-                let lo = usize::try_from(self.row_window.start)
-                    .map_err(|e| vortex_error::vortex_err!("window start overflow: {e}"))?;
-                let hi = usize::try_from(self.row_window.end)
-                    .map_err(|e| vortex_error::vortex_err!("window end overflow: {e}"))?;
-                codes = codes.slice(lo..hi)?;
-            }
+            let mut codes = slice(dict.codes().clone())?;
             if !mask.all_true() {
                 codes = codes.filter(mask)?;
             }
@@ -387,14 +395,7 @@ impl LeafNode for VortexFlatLeaf {
                 .map(wrap_ext);
         }
 
-        if self.row_window.start > 0 || self.row_window.end < self.full_row_count {
-            let lo = usize::try_from(self.row_window.start)
-                .map_err(|e| vortex_error::vortex_err!("window start overflow: {e}"))?;
-            let hi = usize::try_from(self.row_window.end)
-                .map_err(|e| vortex_error::vortex_err!("window end overflow: {e}"))?;
-            array = array.slice(lo..hi)?;
-        }
-
+        array = slice(array)?;
         if !mask.all_true() {
             array = array.filter(mask)?;
         }

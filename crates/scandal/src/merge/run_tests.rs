@@ -314,7 +314,7 @@ fn leading_bound_must_include_full_keys_with_the_same_prefix() -> VortexResult<(
     Ok(())
 }
 
-fn nullable_pair(values: [i64; 2], valid: bool) -> Arc<Plan> {
+pub(super) fn nullable_pair(values: [i64; 2], valid: bool) -> Arc<Plan> {
     let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
     Arc::new(Plan::Struct {
         row_count: 1,

@@ -22,6 +22,7 @@ struct Partitions {
     files: usize,
     may_require_nested_stage: bool,
     has_lazy_nodes: bool,
+    preserves_physical_rows: bool,
 }
 
 impl Plan {
@@ -73,6 +74,7 @@ impl Plan {
         let mut files = 0;
         let mut may_require_nested_stage = false;
         let mut has_lazy_nodes = false;
+        let mut preserves_physical_rows = true;
         let mut exact = true;
         for (i, child) in children.iter().enumerate() {
             let domain = child.row_domain();
@@ -84,11 +86,13 @@ impl Plan {
             files += usize::from(child.is_unopened_file());
             may_require_nested_stage |= child.may_require_nested_stage();
             has_lazy_nodes |= child.has_lazy_nodes();
+            preserves_physical_rows &= child.preserves_physical_rows() && child.dtype() == &dtype;
         }
         let list = PartitionList(Arc::new(Partitions {
             files,
             may_require_nested_stage,
             has_lazy_nodes,
+            preserves_physical_rows,
             dtype,
             children: children.into_boxed_slice(),
             domain: if exact {
@@ -143,6 +147,10 @@ impl PartitionList {
     #[must_use]
     pub fn ends(&self) -> Option<&[u64]> {
         self.domain().exact_count().map(|_| self.0.ends.as_ref())
+    }
+
+    pub(super) fn preserves_physical_rows(&self) -> bool {
+        self.0.preserves_physical_rows
     }
 
     pub(super) fn has_lazy_nodes(&self) -> bool {

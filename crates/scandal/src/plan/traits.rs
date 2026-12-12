@@ -2082,6 +2082,15 @@ pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
         None
     }
 
+    /// Certifies that opening these partitions without a runtime query
+    /// preserves every physical position. This permits physical statistics
+    /// and disjoint source references to be used before opening children.
+    /// Sources that can prune partitions, apply deletes, or change visibility
+    /// must keep the default. A positional index alone is insufficient.
+    fn preserves_physical_rows(&self) -> bool {
+        false
+    }
+
     /// Materializes child `idx` on demand, optionally narrowing with a runtime [`super::ScanQuery`]
     /// (e.g. after parent zone pruning satisfied a conjunct or `Plan::Deleted` restricted rows).
     /// Passing `None` uses the sequence's compiled query.

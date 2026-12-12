@@ -20,7 +20,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, select};
 use vortex_array::aggregate_fn::fns::bounded_max::{BoundedMax, BoundedMaxOptions};
 use vortex_array::aggregate_fn::fns::bounded_min::{BoundedMin, BoundedMinOptions};
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -54,12 +54,15 @@ use vortex_layout::layouts::flat::{Flat, FlatLayout};
 use vortex_layout::layouts::struct_::{Struct, StructLayout};
 use vortex_layout::layouts::zoned::{Zoned, ZonedLayout};
 use vortex_layout::segments::SegmentId;
-use vortex_layout::{LayoutContext, LayoutRef, layout_children};
+use vortex_layout::{LayoutChildType, LayoutContext, LayoutRef, layout_children};
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
+use scandal::Waiter;
+use scandal::budget::SegmentBudget;
 use scandal::host::HostIoDriver;
 use scandal::io::{ByteRead, IoScheduler, Priority, ReadBatchBuilder, ReadBatchStep};
+use scandal::kernel::ZoneGallop;
 use scandal::merge::{Merge, MergeKey, MergeProgress, MergeStats};
 
 use crate::VortexRun;
@@ -69,6 +72,9 @@ const DEFAULT_ZONE_BLOCK_ROWS: usize = 8_192;
 
 /// Default variable-length bounded min/max truncation width (`64` bytes) matching upstream `ZonedLayout`.
 const DEFAULT_BOUNDED_STAT_BYTES: usize = 64;
+
+/// Drain at piece boundaries so the next piece starts with less than this much staged data.
+const STAGING_BYTES: usize = 64 * 1024;
 
 /// Telemetry recorded by [`VortexPassthroughWriter`] during LSM compaction.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -268,26 +274,17 @@ impl ColumnZoneBuilder {
         }
 
         if let Some(chunked) = source_field_layout.as_opt::<Chunked>() {
-            let mut cur = 0_u64;
             let mut out = Vec::new();
-            for idx in 0..chunked.nchildren() {
-                let c_len = chunked.child_row_count(idx);
-                let c_end = cur.saturating_add(c_len);
-                let lo = row_range.start.max(cur);
-                let hi = row_range.end.min(c_end);
-                if lo < hi {
-                    let Some(child) = source_field_layout.slot(idx)? else {
-                        return Ok(None);
-                    };
-                    let sub_range = (lo - cur)..(hi - cur);
-                    let Some(sub_pieces) =
-                        self.extract_from_source_zoned(&child, &sub_range, seg_buffers, session)?
-                    else {
-                        return Ok(None);
-                    };
-                    out.extend(sub_pieces);
-                }
-                cur = c_end;
+            for (idx, sub_range) in overlapping_chunks(chunked, row_range) {
+                let Some(child) = chunked.slot(idx)? else {
+                    return Ok(None);
+                };
+                let Some(sub_pieces) =
+                    self.extract_from_source_zoned(&child, &sub_range, seg_buffers, session)?
+                else {
+                    return Ok(None);
+                };
+                out.extend(sub_pieces);
             }
             return Ok(Some(out));
         }
@@ -633,15 +630,18 @@ fn default_zoned_aggregate_fns(dtype: &DType) -> Arc<[AggregateFnRef]> {
 
 /// Appends aligned Vortex segments to an in-memory / streaming output buffer and tracks `SegmentSpec`s.
 struct SegmentCollector {
+    /// File offset of the first byte still staged in memory.
+    written: u64,
     bytes: ByteBufferMut,
     specs: Vec<SegmentSpec>,
 }
 
 impl SegmentCollector {
     fn new() -> Self {
-        let mut bytes = ByteBufferMut::with_capacity(64 * 1024);
+        let mut bytes = ByteBufferMut::with_capacity(STAGING_BYTES);
         bytes.extend_from_slice(&MAGIC_BYTES);
         Self {
+            written: 0,
             bytes,
             specs: Vec::new(),
         }
@@ -656,14 +656,15 @@ impl SegmentCollector {
             u32::try_from(self.specs.len())
                 .map_err(|_| vortex_err!("SegmentId u32 overflow in VortexPassthroughWriter"))?,
         );
-        let align_usize = alignment.as_usize().max(1);
-        let cur_off = self.bytes.len();
-        let aligned_off = cur_off.next_multiple_of(align_usize);
-        let pad = aligned_off - cur_off;
+        let cur_off = self.current_offset()?;
+        let start_off = cur_off
+            .checked_next_multiple_of(alignment.as_usize() as u64)
+            .ok_or_else(|| vortex_err!("segment alignment overflow"))?;
+        let pad = usize::try_from(start_off - cur_off)
+            .map_err(|_| vortex_err!("segment padding overflow"))?;
         if pad > 0 {
             self.bytes.push_n(0u8, pad);
         }
-        let start_off = u64::try_from(self.bytes.len()).unwrap_or(0);
         let mut total_len = 0usize;
         for b in buffers {
             self.bytes.extend_from_slice(b.as_slice());
@@ -681,8 +682,18 @@ impl SegmentCollector {
         Ok(seg_id)
     }
 
-    fn current_offset(&self) -> u64 {
-        u64::try_from(self.bytes.len()).unwrap_or(0)
+    fn current_offset(&self) -> VortexResult<u64> {
+        self.written
+            .checked_add(self.bytes.len() as u64)
+            .ok_or_else(|| vortex_err!("file offset overflow"))
+    }
+
+    async fn drain<W: VortexWrite>(&mut self, sink: &mut W) -> VortexResult<()> {
+        let end = self.current_offset()?;
+        let body = std::mem::take(&mut self.bytes).freeze();
+        sink.write_all(body).await?;
+        self.written = end;
+        Ok(())
     }
 }
 
@@ -750,6 +761,16 @@ impl VortexPassthroughWriter {
 
     /// Verifies source identity before driving `merge` with its scheduler and writing all
     /// passthrough zones (zero-recompression byte splice!) and merged batches into `sink`.
+    ///
+    /// Start with a fresh merge and an empty sink. The first piece is written immediately.
+    /// Later writes stage at most 64 KiB plus one zone or batch, awaiting the sink before
+    /// advancing the merge. This limit applies only to staged data during the merge.
+    /// Layouts, segment specs and zone summaries grow with the output. Finalization can
+    /// additionally buffer a whole column's zone statistics and the serialized footer.
+    ///
+    /// Success includes shutting down the sink, even when passed by reference.
+    /// For object stores this commits the upload. Errors or cancellation can
+    /// leave a partial file. Discard the destination on failure.
     pub async fn compact<K, W>(
         mut self,
         merge: &mut Merge<K>,
@@ -762,6 +783,14 @@ impl VortexPassthroughWriter {
     {
         // Equal schemas and row counts do not identify a file. Check every
         // source before consuming any merge progress so callers can retry.
+        vortex_ensure!(
+            merge.is_fresh(),
+            "Passthrough compaction requires a fresh merge"
+        );
+        vortex_ensure!(
+            self.total_rows == 0 && self.segments.specs.is_empty(),
+            "Passthrough compaction requires an empty writer"
+        );
         vortex_ensure!(
             self.runs.len() == merge.num_sources(),
             "Writer has {} runs for {} merge sources",
@@ -799,20 +828,21 @@ impl VortexPassthroughWriter {
                 MergeProgress::Batch(batch) => {
                     self.write_recompressed_batch(batch).await?;
                 }
-                MergeProgress::Yield => {}
-                MergeProgress::Blocked(_) => {
-                    let completed = driver.drive_async(merge.scheduler(), 128).await;
-                    if completed == 0 {
-                        vortex_bail!(
-                            "Merge blocked on IoScheduler with 0 queued physical reads during compaction"
-                        );
-                    }
+                MergeProgress::Yield => continue,
+                MergeProgress::Blocked(waiter) => {
+                    drive_or_wait(merge.scheduler(), driver, waiter).await;
+                    continue;
                 }
                 MergeProgress::Done => break,
+            }
+            if self.segments.written == 0 || self.segments.bytes.len() >= STAGING_BYTES {
+                self.segments.drain(&mut sink).await?;
             }
         }
         let merge_stats = merge.stats();
         let (footer, write_stats) = self.finish(&mut sink).await?;
+        // A multipart sink can acknowledge a flush without uploading its tail.
+        sink.shutdown().await?;
         Ok(PassthroughWriteResult {
             footer,
             write_stats,
@@ -854,15 +884,6 @@ impl VortexPassthroughWriter {
         let nfields = self.struct_fields.nfields();
         let nullable_struct = self.dtype.is_nullable();
 
-        // Collect per-slot passthrough plans: every slot whose `row_range` maps to exact
-        // `FlatLayout` leaves is spliced verbatim (ZERO decompression, ZERO re-compression!),
-        // while any individual slot that uses a cross-zone shared `DictLayout` re-encodes only
-        // that slot's `[row_range)` slice!
-        enum SlotAction {
-            ZeroDecodeFlat { leaves: Vec<LayoutRef> },
-            ReencodeSlot { slot_layout: LayoutRef },
-        }
-
         let mut slot_actions: Vec<Option<SlotAction>> = Vec::with_capacity(nfields + 1);
         let mut needed_seg_ids: Vec<u32> = Vec::new();
 
@@ -874,11 +895,12 @@ impl VortexPassthroughWriter {
             let Some(slot_layout) = root.slot(slot_idx)? else {
                 vortex_bail!("PassthroughZone source root missing slot {slot_idx}");
             };
-            match extract_flat_leaves_for_range(&slot_layout, &row_range)? {
-                Some(leaves) => {
-                    for lf in &leaves {
-                        for sid in lf.segment_ids() {
-                            needed_seg_ids.push(*sid);
+            let action = SlotAction::plan(&slot_layout, &row_range)?;
+            match &action {
+                SlotAction::ZeroDecodeFlat { leaves } => {
+                    for leaf in leaves {
+                        for id in leaf.segment_ids() {
+                            needed_seg_ids.push(*id);
                         }
                     }
                     if slot_idx >= 1 && !nullable_struct {
@@ -888,13 +910,12 @@ impl VortexPassthroughWriter {
                             &mut needed_seg_ids,
                         )?;
                     }
-                    slot_actions.push(Some(SlotAction::ZeroDecodeFlat { leaves }));
                 }
-                None => {
-                    collect_data_segments_for_range(&slot_layout, &row_range, &mut needed_seg_ids)?;
-                    slot_actions.push(Some(SlotAction::ReencodeSlot { slot_layout }));
+                SlotAction::ReencodeSlot { layout, rows } => {
+                    collect_data_segments_for_range(layout, rows, &mut needed_seg_ids)?;
                 }
             }
+            slot_actions.push(Some(action));
         }
 
         needed_seg_ids.sort_unstable();
@@ -979,8 +1000,10 @@ impl VortexPassthroughWriter {
                         });
                     }
                 }
-                SlotAction::ReencodeSlot { slot_layout } => {
-                    let data_only_layout = unwrap_aux_wrappers(&slot_layout)?;
+                SlotAction::ReencodeSlot {
+                    layout: data_only_layout,
+                    rows,
+                } => {
                     let seg_source = Arc::new(FetchedMapSegmentSource {
                         map: seg_buffers.clone(),
                     });
@@ -994,9 +1017,7 @@ impl VortexPassthroughWriter {
                         usize::try_from(row_range.end.saturating_sub(row_range.start)).unwrap_or(0);
                     let mask = MaskFuture::ready(vortex_mask::Mask::new_true(len));
                     let expr = vortex_expr::root().bind(data_only_layout.dtype())?;
-                    let slot_arr = reader
-                        .projection_evaluation(&row_range, &expr, mask)?
-                        .await?;
+                    let slot_arr = reader.projection_evaluation(&rows, &expr, mask)?.await?;
                     let slot_arr = strip_shared_for_serialize(slot_arr, &self.session)?;
 
                     let bufs = slot_arr.serialize(
@@ -1135,7 +1156,9 @@ impl VortexPassthroughWriter {
 
     /// Finalizes the output `StructLayout` (wrapping each column in exact `ZonedLayout`s with
     /// freshly serialized auxiliary zone-stats segments), serializes the Vortex `Footer` +
-    /// postscript + 8-byte `VTXF` EOF, and writes the complete `.vortex` file to `sink`.
+    /// postscript + 8-byte `VTXF` EOF, and flushes the complete `.vortex` file to `sink`.
+    /// Manual callers retain responsibility for shutting down the sink to
+    /// commit multipart uploads. [`Self::compact`] handles this automatically.
     pub async fn finish<W>(mut self, sink: &mut W) -> VortexResult<(Footer, PassthroughWriteStats)>
     where
         W: VortexWrite + Unpin,
@@ -1175,11 +1198,14 @@ impl VortexPassthroughWriter {
             };
 
             struct_children.push(final_col_layout);
+            if self.segments.written != 0 && self.segments.bytes.len() >= STAGING_BYTES {
+                self.segments.drain(sink).await?;
+            }
         }
 
         let root_layout =
             StructLayout::new(self.total_rows, self.dtype.clone(), struct_children).into_layout();
-        let footer_offset = self.segments.current_offset();
+        let footer_offset = self.segments.current_offset()?;
         let segment_specs: Arc<[SegmentSpec]> = self.segments.specs.into();
         let array_read_ctx = ReadContext::new(self.array_ctx.to_ids());
 
@@ -1191,9 +1217,10 @@ impl VortexPassthroughWriter {
             .with_offset(footer_offset)
             .serialize()?;
 
-        let body = self.segments.bytes.freeze();
-        let mut total_written = u64::try_from(body.len()).unwrap_or(0);
-        sink.write_all(body).await?;
+        let mut total_written = footer_offset;
+        if !self.segments.bytes.is_empty() {
+            sink.write_all(self.segments.bytes.freeze()).await?;
+        }
         for fb in footer_buffers {
             total_written = total_written.saturating_add(u64::try_from(fb.len()).unwrap_or(0));
             sink.write_all(fb).await?;
@@ -1457,51 +1484,92 @@ fn unwrap_aux_wrappers(layout: &LayoutRef) -> VortexResult<LayoutRef> {
     Ok(Arc::clone(layout))
 }
 
-/// Walks `layout` (`Zoned` -> `Chunked` -> `Flat`) and returns the exact sequence of `FlatLayout`
-/// children whose union equals `row_range`, or `Ok(None)` if `row_range` cuts inside an indivisible
-/// leaf or traverses a cross-zone `DictLayout` / `ListLayout`.
-fn extract_flat_leaves_for_range(
-    layout: &LayoutRef,
-    row_range: &Range<u64>,
-) -> VortexResult<Option<Vec<LayoutRef>>> {
-    if row_range.is_empty() {
-        return Ok(Some(Vec::new()));
-    }
-    let unwrapped = unwrap_aux_wrappers(layout)?;
-    if unwrapped.is::<Flat>() {
-        if row_range.start == 0 && row_range.end == unwrapped.row_count() {
-            return Ok(Some(vec![unwrapped]));
+/// Seek in Vortex's existing chunk offsets without materializing any children.
+/// The last start at or before the requested row skips repeated offsets from
+/// empty chunks. Return only nonempty intersections in child-local coordinates.
+fn overlapping_chunks(
+    layout: &ChunkedLayout,
+    rows: &Range<u64>,
+) -> impl Iterator<Item = (usize, Range<u64>)> {
+    let offset = move |idx| {
+        let Some(LayoutChildType::Chunk((_, start))) = layout.slot_type(idx) else {
+            unreachable!("every ChunkedLayout child has a row offset")
+        };
+        start
+    };
+    let n = layout.nchildren();
+    let first =
+        ZoneGallop::partition_point_from(0, n, |i| offset(i) <= rows.start).saturating_sub(1);
+    (first..n)
+        .map(move |i| (i, offset(i)))
+        .take_while(move |&(_, start)| start < rows.end)
+        .filter_map(move |(i, start)| {
+            let lo = rows.start.saturating_sub(start);
+            let hi = (rows.end - start).min(layout.child_row_count(i));
+            (lo < hi).then_some((i, lo..hi))
+        })
+}
+
+/// Decide each column independently. Building a reader on the original
+/// chunked layout would allocate one reader slot per chunk for every zone.
+enum SlotAction {
+    ZeroDecodeFlat { leaves: Vec<LayoutRef> },
+    ReencodeSlot { layout: LayoutRef, rows: Range<u64> },
+}
+
+impl SlotAction {
+    fn plan(layout: &LayoutRef, rows: &Range<u64>) -> VortexResult<Self> {
+        let mut pieces = Vec::new();
+        Self::collect(layout, rows, &mut pieces)?;
+        let mut total = 0_u64;
+        let mut selected = 0_u64;
+        let mut splice = true;
+        let start = pieces.first().map_or(0, |(_, r)| r.start);
+        let mut leaves = Vec::with_capacity(pieces.len());
+        for (piece, range) in pieces {
+            splice &= piece.is::<Flat>() && range.start == 0 && range.end == piece.row_count();
+            total = total
+                .checked_add(piece.row_count())
+                .ok_or_else(|| vortex_err!("chunk coverage overflow"))?;
+            selected += range.end - range.start;
+            leaves.push(piece);
         }
-        return Ok(None);
+        vortex_ensure!(
+            selected == rows.end - rows.start,
+            "incomplete passthrough coverage"
+        );
+        if splice {
+            Ok(Self::ZeroDecodeFlat { leaves })
+        } else {
+            Ok(Self::ReencodeSlot {
+                layout: assemble_column_data_layout(total, layout.dtype().clone(), leaves),
+                rows: start..start + selected,
+            })
+        }
     }
-    if let Some(chunked) = unwrapped.as_opt::<Chunked>() {
-        let n = chunked.nchildren();
-        let mut cur = 0_u64;
-        let mut out = Vec::new();
-        for idx in 0..n {
-            let c_len = chunked.child_row_count(idx);
-            let c_end = cur.saturating_add(c_len);
-            let lo = row_range.start.max(cur);
-            let hi = row_range.end.min(c_end);
-            if lo < hi {
-                let Some(child) = unwrapped.slot(idx)? else {
-                    return Ok(None);
-                };
-                let sub_range = (lo - cur)..(hi - cur);
-                let Some(sub_leaves) = extract_flat_leaves_for_range(&child, &sub_range)? else {
-                    return Ok(None);
-                };
-                out.extend(sub_leaves);
+
+    fn collect(
+        layout: &LayoutRef,
+        rows: &Range<u64>,
+        pieces: &mut Vec<(LayoutRef, Range<u64>)>,
+    ) -> VortexResult<()> {
+        let data = unwrap_aux_wrappers(layout)?;
+        vortex_ensure!(
+            rows.end <= data.row_count(),
+            "passthrough range outside layout"
+        );
+        if let Some(chunks) = data.as_opt::<Chunked>() {
+            for (index, range) in overlapping_chunks(chunks, rows) {
+                let child = chunks
+                    .slot(index)?
+                    .ok_or_else(|| vortex_err!("missing chunk {index}"))?;
+                Self::collect(&child, &range, pieces)?;
             }
-            cur = c_end;
+        } else if !rows.is_empty() {
+            pieces.push((data, rows.clone()));
         }
-        let covered: u64 = out.iter().map(|l| l.row_count()).sum();
-        if covered == row_range.end.saturating_sub(row_range.start) {
-            return Ok(Some(out));
-        }
-        return Ok(None);
+        Ok(())
     }
-    Ok(None)
 }
 
 /// Collects `ZonedLayout` auxiliary stats segment IDs overlapping `row_range` (handling both
@@ -1529,18 +1597,10 @@ fn collect_zoned_stats_segments_for_range(
         return Ok(());
     }
     if let Some(chunked) = layout.as_opt::<Chunked>() {
-        let mut cur = 0_u64;
-        for idx in 0..chunked.nchildren() {
-            let c_len = chunked.child_row_count(idx);
-            let c_end = cur.saturating_add(c_len);
-            let lo = row_range.start.max(cur);
-            let hi = row_range.end.min(c_end);
-            if lo < hi
-                && let Some(child) = layout.slot(idx)?
-            {
-                collect_zoned_stats_segments_for_range(&child, &((lo - cur)..(hi - cur)), out)?;
+        for (idx, sub_range) in overlapping_chunks(chunked, row_range) {
+            if let Some(child) = chunked.slot(idx)? {
+                collect_zoned_stats_segments_for_range(&child, &sub_range, out)?;
             }
-            cur = c_end;
         }
     }
     Ok(())
@@ -1564,18 +1624,10 @@ fn collect_data_segments_for_range(
         return Ok(());
     }
     if let Some(chunked) = unwrapped.as_opt::<Chunked>() {
-        let mut cur = 0_u64;
-        for idx in 0..chunked.nchildren() {
-            let c_len = chunked.child_row_count(idx);
-            let c_end = cur.saturating_add(c_len);
-            let lo = row_range.start.max(cur);
-            let hi = row_range.end.min(c_end);
-            if lo < hi
-                && let Some(child) = unwrapped.slot(idx)?
-            {
-                collect_data_segments_for_range(&child, &((lo - cur)..(hi - cur)), out)?;
+        for (idx, sub_range) in overlapping_chunks(chunked, row_range) {
+            if let Some(child) = chunked.slot(idx)? {
+                collect_data_segments_for_range(&child, &sub_range, out)?;
             }
-            cur = c_end;
         }
         return Ok(());
     }
@@ -1604,6 +1656,23 @@ fn collect_data_segments_for_range(
         }
     }
     Ok(())
+}
+
+/// Another driver may already own the read, or a grant may be unavailable.
+/// Snapshot both epochs before draining so a racing release cannot strand us.
+async fn drive_or_wait(scheduler: &Arc<IoScheduler>, driver: &dyn HostIoDriver, blocked: Waiter) {
+    let demand = scheduler.driver_waiter();
+    let budget = scheduler.budget().map(SegmentBudget::waiter);
+    if driver.drive_async(scheduler, 128).await != 0 {
+        return;
+    }
+
+    let progress = select(blocked.wait(), demand.wait());
+    if let Some(grant) = budget.filter(|_| scheduler.has_waiting_demand()) {
+        let _ = select(progress, grant.wait()).await;
+    } else {
+        let _ = progress.await;
+    }
 }
 
 async fn fetch_raw_segments(
@@ -1642,14 +1711,7 @@ async fn fetch_raw_segments(
                 }
                 return Ok(map);
             }
-            ReadBatchStep::Blocked(_) => {
-                let n = driver.drive_async(scheduler, 128).await;
-                if n == 0 {
-                    vortex_bail!(
-                        "fetch_raw_segments blocked on IoScheduler with 0 queued physical reads"
-                    );
-                }
-            }
+            ReadBatchStep::Blocked(waiter) => drive_or_wait(scheduler, driver, waiter).await,
         }
     }
 }
@@ -1859,5 +1921,103 @@ impl vortex_layout::segments::SegmentSource for FetchedMapSegmentSource {
             .cloned()
             .ok_or_else(|| vortex_err!("SegmentId({id}) not in FetchedMapSegmentSource"));
         Box::pin(futures::future::ready(res))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::FutureExt;
+    use scandal::host::MemoryObjectDriver;
+    use scandal::io::{IoLimits, ObjectSpec, ReadResult, ReadTarget};
+
+    use super::*;
+
+    #[test]
+    fn zero_dispatch_observes_another_drivers_completion() -> VortexResult<()> {
+        for complete_before_drain in [false, true] {
+            let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+            let object = scheduler.register(ObjectSpec::nvme("shared", Some(64)));
+            let scope = scheduler.scope();
+            let mut session = scope.session();
+            let mut builder = ReadBatchBuilder::with_capacity(1);
+            builder.add_fetch(ReadTarget::new(object, ByteRead::range(0, 64)));
+            let batch = session.submit_batch(builder, Priority::Demand);
+            scope.flush(&mut session);
+            let ReadBatchStep::Blocked(waiter) = batch.poll() else {
+                vortex_bail!("expected an outstanding read");
+            };
+
+            let mut reads = Vec::new();
+            assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+            let driver = MemoryObjectDriver::new();
+            let mut progress = Box::pin(drive_or_wait(&scheduler, &driver, waiter));
+            if !complete_before_drain {
+                assert!(progress.as_mut().now_or_never().is_none());
+            }
+            let payload = BufferHandle::new_host(ByteBuffer::full(42, 64));
+            scheduler.complete(reads[0].id, Ok(ReadResult::new(payload, None)));
+            assert_eq!(progress.now_or_never(), Some(()));
+            assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_chunk_ranges_match_flat_row_ownership() -> VortexResult<()> {
+        let dtype = DType::Bool(Nullability::NonNullable);
+        let flat = |rows, id: u32| {
+            FlatLayout::new(
+                rows,
+                dtype.clone(),
+                SegmentId::from(id),
+                ReadContext::new([]),
+            )
+            .into_layout()
+        };
+        let group = |rows, children| {
+            ChunkedLayout::new(rows, dtype.clone(), layout_children(children)).into_layout()
+        };
+        let inner = group(4, vec![flat(0, 2), flat(3, 3), flat(0, 4), flat(1, 5)]);
+        let root = group(
+            8,
+            vec![flat(2, 0), flat(0, 1), inner, flat(2, 6), flat(0, 7)],
+        );
+        let owners = [0_u32, 0, 3, 3, 3, 5, 6, 6];
+        for start in 0..=owners.len() {
+            for end in start..=owners.len() {
+                let mut expected = owners[start..end].to_vec();
+                expected.dedup();
+                let rows = start as u64..end as u64;
+                let mut segments = Vec::new();
+                collect_data_segments_for_range(&root, &rows, &mut segments)?;
+                assert_eq!(segments, expected, "{rows:?}");
+                let aligned = |i| i == 0 || i == owners.len() || owners[i - 1] != owners[i];
+                match SlotAction::plan(&root, &rows)? {
+                    SlotAction::ZeroDecodeFlat { leaves } => {
+                        assert!(rows.is_empty() || (aligned(start) && aligned(end)));
+                        assert_eq!(leaves.len(), expected.len());
+                    }
+                    SlotAction::ReencodeSlot {
+                        layout,
+                        rows: local,
+                    } => {
+                        assert!(!aligned(start) || !aligned(end));
+                        let mut actual = Vec::new();
+                        collect_data_segments_for_range(&layout, &local, &mut actual)?;
+                        assert_eq!(actual, expected);
+                        assert_eq!(local.end - local.start, rows.end - rows.start);
+                        assert_eq!(
+                            local.start,
+                            owners[..start]
+                                .iter()
+                                .rev()
+                                .take_while(|&&key| key == owners[start])
+                                .count() as u64
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

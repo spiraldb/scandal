@@ -4,10 +4,18 @@ pub(crate) mod cluster;
 pub(crate) mod combine;
 pub mod driver;
 pub mod key;
+mod overlap;
+mod page;
 pub(crate) mod plan_io;
 mod projection;
+mod reads;
+#[cfg(test)]
+mod retention_tests;
 pub(crate) mod slice_merger;
 pub mod state;
+#[cfg(test)]
+mod streaming_tests;
+mod winners;
 
 pub use crate::kernel::{CompositeKeySpec, RowKey, RowKeyTable, RowKeyView, SortKeyColumn};
 pub use driver::Merge;

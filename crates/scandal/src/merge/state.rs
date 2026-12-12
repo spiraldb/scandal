@@ -45,6 +45,10 @@ pub struct MergeStats {
     pub passthrough_rows: u64,
     /// Number of overlapping multi-run key windows merged via `LoserTree`.
     pub merged_windows: usize,
+    /// Number of source key pages decoded. Retained suffixes do not count again.
+    pub key_pages: usize,
+    /// Peak visible rows across resident key pages (including retained backing arrays).
+    pub peak_buffered_rows: usize,
     /// Total rows emitted in `MergeProgress::Batch` arrays from overlapping windows.
     pub rows_emitted: u64,
     /// Older duplicate rows discarded by `LastWriteWins` BEFORE payload I/O & decode!
@@ -64,8 +68,9 @@ pub struct MergeStats {
 /// 5-arm progress result returned by [`super::Merge::step_io`].
 #[derive(Debug)]
 pub enum MergeProgress {
-    /// Entire non-overlapping zone (`has_nulls == false`) strictly before every other live run,
-    /// returned with its source `Plan` and `row_range` with **0 key decode and 0 payload I/O**!
+    /// A disjoint zone that can be copied without a key or payload read.
+    /// The range is in the source plan's physical coordinates, before deletes.
+    /// Every position in it is visible. Earlier positions may have been removed.
     PassthroughZone {
         source_idx: usize,
         plan: Arc<Plan>,
