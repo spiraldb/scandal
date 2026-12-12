@@ -11,8 +11,9 @@ use std::sync::Arc;
 
 use arrow_schema::SortOptions;
 use scandal::compile::EvidenceEvaluator;
-use scandal::format::{FileMetadata, ZoneAnswers, ZoneGrain};
+use scandal::format::{ZoneAnswers, ZoneGrain};
 use scandal::plan::{AggRequest, FieldId, IsSortedDescending};
+use scandal::source::ScanSource;
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -80,7 +81,7 @@ impl TableZones {
     /// file is fully described: a proven null count (or a non-nullable column), a proven-zero
     /// `NaN` count for floats, and exact comparable bounds wherever it holds a value.
     pub(crate) fn read(
-        cached_files: &[Arc<dyn FileMetadata>],
+        cached_files: &[Arc<dyn ScanSource>],
         col: FieldId,
         grain: ZoneGrain,
         is_nullable: bool,

@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use datafusion::common::{DataFusionError, Result as DFResult};
-use scandal::format::{FilePlan, FileScanRequest};
+use scandal::format::FileScanRequest;
 use scandal::io::ObjectId;
 use scandal::plan::{IoCx, Plan};
 use scandal::scan::Scan;
+use scandal::source::FilePlan;
 use scandal_tokio::SharedIoPump;
 
 use crate::provider::{ScandalFile, drive_with_pump, vortex_to_df_err};

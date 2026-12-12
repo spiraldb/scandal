@@ -12,9 +12,10 @@ use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions};
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
-use crate::format::{FileMetadata, ZoneAnswers, ZoneGrain};
+use crate::format::{ZoneAnswers, ZoneGrain};
 use crate::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use crate::plan::{AggRequest, FieldId, ValueBound, ValueBoundOptions};
+use crate::source::ScanSource;
 
 /// Index of each question in the request list.
 const LOWER: usize = 0;
@@ -31,7 +32,7 @@ impl<K: ProbeKey> ZoneKeySpan<K> {
     /// be bounded.
     #[must_use]
     pub fn for_file(
-        file: &dyn FileMetadata,
+        file: &dyn ScanSource,
         key: FieldId,
         order: SortOrder,
         ctx: &mut ExecutionCtx,
@@ -43,7 +44,7 @@ impl<K: ProbeKey> ZoneKeySpan<K> {
 
     /// The questions [`Self::from_answers`] reads: lower bound, upper bound, null count, and for
     /// float keys the `NaN` count, since bounds leave `NaN` out.
-    fn questions(file: &dyn FileMetadata, key: FieldId) -> Option<Vec<AggRequest>> {
+    fn questions(file: &dyn ScanSource, key: FieldId) -> Option<Vec<AggRequest>> {
         let ask = |func| AggRequest::top_field(file.dtype(), key, func).ok();
         let mut requests = vec![
             ask(ValueBound.bind(ValueBoundOptions { upper: false }))?,

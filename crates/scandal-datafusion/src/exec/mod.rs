@@ -356,7 +356,7 @@ impl ScandalExec {
     }
 
     /// Every file's metadata, when registration kept all of it.
-    pub(crate) fn all_file_metadata(&self) -> Option<Vec<Arc<dyn scandal::format::FileMetadata>>> {
+    pub(crate) fn all_file_metadata(&self) -> Option<Vec<Arc<dyn scandal::source::ScanSource>>> {
         self.files
             .iter()
             .map(|file| file.metadata().map(Arc::clone))

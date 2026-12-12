@@ -14,11 +14,10 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use scandal::format::{
-    FileFormat, FileMetadata, FilePlan, FileScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain,
-};
+use scandal::format::{FileFormat, FileScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectId;
 use scandal::plan::{AggRequest, IoCx};
+use scandal::source::{FilePlan, ScanSource};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
@@ -44,10 +43,10 @@ impl FileFormat for OrcFormat {
         &'a self,
         object: ObjectId,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn FileMetadata>>> {
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn ScanSource>>> {
         async move {
             let file = OrcFileMetadata::open(object, io).await?;
-            Ok(Arc::new(file) as Arc<dyn FileMetadata>)
+            Ok(Arc::new(file) as Arc<dyn ScanSource>)
         }
         .boxed()
     }
@@ -94,7 +93,7 @@ impl OrcFileMetadata {
     }
 }
 
-impl FileMetadata for OrcFileMetadata {
+impl ScanSource for OrcFileMetadata {
     fn dtype(&self) -> &DType {
         &self.dtype
     }

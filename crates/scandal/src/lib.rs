@@ -58,6 +58,7 @@ pub mod plan;
 pub mod probe;
 pub mod scan;
 pub mod session;
+pub mod source;
 #[cfg(feature = "probe")]
 pub mod semi_join {
     pub use crate::probe::sorted::*;

@@ -8,11 +8,11 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::format::FileMetadata;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId,
     NumericalAggregateOpts,
 };
+use scandal::source::ScanSource;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;

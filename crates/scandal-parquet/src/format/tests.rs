@@ -14,9 +14,10 @@ use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_error::{VortexResult, vortex_err};
 
 use scandal::compile::Blueprint;
-use scandal::format::{FileMetadata, FileScanRequest, ScanHints, ZoneGrain};
+use scandal::format::{FileScanRequest, ScanHints, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::{AggRequest, ColMask, FieldId, IoCx, Plan, bound};
+use scandal::source::ScanSource;
 
 use super::ParquetFileMetadata;
 use crate::ParquetSession;

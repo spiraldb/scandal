@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use datafusion::common::Result as DFResult;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::format::{FileMetadata, FileScanRequest, OrderedScanHint, ScanHints};
+use scandal::format::{FileScanRequest, OrderedScanHint, ScanHints};
 use scandal::io::{IoScheduler, ObjectId};
 use scandal::kernel::{ProbeKey, SortDirection, ZoneKeySpan};
 use scandal::plan::{ColMask, IoCx};
 use scandal::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode};
+use scandal::source::ScanSource;
 use scandal_tokio::SharedIoPump;
 use vortex_array::ExecutionCtx;
 
@@ -25,7 +26,7 @@ impl ScandalSortedProbeExec {
     #[expect(clippy::too_many_arguments)]
     pub(super) async fn plan_cached_probes<K: ProbeKey + 'static>(
         &self,
-        file: &dyn FileMetadata,
+        file: &dyn ScanSource,
         object: ObjectId,
         proj_cols: &ColMask,
         keys: &[K],

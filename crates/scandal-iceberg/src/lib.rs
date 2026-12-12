@@ -1,5 +1,5 @@
 //! Iceberg v2/v3 positional deletes, Puffin Deletion Vectors, `IcebergSnapshotNode`, and
-//! [`IcebergDataFile`]: an Iceberg data file as a [`scandal::format::FileMetadata`].
+//! [`IcebergDataFile`]: an Iceberg data file as a [`scandal::source::ScanSource`].
 
 pub mod data_file;
 pub mod pos_delete;

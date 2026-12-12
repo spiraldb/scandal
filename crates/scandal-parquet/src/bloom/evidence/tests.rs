@@ -13,11 +13,12 @@ use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_err};
 
 use scandal::compile::Blueprint;
-use scandal::format::{FileMetadata, FileScanRequest, IndexProbeCounters, IndexProbeCounts};
+use scandal::format::{FileScanRequest, IndexProbeCounters, IndexProbeCounts};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
     ColMask, EvidenceCost, EvidenceSource, FieldId, IndexEvidence, IoCx, Plan, bound,
 };
+use scandal::source::ScanSource;
 
 use crate::ParquetSession;
 use crate::format::ParquetFileMetadata;

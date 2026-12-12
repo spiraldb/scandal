@@ -4,8 +4,9 @@
 use std::sync::Arc;
 
 use scandal::compile::{Blueprint, CompiledConjunct};
-use scandal::format::{FileMetadata, FileScanRequest, ScanHints};
+use scandal::format::{FileScanRequest, ScanHints};
 use scandal::plan::{ColMask, FieldId, bound};
+use scandal::source::ScanSource;
 use vortex_array::ArrayRef;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -15,7 +16,7 @@ use vortex_error::VortexResult;
 use super::{Fixture, Nulls, ROWS, columns, exec_ctx, value};
 
 /// A blueprint projecting every column, filtered to `id >= min_id` when given.
-fn blueprint(file: &dyn FileMetadata, min_id: Option<i64>) -> VortexResult<Arc<Blueprint>> {
+fn blueprint(file: &dyn ScanSource, min_id: Option<i64>) -> VortexResult<Arc<Blueprint>> {
     let dtype = file.dtype();
     let filter = min_id.map(|v| bound::gt_eq(bound::col("id", dtype.clone()), bound::lit(v)));
     let all = (0..6).map(FieldId).collect();

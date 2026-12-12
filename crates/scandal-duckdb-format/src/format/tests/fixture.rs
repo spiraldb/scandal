@@ -7,11 +7,12 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use scandal::compile::Blueprint;
-use scandal::format::{FileFormat, FileMetadata, FileScanRequest};
+use scandal::format::{FileFormat, FileScanRequest};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan, bound};
 use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::source::ScanSource;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::dtype::DType;
@@ -94,7 +95,7 @@ impl Fixture {
         vortex_bail!("I/O did not complete")
     }
 
-    pub(super) fn open(&self, table: &str) -> VortexResult<Arc<dyn FileMetadata>> {
+    pub(super) fn open(&self, table: &str) -> VortexResult<Arc<dyn ScanSource>> {
         let format = DuckDbFormat::table(table);
         with_io!(self, io, self.block_on(format.open(self.object, &mut io)))
     }

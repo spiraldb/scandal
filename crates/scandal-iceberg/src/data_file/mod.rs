@@ -1,4 +1,4 @@
-//! [`IcebergDataFile`]: one Iceberg data file as a [`FileMetadata`].
+//! [`IcebergDataFile`]: one Iceberg data file as a [`ScanSource`].
 //!
 //! Iceberg is a table of data files, not a file format. Each data file is stored in some
 //! [`FileFormat`] (Parquet, Vortex) that the host passes in, and its manifest entry carries the
@@ -16,11 +16,10 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
-use scandal::format::{
-    FileFormat, FileMetadata, FilePlan, FileScanRequest, ZoneAnswers, ZoneGrain,
-};
+use scandal::format::{FileFormat, FileScanRequest, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectId;
 use scandal::plan::{AggRequest, FieldId, IoCx, Plan, RowSet};
+use scandal::source::{FilePlan, ScanSource};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
@@ -69,7 +68,7 @@ pub struct IcebergDataFile {
     deletes: Option<IcebergDeletes>,
     format: Arc<dyn FileFormat>,
     /// The inner file's metadata, opened by the first plan that survives manifest pruning.
-    inner: OnceLock<Arc<dyn FileMetadata>>,
+    inner: OnceLock<Arc<dyn ScanSource>>,
     /// The parsed Puffin deletion vector, read by the first scan that needs it.
     deletion_vector: Arc<OnceLock<RowSet>>,
 }
@@ -100,7 +99,7 @@ impl IcebergDataFile {
         &self,
         object: ObjectId,
         io: &mut IoCx<'_>,
-    ) -> VortexResult<&Arc<dyn FileMetadata>> {
+    ) -> VortexResult<&Arc<dyn ScanSource>> {
         if let Some(inner) = self.inner.get() {
             return Ok(inner);
         }
@@ -133,7 +132,7 @@ impl IcebergDataFile {
     }
 }
 
-impl FileMetadata for IcebergDataFile {
+impl ScanSource for IcebergDataFile {
     fn dtype(&self) -> &DType {
         &self.bounds.dtype
     }

@@ -16,11 +16,11 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
 use scandal::format::{
-    FileFormat, FileMetadata, FileOpenOptions, FilePlan, FileScanRequest, ZoneAnswerCache,
-    ZoneAnswers, ZoneGrain,
+    FileFormat, FileOpenOptions, FileScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain,
 };
 use scandal::io::ObjectId;
 use scandal::plan::{AggRequest, ColMask, FieldId, IoCx};
+use scandal::source::{FilePlan, ScanSource};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
@@ -56,10 +56,10 @@ impl FileFormat for ParquetFormat {
         &'a self,
         object: ObjectId,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn FileMetadata>>> {
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn ScanSource>>> {
         async move {
             let file = ParquetFileMetadata::open(object, self.session.clone(), io).await?;
-            Ok(Arc::new(file) as Arc<dyn FileMetadata>)
+            Ok(Arc::new(file) as Arc<dyn ScanSource>)
         }
         .boxed()
     }
@@ -69,12 +69,12 @@ impl FileFormat for ParquetFormat {
         object: ObjectId,
         options: FileOpenOptions,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn FileMetadata>>> {
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn ScanSource>>> {
         async move {
             let session = self.session.clone();
             if options.all_finest_zones {
                 let file = ParquetFileMetadata::open_with_page_indexes(object, session, io).await?;
-                return Ok(Arc::new(file) as Arc<dyn FileMetadata>);
+                return Ok(Arc::new(file) as Arc<dyn ScanSource>);
             }
             let file = ParquetFileMetadata::open_with_column_page_indexes(
                 object,
@@ -83,7 +83,7 @@ impl FileFormat for ParquetFormat {
                 io,
             )
             .await?;
-            Ok(Arc::new(file) as Arc<dyn FileMetadata>)
+            Ok(Arc::new(file) as Arc<dyn ScanSource>)
         }
         .boxed()
     }
@@ -92,7 +92,7 @@ impl FileFormat for ParquetFormat {
 /// A Parquet file's footer, its column mapping, and its page indexes when they are resident.
 ///
 /// Opened with [`Self::open`], only the footer is in memory: zone answers come from row-group
-/// statistics, and each [`FileMetadata::plan`] reads the page indexes of the row groups and
+/// statistics, and each [`ScanSource::plan`] reads the page indexes of the row groups and
 /// columns it keeps, without keeping them here. [`Self::open_with_column_page_indexes`] also
 /// keeps the named columns' page indexes, so their zone answers come from pages; and
 /// [`Self::open_with_page_indexes`] keeps every page index, so planning reads no metadata.
@@ -153,7 +153,7 @@ impl ParquetFileMetadata {
     }
 }
 
-impl FileMetadata for ParquetFileMetadata {
+impl ScanSource for ParquetFileMetadata {
     fn dtype(&self) -> &DType {
         self.schema_map.vortex_dtype()
     }

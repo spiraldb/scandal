@@ -11,7 +11,7 @@ use parquet::file::properties::WriterProperties;
 use roaring::RoaringTreemap;
 use rustc_hash::FxHashMap;
 use scandal::compile::{Blueprint, ZoneStats};
-use scandal::format::{FileFormat, FileMetadata, FilePlan, FileScanRequest};
+use scandal::format::{FileFormat, FileScanRequest};
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
@@ -20,6 +20,7 @@ use scandal::plan::{
     Plan, ValueBound, ValueBoundOptions, bound,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::source::{FilePlan, ScanSource};
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -72,7 +73,7 @@ impl Store {
         &mut self,
         format: &dyn FileFormat,
         object: ObjectId,
-    ) -> VortexResult<Arc<dyn FileMetadata>> {
+    ) -> VortexResult<Arc<dyn ScanSource>> {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
         let mut session = scheduler.session(&scope);
@@ -83,7 +84,7 @@ impl Store {
     /// Plans `request` against `file`, stored as `object`.
     fn plan(
         &mut self,
-        file: &dyn FileMetadata,
+        file: &dyn ScanSource,
         object: ObjectId,
         request: &FileScanRequest,
     ) -> VortexResult<FilePlan> {

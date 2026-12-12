@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
-use scandal::format::{FilePlan, FileScanRequest};
+use scandal::format::FileScanRequest;
 use scandal::io::{IoRequest, ObjectId};
 use scandal::plan::{
     AggRequest, EvalCx, EvidenceSource, FieldMaskOps, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
     ZoneBounds, ZoneMask,
 };
+use scandal::source::FilePlan;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::{DType, Field};
 use vortex_array::expr::BoundExpression;

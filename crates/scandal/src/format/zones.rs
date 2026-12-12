@@ -18,7 +18,7 @@ use vortex_error::{VortexResult, vortex_bail};
 use crate::compile::ZoneStats;
 use crate::plan::{AggRequest, FieldId, IsSortedDescending, UpperBound, ValueBound};
 
-/// Which zones a [`FileMetadata::zone_aggregates`](super::FileMetadata::zone_aggregates) answer
+/// Which zones a [`ScanSource::zone_aggregates`](crate::source::ScanSource::zone_aggregates) answer
 /// covers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ZoneGrain {

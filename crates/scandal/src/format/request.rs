@@ -34,13 +34,13 @@ pub struct FileScanRequest {
     /// How the engine will consume the plan.
     pub hints: ScanHints,
     /// Rows deleted from the file by something outside it (an Iceberg deletion vector, say), as
-    /// file row ordinals: row `n` is the `n`th row of [`FileMetadata::row_count`].
+    /// file row ordinals: row `n` is the `n`th row of [`ScanSource::row_count`].
     ///
     /// A format applies them to whatever part of the file it plans, wrapping each chunk it keeps
     /// in a [`crate::plan::Plan::Deleted`] over [`ChunkDeletes`] so pruning still works. A format
     /// that cannot place its chunks in file rows must fail the plan rather than ignore them.
     ///
-    /// [`FileMetadata::row_count`]: super::FileMetadata::row_count
+    /// [`ScanSource::row_count`]: crate::source::ScanSource::row_count
     /// [`ChunkDeletes`]: crate::plan::ChunkDeletes
     pub deletes: Option<Arc<dyn DeleteSource>>,
 }

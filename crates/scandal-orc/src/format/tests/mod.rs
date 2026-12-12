@@ -11,11 +11,12 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::format::{FileFormat, FileMetadata, FilePlan, FileScanRequest};
+use scandal::format::{FileFormat, FileScanRequest};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::plan::IoCx;
 use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::source::{FilePlan, ScanSource};
 use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
@@ -186,7 +187,7 @@ impl Fixture {
         vortex_bail!("ORC future did not resolve")
     }
 
-    fn open(&self) -> VortexResult<Arc<dyn FileMetadata>> {
+    fn open(&self) -> VortexResult<Arc<dyn ScanSource>> {
         self.with_io(|io| self.block_on(OrcFormat.open(self.object, io)))
     }
 
@@ -194,7 +195,7 @@ impl Fixture {
         self.with_io(|io| self.block_on(OrcFileMetadata::open(self.object, io)))
     }
 
-    fn plan(&self, file: &dyn FileMetadata, request: &FileScanRequest) -> VortexResult<FilePlan> {
+    fn plan(&self, file: &dyn ScanSource, request: &FileScanRequest) -> VortexResult<FilePlan> {
         self.with_io(|io| self.block_on(file.plan(self.object, request, io)))
     }
 

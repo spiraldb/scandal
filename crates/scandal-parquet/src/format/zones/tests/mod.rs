@@ -18,11 +18,12 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader, SortingColumn};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::format::{FileMetadata, ZoneAnswers, ZoneGrain};
+use scandal::format::{ZoneAnswers, ZoneGrain};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IsSortedDescending,
     NumericalAggregateOpts,
 };
+use scandal::source::ScanSource;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::aggregate_fn::fns::max::Max;

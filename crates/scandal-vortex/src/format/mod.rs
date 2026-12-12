@@ -18,11 +18,10 @@ use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use scandal::compile::CompiledConjunct;
-use scandal::format::{
-    FileFormat, FileMetadata, FilePlan, FileScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain,
-};
+use scandal::format::{FileFormat, FileScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectId;
 use scandal::plan::{AggRequest, DeleteSource, FieldId, IoCx, ScanQuery};
+use scandal::source::{FilePlan, ScanSource};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -62,10 +61,10 @@ impl FileFormat for VortexFormat {
         &'a self,
         object: ObjectId,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn FileMetadata>>> {
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn ScanSource>>> {
         async move {
             let file = VortexFileMetadata::open(object, self.session.clone(), io).await?;
-            Ok(Arc::new(file) as Arc<dyn FileMetadata>)
+            Ok(Arc::new(file) as Arc<dyn ScanSource>)
         }
         .boxed()
     }
@@ -159,7 +158,7 @@ impl VortexFileMetadata {
     }
 }
 
-impl FileMetadata for VortexFileMetadata {
+impl ScanSource for VortexFileMetadata {
     fn dtype(&self) -> &DType {
         self.footer.layout().dtype()
     }

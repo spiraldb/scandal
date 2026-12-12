@@ -52,7 +52,7 @@ use rustc_hash::FxHashMap;
 use scandal::ScanQuery;
 use scandal::budget::S3FifoCache;
 use scandal::compile::Blueprint;
-use scandal::format::{FileMetadata, FileScanRequest, ScanHints};
+use scandal::format::{FileScanRequest, ScanHints};
 use scandal::io::{CoalesceConfig, IoLimits, IoRequest, IoScheduler, ObjectId, ReadTarget};
 use scandal::plan::{
     ColMask, EvalCx, Field as VxField, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx,
@@ -60,6 +60,7 @@ use scandal::plan::{
 };
 use scandal::probe::{PointProbeProgress, Probe, ProbeBatch, ProbeWave, RandomProbe, RowAddress};
 use scandal::scan::OrderMode;
+use scandal::source::ScanSource;
 use scandal_tokio::SharedIoPump;
 use vortex_array::arrays::{ConstantArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;
@@ -1305,7 +1306,7 @@ impl LeafNode for EmptyExtendedLeaf {
 
 /// Plans all of cached `file`, unpruned, for reading rows by address.
 async fn plan_for_row_addresses(
-    file: &dyn FileMetadata,
+    file: &dyn ScanSource,
     object: ObjectId,
     scheduler: &Arc<IoScheduler>,
     pump: &Arc<SharedIoPump>,

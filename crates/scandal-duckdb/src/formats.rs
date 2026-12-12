@@ -3,7 +3,7 @@
 
 //! The file formats this extension names, and the one place they map to [`FileFormat`]s.
 //!
-//! Everything else in the crate reads files through [`FileFormat`] and [`FileMetadata`] alone. A
+//! Everything else in the crate reads files through [`FileFormat`] and [`ScanSource`] alone. A
 //! table-scan function is a [`TableFormat`]: a format this workspace implements, picked by name
 //! ([`ScandalFormat`]), or any caller's [`FileFormat`]. Its SQL arguments after the path (a
 //! `.duckdb` file's table name) and whether its files live in object storage decide the
@@ -13,7 +13,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use scandal::format::FileFormat;
-use scandal::format::FileMetadata;
+use scandal::source::ScanSource;
 use scandal_duckdb_format::DuckDbFormat;
 use scandal_duckdb_format::DuckDbOpenOptions;
 use scandal_parquet::ParquetFormat;
@@ -163,7 +163,7 @@ pub(crate) const TABLE_SCAN_FUNCTIONS: [(&str, FormatRef); 4] = [
 pub(crate) fn vortex_file_metadata(
     footer: &Footer,
     segments: &dyn SegmentSource,
-) -> VortexResult<Arc<dyn FileMetadata>> {
+) -> VortexResult<Arc<dyn ScanSource>> {
     let metadata = RUNTIME.block_on(VortexFileMetadata::from_reader(
         footer.clone(),
         segments,

@@ -12,13 +12,13 @@ use datafusion::common::{
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use rustc_hash::FxHashMap;
-use scandal::format::FileMetadata;
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{CoalesceConfig, IoScheduler, ObjectSpec};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId,
     NumericalAggregateOpts,
 };
+use scandal::source::ScanSource;
 use scandal_tokio::ScanRuntime;
 use scandal_tokio::{ObjectStoreDriver, SharedIoPump};
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -294,7 +294,7 @@ pub(super) fn i64_to_df_scalar(val: i64, dt: &DataType) -> Option<ScalarValue> {
 /// DataFusion's join selection statistics).
 pub(super) fn extract_file_int_bounds(
     schema: &Schema,
-    files: &[Arc<dyn FileMetadata>],
+    files: &[Arc<dyn ScanSource>],
 ) -> Arc<FxHashMap<FieldId, (i64, i64)>> {
     let mut out = FxHashMap::default();
     if files.is_empty() {
@@ -316,9 +316,9 @@ pub(super) fn extract_file_int_bounds(
 }
 
 /// File `file`'s exact `(min, max, null_count)` of integer column `col`, asked through
-/// [`FileMetadata::summarize`]; `None` unless all three are answered and both bounds convert.
+/// [`ScanSource::summarize`]; `None` unless all three are answered and both bounds convert.
 fn summarize_int_bounds(
-    file: &dyn FileMetadata,
+    file: &dyn ScanSource,
     col: FieldId,
     field: &Field,
 ) -> Option<(i64, i64, u64)> {

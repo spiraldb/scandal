@@ -11,11 +11,12 @@ use arrow_schema::{Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::format::{FileMetadata, ZoneAnswers, ZoneGrain};
+use scandal::format::{ZoneAnswers, ZoneGrain};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IsSortedDescending,
     NumericalAggregateOpts, ValueBound, ValueBoundOptions,
 };
+use scandal::source::ScanSource;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::aggregate_fn::fns::max::Max;

@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering;
 
 use scandal::budget::SegmentBudget;
 use scandal::compile::Blueprint;
-use scandal::format::FileMetadata;
+use scandal::source::ScanSource;
 use scandal::format::FileScanRequest;
 use scandal::io::IoLimits;
 use scandal::plan::IoCx;
@@ -187,7 +187,7 @@ impl V3FileScan {
     /// The file is planned here, before any thread joins, so its parallelism is known up front;
     /// only a scan its metadata answers alone stays lazy.
     pub(crate) fn try_new(
-        metadata: Arc<dyn FileMetadata>,
+        metadata: Arc<dyn ScanSource>,
         path: &str,
         io: DuckDbIo,
         request: FileScanRequest,

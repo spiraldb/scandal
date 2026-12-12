@@ -14,11 +14,10 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator};
-use scandal::format::{
-    FileFormat, FileMetadata, FilePlan, FileScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain,
-};
+use scandal::format::{FileFormat, FileScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectId;
 use scandal::plan::{AggRequest, EvidenceSource, IoCx};
+use scandal::source::{FilePlan, ScanSource};
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -75,10 +74,10 @@ impl FileFormat for DuckDbFormat {
         &'a self,
         object: ObjectId,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn FileMetadata>>> {
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn ScanSource>>> {
         async move {
             let metadata = DuckDbFileMetadata::open(object, &self.table, self.options, io).await?;
-            Ok(Arc::new(metadata) as Arc<dyn FileMetadata>)
+            Ok(Arc::new(metadata) as Arc<dyn ScanSource>)
         }
         .boxed()
     }
@@ -215,7 +214,7 @@ fn falsifies(
     })
 }
 
-impl FileMetadata for DuckDbFileMetadata {
+impl ScanSource for DuckDbFileMetadata {
     fn dtype(&self) -> &DType {
         &self.table.struct_dtype
     }

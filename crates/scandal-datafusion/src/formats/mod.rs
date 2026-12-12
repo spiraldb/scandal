@@ -1,6 +1,6 @@
 //! The file formats this crate names, and the one place they map to [`FileFormat`]s.
 //!
-//! Everything else in the crate reads files through [`FileFormat`] and [`FileMetadata`] alone:
+//! Everything else in the crate reads files through [`FileFormat`] and [`ScanSource`] alone:
 //! a table is a list of files, each with its own format, so a table may mix formats and a caller
 //! may bring any [`FileFormat`] of its own. [`ScandalFormat`] and [`ScandalPartition`] are the
 //! conveniences for the formats this workspace implements.
@@ -8,7 +8,8 @@
 use std::fmt;
 use std::sync::Arc;
 
-use scandal::format::{FileFormat, FileMetadata};
+use scandal::format::FileFormat;
+use scandal::source::ScanSource;
 use scandal_parquet::ParquetFormat;
 use scandal_vortex::VortexFormat;
 use vortex_array::dtype::DType;
@@ -189,7 +190,7 @@ pub enum ScandalPartition {
 
 /// Builds a file's metadata from what a table format already knows of it, given the table's
 /// type, without reading the file.
-pub(crate) type DescribeFile = Arc<dyn Fn(&DType) -> Arc<dyn FileMetadata> + Send + Sync>;
+pub(crate) type DescribeFile = Arc<dyn Fn(&DType) -> Arc<dyn ScanSource> + Send + Sync>;
 
 /// A file as the provider registers it: an object, its format, and what it needs besides.
 pub(crate) struct PartitionFile {

@@ -429,7 +429,7 @@ fn expected(fmt: ScandalFormat, lazy: bool) -> Reads {
         // then the surviving zone's data. It used to read the tail, then `k`'s 460-byte zone map
         // twice and `a`'s once (3 GETs, 1,380 bytes), so 6 GETs and 394,828 bytes: now two
         // round trips fewer for 472 bytes more (the maps of `b` and `c`, less `k`'s second
-        // read). Every map is read at open because a `FileMetadata`'s zone answers must not
+        // read). Every map is read at open because a `ScanSource`'s zone answers must not
         // depend on what a plan fetched.
         (ScandalFormat::Vortex, true) => (io(0, 0, 0), io(0, 4, 395_300)),
         _ => unreachable!("only Parquet and Vortex are measured"),

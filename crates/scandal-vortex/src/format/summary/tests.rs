@@ -1,9 +1,9 @@
 use rustc_hash::FxHashMap;
-use scandal::format::FileMetadata;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId,
     NumericalAggregateOpts,
 };
+use scandal::source::ScanSource;
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;

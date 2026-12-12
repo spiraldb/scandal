@@ -6,9 +6,9 @@ use std::sync::Arc;
 use object_store::path::Path as ObjectPath;
 use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
-use scandal::format::FileMetadata;
 use scandal::io::ObjectSpec;
 use scandal::plan::FieldId;
+use scandal::source::ScanSource;
 use scandal_iceberg::{IcebergDataFile, IcebergDeletes, IcebergManifestEntry, PuffinDvLocation};
 use vortex_session::VortexSession;
 
@@ -154,7 +154,7 @@ impl IcebergPartitionEntry {
                     manifest.clone(),
                     dtype.clone(),
                     Arc::clone(&data_format),
-                )) as Arc<dyn FileMetadata>
+                )) as Arc<dyn ScanSource>
             })),
             has_deletes: sidecar.is_some(),
             sidecars: sidecar.into_iter().collect(),

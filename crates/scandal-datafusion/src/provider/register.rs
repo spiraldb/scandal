@@ -7,9 +7,10 @@ use arrow_schema::SchemaRef;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use futures::future::try_join_all;
 use rustc_hash::FxHashMap;
-use scandal::format::{FileFormat, FileMetadata, FileOpenOptions};
+use scandal::format::{FileFormat, FileOpenOptions};
 use scandal::io::{IoScheduler, ObjectId};
 use scandal::plan::IoCx;
+use scandal::source::ScanSource;
 use scandal_tokio::SharedIoPump;
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_arrow::ArrowSessionExt;
@@ -81,7 +82,7 @@ impl RegistrationIo {
         format: &dyn FileFormat,
         object: ObjectId,
         options: FileOpenOptions,
-    ) -> DFResult<Arc<dyn FileMetadata>> {
+    ) -> DFResult<Arc<dyn ScanSource>> {
         let scope = self.scheduler.scope();
         let mut session = self.scheduler.session(&scope);
         let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));

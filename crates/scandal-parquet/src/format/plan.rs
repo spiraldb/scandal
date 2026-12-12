@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use parquet::file::metadata::ParquetMetaDataBuilder;
 use rustc_hash::FxHashSet;
-use scandal::format::{FilePlan, FileScanRequest};
+use scandal::format::FileScanRequest;
 use scandal::io::ObjectId;
 use scandal::plan::{ColMask, FieldMask, FieldPath, IoCx};
+use scandal::source::FilePlan;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 

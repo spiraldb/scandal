@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! [`OpenedFile`]: one opened file of a scan, planned through its format's [`FileMetadata`].
+//! [`OpenedFile`]: one opened file of a scan, planned through its format's [`ScanSource`].
 
 use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use scandal::format::FileMetadata;
+use scandal::source::ScanSource;
 use scandal::format::FileScanRequest;
 use scandal::io::ObjectId;
 use scandal::plan::AggRequest;
@@ -21,12 +21,12 @@ use vortex::scalar::Scalar;
 
 /// A file whose metadata is open, planned for `request` when the scan expands it.
 ///
-/// The format plans the file through [`FileMetadata::plan`]; until then the scan sees the file's
+/// The format plans the file through [`ScanSource::plan`]; until then the scan sees the file's
 /// row count and, for a request that keeps every row, the whole-file aggregates its metadata
 /// answers, so an unfiltered aggregate folds the file without reading it.
 #[derive(Debug)]
 pub(crate) struct OpenedFile {
-    metadata: Arc<dyn FileMetadata>,
+    metadata: Arc<dyn ScanSource>,
     object: ObjectId,
     request: Arc<FileScanRequest>,
 }
@@ -34,7 +34,7 @@ pub(crate) struct OpenedFile {
 impl OpenedFile {
     /// `metadata`'s file, registered as `object` on the query's scheduler, scanned for `request`.
     pub(crate) const fn new(
-        metadata: Arc<dyn FileMetadata>,
+        metadata: Arc<dyn ScanSource>,
         object: ObjectId,
         request: Arc<FileScanRequest>,
     ) -> Self {
