@@ -53,17 +53,18 @@ impl Worker {
     }
 
     fn peers(&self) -> usize {
-        self.active_workers
+        self.shared
+            .active_workers
             .load(Ordering::Relaxed)
             .max(self.expected_workers)
             .max(1)
     }
 
     pub(super) fn resources(&self) -> Resources {
-        let headroom = self.scheduler.prefetch_headroom_bytes();
+        let headroom = self.shared.scheduler.prefetch_headroom_bytes();
         Resources {
             headroom,
-            share: headroom / self.peers().max(self.scheduler.active_sessions()),
+            share: headroom / self.peers().max(self.shared.scheduler.active_sessions()),
             file_slots: self.max_concurrent_lazy_scouts,
         }
     }
@@ -73,12 +74,12 @@ impl Worker {
         let mut turn = self.scheduling.begin(pipeline);
         let demand = self.planner.region_demand(
             self.uses_ordered_prefix(),
-            self.output.has_row_limit(),
+            self.shared.output.has_row_limit(),
             self.priority_order.as_ref(),
         );
         let mut progressed = false;
         loop {
-            if *fuel == 0 || self.cancelled.load(Ordering::Acquire) {
+            if *fuel == 0 || self.shared.cancelled.load(Ordering::Acquire) {
                 self.scheduling.stopped = Some(AdmissionStop::PublishReads);
                 break;
             }
@@ -129,7 +130,7 @@ impl Worker {
             self.scheduling.offered(&mut turn, source, pipeline, after);
             progressed = true;
             pipeline = after;
-            if !self.ready_batches.is_empty() || self.output.is_done() {
+            if !self.ready_batches.is_empty() || self.shared.output.is_done() {
                 break;
             }
         }
@@ -143,7 +144,7 @@ impl Worker {
         stop: &mut AdmissionStop,
     ) -> VortexResult<Option<WorkSource>> {
         for &source in admission.sources() {
-            if source == WorkSource::Discovery && !self.frontier.has_discovery() {
+            if source == WorkSource::Discovery && !self.shared.frontier.has_discovery() {
                 continue;
             }
             let purpose = match admission.purpose(source) {
@@ -160,7 +161,7 @@ impl Worker {
                     self.admit_prefix(purpose)?
                 }
                 WorkSource::ReadyRegion => {
-                    let ready = self.frontier.pop_front_if(|start, step| {
+                    let ready = self.shared.frontier.pop_front_if(|start, step| {
                         if let Err(reason) = admission.admits(step) {
                             *stop = reason;
                             return false;
@@ -169,6 +170,7 @@ impl Worker {
                             return false;
                         }
                         if self
+                            .shared
                             .output
                             .order_buffer()
                             .is_some_and(|buffer| !buffer.can_admit(start))
@@ -199,7 +201,7 @@ impl Worker {
                         continue;
                     }
                     if purpose == Purpose::Overlap
-                        && !self.frontier.has_discovery()
+                        && !self.shared.frontier.has_discovery()
                         && turn.local_share_used(
                             run.visit_count,
                             self.peers(),
@@ -216,6 +218,7 @@ impl Worker {
                             continue;
                         }
                         if self
+                            .shared
                             .output
                             .order_buffer()
                             .is_some_and(|buffer| !buffer.can_admit(range.start))
@@ -254,9 +257,12 @@ impl Worker {
                         continue;
                     }
                     let claim = if self.planner.ordered_reduction {
-                        self.frontier.resume_fold_run().map(|run| (run, false))
+                        self.shared
+                            .frontier
+                            .resume_fold_run()
+                            .map(|run| (run, false))
                     } else {
-                        self.frontier.steal_run()
+                        self.shared.frontier.steal_run()
                     };
                     let Some((run, stolen)) = claim else {
                         continue;

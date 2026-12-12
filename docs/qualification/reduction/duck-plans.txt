@@ -1,0 +1,298 @@
+=== DuckDB v2.0 ClickBench 10M (3q) (threads=8, iters=5, med ms) ===
+query   |     dk-pq |      sc-pq |      sc-pq+opt |     vx-v1 |      sc-vx |      sc-vx+opt |  dk/pq+ |  v1/vx+
+-----------------------------------------------------------------------------------------------------------
+CB-Q2 duckdb-pq EXPLAIN
+physical_plan
+╭─ Projection ─────────────────────────────────╮
+│ Projections:                                 │
+│ #0, #1,                                      │
+│ "/"(CAST(#2 AS DOUBLE), CAST(#1 AS DOUBLE))  │
+│ ~1 row                                       │
+╰───────────────────────┬──────────────────────╯
+╭─ Ungrouped Aggregate ─┴──────────────────────╮
+│ Aggregates: sum(#0), count_star(), sum(#1)   │
+│ ~1 row                                       │
+╰───────────────────────┬──────────────────────╯
+╭─ Projection ──────────┴──────────────────────╮
+│ Projections: adv_engine_id, region_id        │
+│ ~10,000,000 rows                             │
+╰───────────────────────┬──────────────────────╯
+╭─ Read Parquet ────────┴──────────────────────╮
+│ Function: READ_PARQUET                       │
+│ Projections: adv_engine_id, region_id        │
+│ ~10,000,000 rows                             │
+╰──────────────────────────────────────────────╯
+
+CB-Q2 scandal-pq EXPLAIN
+physical_plan
+╭─ Projection ─────────────────────────────────╮
+│ Projections:                                 │
+│ #0, #1,                                      │
+│ "/"(CAST(#2 AS DOUBLE), CAST(#3 AS DOUBLE))  │
+│ ~1 row                                       │
+╰───────────────────────┬──────────────────────╯
+╭─ Ungrouped Aggregate ─┴──────────────────────╮
+│ Aggregates: sum(#0), count_star(), sum(#1),  │
+│             count(#2)                        │
+│ ~1 row                                       │
+╰───────────────────────┬──────────────────────╯
+╭─ Projection ──────────┴──────────────────────╮
+│ Projections: adv_engine_id, region_id,       │
+│              region_id                       │
+│ ~10,000,000 rows                             │
+╰───────────────────────┬──────────────────────╯
+╭─ Scandal Parquet ─────┴──────────────────────╮
+│ Function: scandal_parquet                    │
+│ Projections: adv_engine_id, region_id        │
+│ ~10,000,000 rows                             │
+╰──────────────────────────────────────────────╯
+
+CB-Q2 scandal-pq+opt EXPLAIN
+physical_plan
+╭─ Projection ─────────────────────────────────╮
+│ Projections:                                 │
+│ #0, #1,                                      │
+│ "/"(CAST(#2 AS DOUBLE), CAST(#3 AS DOUBLE))  │
+│ ~1 row                                       │
+╰───────────────────────┬──────────────────────╯
+╭─ Ungrouped Aggregate ─┴──────────────────────╮
+│ Aggregates: sum(#0), count_star(), sum(#1),  │
+│             count(#2)                        │
+│ ~1 row                                       │
+╰───────────────────────┬──────────────────────╯
+╭─ Projection ──────────┴──────────────────────╮
+│ Projections: adv_engine_id, region_id,       │
+│              region_id                       │
+│ ~10,000,000 rows                             │
+╰───────────────────────┬──────────────────────╯
+╭─ Scandal Parquet ─────┴──────────────────────╮
+│ Function: scandal_parquet                    │
+│ Projections: adv_engine_id, region_id        │
+│ ~10,000,000 rows                             │
+╰──────────────────────────────────────────────╯
+
+CB-Q2 vortex-v1 EXPLAIN
+physical_plan
+╭─ Projection ─────────────────────────────────╮
+│ Projections:                                 │
+│ #0, #1,                                      │
+│ "/"(CAST(#2 AS DOUBLE), CAST(#1 AS DOUBLE))  │
+│ ~1 row                                       │
+╰───────────────────────┬──────────────────────╯
+╭─ Read Vortex ─────────┴──────────────────────╮
+│ Function: Vortex Scan                        │
+│ Aggregations: sum(adv_engine_id), count(*),  │
+│               sum(region_id)                 │
+│ ~10,000,000 rows                             │
+╰──────────────────────────────────────────────╯
+
+CB-Q2 scandal-vx EXPLAIN
+physical_plan
+╭─ Projection ─────────────────────────────────╮
+│ Projections:                                 │
+│ #0, #1,                                      │
+│ "/"(CAST(#2 AS DOUBLE), CAST(#1 AS DOUBLE))  │
+│ ~1 row                                       │
+╰───────────────────────┬──────────────────────╯
+╭─ Read Vortex ─────────┴──────────────────────╮
+│ Function: Vortex Scan                        │
+│ Aggregations: sum(adv_engine_id), count(*),  │
+│               sum(region_id)                 │
+│ ~10,000,000 rows                             │
+╰──────────────────────────────────────────────╯
+
+CB-Q2 scandal-vx+opt EXPLAIN
+physical_plan
+╭─ Projection ─────────────────────────────────╮
+│ Projections:                                 │
+│ #0, #1,                                      │
+│ "/"(CAST(#2 AS DOUBLE), CAST(#1 AS DOUBLE))  │
+│ ~1 row                                       │
+╰───────────────────────┬──────────────────────╯
+╭─ Read Vortex ─────────┴──────────────────────╮
+│ Function: Vortex Scan                        │
+│ Aggregations: sum(adv_engine_id), count(*),  │
+│               sum(region_id)                 │
+│ ~10,000,000 rows                             │
+╰──────────────────────────────────────────────╯
+
+CB-Q2   |      5.83 |       4.95 |           5.05 |      1.59 |       2.49 |           2.50 |   1.15x |   0.64x
+CB-SUM duckdb-pq EXPLAIN
+physical_plan
+╭─ Ungrouped Aggregate ──────╮
+│ Aggregates: sum(#0)        │
+│ ~1 row                     │
+╰──────────────┬─────────────╯
+╭─ Projection ─┴─────────────╮
+│ Projections: adv_engine_id │
+│ ~10,000,000 rows           │
+╰──────────────┬─────────────╯
+╭─ Read Parquet ─────────────╮
+│ Function: READ_PARQUET     │
+│ Projections: adv_engine_id │
+│ ~10,000,000 rows           │
+╰────────────────────────────╯
+
+CB-SUM scandal-pq EXPLAIN
+physical_plan
+╭─ Ungrouped Aggregate ──────╮
+│ Aggregates: sum(#0)        │
+│ ~1 row                     │
+╰──────────────┬─────────────╯
+╭─ Projection ─┴─────────────╮
+│ Projections: adv_engine_id │
+│ ~10,000,000 rows           │
+╰──────────────┬─────────────╯
+╭─ Scandal Parquet ──────────╮
+│ Function: scandal_parquet  │
+│ Projections: adv_engine_id │
+│ ~10,000,000 rows           │
+╰────────────────────────────╯
+
+CB-SUM scandal-pq+opt EXPLAIN
+physical_plan
+╭─ Ungrouped Aggregate ──────╮
+│ Aggregates: sum(#0)        │
+│ ~1 row                     │
+╰──────────────┬─────────────╯
+╭─ Projection ─┴─────────────╮
+│ Projections: adv_engine_id │
+│ ~10,000,000 rows           │
+╰──────────────┬─────────────╯
+╭─ Scandal Parquet ──────────╮
+│ Function: scandal_parquet  │
+│ Projections: adv_engine_id │
+│ ~10,000,000 rows           │
+╰────────────────────────────╯
+
+CB-SUM vortex-v1 EXPLAIN
+physical_plan
+╭─ Read Vortex ────────────────────╮
+│ Function: Vortex Scan            │
+│ Aggregations: sum(adv_engine_id) │
+│ ~10,000,000 rows                 │
+╰──────────────────────────────────╯
+
+CB-SUM scandal-vx EXPLAIN
+physical_plan
+╭─ Read Vortex ────────────────────╮
+│ Function: Vortex Scan            │
+│ Aggregations: sum(adv_engine_id) │
+│ ~10,000,000 rows                 │
+╰──────────────────────────────────╯
+
+CB-SUM scandal-vx+opt EXPLAIN
+physical_plan
+╭─ Read Vortex ────────────────────╮
+│ Function: Vortex Scan            │
+│ Aggregations: sum(adv_engine_id) │
+│ ~10,000,000 rows                 │
+╰──────────────────────────────────╯
+
+CB-SUM  |      3.15 |       2.12 |           1.98 |      0.71 |       1.39 |           1.40 |   1.59x |   0.51x
+CB-AVG duckdb-pq EXPLAIN
+physical_plan
+╭─ Projection ────────────────────────────────╮
+│ Projections:                                │
+│ "/"(CAST(#0 AS DOUBLE), CAST(#1 AS DOUBLE)) │
+│ ~1 row                                      │
+╰──────────────────────┬──────────────────────╯
+╭─ Ungrouped Aggregate ┴──────────────────────╮
+│ Aggregates: sum(#0), count_star()           │
+│ ~1 row                                      │
+╰──────────────────────┬──────────────────────╯
+╭─ Projection ─────────┴──────────────────────╮
+│ Projections: region_id                      │
+│ ~10,000,000 rows                            │
+╰──────────────────────┬──────────────────────╯
+╭─ Read Parquet ───────┴──────────────────────╮
+│ Function: READ_PARQUET                      │
+│ Projections: region_id                      │
+│ ~10,000,000 rows                            │
+╰─────────────────────────────────────────────╯
+
+CB-AVG scandal-pq EXPLAIN
+physical_plan
+╭─ Projection ────────────────────────────────╮
+│ Projections:                                │
+│ "/"(CAST(#0 AS DOUBLE), CAST(#1 AS DOUBLE)) │
+│ ~1 row                                      │
+╰──────────────────────┬──────────────────────╯
+╭─ Ungrouped Aggregate ┴──────────────────────╮
+│ Aggregates: sum(#0), count(#1)              │
+│ ~1 row                                      │
+╰──────────────────────┬──────────────────────╯
+╭─ Projection ─────────┴──────────────────────╮
+│ Projections: region_id, region_id           │
+│ ~10,000,000 rows                            │
+╰──────────────────────┬──────────────────────╯
+╭─ Scandal Parquet ────┴──────────────────────╮
+│ Function: scandal_parquet                   │
+│ Projections: region_id                      │
+│ ~10,000,000 rows                            │
+╰─────────────────────────────────────────────╯
+
+CB-AVG scandal-pq+opt EXPLAIN
+physical_plan
+╭─ Projection ────────────────────────────────╮
+│ Projections:                                │
+│ "/"(CAST(#0 AS DOUBLE), CAST(#1 AS DOUBLE)) │
+│ ~1 row                                      │
+╰──────────────────────┬──────────────────────╯
+╭─ Ungrouped Aggregate ┴──────────────────────╮
+│ Aggregates: sum(#0), count(#1)              │
+│ ~1 row                                      │
+╰──────────────────────┬──────────────────────╯
+╭─ Projection ─────────┴──────────────────────╮
+│ Projections: region_id, region_id           │
+│ ~10,000,000 rows                            │
+╰──────────────────────┬──────────────────────╯
+╭─ Scandal Parquet ────┴──────────────────────╮
+│ Function: scandal_parquet                   │
+│ Projections: region_id                      │
+│ ~10,000,000 rows                            │
+╰─────────────────────────────────────────────╯
+
+CB-AVG vortex-v1 EXPLAIN
+physical_plan
+╭─ Projection ────────────────────────────────╮
+│ Projections:                                │
+│ "/"(CAST(#0 AS DOUBLE), CAST(#1 AS DOUBLE)) │
+│ ~1 row                                      │
+╰──────────────────────┬──────────────────────╯
+╭─ Read Vortex ────────┴──────────────────────╮
+│ Function: Vortex Scan                       │
+│ Aggregations: sum(region_id), count(*)      │
+│ ~10,000,000 rows                            │
+╰─────────────────────────────────────────────╯
+
+CB-AVG scandal-vx EXPLAIN
+physical_plan
+╭─ Projection ────────────────────────────────╮
+│ Projections:                                │
+│ "/"(CAST(#0 AS DOUBLE), CAST(#1 AS DOUBLE)) │
+│ ~1 row                                      │
+╰──────────────────────┬──────────────────────╯
+╭─ Read Vortex ────────┴──────────────────────╮
+│ Function: Vortex Scan                       │
+│ Aggregations: sum(region_id), count(*)      │
+│ ~10,000,000 rows                            │
+╰─────────────────────────────────────────────╯
+
+CB-AVG scandal-vx+opt EXPLAIN
+physical_plan
+╭─ Projection ────────────────────────────────╮
+│ Projections:                                │
+│ "/"(CAST(#0 AS DOUBLE), CAST(#1 AS DOUBLE)) │
+│ ~1 row                                      │
+╰──────────────────────┬──────────────────────╯
+╭─ Read Vortex ────────┴──────────────────────╮
+│ Function: Vortex Scan                       │
+│ Aggregations: sum(region_id), count(*)      │
+│ ~10,000,000 rows                            │
+╰─────────────────────────────────────────────╯
+
+CB-AVG  |      4.14 |       3.33 |           3.38 |      1.40 |       1.41 |           1.37 |   1.23x |   1.02x
+-----------------------------------------------------------------------------------------------------------
+SUM     |     13.13 |      10.39 |          10.41 |      3.71 |       5.29 |           5.27 |   1.26x |   0.70x
+GEOMEAN |      4.24 |       3.27 |           3.23 |      1.17 |       1.70 |           1.69 |   1.31x |   0.69x

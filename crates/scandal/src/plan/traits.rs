@@ -2065,12 +2065,19 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     fn summarize(&self, _req: &AggRequest) -> Option<Scalar> {
         None
     }
+    /// Same exact answer as [`Self::summarize`], subject to a planning budget.
+    /// Decline if this would inspect more than `max_regions` summaries.
+    /// Never open a child. The default leaves order-sensitive expressions
+    /// in source order unless the physical type alone proves reordering safe.
+    fn bounded_summary(&self, _request: &AggRequest, _max_regions: usize) -> Option<Scalar> {
+        None
+    }
     /// Advisory physical statistic for ranking one visit. Unlike
     /// [`Self::summarize`], this may describe a superset of the live rows.
     /// Use only resident metadata and decline if computing a hint would
     /// inspect more than `max_regions` summaries. Never open a child.
-    fn visit_summary(&self, _request: &AggRequest, _max_regions: usize) -> Option<Scalar> {
-        None
+    fn visit_summary(&self, request: &AggRequest, max_regions: usize) -> Option<Scalar> {
+        self.bounded_summary(request, max_regions)
     }
 
     /// Lightweight synchronous pre-expansion prune hook checked before calling [`Self::expand`].

@@ -4,7 +4,9 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StructArray};
+use arrow_array::{
+    Array, ArrayRef, Float64Array, Int32Array, Int64Array, RecordBatch, StructArray,
+};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 use bytes::Bytes;
@@ -249,6 +251,53 @@ async fn pushed_aggregates_follow_table_field_names() {
         result.is_err(),
         "a custom table may not relabel physical ordinals"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn avg_rounds_each_integer_before_summing() {
+    // An integer partial overflows in the first case. In the second it
+    // sums to 1, whereas rounding the inputs to Float64 gives 0.
+    let limit = 1_i64 << 53;
+    for (a, b, expected) in [
+        (i64::MAX, i64::MAX, i64::MAX as f64),
+        (limit + 1, -limit, 0.0),
+    ] {
+        let x = Arc::new(Int64Array::from(vec![Some(a), None, Some(b)])) as ArrayRef;
+        let file = RecordBatch::try_from_iter([("x", x)]).unwrap();
+        for format in FORMATS {
+            for registration in [Registration::Lazy, Registration::Registered] {
+                let ctx = table_context(
+                    format,
+                    file.schema(),
+                    std::slice::from_ref(&file),
+                    ScandalTableConfig::new(),
+                    registration,
+                    SessionConfig::new().with_target_partitions(4),
+                )
+                .await;
+                let plan = ctx
+                    .sql("SELECT AVG(x) FROM t")
+                    .await
+                    .unwrap()
+                    .create_physical_plan()
+                    .await
+                    .unwrap();
+                let explain = displayable(plan.as_ref()).indent(false).to_string();
+                assert!(explain.contains("ScandalAggExec"), "{explain}");
+                let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+                let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
+                assert_eq!(
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .unwrap(),
+                    &Float64Array::from(vec![expected]),
+                    "{format:?} {registration:?}\n{explain}"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

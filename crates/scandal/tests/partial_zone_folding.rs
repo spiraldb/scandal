@@ -153,7 +153,7 @@ fn exact_hits_survive_partial_zone_folding_and_missing_metadata() -> VortexResul
                     vortex_bail!("in-memory scan did not finish");
                 }
             }
-            let result = worker.take_agg_state().finish()?;
+            let result = worker.take_agg_state()?.finish()?;
             assert_eq!(
                 result,
                 [Scalar::primitive(

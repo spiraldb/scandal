@@ -323,8 +323,8 @@ impl SharedIoPump {
         result
     }
 
-    /// The caller holds the pump lease and owns failure propagation. Publish
-    /// the original error before cancelling siblings waiting on this scan.
+    /// The worker records the first reduction failure before waking peers.
+    /// The caller holds the pump lease and propagates adapter failures.
     pub(crate) async fn drive_partial(self: &Arc<Self>, scan: &Scan) -> VortexResult<ScanAggState> {
         let mut worker = scan.worker();
         let mut ctx = ExecutionCtx::new(scan.session().clone());
@@ -347,10 +347,7 @@ impl SharedIoPump {
                     self.kick();
                     waiter.wait().await;
                 }
-                DriveStep::Done if scan.is_cancelled() => {
-                    return Err(vortex_err!("Aggregate scan cancelled before completion"));
-                }
-                DriveStep::Done => return Ok(worker.take_agg_state()),
+                DriveStep::Done => return worker.take_agg_state(),
             }
         }
     }

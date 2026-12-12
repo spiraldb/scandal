@@ -765,12 +765,10 @@ fn try_lower_aggs_full(
             if exprs.len() != 1 {
                 return Ok(None);
             }
-            let Some(raw_table_expr) =
-                inline_expr_to_table_schema(&exprs[0], proj_exprs, scandal_exec)
+            let Some(table_expr) = inline_expr_to_table_schema(&exprs[0], proj_exprs, scandal_exec)
             else {
                 return Ok(None);
             };
-            let table_expr = unwrap_avg_widening_cast(raw_table_expr, table_schema)?;
             let in_dt = table_expr.data_type(table_schema)?;
             if !is_supported_avg_input(&in_dt) {
                 return Ok(None);
@@ -779,7 +777,6 @@ fn try_lower_aggs_full(
             let Some(vx_expr) = converter.try_convert(&table_expr, table_schema)? else {
                 return Ok(None);
             };
-            let col = direct_table_col(&table_expr, table_schema);
             let cols = collect_table_cols(&table_expr, table_schema);
             if is_partial {
                 if state_or_ret.len() != 2
@@ -790,7 +787,6 @@ fn try_lower_aggs_full(
                 }
                 out.push(ScandalAggExpr::AvgPartial {
                     expr: vx_expr,
-                    col,
                     cols,
                     non_null,
                 });
@@ -800,7 +796,6 @@ fn try_lower_aggs_full(
                 }
                 out.push(ScandalAggExpr::AvgSingle {
                     expr: vx_expr,
-                    col,
                     cols,
                     non_null,
                 });
@@ -891,22 +886,6 @@ fn unwrap_sum_widening_cast(
             )
         );
         if matches_sum_widening {
-            return Ok(Arc::clone(inner));
-        }
-    }
-    Ok(expr)
-}
-
-fn unwrap_avg_widening_cast(expr: PhysicalExprRef, schema: &Schema) -> DFResult<PhysicalExprRef> {
-    if let Some(cast) = (expr.as_ref() as &dyn Any).downcast_ref::<CastExpr>()
-        && cast.cast_type() == &DataType::Float64
-    {
-        let inner = cast.expr();
-        let inner_dt = inner.data_type(schema)?;
-        if matches!(
-            inner_dt,
-            DataType::Int8 | DataType::Int16 | DataType::UInt8 | DataType::UInt16
-        ) {
             return Ok(Arc::clone(inner));
         }
     }

@@ -56,7 +56,8 @@ impl Worker {
     ) -> VortexResult<()> {
         if !state.pending_unnest_subpages.is_empty() {
             let chunks = mem::take(&mut state.pending_unnest_subpages);
-            let batch = LeaseState::combine_unnest_pages(chunks, self.output.is_reverse_rows())?;
+            let batch =
+                LeaseState::combine_unnest_pages(chunks, self.shared.output.is_reverse_rows())?;
             let span_guard = state.span_guard.take();
             return self.stage_folded_batch(state.lease.row_range, span_guard, batch);
         }
@@ -71,7 +72,7 @@ impl Worker {
         mut offsets_plan: super::unnest::UnnestOffsetsPlan,
         bufs: &ReadBuffers,
     ) -> VortexResult<()> {
-        if self.cancelled.load(Ordering::Acquire) || self.output.is_done() {
+        if self.shared.cancelled.load(Ordering::Acquire) || self.shared.output.is_done() {
             return self.finish_terminal_empty_unnest(state);
         }
         let Some(cu) = self.planner.request.blueprint.compiled_unnest().cloned() else {
@@ -90,16 +91,16 @@ impl Worker {
             self.chunking.max_rows()
         };
         let Some(page_offsets) =
-            offsets_plan.take_next_page(page_raw_rows, self.output.is_reverse_rows())
+            offsets_plan.take_next_page(page_raw_rows, self.shared.output.is_reverse_rows())
         else {
             return self.finish_terminal_empty_unnest(state);
         };
         let rem_offsets = (!offsets_plan.is_exhausted()).then(|| Box::new(offsets_plan));
 
         if !page_offsets.raw_elem_rows.is_empty() && !cu.elem_conjuncts.is_empty() {
-            let elem_conjuncts = snapshot_elem_conjuncts(&cu.elem_conjuncts, &self.session);
+            let elem_conjuncts = snapshot_elem_conjuncts(&cu.elem_conjuncts, &self.shared.session);
             let sync_res = {
-                let mut io_cx = IoCx::new(&self.io_scope, &mut self.io_session);
+                let mut io_cx = IoCx::new(&self.shared.io_scope, &mut self.io_session);
                 super::unnest::try_prune_elem_zones_sync(
                     &target.elements,
                     &page_offsets.raw_elem_rows,

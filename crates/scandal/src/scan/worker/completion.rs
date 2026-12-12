@@ -67,7 +67,7 @@ impl Worker {
                 }
                 Poll::Ready(Err(e)) => {
                     if matches!(pending, PendingEvidence::Scout { .. }) {
-                        self.frontier.finish_scout();
+                        self.shared.frontier.finish_scout();
                     }
                     Err(e)
                 }
@@ -80,7 +80,7 @@ impl Worker {
                     } => {
                         let res =
                             self.finish_scout_indexed(lease, index, satisfaction, Some(resolved));
-                        self.frontier.finish_scout();
+                        self.shared.frontier.finish_scout();
                         res?;
                         Ok(true)
                     }

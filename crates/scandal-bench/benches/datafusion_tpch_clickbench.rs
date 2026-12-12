@@ -14,7 +14,7 @@
 //! - `--iters <N>` (default `3`)
 //! - `--partitions <P>` sets both Tokio workers and target partitions (default `16`)
 //! - `--only <tpch|clickbench|Q1,Q2,...>`
-//! - `--query <Q1..Q22,CB-Q0,CB-Q1,CB-Q20,CB-Q23,CB-Q29>`
+//! - `--query Q1,Q6,CB-Q2` selects SQL labels. CB-SUM and CB-AVG isolate the two measures in CB-Q2.
 //! - `--store <nvme|s3|all>` (default `all`)
 //! - `--cached-head` removes modeled HEAD latency in the first-batch simulator
 //! - `--first-batch` runs a separate latency benchmark. Each query starts with a fresh engine
@@ -229,7 +229,7 @@ impl CliArgs {
 
     fn matches_query(&self, qid: &str) -> bool {
         match self.query_filter {
-            None => true,
+            None => !matches!(qid, "CB-SUM" | "CB-AVG"),
             Some(ref list) => list.iter().any(|f| f.eq_ignore_ascii_case(qid)),
         }
     }
@@ -372,6 +372,14 @@ const CLICKBENCH_QUERIES: &[SqlQuerySpec] = &[
     SqlQuerySpec {
         id: "CB-Q2",
         sql: "SELECT SUM(adv_engine_id) AS s, COUNT(*) AS c, AVG(region_id) AS a FROM hits",
+    },
+    SqlQuerySpec {
+        id: "CB-SUM",
+        sql: "SELECT SUM(adv_engine_id) AS s FROM hits",
+    },
+    SqlQuerySpec {
+        id: "CB-AVG",
+        sql: "SELECT AVG(region_id) AS a FROM hits",
     },
     SqlQuerySpec {
         id: "CB-Q6",

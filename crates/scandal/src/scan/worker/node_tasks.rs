@@ -14,7 +14,7 @@ impl Worker {
         NodeTask::new_in_scope(
             deletes,
             live_rows,
-            Arc::new(self.io_scope.child()),
+            Arc::new(self.shared.io_scope.child()),
             |del, rows, io_cx| del.fetch_deleted(rows, io_cx),
         )
     }
@@ -36,9 +36,9 @@ impl Worker {
             if speculative {
                 // A declined batch may still have other published slots.
                 // Drop just this visit's remaining interest on completion.
-                Arc::new(self.io_scope.speculative_child())
+                Arc::new(self.shared.io_scope.speculative_child())
             } else {
-                Arc::clone(&self.io_scope)
+                Arc::clone(&self.shared.io_scope)
             },
             |node, keep, io| {
                 Box::pin(async move {
@@ -74,7 +74,7 @@ impl Worker {
         NodeTask::new_in_scope(
             lazy,
             request,
-            Arc::clone(&self.io_scope),
+            Arc::clone(&self.shared.io_scope),
             |node, q, io_cx| node.expand(q, io_cx),
         )
     }
@@ -89,7 +89,7 @@ impl Worker {
         NodeTask::new_in_scope(
             nested,
             (rows, masks),
-            Arc::clone(&self.io_scope),
+            Arc::clone(&self.shared.io_scope),
             move |node, (r, m), io_cx| {
                 io_cx.set_late_mat_gate(gate);
                 node.execute(r, m, io_cx)
@@ -121,7 +121,7 @@ impl Worker {
         NodeTask::new_in_scope(
             nested,
             (rows, predicate),
-            Arc::clone(&self.io_scope),
+            Arc::clone(&self.shared.io_scope),
             move |node, (r, pred), io_cx| {
                 io_cx.set_late_mat_gate(gate);
                 Box::pin(async move { Some(node.eval_filter(r, pred, io_cx)?.await) })
@@ -141,7 +141,7 @@ impl Worker {
             if let Poll::Ready(outcome) = task.poll(&mut cx) {
                 return Ok((Poll::Ready(outcome.transpose()?), true));
             }
-            let has_io = task.flushed_fetches() > 0 || self.scheduler.has_pending_io();
+            let has_io = task.flushed_fetches() > 0 || self.shared.scheduler.has_pending_io();
             if waiter.has_advanced() {
                 progressed = true;
                 continue;
@@ -190,12 +190,12 @@ impl Worker {
         let args = UnnestElemZonesTaskArgs {
             elem_rows,
             elem_conjuncts,
-            session: self.session.clone(),
+            session: self.shared.session.clone(),
         };
         NodeTask::new_in_scope(
             elem_plan,
             args,
-            Arc::new(self.io_scope.child()),
+            Arc::new(self.shared.io_scope.child()),
             |plan, a, io_cx| {
                 Box::pin(async move {
                     let mut exec_ctx = ExecutionCtx::new(a.session.clone());

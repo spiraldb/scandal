@@ -181,7 +181,7 @@ impl LazyNode for VortexFileNode {
         self.footer.layout().row_count()
     }
 
-    fn visit_summary(&self, request: &AggRequest, _max_regions: usize) -> Option<Scalar> {
+    fn bounded_summary(&self, request: &AggRequest, _max_regions: usize) -> Option<Scalar> {
         self.summarize(request)
     }
 

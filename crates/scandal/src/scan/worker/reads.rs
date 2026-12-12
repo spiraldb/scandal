@@ -22,7 +22,7 @@ impl Worker {
         {
             return;
         }
-        let headroom_bytes = self.scheduler.prefetch_headroom_bytes() as u64;
+        let headroom_bytes = self.shared.scheduler.prefetch_headroom_bytes() as u64;
         if headroom_bytes == 0 {
             return;
         }
@@ -54,6 +54,7 @@ impl Worker {
             let elem_bytes = ReadDependencies::bytes(added);
             let obj_id = first.target.object;
             let profile = self
+                .shared
                 .scheduler
                 .latency_profile(obj_id)
                 .unwrap_or_else(crate::kernel::ObjectLatencyProfile::in_memory);
@@ -88,7 +89,7 @@ impl Worker {
         let required_bytes = ReadDependencies::bytes(reads.required());
         state.record_storage_bytes_read(required_bytes);
         if let Some(first) = reads.required().first()
-            && let Some(spec) = self.scheduler.registration(first.target.object)
+            && let Some(spec) = self.shared.scheduler.registration(first.target.object)
         {
             self.scheduling.coalesce_bytes = Some(
                 spec.coalesce
@@ -110,8 +111,13 @@ impl Worker {
                 .iter()
                 .map(|req| (req.target, req.placement(), req.scope_retain())),
         );
-        let ahead = (!reads.optional().is_empty())
-            .then(|| ReadAhead::stage(&self.scheduler, &mut self.io_session, reads.optional()));
+        let ahead = (!reads.optional().is_empty()).then(|| {
+            ReadAhead::stage(
+                &self.shared.scheduler,
+                &mut self.io_session,
+                reads.optional(),
+            )
+        });
         self.io_dirty = true;
         // A hint has no completion slot but still occupies the proposed
         // transfer window until the required batch can advance.

@@ -95,7 +95,8 @@ impl Worker {
                 // Suspend before visiting another index. The residual lease
                 // already carries the coverage of the published measures.
                 if self.reduction.window().is_some() && !self.ready_batches.is_empty() {
-                    self.frontier
+                    self.shared
+                        .frontier
                         .push_lease_with_satisfaction(state.lease, state.satisfaction);
                     return Ok(None);
                 }
@@ -121,7 +122,7 @@ impl Worker {
                 return self.stage_folded_batch(lease.row_range, None, batch);
             }
             Resolution::Retire(None) => {
-                self.output.mark_pruned(lease.row_range);
+                self.shared.output.mark_pruned(lease.row_range);
                 return Ok(());
             }
             Resolution::Continue => {}
@@ -144,7 +145,7 @@ impl Worker {
             return Ok(());
         }
 
-        self.frontier.push_scout_with_context(
+        self.shared.frontier.push_scout_with_context(
             Scout {
                 row_range,
                 plan: data,

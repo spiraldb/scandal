@@ -126,6 +126,8 @@ pub(crate) struct UnnestPushdown {
 pub(crate) struct BindState {
     pub dtype: DType,
     pub first_file_row_count: u64,
+    /// Upper bound on all physical inputs to a reduction, independent of cardinality estimates.
+    pub physical_row_bound: Option<u64>,
     pub filters: Vec<Expression>,
     pub columns: Vec<DuckdbField>,
     // There exists at least one non-optional table filter or at least one
@@ -149,6 +151,7 @@ impl BindState {
         Self {
             dtype: DType::Struct(StructFields::empty(), Nullability::NonNullable),
             first_file_row_count: 0,
+            physical_row_bound: None,
             filters: vec![],
             columns: vec![],
             has_non_optional_filter: AtomicBool::new(false),
@@ -174,6 +177,7 @@ impl BindState {
         Ok(Self {
             dtype,
             first_file_row_count,
+            physical_row_bound: None,
             filters: vec![],
             columns,
             has_non_optional_filter: AtomicBool::new(false),
@@ -191,6 +195,7 @@ impl Clone for BindState {
         Self {
             dtype: self.dtype.clone(),
             first_file_row_count: self.first_file_row_count,
+            physical_row_bound: self.physical_row_bound,
             filters: self.filters.clone(),
             columns: self.columns.clone(),
             has_non_optional_filter: AtomicBool::new(
@@ -268,7 +273,53 @@ impl<'a> TableInitInput<'a> {
     }
 }
 
+/// The assumptions of a pushed integer reduction must hold for the file actually
+/// opened, including when a prepared statement outlives the original file.
+pub(crate) struct IntegerSumDomain {
+    schema: DType,
+    inputs: Vec<PType>,
+}
+
+impl IntegerSumDomain {
+    fn from_bind(bind: &BindState) -> VortexResult<Option<Self>> {
+        let mut inputs = Vec::new();
+        for spec in &bind.aggregates {
+            let ColumnAggregate::Real {
+                projection_id,
+                aggregate: PushedAggregate::Sum | PushedAggregate::Mean,
+            } = spec
+            else {
+                continue;
+            };
+            let column: usize = (*projection_id).as_();
+            let field = &bind.columns[column];
+            if let DType::Primitive(ptype, _) = aggregate_input_dtype(field, &bind.dtype)?
+                && ptype.is_int()
+            {
+                inputs.push(ptype);
+            }
+        }
+        Ok((!inputs.is_empty()).then(|| Self {
+            schema: bind.dtype.clone(),
+            inputs,
+        }))
+    }
+
+    pub(crate) fn validate(&self, schema: &DType, rows: u64) -> VortexResult<()> {
+        vortex_ensure!(
+            schema == &self.schema
+                && self
+                    .inputs
+                    .iter()
+                    .all(|&ptype| AggRequest::integer_sum_fits(ptype, rows)),
+            "file no longer supports pushed integer SUM or AVG, replan the query"
+        );
+        Ok(())
+    }
+}
+
 pub struct GlobalState {
+    pub(crate) integer_sums: Option<IntegerSumDomain>,
     pub projection: BoundExpression,
     pub filter: Filter,
     pub file_row_number_column_pos: Option<usize>,
@@ -642,6 +693,7 @@ pub(crate) fn init_global_with_scan_v3(
     let layout_pruning =
         !scan_v3 && (!scan_v2 || referenced_field_paths(&projection)?.iter().next().is_none());
     Ok(GlobalState {
+        integer_sums: IntegerSumDomain::from_bind(bind_data)?,
         projection,
         filter,
         aggregates: bind_data.aggregates.clone(),
@@ -848,9 +900,17 @@ fn can_push_projection_aggregate(
 
     let mean_or_sum = matches!(aggregate, PushedAggregate::Sum | PushedAggregate::Mean);
 
-    // duckdb's sum() and avg() on i64/u64 accumulate in i128/u128, vortex
-    // sum()/avg() work on i64/u64 max and overflow to null
-    if mean_or_sum && dtype.is_primitive() && matches!(dtype.as_ptype(), PType::I64 | PType::U64) {
+    // DuckDB can accumulate wider sums. Even Int32 can overflow Vortex's
+    // accumulator when merging individually safe files. Keep 64-bit inputs
+    // excluded and require a proof for the whole scan before removing the aggregate.
+    if mean_or_sum
+        && let DType::Primitive(ptype, _) = &dtype
+        && ptype.is_int()
+        && (matches!(ptype, PType::I64 | PType::U64)
+            || !bind_data
+                .physical_row_bound
+                .is_some_and(|rows| AggRequest::integer_sum_fits(*ptype, rows)))
+    {
         return false;
     }
 
@@ -1203,6 +1263,21 @@ pub fn deserialize(
             post_filters,
             projected_subfields,
         });
+    }
+    // A serialized rewrite has already removed DuckDB's aggregate. Recheck
+    // against the freshly bound files and restored input expressions.
+    for spec in &bind_data.aggregates {
+        if let ColumnAggregate::Real {
+            projection_id,
+            aggregate: aggregate @ (PushedAggregate::Sum | PushedAggregate::Mean),
+        } = spec
+        {
+            vortex_ensure!(
+                bind_data.unnest.is_none()
+                    && can_push_projection_aggregate(aggregate, bind_data, *projection_id),
+                "cannot restore {aggregate} pushdown for the rebound scan"
+            );
+        }
     }
     Ok(())
 }

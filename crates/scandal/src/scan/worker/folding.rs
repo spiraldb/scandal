@@ -25,7 +25,7 @@ impl Worker {
         requests: &[AggRequest],
         mask: &ZoneSelection,
     ) -> VortexResult<Option<Columns>> {
-        let mut io = IoCx::new(&self.io_scope, &mut self.io_session);
+        let mut io = IoCx::new(&self.shared.io_scope, &mut self.io_session);
         let mut task = source.eval_aggregates(requests, mask, &mut io);
         let Poll::Ready(result) = task.as_mut().poll(&mut Context::from_waker(Waker::noop()))
         else {
@@ -51,7 +51,7 @@ impl Worker {
         fold: &ZoneFold<'_>,
         whole_domain: Option<&ZoneSelection>,
     ) -> VortexResult<MergeLaw> {
-        let law = self.planner.request.blueprint.merge_law(slot);
+        let law = self.planner.request.merge_law(slot);
         if law != MergeLaw::NeedsProof {
             return Ok(law);
         }
@@ -97,7 +97,7 @@ impl Worker {
             return Ok(None);
         };
         let fold = fold.require_proofs(self.planner.residuals(satisfaction));
-        let require_all = !bp.can_reorder_all();
+        let require_all = !self.planner.request.can_reorder_all();
         if let Some(group) = group {
             if !(require_all && (selected || decision.restricted))
                 && fold.possible(require_all)
@@ -120,7 +120,7 @@ impl Worker {
                     .window()
                     .is_none_or(|window| window.permits(slot, Some(decision.rows.len())))
                 && bp.can_fold_slot(slot)
-                && (bp.can_reorder_slot(slot)
+                && (self.planner.request.can_reorder_slot(slot)
                     || (demand.needs_whole(slot) && !(selected || decision.restricted)))
         });
         if fold.possible(false)
@@ -253,7 +253,7 @@ impl Worker {
                         .window()
                         .is_none_or(|window| window.permits(slot, Some(lease.live_rows.len())))
                     && bp.can_fold_slot(slot)
-                    && (inherited.needs_whole(slot) || bp.can_reorder_slot(slot))
+                    && (inherited.needs_whole(slot) || self.planner.request.can_reorder_slot(slot))
             })?
             .filter(|f| !f.batches.is_empty())
         };
@@ -364,7 +364,7 @@ impl Worker {
         else {
             return Ok(false);
         };
-        let require_all = !bp.can_reorder_all();
+        let require_all = !self.planner.request.can_reorder_all();
         if !fold.possible(require_all) {
             return Ok(false);
         }

@@ -151,13 +151,13 @@ impl Worker {
         for request in &requests {
             if !matches!(request.intent, IoIntent::Fetch(_))
                 || !seen.insert((request.target, request.placement()))
-                || self.scheduler.read_is_committed(*request)
+                || self.shared.scheduler.read_is_committed(*request)
             {
                 continue;
             }
             let bytes = request.target.read.len();
             offer.cold_bytes = offer.cold_bytes.saturating_add(bytes as u64);
-            let Some(backend) = self.scheduler.latency_profile(request.target.object) else {
+            let Some(backend) = self.shared.scheduler.latency_profile(request.target.object) else {
                 continue;
             };
             profile.get_or_insert(backend);
@@ -165,7 +165,7 @@ impl Worker {
                 && offer.overlap.is_none()
                 && request.placement().is_host()
                 && backend.is_high_latency()
-                && self.scheduler.limits().concurrency > 1
+                && self.shared.scheduler.limits().concurrency > 1
                 && bytes > 0
                 && bytes <= self.overlap_grant(backend)
             {
@@ -181,13 +181,13 @@ impl Worker {
                 && let Some(ids) = fields.object_ids()
                 && let [id] = ids.as_slice()
             {
-                profile = self.scheduler.latency_profile(*id);
+                profile = self.shared.scheduler.latency_profile(*id);
             }
         }
         offer.profile = profile.unwrap_or_else(ObjectLatencyProfile::in_memory);
         if offer.profile.is_high_latency() {
-            offer.independent_work = self.scheduler.has_formable_io()
-                || self.scheduler.in_flight_reads() > 0
+            offer.independent_work = self.shared.scheduler.has_formable_io()
+                || self.shared.scheduler.in_flight_reads() > 0
                 || self.deque.summary().ready_count > 0;
         }
         offer
@@ -195,11 +195,12 @@ impl Worker {
 
     fn overlap_grant(&self, profile: ObjectLatencyProfile) -> usize {
         let peers = self
+            .shared
             .active_workers
             .load(Ordering::Relaxed)
             .max(self.expected_workers)
             .max(1);
-        let headroom = self.scheduler.prefetch_headroom_bytes() / peers;
+        let headroom = self.shared.scheduler.prefetch_headroom_bytes() / peers;
         headroom.min(Opportunity::round_trip_bytes(profile) as usize)
     }
 
@@ -229,24 +230,27 @@ impl Worker {
                 }
                 Overlap::Armed(read) => {
                     if issued
-                        || self.scheduler.in_flight_reads() >= self.scheduler.limits().concurrency
+                        || self.shared.scheduler.in_flight_reads()
+                            >= self.shared.scheduler.limits().concurrency
                     {
                         continue;
                     }
                     let read = *read;
-                    if self.scheduler.read_is_committed(read) {
+                    if self.shared.scheduler.read_is_committed(read) {
                         *overlap = Overlap::Disabled;
                         continue;
                     }
-                    let Some(profile) = self.scheduler.latency_profile(read.target.object) else {
+                    let Some(profile) = self.shared.scheduler.latency_profile(read.target.object)
+                    else {
                         continue;
                     };
                     let peers = self
+                        .shared
                         .active_workers
                         .load(Ordering::Relaxed)
                         .max(self.expected_workers)
                         .max(1);
-                    let available = self.scheduler.prefetch_headroom_bytes() / peers;
+                    let available = self.shared.scheduler.prefetch_headroom_bytes() / peers;
                     let bytes = read.target.read.len();
                     if !profile.is_high_latency()
                         || bytes > available
@@ -257,7 +261,7 @@ impl Worker {
                     *overlap = Overlap::Disabled;
                     // A host may re-poll before it dispatches the probe.
                     // Queue behind demand at prefetch priority in either order.
-                    let scope = Arc::new(self.io_scope.child());
+                    let scope = Arc::new(self.shared.io_scope.child());
                     let mut session = scope.session();
                     let _ = session.submit(read.target, IoIntent::Prefetch);
                     scope.flush(&mut session);

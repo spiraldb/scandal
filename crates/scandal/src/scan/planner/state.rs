@@ -46,7 +46,7 @@ impl Planner {
     ) -> Self {
         let updates = Arc::clone(request.blueprint.dyn_updates());
         let mut planner = Self {
-            ordered_reduction: request.blueprint.needs_sequential_fold(),
+            ordered_reduction: request.needs_sequential_fold(),
             request,
             proofs: vec![None; updates.len()],
             updates,

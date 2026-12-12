@@ -13,7 +13,7 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::{ScanAggSlot, ScanAggState};
-use crate::compile::Blueprint;
+use crate::format::ScanRequest;
 use crate::scan::compute::expr_contains_row_idx;
 use crate::scan::group_by::group_by_field_names;
 
@@ -38,13 +38,17 @@ impl PartialWindow {
         }
     }
 
-    pub(in crate::scan) fn bind(bp: &Blueprint, limit: NonZeroUsize) -> VortexResult<Arc<Self>> {
+    pub(in crate::scan) fn bind(
+        request: &ScanRequest,
+        limit: NonZeroUsize,
+    ) -> VortexResult<Arc<Self>> {
+        let bp = &request.blueprint;
         vortex_ensure!(
             bp.is_aggregate() && !bp.aggregates().is_empty(),
             "Partial delivery requires a scalar aggregate"
         );
         vortex_ensure!(
-            bp.can_reorder_all(),
+            request.can_reorder_all(),
             "Partial delivery requires order-independent merge semantics"
         );
         // Slicing an input must not change what an expression observes.

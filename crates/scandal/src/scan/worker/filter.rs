@@ -937,7 +937,7 @@ impl Worker {
                 return cap;
             }
         }
-        let unclaimed = u64::try_from(self.frontier.unclaimed_work()).unwrap_or(u64::MAX);
+        let unclaimed = u64::try_from(self.shared.frontier.unclaimed_work()).unwrap_or(u64::MAX);
         total.saturating_add(unclaimed).min(cap)
     }
 
@@ -964,6 +964,7 @@ impl Worker {
         }
         let first_obj_id = reads.required()[0].target.object;
         let profile = self
+            .shared
             .scheduler
             .latency_profile(first_obj_id)
             .unwrap_or_else(ObjectLatencyProfile::in_memory);
@@ -1091,7 +1092,7 @@ impl Worker {
                 )
             });
         }
-        let headroom_bytes = self.scheduler.prefetch_headroom_bytes() as u64;
+        let headroom_bytes = self.shared.scheduler.prefetch_headroom_bytes() as u64;
         let pipelined_morsels = self.estimate_pipelined_wave_morsels();
 
         let mut list_cands = Vec::new();
@@ -1135,6 +1136,7 @@ impl Worker {
             }
             let cand_obj = added[0].target.object;
             let cand_profile = self
+                .shared
                 .scheduler
                 .latency_profile(cand_obj)
                 .unwrap_or_else(ObjectLatencyProfile::in_memory);
@@ -1176,6 +1178,7 @@ impl Worker {
             .or_else(|| extra_filters.first())
             .map_or(first_obj_id, |r| r.target.object);
         let profile = self
+            .shared
             .scheduler
             .latency_profile(obj_id)
             .unwrap_or_else(ObjectLatencyProfile::in_memory);

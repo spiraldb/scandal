@@ -245,7 +245,7 @@ pub(crate) fn table_scan_scan(
             Polled::Blocked(wait) => Ok(ReaderScan::Blocked(wait)),
             Polled::Ready(None) => {
                 local.agg_finished = true;
-                let mut worker_agg = local.worker.take_agg_state();
+                let mut worker_agg = local.worker.take_agg_state()?;
                 {
                     let mut agg_guard = global.global.aggregate_state.lock();
                     if let Some(combined) = agg_guard.v3_agg_state.as_mut() {

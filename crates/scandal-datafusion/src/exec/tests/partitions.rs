@@ -415,7 +415,6 @@ async fn late_partial_preserves_empty_state_validity_per_aggregate() -> TestResu
             },
             ScandalAggExpr::AvgPartial {
                 expr: get_item("id", root()),
-                col: Some(id),
                 cols: Arc::from([id]),
                 non_null: true,
             },

@@ -37,8 +37,10 @@ use scandal::plan::{
 use scandal::scan::{OrderMode, Scan};
 use scandal_tokio::{SharedScanLease, StreamLease};
 use vortex_array::aggregate_fn::fns::{count::Count as VxCount, max::Max, min::Min, sum_v2::SumV2};
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, PType};
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::{ScalarFnVTableExt, builtin::cast::Cast};
 use vortex_datafusion::convert::TryToDataFusion;
 use vortex_error::VortexError;
 use vortex_expr::Expression;
@@ -123,8 +125,6 @@ pub enum ScandalAggExpr {
     AvgPartial {
         /// Open Vortex scalar expression in `table_schema` coordinates.
         expr: Expression,
-        /// Direct top-level column if `expr` is a bare column (enabling 0-I/O zone folding).
-        col: Option<FieldId>,
         /// Referenced top-level table columns.
         cols: Arc<[FieldId]>,
         /// Whether the input expression is provably non-nullable (`COUNT(*)` fast path).
@@ -134,8 +134,6 @@ pub enum ScandalAggExpr {
     AvgSingle {
         /// Open Vortex scalar expression in `table_schema` coordinates.
         expr: Expression,
-        /// Direct top-level column if `expr` is a bare column (enabling 0-I/O zone folding).
-        col: Option<FieldId>,
         /// Referenced top-level table columns.
         cols: Arc<[FieldId]>,
         /// Whether the input expression is provably non-nullable (`COUNT(*)` fast path).
@@ -144,24 +142,6 @@ pub enum ScandalAggExpr {
 }
 
 impl ScandalAggExpr {
-    /// Referenced direct single table column, if any.
-    #[must_use]
-    pub const fn column(&self) -> Option<FieldId> {
-        match self {
-            Self::CountStar
-            | Self::CountExpr { .. }
-            | Self::MinExpr { .. }
-            | Self::MaxExpr { .. }
-            | Self::SumExpr { .. } => None,
-            Self::CountCol { col }
-            | Self::CountDistinct { col }
-            | Self::Min { col, .. }
-            | Self::Max { col, .. }
-            | Self::Sum { col, .. } => Some(*col),
-            Self::AvgPartial { col, .. } | Self::AvgSingle { col, .. } => *col,
-        }
-    }
-
     /// Appends all referenced top-level table columns into `out`.
     pub fn collect_referenced_cols(&self, out: &mut Vec<FieldId>) {
         match self {
@@ -186,12 +166,10 @@ impl ScandalAggExpr {
         match self {
             Self::AvgPartial {
                 expr,
-                col,
                 cols,
                 non_null,
             } => Self::AvgSingle {
                 expr,
-                col,
                 cols,
                 non_null,
             },
@@ -283,57 +261,28 @@ impl ScandalAggExpr {
                     SumV2.bind(NumericalAggregateOpts { skip_nans: false }),
                 ));
             }
-            Self::AvgPartial {
-                expr,
-                col,
-                non_null,
-                ..
-            }
-            | Self::AvgSingle {
-                expr,
-                col,
-                non_null,
-                ..
-            } => {
-                if let Some(c) = col {
-                    if *non_null {
-                        out.push(AggRequest::row_count());
-                    } else {
-                        out.push(
-                            AggRequest::top_field(
-                                root_dtype,
-                                *c,
-                                VxCount.bind(NumericalAggregateOpts { skip_nans: false }),
-                            )
-                            .map_err(vortex_to_df_err)?,
-                        );
-                    }
-                    out.push(
-                        AggRequest::top_field(
-                            root_dtype,
-                            *c,
-                            SumV2.bind(NumericalAggregateOpts { skip_nans: false }),
-                        )
-                        .map_err(vortex_to_df_err)?,
-                    );
+            Self::AvgPartial { expr, non_null, .. } | Self::AvgSingle { expr, non_null, .. } => {
+                // DataFusion's AVG state contains a Float64 sum. Cast each
+                // input before reduction, even for a direct integer column.
+                // Casting the final integer partial changes overflow and rounding.
+                let bound = expr
+                    .bind(root_dtype)
+                    .and_then(|b| b.optimize_recursive())
+                    .map_err(vortex_to_df_err)?;
+                let target = DType::Primitive(PType::F64, bound.dtype().nullability());
+                let input = if bound.dtype() == &target {
+                    bound
                 } else {
-                    let bound = expr
-                        .bind(root_dtype)
-                        .and_then(|b| b.optimize_recursive())
-                        .map_err(vortex_to_df_err)?;
-                    if *non_null {
-                        out.push(AggRequest::row_count());
-                    } else {
-                        out.push(AggRequest::expr(
-                            bound.clone(),
-                            VxCount.bind(NumericalAggregateOpts { skip_nans: false }),
-                        ));
-                    }
-                    out.push(AggRequest::expr(
-                        bound,
-                        SumV2.bind(NumericalAggregateOpts { skip_nans: false }),
-                    ));
-                }
+                    BoundExpression::try_new(Cast.bind(target), [bound])
+                        .map_err(vortex_to_df_err)?
+                };
+                let opts = NumericalAggregateOpts { skip_nans: false };
+                out.push(if *non_null {
+                    AggRequest::row_count()
+                } else {
+                    AggRequest::expr(input.clone(), VxCount.bind(opts))
+                });
+                out.push(AggRequest::expr(input, SumV2.bind(opts)));
             }
         }
         Ok(())
@@ -819,7 +768,7 @@ impl ExecutionPlan for ScandalAggExec {
         let stream = futures::stream::once(async move {
             let batch = if let Some(mut ticket) = ticket {
                 let shared = ticket.start().await?;
-                // Dropping a worker loses any partials it has already accumulated.
+                // Once collected from the worker, the partial belongs to this ticket until delivery.
                 ticket.require_completion();
                 let mut state = shared
                     .lease

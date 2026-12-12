@@ -24,7 +24,9 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// Exercise request lowering, the core's grouped batch builder and native Arrow
 /// export together. The target schema describes DataFusion's scalar states.
-fn convert_groups(groups: &[(u64, Scalar)]) -> Result<RecordBatch, Box<dyn std::error::Error>> {
+fn convert_groups(
+    groups: &[(u64, Scalar, f64)],
+) -> Result<RecordBatch, Box<dyn std::error::Error>> {
     let dtype = DType::struct_(
         [("x", DType::Primitive(PType::I16, Nullability::Nullable))],
         Nullability::NonNullable,
@@ -36,7 +38,6 @@ fn convert_groups(groups: &[(u64, Scalar)]) -> Result<RecordBatch, Box<dyn std::
         },
         ScandalAggExpr::AvgPartial {
             expr: get_item("x", root()),
-            col: Some(FieldId(0)),
             cols: Arc::from([FieldId(0)]),
             non_null: false,
         },
@@ -48,12 +49,13 @@ fn convert_groups(groups: &[(u64, Scalar)]) -> Result<RecordBatch, Box<dyn std::
     let rows = groups
         .iter()
         .enumerate()
-        .map(|(i, (count, sum))| {
+        .map(|(i, (count, sum, avg_sum))| {
+            let avg = SumV2::partial_from_sum(Scalar::from(*avg_sum), *count == 0)?;
             let key = Scalar::primitive(i as u64, Nullability::NonNullable);
             let count = Scalar::primitive(*count, Nullability::NonNullable);
-            (key, vec![sum.clone(), count, sum.clone()])
+            Ok((key, vec![sum.clone(), count, avg]))
         })
-        .collect::<Vec<_>>();
+        .collect::<vortex_error::VortexResult<Vec<_>>>()?;
     let key_dtype = DType::Primitive(PType::U64, Nullability::NonNullable);
     let batch = build_zone_folded_group_batch(&key_dtype, &requests, &rows)?;
     let schema = Arc::new(Schema::new(vec![
@@ -77,9 +79,9 @@ fn convert_groups(groups: &[(u64, Scalar)]) -> Result<RecordBatch, Box<dyn std::
 fn grouped_sum_and_avg_distinguish_empty_from_zero() -> TestResult {
     let sum = |v| Scalar::primitive(v, Nullability::NonNullable);
     let batch = convert_groups(&[
-        (0, SumV2::partial_from_sum(sum(0i64), true)?),
-        (2, SumV2::partial_from_sum(sum(0i64), false)?),
-        (3, SumV2::partial_from_sum(sum(-7i64), false)?),
+        (0, SumV2::partial_from_sum(sum(0i64), true)?, 0.0),
+        (2, SumV2::partial_from_sum(sum(0i64), false)?, 0.0),
+        (3, SumV2::partial_from_sum(sum(-7i64), false)?, -7.0),
     ])?;
     assert_eq!(
         batch.column(1).as_primitive::<Int64Type>(),
@@ -99,7 +101,7 @@ fn grouped_sum_and_avg_distinguish_empty_from_zero() -> TestResult {
 #[test]
 fn grouped_overflow_cannot_be_merged_as_zero_or_null() -> TestResult {
     let overflow = Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable));
-    let result = convert_groups(&[(2, SumV2::partial_from_sum(overflow, false)?)]);
+    let result = convert_groups(&[(2, SumV2::partial_from_sum(overflow, false)?, 0.0)]);
     assert!(matches!(
         result.as_ref().err().and_then(|e| e.downcast_ref::<DataFusionError>()),
         Some(DataFusionError::Execution(message)) if message.contains("overflow")

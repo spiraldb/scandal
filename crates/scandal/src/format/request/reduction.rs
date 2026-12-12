@@ -1,0 +1,115 @@
+//! Merge laws apply to one execution over one physical domain. A compiled
+//! expression can run again against a larger or less well known snapshot.
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+use vortex_array::expr::BoundExpression;
+use vortex_array::scalar::Scalar;
+
+use super::ScanRequest;
+use crate::compile::blueprint::MergeLaw;
+use crate::plan::{AggRequest, LazyNode, Plan, SumBounds};
+
+impl ScanRequest {
+    /// Bind before choosing traversal, driver ownership or partial delivery.
+    /// Filtering and deletes can only shrink the set of contributing rows.
+    /// Never ask a directory to enumerate children for an arithmetic proof.
+    pub(crate) fn bind_reduction(&mut self, root: &Plan) {
+        self.bound_merges = None;
+        let bp = &self.spec.blueprint;
+        if !bp.is_aggregate() {
+            return;
+        }
+        let Some(rows) = root.row_domain().exact_count() else {
+            return;
+        };
+        let requests = bp.aggregates();
+        for (slot, request) in requests.iter().enumerate() {
+            if bp.merge_law(slot) != MergeLaw::NeedsProof
+                || !bp.can_fold_slot(slot)
+                || !request
+                    .input
+                    .as_ref()
+                    .is_some_and(|input| input.is_root_bound_to(root.dtype()))
+            {
+                continue;
+            }
+            if request.permits_permutation_in(rows, |input| integer_bounds(root, input)) {
+                let laws = self
+                    .bound_merges
+                    .get_or_insert_with(|| (0..requests.len()).map(|i| bp.merge_law(i)).collect());
+                Arc::make_mut(laws)[slot] = MergeLaw::Commutative;
+            }
+        }
+    }
+
+    pub(crate) fn merge_law(&self, slot: usize) -> MergeLaw {
+        self.bound_merges
+            .as_ref()
+            .map_or_else(|| self.blueprint.merge_law(slot), |laws| laws[slot])
+    }
+
+    pub(crate) fn can_reorder_slot(&self, slot: usize) -> bool {
+        self.merge_law(slot) == MergeLaw::Commutative
+    }
+
+    pub(crate) fn can_reorder_all(&self) -> bool {
+        self.blueprint.is_reduction()
+            && (0..self.blueprint.aggregates().len()).all(|slot| self.can_reorder_slot(slot))
+    }
+
+    pub(crate) fn needs_sequential_fold(&self) -> bool {
+        self.blueprint.is_aggregate()
+            && (0..self.blueprint.aggregates().len()).any(|slot| {
+                matches!(
+                    self.merge_law(slot),
+                    MergeLaw::Ordered | MergeLaw::NeedsProof
+                )
+            })
+    }
+
+    pub(crate) fn can_concatenate_all(&self) -> bool {
+        self.blueprint.is_reduction()
+            && (0..self.blueprint.aggregates().len())
+                .all(|slot| self.merge_law(slot) != MergeLaw::NeedsProof)
+    }
+
+    /// Opening a child and folding its summary must agree on legality.
+    pub(crate) fn summary_partial(&self, slot: usize, node: &dyn LazyNode) -> Option<Scalar> {
+        if !self.blueprint.can_fold_slot(slot) {
+            return None;
+        }
+        let request = &self.blueprint.aggregates()[slot];
+        let value = node.summarize(request)?;
+        if self.merge_law(slot) == MergeLaw::NeedsProof
+            && !SumBounds::for_request(request)?.permits_summary(node)
+        {
+            return None;
+        }
+        Some(value)
+    }
+}
+
+/// Limit synchronous planning to resident file metadata. An advisory
+/// ranking statistic can describe only a prefix and cannot prove safety.
+fn integer_bounds(root: &Plan, input: &BoundExpression) -> Option<(i64, i64)> {
+    let Plan::Lazy(node) = root else {
+        return None;
+    };
+    let read = |func| {
+        let request = AggRequest::expr(input.clone(), func);
+        let value = node.bounded_summary(&request, 128)?;
+        if value.dtype().as_nullable() != input.dtype().as_nullable() {
+            return None;
+        }
+        value.as_primitive_opt()?.as_opt::<i64>()?
+    };
+    let opts = NumericalAggregateOpts::default();
+    Some((read(Min.bind(opts))?, read(Max.bind(opts))?))
+}

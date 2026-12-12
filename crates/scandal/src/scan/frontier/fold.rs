@@ -20,7 +20,6 @@ pub(super) enum FoldOwner {
     Paused(ScanAggState),
     Finished,
     Abandoned,
-    Failed,
 }
 
 impl FoldOwner {
@@ -37,11 +36,21 @@ impl FoldOwner {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::scan) enum FoldTurn {
-    Independent,
+    Bypass,
+    Independent {
+        outstanding: usize,
+        waiting: bool,
+        contributed: bool,
+    },
     AwaitOwner,
     Driving,
     Computing,
-    Finished,
+    // Done is a poll outcome. Ownership transfers only on collection.
+    FinalPrefix,
+    Finished {
+        contributed: bool,
+    },
+    Collected,
 }
 
 impl FoldTurn {
@@ -51,8 +60,10 @@ impl FoldTurn {
         state: &mut ScanAggState,
     ) -> VortexResult<Option<Step>> {
         match self {
-            Self::Independent | Self::Driving => return Ok(None),
-            Self::Finished => return Ok(Some(Step::Done)),
+            Self::Bypass | Self::Independent { .. } | Self::Driving => return Ok(None),
+            Self::FinalPrefix | Self::Finished { .. } | Self::Collected => {
+                return Ok(Some(Step::Done));
+            }
             Self::AwaitOwner | Self::Computing => {}
         }
         let mut shared = frontier.state.lock();
@@ -68,9 +79,11 @@ impl FoldTurn {
                 };
                 return Ok(Some(Step::Blocked(waiter)));
             }
-            FoldOwner::Finished => return Ok(Some(Step::Done)),
-            FoldOwner::Abandoned | FoldOwner::Failed => {
-                shared.fold = FoldOwner::Failed;
+            FoldOwner::Finished => {
+                *self = Self::Finished { contributed: false };
+                return Ok(Some(Step::Done));
+            }
+            FoldOwner::Abandoned => {
                 vortex_bail!("Sequential aggregate lost its running state");
             }
             FoldOwner::Paused(previous) => std::mem::swap(state, previous),
@@ -81,36 +94,92 @@ impl FoldTurn {
         Ok(None)
     }
 
-    pub(in crate::scan) fn after_poll(
-        &mut self,
-        frontier: &Frontier,
-        step: &VortexResult<Option<Step>>,
-    ) {
+    pub(in crate::scan) fn collect(&mut self) -> VortexResult<()> {
+        match self {
+            Self::Finished { .. } | Self::FinalPrefix => *self = Self::Collected,
+            Self::Collected => vortex_bail!("worker aggregate state was already collected"),
+            _ => vortex_bail!("collect scalar aggregates only after the worker finishes"),
+        }
+        Ok(())
+    }
+
+    pub(in crate::scan) fn can_complete(self) -> bool {
+        matches!(
+            self,
+            Self::Bypass
+                | Self::Computing
+                | Self::Independent {
+                    outstanding: 1..,
+                    ..
+                }
+        )
+    }
+
+    pub(in crate::scan) fn contributed(&mut self) {
+        if let Self::Independent { contributed, .. } = self {
+            *contributed = true;
+        }
+    }
+
+    pub(in crate::scan) fn after_poll(&mut self, frontier: &Frontier, step: &mut Option<Step>) {
+        if let Self::Independent {
+            outstanding,
+            waiting,
+            contributed,
+        } = self
+        {
+            match step {
+                Some(Step::Compute(_)) => *outstanding += 1,
+                // The host can pipeline several computes. Exhaustion of the
+                // frontier alone does not transfer ownership of this partial.
+                Some(Step::Done) if *outstanding != 0 => {
+                    let shared = frontier.state.lock();
+                    if !shared.closed && !shared.cancelled {
+                        *waiting = true;
+                        *step = Some(Step::Blocked(frontier.waiters.waiter()));
+                    }
+                }
+                Some(Step::Done) => {
+                    *self = Self::Finished {
+                        contributed: *contributed,
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if *self != Self::Driving {
             return;
         }
         match step {
-            Ok(Some(Step::Compute(_))) => *self = Self::Computing,
-            Ok(Some(Step::Done)) => self.release(frontier, FoldOwner::Finished),
-            Err(_) => self.release(frontier, FoldOwner::Failed),
+            Some(Step::Compute(_)) => *self = Self::Computing,
+            Some(Step::Done) => self.release(frontier, FoldOwner::Finished),
             _ => {}
         }
     }
 
-    pub(in crate::scan) fn completed(&mut self, frontier: &Frontier, success: bool) {
-        if *self == Self::Computing {
-            if success {
-                *self = Self::Driving;
+    pub(in crate::scan) fn completed(&mut self, frontier: &Frontier) {
+        if let Self::Independent {
+            outstanding,
+            waiting,
+            ..
+        } = self
+        {
+            *outstanding -= 1;
+            if std::mem::take(waiting) {
                 frontier.notify_waiters();
-            } else {
-                self.release(frontier, FoldOwner::Failed);
             }
+        } else if *self == Self::Computing {
+            *self = Self::Driving;
+            frontier.notify_waiters();
         }
     }
 
     pub(in crate::scan) fn retire(&mut self, frontier: &Frontier, state: &mut ScanAggState) {
         match self {
-            Self::Driving => self.release(frontier, FoldOwner::Paused(std::mem::take(state))),
+            Self::FinalPrefix | Self::Driving => {
+                self.release(frontier, FoldOwner::Paused(std::mem::take(state)))
+            }
             // The host still holds a consumed input. Never return a prefix
             // that would let another worker silently skip this contribution.
             Self::Computing => self.release(frontier, FoldOwner::Abandoned),
@@ -119,7 +188,9 @@ impl FoldTurn {
     }
 
     fn release(&mut self, frontier: &Frontier, outcome: FoldOwner) {
-        *self = Self::Finished;
+        if matches!(outcome, FoldOwner::Finished) {
+            *self = Self::FinalPrefix;
+        }
         let mut shared = frontier.state.lock();
         if shared.closed || shared.cancelled {
             return;

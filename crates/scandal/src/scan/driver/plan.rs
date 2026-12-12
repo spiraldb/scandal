@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use vortex_error::{VortexResult, vortex_bail};
 
-use crate::compile::Blueprint;
 use crate::format::{Layout, ScanRequest, ScanSpec};
 use crate::io::IoScheduler;
 use crate::plan::{Emit, Plan, RowDomain};
@@ -160,7 +159,8 @@ impl ScanShape {
         }
     }
 
-    pub(super) fn frontier(&self, bp: &Blueprint) -> Arc<Frontier> {
+    pub(super) fn frontier(&self, request: &ScanRequest) -> Arc<Frontier> {
+        let bp = &request.blueprint;
         let reduction = bp.is_reduction();
         let mut context = RegionContext::default();
         if bp.needs_source_positions() {
@@ -176,7 +176,7 @@ impl ScanShape {
             PartitionRun::for_plan(0, plan, reverse_rows, self.priority_order.as_ref())
         {
             let run = run.with_retained_evidence(context);
-            if !bp.needs_sequential_fold()
+            if !request.needs_sequential_fold()
                 && (reduction || !self.order_mode.requires_order_buffer())
                 && run.needs_admission()
             {

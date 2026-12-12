@@ -784,7 +784,11 @@ fn drive_scan_sans_io(
         }
     }
 
-    let aggs = worker.finish_aggregates()?;
+    let aggs = if scan.blueprint().is_aggregate() {
+        worker.finish_aggregates()?
+    } else {
+        Vec::new()
+    };
     Ok((batches, all_phys_reads, aggs))
 }
 

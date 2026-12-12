@@ -181,7 +181,7 @@ impl LazyNode for ParquetFile {
         self.row_count
     }
 
-    fn visit_summary(&self, request: &AggRequest, max_regions: usize) -> Option<Scalar> {
+    fn bounded_summary(&self, request: &AggRequest, max_regions: usize) -> Option<Scalar> {
         if self.metadata.num_row_groups() > max_regions {
             return None;
         }
