@@ -25,7 +25,7 @@ use crate::native_io::DuckDbIo;
 use crate::scan_v3::is_remote_path;
 
 /// A file format that table-scan functions read.
-pub(crate) trait TableFormat: Send + Sync + 'static {
+pub trait TableFormat: Send + Sync + 'static {
     /// The extension DuckDB's glob selects files by, without the dot.
     fn extension(&self) -> &'static str;
 
@@ -45,7 +45,7 @@ pub(crate) trait TableFormat: Send + Sync + 'static {
 }
 
 /// A table bound to its schema, ready to scan any of its files.
-pub(crate) trait BoundTable: Send + Sync {
+pub trait BoundTable: Send + Sync {
     /// The table's schema, a struct.
     fn dtype(&self) -> &DType;
 
@@ -63,7 +63,7 @@ pub(crate) trait BoundTable: Send + Sync {
 }
 
 /// What a query asks of every file.
-pub(crate) struct TableQuery<'a> {
+pub struct TableQuery<'a> {
     /// The query's compiled projection and filter.
     pub plan: &'a Arc<VortexQueryPlan>,
     /// Rows of each file to scan, from a `file_row_number` filter.
@@ -77,7 +77,7 @@ pub(crate) struct TableQuery<'a> {
 impl TableQuery<'_> {
     /// Fails unless the query scans whole files. Only Vortex lowers per-file row filters; the
     /// table-scan functions advertise no `file_row_number` column, so none should arrive.
-    pub(crate) fn ensure_whole_files(&self, format: &str) -> VortexResult<()> {
+    pub fn ensure_whole_files(&self, format: &str) -> VortexResult<()> {
         if self.row_range.is_some() || !matches!(self.selection, Selection::All) {
             vortex_bail!("{format} table scans do not support file row filters");
         }
@@ -86,7 +86,7 @@ impl TableQuery<'_> {
 }
 
 /// The scheduler spec for a table file: object-store or local-disk read sizing.
-pub(crate) fn file_spec(path: &str) -> ObjectSpec {
+pub fn file_spec(path: &str) -> ObjectSpec {
     if is_remote_path(path) {
         ObjectSpec::object_storage(path, None)
     } else {
@@ -98,13 +98,13 @@ pub(crate) fn file_spec(path: &str) -> ObjectSpec {
 pub(crate) type FormatRef = &'static &'static dyn TableFormat;
 
 /// Vortex, as `vortex_table_scan` and `scandal_vortex` read it.
-pub(crate) static VORTEX: &dyn TableFormat = &VortexFormat;
+static VORTEX: &dyn TableFormat = &VortexFormat;
 /// Parquet, as `scandal_parquet` reads it.
-pub(crate) static PARQUET: &dyn TableFormat = &ParquetFormat;
+static PARQUET: &dyn TableFormat = &ParquetFormat;
 /// Tables in `.duckdb` database files, as `scandal_duckdb` reads them.
-pub(crate) static DUCKDB: &dyn TableFormat = &DuckDbTableFormat;
+static DUCKDB: &dyn TableFormat = &DuckDbTableFormat;
 
-/// Every table-scan function: its SQL name and format.
+/// Every built-in table-scan function: its SQL name and format.
 pub(crate) const TABLE_SCAN_FUNCTIONS: [(&str, FormatRef); 4] = [
     ("vortex_table_scan", &VORTEX),
     ("scandal_vortex", &VORTEX),

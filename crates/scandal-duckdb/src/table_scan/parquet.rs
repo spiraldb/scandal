@@ -49,7 +49,7 @@ fn insert_parquet_footer_cache(path: Arc<str>, entry: CachedParquetFooter) {
     PARQUET_FOOTER_CACHE.insert(path, entry);
 }
 /// first file's schema.
-pub(crate) struct ParquetFormat;
+pub struct ParquetFormat;
 
 impl TableFormat for ParquetFormat {
     fn extension(&self) -> &'static str {

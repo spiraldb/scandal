@@ -14,7 +14,9 @@ use crate::cpp;
 use crate::duckdb::connection::Connection;
 use crate::duckdb_try;
 use crate::lifetime_wrapper;
+use crate::table_scan::FormatRef;
 use crate::table_scan::TABLE_SCAN_FUNCTIONS;
+use crate::table_scan::TableFormat;
 
 lifetime_wrapper!(
     /// A DuckDB database instance.
@@ -128,31 +130,46 @@ impl Database {
 }
 
 impl DatabaseRef {
+    /// Registers `format` as a DuckDB table-scan function named `name`.
+    ///
+    /// DuckDB keeps the function, and so the format, for as long as the process runs, so the format
+    /// is leaked: register each custom format once per database, not per query.
+    pub fn register_table_scan<F: TableFormat>(&self, name: &str, format: F) -> VortexResult<()> {
+        let format: &'static dyn TableFormat = Box::leak(Box::new(format));
+        self.register_format_ref(name, Box::leak(Box::new(format)))
+    }
+
+    /// Registers the built-in table-scan functions, whose formats are statics.
     pub fn register_table_functions(&self) -> VortexResult<()> {
         duckdb_try!(
             unsafe { cpp::duckdb_vx_register_table_functions(self.as_ptr()) },
             "Failed to register table functions"
         );
         for (name, format) in TABLE_SCAN_FUNCTIONS {
-            let c_name = CString::new(name)
-                .map_err(|_| vortex_err!("Invalid table function name: {name}"))?;
-            let extension = CString::new(format.extension())
-                .map_err(|_| vortex_err!("Invalid extension for {name}"))?;
-            // C++ hands this thin pointer, to a static wide pointer, back to bind.
-            let format_ptr: *const c_void = ptr::from_ref(format).cast();
-            duckdb_try!(
-                unsafe {
-                    cpp::duckdb_vx_register_table_scan(
-                        self.as_ptr(),
-                        c_name.as_ptr(),
-                        extension.as_ptr(),
-                        format_ptr.cast(),
-                        format.arguments().len() as cpp::idx_t,
-                    )
-                },
-                "Failed to register {name}"
-            );
+            self.register_format_ref(name, format)?;
         }
+        Ok(())
+    }
+
+    fn register_format_ref(&self, name: &str, format: FormatRef) -> VortexResult<()> {
+        let c_name =
+            CString::new(name).map_err(|_| vortex_err!("Invalid table function name: {name}"))?;
+        let extension = CString::new(format.extension())
+            .map_err(|_| vortex_err!("Invalid extension for {name}"))?;
+        // C++ hands this thin pointer, to a static wide pointer, back to bind.
+        let format_ptr: *const c_void = ptr::from_ref(format).cast();
+        duckdb_try!(
+            unsafe {
+                cpp::duckdb_vx_register_table_scan(
+                    self.as_ptr(),
+                    c_name.as_ptr(),
+                    extension.as_ptr(),
+                    format_ptr.cast(),
+                    format.arguments().len() as cpp::idx_t,
+                )
+            },
+            "Failed to register {name}"
+        );
         Ok(())
     }
 

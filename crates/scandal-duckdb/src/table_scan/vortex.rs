@@ -24,7 +24,7 @@ use crate::SESSION;
 use crate::native_io::DuckDbIo;
 
 /// Vortex files. Footers are cached per bound table, and in the session's multi-file cache.
-pub(crate) struct VortexFormat;
+pub struct VortexFormat;
 
 impl TableFormat for VortexFormat {
     fn extension(&self) -> &'static str {
