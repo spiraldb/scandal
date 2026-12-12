@@ -624,6 +624,16 @@ impl RowKeyTable {
         self.offsets.is_empty()
     }
 
+    /// Restrict the row directory while retaining absolute offsets into the shared bytes.
+    #[must_use]
+    pub fn slice(&self, rows: Range<usize>) -> Self {
+        Self {
+            bytes: self.bytes.clone(),
+            offsets: self.offsets.slice(rows.clone()),
+            sizes: self.sizes.slice(rows),
+        }
+    }
+
     /// Zero-copy `&[u8]` slice for row `idx`.
     #[must_use]
     #[inline]

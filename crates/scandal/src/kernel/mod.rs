@@ -19,6 +19,8 @@ pub mod loser_tree;
 #[cfg(feature = "probe")]
 pub(crate) mod ordered_rows;
 pub(crate) mod partitions;
+#[cfg(feature = "merge")]
+pub(crate) mod prefix;
 pub mod probe;
 #[cfg(any(feature = "probe", feature = "merge"))]
 pub mod row_key;

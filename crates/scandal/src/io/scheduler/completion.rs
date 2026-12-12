@@ -18,7 +18,8 @@ use crate::io::types::{
 };
 
 use super::demand::{
-    BatchDeliveries, CoalescedSlab, Demand, DemandKey, EntryState, FetchWaiter, SessionDeliveries,
+    BatchDeliveries, CoalescedSlab, DeferredCacheDrops, Demand, DemandKey, EntryState, FetchWaiter,
+    SessionDeliveries,
 };
 use super::{IoScheduler, ObjectShard};
 
@@ -491,6 +492,7 @@ impl IoScheduler {
                     continue;
                 };
                 for sub in &shard.sub_shards {
+                    let mut deferred = DeferredCacheDrops::default();
                     let mut demand = sub.demand.lock();
                     let keys: Vec<DemandKey> = demand.entries.keys().copied().collect();
                     let mut dropped_held_bytes = 0usize;
@@ -500,6 +502,7 @@ impl IoScheduler {
                             key,
                             scope_id,
                             &mut withdrawn,
+                            &mut deferred,
                         );
                         orphaned |= lost_consumers;
                         released |= changed;
@@ -513,21 +516,28 @@ impl IoScheduler {
                             .fetch_sub(dropped_held_bytes, Ordering::Relaxed);
                     }
                     let mut dropped_slab_bytes = 0usize;
-                    demand.gap_slabs.retain_mut(|slab| {
+                    // Rotate once to preserve lookup order and move out expired slabs.
+                    for _ in 0..demand.gap_slabs.len() {
+                        let Some(mut slab) = demand.gap_slabs.pop_front() else {
+                            break;
+                        };
                         slab.scopes.retain(|s| *s != scope_id);
-                        let keep = !slab.scopes.is_empty();
-                        if !keep {
+                        if slab.scopes.is_empty() {
                             dropped_slab_bytes =
                                 dropped_slab_bytes.saturating_add(slab.buffer.len());
+                            deferred.slab(slab);
+                        } else {
+                            demand.gap_slabs.push_back(slab);
                         }
-                        keep
-                    });
+                    }
                     if dropped_slab_bytes > 0 {
                         self.gap_slab_bytes
                             .0
                             .fetch_sub(dropped_slab_bytes, Ordering::Relaxed);
                         released = true;
                     }
+                    drop(demand);
+                    drop(deferred);
                 }
             }
         }
@@ -572,6 +582,7 @@ impl IoScheduler {
         key: DemandKey,
         scope_id: ScopeId,
         withdrawn: &mut Vec<FetchWaiter>,
+        deferred: &mut DeferredCacheDrops,
     ) -> (bool, usize, bool) {
         let mut orphaned = false;
         let mut changed = false;
@@ -630,7 +641,7 @@ impl IoScheduler {
                     demand.wanted_ranges.remove(pos);
                 }
             }
-            let _ = demand.entries.remove(&key);
+            deferred.entry(demand.entries.remove(&key));
         }
         (changed, freed_host_held, orphaned)
     }

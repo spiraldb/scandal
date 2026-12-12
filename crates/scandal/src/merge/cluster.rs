@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::kernel::key_span::Endpoint;
 use crate::kernel::{LoserTree, MergePolicy, SortOrder, ZoneKeySpan};
-use crate::plan::{Plan, RowSet};
+use crate::plan::{Plan, PreloadedDeletes, RowSequence};
 
 use super::key::MergeKey;
 
@@ -15,7 +15,6 @@ pub(crate) struct RunState<K> {
     pub(crate) plan: Arc<Plan>,
     pub(crate) zones: Vec<(Range<u64>, Option<ZoneKeySpan<K>>)>,
     pub(crate) zone_cursor: usize,
-    pub(crate) preloaded_deleted: RowSet,
 }
 
 impl<K: MergeKey> RunState<K> {
@@ -67,12 +66,7 @@ impl ZoneClusterPlanner {
         }
         let z_idx = runs[win_s].zone_cursor;
         let z_range = runs[win_s].zones[z_idx].0.clone();
-        if !runs[win_s].preloaded_deleted.is_empty()
-            && !runs[win_s]
-                .preloaded_deleted
-                .intersect(&RowSet::from_range(z_range.clone()))
-                .is_empty()
-        {
+        if !Self::can_splice(&runs[win_s].plan, &z_range) {
             return None;
         }
         runs[win_s].zone_cursor += 1;
@@ -80,6 +74,37 @@ impl ZoneClusterPlanner {
         let _ = tree.next_step(|_| runs[win_s].lower(order), cmp);
         *cached = Some(tree);
         Some((win_s, Arc::clone(&runs[win_s].plan), z_range))
+    }
+
+    /// A physical reference bypasses decoding and all visibility masks.
+    /// Require a proof without opening children just to speculate on a splice.
+    fn can_splice(plan: &Plan, rows: &Range<u64>) -> bool {
+        if plan.preserves_physical_rows() {
+            return true;
+        }
+        match plan {
+            // A delete in one partition cannot invalidate the proof for a
+            // sibling. Stay on one path, even for deeply nested sequences.
+            Plan::RowSequence(RowSequence::Stored(children)) => {
+                let Some((index, span)) = children.locate(rows.start) else {
+                    return false;
+                };
+                let child = &children[index];
+                rows.end <= span.end
+                    && child.dtype() == children.dtype()
+                    && Self::can_splice(child, &(rows.start - span.start..rows.end - span.start))
+            }
+            Plan::Indexed { data, .. } => Self::can_splice(data, rows),
+            Plan::Deleted { data, deletes } => {
+                let visible = match deletes.preloaded() {
+                    PreloadedDeletes::Excluded(mask) => !mask.overlaps_range(rows.clone()),
+                    PreloadedDeletes::Included(keep) => keep.covers_range(rows.clone()),
+                    PreloadedDeletes::Lazy => false,
+                };
+                visible && Self::can_splice(data, rows)
+            }
+            _ => false,
+        }
     }
 
     /// Pops the minimal transitive connected cluster of overlapping zones across `runs`.

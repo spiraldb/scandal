@@ -1,7 +1,10 @@
+use std::sync::Arc;
 use vortex_array::dtype::DType;
+use vortex_array::scalar::Scalar;
 
 use crate::kernel::{SortDirection, SortOrder, ZoneKeySpan};
-use crate::plan::{Plan, RowSet};
+use crate::plan::{ConstantLeaf, Plan, RowSet};
+use crate::split::ResolvedDeleteSource;
 
 use super::{RunState, ZoneClusterPlanner};
 
@@ -21,7 +24,6 @@ fn run(keys: impl IntoIterator<Item = i64>) -> RunState<i64> {
         plan: Plan::from_partitions(DType::Null, Vec::new()),
         zones,
         zone_cursor: 0,
-        preloaded_deleted: RowSet::empty(),
     }
 }
 
@@ -61,7 +63,10 @@ fn disjoint_replay_matches_flat_sort_with_uneven_and_empty_runs() {
 fn equal_heads_and_deletes_force_overlap_then_rebuild() {
     let order = SortOrder::ascending_sql();
     let mut runs = [run([1, 3, 5]), run([3, 4, 6])];
-    runs[0].preloaded_deleted = RowSet::from_range(2..3);
+    runs[0].plan = Arc::new(Plan::Deleted {
+        data: Arc::clone(&runs[0].plan),
+        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(2..3))),
+    });
     let mut cached = None;
     for (winner, overlap) in [(0, [Some(1..2), Some(0..1)]), (1, [Some(2..3), None])] {
         let actual = ZoneClusterPlanner::try_pop_passthrough(&mut runs, &mut cached, order);
@@ -115,4 +120,18 @@ fn nulls_last_does_not_seed_a_cluster_before_non_null_keys() {
         ZoneClusterPlanner::pop_connected_overlap_cluster(&mut runs, order),
         [Some(0..1), Some(1..2), Some(1..2)]
     );
+}
+
+#[test]
+fn deletes_affect_only_their_own_physical_positions() {
+    let leaf = ConstantLeaf::new(Scalar::from(11_i64), 10).into_plan();
+    let masked = Arc::new(Plan::Deleted {
+        data: Arc::clone(&leaf),
+        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(2..3))),
+    });
+    let run = Plan::from_partitions(leaf.dtype().clone(), vec![Arc::clone(&leaf), masked]);
+    assert!(ZoneClusterPlanner::can_splice(&run, &(0..10)));
+    assert!(ZoneClusterPlanner::can_splice(&run, &(10..12)));
+    assert!(!ZoneClusterPlanner::can_splice(&run, &(10..13)));
+    assert!(ZoneClusterPlanner::can_splice(&run, &(13..20)));
 }

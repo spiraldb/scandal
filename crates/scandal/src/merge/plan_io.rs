@@ -29,62 +29,26 @@ impl MergePlanIo {
             .ok_or_else(|| vortex_err!("Merge requires exact physical row counts"))
     }
 
-    pub(crate) fn extract_preloaded_deletes(plan: &Plan) -> VortexResult<RowSet> {
-        let total = Self::physical_count(plan)?;
-        if total == 0 {
-            return Ok(RowSet::empty());
+    /// Validate wrappers without discovering children. Each admitted
+    /// window checks its own visibility before any values can win.
+    pub(crate) fn check_root(mut plan: &Plan) -> VortexResult<()> {
+        loop {
+            match plan {
+                Plan::Indexed { data, .. } => plan = data,
+                Plan::Deleted { data, deletes } => {
+                    if matches!(deletes.preloaded(), PreloadedDeletes::Lazy) {
+                        vortex_bail!("Merge requires preloaded deletes before resolving winners");
+                    }
+                    plan = data;
+                }
+                Plan::Lazy(_) => vortex_bail!("Merge requires an expanded root"),
+                _ => return Ok(()),
+            }
         }
-        let full = RowSet::from_range(0..total);
-        let surv = Self::surviving_preloaded_rows(plan, 0..total)?;
-        Ok(full.difference(&surv))
-    }
-
-    fn surviving_preloaded_rows(plan: &Plan, domain: Range<u64>) -> VortexResult<RowSet> {
-        Ok(match plan {
-            Plan::Indexed { data, .. } => Self::surviving_preloaded_rows(data, domain)?,
-            Plan::Deleted { data, deletes } => {
-                let inner = Self::surviving_preloaded_rows(data, domain)?;
-                match deletes.preloaded() {
-                    PreloadedDeletes::Excluded(mask) => inner.difference(mask),
-                    PreloadedDeletes::Included(keep) => inner.intersect(keep),
-                    PreloadedDeletes::Lazy => {
-                        vortex_bail!("Merge requires preloaded deletes before resolving winners")
-                    }
-                }
-            }
-            Plan::RowSequence(seq) => {
-                let mut out = Vec::new();
-                let mut next = 0;
-                for i in 0..seq.region_count() {
-                    let span = seq.partition_span(i)?;
-                    if span.rows().start != next {
-                        vortex_bail!("non-contiguous merge partition {i}");
-                    }
-                    next = span.rows().end;
-                    if span.row_count() == 0 {
-                        continue;
-                    }
-                    let child = seq.materialize(i, None)?;
-                    if child.is_proven_empty() {
-                        continue;
-                    }
-                    if child.dtype() != plan.dtype() {
-                        vortex_bail!("Inconsistent merge schema in partition {i}");
-                    }
-                    let kept = Self::surviving_preloaded_rows(&child, 0..span.row_count())?;
-                    out.extend(kept.to_runs_vec().into_iter().map(|r| span.to_parent(r)));
-                }
-                if next != domain.end {
-                    vortex_bail!("merge partitions do not cover the run");
-                }
-                RowSet::from_ranges(out)
-            }
-            _ => RowSet::from_range(domain),
-        })
     }
 
     pub(crate) fn build_run_zones<K: ProbeKey>(
-        mut plan: &Plan,
+        plan: &Plan,
         explicit_spans: Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>,
         order: SortOrder,
     ) -> VortexResult<RunZones<K>> {
@@ -100,20 +64,9 @@ impl MergePlanIo {
             return Ok(spans.into_iter().map(|(r, sp)| (r, Some(sp))).collect());
         }
 
-        while let Plan::Indexed { data, .. } | Plan::Deleted { data, .. } = plan {
-            plan = data;
-        }
-        let Plan::RowSequence(seq) = plan else {
-            return Ok(vec![(0..total_rows, None)]);
-        };
-        let mut zones = Vec::with_capacity(seq.region_count());
-        for i in 0..seq.region_count() {
-            let span = seq.partition_span(i)?;
-            if span.row_count() != 0 {
-                zones.push((span.rows(), None));
-            }
-        }
-        Ok(zones)
+        // Positional partitions describe access granularity. They don't
+        // partition key order. Bind their descriptors only on admission.
+        Ok(vec![(0..total_rows, None)])
     }
 
     pub(crate) fn collect_plan_reads(
@@ -246,6 +199,8 @@ impl MergePlanIo {
             Plan::RowSequence(seq) => {
                 for part in seq.selected(rows) {
                     let part = part?;
+                    // A format cache key is local to its physical partition.
+                    col_cache.clear();
                     let child = part.materialize(None)?;
                     Self::decode_projected_col_chunks(
                         &child,
@@ -500,6 +455,8 @@ impl MergePlanIo {
             Plan::RowSequence(seq) => {
                 for part in seq.selected(rows) {
                     let part = part?;
+                    // A format cache key is local to its physical partition.
+                    col_cache.clear();
                     let child = part.materialize(None)?;
                     Self::decode_scalar_col_chunks(
                         &child,
@@ -560,6 +517,8 @@ impl MergePlanIo {
                 let mut saw_validity = false;
                 for part in seq.selected(rows) {
                     let part = part?;
+                    // A format cache key is local to its physical partition.
+                    col_cache.clear();
                     let child = part.materialize(None)?;
                     if let Some(b) = Self::decode_struct_validity(
                         &child,
