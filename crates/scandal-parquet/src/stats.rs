@@ -44,7 +44,7 @@ use scandal::io::{IoLimits, IoScheduler};
 use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use scandal::plan::{
     AggRequest, ColMask, DynamicExprUpdates, EvidenceCost, EvidenceSource, FieldId, FieldMaskOps,
-    IndexEvidence, IoCx, RowSet, ZoneBounds,
+    IndexEvidence, IoCx, RowSet, ZoneBounds, ZoneSelection,
 };
 #[cfg(feature = "probe")]
 use scandal::probe::sorted::KeySpanRequest;
@@ -772,16 +772,10 @@ impl ResolvedWindowBounds {
             if win.start >= win.end {
                 continue;
             }
-            for z_idx in 0..raw_len {
+            for z_idx in raw_bounds.overlapping(win.clone()) {
                 let Some(raw_sub) = raw_bounds.range(z_idx) else {
                     continue;
                 };
-                if raw_sub.end <= win.start {
-                    continue;
-                }
-                if raw_sub.start >= win.end {
-                    break;
-                }
                 let ov_start = raw_sub.start.max(win.start);
                 let ov_end = raw_sub.end.min(win.end);
                 if ov_start < ov_end {
@@ -1190,6 +1184,16 @@ impl ParquetZoneSource {
             return Ok(None);
         }
         Ok(Some((leaf, field)))
+    }
+
+    fn stat_data(&self, input: &BoundExpression) -> VortexResult<Option<ColumnZoneData>> {
+        let Some((leaf, field)) = self.resolve_stat_leaf(input)? else {
+            return Ok(None);
+        };
+        match self.get_or_extract_leaf(leaf, &field)? {
+            ColumnZoneData::Unavailable => Ok(None),
+            data => Ok(Some(data)),
+        }
     }
 
     fn get_or_extract_leaf(
@@ -1642,6 +1646,48 @@ impl EvidenceSource for ParquetZoneSource {
         })
     }
 
+    fn eval_aggregate<'a>(
+        &'a self,
+        req: &'a AggRequest,
+        zones: &'a ZoneSelection,
+        _io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+        Box::pin(async move {
+            let n = zones.selected_count();
+            if n == 0 || zones.zone_count() != self.bounds_ref().len() {
+                return Ok(vec![None; n]);
+            }
+            let Some(input) = req.input.as_ref() else {
+                return Ok(ZoneFacts::rows(self.zone_bounds()).partials(req, zones));
+            };
+            // A complete projection can warm the facts cache. Sparse folds
+            // reuse a prior projection but never populate its unselected cells.
+            if n == zones.zone_count() && n <= MAX_PROJECTED_CELLS {
+                return Ok(match self.resident_zone_facts(Some(input))? {
+                    Some(facts) => facts.partials(req, zones),
+                    None => vec![None; n],
+                });
+            }
+            let cached = self.projected.read().get(input).cloned();
+            if let Some(facts) = cached {
+                return Ok(facts.partials(req, zones));
+            }
+            let Some(data) = self.stat_data(input)? else {
+                return Ok(vec![None; n]);
+            };
+            let resolved = self.resolved();
+            let mut out = Vec::with_capacity(n);
+            for z in zones.ordinals() {
+                out.push(resolved.orig_subrange(z).and_then(|original| {
+                    let stats = Self::stats_for_subrange(&data, &original, self.rg_rows)?;
+                    let rows = original.end.checked_sub(original.start)?;
+                    req.try_satisfy_from_zone_stats(Some(&stats), rows, None)
+                }));
+            }
+            Ok(out)
+        })
+    }
+
     fn resident_zone_facts(
         &self,
         input: Option<&BoundExpression>,
@@ -1653,13 +1699,9 @@ impl EvidenceSource for ParquetZoneSource {
         if let Some(hit) = self.projected.read().get(&key) {
             return Ok(Some(Arc::clone(hit)));
         }
-        let Some((leaf, field)) = self.resolve_stat_leaf(input)? else {
+        let Some(data) = self.stat_data(input)? else {
             return Ok(None);
         };
-        let data = self.get_or_extract_leaf(leaf, &field)?;
-        if matches!(data, ColumnZoneData::Unavailable) {
-            return Ok(None);
-        }
         let bounds = self.bounds_ref();
         let zones = (0..bounds.len())
             .map(|z| {
@@ -1773,5 +1815,92 @@ impl EvidenceSource for ParquetColumnZoneSource {
         }
         let res = ZoneStats::bind_stat_array(&zones, bounds, input.dtype(), agg, stat_dtype);
         Box::pin(async move { res })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, Int32Array, RecordBatch};
+    use bytes::Bytes;
+    use futures::FutureExt;
+    use parquet::arrow::ArrowWriter;
+    use parquet::arrow::arrow_reader::ArrowReaderOptions;
+    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
+    use vortex_array::aggregate_fn::fns::max::Max;
+    use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+    use vortex_error::{VortexResult, vortex_err};
+
+    use scandal::io::{IoLimits, IoScheduler, ObjectId};
+    use scandal::plan::{AggRequest, EvidenceSource, FieldId, IoCx, ZoneSelection};
+
+    use super::{MAX_PROJECTED_CELLS, ParquetZoneSource};
+    use crate::metadata::pq_err;
+    use crate::{ParquetBloomStore, ParquetSchemaMap, ParquetSession};
+
+    #[test]
+    fn sparse_max_preserves_page_coverage_across_compacted_windows() -> VortexResult<()> {
+        let keys: ArrayRef = Arc::new(Int32Array::from_iter_values(0..16_384));
+        let batch = RecordBatch::try_from_iter([("key", keys)]).map_err(|e| vortex_err!("{e}"))?;
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_data_page_row_count_limit(8192)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build();
+        let mut buf = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut buf, batch.schema(), Some(props)).map_err(pq_err)?;
+        writer.write(&batch).map_err(pq_err)?;
+        writer.close().map_err(pq_err)?;
+        let metadata = Arc::new(
+            ParquetMetaDataReader::new()
+                .with_page_index_policy(PageIndexPolicy::Required)
+                .parse_and_finish(&Bytes::from(buf))
+                .map_err(pq_err)?,
+        );
+        let session = ParquetSession::new();
+        let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?;
+        let max = AggRequest::top_field(
+            schema.vortex_dtype(),
+            FieldId(0),
+            Max.bind(NumericalAggregateOpts::default()),
+        )?;
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let scope = scheduler.scope();
+        let mut io_session = scope.session();
+        let mut io = IoCx::new(&scope, &mut io_session);
+        for cuts in [3, MAX_PROJECTED_CELLS] {
+            // Skip alternating rows on page one and retain all of page two.
+            let mut windows: Vec<_> = (0..8192_u64)
+                .step_by(2)
+                .take(cuts)
+                .map(|i| i..i + 1)
+                .collect();
+            windows.push(8192..16_384);
+            let source = ParquetZoneSource::new_for_windows(
+                0,
+                &windows,
+                Arc::clone(&metadata),
+                schema.clone(),
+                session.clone(),
+                Arc::new(ParquetBloomStore::new(ObjectId(0), Arc::clone(&metadata))),
+            );
+            assert_eq!(source.zone_bounds().len(), windows.len());
+            let zones: ZoneSelection = (0..windows.len()).map(|z| z == 1 || z == cuts).collect();
+            let result = source
+                .eval_aggregate(&max, &zones, &mut io)
+                .now_or_never()
+                .ok_or_else(|| vortex_err!("expected resident page statistics"))??;
+            assert!(source.projected.read().is_empty());
+            assert_eq!(result.len(), 2);
+            assert!(result[0].is_none());
+            assert_eq!(
+                result[1].as_ref().map(i32::try_from).transpose()?,
+                Some(16_383)
+            );
+        }
+        Ok(())
     }
 }

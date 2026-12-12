@@ -5,11 +5,12 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, ready};
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
-use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_expr::bound::{and, eq, gt_eq, lit, lt};
 use vortex_expr::stats::bound::{all_non_null, null_count};
@@ -19,7 +20,7 @@ use vortex_mask::Mask;
 
 use crate::compile::ZoneStats;
 use crate::io::{IoLimits, IoScheduler};
-use crate::plan::{EvidenceSource, IoCx, ZoneBounds};
+use crate::plan::{EvidenceSource, IoCx, ZoneBounds, ZoneStatRequest};
 
 use super::{CompiledProof, EvidenceEvaluator, ProofBatch};
 
@@ -172,5 +173,51 @@ fn wrong_window_cache_hits_cannot_discard_a_zone() -> VortexResult<()> {
         }
         assert_eq!(source.binds.load(Ordering::Relaxed), 2);
     }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct MissingFirst;
+
+impl EvidenceSource for MissingFirst {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: 1,
+            row_count: 3,
+        }
+    }
+
+    fn bind_zone_stats<'a>(
+        &'a self,
+        requests: &'a [ZoneStatRequest<'a>],
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
+        assert_eq!(requests.len(), 2);
+        ready(Ok(vec![Some(ConstantArray::new(1_i32, 3).into_array())])).boxed()
+    }
+}
+
+#[test]
+fn missing_first_stat_cannot_change_the_identity_of_the_second() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
+    let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+    let input = BoundExpression::new_root(DType::Primitive(PType::I32, Nullability::Nullable));
+    let rules = EvidenceEvaluator::default_session();
+    let proof = CompiledProof::compile(vortex_expr::bound::or(
+        lt(max(&input, rules).expect("max"), lit(3_i32)),
+        gt_eq(min(&input, rules).expect("min"), lit(10_i32)),
+    ))?;
+    let mask = EvidenceEvaluator::eval_compiled_proof_now(
+        &proof,
+        &MissingFirst,
+        &MissingFirst.zone_bounds(),
+        &mut io,
+        &mut ctx,
+    )
+    .expect("resident")?;
+    assert!(mask.all_false());
     Ok(())
 }

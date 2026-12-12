@@ -17,7 +17,7 @@ use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::zoned::{MAX_IS_TRUNCATED, MIN_IS_TRUNCATED};
 
 use scandal::compile::ZoneStats;
-use scandal::plan::ZoneBounds;
+use scandal::plan::{AggRequest, ZoneBounds};
 
 use crate::registry::PrebuiltZoneStatColumns;
 
@@ -32,6 +32,34 @@ pub(super) fn canon_opt(
             .map(|can| Some(can.into_array())),
         None => Ok(None),
     }
+}
+
+/// Resolve mergeable state before any pruning projection. In particular,
+/// BoundedMax must retain both the bound and the unknown bit.
+pub(super) fn resolve_zone_partial<'a>(
+    st: &'a StructArray,
+    aggregate_fns: &[AggregateFnRef],
+    req: &AggRequest,
+) -> Option<&'a ArrayRef> {
+    let legacy = Stat::from_aggregate_fn(&req.func);
+    // Legacy truncated extrema require the per-zone precision checks in
+    // extract_zone_stats_from_struct even when the scalar type matches.
+    let truncated = match legacy {
+        Some(Stat::Min) => st.unmasked_field_by_name_opt(MIN_IS_TRUNCATED),
+        Some(Stat::Max) => st.unmasked_field_by_name_opt(MAX_IS_TRUNCATED),
+        _ => None,
+    };
+    if truncated.is_some() {
+        return None;
+    }
+    st.unmasked_field_by_name_opt(req.func.to_string())
+        .or_else(|| {
+            aggregate_fns
+                .iter()
+                .filter(|stored| stored.can_satisfy(&req.func).is_exact())
+                .find_map(|stored| st.unmasked_field_by_name_opt(stored.to_string()))
+        })
+        .or_else(|| st.unmasked_field_by_name_opt(legacy?.name()))
 }
 
 /// Resolves a stored zone-map field array for `requested` using the same precedence as

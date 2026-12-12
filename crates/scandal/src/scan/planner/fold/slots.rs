@@ -35,15 +35,10 @@ impl AggregateInputs {
         fold: &ZoneFold<'_>,
         column: Vec<Option<Scalar>>,
     ) {
-        let live = &fold.mask().live;
-        if !fold.possible(true) || column.len() != live.len() {
-            return;
-        }
-        let selected = live
-            .iter()
-            .zip(column)
-            .filter_map(|(&keep, value)| keep.then_some(value));
-        if let Some(values) = selected.collect::<Option<Vec<_>>>() {
+        if fold.possible(true)
+            && column.len() == fold.selection().selected_count()
+            && let Some(values) = column.into_iter().collect::<Option<Vec<_>>>()
+        {
             self.partials[slot] = values;
         }
     }

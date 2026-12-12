@@ -20,7 +20,7 @@ use scandal::io::IoRequest;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, EvalCx, EvidenceSource, FieldId, FieldMask, FieldMaskOps,
     FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
-    ZoneMask, lit,
+    ZoneSelection, lit,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -80,12 +80,12 @@ impl EvidenceSource for Column {
     fn eval_aggregates<'a>(
         &'a self,
         requests: &'a [AggRequest],
-        zones: &'a ZoneMask,
+        zones: &'a ZoneSelection,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         Box::pin(async move {
             self.batches.fetch_add(1, Ordering::Relaxed);
-            assert_eq!(zones.live, [true]);
+            assert!(zones.ordinals().eq([0]));
             assert_eq!(requests.len(), 1 + usize::from(self.min.is_some()));
             let mut partials = Vec::new();
             for request in requests {

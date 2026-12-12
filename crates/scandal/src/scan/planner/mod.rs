@@ -11,7 +11,6 @@ pub(super) mod regions;
 mod state;
 pub(super) use state::Planner;
 
-pub(super) mod coverage;
 pub(super) mod expansion;
 pub(super) mod fields;
 pub(super) mod fold;

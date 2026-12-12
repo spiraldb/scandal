@@ -16,7 +16,8 @@ use vortex_error::{VortexResult, vortex_err};
 use scandal::compile::ZoneStats;
 use scandal::io::{IoScope, ObjectId};
 use scandal::plan::{
-    AggRequest, EvidenceCost, EvidenceSource, FieldId, FieldMaskOps, IoCx, ZoneBounds, ZoneMask,
+    AggRequest, EvidenceCost, EvidenceSource, FieldId, FieldMaskOps, IoCx, ZoneBounds,
+    ZoneSelection,
 };
 
 use crate::catalog::{DuckDbColumnSegments, DuckDbStatsVecExt, DuckDbTableMeta};
@@ -258,15 +259,17 @@ impl EvidenceSource for DuckDbRowGroupEvidence {
     fn eval_aggregate(
         &self,
         req: &AggRequest,
-        live_zones: &ZoneMask,
+        live_zones: &ZoneSelection,
         io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-        let n = self.bounds.len();
+        let n = live_zones.selected_count();
+        if live_zones.zone_count() != self.zone_bounds().len() {
+            return Box::pin(async move { Ok(vec![None; n]) });
+        }
         if n == 0 {
             return Box::pin(async { Ok(Vec::new()) });
         }
-        let is_live = live_zones.live.first().copied().unwrap_or(false);
-        if !is_live || self.has_deletes {
+        if self.has_deletes {
             return Box::pin(async move { Ok(vec![None; n]) });
         }
         if req.is_row_count() {

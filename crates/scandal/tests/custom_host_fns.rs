@@ -67,7 +67,7 @@ use scandal::plan::{
     AggregateFnVTable, AggregateFnVTableExt, Arity, BoundExpression, ChildName, ColMask, EvalCx,
     EvidenceSource, ExecutionArgs, FieldId, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan,
     ReadBuffers, RowSet, ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId,
-    ScalarFnVTable, ShareId, ZoneBounds, ZoneMask, and, col, eq, lit, not, pack,
+    ScalarFnVTable, ShareId, ZoneBounds, ZoneSelection, and, col, eq, lit, not, pack,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -715,22 +715,17 @@ impl EvidenceSource for TestFloatZoneSource {
         Box::pin(async move { res })
     }
 
-    fn eval_aggregate(
-        &self,
-        req: &AggRequest,
-        live_zones: &ZoneMask,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-        let req = req.clone();
-        let live = live_zones.live.clone();
-        let zones = self.zones.clone();
+    fn eval_aggregate<'a>(
+        &'a self,
+        req: &'a AggRequest,
+        live_zones: &'a ZoneSelection,
+        _io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+        let zones = &self.zones;
         Box::pin(async move {
-            let mut out = Vec::with_capacity(zones.len());
-            for (idx, (range, st)) in zones.iter().enumerate() {
-                if !live.get(idx).copied().unwrap_or(false) {
-                    out.push(None);
-                    continue;
-                }
+            let mut out = Vec::with_capacity(live_zones.selected_count());
+            for z in live_zones.ordinals() {
+                let (range, st) = &zones[z];
                 let z_rows = range.end.saturating_sub(range.start);
                 let partial = if req.func.is::<DuckDbTotalOrderMax>() {
                     DuckDbTotalOrderMax::try_satisfy_zone(st, z_rows)

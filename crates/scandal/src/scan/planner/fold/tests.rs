@@ -1,7 +1,7 @@
+use crate::plan::ConjunctSatisfaction;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
-use vortex_mask::Mask;
 
 use super::{AggregateInputs, GroupRequest, ZoneFold};
 use crate::compile::Blueprint;
@@ -19,20 +19,17 @@ fn partial_proofs_and_selections_leave_exact_residuals() -> VortexResult<()> {
     let rows = RowSet::from_ranges([0..5, 7..12]);
     let fold = ZoneFold::selected(&bounds, 12, &rows)
         .unwrap()
-        .require_proofs(
-            bp.residuals(&[]),
-            &[Some(Mask::from_iter([true, true, false]))],
-        );
+        .require_proofs(bp.residuals(&[ConjunctSatisfaction::Partial(RowSet::from_range(0..8))]));
     assert!(fold.possible(false));
     assert!(!fold.possible(true));
-    assert_eq!(fold.mask().live, [true, false, false]);
+    assert!(fold.selection().ordinals().eq([0]));
     let counts = fold.counts(&AggRequest::row_count());
-    assert_eq!(counts, [Some(Scalar::from(4_u64)), None, None]);
+    assert_eq!(counts, [Some(Scalar::from(4_u64))]);
     assert_eq!(
         fold.residual(&fold.complete(std::slice::from_ref(&counts))),
         RowSet::from_ranges([4..5, 7..12])
     );
-    for missing in [vec![None; 3], vec![Some(Scalar::from(4_u64))]] {
+    for missing in [vec![None], vec![Some(Scalar::from(4_u64)); 3]] {
         assert_eq!(
             fold.residual(&fold.complete(&[counts.clone(), missing])),
             rows
@@ -84,9 +81,9 @@ fn coverage_is_local_to_the_slot_and_exact_selection() {
     let exact = ZoneFold::selected(&aligned, 9, &rows).unwrap();
     let partial = ZoneFold::selected(&cut, 9, &rows).unwrap();
     let value = Some(Scalar::from(42_u64));
-    inputs.offer(0, &exact, vec![value.clone(), None, value.clone()]);
-    inputs.offer(1, &partial, vec![value.clone(); 3]);
-    inputs.offer(2, &exact, vec![value.clone(), None, None]);
+    inputs.offer(0, &exact, vec![value.clone(), value.clone()]);
+    inputs.offer(1, &partial, vec![value.clone()]);
+    inputs.offer(2, &exact, vec![value.clone(), None]);
     inputs.offer(3, &exact, vec![value]);
     assert_eq!(
         inputs.values(0),

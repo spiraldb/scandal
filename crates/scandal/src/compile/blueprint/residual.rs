@@ -56,6 +56,15 @@ impl<'a> ResidualConjuncts<'a> {
         })
     }
 
+    /// Partial proofs have static row scope. Missing and stale generation
+    /// proofs cannot discharge any part of a residual.
+    pub(crate) fn proven_rows(&self, idx: usize) -> Option<&crate::plan::RowSet> {
+        match self.satisfaction.get(idx)? {
+            ConjunctSatisfaction::Partial(rows) => Some(rows),
+            _ => None,
+        }
+    }
+
     pub(crate) fn remaining(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.count).filter(|&idx| !self.covers(idx))
     }
