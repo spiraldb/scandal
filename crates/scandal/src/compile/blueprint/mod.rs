@@ -83,6 +83,8 @@ pub struct Blueprint {
     pub(crate) conjunct_priors: Vec<u64>,
     pub(crate) masks: QueryMasks,
     pub(crate) emit: Emit,
+    /// True only when every aggregate accepts partials in arbitrary order.
+    pub(crate) reorder_partials: bool,
     /// Precompiled element conjuncts and mask split when `self.emit` is [`Emit::Unnest`].
     pub(crate) unnest: Option<CompiledUnnest>,
     /// Deterministic ordered table of interned [`FieldPath`]s (`SlotId(0..slots.len())`).
@@ -314,7 +316,14 @@ impl Blueprint {
             Emit::Project(_) | Emit::Aggregate(_) | Emit::GroupBy { .. } => None,
         };
 
+        let reorder_partials = match &emit {
+            Emit::Aggregate(aggs) | Emit::GroupBy { aggs, .. } => {
+                aggs.iter().all(AggRequest::permits_reordered_partials)
+            }
+            _ => false,
+        };
         Self {
+            reorder_partials,
             raw_filter: filter,
             conjuncts,
             conjunct_priors,
@@ -666,8 +675,25 @@ impl Blueprint {
     /// Returns a copy of this `Blueprint` re-compiled with `filter` while preserving `self.emit`.
     #[must_use]
     pub fn with_filter(&self, filter: Option<BoundExpression>) -> Self {
-        Self::compile_emit(filter, self.emit.clone())
-            .with_skip_unselective_dynamic(self.skip_unselective_dynamic)
+        let mut compiled = Self::compile_emit(filter, self.emit.clone())
+            .with_skip_unselective_dynamic(self.skip_unselective_dynamic);
+        compiled.reorder_partials = self.reorder_partials;
+        compiled
+    }
+
+    /// Declare additional host aggregates that can combine partial states in
+    /// arbitrary order, including across a mix of metadata and decoded rows.
+    /// The declaration must preserve values, nulls and overflow behavior for
+    /// the bound input and function options. Unrecognized functions default
+    /// to requiring complete coverage. Replacing the emit resets this decision.
+    #[must_use]
+    pub fn with_commutative_aggregates(mut self, accepts: impl Fn(&AggRequest) -> bool) -> Self {
+        self.reorder_partials = self.is_reduction()
+            && self
+                .aggregates()
+                .iter()
+                .all(|req| req.permits_reordered_partials() || accepts(req));
+        self
     }
 
     /// Returns a copy of this `Blueprint` re-compiled for `emit` while preserving `self.raw_filter`.

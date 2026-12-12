@@ -1062,59 +1062,6 @@ fn eval_rowwise_partial_fallback(
     Ok(StructArray::try_new(names, cols, n, Validity::NonNullable)?.into_array())
 }
 
-/// Finalizes per-zone partial aggregate scalars (returned by [`crate::plan::EvidenceSource::eval_aggregate`])
-/// into finalized `return_dtype` scalars via [`super::agg::ScanAggState`] (handling `SumV2` partial
-/// struct unpacking and overflow checking).
-pub(crate) fn finalize_zone_agg_partials(
-    aggs: &[AggRequest],
-    zone_partials: &[Option<Scalar>],
-) -> VortexResult<Option<Vec<Scalar>>> {
-    if aggs.is_empty() {
-        return Ok(Some(Vec::new()));
-    }
-    if zone_partials.len() != aggs.len() || zone_partials.iter().any(Option::is_none) {
-        return Ok(None);
-    }
-    let mut state = super::agg::ScanAggState::try_new(aggs)?;
-    for (idx, part_opt) in zone_partials.iter().enumerate() {
-        if let Some(partial) = part_opt {
-            state.fold_partial(idx, partial)?;
-        } else {
-            return Ok(None);
-        }
-    }
-    Ok(Some(state.finish()?))
-}
-
-/// Evaluates satisfied constant-zone folding for single-key [`crate::plan::Emit::GroupBy`] when
-/// every filter conjunct is satisfied on a zone and `min(key) == max(key)` (or `null_count == rows`).
-pub(crate) fn try_fold_constant_zone_group(
-    zone_rows: u64,
-    key_min: Option<&Scalar>,
-    key_max: Option<&Scalar>,
-    key_null_count: Option<u64>,
-    key_dtype: &DType,
-    agg_final_scalars: &[Scalar],
-) -> Option<(Scalar, Vec<Scalar>)> {
-    if zone_rows == 0 {
-        return None;
-    }
-    let key_scalar = match key_null_count {
-        Some(nc) if nc == zone_rows => Scalar::null(key_dtype.as_nullable()),
-        Some(0) => {
-            let mn = key_min?;
-            let mx = key_max?;
-            if mn.is_null() || mx.is_null() || mn != mx {
-                return None;
-            }
-            mn.clone()
-        }
-        _ => return None,
-    };
-
-    Some((key_scalar, agg_final_scalars.to_vec()))
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

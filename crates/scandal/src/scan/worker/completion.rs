@@ -103,12 +103,15 @@ impl Worker {
                         Ok(true)
                     }
                     PendingEvidence::Lease {
-                        mut state,
+                        state,
+                        evidence,
                         bounds,
                         is_lookahead,
                         ..
                     } => {
-                        if self.apply_lease_evidence(&mut state, &bounds, resolved) {
+                        if let Some(state) =
+                            self.apply_lease_evidence(state, evidence.as_ref(), &bounds, resolved)?
+                        {
                             self.start_lease(state, is_lookahead)?;
                         }
                         Ok(true)
@@ -186,19 +189,45 @@ impl Worker {
 
     pub(super) fn apply_lease_evidence(
         &mut self,
-        state: &mut LeaseState,
+        mut state: LeaseState,
+        source: &dyn EvidenceSource,
         bounds: &ZoneBounds,
         progress: EvidenceProgress,
-    ) -> bool {
+    ) -> VortexResult<Option<LeaseState>> {
         let decision = progress.finish(bounds, &state.lease.live_rows, &mut state.satisfaction);
-        self.record_evidence(&decision, false);
-        state.lease.live_rows = decision.rows;
-        if state.lease.live_rows.is_empty() {
-            if state.span_guard.is_none() {
-                self.output.mark_pruned(state.lease.row_range.clone());
-            }
-            return false;
+        self.record_evidence(&decision, self.planner.request.blueprint.is_aggregate());
+        if decision.rows.is_empty() {
+            self.prune_lease(state);
+            return Ok(None);
         }
-        true
+        // Other leases may already have reads pending. Do not let metadata
+        // for this selection overtake them for an order-sensitive aggregate.
+        if self.planner.request.blueprint.reorder_partials
+            && let Some(reduction) = self.fold_region(
+                &state.lease.plan,
+                source,
+                bounds,
+                &decision,
+                &state.satisfaction,
+            )?
+        {
+            // A partial answer cannot populate a cache entry for the original selection.
+            state.pending_result_cache = None;
+            if reduction.residual.is_empty() {
+                if let Some(batch) = reduction.batch {
+                    self.stage_folded_batch(state.lease.row_range, state.span_guard.take(), batch)?;
+                } else {
+                    self.prune_lease(state);
+                }
+                return Ok(None);
+            }
+            if let Some(batch) = reduction.batch {
+                self.push_ready_batch(batch);
+            }
+            state.lease.live_rows = reduction.residual;
+        } else {
+            state.lease.live_rows = decision.rows;
+        }
+        Ok(Some(state))
     }
 }

@@ -276,6 +276,73 @@ impl RowSet {
         }
     }
 
+    /// Cardinality of a well-formed selection contained in `0..row_count`.
+    /// Checking the last point directly avoids saturating an exclusive end at u64::MAX.
+    pub(crate) fn checked_row_count_within(&self, row_count: u64) -> Option<u64> {
+        let valid = match self {
+            Self::Empty => true,
+            Self::Range(r) => r.start <= r.end && r.end <= row_count,
+            Self::Runs(runs) => {
+                runs.iter().all(|r| !r.is_empty() && r.end <= row_count)
+                    && runs.windows(2).all(|w| w[0].end < w[1].start)
+            }
+            Self::Bitmap { base, mask } => {
+                base.checked_add(u64::try_from(mask.len()).ok()?)?;
+                mask.last().is_none_or(|last| {
+                    u64::try_from(last).is_ok_and(|offset| offset < row_count.saturating_sub(*base))
+                })
+            }
+            Self::Roaring(rb) => rb.max().is_none_or(|last| last < row_count),
+            Self::Indices(idx) => {
+                idx.last().is_none_or(|&last| last < row_count)
+                    && idx.windows(2).all(|w| w[0] < w[1])
+            }
+        };
+        valid.then(|| self.len())
+    }
+
+    /// Test containment without materializing a chunk mask or expanding sparse selections.
+    pub(crate) fn covers_range(&self, span: Range<u64>) -> bool {
+        if span.is_empty() {
+            return true;
+        }
+        let len = span.end - span.start;
+        match self {
+            Self::Empty => false,
+            Self::Range(r) => r.start <= span.start && span.end <= r.end,
+            Self::Runs(runs) => {
+                let pos = runs.partition_point(|r| r.end <= span.start);
+                runs.get(pos)
+                    .is_some_and(|r| r.start <= span.start && span.end <= r.end)
+            }
+            Self::Indices(idx) => {
+                let start = idx.partition_point(|&row| row < span.start);
+                let count = idx[start..].partition_point(|&row| row < span.end);
+                u64::try_from(count) == Ok(len)
+            }
+            Self::Roaring(rb) => rb.range_cardinality(span) == len,
+            Self::Bitmap { base, mask } => {
+                if span.start < *base {
+                    return false;
+                }
+                let (Ok(start), Ok(end)) = (
+                    usize::try_from(span.start - base),
+                    usize::try_from(span.end - base),
+                ) else {
+                    return false;
+                };
+                if end > mask.len() {
+                    return false;
+                }
+                match mask.bit_buffer() {
+                    AllOr::All => true,
+                    AllOr::None => false,
+                    AllOr::Some(bits) => bits.slice(start..end).true_count() == end - start,
+                }
+            }
+        }
+    }
+
     /// Returns the bounding `[min..max + 1)` span if non-empty and representable as `Range<u64>`.
     #[must_use]
     pub fn bounds(&self) -> Option<Range<u64>> {

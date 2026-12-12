@@ -241,107 +241,86 @@ pub(crate) fn resolve_path_in_plan(
             ancestor_validities: Vec::new(),
         }));
     }
-    let mut cur = Arc::clone(root_plan);
-    let mut any_ancestor_nullable = false;
-    let mut ancestor_validities = Vec::new();
-    let mut top_field_id = None;
-    for (hop, part) in path.parts().iter().enumerate() {
-        let Field::Name(fname) = part else {
-            return Ok(None);
-        };
-        if hop > 0 {
-            while let Plan::Indexed { data, .. } = cur.as_ref() {
-                cur = Arc::clone(data);
-            }
-        }
-        let Plan::Struct { fields, .. } = cur.as_ref() else {
-            return Ok(None);
-        };
-        if fields.dtype().is_nullable() {
-            any_ancestor_nullable = true;
-        }
-        if let Some(val_plan) = fields.validity()? {
-            any_ancestor_nullable = true;
-            ancestor_validities.push(val_plan);
-        }
-        let Some(sf) = fields.dtype().as_struct_fields_opt() else {
-            return Ok(None);
-        };
-        let Some(idx) = sf.find(fname) else {
-            return Ok(None);
-        };
-        if hop == 0 {
-            top_field_id = Some(FieldId(idx));
-        }
-        let step_masks = FieldMaskOps::from_field_indices(fields.dtype(), &[idx]);
-        let Some((_, child)) = fields.fields(&step_masks)?.into_iter().next() else {
-            return Ok(None);
-        };
-        cur = child;
-    }
-    let Some(top_field_id) = top_field_id else {
-        return Ok(None);
-    };
-    Ok(Some(ResolvedFieldPathPlan {
-        leaf_plan: cur,
-        top_field_id,
-        any_ancestor_nullable,
-        ancestor_validities,
-    }))
+    resolve_struct_path(root_plan, path)
 }
 
-/// Walks non-empty `path` down nested `Plan::Struct`s from borrowed `&Plan` (for `unnest.rs`
-/// element structs), returning `(leaf_plan, any_ancestor_nullable)`.
+/// Walks a non-empty element path for unnest, retaining only the ancestor nullability.
 pub(crate) fn resolve_path_in_struct_ref(
     root_plan: &Plan,
     path: &FieldPath,
 ) -> VortexResult<Option<(Arc<Plan>, bool)>> {
-    let Some((first, rest)) = path.parts().split_first() else {
-        return Ok(None);
-    };
-    let Field::Name(first_name) = first else {
-        return Ok(None);
-    };
-    let Plan::Struct { fields, .. } = root_plan else {
-        return Ok(None);
-    };
-    let mut any_ancestor_nullable = fields.dtype().is_nullable() || fields.validity()?.is_some();
-    let Some(sf) = fields.dtype().as_struct_fields_opt() else {
-        return Ok(None);
-    };
-    let Some(first_idx) = sf.find(first_name) else {
-        return Ok(None);
-    };
-    let first_masks = FieldMaskOps::from_field_indices(fields.dtype(), &[first_idx]);
-    let Some((_, mut cur)) = fields.fields(&first_masks)?.into_iter().next() else {
-        return Ok(None);
-    };
-    for part in rest {
-        let Field::Name(fname) = part else {
+    Ok(resolve_struct_path(root_plan, path)?
+        .map(|resolved| (resolved.leaf_plan, resolved.any_ancestor_nullable)))
+}
+
+fn resolve_struct_path(
+    root: &Plan,
+    path: &FieldPath,
+) -> VortexResult<Option<ResolvedFieldPathPlan>> {
+    let mut current: Option<Arc<Plan>> = None;
+    let mut any_ancestor_nullable = false;
+    let mut ancestor_validities = Vec::new();
+    let mut top_field_id = None;
+    for part in path.parts() {
+        let Field::Name(name) = part else {
             return Ok(None);
         };
-        while let Plan::Indexed { data, .. } = cur.as_ref() {
-            cur = Arc::clone(data);
+        // Peel only intermediate indexes. The final field's evidence belongs to the caller.
+        let mut parent = current.as_deref().unwrap_or(root);
+        if current.is_some() {
+            while let Plan::Indexed { data, .. } = parent {
+                parent = data;
+            }
         }
-        let Plan::Struct { fields: sub_f, .. } = cur.as_ref() else {
+        let Plan::Struct { fields, row_count } = parent else {
             return Ok(None);
         };
-        if sub_f.dtype().is_nullable() || sub_f.validity()?.is_some() {
+        let Some(schema) = fields.dtype().as_struct_fields_opt() else {
+            return Ok(None);
+        };
+        let Some(index) = schema.find(name) else {
+            return Ok(None);
+        };
+        let masks = FieldMaskOps::from_field_indices(fields.dtype(), &[index]);
+        // A format may return siblings too. Never bind a proof to an unrelated or
+        // ambiguous field, even when the siblings have identical types and lengths.
+        let mut matches = fields
+            .fields(&masks)?
+            .into_iter()
+            .filter(|(i, _)| *i == index);
+        let Some((_, child)) = matches.next() else {
+            return Ok(None);
+        };
+        let Some(dtype) = schema.field_by_index(index) else {
+            return Ok(None);
+        };
+        if matches.next().is_some()
+            || (child.has_exact_row_count() && child.row_count() != *row_count)
+            || (!dtype.is_nullable() && child.dtype().is_nullable())
+            || !dtype.eq_ignore_nullability(child.dtype())
+        {
+            return Ok(None);
+        }
+        any_ancestor_nullable |= fields.dtype().is_nullable();
+        if let Some(validity) = fields.validity()? {
+            if validity.has_exact_row_count() && validity.row_count() != *row_count {
+                return Ok(None);
+            }
             any_ancestor_nullable = true;
+            ancestor_validities.push(validity);
         }
-        let Some(sub_sf) = sub_f.dtype().as_struct_fields_opt() else {
-            return Ok(None);
-        };
-        let Some(idx) = sub_sf.find(fname) else {
-            return Ok(None);
-        };
-        let step_masks = FieldMaskOps::from_field_indices(sub_f.dtype(), &[idx]);
-        let Some((_, child)) = sub_f.fields(&step_masks)?.into_iter().next() else {
-            return Ok(None);
-        };
-        cur = child;
+        top_field_id.get_or_insert(FieldId(index));
+        current = Some(child);
     }
-    Ok(Some((cur, any_ancestor_nullable)))
+    let (Some(leaf_plan), Some(top_field_id)) = (current, top_field_id) else {
+        return Ok(None);
+    };
+    Ok(Some(ResolvedFieldPathPlan {
+        leaf_plan,
+        top_field_id,
+        any_ancestor_nullable,
+        ancestor_validities,
+    }))
 }
 
 #[must_use]
@@ -383,44 +362,4 @@ pub(crate) fn col_mask_contains_path(
 }
 
 #[cfg(test)]
-mod tests {
-    use vortex_buffer::BitBuffer;
-    use vortex_mask::Mask;
-
-    use super::intersect_by_rank_fast;
-
-    fn make_mask(len: usize, ppm: u32, offset: usize) -> Mask {
-        let bits: Vec<bool> = (0..len + offset)
-            .map(|i| ((i as u64 * 2654435761) % 1_000_000) < u64::from(ppm))
-            .collect();
-        let buf = BitBuffer::from_iter(bits).slice(offset..offset + len);
-        Mask::from_buffer(buf)
-    }
-
-    #[test]
-    fn intersect_by_rank_fast_matches_oracle_across_selectivities() {
-        let selectivities = [0u32, 1_000, 50_000, 500_000, 999_000, 1_000_000];
-        for &prev_offset in &[0usize, 3, 17] {
-            for &mask_offset in &[0usize, 5, 13] {
-                for &prev_ppm in &selectivities {
-                    let prev = make_mask(517, prev_ppm, prev_offset);
-                    let rank_len = prev.true_count();
-                    for &mask_ppm in &selectivities {
-                        let mask = make_mask(rank_len, mask_ppm, mask_offset);
-                        let expected = prev.intersect_by_rank(&mask);
-                        let got = intersect_by_rank_fast(&prev, &mask);
-                        assert_eq!(got.len(), expected.len());
-                        assert_eq!(got.true_count(), expected.true_count());
-                        for i in 0..expected.len() {
-                            assert_eq!(
-                                got.value(i),
-                                expected.value(i),
-                                "mismatch at {i} (prev_ppm={prev_ppm}, mask_ppm={mask_ppm}, prev_off={prev_offset}, mask_off={mask_offset})"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
+mod tests;

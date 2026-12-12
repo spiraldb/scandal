@@ -1,0 +1,293 @@
+//! A secondary index can discharge a predicate without preserving whole physical zones.
+
+#![allow(clippy::tests_outside_test_module)]
+
+use parking_lot::Mutex;
+use std::ops::Range;
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
+use vortex_array::aggregate_fn::EmptyOptions;
+use vortex_array::aggregate_fn::fns::first::First;
+use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
+use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::{DType, Nullability};
+use vortex_array::scalar::Scalar;
+use vortex_array::{ArrayRef, IntoArray};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
+
+use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
+use scandal::io::IoRequest;
+use scandal::plan::{
+    AggRequest, AggregateFnVTableExt, BoundExpression, EvalCx, EvidenceCost, EvidenceSource,
+    IndexEvidence, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
+    ZoneMask, lit, lt, root,
+};
+use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::split::ResolvedDeleteSource;
+
+#[derive(Debug)]
+struct Values {
+    array: ArrayRef,
+    decoded: Mutex<Vec<u64>>,
+}
+
+impl LeafNode for Values {
+    fn row_count(&self) -> u64 {
+        self.array.len() as u64
+    }
+
+    fn dtype(&self) -> &DType {
+        self.array.dtype()
+    }
+
+    fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {}
+
+    fn decode(&self, rows: &RowSet, _: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+        let mask = rows
+            .slice_to_mask(0..self.row_count())
+            .ok_or_else(|| vortex_err!("empty decode"))?;
+        self.decoded
+            .lock()
+            .extend(rows.to_runs_vec().into_iter().flatten());
+        self.array.filter(mask)
+    }
+}
+
+#[derive(Debug)]
+struct LessThanTen {
+    has_partial: bool,
+}
+
+impl EvidenceSource for LessThanTen {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Ragged(Arc::from([0..3, 3..8, 8..10]))
+    }
+
+    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
+        Some(EvidenceCost::InMemory)
+    }
+
+    fn eval_index<'a>(
+        &'a self,
+        _: &'a BoundExpression,
+        span: Range<u64>,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
+        Box::pin(async move {
+            let hits = RowSet::from_ranges([0..4, 7..8]);
+            let selected = hits.intersect(&RowSet::from_range(span));
+            Ok(IndexEvidence::Exact(selected))
+        })
+    }
+
+    fn eval_aggregate<'a>(
+        &'a self,
+        req: &'a AggRequest,
+        zones: &'a ZoneMask,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+        Box::pin(async move {
+            assert!(req.func.is::<SumV2>());
+            assert_eq!(zones.live, [true, false, false]);
+            let first = if self.has_partial {
+                Some(SumV2::partial_from_sum(
+                    Scalar::primitive(6_u64, Nullability::Nullable),
+                    false,
+                )?)
+            } else {
+                None
+            };
+            Ok(vec![first, None, None])
+        })
+    }
+}
+
+#[test]
+fn exact_hits_survive_partial_zone_folding_and_missing_metadata() -> VortexResult<()> {
+    // The first run crosses a zone boundary. The middle zone's two hits span
+    // its entire extent, so checking just the endpoints would fold three holes.
+    for has_partial in [true, false] {
+        for delete in [false, true] {
+            let values = Arc::new(Values {
+                array: PrimitiveArray::from_iter([1_u64, 2, 3, 4, 40, 50, 60, 8, 80, 90])
+                    .into_array(),
+                decoded: Mutex::default(),
+            });
+            let filter = lt(root(), lit(10_u64)).bind(values.dtype())?;
+            let sum = AggRequest::root(
+                values.dtype().clone(),
+                SumV2.bind(NumericalAggregateOpts::default()),
+            );
+            let query = Blueprint::compile_aggregates(Some(filter), vec![sum]);
+            let leaf = Arc::clone(&values);
+            let plan = Plan::Indexed {
+                data: Arc::new(Plan::Leaf(leaf)),
+                evidence: Arc::new(LessThanTen { has_partial }),
+            };
+            let plan = if delete {
+                Plan::Deleted {
+                    data: Arc::new(plan),
+                    deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(3..4))),
+                }
+            } else {
+                plan
+            };
+            let scan = Scan::open(
+                Arc::new(plan),
+                ScanRequest::new(Arc::new(query)),
+                OrderMode::Unordered,
+            );
+            let mut worker = scan.worker();
+            for step in 0..256 {
+                if matches!(worker.step()?, Progress::Done) {
+                    break;
+                }
+                if step == 255 {
+                    vortex_bail!("in-memory scan did not finish");
+                }
+            }
+            let result = worker.take_agg_state().finish()?;
+            assert_eq!(
+                result,
+                [Scalar::primitive(
+                    if delete { 14_u64 } else { 18_u64 },
+                    Nullability::Nullable
+                )]
+            );
+            let mut decoded = values.decoded.lock();
+            decoded.sort_unstable();
+            let expected = [0, 1, 2, 3, 7]
+                .into_iter()
+                .filter(|&row| !(has_partial && row < 3 || delete && row == 3))
+                .collect::<Vec<_>>();
+            assert_eq!(*decoded, expected);
+        }
+    }
+    Ok(())
+}
+
+/// The first zone must execute on data. An available answer for the second
+/// zone cannot enter an order-sensitive accumulator before the first one.
+#[derive(Debug)]
+struct LaterFirst;
+
+impl EvidenceSource for LaterFirst {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: 5,
+            row_count: 10,
+        }
+    }
+
+    fn eval_aggregate<'a>(
+        &'a self,
+        request: &'a AggRequest,
+        _: &'a ZoneMask,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+        assert!(request.func.is::<First>());
+        Box::pin(async {
+            Ok(vec![
+                None,
+                Some(Scalar::primitive(6_i64, Nullability::Nullable)),
+            ])
+        })
+    }
+}
+
+#[test]
+fn later_metadata_does_not_win_first_over_earlier_data() -> VortexResult<()> {
+    let values = Arc::new(Values {
+        array: PrimitiveArray::from_iter(1_i64..=10).into_array(),
+        decoded: Mutex::default(),
+    });
+    let first = AggRequest::root(values.dtype().clone(), First.bind(EmptyOptions));
+    let query = Blueprint::compile_aggregates(None, vec![first]);
+    let plan = Plan::Indexed {
+        data: Arc::new(Plan::Leaf(values)),
+        evidence: Arc::new(LaterFirst),
+    };
+    let scan = Scan::open(
+        Arc::new(plan),
+        ScanRequest::new(Arc::new(query)),
+        OrderMode::Unordered,
+    );
+    let mut worker = scan.worker();
+    for _ in 0..256 {
+        if matches!(worker.step()?, Progress::Done) {
+            assert_eq!(
+                worker.finish_aggregates()?,
+                [Scalar::primitive(1_i64, Nullability::Nullable)]
+            );
+            return Ok(());
+        }
+    }
+    vortex_bail!("in-memory scan did not finish")
+}
+
+#[derive(Debug)]
+struct LaterSums;
+
+impl EvidenceSource for LaterSums {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: 1,
+            row_count: 3,
+        }
+    }
+
+    fn eval_aggregate<'a>(
+        &'a self,
+        req: &'a AggRequest,
+        _: &'a ZoneMask,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+        Box::pin(async move {
+            if req.func.is::<Min>() || req.func.is::<Max>() {
+                return Ok([-1_i64, i64::MAX, 1]
+                    .map(|n| Some(Scalar::from(n)))
+                    .to_vec());
+            }
+            let partial = |n: i64| {
+                SumV2::partial_from_sum(Scalar::primitive(n, Nullability::Nullable), false)
+            };
+            Ok(vec![None, Some(partial(i64::MAX)?), Some(partial(1)?)])
+        })
+    }
+}
+
+#[test]
+fn signed_sum_keeps_the_earlier_negative_term_before_the_overflow_boundary() -> VortexResult<()> {
+    let values = Arc::new(Values {
+        array: PrimitiveArray::from_iter([-1_i64, i64::MAX, 1]).into_array(),
+        decoded: Mutex::default(),
+    });
+    let sum = AggRequest::root(
+        values.dtype().clone(),
+        SumV2.bind(NumericalAggregateOpts::default()),
+    );
+    let query = Blueprint::compile_aggregates(None, vec![sum]);
+    let plan = Plan::Indexed {
+        data: Arc::new(Plan::Leaf(values)),
+        evidence: Arc::new(LaterSums),
+    };
+    let scan = Scan::open(
+        Arc::new(plan),
+        ScanRequest::new(Arc::new(query)),
+        OrderMode::Unordered,
+    );
+    let mut worker = scan.worker();
+    for _ in 0..256 {
+        if matches!(worker.step()?, Progress::Done) {
+            assert_eq!(
+                worker.finish_aggregates()?,
+                [Scalar::primitive(i64::MAX, Nullability::Nullable)]
+            );
+            return Ok(());
+        }
+    }
+    vortex_bail!("in-memory scan did not finish")
+}

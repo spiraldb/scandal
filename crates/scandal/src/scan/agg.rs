@@ -110,13 +110,6 @@ impl ScanAggState {
         Ok(())
     }
 
-    /// Returns `true` iff 0-I/O `EvidenceSource::eval_aggregate` pushdown is sound (`R8`).
-    #[inline]
-    #[must_use]
-    pub const fn can_pushdown(all_conjuncts_satisfied: bool) -> bool {
-        all_conjuncts_satisfied
-    }
-
     /// Returns `true` if `self` has no aggregate slots.
     #[inline]
     #[must_use]

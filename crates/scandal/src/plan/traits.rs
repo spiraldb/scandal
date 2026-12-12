@@ -1329,6 +1329,22 @@ impl AggRequest {
         self.input.is_none()
     }
 
+    /// Mixing earlier decoded rows with later metadata partials can change
+    /// merge order. Vortex permits order-dependent functions, so an unknown
+    /// function only participates when we can consume the complete selection.
+    pub(crate) fn permits_reordered_partials(&self) -> bool {
+        self.func.is::<Count>()
+            || self.func.is::<NullCount>()
+            || self.func.is::<NanCount>()
+            || self.func.is::<Min>()
+            || self.func.is::<Max>()
+            || self.func.is::<TotalOrderFloatExtremum>()
+            // With signed values or decimals an early overflow can be
+            // irreversible even when the sum in physical order fits.
+            || ((self.func.is::<Sum>() || self.func.is::<SumV2>())
+                && self.input_dtype().is_unsigned_int())
+    }
+
     /// Input element `DType` fed into `self.func` (`DType::Null` for `COUNT(*)`).
     #[must_use]
     pub fn input_dtype(&self) -> DType {

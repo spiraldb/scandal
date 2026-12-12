@@ -17,12 +17,19 @@ mod completion;
 mod evidence;
 mod expand;
 mod filter;
+mod folding;
 mod kv_cache;
+mod lease;
+mod node_tasks;
 mod opportunity;
+mod pending;
 mod project;
+mod reads;
 mod reduction;
 mod retained;
 mod slicing;
+mod unnest_offsets;
+mod unnest_project;
 
 use self::kv_cache::ActiveKvLookup;
 use super::unnest;
@@ -151,6 +158,7 @@ enum PendingEvidence {
     },
     Lease {
         state: LeaseState,
+        evidence: Arc<dyn EvidenceSource>,
         is_lookahead: bool,
         overlap: opportunity::Overlap,
         bounds: ZoneBounds,
@@ -1411,7 +1419,7 @@ impl Worker {
                 rem_offsets,
                 bufs,
             } => {
-                self.start_unnest_elem_filter_phase(
+                self.finish_unnest_elem_filter_io(
                     state,
                     target,
                     offsets_plan,

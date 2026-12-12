@@ -1,0 +1,215 @@
+//! Start format operations and route their decoded arrays to the waiting lease.
+
+use vortex_error::vortex_bail;
+
+use super::*;
+use crate::plan::ScanQuery;
+
+impl Worker {
+    pub(super) fn spawn_delete_task(
+        &self,
+        deletes: Arc<dyn DeleteSource>,
+        live_rows: RowSet,
+    ) -> NodeTask<VortexResult<RowSet>> {
+        NodeTask::new(deletes, live_rows, &self.scheduler, |del, rows, io_cx| {
+            del.fetch_deleted(rows, io_cx)
+        })
+    }
+
+    pub(super) fn is_lazy_root(&self, lazy: &Arc<dyn LazyNode>) -> bool {
+        self.root
+            .as_ref()
+            .is_some_and(|root| std::ptr::addr_eq(Arc::as_ptr(root), Arc::as_ptr(lazy)))
+    }
+
+    pub(super) fn spawn_lazy_task(
+        &self,
+        lazy: Arc<dyn LazyNode>,
+        query: Arc<ScanQuery>,
+    ) -> NodeTask<VortexResult<Arc<Plan>>> {
+        let request = if self.is_lazy_root(&lazy) {
+            (*self.planner.request).clone().with_region(query)
+        } else {
+            self.planner.request.below(query)
+        };
+        NodeTask::new_in_scope(
+            lazy,
+            request,
+            Arc::clone(&self.io_scope),
+            |node, q, io_cx| node.expand(q, io_cx),
+        )
+    }
+
+    fn spawn_nested_task(
+        &self,
+        nested: Arc<dyn NestedNode>,
+        rows: RowSet,
+        masks: Vec<FieldMask>,
+    ) -> NodeTask<VortexResult<ArrayRef>> {
+        let gate = self.late_mat_gate;
+        NodeTask::new_in_scope(
+            nested,
+            (rows, masks),
+            Arc::clone(&self.io_scope),
+            move |node, (r, m), io_cx| {
+                io_cx.set_late_mat_gate(gate);
+                node.execute(r, m, io_cx)
+            },
+        )
+    }
+
+    fn spawn_nested_tasks(
+        &self,
+        uncached_nested: Vec<PendingNestedNode>,
+    ) -> Vec<(NestedCacheKey, NodeTask<VortexResult<ArrayRef>>)> {
+        uncached_nested
+            .into_iter()
+            .map(|(path, rows, masks, node)| {
+                let task =
+                    self.spawn_nested_task(Arc::clone(node.arc()), rows.clone(), masks.clone());
+                ((path, rows, masks), task)
+            })
+            .collect()
+    }
+
+    pub(super) fn spawn_nested_filter_task(
+        &self,
+        nested: Arc<dyn NestedNode>,
+        rows: RowSet,
+        predicate: BoundExpression,
+    ) -> NodeTask<Option<VortexResult<RowSet>>> {
+        let gate = self.late_mat_gate;
+        NodeTask::new_in_scope(
+            nested,
+            (rows, predicate),
+            Arc::clone(&self.io_scope),
+            move |node, (r, pred), io_cx| {
+                io_cx.set_late_mat_gate(gate);
+                Box::pin(async move { Some(node.eval_filter(r, pred, io_cx)?.await) })
+            },
+        )
+    }
+
+    pub(super) fn poll_nested_filter(
+        &self,
+        task: &mut NodeTask<Option<VortexResult<RowSet>>>,
+    ) -> VortexResult<(Poll<Option<RowSet>>, bool)> {
+        let mut progressed = false;
+        let waker = Waker::from(Arc::clone(&self.wake_bridge));
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            let waiter = self.wake_queue.waiter();
+            if let Poll::Ready(outcome) = task.poll(&mut cx) {
+                return Ok((Poll::Ready(outcome.transpose()?), true));
+            }
+            let has_io = task.flushed_fetches() > 0 || self.scheduler.has_pending_io();
+            if waiter.has_advanced() {
+                progressed = true;
+                continue;
+            }
+            if !has_io {
+                vortex_bail!(
+                    "NestedNode::eval_filter returned Poll::Pending with zero I/O submitted or in flight"
+                );
+            }
+            return Ok((Poll::Pending, progressed));
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn apply_nested_filter(
+        &mut self,
+        state: &mut LeaseState,
+        c_idx: usize,
+        generation: Option<u64>,
+        active_rows: &RowSet,
+        eval_rows: &RowSet,
+        is_partial: bool,
+        matched: RowSet,
+    ) -> RowSet {
+        let matched = matched.intersect(eval_rows);
+        let next_active = if is_partial {
+            active_rows.difference(eval_rows).union(&matched)
+        } else {
+            matched
+        };
+        self.bindings
+            .ewma
+            .record(c_idx, next_active.len(), active_rows.len().max(1), 0);
+        if let Some(slot) = state.satisfaction.get_mut(c_idx) {
+            *slot = ConjunctSatisfaction::satisfied_for(generation);
+        }
+        next_active
+    }
+
+    pub(super) fn spawn_unnest_elem_zones_task(
+        &self,
+        elem_plan: Arc<Plan>,
+        elem_rows: RowSet,
+        elem_conjuncts: Vec<CompiledConjunct>,
+    ) -> NodeTask<VortexResult<(RowSet, u64)>> {
+        let args = UnnestElemZonesTaskArgs {
+            elem_rows,
+            elem_conjuncts,
+            session: self.session.clone(),
+        };
+        NodeTask::new(elem_plan, args, &self.scheduler, |plan, a, io_cx| {
+            Box::pin(async move {
+                let mut exec_ctx = ExecutionCtx::new(a.session.clone());
+                super::unnest::prune_elem_zones_async(
+                    plan,
+                    a.elem_rows.clone(),
+                    &a.elem_conjuncts,
+                    io_cx,
+                    &mut exec_ctx,
+                )
+                .await
+            })
+        })
+    }
+
+    pub(super) fn decode_after_nested(
+        &mut self,
+        state: LeaseState,
+        bufs: &ReadBuffers,
+        uncached: Vec<PendingNestedNode>,
+        continuation: LeaseNestedContinuation,
+    ) -> VortexResult<()> {
+        if uncached.is_empty() {
+            self.queue_decode(state, bufs.clone(), continuation);
+        } else {
+            let pending = PendingNode::LeaseNested {
+                state,
+                carried_bufs: bufs.clone(),
+                tasks: self.spawn_nested_tasks(uncached),
+                continuation,
+            };
+            self.poll_pending_node_slot(pending, bufs.total_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn queue_decode(
+        &mut self,
+        state: LeaseState,
+        bufs: ReadBuffers,
+        continuation: LeaseNestedContinuation,
+    ) {
+        let kind = match continuation {
+            LeaseNestedContinuation::DecodeLease => ComputeKind::DecodeLease,
+            LeaseNestedContinuation::DistinctDictValues {
+                values_plan,
+                key_dtype,
+            } => ComputeKind::DecodeDistinctDictValues {
+                values_plan,
+                key_dtype,
+            },
+            LeaseNestedContinuation::UnnestDecode { target, final_plan } => {
+                ComputeKind::UnnestDecode { target, final_plan }
+            }
+        };
+        let est_bytes = bufs.total_bytes();
+        let work = ComputeWork::new(false, self.lease_runtime(), state, bufs, kind);
+        self.push_ready_compute(work, est_bytes);
+    }
+}

@@ -1735,7 +1735,9 @@ impl EvidenceSource for ParquetZoneSource {
             return Ok(None);
         };
         let physical = super::metadata::arrow_field_to_vortex_dtype(&field, &self.session)?;
-        if !physical.eq_ignore_nullability(input.dtype()) {
+        if (physical.is_nullable() && !input.dtype().is_nullable())
+            || !physical.eq_ignore_nullability(input.dtype())
+        {
             return Ok(None);
         }
         let data = self.get_or_extract_leaf(leaf, &field)?;
