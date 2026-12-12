@@ -19,7 +19,7 @@ use rustc_hash::FxHashMap;
 use scandal::ScanKvCache;
 use scandal::budget::SegmentBudget;
 use scandal::compile::EvidenceEvaluator;
-use scandal::format::Directory;
+use scandal::format::{FileSchema, Layout};
 use scandal::io::{CoalesceConfig, IoLimits, ObjectIdentity};
 use scandal::plan::{FieldId, SortOrder};
 use scandal_tokio::ScanRuntime;
@@ -41,16 +41,12 @@ mod iceberg;
 mod register;
 mod storage;
 pub use storage::ScandalStorage;
-#[cfg(feature = "iceberg")]
-pub(crate) use storage::SnapshotNamespace;
 pub(crate) use storage::TableIo;
 mod table;
 use builder::*;
 use register::PendingFile;
 
-pub(crate) use builder::{
-    build_schema_statistics, drive_with_pump, registered_spec, vortex_to_df_err,
-};
+pub(crate) use builder::{build_schema_statistics, drive_with_pump, vortex_to_df_err};
 pub use table::ScandalTable;
 
 /// Builds a full `VortexSession` pre-registered with all Vortex BtrBlocks/FastLanes/Zstd/FSST/ALP
@@ -550,15 +546,13 @@ impl ScandalTableProvider {
             .arrow()
             .from_arrow_schema(config.arrow_schema.as_ref().unwrap_or(&schema))
             .map_err(vortex_to_df_err)?;
-        let mut directory = if config.exact_lazy_schema {
-            Directory::new(dtype)
+        let policy = if config.exact_lazy_schema {
+            FileSchema::Exact
         } else {
-            Directory::resolving(dtype)
+            FileSchema::Resolve
         };
-        for object in storage.object_specs() {
-            directory = directory.unopened(object, Arc::clone(&format));
-        }
-        let table = ScandalTable::directory(directory.into_layout().map_err(vortex_to_df_err)?)
+        let layout = Layout::from_catalog(dtype, storage.catalog(Arc::clone(&format)), policy);
+        let table = ScandalTable::from_layout(layout)
             .with_formats(format.name())
             .with_deletes(config.has_deletes);
         let final_schema = config

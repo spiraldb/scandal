@@ -11,11 +11,10 @@ use scandal::io::IoScheduler;
 use scandal::kernel::{ProbeKey, SortDirection, ZoneKeySpan};
 use scandal::plan::{ColMask, IoCx, Plan};
 use scandal::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode, ZoneKeySpans};
-use scandal_tokio::SharedIoPump;
 use vortex_array::ExecutionCtx;
 
 use super::{ProbeBuild, slice_and_rebase_spans};
-use crate::provider::{drive_with_pump, vortex_to_df_err};
+use crate::provider::{TableIo, drive_with_pump, vortex_to_df_err};
 
 impl ProbeBuild {
     /// Probes over the table `table`, planned by its formats as an ordered scan over the key's
@@ -24,7 +23,6 @@ impl ProbeBuild {
     /// `splits` runs at its plan's top-level boundaries, never merged with another. For a
     /// semi-join the runs are balanced by the rows of zones that may hold one of `keys`, so
     /// sparse keys spread across workers instead of landing in one run.
-    #[expect(clippy::too_many_arguments)]
     pub(super) async fn plan_table_probes<K: ProbeKey + 'static>(
         &self,
         table: &Arc<Plan>,
@@ -32,8 +30,7 @@ impl ProbeBuild {
         keys: &[K],
         target_morsel_rows: Option<u64>,
         splits: usize,
-        scheduler: &Arc<IoScheduler>,
-        pump: &Arc<SharedIoPump>,
+        host: &TableIo,
     ) -> DFResult<Vec<SortedProbe<K>>> {
         let key = self.probe_key_col;
         // The probe reads the key and projected columns itself, so the plan carries just those
@@ -62,36 +59,71 @@ impl ProbeBuild {
                 finest_zones: vec![key],
                 ..ScanNeeds::default()
             });
-        let scope = scheduler.scope();
+        let scope = host.scope();
+        let pump = &host.pump;
         let mut session = scope.session();
         let mut io = IoCx::new(&scope, &mut session);
         // One file at a time: each reads only its key's page indexes.
-        let parts = drive_with_pump(table.expand_parts(&request, &mut io, 1), pump)
-            .await
-            .map_err(vortex_to_df_err)?;
+        // File-local probes do not need table offsets. Rebase table
+        // summaries only when the snapshot establishes those offsets.
         let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
-        // The table's own zones, in its row domain, for a part whose plan does not answer its
-        // key's zones: what its nodes hold, now that the scan opened them.
-        let table_spans = ZoneKeySpan::<K>::for_plan(table, key, self.sort_order, &mut ctx);
-        let splits = splits.div_ceil(parts.len().max(1)).max(1);
+        let (files, table_spans) = if table.has_exact_row_count() {
+            let parts = drive_with_pump(table.expand_parts(&request, &mut io, 1), pump)
+                .await
+                .map_err(vortex_to_df_err)?;
+            let files = parts
+                .into_iter()
+                .map(|part| (part.plan, Some(part.rows)))
+                .collect::<Vec<_>>();
+            (
+                files,
+                ZoneKeySpan::<K>::for_plan(table, key, self.sort_order, &mut ctx),
+            )
+        } else {
+            let plans = drive_with_pump(table.expand_file_plans(&request, &mut io, 1), pump)
+                .await
+                .map_err(vortex_to_df_err)?;
+            (plans.into_iter().map(|plan| (plan, None)).collect(), None)
+        };
+        let splits = splits.div_ceil(files.len().max(1)).max(1);
         let mut probes = Vec::new();
-        for part in parts {
-            // The part's plan answers the key's zones when expanding read them.
-            let spans = ZoneKeySpan::<K>::for_plan(&part.plan, key, self.sort_order, &mut ctx)
+        for (file, rows) in files {
+            let plan = drive_with_pump(file.expand_files(&request, &mut io, 1), pump)
+                .await
+                .map_err(vortex_to_df_err)?;
+            // Compaction can rebase the file's coordinates. Prefer final
+            // plan spans and inherit only from a matching physical domain.
+            let count = plan.row_domain().exact_count();
+            let spans = ZoneKeySpan::<K>::for_plan(&plan, key, self.sort_order, &mut ctx)
+                .or_else(|| {
+                    if !Arc::ptr_eq(&plan, &file)
+                        && count.is_some()
+                        && file.row_domain().exact_count() == count
+                    {
+                        ZoneKeySpan::<K>::for_plan(&file, key, self.sort_order, &mut ctx)
+                    } else {
+                        None
+                    }
+                })
                 .or_else(|| {
                     table_spans
                         .as_ref()
-                        .map(|spans| slice_and_rebase_spans(spans, part.rows.clone()))
+                        .zip(rows)
+                        .filter(|(_, rows)| count == Some(rows.end - rows.start))
+                        .map(|(spans, rows)| slice_and_rebase_spans(spans, rows))
                 });
-            // The plan answers the key's zones; expanding it again reads nothing.
-            let plan = drive_with_pump(part.plan.expand_files(&request, &mut io, 1), pump)
-                .await
-                .map_err(vortex_to_df_err)?;
             // Resolve any remaining explicit delete wrappers above deferred sequences.
             let plan = drive_with_pump(plan.preload_deletes(&mut io), pump)
                 .await
                 .map_err(vortex_to_df_err)?;
-            probes.extend(self.split_probes(&plan, spans, proj_cols, keys, splits, scheduler));
+            probes.extend(self.split_probes(
+                &plan,
+                spans,
+                proj_cols,
+                keys,
+                splits,
+                host.scheduler(),
+            )?);
         }
         Ok(probes)
     }
@@ -106,7 +138,7 @@ impl ProbeBuild {
         keys: &[K],
         splits: usize,
         scheduler: &Arc<IoScheduler>,
-    ) -> Vec<SortedProbe<K>> {
+    ) -> DFResult<Vec<SortedProbe<K>>> {
         // An anti-join emits every row, so only a semi-join weighs zones by its keys.
         let candidates: Option<Vec<Range<u64>>> = spans
             .as_ref()
@@ -118,7 +150,9 @@ impl ProbeBuild {
                     .map(|(rows, _)| rows.clone())
                     .collect()
             });
-        plan.split_runs(splits, candidates.as_deref())
+        Ok(plan
+            .split_runs(splits, candidates.as_deref())
+            .map_err(vortex_to_df_err)?
             .into_iter()
             .map(|(run, rows)| {
                 let run_spans = spans.as_ref().map(|s| slice_and_rebase_spans(s, rows));
@@ -132,6 +166,6 @@ impl ProbeBuild {
                 )
                 .with_match_mode(self.match_mode)
             })
-            .collect()
+            .collect())
     }
 }

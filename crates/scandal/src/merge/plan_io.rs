@@ -139,7 +139,7 @@ impl MergePlanIo {
             }
             Plan::Dict { codes, values, .. } => {
                 Self::collect_plan_reads(codes, rows, cols, include_struct_validity, out)?;
-                let val_rows = RowSet::from_range(0..values.row_count());
+                let val_rows = values.dictionary_value_rows()?;
                 Self::collect_plan_reads(values, &val_rows, cols, include_struct_validity, out)?;
             }
             Plan::List {
@@ -299,7 +299,7 @@ impl MergePlanIo {
                     col_cache,
                     &mut code_chunks,
                 )?;
-                let val_rows = RowSet::from_range(0..values.row_count());
+                let val_rows = values.dictionary_value_rows()?;
                 let mut val_chunks = Vec::new();
                 Self::decode_scalar_col_chunks(
                     values,

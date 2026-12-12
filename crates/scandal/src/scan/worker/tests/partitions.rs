@@ -12,14 +12,12 @@ impl PartitionSource for VirtualManifest {
     fn region_count(&self) -> usize {
         self.directories
     }
-    fn row_count(&self) -> u64 {
-        self.directories as u64
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
     }
+
     fn dtype(&self) -> &DType {
         &self.dtype
-    }
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        idx as u64..idx as u64 + 1
     }
     fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
         self.materializations.fetch_add(1, Ordering::Relaxed);
@@ -29,6 +27,16 @@ impl PartitionSource for VirtualManifest {
             ));
         }
         Ok(Arc::clone(&self.first_directory))
+    }
+}
+
+impl PartitionIndex for VirtualManifest {
+    fn row_count(&self) -> u64 {
+        self.directories as u64
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        idx as u64..idx as u64 + 1
     }
 }
 
@@ -126,20 +134,12 @@ impl PartitionSource for SparseTail {
         (1_usize << 32) + 1
     }
 
-    fn row_count(&self) -> u64 {
-        self.region_count() as u64
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
     }
 
     fn dtype(&self) -> &DType {
         &self.dtype
-    }
-
-    fn child_row_range(&self, index: usize) -> Range<u64> {
-        assert!(
-            self.probes.fetch_add(1, Ordering::Relaxed) < 100,
-            "walked skipped children"
-        );
-        index as u64..index as u64 + 1
     }
 
     fn materialize(&self, index: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
@@ -153,6 +153,21 @@ impl PartitionSource for SparseTail {
                 cols: vec![value],
             }),
         }))
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+impl PartitionIndex for SparseTail {
+    fn row_count(&self) -> u64 {
+        self.region_count() as u64
+    }
+
+    fn child_row_range(&self, index: usize) -> Range<u64> {
+        assert!(
+            self.probes.fetch_add(1, Ordering::Relaxed) < 100,
+            "walked skipped children"
+        );
+        index as u64..index as u64 + 1
     }
 }
 
@@ -207,15 +222,12 @@ impl PartitionSource for NestedPartitions {
     fn region_count(&self) -> usize {
         2
     }
-    fn row_count(&self) -> u64 {
-        4
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
     }
+
     fn dtype(&self) -> &DType {
         self.0.dtype()
-    }
-    fn child_row_range(&self, index: usize) -> Range<u64> {
-        let start = index as u64 * 2;
-        start..start + 2
     }
     fn materialize(&self, index: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
         if self.1 && index == 0 {
@@ -225,6 +237,17 @@ impl PartitionSource for NestedPartitions {
         }
         let array = self.0.slice(index * 2..index * 2 + 2)?;
         Ok(Arc::new(Plan::Nested(Arc::new(FreshNestedNode(array)))))
+    }
+}
+
+impl PartitionIndex for NestedPartitions {
+    fn row_count(&self) -> u64 {
+        4
+    }
+
+    fn child_row_range(&self, index: usize) -> Range<u64> {
+        let start = index as u64 * 2;
+        start..start + 2
     }
 }
 
@@ -376,4 +399,51 @@ fn zero_prefetch_grant_skips_unrequested_list_elements() -> VortexResult<()> {
         }
     }
     panic!("no progress on a single surviving list")
+}
+
+#[test]
+fn a_manifest_grant_cannot_open_every_file_in_a_directory() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let files = (0..4)
+        .map(|i| {
+            let object =
+                scheduler.register(ObjectSpec::nvme(format!("mem://manifest/{i}"), Some(16)));
+            Arc::new(Plan::Lazy(Arc::new(IoBlockingLazy {
+                split: false,
+                object,
+                dtype: dtype.clone(),
+            })))
+        })
+        .collect();
+    let manifest = Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
+        dtype: dtype.clone(),
+        inner: Plan::from_partitions(dtype.clone(), files),
+        recorded_filters: Arc::default(),
+    })));
+    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let scan = Scan::builder_with_scheduler(
+        manifest,
+        request,
+        Arc::clone(&scheduler),
+        OrderMode::Unordered,
+    )
+    .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+    .with_expected_workers(2)
+    .start();
+    let mut workers = [scan.worker(), scan.worker()];
+    for worker in &mut workers {
+        assert!(matches!(worker.step()?, Progress::Blocked(_)));
+    }
+    let mut reads = Vec::new();
+    scheduler.take_reads(4, &mut reads);
+    assert_eq!(reads.len(), 1);
+    assert_eq!(scan.admission().active_file_count, 1);
+    Ok(())
 }

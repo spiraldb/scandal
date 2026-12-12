@@ -109,7 +109,7 @@ impl DuckDbFile {
         io: &mut IoCx<'_>,
     ) -> VortexResult<Self> {
         let spec = object.clone();
-        let object = io.scheduler().register(spec.clone());
+        let object = io.bind_object(&spec)?;
         let db = DuckDbDatabase::open_with_options(object, options, io).await?;
         let meta = db.catalog().table(table).ok_or_else(|| {
             vortex_err!(
@@ -275,7 +275,7 @@ impl DuckDbFile {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<FilePlan>> {
         async move {
-            let object = io.scheduler().register(self.object.clone());
+            let object = io.bind_object(&self.object)?;
             // A table's row groups are not placed in table rows when planned, so deletes from
             // outside the file cannot be sliced; its own deleted tuples are applied as usual.
             if request.deletes.is_some() {

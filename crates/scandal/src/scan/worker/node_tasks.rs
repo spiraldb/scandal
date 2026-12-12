@@ -11,9 +11,12 @@ impl Worker {
         deletes: Arc<dyn DeleteSource>,
         live_rows: RowSet,
     ) -> NodeTask<VortexResult<RowSet>> {
-        NodeTask::new(deletes, live_rows, &self.scheduler, |del, rows, io_cx| {
-            del.fetch_deleted(rows, io_cx)
-        })
+        NodeTask::new_in_scope(
+            deletes,
+            live_rows,
+            Arc::new(self.io_scope.child()),
+            |del, rows, io_cx| del.fetch_deleted(rows, io_cx),
+        )
     }
 
     pub(super) fn is_lazy_root(&self, lazy: &Arc<dyn LazyNode>) -> bool {
@@ -152,19 +155,24 @@ impl Worker {
             elem_conjuncts,
             session: self.session.clone(),
         };
-        NodeTask::new(elem_plan, args, &self.scheduler, |plan, a, io_cx| {
-            Box::pin(async move {
-                let mut exec_ctx = ExecutionCtx::new(a.session.clone());
-                super::unnest::prune_elem_zones_async(
-                    plan,
-                    a.elem_rows.clone(),
-                    &a.elem_conjuncts,
-                    io_cx,
-                    &mut exec_ctx,
-                )
-                .await
-            })
-        })
+        NodeTask::new_in_scope(
+            elem_plan,
+            args,
+            Arc::new(self.io_scope.child()),
+            |plan, a, io_cx| {
+                Box::pin(async move {
+                    let mut exec_ctx = ExecutionCtx::new(a.session.clone());
+                    super::unnest::prune_elem_zones_async(
+                        plan,
+                        a.elem_rows.clone(),
+                        &a.elem_conjuncts,
+                        io_cx,
+                        &mut exec_ctx,
+                    )
+                    .await
+                })
+            },
+        )
     }
 
     pub(super) fn decode_after_nested(

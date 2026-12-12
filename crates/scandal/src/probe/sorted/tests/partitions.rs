@@ -14,8 +14,8 @@ use crate::host::MemoryObjectDriver;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{SortOrder, ZoneKeySpan};
 use crate::plan::{
-    ColMask, ConstantLeaf, DeleteSource, FieldId, IoCx, PartitionSource, Plan, RowSet, ScanQuery,
-    ShareId,
+    ColMask, ConstantLeaf, DeleteSource, FieldId, IoCx, PartitionIndex, PartitionSource, Plan,
+    RowSet, ScanQuery, ShareId,
 };
 use crate::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode, SortedProbeProgress};
 use crate::scan::worker::WORKER_SESSION;
@@ -47,17 +47,12 @@ impl PartitionSource for Pairs {
         self.0.len()
     }
 
-    fn row_count(&self) -> u64 {
-        self.region_count() as u64 * 2
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
     }
 
     fn dtype(&self) -> &DType {
         &DTYPE
-    }
-
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        let start = idx as u64 * 2;
-        start..start + 2
     }
 
     fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
@@ -65,6 +60,17 @@ impl PartitionSource for Pairs {
             .as_ref()
             .map(Arc::clone)
             .ok_or_else(|| vortex_err!("failed to open partition {idx}"))
+    }
+}
+
+impl PartitionIndex for Pairs {
+    fn row_count(&self) -> u64 {
+        self.region_count() as u64 * 2
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        let start = idx as u64 * 2;
+        start..start + 2
     }
 }
 

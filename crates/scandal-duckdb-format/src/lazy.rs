@@ -256,13 +256,12 @@ impl LazyNode for DuckDbLazyRowGroup {
             }
         };
 
-        let scheduler = Arc::clone(io.scheduler());
         Box::pin(async move {
             complete_meta_blocks_batch(first_pending, &self.meta_store).await?;
 
             let mut missing = self.collect_missing_for_columns(&col_indices)?;
             if !missing.is_empty() {
-                let sub_scope = scheduler.scope();
+                let sub_scope = io.child_scope();
                 let mut sub_sess = sub_scope.session();
                 let mut sub_io = IoCx::new(&sub_scope, &mut sub_sess);
                 while !missing.is_empty() {
@@ -380,9 +379,8 @@ impl LazyNode for DuckDbLazyTable {
         // Synchronously stage Round-Trip 1 (whole-file 1-GET OR `12 KiB` header + speculative tail)
         // directly on `io` so `NodeTask::flushed_fetches()` > 0 with zero duplicate GETs!
         let staged = stage_open_round1_sync(self.object_id, self.options, io);
-        let scheduler = Arc::clone(io.scheduler());
         Box::pin(async move {
-            let sub_scope = scheduler.scope();
+            let sub_scope = io.child_scope();
             let mut sub_sess = sub_scope.session();
             let mut sub_io = IoCx::new(&sub_scope, &mut sub_sess);
 

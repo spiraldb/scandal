@@ -69,6 +69,12 @@ pub(super) struct RunGrant {
 
 impl PartitionRun {
     pub(crate) fn with_retained_evidence(mut self, mut context: RegionContext) -> Self {
+        // A lazy manifest initially needs a file slot itself. Once it
+        // reveals independent files, each child competes for its own slot.
+        // Only partitions inside the same open file share its grant.
+        if self.is_lazy_parent {
+            context.grant = None;
+        }
         self.grant = context.grant.take().map(|grant| {
             Arc::new(Mutex::new(RunGrant {
                 remaining: self.cursor.remaining(),

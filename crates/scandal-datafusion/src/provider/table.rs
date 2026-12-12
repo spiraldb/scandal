@@ -25,21 +25,44 @@ pub struct ScandalTable {
 /// Other providers may need to bind their parts to distinct types.
 #[derive(Clone, Debug)]
 enum TableRoot {
-    Plan(Arc<Plan>),
+    /// A compatibility plan can address pre-registered objects directly.
+    Prebound(Arc<Plan>),
+    /// Each operation binds its descriptors through the active I/O context.
+    Metadata(Arc<Plan>),
     Directory(Layout),
 }
 
 impl ScandalTable {
     /// The table `plan`, whose rows some file may delete unless its nodes know its live rows
-    /// exactly and they are all it addresses.
+    /// exactly and they are all it addresses. This constructor registers the
+    /// entire storage snapshot before planning to support embedded object IDs.
+    /// Embedded numeric IDs must already belong to this scheduler.
+    /// Prefer [`Self::from_layout`] for lazy catalogs or [`Self::from_metadata`]
+    /// when every operation binds its descriptors via [`scandal::plan::IoCx::bind_object`].
     #[must_use]
     pub fn new(plan: Arc<Plan>) -> Self {
         let may_have_deletes = plan.live_row_count() != Some(plan.row_count());
         Self {
-            root: TableRoot::Plan(plan),
+            root: TableRoot::Prebound(plan),
             formats: Arc::from("scandal"),
             may_have_deletes,
         }
+    }
+
+    /// A host-independent plan. Bind each object through the current I/O
+    /// context before reading, including when metadata is already cached.
+    #[must_use]
+    pub fn from_metadata(plan: Arc<Plan>) -> Self {
+        let may_have_deletes = plan.live_row_count() != Some(plan.row_count());
+        Self {
+            root: TableRoot::Metadata(plan),
+            formats: Arc::from("scandal"),
+            may_have_deletes,
+        }
+    }
+
+    pub(crate) const fn requires_prebinding(&self) -> bool {
+        matches!(self.root, TableRoot::Prebound(_))
     }
 
     /// The table of the single node `node`.
@@ -62,7 +85,10 @@ impl ScandalTable {
         self
     }
 
-    pub(super) fn directory(layout: Layout) -> Self {
+    /// A homogeneous snapshot, including a catalog of unopened files.
+    /// Supply storage descriptors from [`super::ScandalStorage::object_specs`].
+    #[must_use]
+    pub fn from_layout(layout: Layout) -> Self {
         Self {
             root: TableRoot::Directory(layout),
             formats: Arc::from("scandal"),
@@ -75,7 +101,7 @@ impl ScandalTable {
     pub(crate) fn incremental_root(&self) -> Option<&Arc<Plan>> {
         match &self.root {
             TableRoot::Directory(layout) => Some(layout.root()),
-            TableRoot::Plan(plan) => match plan.as_ref() {
+            TableRoot::Prebound(plan) | TableRoot::Metadata(plan) => match plan.as_ref() {
                 Plan::Lazy(node) if node.file_layout().is_some() => Some(plan),
                 _ => None,
             },
@@ -87,7 +113,7 @@ impl ScandalTable {
     pub const fn plan(&self) -> &Arc<Plan> {
         match &self.root {
             TableRoot::Directory(layout) => layout.root(),
-            TableRoot::Plan(plan) => plan,
+            TableRoot::Prebound(plan) | TableRoot::Metadata(plan) => plan,
         }
     }
 

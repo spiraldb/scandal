@@ -204,7 +204,6 @@ pub struct Probe {
     state: PointProbeState,
     exec: WaveExecState,
     prereq_wake: Arc<PrereqWake>,
-    pub(super) scheduler: Arc<IoScheduler>,
     pub(super) io_scope: IoScope,
     pub(super) io_session: IoSession,
     cache: Arc<S3FifoCache<ReadTarget, BufferHandle>>,
@@ -235,6 +234,20 @@ impl Probe {
         scheduler: Arc<IoScheduler>,
         cache: Arc<S3FifoCache<ReadTarget, BufferHandle>>,
     ) -> Self {
+        Self::open_files_in_scope(file_plans, proj_cols, key_schema, scheduler.scope(), cache)
+    }
+
+    /// Opens a probe in a dedicated host scope. Prerequisite operations inherit its
+    /// object binding and have independent cancellation lifetimes. Only share the
+    /// cache with probes using the same object IDs.
+    #[must_use]
+    pub fn open_files_in_scope(
+        file_plans: Vec<Arc<Plan>>,
+        proj_cols: ColMask,
+        key_schema: Option<KeySchema>,
+        io_scope: IoScope,
+        cache: Arc<S3FifoCache<ReadTarget, BufferHandle>>,
+    ) -> Self {
         let mut files = Vec::with_capacity(file_plans.len());
         let mut global_cursor = 0_u64;
         let mut exec = WaveExecState::Idle;
@@ -253,7 +266,6 @@ impl Probe {
             global_cursor = end;
         }
 
-        let io_scope = scheduler.scope();
         let io_session = io_scope.session();
         Self {
             files,
@@ -265,7 +277,6 @@ impl Probe {
             state: PointProbeState::NeedWave,
             exec,
             prereq_wake: Arc::default(),
-            scheduler,
             io_scope,
             io_session,
             cache,
@@ -352,7 +363,7 @@ impl Probe {
     /// Borrowed handle to the shared [`IoScheduler`].
     #[must_use]
     pub fn scheduler(&self) -> &Arc<IoScheduler> {
-        &self.scheduler
+        self.io_scope.scheduler()
     }
 
     /// Advances the sans-IO `Probe` state machine by one non-blocking step (`0` syscalls).
@@ -501,10 +512,10 @@ impl Probe {
                                 let mask = ZoneMask {
                                     live: vec![true; nzones],
                                 };
-                                let next_task = NodeTask::new(
+                                let next_task = NodeTask::new_in_scope(
                                     z_src,
                                     (req, mask),
-                                    &self.scheduler,
+                                    Arc::new(self.io_scope.child()),
                                     |z, (rq, mk), io_cx| z.eval_aggregate(rq, mk, io_cx),
                                 );
                                 self.exec = WaveExecState::ResolvingZoneBounds {

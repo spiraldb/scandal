@@ -12,7 +12,9 @@ use vortex_error::VortexResult;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{MergePolicy, SortOrder, ZoneKeySpan};
 use crate::plan::combinators::ConstantLeaf;
-use crate::plan::{ColMask, DeleteSource, FieldId, IoCx, PartitionSource, Plan, RowSet, ScanQuery};
+use crate::plan::{
+    ColMask, DeleteSource, FieldId, IoCx, PartitionIndex, PartitionSource, Plan, RowSet, ScanQuery,
+};
 use crate::scan::worker::WORKER_SESSION;
 use crate::split::ResolvedDeleteSource;
 
@@ -145,18 +147,13 @@ impl PartitionSource for PrunedRun {
         3
     }
 
-    fn row_count(&self) -> u64 {
-        6
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
     }
 
     fn dtype(&self) -> &DType {
         static DTYPE: DType = DType::Primitive(PType::I64, Nullability::NonNullable);
         &DTYPE
-    }
-
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        let start = idx as u64 * 2;
-        start..start + 2
     }
 
     fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
@@ -170,6 +167,17 @@ impl PartitionSource for PrunedRun {
             .map(|key| ConstantLeaf::new(Scalar::from(key), 1).into_plan())
             .collect();
         Ok(Plan::from_partitions(self.dtype().clone(), children))
+    }
+}
+
+impl PartitionIndex for PrunedRun {
+    fn row_count(&self) -> u64 {
+        6
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        let start = idx as u64 * 2;
+        start..start + 2
     }
 }
 

@@ -1,0 +1,208 @@
+use super::*;
+use crate::format::ScanNeeds;
+
+/// A directory knows the number of visits but no physical offsets.
+#[derive(Debug)]
+struct Deferred {
+    children: Vec<Arc<Plan>>,
+    visits: usize,
+    opened: AtomicUsize,
+    files: bool,
+}
+
+impl Deferred {
+    fn new(children: Vec<Arc<Plan>>, files: bool) -> Self {
+        Self {
+            visits: children.len(),
+            children,
+            opened: AtomicUsize::new(0),
+            files,
+        }
+    }
+}
+
+impl PartitionSource for Deferred {
+    fn region_count(&self) -> usize {
+        self.visits
+    }
+
+    fn may_open_files(&self) -> bool {
+        self.files
+    }
+
+    fn dtype(&self) -> &DType {
+        self.children[0].dtype()
+    }
+
+    fn materialize(&self, index: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        assert!(
+            self.opened.fetch_add(1, Ordering::Relaxed) < 64,
+            "unbounded discovery"
+        );
+        Ok(Arc::clone(&self.children[index % self.children.len()]))
+    }
+}
+
+fn leaf(values: &[i64]) -> Arc<Plan> {
+    TrackingLeaf::new(PrimitiveArray::from_iter(values.iter().copied()).into_array()).0
+}
+
+fn request(plan: &Plan) -> ScanRequest {
+    ScanRequest::new(Arc::new(Blueprint::project_all(plan.dtype(), None)))
+}
+
+fn values(scan: &Scan) -> VortexResult<Vec<i64>> {
+    let (batches, _) = collect_all_batches(scan)?;
+    let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+    let mut result = Vec::new();
+    for batch in batches {
+        result.extend_from_slice(batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>());
+    }
+    result.sort_unstable();
+    Ok(result)
+}
+
+#[test]
+fn deferred_visits_use_child_local_extents_and_delete_positions() -> VortexResult<()> {
+    let deleted = Arc::new(Plan::Deleted {
+        data: leaf(&[20, 21, 22, 23]),
+        deletes: Arc::new(StaticDeleteSource(RowSet::from_range(1..3))),
+    });
+    let children = vec![leaf(&[10]), deleted, leaf(&[30, 31])];
+    for files in [false, true] {
+        for parts in [children.clone(), vec![Arc::clone(&children[1])]] {
+            let stored = Plan::try_from_partitions(parts[0].dtype().clone(), parts.clone())?;
+            let expected = values(&Scan::open(
+                stored.clone(),
+                request(&stored),
+                OrderMode::Unordered,
+            ))?;
+            let deferred = Plan::from_partition_source(Arc::new(Deferred::new(parts, files)));
+            let scan = Scan::open(deferred.clone(), request(&deferred), OrderMode::Unordered);
+            assert_eq!(values(&scan)?, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn deferred_positions_are_rejected_before_discovery() {
+    for count in [1, 2] {
+        let source = Arc::new(Deferred::new(vec![leaf(&[7]); count], true));
+        let input = Plan::from_partition_source(source.clone());
+        for mode in [
+            OrderMode::RowOrdered,
+            OrderMode::Reverse,
+            OrderMode::Unordered,
+        ] {
+            let req = request(&input).with_needs(ScanNeeds {
+                row_address: matches!(mode, OrderMode::Unordered),
+                ..ScanNeeds::default()
+            });
+            let scan = Scan::open(input.clone(), req, mode);
+            let Err(error) = scan.worker().step() else {
+                panic!("assigned a position in a deferred directory")
+            };
+            assert!(
+                error.to_string().contains("exact physical row counts"),
+                "{error}"
+            );
+        }
+        assert_eq!(source.opened.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn limit_stops_virtual_directory_after_nested_lazy_discovery() -> VortexResult<()> {
+    let inner = Plan::from_partition_source(Arc::new(Deferred::new(vec![leaf(&[4, 5, 6])], false)));
+    let file = Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
+        dtype: inner.dtype().clone(),
+        inner,
+        recorded_filters: Arc::default(),
+    })));
+    let source = Arc::new(Deferred {
+        visits: (1_usize << 32) + 1,
+        ..Deferred::new(vec![file], true)
+    });
+    let input = Plan::from_partition_source(source.clone());
+    let scan = Scan::builder(input.clone(), request(&input), OrderMode::WorkerOrdered)
+        .with_row_limit(2)
+        .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+        .start();
+    assert_eq!(values(&scan)?, [4, 5]);
+    assert_eq!(scan.admission().active_file_count, 0);
+    Ok(())
+}
+
+#[test]
+fn count_cannot_skip_an_unplaced_dictionary_codes_domain() {
+    let codes = TrackingLeaf::new(PrimitiveArray::from_iter([0_u32, 0]).into_array()).0;
+    let source = Arc::new(Deferred::new(vec![codes], false));
+    let input = Arc::new(Plan::dict(
+        Plan::from_partition_source(source.clone()),
+        leaf(&[7]),
+        true,
+        ShareId(1),
+    ));
+    let count = Blueprint::compile_aggregates(None, vec![AggRequest::row_count()]);
+    let scan = Scan::open(
+        input,
+        ScanRequest::new(Arc::new(count)),
+        OrderMode::Unordered,
+    );
+    let Err(error) = collect_all_batches(&scan) else {
+        panic!("COUNT(*) accepted an estimated zero for dictionary codes")
+    };
+    assert!(error.to_string().contains("dictionary codes"), "{error}");
+    assert_eq!(source.opened.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn dictionary_projection_requires_a_placed_values_domain() {
+    let codes = TrackingLeaf::new(PrimitiveArray::from_iter([1_u32, 0]).into_array()).0;
+    let source = Arc::new(Deferred::new(vec![leaf(&[7]), leaf(&[8])], false));
+    let input = Arc::new(Plan::dict(
+        codes,
+        Plan::from_partition_source(source.clone()),
+        true,
+        ShareId(2),
+    ));
+    let scan = Scan::open(input.clone(), request(&input), OrderMode::Unordered);
+    let Err(error) = collect_all_batches(&scan) else {
+        panic!("dictionary projection accepted an unplaced values mask")
+    };
+    assert!(error.to_string().contains("dictionary values"), "{error}");
+    assert_eq!(source.opened.load(Ordering::Relaxed), 0);
+}
+
+#[derive(Debug)]
+struct UnreachableDeletes;
+
+impl DeleteSource for UnreachableDeletes {
+    fn fetch_deleted<'a>(
+        &'a self,
+        _: &'a RowSet,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<RowSet>> {
+        panic!("submitted a delete mask without physical positions")
+    }
+}
+
+#[test]
+fn delete_preload_rejects_unplaced_positions_before_fetch() {
+    let source = Arc::new(Deferred::new(vec![leaf(&[7])], false));
+    let input = Arc::new(Plan::Deleted {
+        data: Plan::from_partition_source(source.clone()),
+        deletes: Arc::new(UnreachableDeletes),
+    });
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
+    let Some(Err(error)) = input.preload_deletes(&mut io).now_or_never() else {
+        panic!("preload should reject unplaced positions immediately")
+    };
+    assert!(error.to_string().contains("positional deletes"), "{error}");
+    assert_eq!(source.opened.load(Ordering::Relaxed), 0);
+}

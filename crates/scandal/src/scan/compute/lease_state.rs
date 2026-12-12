@@ -493,7 +493,7 @@ impl LeaseState {
                     None,
                     out,
                 )?;
-                let val_rows = RowSet::from_range(0..values.row_count());
+                let val_rows = values.dictionary_value_rows()?;
                 let values_path = plan_path.push(PlanStep::DictValues);
                 self.collect_reads_at_plan_path(
                     blueprint,
@@ -805,7 +805,7 @@ impl LeaseState {
                     false,
                     out,
                 )?;
-                let val_rows = RowSet::from_range(0..values.row_count());
+                let val_rows = values.dictionary_value_rows()?;
                 let values_path = plan_path.push(PlanStep::DictValues);
                 self.collect_uncached_nested_at_plan_path(
                     blueprint,
@@ -960,7 +960,7 @@ impl LeaseState {
                 )? {
                     return Ok(true);
                 }
-                let val_rows = RowSet::from_range(0..values.row_count());
+                let val_rows = values.dictionary_value_rows()?;
                 let values_path = plan_path.push(PlanStep::DictValues);
                 self.has_ready_unresolved_lists_at_plan_path(
                     blueprint,
@@ -1062,7 +1062,7 @@ fn collect_all_nested_leaf_reads(
         }
         Plan::Dict { codes, values, .. } => {
             let codes_single = collect_all_nested_leaf_reads(codes, rows, &[FieldMask::All], out)?;
-            let val_rows = RowSet::from_range(0..values.row_count());
+            let val_rows = values.dictionary_value_rows()?;
             let values_single = collect_all_nested_leaf_reads(values, &val_rows, masks, out)?;
             Ok(codes_single && values_single)
         }

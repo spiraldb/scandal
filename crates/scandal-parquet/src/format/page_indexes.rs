@@ -64,7 +64,7 @@ impl ParquetFile {
         io: &mut IoCx<'_>,
     ) -> VortexResult<Self> {
         let spec = object.clone();
-        let object = io.scheduler().register(spec.clone());
+        let object = io.bind_object(&spec)?;
         let loader = ParquetMetadataLoader::resolve(object, io).await?;
         let (metadata, tail) = loader.load_footer_with_tail(io).await?;
         let file_len = loader.file_len();
@@ -116,7 +116,7 @@ impl ParquetFile {
         io: &mut IoCx<'_>,
     ) -> VortexResult<Self> {
         let spec = object.clone();
-        let object = io.scheduler().register(spec.clone());
+        let object = io.bind_object(&spec)?;
         let loader = ParquetMetadataLoader::resolve(object, io).await?;
         let (mut metadata, tail) = loader.load_footer_with_tail(io).await?;
         if metadata.num_row_groups() > 0 {

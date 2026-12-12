@@ -18,8 +18,8 @@ use crate::compile::Blueprint;
 use crate::format::ScanRequest;
 use crate::kernel::RowSet;
 use crate::plan::{
-    DeleteSource, IoCx, LazyNode, PartitionSource, Plan, PreloadedDeletes, PruneDecision,
-    RowIdLeaf, ScanQuery,
+    DeleteSource, IoCx, LazyNode, PartitionIndex, PartitionSource, Plan, PreloadedDeletes,
+    PruneDecision, RowIdLeaf, ScanQuery,
 };
 
 static DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
@@ -32,14 +32,12 @@ impl PartitionSource for Groups {
     fn region_count(&self) -> usize {
         2
     }
-    fn row_count(&self) -> u64 {
-        5
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
     }
+
     fn dtype(&self) -> &DType {
         &DTYPE
-    }
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        if idx == 0 { 0..3 } else { 3..5 }
     }
     fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
         Ok(Arc::new(if idx == 0 {
@@ -49,6 +47,16 @@ impl PartitionSource for Groups {
         } else {
             Plan::Leaf(Arc::new(RowIdLeaf::new(3, 2)))
         }))
+    }
+}
+
+impl PartitionIndex for Groups {
+    fn row_count(&self) -> u64 {
+        5
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        if idx == 0 { 0..3 } else { 3..5 }
     }
 }
 
@@ -164,17 +172,12 @@ impl PartitionSource for SparseGroups {
         1024
     }
 
-    fn row_count(&self) -> u64 {
-        2048
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
     }
 
     fn dtype(&self) -> &DType {
         &DTYPE
-    }
-
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        let start = idx as u64 * 2;
-        start..start + 2
     }
 
     fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
@@ -183,6 +186,17 @@ impl PartitionSource for SparseGroups {
             vortex_bail!("unavailable partition {idx}");
         }
         Ok(RowIdLeaf::new(2046, 2).into_plan())
+    }
+}
+
+impl PartitionIndex for SparseGroups {
+    fn row_count(&self) -> u64 {
+        2048
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        let start = idx as u64 * 2;
+        start..start + 2
     }
 }
 

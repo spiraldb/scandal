@@ -219,7 +219,7 @@ impl ComputeWork {
                     hit
                 } else {
                     let conjunct = &bp.conjuncts[c_idx];
-                    let val_rows = RowSet::from_range(0..values_plan.row_count());
+                    let val_rows = values_plan.dictionary_value_rows()?;
                     let values_arr = decode_column_plan(
                         &mut state,
                         &runtime,
@@ -551,7 +551,7 @@ impl ComputeWork {
                 values_plan,
                 key_dtype,
             } => {
-                let val_rows = RowSet::from_range(0..values_plan.row_count());
+                let val_rows = values_plan.dictionary_value_rows()?;
                 let mut values_arr = decode_column_plan(
                     &mut state,
                     &runtime,

@@ -165,7 +165,12 @@ mod tests {
             provider.config(),
             provider.config().effective_coalesce(provider.storage()),
         );
-        let oid = io.objects[0];
+        let object = provider
+            .storage()
+            .object_specs()
+            .next()
+            .ok_or("missing object")?;
+        let oid = io.binding().bind(io.scheduler(), &object)?;
         let ctx = SessionContext::new();
         ctx.register_table("t", Arc::new(provider))?;
         let out = ctx.sql("SELECT SUM(id) FROM t").await?.collect().await?;

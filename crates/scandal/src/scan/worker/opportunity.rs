@@ -210,7 +210,7 @@ impl Worker {
                     *overlap = Overlap::Disabled;
                     // A host may re-poll before it dispatches the probe.
                     // Queue behind demand at prefetch priority in either order.
-                    let scope = Arc::new(self.scheduler.scope());
+                    let scope = Arc::new(self.io_scope.child());
                     let mut session = scope.session();
                     let _ = session.submit(read.target, IoIntent::Prefetch);
                     scope.flush(&mut session);

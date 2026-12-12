@@ -1180,9 +1180,8 @@ impl LazyNode for ParquetLazyFileNode {
             };
             (col_mask, dynamic_zone_cols)
         };
-        let scheduler = Arc::clone(io.scheduler());
         Box::pin(async move {
-            let sub_scope = scheduler.scope();
+            let sub_scope = io.child_scope();
             let mut sub_sess = sub_scope.session();
             let mut sub_io = IoCx::new(&sub_scope, &mut sub_sess);
             let loader = match &self.loader {
@@ -1218,7 +1217,8 @@ impl LazyNode for ParquetLazyFileNode {
                 );
             }
             let resolved_identity = self.object_identity.clone().or_else(|| {
-                scheduler
+                sub_scope
+                    .scheduler()
                     .registration(loader.object_id)
                     .map(|spec| spec.identity)
             });

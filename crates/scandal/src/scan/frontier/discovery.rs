@@ -173,7 +173,7 @@ mod tests {
     use vortex_error::{VortexResult, vortex_bail};
 
     use super::{DiscoveryClaim, Frontier, PartitionRun, RowSequence};
-    use crate::plan::{PartitionSource, Plan, RowSet, ScanQuery, SeekGranularity};
+    use crate::plan::{PartitionIndex, PartitionSource, Plan, RowSet, ScanQuery, SeekGranularity};
 
     #[derive(Debug)]
     struct SparseDirectory;
@@ -182,17 +182,25 @@ mod tests {
         fn region_count(&self) -> usize {
             (1usize << 32) + 1
         }
-        fn row_count(&self) -> u64 {
-            self.region_count() as u64
+        fn positions(&self) -> Option<&dyn PartitionIndex> {
+            Some(self)
         }
+
         fn dtype(&self) -> &DType {
             &DType::Null
         }
-        fn child_row_range(&self, idx: usize) -> Range<u64> {
-            idx as u64..idx as u64 + 1
-        }
         fn materialize(&self, _: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
             vortex_bail!("discovery must not materialize an address")
+        }
+    }
+
+    impl PartitionIndex for SparseDirectory {
+        fn row_count(&self) -> u64 {
+            self.region_count() as u64
+        }
+
+        fn child_row_range(&self, idx: usize) -> Range<u64> {
+            idx as u64..idx as u64 + 1
         }
     }
 

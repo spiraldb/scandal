@@ -17,7 +17,7 @@ use vortex_session::VortexSession;
 
 use scandal::ScanQuery;
 use scandal::io::{ObjectId, ObjectIdentity};
-use scandal::plan::{PartitionSource, Plan};
+use scandal::plan::{PartitionIndex, PartitionSource, Plan};
 
 use crate::field_table::{SharedFieldScanQueries, VortexFieldTable};
 use crate::registry::{
@@ -73,17 +73,12 @@ impl PartitionSource for VortexStructSequence {
         self.indices.len()
     }
 
-    fn row_count(&self) -> u64 {
-        self.rows.end - self.rows.start
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
     }
 
     fn dtype(&self) -> &DType {
         self.layout.dtype()
-    }
-
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        let win = &self.windows[self.indices.clone()][idx];
-        win.start.saturating_sub(self.rows.start)..win.end.min(self.rows.end) - self.rows.start
     }
 
     fn materialize(
@@ -157,6 +152,17 @@ impl PartitionSource for VortexStructSequence {
             row_count: win_rows,
             fields: Arc::new(table),
         }))
+    }
+}
+
+impl PartitionIndex for VortexStructSequence {
+    fn row_count(&self) -> u64 {
+        self.rows.end - self.rows.start
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        let win = &self.windows[self.indices.clone()][idx];
+        win.start.saturating_sub(self.rows.start)..win.end.min(self.rows.end) - self.rows.start
     }
 }
 

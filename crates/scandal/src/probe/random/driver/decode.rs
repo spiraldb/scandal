@@ -213,7 +213,7 @@ impl Probe {
             }
             Plan::Dict { codes, values, .. } => {
                 let codes_arr = self.decode_projected_plan(codes, rows, bufs)?;
-                let val_rows = RowSet::from_range(0..values.row_count());
+                let val_rows = values.dictionary_value_rows()?;
                 let vals_arr = self.decode_projected_plan(values, &val_rows, bufs)?;
                 Ok(DictArray::try_new(codes_arr, vals_arr)?.into_array())
             }
@@ -269,7 +269,7 @@ impl Probe {
             }
             Plan::Dict { codes, values, .. } => {
                 let codes_arr = self.decode_projected_plan(codes, rows, bufs)?;
-                let val_rows = RowSet::from_range(0..values.row_count());
+                let val_rows = values.dictionary_value_rows()?;
                 let vals_arr = self.decode_projected_plan(values, &val_rows, bufs)?;
                 Ok(vec![DictArray::try_new(codes_arr, vals_arr)?.into_array()])
             }
@@ -367,7 +367,7 @@ pub(super) fn collect_tiered_reads(
         }
         Plan::Dict { codes, values, .. } => {
             collect_tiered_reads(codes, rows, cols, include_struct_validity, out)?;
-            let val_rows = RowSet::from_range(0..values.row_count());
+            let val_rows = values.dictionary_value_rows()?;
             let mut val_reqs = Vec::new();
             collect_tiered_reads(
                 values,

@@ -21,6 +21,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use vortex_array::dtype::DType;
+use vortex_error::{VortexResult, vortex_err};
 
 pub use chunk_deletes::ChunkDeletes;
 pub(crate) use combinators::FileProjection;
@@ -43,16 +44,16 @@ pub use traits::{
     DynamicExpressionSource, Emit, EvalCx, EvidenceCost, EvidenceSource, ExecutionArgs, Expression,
     Field, FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet,
     FieldTable, FloatOrder, IndexEvidence, IoCx, IoRequest, KeySlice, Lambda, LazyNode, LeafNode,
-    LowerBound, NestedNode, NumericOperator, NumericalAggregateOpts, PartitionSource,
-    PreloadedDeletes, PreparedIndex, PruneDecision, ReadBuffers, RowSet, ScalarCompareMode,
-    ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
-    ScalarFnVTableExt, SeekGranularity, ShareId, SlotId, SortOrder, StrictComparison,
-    TotalOrderFloatExtremum, TotalOrderFloatOpts, TotalOrderFloatPartial, UpperBound, ZoneBounds,
-    ZoneMask, ZoneStatRequest, and, and_collect, between, bound, case_when, cast, checked_add, col,
-    compare, compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt, gt_eq, ilike,
-    in_list, in_list_of, is_nan, is_not_null, is_null, like, list_contains, list_transform, lit,
-    lt, lt_eq, mask, not, not_eq, not_ilike, not_like, numeric, or, or_collect, pack, root, select,
-    select_exclude, var,
+    LowerBound, NestedNode, NumericOperator, NumericalAggregateOpts, PartitionIndex,
+    PartitionSource, PreloadedDeletes, PreparedIndex, PruneDecision, ReadBuffers, RowSet,
+    ScalarCompareMode, ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId,
+    ScalarFnVTable, ScalarFnVTableExt, SeekGranularity, ShareId, SlotId, SortOrder,
+    StrictComparison, TotalOrderFloatExtremum, TotalOrderFloatOpts, TotalOrderFloatPartial,
+    UpperBound, ZoneBounds, ZoneMask, ZoneStatRequest, and, and_collect, between, bound, case_when,
+    cast, checked_add, col, compare, compare_with_mode, dynamic, dynamic_expression, eq, get_item,
+    gt, gt_eq, ilike, in_list, in_list_of, is_nan, is_not_null, is_null, like, list_contains,
+    list_transform, lit, lt, lt_eq, mask, not, not_eq, not_ilike, not_like, numeric, or,
+    or_collect, pack, root, select, select_exclude, var,
 };
 pub use unnest::{UnnestNullHandling, UnnestSpec};
 pub use value_bound::{ValueBound, ValueBoundOptions};
@@ -265,6 +266,19 @@ impl Plan {
             | Self::Leaf(_)
             | Self::Empty { .. } => true,
         }
+    }
+
+    /// Positional masks cannot use an estimate, even when it is zero.
+    pub(crate) fn require_row_count(&self, operation: &str) -> VortexResult<u64> {
+        self.row_domain()
+            .exact_count()
+            .ok_or_else(|| vortex_err!("{operation} require exact physical row counts"))
+    }
+
+    /// Dictionary codes address the entire values domain in its own coordinates.
+    pub fn dictionary_value_rows(&self) -> VortexResult<RowSet> {
+        let count = self.require_row_count("dictionary values")?;
+        Ok(RowSet::from_range(0..count))
     }
 
     /// Physical rows before deletes, possibly estimated for lazy plans.

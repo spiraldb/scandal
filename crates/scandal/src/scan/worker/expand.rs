@@ -90,7 +90,7 @@ impl Worker {
                         .inspect_err(|_| self.frontier.finish_scout())?;
                     self.frontier.push_scout_with_context(
                         Scout {
-                            row_range: scout.row_range,
+                            row_range: seq.domain().visit_range(scout.row_range, &child),
                             plan: child,
                         },
                         satisfaction,
@@ -179,12 +179,8 @@ impl Worker {
                 Ok(())
             }
             Plan::Deleted { data, deletes } => {
-                if !data.has_exact_row_count() {
-                    self.frontier.finish_scout();
-                    vortex_error::vortex_bail!(
-                        "positional deletes require exact physical row counts"
-                    );
-                }
+                data.require_row_count("positional deletes")
+                    .inspect_err(|_| self.frontier.finish_scout())?;
                 let delete_digest = deletes.cache_digest();
                 let is_opaque_del = delete_digest.is_none();
                 let len = scout.row_range.end.saturating_sub(scout.row_range.start);
@@ -291,11 +287,12 @@ impl Worker {
                     return Ok(());
                 }
                 if !pending_deletes && let Some(files) = lazy.file_layout() {
-                    // Keep the same domain, proofs and visibility. Each file
-                    // will claim its own grant when discovery reaches it.
+                    // A directory can resolve an unplaced lazy node without
+                    // going through the pending expansion path.
+                    let row_range = scout.plan.row_domain().visit_range(scout.row_range, files);
                     self.frontier.push_scout_with_context(
                         Scout {
-                            row_range: scout.row_range,
+                            row_range,
                             plan: Arc::clone(files),
                         },
                         satisfaction,

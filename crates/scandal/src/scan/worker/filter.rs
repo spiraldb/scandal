@@ -488,7 +488,7 @@ impl Worker {
                             );
                         }
                         let values_plan = Arc::clone(values_plan);
-                        let val_rows = RowSet::from_range(0..values_plan.row_count());
+                        let val_rows = values_plan.dictionary_value_rows()?;
                         let mut val_reqs = Vec::new();
                         state.collect_reads(
                             &self.planner.request.blueprint,

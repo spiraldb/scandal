@@ -68,7 +68,7 @@ impl LazyPuffinDv {
 
     async fn fetch(&self, io: &mut IoCx<'_>) -> VortexResult<RowSet> {
         let location = &self.location;
-        let object = io.scheduler().register(location.object.clone());
+        let object = io.bind_object(&location.object)?;
         let target = ReadTarget {
             object,
             read: ByteRead::Range {

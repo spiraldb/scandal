@@ -107,6 +107,8 @@ impl IcebergDataFile {
 
     /// The inner file's node, opening it through `io` on first use.
     async fn inner(&self, io: &mut IoCx<'_>) -> VortexResult<&Arc<dyn LazyNode>> {
+        // Cached metadata can outlive the host which opened it.
+        io.bind_object(&self.object)?;
         if let Some(inner) = self.inner.get() {
             return Ok(inner);
         }

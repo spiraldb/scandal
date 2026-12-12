@@ -156,11 +156,11 @@ impl DeleteSource for ChainedDeleteSource {
             return Box::pin(async move { Ok(out) });
         }
         let surv = surviving.clone();
-        let scheduler = Arc::clone(io.scheduler());
+        let parent = io.child_scope();
         Box::pin(async move {
             let mut combined = RowSet::empty();
             for src in &self.sources {
-                let scope = scheduler.scope();
+                let scope = parent.child();
                 let mut sess = scope.session();
                 let mut sub_io = IoCx::new(&scope, &mut sess);
                 let del = src.fetch_deleted(&surv, &mut sub_io).await?;
@@ -345,7 +345,7 @@ impl IcebergSnapshotNode {
 
             let has_deletes = f.delete_source.is_some();
             let preserve_rows = has_deletes || !prune;
-            if preserve_rows {
+            if preserve_rows && f.data_plan.has_exact_row_count() {
                 vortex_ensure!(
                     f.data_plan.row_count() == f.row_count,
                     "Iceberg manifest and data plan disagree on physical row count"
@@ -366,7 +366,7 @@ impl IcebergSnapshotNode {
                 );
             }
 
-            if data_plan.row_count() == 0 {
+            if data_plan.is_proven_empty() {
                 continue;
             }
 

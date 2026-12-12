@@ -1,16 +1,19 @@
 //! Table snapshot descriptors and their host binding. Physical identities are
 //! fixed before the first open, including when a runtime is attached later.
 
+mod routes;
+
 use std::sync::{Arc, OnceLock};
 
 use object_store::ObjectStore;
-use scandal::host::{HostIoDriver, LocalFileDriver};
-use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectSpec};
-use scandal::kernel::ObjectLatencyProfile;
-use scandal_tokio::runtime::{LocalFileSnapshot, ObjectLease, StoreNamespace};
-use scandal_tokio::{IoPumpMetrics, ObjectStoreDriver, ScanRuntime, SharedIoPump};
+use scandal::format::{FileCatalog, FileFormat};
+use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectSpec};
+use scandal_tokio::runtime::{LocalFileSnapshot, StoreNamespace};
+use scandal_tokio::{IoPumpMetrics, ScanRuntime, SharedIoPump};
+use vortex_error::{VortexResult, vortex_err};
 
 use super::{ScandalObjectEntry, ScandalTableConfig};
+use routes::Routes;
 
 #[derive(Clone, Debug)]
 enum Source {
@@ -49,9 +52,8 @@ struct Binding {
 #[derive(Clone, Debug)]
 pub(crate) struct TableIo {
     pub(crate) pump: Arc<SharedIoPump>,
-    pub(crate) objects: Arc<[ObjectId]>,
     baseline: IoPumpMetrics,
-    _routes: Arc<[ObjectLease]>,
+    routes: Arc<Routes>,
 }
 
 impl TableIo {
@@ -120,22 +122,18 @@ impl ScandalStorage {
     }
 
     #[cfg(feature = "iceberg")]
-    pub(super) fn with_sidecars(
-        mut self,
-        entries: Arc<[ScandalObjectEntry]>,
-    ) -> (Self, SnapshotNamespace) {
-        let Source::Store {
-            sidecars,
-            namespace,
-            ..
-        } = &mut self.source
-        else {
+    pub(super) fn with_sidecars(mut self, entries: Arc<[ScandalObjectEntry]>) -> Self {
+        let Source::Store { sidecars, .. } = &mut self.source else {
             unreachable!("Iceberg object storage")
         };
         *sidecars = entries;
         self.binding = None;
-        let namespace = namespace.clone();
-        (self, namespace)
+        self
+    }
+
+    #[cfg(feature = "iceberg")]
+    pub(super) fn sidecar_specs(&self) -> impl Iterator<Item = ObjectSpec> + '_ {
+        (self.num_files()..self.source.object_count()).map(|i| self.source.spec(i))
     }
 
     pub(crate) fn bind(mut self, runtime: Option<&Arc<ScanRuntime>>) -> Self {
@@ -181,17 +179,22 @@ impl ScandalStorage {
 
     /// Iterate over the same descriptors used for registration without opening files.
     pub fn object_specs(&self) -> impl ExactSizeIterator<Item = ObjectSpec> + '_ {
-        (0..self.num_files()).map(|i| match &self.source {
-            Source::Local(files) => ObjectSpec::new(
-                files[i].identity().clone(),
-                128,
-                None,
-                Some(files[i].byte_len()),
-            ),
+        (0..self.num_files()).map(|i| self.source.spec(i))
+    }
+
+    /// The snapshot can outlive this provider and rebind to another runtime.
+    /// Keep only metadata here. Local handles stay in the host.
+    pub(super) fn catalog(&self, format: Arc<dyn FileFormat>) -> Arc<dyn FileCatalog> {
+        let files = match &self.source {
+            Source::Local(_) => Descriptors::Local(self.object_specs().collect()),
             Source::Store {
                 objects, namespace, ..
-            } => objects[i].spec(namespace, None),
-        })
+            } => Descriptors::Store {
+                objects: Arc::clone(objects),
+                namespace: namespace.clone(),
+            },
+        };
+        Arc::new(Catalog { files, format })
     }
 
     pub(crate) fn io(
@@ -205,7 +208,11 @@ impl ScandalStorage {
             let mut io = binding
                 .routes
                 .get_or_init(|| {
-                    self.register_runtime(&binding.runtime, config.effective_coalesce(self))
+                    TableIo::shared(
+                        self.source.clone(),
+                        &binding.runtime,
+                        config.effective_coalesce(self),
+                    )
                 })
                 .clone();
             io.baseline = io.pump.metrics();
@@ -221,85 +228,74 @@ impl ScandalStorage {
             }
         });
         let scheduler = Arc::new(IoScheduler::new(limits, config.build_budget()));
-        let mut ids = Vec::with_capacity(self.num_files());
-        let driver: Arc<dyn HostIoDriver> = match &self.source {
-            Source::Local(files) => {
-                let driver = LocalFileDriver::new();
-                for file in files.iter() {
-                    let len = file.byte_len();
-                    let spec = ObjectSpec::new(file.identity().clone(), 128, coalesce, Some(len));
-                    let id =
-                        scheduler.register_with_default_latency(spec, ObjectLatencyProfile::nvme());
-                    driver.insert(id, Arc::clone(file.file()), len);
-                    ids.push(id);
-                }
-                Arc::new(driver)
-            }
-            Source::Store {
-                store,
-                namespace,
-                objects,
-                sidecars,
-            } => {
-                let driver = ObjectStoreDriver::new(
-                    Arc::clone(store),
-                    tokio::runtime::Handle::try_current().ok(),
-                );
-                for entry in objects.iter().chain(sidecars.iter()) {
-                    let id = scheduler.register_with_default_latency(
-                        entry.spec(namespace, coalesce),
-                        ObjectLatencyProfile::object_store(),
-                    );
-                    driver.register_path_with_revision(id, entry.path().clone(), entry.revision());
-                    if ids.len() < objects.len() {
-                        ids.push(id);
-                    }
-                }
-                Arc::new(driver)
-            }
-        };
-        TableIo {
-            pump: SharedIoPump::new(scheduler, driver),
-            objects: ids.into(),
-            baseline: IoPumpMetrics::default(),
-            _routes: Arc::from([]),
+        TableIo::standalone(self.source.clone(), scheduler, coalesce)
+    }
+}
+
+impl Source {
+    fn object_count(&self) -> usize {
+        match self {
+            Self::Local(files) => files.len(),
+            Self::Store {
+                objects, sidecars, ..
+            } => objects.len() + sidecars.len(),
         }
     }
 
-    fn register_runtime(&self, runtime: &ScanRuntime, coalesce: Option<CoalesceConfig>) -> TableIo {
-        let routes: Arc<[ObjectLease]> = match &self.source {
-            Source::Local(files) => files
-                .iter()
-                .map(|file| runtime.register_open_file_leased(file, 128, coalesce))
-                .collect(),
-            Source::Store {
-                store,
-                namespace,
+    fn spec(&self, index: usize) -> ObjectSpec {
+        match self {
+            Self::Local(files) => ObjectSpec::new(
+                files[index].identity().clone(),
+                128,
+                None,
+                Some(files[index].byte_len()),
+            ),
+            Self::Store {
                 objects,
+                namespace,
                 sidecars,
+                ..
             } => objects
-                .iter()
-                .chain(sidecars.iter())
-                .map(|entry| {
-                    runtime.register_object_store_revision_leased(
-                        entry.spec(namespace, coalesce),
-                        Arc::clone(store),
-                        entry.path().clone(),
-                        entry.revision(),
-                    )
-                })
-                .collect(),
-        };
-        TableIo {
-            pump: Arc::clone(runtime.pump()),
-            objects: routes
-                .iter()
-                .take(self.num_files())
-                .map(ObjectLease::id)
-                .collect(),
-            baseline: IoPumpMetrics::default(),
-            _routes: routes,
+                .get(index)
+                .unwrap_or_else(|| &sidecars[index - objects.len()])
+                .spec(namespace, None),
         }
+        .with_binding_ordinal(index)
+    }
+}
+
+#[derive(Debug)]
+enum Descriptors {
+    Local(Arc<[ObjectSpec]>),
+    Store {
+        objects: Arc<[ScandalObjectEntry]>,
+        namespace: SnapshotNamespace,
+    },
+}
+
+#[derive(Debug)]
+struct Catalog {
+    files: Descriptors,
+    format: Arc<dyn FileFormat>,
+}
+
+impl FileCatalog for Catalog {
+    fn file_count(&self) -> usize {
+        match &self.files {
+            Descriptors::Local(files) => files.len(),
+            Descriptors::Store { objects, .. } => objects.len(),
+        }
+    }
+
+    fn file(&self, ordinal: usize) -> VortexResult<(ObjectSpec, Arc<dyn FileFormat>)> {
+        let spec = match &self.files {
+            Descriptors::Local(files) => files.get(ordinal).cloned(),
+            Descriptors::Store { objects, namespace } => objects
+                .get(ordinal)
+                .map(|file| file.spec(namespace, None).with_binding_ordinal(ordinal)),
+        }
+        .ok_or_else(|| vortex_err!("catalog file {ordinal} is out of range"))?;
+        Ok((spec, Arc::clone(&self.format)))
     }
 }
 

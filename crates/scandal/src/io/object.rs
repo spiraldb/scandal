@@ -61,6 +61,10 @@ impl ObjectIdentity {
 /// host-dispatched architecture), allowing deterministic tests and zero-syscall scheduling.
 #[derive(Clone, Debug)]
 pub struct ObjectSpec {
+    /// Optional lookup hint into the snapshot's host descriptors. Never
+    /// part of object identity. A binding must check the full identity
+    /// before using a hint, including on a cache hit.
+    pub binding_ordinal: Option<usize>,
     pub identity: ObjectIdentity,
     /// Maximum concurrent `PhysicalRead`s targeting this single object.
     pub concurrency: usize,
@@ -87,7 +91,16 @@ impl ObjectSpec {
             coalesce,
             len,
             latency_override: None,
+            binding_ordinal: None,
         }
+    }
+
+    /// Associate this descriptor with a host snapshot entry without
+    /// retaining a file handle, driver or runtime in the layout.
+    #[must_use]
+    pub const fn with_binding_ordinal(mut self, ordinal: usize) -> Self {
+        self.binding_ordinal = Some(ordinal);
+        self
     }
 
     /// Preset for an object on local NVMe SSD (`50 µs` RTT, `3 GiB/s` bandwidth).

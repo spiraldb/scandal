@@ -15,8 +15,7 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::ScanRequest;
-use crate::io::IoScheduler;
-use crate::plan::{IoCx, LazyNode, Plan, RowSequence, RowSet};
+use crate::plan::{IoCx, LazyNode, Plan, RowSequence, RowSet, RowSpan};
 
 /// The plan of one piece of a node's rows, as [`LazyNode::expand_parts`] planned it.
 #[derive(Clone, Debug)]
@@ -41,11 +40,15 @@ impl PlanPart {
     /// `parts` as one plan of type `dtype`: their plans concatenated in row order, those that
     /// planned no rows dropped.
     pub fn into_plan(parts: Vec<Self>, dtype: &DType) -> VortexResult<Arc<Plan>> {
-        let mut children: Vec<Arc<Plan>> = parts
+        let children = parts
             .into_iter()
             .map(|part| part.plan)
             .filter(|plan| !plan.is_proven_empty())
             .collect();
+        Self::concatenate(children, dtype)
+    }
+
+    fn concatenate(mut children: Vec<Arc<Plan>>, dtype: &DType) -> VortexResult<Arc<Plan>> {
         match children.len() {
             0 => Ok(Arc::new(Plan::Empty {
                 dtype: dtype.clone(),
@@ -57,6 +60,47 @@ impl PlanPart {
 }
 
 impl RowSequence {
+    /// Positions and file discovery are independent. Keep already-open chunks intact.
+    fn expand_by_ordinal(&self) -> bool {
+        match self {
+            Self::Stored(_) => true,
+            Self::OnDemand(source) => source.may_open_files(),
+        }
+    }
+
+    fn files(
+        &self,
+        request: &ScanRequest,
+    ) -> VortexResult<impl Iterator<Item = VortexResult<(Arc<Plan>, Option<RowSpan>)>> + '_> {
+        if request.deletes.is_some() {
+            vortex_bail!("attach file-relative deletes before concatenating files");
+        }
+        Ok((0..self.region_count()).map(|index| self.discover_with_span(index, None)))
+    }
+
+    async fn open_files(
+        &self,
+        request: &ScanRequest,
+        io: &IoCx<'_>,
+        concurrency: usize,
+    ) -> VortexResult<Vec<Arc<Plan>>> {
+        stream::iter(self.files(request)?)
+            .map(|file| async move {
+                let (child, _) = file?;
+                let Plan::Lazy(node) = child.as_ref() else {
+                    return Ok(child);
+                };
+                let scope = io.child_scope();
+                let mut session = scope.session();
+                let mut child_io = IoCx::new(&scope, &mut session);
+                node.expand(request, &mut child_io).await
+            })
+            .buffered(concurrency.max(1))
+            .try_filter(|plan| futures::future::ready(!plan.is_proven_empty()))
+            .try_collect()
+            .await
+    }
+
     /// Resolve requested descriptors once in physical order. A requested
     /// address cannot silently disappear when its partition fails to open.
     pub fn locate_rows(&self, rows: &[u64]) -> VortexResult<Vec<PlanPart>> {
@@ -125,25 +169,13 @@ impl Plan {
                 Ok(parts)
             }
             Self::Empty { .. } => Ok(Vec::new()),
-            Self::RowSequence(crate::plan::RowSequence::Stored(children)) => {
-                let scheduler = Arc::clone(io.scheduler());
-                if request.deletes.is_some() {
-                    vortex_error::vortex_bail!(
-                        "attach file-relative deletes before concatenating files"
-                    );
-                }
-                let mut start = 0_u64;
-                let placed: Vec<(Arc<Self>, u64)> = children
-                    .iter()
-                    .map(|child| {
-                        let at = start;
-                        start += child.row_count();
-                        (Arc::clone(child), at)
-                    })
-                    .collect();
-                expand_placed(placed, request, &scheduler, concurrency).await
+            Self::RowSequence(sequence) if sequence.expand_by_ordinal() => {
+                expand_children(sequence.files(request)?, request, io, concurrency).await
             }
-            _ => Ok(vec![PlanPart::whole(Arc::clone(self), self.row_count())]),
+            _ if self.has_exact_row_count() => {
+                Ok(vec![PlanPart::whole(Arc::clone(self), self.row_count())])
+            }
+            _ => vortex_bail!("cannot place an unresolved physical extent"),
         }
     }
 
@@ -183,12 +215,33 @@ impl Plan {
                 }
                 let placed = parts
                     .into_iter()
-                    .map(|part| (part.plan, part.rows.start))
-                    .collect();
-                return expand_placed(placed, request, io.scheduler(), concurrency).await;
+                    .map(|part| Ok((part.plan, Some(RowSpan::new(part.rows)))));
+                return expand_children(placed, request, io, concurrency).await;
             }
         }
         self.expand_parts(request, io, concurrency).await
+    }
+
+    /// Open each file in order without assigning table offsets or requiring
+    /// all opened files to have the same physical type. Hosts can then bind
+    /// the query separately for each type. Use [`Self::expand_parts`] when
+    /// a sidecar or row address requires the original physical positions.
+    pub async fn expand_file_plans(
+        self: &Arc<Self>,
+        request: &ScanRequest,
+        io: &mut IoCx<'_>,
+        concurrency: usize,
+    ) -> VortexResult<Vec<Arc<Self>>> {
+        if request.needs.row_address {
+            vortex_bail!("use expand_parts for row addresses");
+        }
+        match self.as_ref() {
+            Self::RowSequence(sequence) if sequence.expand_by_ordinal() => {
+                sequence.open_files(request, io, concurrency).await
+            }
+            Self::Empty { .. } => Ok(Vec::new()),
+            _ => Ok(vec![self.expand_files(request, io, concurrency).await?]),
+        }
     }
 
     /// This plan with its lazy root, or each lazy child of its root concatenation, expanded for
@@ -203,68 +256,84 @@ impl Plan {
         io: &mut IoCx<'_>,
         concurrency: usize,
     ) -> VortexResult<Arc<Self>> {
-        match self.as_ref() {
-            Self::Lazy(_) if request.needs.row_address => PlanPart::into_plan(
+        if request.needs.row_address {
+            return PlanPart::into_plan(
                 self.expand_parts(request, io, concurrency).await?,
                 self.dtype(),
-            ),
+            );
+        }
+        match self.as_ref() {
             Self::Lazy(node) => node.expand(request, io).await,
-            Self::RowSequence(crate::plan::RowSequence::Stored(children)) => PlanPart::into_plan(
-                self.expand_parts(request, io, concurrency).await?,
-                children.dtype(),
-            ),
+            Self::RowSequence(sequence) if sequence.expand_by_ordinal() => {
+                let plans = sequence.open_files(request, io, concurrency).await?;
+                PlanPart::concatenate(plans, sequence.dtype())
+            }
             _ => Ok(Arc::clone(self)),
         }
     }
 }
 
-async fn expand_placed(
-    placed: Vec<(Arc<Plan>, u64)>,
+/// Sparse locators supply absolute starts. Otherwise each child's parts must
+/// cover its entire physical domain in order, including wholly pruned pieces.
+/// Only the ordered drain can assign the next offset after a deferred open.
+async fn expand_children(
+    children: impl Iterator<Item = VortexResult<(Arc<Plan>, Option<RowSpan>)>>,
     request: &ScanRequest,
-    scheduler: &Arc<IoScheduler>,
+    io: &IoCx<'_>,
     concurrency: usize,
 ) -> VortexResult<Vec<PlanPart>> {
-    let expanded: Vec<Vec<PlanPart>> = stream::iter(placed)
-        .map(|(child, start)| expand_child(child, start, request.clone(), Arc::clone(scheduler)))
-        .buffered(concurrency.max(1))
-        .try_collect()
-        .await?;
-    Ok(expanded.into_iter().flatten().collect())
-}
-
-/// `child`, starting at row `start` of its parent, expanded into parts for `request` on its own
-/// session of `scheduler` when lazy.
-async fn expand_child(
-    child: Arc<Plan>,
-    start: u64,
-    request: ScanRequest,
-    scheduler: Arc<IoScheduler>,
-) -> VortexResult<Vec<PlanPart>> {
-    let parts = match child.as_ref() {
-        Plan::Lazy(node) => {
-            let scope = scheduler.scope();
-            let mut session = scope.session();
-            let mut io = IoCx::new(&scope, &mut session);
-            node.expand_parts(&request, &mut io).await?
-        }
-        _ => vec![PlanPart::whole(Arc::clone(&child), child.row_count())],
-    };
-    if request.needs.row_address {
-        validate_addresses(&parts, child.row_count(), true)?;
-    }
-    parts
-        .into_iter()
-        .map(|part| {
-            let rebase = |row: u64| {
-                row.checked_add(start)
-                    .ok_or_else(|| vortex_err!("physical address overflow"))
+    let expanded = stream::iter(children)
+        .map(|child| async move {
+            let (plan, span) = child?;
+            let start = span.map(|s| s.rows().start);
+            let extent = span
+                .map(RowSpan::row_count)
+                .or_else(|| plan.row_domain().exact_count());
+            let parts = match plan.as_ref() {
+                Plan::Lazy(node) => {
+                    let scope = io.child_scope();
+                    let mut session = scope.session();
+                    node.expand_parts(request, &mut IoCx::new(&scope, &mut session))
+                        .await?
+                }
+                _ => {
+                    let rows = extent.ok_or_else(|| vortex_err!("unknown physical extent"))?;
+                    vec![PlanPart::whole(plan, rows)]
+                }
             };
-            Ok(PlanPart {
-                rows: rebase(part.rows.start)?..rebase(part.rows.end)?,
-                plan: part.plan,
-            })
+            if request.needs.row_address {
+                let rows = extent.ok_or_else(|| vortex_err!("unknown physical extent"))?;
+                validate_addresses(&parts, rows, true)?;
+            }
+            Ok::<_, vortex_error::VortexError>((start, extent, parts))
         })
-        .collect()
+        .buffered(concurrency.max(1));
+    futures::pin_mut!(expanded);
+    let mut result = Vec::new();
+    let mut next = 0;
+    while let Some((start, extent, parts)) = expanded.try_next().await? {
+        let base = start.unwrap_or(next);
+        next = base;
+        let mut end = 0;
+        for mut part in parts {
+            if part.rows.start != end || part.rows.end < end {
+                vortex_bail!("non-contiguous physical part {:?}", part.rows);
+            }
+            end = part.rows.end;
+            part.rows.start = next;
+            next = base
+                .checked_add(end)
+                .ok_or_else(|| vortex_err!("physical address overflow"))?;
+            part.rows.end = next;
+            result.push(part);
+        }
+        if let Some(rows) = extent
+            && rows != end
+        {
+            vortex_bail!("expanded physical extent {end} disagrees with {rows}");
+        }
+    }
+    Ok(result)
 }
 
 /// Expands `node` for `request` as one part covering all its rows.
@@ -273,6 +342,9 @@ pub(crate) async fn expand_whole<N: LazyNode + ?Sized>(
     request: &ScanRequest,
     io: &mut IoCx<'_>,
 ) -> VortexResult<Vec<PlanPart>> {
+    if !node.has_exact_row_count() {
+        vortex_bail!("an estimated node must establish its physical extent in expand_parts");
+    }
     let plan = node.expand(request, io).await?;
     Ok(vec![PlanPart::whole(plan, node.row_count())])
 }

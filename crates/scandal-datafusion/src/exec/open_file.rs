@@ -1,14 +1,12 @@
-//! Planning a scan's table: expanding the table plan for the scan's request into parts placed in
-//! the table's row domain, whether each file's format opened it at registration or opens it now.
+//! Open a scan's files, retaining their physical types for query binding.
 
 use std::sync::Arc;
 
 use datafusion::common::{DataFusionError, Result as DFResult};
 use scandal::format::{PlanPart, ScanRequest};
 use scandal::plan::{IoCx, Plan};
-use scandal_tokio::SharedIoPump;
 
-use crate::provider::{drive_with_pump, vortex_to_df_err};
+use crate::provider::{TableIo, drive_with_pump, vortex_to_df_err};
 use crate::rules::runtime_bloom::wrap_vortex_plan_with_bloom_index;
 use crate::rules::topk_probe::wrap_plan_with_row_address;
 use crate::rules::{RuntimeBloomAttachment, VortexZoneBloomIndex};
@@ -46,18 +44,27 @@ impl FilePlanner {
         self
     }
 
-    /// Plans `table`, whose objects the scan registered on `io`'s scheduler, as its parts in
-    /// the table's row domain, each with what the engine layers on top: the zone bloom filters
-    /// the host keeps for the part's rows, and the rows' table row numbers as addresses.
-    pub(super) async fn plan(
-        &self,
-        table: &Arc<Plan>,
-        io: &mut IoCx<'_>,
-        pump: &Arc<SharedIoPump>,
-    ) -> DFResult<Vec<Arc<Plan>>> {
+    /// Preserve explicit parts on known layouts, including multi-file nodes.
+    pub(super) async fn plan(&self, table: &Arc<Plan>, io: &TableIo) -> DFResult<Vec<Arc<Plan>>> {
+        let scope = io.scope();
+        let mut session = scope.session();
+        let mut cx = IoCx::new(&scope, &mut session);
+        if !self.request.needs.row_address
+            && self.bloom_index.is_none()
+            && !table.has_exact_row_count()
+        {
+            // An estimated file may only know its surviving rows after pruning.
+            // Keep the files separate for per-type aggregate and query binding.
+            return drive_with_pump(
+                table.expand_file_plans(&self.request, &mut cx, self.concurrency),
+                &io.pump,
+            )
+            .await
+            .map_err(vortex_to_df_err);
+        }
         let parts = drive_with_pump(
-            table.expand_parts(&self.request, io, self.concurrency),
-            pump,
+            table.expand_parts(&self.request, &mut cx, self.concurrency),
+            &io.pump,
         )
         .await
         .map_err(vortex_to_df_err)?;

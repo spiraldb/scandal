@@ -122,7 +122,7 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
                 bufs,
                 exec_ctx,
             )?;
-            let val_rows = RowSet::from_range(0..values.row_count());
+            let val_rows = values.dictionary_value_rows()?;
             let values_path = plan_path.push(PlanStep::DictValues);
             if resolve_ready_lists_at_plan_path(
                 state,

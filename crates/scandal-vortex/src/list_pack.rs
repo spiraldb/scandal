@@ -254,7 +254,7 @@ impl NestedNode for VortexListViewNestedNode {
         let rows = rows.intersect(&RowSet::from_range(0..self.row_count));
         let masks_owned = masks.to_vec();
         let elem_masks = step_element_masks(masks);
-        let scheduler = Arc::clone(io.scheduler());
+        let scope = io.child_scope();
         let late_mat_gate = io.late_mat_gate();
         Box::pin(async move {
             let projected_dtype = FieldMaskOps::project_dtype(&self.dtype, &masks_owned);
@@ -267,7 +267,7 @@ impl NestedNode for VortexListViewNestedNode {
                 return Canonical::try_empty(&projected_dtype).map(IntoArray::into_array);
             }
 
-            let scope = scheduler.scope();
+            let scheduler = scope.scheduler();
             let mut owned_sess = scope.session();
             let mut sub_io = IoCx::new(&scope, &mut owned_sess);
             sub_io.set_late_mat_gate(late_mat_gate);
@@ -755,7 +755,7 @@ fn collect_subplan_leaf_reads(
                 speculate_list_elements,
                 out,
             )?;
-            let all_vals = RowSet::from_range(0..values.row_count());
+            let all_vals = values.dictionary_value_rows()?;
             collect_subplan_leaf_reads(values, &all_vals, masks, speculate_list_elements, out)
         }
         Plan::RowSequence(sequence) => {
@@ -870,7 +870,9 @@ fn is_single_segment_subplan(plan: &Plan, rows: &RowSet, masks: &[FieldMask]) ->
             _ => false,
         },
         Plan::Dict { codes, values, .. } => {
-            let val_rows = RowSet::from_range(0..values.row_count());
+            let Ok(val_rows) = values.dictionary_value_rows() else {
+                return false;
+            };
             is_single_segment_subplan(codes, rows, &[FieldMask::All])
                 && is_single_segment_subplan(values, &val_rows, masks)
         }
@@ -983,7 +985,7 @@ fn execute_subplan_with_bufs<'a>(
                 let codes_arr =
                     execute_subplan_with_bufs(codes, &clipped, &all_masks, session, preloaded, io)
                         .await?;
-                let all_vals = RowSet::from_range(0..values.row_count());
+                let all_vals = values.dictionary_value_rows()?;
                 let vals_arr =
                     execute_subplan_with_bufs(values, &all_vals, masks, session, preloaded, io)
                         .await?;

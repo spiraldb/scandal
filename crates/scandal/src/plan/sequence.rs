@@ -40,7 +40,12 @@ impl RowSequence {
     pub fn domain(&self) -> RowDomain {
         match self {
             Self::Stored(children) => children.domain(),
-            Self::OnDemand(source) => RowDomain::Exact(source.row_count()),
+            Self::OnDemand(source) => source
+                .positions()
+                .filter(|p| p.region_count() == source.region_count())
+                .map_or(RowDomain::Estimated(0), |index| {
+                    RowDomain::Exact(index.row_count())
+                }),
         }
     }
 
@@ -70,20 +75,44 @@ impl RowSequence {
     pub(crate) fn scheduling_range(&self, index: usize) -> Range<u64> {
         match self {
             Self::Stored(children) => children.scheduling_range(index),
-            Self::OnDemand(source) => source.child_row_range(index),
+            Self::OnDemand(source) => source
+                .positions()
+                .filter(|positions| index < positions.region_count())
+                .map_or(0..0, |positions| positions.child_row_range(index)),
         }
     }
 
     /// The physical span survives pruning, even if the resolved child is empty.
     pub fn partition_span(&self, index: usize) -> VortexResult<RowSpan> {
-        let total = self
-            .domain()
-            .exact_count()
-            .ok_or_else(|| vortex_err!("physical partition boundaries are still unknown"))?;
+        self.known_span(index)?
+            .ok_or_else(|| vortex_err!("physical partition boundaries are still unknown"))
+    }
+
+    fn known_span(&self, index: usize) -> VortexResult<Option<RowSpan>> {
         if index >= self.region_count() {
             vortex_bail!("partition {index} is outside the sequence");
         }
-        let range = self.scheduling_range(index);
+        let (total, range, positions) = match self {
+            Self::Stored(children) => {
+                let Some(total) = children.domain().exact_count() else {
+                    return Ok(None);
+                };
+                (total, children.scheduling_range(index), None)
+            }
+            Self::OnDemand(source) => {
+                let Some(positions) = source.positions() else {
+                    return Ok(None);
+                };
+                if source.region_count() != positions.region_count() {
+                    vortex_bail!("partition count does not match its position index");
+                }
+                (
+                    positions.row_count(),
+                    positions.child_row_range(index),
+                    Some(positions),
+                )
+            }
+        };
         if range.start > range.end
             || range.end > total
             || (index == 0 && range.start != 0)
@@ -93,14 +122,14 @@ impl RowSequence {
         }
         // Stored ends are built together. A format supplies independent
         // ranges, so check both seams without enumerating other partitions.
-        if let Self::OnDemand(source) = self
+        if let Some(source) = positions
             && ((index > 0 && source.child_row_range(index - 1).end != range.start)
                 || (index + 1 < source.region_count()
                     && source.child_row_range(index + 1).start != range.end))
         {
             vortex_bail!("non-contiguous span {range:?} at partition {index}");
         }
-        Ok(RowSpan::new(range))
+        Ok(Some(RowSpan::new(range)))
     }
 
     /// Find a partition by its physical position without opening any children.
@@ -108,13 +137,19 @@ impl RowSequence {
     pub fn child_index_at_row(&self, row: u64) -> Option<usize> {
         match self {
             Self::Stored(children) => children.locate(row).map(|(index, _)| index),
-            Self::OnDemand(source) => source.child_index_at_row(row),
+            Self::OnDemand(source) => source
+                .positions()
+                .filter(|p| p.region_count() == source.region_count())?
+                .child_index_at_row(row),
         }
     }
 
     /// Resolve a child for positional work. An unopened directory cannot
     /// supply child-local offsets until its internal boundaries are known.
     pub fn materialize(&self, index: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        if self.domain().exact_count().is_none() {
+            vortex_bail!("positional materialization requires exact partition boundaries");
+        }
         let child = self.discover(index, query)?;
         if !child.has_exact_row_count() {
             vortex_bail!("partition {index} still has an unknown physical extent");
@@ -130,13 +165,24 @@ impl RowSequence {
         index: usize,
         query: Option<&ScanQuery>,
     ) -> VortexResult<Arc<Plan>> {
+        Ok(self.discover_with_span(index, query)?.0)
+    }
+
+    /// Keep an index's original placement even when discovery returns an
+    /// empty child. A stored child already carries its own physical extent.
+    pub(crate) fn discover_with_span(
+        &self,
+        index: usize,
+        query: Option<&ScanQuery>,
+    ) -> VortexResult<(Arc<Plan>, Option<RowSpan>)> {
         match self {
             Self::Stored(children) => children
                 .get(index)
                 .cloned()
+                .map(|child| (child, None))
                 .ok_or_else(|| vortex_err!("partition {index} is outside the sequence")),
             Self::OnDemand(source) => {
-                let span = self.partition_span(index)?;
+                let span = self.known_span(index)?;
                 let child = source.materialize(index, query)?;
                 if child.dtype() != source.dtype() {
                     vortex_bail!(
@@ -145,7 +191,8 @@ impl RowSequence {
                         source.dtype()
                     );
                 }
-                if let RowDomain::Exact(count) = child.row_domain()
+                if let Some(span) = span
+                    && let RowDomain::Exact(count) = child.row_domain()
                     && count != 0
                     && count != span.row_count()
                 {
@@ -155,7 +202,7 @@ impl RowSequence {
                         child.row_domain()
                     );
                 }
-                Ok(child)
+                Ok((child, span))
             }
         }
     }

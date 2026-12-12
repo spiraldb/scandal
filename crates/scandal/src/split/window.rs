@@ -317,7 +317,7 @@ impl WindowedPlan {
                     }),
                 }
             }
-            Plan::RowSequence(RowSequence::OnDemand(seq)) => Plan::sequence_window(seq, clamped),
+            Plan::RowSequence(RowSequence::OnDemand(seq)) => Plan::sequence_window(seq, clamped)?,
             Plan::RowSequence(seq @ RowSequence::Stored(children)) => {
                 let mut sliced_children = Vec::new();
                 // Seek directly to the first overlap when physical boundaries are known.

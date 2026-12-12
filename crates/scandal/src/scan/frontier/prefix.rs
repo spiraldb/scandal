@@ -170,7 +170,8 @@ mod tests {
 
     use super::{Frontier, PartitionRun, PrefixWork};
     use crate::plan::{
-        ConstantLeaf, PartitionSource, Plan, RowSequence, RowSet, ScanQuery, SeekGranularity,
+        ConstantLeaf, PartitionIndex, PartitionSource, Plan, RowSequence, RowSet, ScanQuery,
+        SeekGranularity,
     };
 
     #[derive(Debug)]
@@ -185,21 +186,27 @@ mod tests {
             (1usize << 32) + 2
         }
 
-        fn row_count(&self) -> u64 {
-            self.region_count() as u64
+        fn positions(&self) -> Option<&dyn PartitionIndex> {
+            Some(self)
         }
 
         fn dtype(&self) -> &DType {
             &DType::Null
         }
 
-        fn child_row_range(&self, index: usize) -> Range<u64> {
-            index as u64..index as u64 + 1
-        }
-
         fn materialize(&self, index: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
             assert!(index < self.region_count());
             Ok(ConstantLeaf::new(Scalar::null(DType::Null), 1).into_plan())
+        }
+    }
+
+    impl PartitionIndex for VirtualChunks {
+        fn row_count(&self) -> u64 {
+            self.region_count() as u64
+        }
+
+        fn child_row_range(&self, index: usize) -> Range<u64> {
+            index as u64..index as u64 + 1
         }
     }
 

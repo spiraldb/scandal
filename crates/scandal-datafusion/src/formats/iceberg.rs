@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::provider::SnapshotNamespace;
+use datafusion::common::{DataFusionError, Result as DFResult};
 use object_store::path::Path as ObjectPath;
 use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
@@ -146,21 +146,24 @@ impl IcebergPartitionEntry {
     pub(crate) fn into_data_file(
         self,
         data: ObjectSpec,
-        namespace: &SnapshotNamespace,
+        sidecars: &mut impl Iterator<Item = ObjectSpec>,
         format: Arc<dyn FileFormat>,
         dtype: &DType,
-    ) -> IcebergDataFile {
+    ) -> DFResult<IcebergDataFile> {
         let mut manifest = IcebergManifestEntry::new(self.row_count);
         for (column, stats) in self.bounds {
             manifest = manifest.with_column_bounds(column, stats);
         }
-        if let Some(dv) = &self.puffin_dv {
+        if let Some(dv) = self.puffin_dv {
+            let object = sidecars.next().ok_or_else(|| {
+                DataFusionError::Internal("missing Iceberg deletion vector descriptor".into())
+            })?;
             manifest = manifest.with_deletes(IcebergDeletes::PuffinDv(PuffinDvLocation {
-                object: dv.object().spec(namespace, None),
+                object,
                 offset: dv.offset,
                 length: dv.length,
             }));
         }
-        IcebergDataFile::new(data, manifest, dtype.clone(), format)
+        Ok(IcebergDataFile::new(data, manifest, dtype.clone(), format))
     }
 }

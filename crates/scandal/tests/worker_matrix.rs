@@ -19,8 +19,8 @@ use scandal::io::{
     ReadResult, ReadTarget,
 };
 use scandal::plan::{
-    EvalCx, EvidenceSource, IoCx, LazyNode, LeafNode, PartitionSource, Plan, ReadBuffers,
-    RowIdLeaf, RowSet, ScanQuery, ZoneBounds, eq, lit, root,
+    EvalCx, EvidenceSource, IoCx, LazyNode, LeafNode, PartitionIndex, PartitionSource, Plan,
+    ReadBuffers, RowIdLeaf, RowSet, ScanQuery, ZoneBounds, eq, lit, root,
 };
 use scandal::scan::{OrderMode, Scan, ScanOptions, Step, Worker};
 use tokio::runtime::Builder;
@@ -46,18 +46,13 @@ impl PartitionSource for MillionChildren {
         1_000_000
     }
 
-    fn row_count(&self) -> u64 {
-        self.region_count() as u64 * CHILD_ROWS
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
     }
 
     fn dtype(&self) -> &DType {
         static DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
         &DTYPE
-    }
-
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        let start = idx as u64 * CHILD_ROWS;
-        start..start + CHILD_ROWS
     }
 
     fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
@@ -73,6 +68,17 @@ impl PartitionSource for MillionChildren {
             ));
         }
         Ok(RowIdLeaf::new(base, CHILD_ROWS).into_plan())
+    }
+}
+
+impl PartitionIndex for MillionChildren {
+    fn row_count(&self) -> u64 {
+        self.region_count() as u64 * CHILD_ROWS
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        let start = idx as u64 * CHILD_ROWS;
+        start..start + CHILD_ROWS
     }
 }
 

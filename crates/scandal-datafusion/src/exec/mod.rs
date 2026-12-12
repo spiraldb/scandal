@@ -27,7 +27,7 @@ use scandal::compile::Blueprint;
 use scandal::format::{
     OrderedScanHint, PrunedZones, ScanNeeds, ScanRequest, ScanTuning, ZoneOrderHint,
 };
-use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan};
+use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, Plan};
 use scandal::scan::{OrderMode, ScanAdmission};
 
 use vortex_array::dtype::DType;
@@ -134,7 +134,7 @@ impl ScandalExec {
         output_partitions: usize,
         total_rows: u64,
         total_bytes: u64,
-        config: ScandalTableConfig,
+        mut config: ScandalTableConfig,
         vortex_session: VortexSession,
     ) -> DFResult<Self> {
         let mut proj_fields = Vec::with_capacity(projection.len());
@@ -168,6 +168,11 @@ impl ScandalExec {
         let metrics = ExecutionPlanMetricsSet::new();
         let streams = ScanStreams::new(&metrics);
 
+        // The external bloom index addresses absolute table rows. Hide it
+        // from both the optimizer and execution if offsets are provisional.
+        if config.vortex_bloom_index.is_some() && !table.plan().has_exact_row_count() {
+            config.vortex_bloom_index = None;
+        }
         let kv_cache = config
             .kv_cache
             .as_ref()
@@ -811,8 +816,6 @@ impl ScandalExec {
         let local = self.storage.is_local();
         let _rt_guard = self.config.runtime.as_ref().map(|rt| rt.acquire_io_guard());
         let io = self.storage.io(&self.config, coalesce);
-        let scheduler = io.scheduler();
-        let pump = &io.pump;
         if open_dyn.always_false {
             let empty_plan = Arc::new(Plan::Empty {
                 dtype: schema_fallback_dtype,
@@ -833,6 +836,7 @@ impl ScandalExec {
             });
         }
 
+        io.bind_custom_plan(&self.table)?;
         let mut file_request = ScanRequest::new(blueprint)
             .with_pruned(pruned)
             .with_table_dtype(schema_fallback_dtype.clone())
@@ -893,23 +897,14 @@ impl ScandalExec {
         let planner = Arc::new(
             FilePlanner::new(
                 Arc::clone(&file_request),
-                // Files opened at registration all expand at once; unopened ones a bounded
-                // number at a time, since each reads its footer first.
-                if self.lazy_files {
-                    footer_budget
-                } else {
-                    usize::MAX
-                },
+                // A known table cardinality says nothing about how many
+                // metadata reads an individual file expansion will issue.
+                footer_budget,
             )
             .with_blooms(runtime_bloom_opt, vx_bloom_idx_opt),
         );
 
-        let all_file_plans = {
-            let io_scope = scheduler.scope();
-            let mut io_session = io_scope.session();
-            let mut io_cx = IoCx::new(&io_scope, &mut io_session);
-            planner.plan(self.table.plan(), &mut io_cx, pump).await?
-        };
+        let all_file_plans = planner.plan(self.table.plan(), &io).await?;
         let fallback_dtype = all_file_plans
             .first()
             .map(|p| p.dtype().clone())
@@ -961,10 +956,9 @@ impl ScandalExec {
         };
 
         if let Some((sort_col, sort_opts)) = self.zone_sort_order {
-            root_plan =
-                reorder_plan_zones_for_topk(root_plan, sort_col, sort_opts, scheduler, pump)
-                    .await
-                    .map_err(vortex_to_df_err)?;
+            root_plan = reorder_plan_zones_for_topk(root_plan, sort_col, sort_opts, &io)
+                .await
+                .map_err(vortex_to_df_err)?;
         }
 
         Ok(OpenedPlan {
@@ -989,7 +983,6 @@ impl ScandalExec {
             )
             .await?;
         let root_plan = opened.input.root();
-        let scheduler = opened.io.scheduler();
         let open_cols = &opened.open_cols;
         let should_announce = matches!(opened.input, ScanInput::Direct(_))
             && !self.storage.is_local()
@@ -1004,7 +997,7 @@ impl ScandalExec {
             && self.config.runtime.is_none()
             && self.config.segment_budget_bytes.is_none();
         let announce_scope = if should_announce {
-            let scope = scheduler.scope();
+            let scope = opened.io.scope();
             let staged = announce_generic_plan_reads(
                 root_plan,
                 open_cols,

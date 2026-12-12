@@ -5,15 +5,24 @@ use std::sync::Arc;
 use datafusion::common::Result as DFResult;
 use scandal::compile::Blueprint;
 use scandal::format::ScanRequest;
-
-use crate::provider::TableIo;
 use scandal::plan::{ColMask, Plan};
 use scandal::scan::{OrderMode, Scan, ScanBuilder};
 use vortex_array::dtype::DType;
 
 use super::ScandalExec;
 use crate::expr::PushedPredicate;
-use crate::provider::vortex_to_df_err;
+use crate::provider::{ScandalTable, TableIo, vortex_to_df_err};
+
+impl TableIo {
+    /// Custom roots can embed object IDs directly. Only those roots need
+    /// the entire registry in place before planning begins.
+    pub(crate) fn bind_custom_plan(&self, table: &ScandalTable) -> DFResult<()> {
+        if table.requires_prebinding() {
+            self.bind_all()?;
+        }
+        Ok(())
+    }
+}
 
 /// A directory keeps the original table domain until a worker opens a file.
 /// A direct input has already been expanded for this execution.
@@ -59,6 +68,7 @@ impl OpenedPlan {
         let request = Arc::clone(&self.request);
         let mut builder =
             Scan::builder_with_scheduler(Arc::clone(self.input.root()), request, scheduler, order)
+                .with_object_binding(self.io.binding())
                 .with_session(source.vortex_session().clone());
         if let ScanInput::Directory { footer_budget, .. } = self.input {
             // Late workers borrow idle slots from the same scan-wide grant.

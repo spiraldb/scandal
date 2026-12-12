@@ -16,8 +16,8 @@ use scandal::format::ScanRequest;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::plan::{
     BoundExpression, EvalCx, EvidenceCost, EvidenceSource, FieldId, FieldMask, FieldTable,
-    IndexEvidence, IoCx, LeafNode, PartitionSource, Plan, ReadBuffers, RowIdLeaf, RowSet,
-    ScanQuery, ZoneBounds, col, gt, lit, root,
+    IndexEvidence, IoCx, LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers, RowIdLeaf,
+    RowSet, ScanQuery, ZoneBounds, col, gt, lit, root,
 };
 use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, Step, Worker};
 use scandal::split::ResolvedDeleteSource;
@@ -109,16 +109,12 @@ impl PartitionSource for Manifest {
         1_000_000
     }
 
-    fn row_count(&self) -> u64 {
-        self.region_count() as u64
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
     }
 
     fn dtype(&self) -> &DType {
         &ID
-    }
-
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        idx as u64..idx as u64 + 1
     }
 
     fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
@@ -127,6 +123,16 @@ impl PartitionSource for Manifest {
             1 => Ok(RowIdLeaf::new(1, 1).into_plan()),
             _ => panic!("LIMIT 1 opened unnecessary child {idx}"),
         }
+    }
+}
+
+impl PartitionIndex for Manifest {
+    fn row_count(&self) -> u64 {
+        self.region_count() as u64
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        idx as u64..idx as u64 + 1
     }
 }
 

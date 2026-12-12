@@ -15,16 +15,25 @@ use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
 use datafusion::prelude::SessionContext;
+use futures::future::BoxFuture;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
+use scandal::format::{Directory, ScanRequest};
+use scandal::plan::{IoCx, LazyNode, Plan};
 use scandal_datafusion::{
-    ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
-    register_scandal_rules,
+    ScandalFormat, ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig,
+    ScandalTableProvider, register_scandal_rules,
 };
+use scandal_parquet::{ParquetFormat, ParquetSession};
 use scandal_tokio::ScanRuntimeBuilder;
+use vortex::VortexSessionDefault as _;
+use vortex_array::dtype::DType;
+use vortex_arrow::ArrowSessionExt as _;
+use vortex_error::VortexResult;
+use vortex_session::VortexSession;
 
 const ROWS: i64 = 1_000;
 
@@ -95,6 +104,56 @@ async fn count_and_sum(provider: ScandalTableProvider) -> (i64, i64) {
 
 const EXPECTED: (i64, i64) = (500, (1500 + 1999) * 500 / 2);
 
+/// This custom node can produce a filtered plan but cannot report where
+/// its rows were before pruning. It deliberately only implements `expand`.
+#[derive(Debug)]
+struct EstimatedTable(Arc<Plan>);
+
+impl LazyNode for EstimatedTable {
+    fn row_count(&self) -> u64 {
+        0
+    }
+
+    fn dtype(&self) -> &DType {
+        self.0.dtype()
+    }
+
+    fn expand<'a>(
+        &'a self,
+        request: &'a ScanRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        Box::pin(self.0.expand_files(request, io, 2))
+    }
+}
+
+#[tokio::test]
+async fn filtered_aggregate_over_estimated_custom_table_needs_no_offsets() {
+    let (store, entries) = store().await;
+    let storage = ScandalStorage::object_store(store, entries);
+    let dtype = VortexSession::default()
+        .arrow()
+        .from_arrow_schema(&schema(false))
+        .unwrap();
+    let format: Arc<dyn scandal::format::FileFormat> =
+        Arc::new(ParquetFormat::new(ParquetSession::new()));
+    let mut directory = Directory::new(dtype);
+    for object in storage.object_specs() {
+        directory = directory.unopened(object, Arc::clone(&format));
+    }
+    let table = EstimatedTable(directory.into_plan().unwrap());
+    let total_bytes = storage.total_bytes();
+    let provider = ScandalTableProvider::from_table(
+        ScandalTable::from_node(Arc::new(table)),
+        storage,
+        schema(false),
+        2 * ROWS as u64,
+        total_bytes,
+        ScandalTableConfig::new(),
+    );
+    assert_eq!(count_and_sum(provider).await, EXPECTED);
+}
+
 /// A lazy table declared nullable over non-null files: each file opens with its own type, and
 /// the scan rebinds to it rather than rejecting the file.
 #[tokio::test]
@@ -134,14 +193,9 @@ async fn lazy_files_open_through_a_shared_runtime() {
 async fn one_node_spans_the_tables_objects() {
     use scandal::compile::ZoneStats;
     use scandal::plan::FieldId;
-    use scandal_datafusion::{ScandalStorage, ScandalTable};
     use scandal_iceberg::{IcebergDataFile, IcebergManifestEntry, IcebergTable};
-    use scandal_parquet::{ParquetFormat, ParquetSession};
-    use vortex::VortexSessionDefault as _;
-    use vortex_array::dtype::{DType, Nullability, PType};
+    use vortex_array::dtype::{Nullability, PType};
     use vortex_array::scalar::Scalar;
-    use vortex_arrow::ArrowSessionExt as _;
-    use vortex_session::VortexSession;
 
     let (store, entries) = store().await;
     let dtype = VortexSession::default()

@@ -57,7 +57,7 @@ use vortex_session::registry::CachedId;
 
 pub use super::unnest::{UnnestNullHandling, UnnestSpec};
 pub use crate::io::IoRequest;
-use crate::io::{IoScheduler, IoScope, IoSession, ReadBatch, ReadTarget};
+use crate::io::{IoScheduler, IoScope, IoSession, ObjectId, ObjectSpec, ReadBatch, ReadTarget};
 pub use crate::kernel::{RowSet, SortOrder};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::Plan;
@@ -554,6 +554,18 @@ impl<'a> IoCx<'a> {
     #[must_use]
     pub fn scheduler(&self) -> &Arc<IoScheduler> {
         self.scope.scheduler()
+    }
+
+    /// Register a physical object for this execution before requesting its bytes.
+    /// Without a host binding, register directly on the scheduler.
+    pub fn bind_object(&self, object: &ObjectSpec) -> VortexResult<ObjectId> {
+        self.scope.bind_object(object)
+    }
+
+    /// Isolate a nested operation's I/O lifetime while retaining the host binding.
+    #[must_use]
+    pub fn child_scope(&self) -> IoScope {
+        self.scope.child()
     }
 
     /// Returns the format-agnostic scan-global [`crate::io::MetadataCache`].
@@ -1994,7 +2006,8 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// A node of pieces it plans independently (an Iceberg table's data files) returns one part
     /// per piece, at the prefix sums of their rows, an empty plan for each piece the request
     /// prunes; rows within one part keep their storage order. The default is one part: the
-    /// node's whole plan. The domain is only as exact as [`Self::row_count`].
+    /// node's whole plan for an exact extent. A node with an estimate must override this method
+    /// and report exact physical ranges before pruning, including ranges for skipped pieces.
     fn expand_parts<'a>(
         &'a self,
         request: &'a ScanRequest,
@@ -2009,10 +2022,10 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     }
 }
 
-/// A format directory with addressable physical partitions. Accessors
+/// A format directory with ordinal access to partitions. Accessors
 /// describe resident metadata. Materialization constructs a descriptor
 /// synchronously and can return a [`LazyNode`] for subsequent I/O.
-/// The declared physical span is independent of any query's pruning.
+/// A directory can expose its children before it knows their physical positions.
 pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
     /// Can materializing a child introduce a new file to open? The conservative
     /// default reserves discovery capacity before materialization. Formats
@@ -2029,21 +2042,32 @@ pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
         self.region_count() == 0
     }
 
-    /// Total logical row count across all children.
-    fn row_count(&self) -> u64;
-
     /// Output `DType` of every child plan.
     fn dtype(&self) -> &DType;
 
-    /// Logical row range (`0..row_count()`) covered by child `idx`.
-    ///
-    /// Ranges MUST be contiguous, non-decreasing, and partition `0..row_count()`.
-    fn child_row_range(&self, idx: usize) -> Range<u64>;
+    /// Resident, exact physical boundaries, when available. A wrapper
+    /// preserving all physical positions can forward the underlying index.
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        None
+    }
 
     /// Materializes child `idx` on demand, optionally narrowing with a runtime [`super::ScanQuery`]
     /// (e.g. after parent zone pruning satisfied a conjunct or `Plan::Deleted` restricted rows).
     /// Passing `None` uses the sequence's compiled query.
     fn materialize(&self, idx: usize, query: Option<&super::ScanQuery>) -> VortexResult<Arc<Plan>>;
+}
+
+/// An exact index over a partition source, independent of query pruning.
+/// Only use the index for positions. Resolve children on the original source
+/// so wrappers can still apply projections, evidence and pruning.
+pub trait PartitionIndex: PartitionSource {
+    /// Total physical row count before pruning or deletes.
+    fn row_count(&self) -> u64;
+
+    /// Physical row range (`0..row_count()`) covered by child `idx`.
+    ///
+    /// Ranges MUST be contiguous, non-decreasing, and partition `0..row_count()`.
+    fn child_row_range(&self, idx: usize) -> Range<u64>;
 
     /// Binary-searches the child index containing `row` (`0..row_count()`).
     fn child_index_at_row(&self, row: u64) -> Option<usize> {
