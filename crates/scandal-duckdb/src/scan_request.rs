@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! What a DuckDB query asks of each file it scans, as the declarative [`FileScanRequest`] every
+//! What a DuckDB query asks of each file it scans, as the declarative [`ScanRequest`] every
 //! format plans from.
 //!
 //! DuckDB pushes a projection (or aggregates, or an unnest) and a filter into the scan; `init_global`
@@ -14,7 +14,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use scandal::compile::CompiledConjunct;
-use scandal::format::FileScanRequest;
+use scandal::format::ScanRequest;
 use scandal::format::ScanHints;
 use scandal::kernel::RowSet;
 use scandal::plan::DynamicExprUpdates;
@@ -33,7 +33,7 @@ impl GlobalState {
         &self,
         expected_workers: usize,
         remote: bool,
-    ) -> FileScanRequest {
+    ) -> ScanRequest {
         let blueprint = Arc::clone(
             self.v3_blueprint
                 .as_ref()
@@ -71,7 +71,7 @@ impl GlobalState {
             row_address: self.file_row_number_column_pos.is_some(),
             ..ScanHints::default()
         };
-        FileScanRequest::new(blueprint)
+        ScanRequest::new(blueprint)
             .with_pruning(static_conjuncts, open_conjuncts, has_dynamic)
             .with_hints(hints)
     }

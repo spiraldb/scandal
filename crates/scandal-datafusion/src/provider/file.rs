@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use scandal::format::FileFormat;
 use scandal::plan::AggRequest;
-use scandal::source::ScanSource;
+use scandal::plan::LazyNode;
 
 use super::builder::vx_scalar_u64;
 
@@ -12,11 +12,11 @@ use super::builder::vx_scalar_u64;
 /// plans it and, when registration kept it, its opened metadata.
 ///
 /// A table's files need not share a format. Everything the engine knows about a file comes from
-/// these two through the declarative [`FileFormat`] and [`ScanSource`] API.
+/// these two through the declarative [`FileFormat`] and [`LazyNode`] API.
 #[derive(Clone, Debug)]
 pub struct ScandalFile {
     format: Arc<dyn FileFormat>,
-    metadata: Option<Arc<dyn ScanSource>>,
+    metadata: Option<Arc<dyn LazyNode>>,
     declared_deletes: bool,
 }
 
@@ -33,7 +33,7 @@ impl ScandalFile {
 
     /// Keeps `metadata`, the file opened once, so scans plan from it without reading it again.
     #[must_use]
-    pub fn with_metadata(mut self, metadata: Arc<dyn ScanSource>) -> Self {
+    pub fn with_metadata(mut self, metadata: Arc<dyn LazyNode>) -> Self {
         self.metadata = Some(metadata);
         self
     }
@@ -53,7 +53,7 @@ impl ScandalFile {
 
     /// The file's metadata, when registration kept it.
     #[must_use]
-    pub const fn metadata(&self) -> Option<&Arc<dyn ScanSource>> {
+    pub const fn metadata(&self) -> Option<&Arc<dyn LazyNode>> {
         self.metadata.as_ref()
     }
 
@@ -76,13 +76,13 @@ impl ScandalFile {
     }
 }
 
-/// Row counts of a [`ScanSource`] beyond the rows its plans address.
+/// Row counts of a [`LazyNode`] beyond the rows its plans address.
 pub(crate) trait LiveRows {
     /// The file's live rows, when its metadata knows them exactly.
     fn live_row_count(&self) -> Option<u64>;
 }
 
-impl<M: ScanSource + ?Sized> LiveRows for M {
+impl<M: LazyNode + ?Sized> LiveRows for M {
     fn live_row_count(&self) -> Option<u64> {
         self.summarize(&AggRequest::row_count())
             .as_ref()

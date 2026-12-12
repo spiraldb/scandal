@@ -22,7 +22,7 @@ use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::segments::{SegmentId, SegmentSource};
 
 use super::zone_table::VortexZoneTable;
-use super::{VortexFileMetadata, VortexZoneStatEntry};
+use super::{VortexFileNode, VortexZoneStatEntry};
 
 /// A column's zone length and one statistics entry per zone.
 pub(super) type ZoneStatColumn = (u64, Arc<[VortexZoneStatEntry]>);
@@ -37,7 +37,7 @@ struct ZoneMap {
     read: ByteRead,
 }
 
-impl VortexFileMetadata {
+impl VortexFileNode {
     /// Column `col`'s zone length and per-zone statistics, decoded from its zone map on first use;
     /// `None` when the column has no usable zone map.
     pub(super) async fn zone_stat_column(

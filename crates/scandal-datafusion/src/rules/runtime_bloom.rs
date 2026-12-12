@@ -2,7 +2,7 @@
 //! runtime discrete-set (`IN`-list) and `HashJoinExec` build-side Bloom filter pushdown into
 //! [`ScandalExec`]'s [`EvidenceSource::eval_index`] pipeline, gated by ScanDAL's two-factor
 //! Bloom I/O ROI check. Formats attach their own membership indexes (Parquet bloom filters) when
-//! a [`FileScanRequest`](scandal::format::FileScanRequest) asks for index probes; Vortex files
+//! a [`ScanRequest`](scandal::format::ScanRequest) asks for index probes; Vortex files
 //! use the host-built [`VortexZoneBloomIndex`] sidecar.
 //!
 //! Non-monotonic join keys (UUIDs, SHA-256 / xxHash64 IDs) typically span the entire domain

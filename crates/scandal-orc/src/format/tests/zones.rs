@@ -4,11 +4,11 @@
 use std::cmp::Ordering;
 
 use scandal::format::ZoneGrain;
+use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, NumericalAggregateOpts,
     ValueBound, ValueBoundOptions,
 };
-use scandal::source::ScanSource;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
@@ -20,7 +20,7 @@ use super::{Fixture, Nulls, ROWS, columns, exec_ctx, value};
 use crate::OrcColumnKind::{Bool, Date32, Float64, Int32, Int64, Utf8};
 use crate::writer::OrcValues;
 
-fn requests(file: &dyn ScanSource, col: FieldId) -> VortexResult<Vec<AggRequest>> {
+fn requests(file: &dyn LazyNode, col: FieldId) -> VortexResult<Vec<AggRequest>> {
     let funcs = [
         Min.bind(NumericalAggregateOpts::default()),
         Max.bind(NumericalAggregateOpts::default()),

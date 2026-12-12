@@ -17,6 +17,7 @@ use vortex_session::VortexSession;
 
 use crate::cache::ScanKvCache;
 use crate::compile::Blueprint;
+use crate::format::ScanRequest;
 use crate::host::HostScanTelemetry;
 use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{IoIntent, IoLimits, IoRequest, IoScheduler, IoScope};
@@ -468,6 +469,7 @@ pub struct Scan {
     late_mat_gate: LateMatCostGate,
     kv_cache: Option<Arc<ScanKvCache>>,
     max_concurrent_lazy_scouts: usize,
+    request: Option<Arc<ScanRequest>>,
 }
 
 impl fmt::Debug for Scan {
@@ -580,7 +582,17 @@ impl Scan {
             late_mat_gate: LateMatCostGate::new(),
             kv_cache: None,
             max_concurrent_lazy_scouts: 1,
+            request: None,
         }
+    }
+
+    /// Expands the plan's lazy nodes for `request` rather than for the blueprint alone: the
+    /// plan's root node gets it whole, every node below it without its deletes, each with the
+    /// query narrowed to the node.
+    #[must_use]
+    pub fn with_request(mut self, request: Arc<ScanRequest>) -> Self {
+        self.request = Some(request);
+        self
     }
 
     fn build_output_control(
@@ -875,6 +887,13 @@ impl Scan {
             self.late_mat_gate,
             self.kv_cache.clone(),
             self.max_concurrent_lazy_scouts,
+        )
+        .expanding(
+            self.request.clone(),
+            match self.plan.as_ref() {
+                Plan::Lazy(root) => Some(Arc::clone(root)),
+                _ => None,
+            },
         )
     }
 

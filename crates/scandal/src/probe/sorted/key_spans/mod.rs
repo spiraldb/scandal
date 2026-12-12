@@ -1,4 +1,4 @@
-//! A sorted probe's per-zone key spans, asked of a file as zone aggregates.
+//! A sorted probe's per-zone key spans, asked of a plan as zone aggregates.
 //!
 //! Galloping past zones only needs valid bounds, so the questions are [`ValueBound`]s rather
 //! than exact `Min`/`Max`: truncated string statistics and widened float zeros still answer.
@@ -9,13 +9,13 @@ use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions};
+use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::format::{ZoneAnswers, ZoneGrain};
 use crate::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
-use crate::plan::{AggRequest, FieldId, ValueBound, ValueBoundOptions};
-use crate::source::ScanSource;
+use crate::plan::{AggRequest, FieldId, LazyNode, Plan, ValueBound, ValueBoundOptions};
 
 /// Index of each question in the request list.
 const LOWER: usize = 0;
@@ -24,28 +24,42 @@ const NULLS: usize = 2;
 /// Asked only of float keys.
 const NANS: usize = 3;
 
-/// Zone key spans over a file's rows, in file order.
+/// Zone key spans over a plan's rows, in plan order.
 pub type ZoneKeySpans<K> = Vec<(Range<u64>, ZoneKeySpan<K>)>;
 
 impl<K: ProbeKey> ZoneKeySpan<K> {
-    /// The key spans of `file`'s finest zones on column `key`, or `None` when some zone cannot
+    /// The key spans of `plan`'s finest zones on column `key`, or `None` when some zone cannot
     /// be bounded.
     #[must_use]
-    pub fn for_file(
-        file: &dyn ScanSource,
+    pub fn for_plan(
+        plan: &Plan,
         key: FieldId,
         order: SortOrder,
         ctx: &mut ExecutionCtx,
     ) -> Option<ZoneKeySpans<K>> {
-        let requests = Self::questions(file, key)?;
-        let answers = file.zone_aggregates(&requests, ZoneGrain::Finest)?;
+        let requests = Self::questions(plan.dtype(), key)?;
+        let answers = plan.zone_aggregates(&requests, ZoneGrain::Finest)?;
+        Self::from_answers(&answers, order, ctx).ok().flatten()
+    }
+
+    /// The key spans of `node`'s finest zones on column `key`, from what the node holds, or
+    /// `None` when some zone cannot be bounded.
+    #[must_use]
+    pub fn for_node(
+        node: &dyn LazyNode,
+        key: FieldId,
+        order: SortOrder,
+        ctx: &mut ExecutionCtx,
+    ) -> Option<ZoneKeySpans<K>> {
+        let requests = Self::questions(node.dtype(), key)?;
+        let answers = node.zone_aggregates(&requests, ZoneGrain::Finest)?;
         Self::from_answers(&answers, order, ctx).ok().flatten()
     }
 
     /// The questions [`Self::from_answers`] reads: lower bound, upper bound, null count, and for
     /// float keys the `NaN` count, since bounds leave `NaN` out.
-    fn questions(file: &dyn ScanSource, key: FieldId) -> Option<Vec<AggRequest>> {
-        let ask = |func| AggRequest::top_field(file.dtype(), key, func).ok();
+    fn questions(dtype: &DType, key: FieldId) -> Option<Vec<AggRequest>> {
+        let ask = |func| AggRequest::top_field(dtype, key, func).ok();
         let mut requests = vec![
             ask(ValueBound.bind(ValueBoundOptions { upper: false }))?,
             ask(ValueBound.bind(ValueBoundOptions { upper: true }))?,

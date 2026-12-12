@@ -5,22 +5,24 @@ use std::task::{Context, Poll, Waker};
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
+use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use roaring::RoaringTreemap;
 use rustc_hash::FxHashMap;
 use scandal::compile::{Blueprint, ZoneStats};
-use scandal::format::{FileFormat, FileScanRequest};
+use scandal::format::FilePlan;
+use scandal::format::{FileFormat, ScanRequest};
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
+use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts,
     Plan, ValueBound, ValueBoundOptions, bound,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
-use scandal::source::{FilePlan, ScanSource};
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -73,7 +75,7 @@ impl Store {
         &mut self,
         format: &dyn FileFormat,
         object: &ObjectSpec,
-    ) -> VortexResult<Arc<dyn ScanSource>> {
+    ) -> VortexResult<Arc<dyn LazyNode>> {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
         let mut session = scheduler.session(&scope);
@@ -82,12 +84,16 @@ impl Store {
     }
 
     /// Plans `request` against `file`.
-    fn plan(&mut self, file: &dyn ScanSource, request: &FileScanRequest) -> VortexResult<FilePlan> {
+    fn plan(&mut self, file: &dyn LazyNode, request: &ScanRequest) -> VortexResult<FilePlan> {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
         let mut session = scheduler.session(&scope);
         let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
-        drive(&scheduler, &mut self.objects, file.plan(request, &mut io))?
+        drive(
+            &scheduler,
+            &mut self.objects,
+            FilePlan::expand(file, request, &mut io).boxed(),
+        )?
     }
 
     /// Scans `plan` with `blueprint`, returning the `id` column in row order.
@@ -204,9 +210,9 @@ fn manifest() -> IcebergManifestEntry {
     IcebergManifestEntry::new(ROWS as u64).with_column_bounds(FieldId(0), stats)
 }
 
-fn request(dtype: &DType, min_id: i64) -> FileScanRequest {
+fn request(dtype: &DType, min_id: i64) -> ScanRequest {
     let filter = bound::gt_eq(bound::col("id", dtype.clone()), bound::lit(min_id));
-    FileScanRequest::new(Arc::new(Blueprint::project_all(dtype, Some(filter))))
+    ScanRequest::new(Arc::new(Blueprint::project_all(dtype, Some(filter))))
 }
 
 fn parquet() -> Arc<dyn FileFormat> {

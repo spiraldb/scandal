@@ -24,7 +24,6 @@ use ::vortex::error::vortex_bail;
 use ::vortex::error::vortex_err;
 use ::vortex::scan::selection::Selection;
 use scandal::io::IoScheduler;
-use scandal::plan::Plan;
 
 pub(crate) use self::files::TableFiles;
 pub(crate) use self::files::file_spec;
@@ -177,22 +176,14 @@ pub(crate) fn table_scan_init_global(
 
     ensure_whole_files(&global)?;
     let request = Arc::new(global.file_scan_request(expected_workers, table.bind.is_remote));
-    let mut registered = Vec::with_capacity(table.paths.len());
-    let mut files: Vec<Arc<Plan>> = Vec::with_capacity(table.paths.len());
-    for path in &table.paths {
-        let object = io.register_object(file_spec(path));
-        files.push(table.table.lazy_file(path, object.id(), &request));
-        registered.push(object);
-    }
-
-    let scan = V3TableScan::open(
-        files,
-        registered,
-        table.bind.dtype.clone(),
-        io,
-        blueprint,
-        expected_workers,
-    );
+    // Registration: each file's object maps to the file on DuckDB's `FileSystem` for the scan.
+    let registered = table
+        .paths
+        .iter()
+        .map(|path| io.register_object(file_spec(path)))
+        .collect();
+    let plan = table.table.plan(&table.paths);
+    let scan = V3TableScan::open(plan, registered, io, request, expected_workers);
     Ok(TableGlobalState {
         global,
         scan,

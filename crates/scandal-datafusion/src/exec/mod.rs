@@ -28,7 +28,7 @@ use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use scandal::compile::Blueprint;
-use scandal::format::{FileScanRequest, OrderedScanHint, ScanHints, ZoneOrderHint};
+use scandal::format::{OrderedScanHint, ScanHints, ScanRequest, ZoneOrderHint};
 use scandal::io::{IoIntent, IoLimits, IoScheduler, ObjectSpec};
 use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan, ScanQuery};
 use scandal::scan::{OrderMode, Scan};
@@ -356,7 +356,7 @@ impl ScandalExec {
     }
 
     /// Every file's metadata, when registration kept all of it.
-    pub(crate) fn all_file_metadata(&self) -> Option<Vec<Arc<dyn scandal::source::ScanSource>>> {
+    pub(crate) fn all_file_metadata(&self) -> Option<Vec<Arc<dyn scandal::plan::LazyNode>>> {
         self.files
             .iter()
             .map(|file| file.metadata().map(Arc::clone))
@@ -1038,7 +1038,7 @@ impl ScandalExec {
             ));
         }
 
-        let mut file_request = FileScanRequest::new(Arc::clone(&blueprint))
+        let mut file_request = ScanRequest::new(Arc::clone(&blueprint))
             .with_pruning(
                 Arc::from(static_bp.conjuncts.as_slice()),
                 Arc::from(open_pruning_bp.conjuncts.as_slice()),

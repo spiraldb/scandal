@@ -6,25 +6,26 @@ use std::sync::Arc;
 
 use parquet::file::metadata::ParquetMetaDataBuilder;
 use rustc_hash::FxHashSet;
-use scandal::format::FileScanRequest;
+use scandal::format::FilePlan;
+use scandal::format::ScanRequest;
 use scandal::io::ObjectId;
+use scandal::plan::LazyNode;
 use scandal::plan::{ColMask, FieldMask, FieldPath, IoCx};
-use scandal::source::{FilePlan, ScanSource};
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
 use super::page_indexes::PageIndexed;
-use super::{ParquetFileMetadata, dict_pushdown_cols};
+use super::{ParquetFile, dict_pushdown_cols};
 use crate::{ParquetBloomStore, ParquetPlanBuilder, ParquetStatsExtractor};
 
 /// Rows per page-index zone assumed when a planning prunes pages rather than whole row groups.
 const ROWS_PER_PRUNED_ZONE: u64 = 65_536;
 
-impl ParquetFileMetadata {
+impl ParquetFile {
     /// Plans this query's scan of the file, registering it on `io`'s scheduler.
-    pub(super) async fn plan_file(
+    pub(crate) async fn plan_file(
         &self,
-        request: &FileScanRequest,
+        request: &ScanRequest,
         io: &mut IoCx<'_>,
     ) -> VortexResult<FilePlan> {
         let object = io.scheduler().register(self.object.clone());
@@ -52,7 +53,7 @@ impl ParquetFileMetadata {
     fn builder(
         &self,
         object: ObjectId,
-        request: &FileScanRequest,
+        request: &ScanRequest,
         io: &IoCx<'_>,
     ) -> ParquetPlanBuilder {
         let hints = &request.hints;
@@ -95,7 +96,7 @@ impl ParquetFileMetadata {
     }
 
     /// The projected columns plus every column the hints need zone evidence on.
-    pub(super) fn open_cols(&self, request: &FileScanRequest) -> ColMask {
+    pub(super) fn open_cols(&self, request: &ScanRequest) -> ColMask {
         let total = &request.blueprint.masks.total_cols;
         let zone_cols = &request.hints.dynamic_zone_cols;
         if zone_cols.is_empty() {
@@ -125,7 +126,7 @@ impl ParquetFileMetadata {
         &self,
         builder: ParquetPlanBuilder,
         object: ObjectId,
-        request: &FileScanRequest,
+        request: &ScanRequest,
         io: &mut IoCx<'_>,
     ) -> VortexResult<FilePlan> {
         let has_open_dyn = request.has_open_dynamic_conjuncts;
@@ -239,9 +240,9 @@ impl ParquetFileMetadata {
 
     /// The file as a plan that read `indexed` for every row group saw it, when that adds the
     /// finest zones the request asked for.
-    fn planned_zones(&self, indexed: PageIndexed) -> Option<Arc<dyn ScanSource>> {
+    fn planned_zones(&self, indexed: PageIndexed) -> Option<Arc<dyn LazyNode>> {
         self.with_planned_zones(indexed)
-            .map(|planned| Arc::new(planned) as Arc<dyn ScanSource>)
+            .map(|planned| Arc::new(planned) as Arc<dyn LazyNode>)
     }
 
     /// Zones in the row groups `row_groups` leaves out.

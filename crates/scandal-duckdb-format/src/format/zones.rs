@@ -12,7 +12,7 @@ use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_buffer::BufferAllocatorRef;
 
-use super::DuckDbFileMetadata;
+use super::DuckDbFile;
 use crate::catalog::DuckDbStatsVecExt;
 use crate::types::DuckDbStats;
 
@@ -50,7 +50,7 @@ impl RowGroupZone {
     }
 }
 
-impl DuckDbFileMetadata {
+impl DuckDbFile {
     /// Column `col`'s type in the table.
     pub(super) fn column_dtype(&self, col: FieldId) -> Option<&DType> {
         self.table.columns.get(col.0).map(|c| &c.vortex_dtype)

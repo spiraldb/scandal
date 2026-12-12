@@ -69,7 +69,7 @@ mod kv_cache_e2e_suite {
     use scandal::plan::{
         AggRequest, BoundExpression, ColMask, DeleteSource, DynamicExpressionSource, Emit, EvalCx,
         FieldMask, FieldMaskOps, FieldPath, FieldTable, IoCx, LazyNode, LeafNode,
-        NumericalAggregateOpts, Plan, PreloadedDeletes, ReadBuffers, RowSet, ScanQuery, and, col,
+        NumericalAggregateOpts, Plan, PreloadedDeletes, ReadBuffers, RowSet, and, col,
         dynamic_expression, get_item, lit, lt, root,
     };
     use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
@@ -789,7 +789,7 @@ mod kv_cache_e2e_suite {
 
         fn expand<'a>(
             &'a self,
-            _query: &'a ScanQuery,
+            _request: &'a scandal::format::ScanRequest,
             _io: &'a mut IoCx<'_>,
         ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             self.expand_calls.fetch_add(1, Ordering::AcqRel);

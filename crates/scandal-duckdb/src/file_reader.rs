@@ -46,7 +46,7 @@ use crate::duckdb::BindResultRef;
 use crate::duckdb::DataChunkRef;
 use crate::exporter::ArrayExporter;
 use crate::exporter::ConversionCache;
-use crate::formats::vortex_file_metadata;
+use crate::formats::vortex_file_node;
 use crate::native_io::IoWait;
 use crate::native_io::Polled;
 use crate::native_io::Waiting;
@@ -234,7 +234,7 @@ pub fn reader_initialize(file: &mut OpenFileReader, global: &GlobalState) -> Vor
             .as_ref()
             .vortex_expect("scan_v3 global state missing native_io")
             .clone();
-        let metadata = vortex_file_metadata(&state.path, state.file.footer(), &*state.scan_file.segments)?;
+        let metadata = vortex_file_node(&state.path, state.file.footer(), &*state.scan_file.segments)?;
         let rows = global.filter.file_rows(metadata.row_count());
         let request = global.file_scan_request(global.max_threads, is_remote_path(&state.path));
         let scan =

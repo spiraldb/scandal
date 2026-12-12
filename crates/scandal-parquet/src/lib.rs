@@ -22,7 +22,7 @@ pub use chunk::{
     ParquetColumnChunk, ParquetDictCodesLeaf, ParquetDictValuesLeaf, ParquetRowGroupFieldTable,
     SharedRowGroupDictCache, is_all_dictionary_encoded,
 };
-pub use format::{ParquetFileMetadata, ParquetFormat};
+pub use format::{ParquetFile, ParquetFormat};
 pub use metadata::{
     ParquetLazyFileNode, ParquetMetadataLoader, ParquetRangeSlicer, ParquetSchemaMap,
 };

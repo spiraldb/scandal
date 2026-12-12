@@ -103,7 +103,7 @@ enum FrontierSlot {
     Unresolved(PlanSegment),
     ExpandingLazy {
         seg: PlanSegment,
-        task: PinnedNodeFuture<dyn LazyNode, crate::plan::ScanQuery, VortexResult<Arc<Plan>>>,
+        task: PinnedNodeFuture<dyn LazyNode, crate::format::ScanRequest, VortexResult<Arc<Plan>>>,
     },
     PruningIndexed {
         seg: PlanSegment,
@@ -143,6 +143,7 @@ pub struct Splitter {
     target_splits: usize,
     scheduler: Arc<IoScheduler>,
     blueprint: Option<Arc<Blueprint>>,
+    request: Option<Arc<crate::format::ScanRequest>>,
     cols: Option<ColMask>,
     child_sources: Vec<Arc<str>>,
     lazy_expansion: LazyExpansion,
@@ -165,6 +166,7 @@ impl Splitter {
             target_splits: target_splits.max(1),
             scheduler: Arc::new(IoScheduler::new(IoLimits::default(), None)),
             blueprint: None,
+            request: None,
             cols: None,
             child_sources: Vec::new(),
             lazy_expansion: LazyExpansion::ToConcretePlans,
@@ -187,6 +189,15 @@ impl Splitter {
     #[must_use]
     pub fn with_blueprint(mut self, blueprint: Arc<Blueprint>) -> Self {
         self.blueprint = Some(blueprint);
+        self
+    }
+
+    /// Expands lazy nodes for `request` (without its deletes, which address the rows of the
+    /// node the request was made for), pruning with its blueprint.
+    #[must_use]
+    pub fn with_request(mut self, request: Arc<crate::format::ScanRequest>) -> Self {
+        self.blueprint = Some(Arc::clone(&request.blueprint));
+        self.request = Some(request);
         self
     }
 
@@ -281,6 +292,7 @@ impl Splitter {
                 has_filters,
                 self.lazy_expansion,
                 self.blueprint.as_ref(),
+                self.request.as_ref(),
                 &expand_cols,
                 &self.scheduler,
                 &mut self.stats,
@@ -456,6 +468,7 @@ impl Splitter {
         has_filters: bool,
         lazy_policy: LazyExpansion,
         blueprint: Option<&Arc<Blueprint>>,
+        request: Option<&Arc<crate::format::ScanRequest>>,
         expand_cols: &ColMask,
         scheduler: &Arc<IoScheduler>,
         stats: &mut SplitterStats,
@@ -535,6 +548,21 @@ impl Splitter {
                         } else {
                             changed = true;
                             stats.lazy_expansions += 1;
+                            let base = match (request, blueprint) {
+                                (Some(request), _) => Some((**request).clone()),
+                                (None, Some(bp)) => {
+                                    Some(crate::format::ScanRequest::new(Arc::clone(bp)))
+                                }
+                                (None, None) => {
+                                    Blueprint::compile(lazy.dtype(), None, expand_cols.clone())
+                                        .ok()
+                                        .map(|bp| crate::format::ScanRequest::new(Arc::new(bp)))
+                                }
+                            };
+                            let Some(base) = base else {
+                                next.push(FrontierSlot::Ready(seg));
+                                continue;
+                            };
                             let lazy_arc = Arc::clone(lazy);
                             let mut query = match blueprint {
                                 Some(bp) => {
@@ -551,7 +579,7 @@ impl Splitter {
                             }
                             let task = PinnedNodeFuture::new(
                                 lazy_arc,
-                                query,
+                                base.below(Arc::new(query)),
                                 scheduler,
                                 |node, q, io_cx| node.expand(q, io_cx),
                             );

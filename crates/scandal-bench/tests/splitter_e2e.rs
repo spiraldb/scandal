@@ -857,7 +857,7 @@ impl LazyNode for CountingManifestNode {
 
     fn expand<'a>(
         &'a self,
-        _query: &'a scandal::plan::ScanQuery,
+        _request: &'a scandal::format::ScanRequest,
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.expansions.fetch_add(1, Ordering::SeqCst);
@@ -1154,9 +1154,10 @@ impl LazyNode for TwoRttLazyNode {
 
     fn expand<'a>(
         &'a self,
-        query: &'a scandal::plan::ScanQuery,
+        request: &'a scandal::format::ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        let query = &*request.query_for(self.dtype());
         let masks = &query.field_masks;
         let mut b1 = scandal::io::ReadBatchBuilder::with_capacity(1);
         b1.add_fetch(scandal::io::ReadTarget::new(

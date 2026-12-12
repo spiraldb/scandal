@@ -7,13 +7,13 @@ use std::sync::Arc;
 use bytes::Bytes;
 use parquet::file::metadata::ParquetMetaData;
 use scandal::compile::CompiledConjunct;
-use scandal::format::FileScanRequest;
+use scandal::format::ScanRequest;
 use scandal::io::{ObjectId, ObjectSpec};
 use scandal::plan::{FieldId, IoCx};
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use super::ParquetFileMetadata;
+use super::ParquetFile;
 use crate::{
     ChunkIndexes, PageIndexLeaves, PageIndexScan, ParquetMetadataLoader, ParquetSchemaMap,
 };
@@ -43,7 +43,7 @@ pub(super) enum PageIndexes {
     },
 }
 
-impl ParquetFileMetadata {
+impl ParquetFile {
     /// Reads the footer of the file `object`, registering it on `io`'s scheduler: one read when
     /// the footer fits the speculative tail, which also resolves an unknown length.
     pub async fn open(
@@ -164,7 +164,7 @@ impl ParquetFileMetadata {
     pub(super) async fn page_indexed(
         &self,
         object: ObjectId,
-        request: &FileScanRequest,
+        request: &ScanRequest,
         conjuncts: &[CompiledConjunct],
         row_groups: &[usize],
         io: &mut IoCx<'_>,
@@ -258,7 +258,7 @@ impl ParquetFileMetadata {
 
     /// Columns the hints keep per-page evidence on though no conjunct filters them: those
     /// dynamic filters tighten on, and the columns zones are ordered or reordered by.
-    fn indexed_hint_cols(request: &FileScanRequest) -> Vec<FieldId> {
+    fn indexed_hint_cols(request: &ScanRequest) -> Vec<FieldId> {
         let hints = &request.hints;
         let mut cols = hints.dynamic_zone_cols.clone();
         cols.extend(hints.ordered.map(|ordered| ordered.column));

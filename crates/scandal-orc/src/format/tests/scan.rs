@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use scandal::compile::{Blueprint, CompiledConjunct};
-use scandal::format::{FileScanRequest, ScanHints};
+use scandal::format::{ScanHints, ScanRequest};
+use scandal::plan::LazyNode;
 use scandal::plan::{ColMask, FieldId, bound};
-use scandal::source::ScanSource;
 use vortex_array::ArrayRef;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -16,7 +16,7 @@ use vortex_error::VortexResult;
 use super::{Fixture, Nulls, ROWS, columns, exec_ctx, value};
 
 /// A blueprint projecting every column, filtered to `id >= min_id` when given.
-fn blueprint(file: &dyn ScanSource, min_id: Option<i64>) -> VortexResult<Arc<Blueprint>> {
+fn blueprint(file: &dyn LazyNode, min_id: Option<i64>) -> VortexResult<Arc<Blueprint>> {
     let dtype = file.dtype();
     let filter = min_id.map(|v| bound::gt_eq(bound::col("id", dtype.clone()), bound::lit(v)));
     let all = (0..6).map(FieldId).collect();
@@ -69,7 +69,7 @@ fn unfiltered_plan_scans_every_written_row() -> VortexResult<()> {
         let file = fixture.open()?;
         assert_eq!(file.row_count(), ROWS as u64);
         let bp = blueprint(file.as_ref(), None)?;
-        let plan = fixture.plan(file.as_ref(), &FileScanRequest::new(Arc::clone(&bp)))?;
+        let plan = fixture.plan(file.as_ref(), &ScanRequest::new(Arc::clone(&bp)))?;
         assert_eq!(plan.plan.row_count(), ROWS as u64);
         assert_rows(&fixture, &fixture.scan(&plan, &bp)?, |_| true)?;
     }
@@ -83,7 +83,7 @@ fn filtered_plan_prunes_refuted_strides_and_keeps_matching_rows() -> VortexResul
     let fixture = Fixture::new(columns(Nulls::Half))?;
     let file = fixture.open()?;
     let bp = blueprint(file.as_ref(), Some(15_000))?;
-    let plan = fixture.plan(file.as_ref(), &FileScanRequest::new(Arc::clone(&bp)))?;
+    let plan = fixture.plan(file.as_ref(), &ScanRequest::new(Arc::clone(&bp)))?;
     assert_eq!(plan.plan.row_count(), (ROWS - 10_000) as u64);
     assert_eq!(plan.dynamic_zones_pruned, 0);
     assert_rows(&fixture, &fixture.scan(&plan, &bp)?, |r| r >= 15_000)?;
@@ -95,7 +95,7 @@ fn plan_refuting_every_stride_scans_nothing() -> VortexResult<()> {
     let fixture = Fixture::new(columns(Nulls::None))?;
     let file = fixture.open()?;
     let bp = blueprint(file.as_ref(), Some(1_000_000))?;
-    let plan = fixture.plan(file.as_ref(), &FileScanRequest::new(Arc::clone(&bp)))?;
+    let plan = fixture.plan(file.as_ref(), &ScanRequest::new(Arc::clone(&bp)))?;
     assert_eq!(plan.plan.row_count(), 0);
     assert_rows(&fixture, &fixture.scan(&plan, &bp)?, |_| false)?;
     Ok(())
@@ -109,12 +109,12 @@ fn dynamic_pruning_is_counted_and_row_addresses_disable_pruning() -> VortexResul
     let file = fixture.open()?;
     let bp = blueprint(file.as_ref(), Some(15_000))?;
     let open: Arc<[CompiledConjunct]> = Arc::from(bp.conjuncts.as_slice());
-    let dynamic = FileScanRequest::new(Arc::clone(&bp)).with_pruning(Arc::from([]), open, true);
+    let dynamic = ScanRequest::new(Arc::clone(&bp)).with_pruning(Arc::from([]), open, true);
     let plan = fixture.plan(file.as_ref(), &dynamic)?;
     assert_eq!(plan.plan.row_count(), (ROWS - 10_000) as u64);
     assert_eq!(plan.dynamic_zones_pruned, 1);
 
-    let addressed = FileScanRequest::new(Arc::clone(&bp)).with_hints(ScanHints {
+    let addressed = ScanRequest::new(Arc::clone(&bp)).with_hints(ScanHints {
         row_address: true,
         ..ScanHints::default()
     });

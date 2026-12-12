@@ -14,10 +14,11 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use scandal::format::{FileFormat, FileScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
+use scandal::format::FilePlan;
+use scandal::format::{FileFormat, ScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
+use scandal::plan::LazyNode;
 use scandal::plan::{AggRequest, IoCx};
-use scandal::source::{FilePlan, ScanSource};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
@@ -43,10 +44,10 @@ impl FileFormat for OrcFormat {
         &'a self,
         object: &'a ObjectSpec,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn ScanSource>>> {
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         async move {
-            let file = OrcFileMetadata::open(object, io).await?;
-            Ok(Arc::new(file) as Arc<dyn ScanSource>)
+            let file = OrcFile::open(object, io).await?;
+            Ok(Arc::new(file) as Arc<dyn LazyNode>)
         }
         .boxed()
     }
@@ -54,7 +55,7 @@ impl FileFormat for OrcFormat {
 
 /// An ORC stripe file's columns and per-stride statistics.
 #[derive(Debug)]
-pub struct OrcFileMetadata {
+pub struct OrcFile {
     /// The file, registered on each plan's scheduler.
     object: ObjectSpec,
     row_count: u64,
@@ -65,7 +66,7 @@ pub struct OrcFileMetadata {
     zone_answers: ZoneAnswerCache,
 }
 
-impl OrcFileMetadata {
+impl OrcFile {
     /// Reads the `PostScript`, `StripeFooter` and `IndexStreams` of the file `object`,
     /// registering it on `io`'s scheduler, in two round trips.
     pub async fn open(object: &ObjectSpec, io: &mut IoCx<'_>) -> VortexResult<Self> {
@@ -98,7 +99,7 @@ impl OrcFileMetadata {
     }
 }
 
-impl ScanSource for OrcFileMetadata {
+impl LazyNode for OrcFile {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
@@ -118,9 +119,21 @@ impl ScanSource for OrcFileMetadata {
             .get_or_answer(requests, grain, || self.answer_zones(col, requests))
     }
 
-    fn plan<'a>(
+    fn expand<'a>(
         &'a self,
-        request: &'a FileScanRequest,
+        request: &'a ScanRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<scandal::plan::Plan>>> {
+        let planned = self.plan_for(request, io);
+        async move { Ok(planned.await?.into_plan(request)) }.boxed()
+    }
+}
+
+impl OrcFile {
+    /// Plans the file for `request`, with what planning learned.
+    fn plan_for<'a>(
+        &'a self,
+        request: &'a ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<FilePlan>> {
         // Stripes are not placed in file rows when planned, so outside deletes cannot be sliced.

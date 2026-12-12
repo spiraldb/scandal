@@ -34,6 +34,8 @@ pub use vortex_array::scalar_fn::{
 };
 use vortex_array::{ArrayRef, Columnar, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
+
+use crate::format::{ScanRequest, ZoneAnswers, ZoneGrain};
 pub use vortex_expr::{
     ArrayExprExt, Expression, Lambda, ScalarFnExprExt, and, and_collect, bound, cast, checked_add,
     col, compare, compare_with_mode, eq, get_item, gt, gt_eq, is_not_null, lit, lt, lt_eq, mask,
@@ -1788,9 +1790,23 @@ pub enum PruneDecision {
     Prune,
 }
 
+/// A part of a plan not planned yet: a file, a directory of files, a table, or a sub-layout of
+/// one, which plans itself when the scan reaches it.
+///
+/// A node answers plan-time questions from metadata already in memory (row count, type,
+/// whole-node aggregates through [`Self::summarize`], per-zone aggregates through
+/// [`Self::zone_aggregates`]); engine rules ask the plan holding it (see
+/// [`Plan::zone_aggregates`]) rather than inspecting footers or manifests. [`Self::expand`]
+/// plans the node for one query's [`ScanRequest`], reading what metadata it needs.
 pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
+    /// The rows the node's plans address, before any deletes. A node that cannot know them
+    /// without reading (an unopened file) answers an estimate and no `count` from
+    /// [`Self::summarize`].
     fn row_count(&self) -> u64;
+    /// The node's rows, a struct.
     fn dtype(&self) -> &DType;
+    /// Answers an aggregate over the node's live rows (`min`, `max`, `null_count`, `count`, ...)
+    /// as a partial state from metadata, or `None` when metadata cannot answer it exactly.
     fn summarize(&self, _req: &AggRequest) -> Option<Scalar> {
         None
     }
@@ -1801,12 +1817,29 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
         PruneDecision::Keep
     }
 
-    /// Expands this lazy node with the full runtime [`super::ScanQuery`] (unsatisfied filters,
-    /// output/emit, field masks, and `has_opaque_filters`), enabling late query pushdown into
-    /// I/O-bearing table manifests, lazy files, and external sub-layouts.
+    /// Whether the node keeps a membership index (such as a bloom filter) on top-level column
+    /// `column` that [`ScanRequest::index_probes`] would attach.
+    fn has_membership_index(&self, _column: FieldId) -> bool {
+        false
+    }
+
+    /// Answers `requests` zone by zone at `grain` as a zone table: one array per request, one
+    /// row per zone, or `None` when metadata cannot describe every zone.
+    ///
+    /// Every request must aggregate the same top-level column (see
+    /// [`AggRequest::shared_top_field`]); the zones partition that column's rows. Nodes with many
+    /// zones should build each column straight from stored statistics and memoize answers in a
+    /// [`crate::format::ZoneAnswerCache`].
+    fn zone_aggregates(&self, _requests: &[AggRequest], _grain: ZoneGrain) -> Option<ZoneAnswers> {
+        None
+    }
+
+    /// Plans the node for `request`, whose [`ScanRequest::scan_query`] carries what the scan
+    /// still needs below this node (unsatisfied filters, output, field masks), registering the
+    /// objects it reads on `io`'s scheduler.
     fn expand<'a>(
         &'a self,
-        query: &'a super::ScanQuery,
+        request: &'a ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>>;
 

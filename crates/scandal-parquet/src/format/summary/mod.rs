@@ -12,11 +12,11 @@ use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::scalar::Scalar;
 
-use super::ParquetFileMetadata;
+use super::ParquetFile;
 use super::zones::known_counts;
 use crate::ParquetStatsExtractor;
 
-impl ParquetFileMetadata {
+impl ParquetFile {
     /// Answers `request` exactly from the footer, or `None` when any row group cannot.
     pub(super) fn summarize_from_footer(&self, request: &AggRequest) -> Option<Scalar> {
         if request.is_row_count() {

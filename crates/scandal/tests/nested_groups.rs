@@ -36,8 +36,7 @@ use scandal::io::{
 };
 use scandal::plan::{
     BoundExpression, ColMask, EvalCx, FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldTable,
-    IoCx, LazyNode, LeafNode, NestedNode, Plan, ReadBuffers, RowSet, ScanQuery, SeekGranularity,
-    col, gt, lit,
+    IoCx, LazyNode, LeafNode, NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity, col, gt, lit,
 };
 use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
 use scandal::split::WindowedPlan;
@@ -609,7 +608,7 @@ impl LazyNode for AsyncLazyFile {
 
     fn expand(
         &self,
-        _query: &ScanQuery,
+        _request: &scandal::format::ScanRequest,
         io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
         let target = ReadTarget::new(

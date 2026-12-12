@@ -45,6 +45,7 @@ use crate::compile::dict_pushdown::DictPathPushdownEligibility;
 use crate::compile::{
     Blueprint, CompiledConjunct, DictPushdownCompiler, EvidenceEvaluator, IneligibleReason,
 };
+use crate::format::ScanRequest;
 use crate::host::HostScanTelemetry;
 use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{
@@ -229,7 +230,7 @@ enum PendingNode {
         satisfaction: SatisfactionVec,
         retained_evidence: LeaseEvidenceVec,
         lazy_cache_meta: Option<super::compute::PendingResultCacheMeta>,
-        task: PinnedNodeFuture<dyn LazyNode, Arc<ScanQuery>, VortexResult<Arc<Plan>>>,
+        task: PinnedNodeFuture<dyn LazyNode, Arc<ScanRequest>, VortexResult<Arc<Plan>>>,
     },
     LeaseDelete {
         state: LeaseState,
@@ -239,7 +240,7 @@ enum PendingNode {
     },
     LeaseLazy {
         state: LeaseState,
-        task: PinnedNodeFuture<dyn LazyNode, Arc<ScanQuery>, VortexResult<Arc<Plan>>>,
+        task: PinnedNodeFuture<dyn LazyNode, Arc<ScanRequest>, VortexResult<Arc<Plan>>>,
     },
     LeaseNested {
         state: LeaseState,
@@ -425,6 +426,10 @@ pub struct Worker {
     deque: Arc<WorkerDeque>,
     steal_victim_hint: usize,
     blueprint: Arc<Blueprint>,
+    /// The request lazy nodes expand for.
+    request: Arc<ScanRequest>,
+    /// The plan's root, when lazy: the one node that gets the request's deletes.
+    root: Option<Arc<dyn LazyNode>>,
     scheduler: Arc<IoScheduler>,
     io_session: IoSession,
     io_scope: Arc<IoScope>,
@@ -635,6 +640,8 @@ impl Worker {
             steal_pool,
             deque,
             steal_victim_hint: worker_idx.wrapping_add(1),
+            request: Arc::new(ScanRequest::new(Arc::clone(&blueprint))),
+            root: None,
             blueprint: Arc::clone(&blueprint),
             scheduler: Arc::clone(scheduler),
             io_session,

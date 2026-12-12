@@ -1086,7 +1086,7 @@ impl LazyNode for OrderedTableFileSlot {
 
     fn expand<'a>(
         &'a self,
-        query: &'a ScanQuery,
+        request: &'a scandal::format::ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let idx = self.queue.next_idx.fetch_add(1, Ordering::AcqRel);
@@ -1100,7 +1100,7 @@ impl LazyNode for OrderedTableFileSlot {
                 }))
             });
         };
-        file.expand(query, io)
+        file.expand(request, io)
     }
 }
 
@@ -1492,9 +1492,10 @@ impl LazyNode for VortexLazyTableFile {
 
     fn expand<'a>(
         &'a self,
-        query: &'a ScanQuery,
+        request: &'a scandal::format::ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        let query = &*request.query_for(self.dtype());
         if query.is_empty() {
             let dtype = self.dtype.clone();
             return Box::pin(async move {

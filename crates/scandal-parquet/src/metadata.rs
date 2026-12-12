@@ -1169,9 +1169,10 @@ impl LazyNode for ParquetLazyFileNode {
 
     fn expand<'a>(
         &'a self,
-        query: &'a scandal::plan::ScanQuery,
+        request: &'a scandal::format::ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        let query = &*request.query_for(self.dtype());
         let masks = &query.field_masks;
         let (cols, dynamic_zone_cols) = if masks.iter().any(scandal::plan::FieldMask::matches_all) {
             (ColMask::all(), Vec::new())

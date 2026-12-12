@@ -10,18 +10,18 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::format::{ZoneAnswers, ZoneGrain};
+use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, NumericalAggregateOpts,
     ValueBound, ValueBoundOptions,
 };
-use scandal::source::ScanSource;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_error::{VortexResult, vortex_err};
 
-use super::super::super::{PageIndexes, ParquetFileMetadata};
+use super::super::super::{PageIndexes, ParquetFile};
 use crate::metadata::pq_err;
 use crate::{ParquetSchemaMap, ParquetSession};
 
@@ -37,7 +37,7 @@ fn keys() -> Vec<String> {
         .collect()
 }
 
-fn open(keys: &[String]) -> VortexResult<ParquetFileMetadata> {
+fn open(keys: &[String]) -> VortexResult<ParquetFile> {
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, false)]));
     let props = WriterProperties::builder()
         .set_max_row_group_row_count(Some(PAGES_PER_ROW_GROUP * PAGE_ROWS))
@@ -65,7 +65,7 @@ fn open(keys: &[String]) -> VortexResult<ParquetFileMetadata> {
     let session = ParquetSession::new();
     let mut schema_map = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?;
     let _ = schema_map.refresh_metadata(&metadata);
-    Ok(ParquetFileMetadata {
+    Ok(ParquetFile {
         object: scandal::io::ObjectSpec::nvme("test.parquet", None),
         metadata,
         schema_map,
@@ -77,7 +77,7 @@ fn open(keys: &[String]) -> VortexResult<ParquetFileMetadata> {
     })
 }
 
-fn finest(file: &ParquetFileMetadata, requests: &[AggRequest]) -> VortexResult<ZoneAnswers> {
+fn finest(file: &ParquetFile, requests: &[AggRequest]) -> VortexResult<ZoneAnswers> {
     file.zone_aggregates(requests, ZoneGrain::Finest)
         .ok_or_else(|| vortex_err!("no zone answers"))
 }

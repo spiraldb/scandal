@@ -14,10 +14,10 @@ use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 
-use super::OrcFileMetadata;
+use super::OrcFile;
 use crate::ORC_ROW_INDEX_STRIDE;
 
-impl OrcFileMetadata {
+impl OrcFile {
     /// Each `RowIndex` stride's rows, in file order.
     pub(super) fn stride_windows(&self) -> impl Iterator<Item = Range<u64>> + '_ {
         (0..self.row_count.div_ceil(ORC_ROW_INDEX_STRIDE)).map(|stride| {

@@ -43,9 +43,9 @@ use crate::plan::{
     DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvalCx,
     EvidenceCost, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable,
     IndexEvidence, IoCx, LazyNode, LeafNode, Plan, ReadBuffers, RowSet, ScalarFnExprExt,
-    ScalarFnVTable, ScanQuery, SeekGranularity, ShareId, UnnestNullHandling, UnnestSpec,
-    ZoneBounds, ZoneMask, and, cast, col, dynamic, eq, get_item, gt, gt_eq, is_null, lit, lt,
-    lt_eq, not_eq, or, pack, root,
+    ScalarFnVTable, SeekGranularity, ShareId, UnnestNullHandling, UnnestSpec, ZoneBounds, ZoneMask,
+    and, cast, col, dynamic, eq, get_item, gt, gt_eq, is_null, lit, lt, lt_eq, not_eq, or, pack,
+    root,
 };
 use crate::scan::{OrderMode, Progress, Scan, Step};
 
@@ -438,7 +438,7 @@ impl LazyNode for EphemeralDictLazyNode {
 
     fn expand<'a>(
         &'a self,
-        _query: &'a ScanQuery,
+        _request: &'a crate::format::ScanRequest,
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         // Even morsels: code 0 == "AIR", code 1 == "RAIL".
@@ -568,7 +568,7 @@ fn idle_worker_blocks_on_frontier_waiter_until_lazy_scout_expands_or_cancels() -
 
         fn expand<'a>(
             &'a self,
-            _query: &'a ScanQuery,
+            _request: &'a crate::format::ScanRequest,
             io: &'a mut IoCx<'_>,
         ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             let target = ReadTarget::new(self.object, ByteRead::range(0, 16));
@@ -1057,7 +1057,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
 
         fn expand<'a>(
             &'a self,
-            _query: &'a ScanQuery,
+            _request: &'a crate::format::ScanRequest,
             io: &'a mut IoCx<'_>,
         ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.footer_offset, 16));
@@ -2274,9 +2274,10 @@ impl LazyNode for QueryRecordingLazyFile {
 
     fn expand<'a>(
         &'a self,
-        query: &'a ScanQuery,
+        request: &'a crate::format::ScanRequest,
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        let query = &*request.query_for(self.dtype());
         self.recorded_filters.lock().push(query.filters.clone());
         ready(Ok(Arc::clone(&self.inner))).boxed()
     }

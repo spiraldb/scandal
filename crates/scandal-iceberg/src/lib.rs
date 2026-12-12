@@ -1,15 +1,17 @@
 //! Iceberg v2/v3 positional deletes, Puffin Deletion Vectors, `IcebergSnapshotNode`, and
-//! [`IcebergDataFile`]: an Iceberg data file as a [`scandal::source::ScanSource`].
+//! [`IcebergDataFile`]: an Iceberg data file as a [`scandal::plan::LazyNode`].
 
 pub mod data_file;
 pub mod pos_delete;
 pub mod puffin_dv;
 pub mod snapshot;
+mod table;
 
 pub use data_file::{IcebergDataFile, IcebergDeletes, IcebergManifestEntry, PuffinDvLocation};
 pub use pos_delete::{DeleteFileIdentity, PosDeleteSource, V3DefaultMasker};
 pub use puffin_dv::{PUFFIN_DV_MAGIC, PuffinDv};
 pub use snapshot::{ChainedDeleteSource, DataFileEntry, IcebergSnapshotNode, ManifestContent};
+pub use table::IcebergTable;
 
 #[cfg(test)]
 mod tests {
@@ -24,6 +26,7 @@ mod tests {
     use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
     use scandal::compile::Blueprint;
+    use scandal::format::ScanRequest;
     use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity};
     use scandal::plan::{
         DeleteSource, Emit, EvalCx, FieldMask, IoCx, LazyNode, LeafNode, Plan, ReadBuffers, RowSet,
@@ -114,7 +117,10 @@ mod tests {
             }],
             Some(999),
         );
-        let expanded = rt.block_on(snap.expand(&ScanQuery::default(), &mut io))?;
+        let expanded = rt.block_on(snap.expand(
+            &ScanRequest::from_query(snap.dtype(), ScanQuery::default())?,
+            &mut io,
+        ))?;
         assert_eq!(expanded.row_count(), 0);
         assert_eq!(pruned_calls.load(Ordering::Relaxed), 0);
 
@@ -126,8 +132,11 @@ mod tests {
             None,
         );
         assert!(
-            rt.block_on(eq_snap.expand(&ScanQuery::default(), &mut io))
-                .is_err()
+            rt.block_on(eq_snap.expand(
+                &ScanRequest::from_query(eq_snap.dtype(), ScanQuery::default())?,
+                &mut io
+            ))
+            .is_err()
         );
         Ok(())
     }
@@ -222,9 +231,10 @@ mod tests {
 
             fn expand<'a>(
                 &'a self,
-                query: &'a ScanQuery,
+                request: &'a scandal::format::ScanRequest,
                 _io: &'a mut IoCx<'_>,
             ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+                let query = &*request.query_for(self.dtype());
                 self.saw_filters
                     .store(query.filters.len(), Ordering::Relaxed);
                 if query.has_opaque_filters {
@@ -318,7 +328,10 @@ mod tests {
             None,
         );
 
-        let expanded = rt.block_on(snap.expand(&query, &mut io))?;
+        let expanded = rt.block_on(snap.expand(
+            &ScanRequest::from_query(snap.dtype(), query.clone())?,
+            &mut io,
+        ))?;
         assert_eq!(expanded.row_count(), 200);
         assert_eq!(pruned_del_calls.load(Ordering::Relaxed), 0);
         assert_eq!(f0_filters.load(Ordering::Relaxed), 99); // never expanded!
@@ -346,7 +359,13 @@ mod tests {
             }],
             None,
         );
-        assert!(rt.block_on(bad_oob_snap.expand(&query, &mut io)).is_err());
+        assert!(
+            rt.block_on(bad_oob_snap.expand(
+                &ScanRequest::from_query(bad_oob_snap.dtype(), query.clone())?,
+                &mut io
+            ))
+            .is_err()
+        );
 
         // Pre-compacted `data_plan` (`50 != entry.row_count 100`) beneath positional deletes must error!
         let bad_compacted_snap = IcebergSnapshotNode::new(
@@ -368,8 +387,11 @@ mod tests {
             None,
         );
         assert!(
-            rt.block_on(bad_compacted_snap.expand(&query, &mut io))
-                .is_err()
+            rt.block_on(bad_compacted_snap.expand(
+                &ScanRequest::from_query(bad_compacted_snap.dtype(), query)?,
+                &mut io
+            ))
+            .is_err()
         );
         Ok(())
     }
@@ -506,7 +528,10 @@ mod tests {
             None,
         );
         let q_all = ScanQuery::new(vec![], None, vec![FieldMask::All]);
-        let exp_ok = rt.block_on(snap_identified.expand(&q_all, &mut io))?;
+        let exp_ok = rt.block_on(snap_identified.expand(
+            &ScanRequest::from_query(snap_identified.dtype(), q_all.clone())?,
+            &mut io,
+        ))?;
         let Plan::Concat { children: c_ok, .. } = exp_ok.as_ref() else {
             vortex_bail!("expected Plan::Concat");
         };
@@ -524,7 +549,10 @@ mod tests {
             }],
             None,
         );
-        let exp_unident = rt.block_on(snap_unident.expand(&q_all, &mut io))?;
+        let exp_unident = rt.block_on(snap_unident.expand(
+            &ScanRequest::from_query(snap_unident.dtype(), q_all)?,
+            &mut io,
+        ))?;
         let Plan::Concat {
             children: c_unident,
             ..

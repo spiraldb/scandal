@@ -3,7 +3,7 @@
 
 //! The file formats this extension names, and the one place they map to [`FileFormat`]s.
 //!
-//! Everything else in the crate reads files through [`FileFormat`] and [`ScanSource`] alone. A
+//! Everything else in the crate reads files through [`FileFormat`] and [`LazyNode`] alone. A
 //! table-scan function is a [`TableFormat`]: a format this workspace implements, picked by name
 //! ([`ScandalFormat`]), or any caller's [`FileFormat`]. Its SQL arguments after the path (a
 //! `.duckdb` file's table name) and whether its files live in object storage decide the
@@ -13,12 +13,12 @@ use std::fmt;
 use std::sync::Arc;
 
 use scandal::format::FileFormat;
-use scandal::source::ScanSource;
+use scandal::plan::LazyNode;
 use scandal_duckdb_format::DuckDbFormat;
 use scandal_duckdb_format::DuckDbOpenOptions;
 use scandal_parquet::ParquetFormat;
 use scandal_parquet::pages::trim_thread_local_page_caches;
-use scandal_vortex::VortexFileMetadata;
+use scandal_vortex::VortexFileNode;
 use scandal_vortex::VortexFormat;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
@@ -161,12 +161,12 @@ pub(crate) const TABLE_SCAN_FUNCTIONS: [(&str, FormatRef); 4] = [
 /// The metadata of the Vortex file at `path`, which `read_vortex` already opened through DuckDB's
 /// multi-file reader, from that reader's `footer` and `segments`, so the V3 scan plans it without
 /// reading the footer again.
-pub(crate) fn vortex_file_metadata(
+pub(crate) fn vortex_file_node(
     path: &str,
     footer: &Footer,
     segments: &dyn SegmentSource,
-) -> VortexResult<Arc<dyn ScanSource>> {
-    let metadata = RUNTIME.block_on(VortexFileMetadata::from_reader(
+) -> VortexResult<Arc<dyn LazyNode>> {
+    let metadata = RUNTIME.block_on(VortexFileNode::from_reader(
         file_spec(path),
         footer.clone(),
         segments,

@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 use scandal::format::{FileFormat, FileOpenOptions};
 use scandal::io::{IoScheduler, ObjectId};
 use scandal::plan::IoCx;
-use scandal::source::ScanSource;
+use scandal::plan::LazyNode;
 use scandal_tokio::SharedIoPump;
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_arrow::ArrowSessionExt;
@@ -82,7 +82,7 @@ impl RegistrationIo {
         format: &dyn FileFormat,
         object: ObjectId,
         options: FileOpenOptions,
-    ) -> DFResult<Arc<dyn ScanSource>> {
+    ) -> DFResult<Arc<dyn LazyNode>> {
         let scope = self.scheduler.scope();
         let mut session = self.scheduler.session(&scope);
         let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));

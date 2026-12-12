@@ -12,11 +12,11 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::format::{ZoneAnswers, ZoneGrain};
+use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IsSortedDescending,
     NumericalAggregateOpts, ValueBound, ValueBoundOptions,
 };
-use scandal::source::ScanSource;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -25,7 +25,7 @@ use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_error::{VortexResult, vortex_err};
 
-use super::super::super::ParquetFileMetadata;
+use super::super::super::ParquetFile;
 use super::{PAGE_ROWS, read_back};
 use crate::metadata::pq_err;
 
@@ -33,7 +33,7 @@ use crate::metadata::pq_err;
 const ROWS: usize = 64;
 
 /// Every request the table answers or defers, that has a result type over `col`'s type.
-fn requests(file: &ParquetFileMetadata) -> VortexResult<Vec<AggRequest>> {
+fn requests(file: &ParquetFile) -> VortexResult<Vec<AggRequest>> {
     let sorted = IsSortedOptions { strict: false };
     let funcs = [
         ValueBound.bind(ValueBoundOptions { upper: false }),
@@ -110,7 +110,7 @@ fn write(
     k: &ArrowArrayRef,
     rows_per_row_group: usize,
     page_index: bool,
-) -> VortexResult<ParquetFileMetadata> {
+) -> VortexResult<ParquetFile> {
     let schema = Arc::new(Schema::new(vec![Field::new(
         "k",
         k.data_type().clone(),

@@ -18,10 +18,11 @@ use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use scandal::compile::CompiledConjunct;
-use scandal::format::{FileFormat, FileScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
+use scandal::format::FilePlan;
+use scandal::format::{FileFormat, ScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
+use scandal::plan::LazyNode;
 use scandal::plan::{AggRequest, DeleteSource, FieldId, IoCx, ScanQuery};
-use scandal::source::{FilePlan, ScanSource};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -61,10 +62,10 @@ impl FileFormat for VortexFormat {
         &'a self,
         object: &'a ObjectSpec,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn ScanSource>>> {
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         async move {
-            let file = VortexFileMetadata::open(object, self.session.clone(), io).await?;
-            Ok(Arc::new(file) as Arc<dyn ScanSource>)
+            let file = VortexFileNode::open(object, self.session.clone(), io).await?;
+            Ok(Arc::new(file) as Arc<dyn LazyNode>)
         }
         .boxed()
     }
@@ -72,7 +73,7 @@ impl FileFormat for VortexFormat {
 
 /// A Vortex file's footer and the zone-map segments of its columns, with per-column zone
 /// statistics decoded on first use and kept for later queries.
-pub struct VortexFileMetadata {
+pub struct VortexFileNode {
     /// The file, registered on each plan's scheduler.
     object: ObjectSpec,
     footer: Footer,
@@ -84,16 +85,16 @@ pub struct VortexFileMetadata {
     session: VortexSession,
 }
 
-impl fmt::Debug for VortexFileMetadata {
+impl fmt::Debug for VortexFileNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VortexFileMetadata")
+        f.debug_struct("VortexFileNode")
             .field("row_count", &self.footer.layout().row_count())
             .field("zone_segments", &self.zone_segments.len())
             .finish_non_exhaustive()
     }
 }
 
-impl VortexFileMetadata {
+impl VortexFileNode {
     /// Reads the footer of the file `object`, registering it on `io`'s scheduler, and prefetches
     /// the zone-map segment of every zoned column.
     pub async fn open(
@@ -166,7 +167,7 @@ impl VortexFileMetadata {
     }
 }
 
-impl ScanSource for VortexFileMetadata {
+impl LazyNode for VortexFileNode {
     fn dtype(&self) -> &DType {
         self.footer.layout().dtype()
     }
@@ -186,31 +187,13 @@ impl ScanSource for VortexFileMetadata {
         })
     }
 
-    fn plan<'a>(
+    fn expand<'a>(
         &'a self,
-        request: &'a FileScanRequest,
+        request: &'a ScanRequest,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<FilePlan>> {
-        async move {
-            let object = io.scheduler().register(self.object.clone());
-            let mut params = VortexScanParams::for_request(request, self.dtype());
-            // An ordered scan over fine zones gets one morsel per zone of the key's zone map,
-            // so each morsel lines up with the zone statistics `zone_aggregates` answers from.
-            if let Some(ordered) = request.hints.ordered
-                && ordered.fine_zones
-                && params.target_morsel_rows.is_none()
-                && let Some(zone_len) = self.zone_len(ordered.column)
-            {
-                params.target_morsel_rows = Some(zone_len);
-                params.prefer_natural_chunks = false;
-            }
-            let (plan, dynamic_zones_pruned) = self.plan_scan(object, &params, io).await?;
-            Ok(FilePlan {
-                dynamic_zones_pruned,
-                ..FilePlan::new(plan)
-            })
-        }
-        .boxed()
+    ) -> BoxFuture<'a, VortexResult<Arc<scandal::plan::Plan>>> {
+        let planned = self.plan_for(request, io);
+        async move { Ok(planned.await?.into_plan(request)) }.boxed()
     }
 }
 
@@ -233,7 +216,7 @@ pub struct VortexScanParams<'a> {
     pub prefer_natural_chunks: bool,
     /// Keep each zone in its own morsel.
     pub one_zone_per_morsel: bool,
-    /// Workers that will scan the plan concurrently; sizes [`VortexFileMetadata::plan_scan`]'s
+    /// Workers that will scan the plan concurrently; sizes [`VortexFileNode::plan_scan`]'s
     /// shared state, and is ignored when planning dynamic zones.
     pub expected_workers: usize,
     /// Rows deleted from the file, in file row ordinals, applied to each planned window.
@@ -244,7 +227,7 @@ impl<'a> VortexScanParams<'a> {
     /// The layout `request` asks for, resolving projections against `dtype` when the request
     /// carries no [`ScanQuery`].
     #[must_use]
-    pub fn for_request(request: &'a FileScanRequest, dtype: &DType) -> Self {
+    pub fn for_request(request: &'a ScanRequest, dtype: &DType) -> Self {
         let hints = &request.hints;
         let one_zone_per_morsel =
             hints.zone_order.is_some() || hints.ordered.is_some() || request.index_probes.is_some();
@@ -270,5 +253,35 @@ impl<'a> VortexScanParams<'a> {
             expected_workers: hints.expected_workers,
             deletes: request.deletes.as_ref(),
         }
+    }
+}
+
+impl VortexFileNode {
+    /// Plans the file for `request`, with what planning learned.
+    fn plan_for<'a>(
+        &'a self,
+        request: &'a ScanRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<FilePlan>> {
+        async move {
+            let object = io.scheduler().register(self.object.clone());
+            let mut params = VortexScanParams::for_request(request, self.dtype());
+            // An ordered scan over fine zones gets one morsel per zone of the key's zone map,
+            // so each morsel lines up with the zone statistics `zone_aggregates` answers from.
+            if let Some(ordered) = request.hints.ordered
+                && ordered.fine_zones
+                && params.target_morsel_rows.is_none()
+                && let Some(zone_len) = self.zone_len(ordered.column)
+            {
+                params.target_morsel_rows = Some(zone_len);
+                params.prefer_natural_chunks = false;
+            }
+            let (plan, dynamic_zones_pruned) = self.plan_scan(object, &params, io).await?;
+            Ok(FilePlan {
+                dynamic_zones_pruned,
+                ..FilePlan::new(plan)
+            })
+        }
+        .boxed()
     }
 }

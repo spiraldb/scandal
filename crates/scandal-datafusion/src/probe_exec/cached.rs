@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use datafusion::common::Result as DFResult;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::format::{FileScanRequest, OrderedScanHint, ScanHints};
+use scandal::format::{OrderedScanHint, ScanHints, ScanRequest};
 use scandal::io::IoScheduler;
 use scandal::kernel::{ProbeKey, SortDirection, ZoneKeySpan};
+use scandal::plan::LazyNode;
 use scandal::plan::{ColMask, IoCx};
 use scandal::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode};
-use scandal::source::ScanSource;
 use scandal_tokio::SharedIoPump;
 use vortex_array::ExecutionCtx;
 
@@ -26,7 +26,7 @@ impl ScandalSortedProbeExec {
     #[expect(clippy::too_many_arguments)]
     pub(super) async fn plan_cached_probes<K: ProbeKey + 'static>(
         &self,
-        file: &dyn ScanSource,
+        file: &dyn LazyNode,
         proj_cols: &ColMask,
         keys: &[K],
         target_morsel_rows: Option<u64>,
@@ -43,7 +43,7 @@ impl ScandalSortedProbeExec {
         };
         let blueprint =
             Blueprint::compile(file.dtype(), None, read_cols).map_err(vortex_to_df_err)?;
-        let request = FileScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
+        let request = ScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
             target_morsel_rows,
             ordered: Some(OrderedScanHint {
                 column: key,
@@ -58,13 +58,18 @@ impl ScandalSortedProbeExec {
         let scope = scheduler.scope();
         let mut session = scheduler.session(&scope);
         let mut io = IoCx::new(scheduler, &mut session, Some(&scope));
-        let planned = drive_with_pump(file.plan(&request, &mut io), pump)
+        let planned = drive_with_pump(file.expand(&request, &mut io), pump)
             .await
             .map_err(vortex_to_df_err)?;
         let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
-        let zones = planned.zones.as_deref().unwrap_or(file);
-        let spans = ZoneKeySpan::<K>::for_file(zones, key, self.sort_order, &mut ctx);
-        let plan = planned.plan;
+        // The expanded plan answers the key's zones when expanding read them; otherwise the file
+        // does, over the whole file the unfiltered probe plans.
+        let spans = ZoneKeySpan::<K>::for_plan(&planned, key, self.sort_order, &mut ctx)
+            .or_else(|| ZoneKeySpan::<K>::for_node(file, key, self.sort_order, &mut ctx));
+        // The plan answers the key's zones; expanding it again reads nothing.
+        let plan = drive_with_pump(planned.expand_files(&request, &mut io, 1), pump)
+            .await
+            .map_err(vortex_to_df_err)?;
         // An anti-join emits every row, so only a semi-join weighs zones by its keys.
         let candidates: Option<Vec<Range<u64>>> = spans
             .as_ref()

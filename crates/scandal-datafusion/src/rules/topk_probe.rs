@@ -52,15 +52,15 @@ use rustc_hash::FxHashMap;
 use scandal::ScanQuery;
 use scandal::budget::S3FifoCache;
 use scandal::compile::Blueprint;
-use scandal::format::{FileScanRequest, ScanHints};
+use scandal::format::{ScanHints, ScanRequest};
 use scandal::io::{CoalesceConfig, IoLimits, IoRequest, IoScheduler, ReadTarget};
+use scandal::plan::LazyNode;
 use scandal::plan::{
     ColMask, EvalCx, Field as VxField, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx,
     LeafNode, Plan, PlanSequence, ReadBuffers, RowSet, SeekGranularity,
 };
 use scandal::probe::{PointProbeProgress, Probe, ProbeBatch, ProbeWave, RandomProbe, RowAddress};
 use scandal::scan::OrderMode;
-use scandal::source::ScanSource;
 use scandal_tokio::SharedIoPump;
 use vortex_array::arrays::{ConstantArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;
@@ -1309,13 +1309,13 @@ impl LeafNode for EmptyExtendedLeaf {
 
 /// Plans all of cached `file`, unpruned, for reading rows by address.
 async fn plan_for_row_addresses(
-    file: &dyn ScanSource,
+    file: &dyn LazyNode,
     scheduler: &Arc<IoScheduler>,
     pump: &Arc<SharedIoPump>,
 ) -> DFResult<Arc<Plan>> {
     let blueprint =
         Blueprint::compile(file.dtype(), None, ColMask::all()).map_err(vortex_to_df_err)?;
-    let request = FileScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
+    let request = ScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
         row_address: true,
         random_access: true,
         ..ScanHints::default()
@@ -1323,8 +1323,7 @@ async fn plan_for_row_addresses(
     let scope = scheduler.scope();
     let mut session = scheduler.session(&scope);
     let mut io = IoCx::new(scheduler, &mut session, Some(&scope));
-    Ok(drive_with_pump(file.plan(&request, &mut io), pump)
+    drive_with_pump(file.expand(&request, &mut io), pump)
         .await
-        .map_err(vortex_to_df_err)?
-        .plan)
+        .map_err(vortex_to_df_err)
 }
