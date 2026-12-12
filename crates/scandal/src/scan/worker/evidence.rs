@@ -1,6 +1,7 @@
 //! Bind evidence once and execute only the remaining operations.
 
 use super::alternative::Alternative;
+use super::opportunity::FilterInput;
 use super::*;
 use crate::compile::evidence::ProofBatch;
 use crate::scan::EvidenceEvent;
@@ -177,12 +178,11 @@ impl Worker {
         let residuals = self.planner.residuals(&state.satisfaction);
         // One regional page cannot cover a wave of outstanding filters.
         // Independent work can still justify acquiring several proofs together.
-        let can_race = state.lease.lease_evidence.speculative.is_none()
-            && remaining
-                .iter()
-                .filter(|&&idx| !residuals.covers(idx))
-                .nth(1)
-                .is_none();
+        let single_residual = remaining
+            .iter()
+            .filter(|&&idx| !residuals.covers(idx))
+            .nth(1)
+            .is_none();
 
         let mut tasks = SmallVec::new();
         let mut bytes = 0usize;
@@ -205,20 +205,14 @@ impl Worker {
                 self.binding_trace(c_idx, true, generation),
                 |predicate| source.index_cost(predicate),
                 || {
-                    let mut offer = self.opportunity(
-                        &data,
-                        Some(&state.lease.plan),
+                    self.opportunity(
+                        &state.lease,
                         active_rows,
-                        &ColMask::all(),
-                        None,
-                    );
-                    // The field preview excludes enclosing validity streams.
-                    if !can_race || nullable_parent || !offer.complete_input {
-                        offer.overlap = None;
-                        offer.probe_headroom = None;
-                        offer.complete_input = false;
-                    }
-                    offer
+                        FilterInput::Field {
+                            data: &data,
+                            can_race: single_residual && !nullable_parent,
+                        },
+                    )
                 },
             ) else {
                 continue;
@@ -247,8 +241,7 @@ impl Worker {
         idx: usize,
         binding: EvidenceBinding,
         source: &Arc<dyn EvidenceSource>,
-        data: &Plan,
-        live_rows: &RowSet,
+        lease: &Lease,
         zone_cost: EvidenceCost,
     ) -> EvidencePlan {
         let prepared = if binding.can_prepare {
@@ -265,7 +258,13 @@ impl Worker {
             cost,
             prepared,
             self.binding_trace(idx, false, self.bound_generation(idx)),
-            |predicate, columns| self.opportunity(data, None, live_rows, columns, Some(predicate)),
+            |predicate, columns| {
+                self.opportunity(
+                    lease,
+                    &lease.live_rows,
+                    FilterInput::Root(predicate, columns),
+                )
+            },
         )
     }
 
@@ -366,7 +365,7 @@ impl Worker {
                     continue;
                 }
             }
-            let plan = self.plan_index(idx, binding, source, data, live_rows, zone_cost);
+            let plan = self.plan_index(idx, binding, source, lease, zone_cost);
             pending.push(idx, plan);
         }
         if pending.is_empty() {

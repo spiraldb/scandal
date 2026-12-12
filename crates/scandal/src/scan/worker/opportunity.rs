@@ -10,6 +10,13 @@ use crate::scan::EvidencePolicy;
 use crate::scan::scheduling::Opportunity;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 
+/// Root predicates select physical columns. A bound field path already
+/// selects its data, but the preview excludes enclosing validity streams.
+pub(super) enum FilterInput<'a> {
+    Root(&'a BoundExpression, &'a ColMask),
+    Field { data: &'a Plan, can_race: bool },
+}
+
 impl Work {
     pub(super) fn evidence_peers(&self) -> usize {
         self.active_workers
@@ -44,11 +51,9 @@ impl Worker {
 
     pub(super) fn opportunity(
         &self,
-        data: &Plan,
-        fallback: Option<&Plan>,
+        lease: &Lease,
         live: &RowSet,
-        columns: &ColMask,
-        predicate: Option<&BoundExpression>,
+        input: FilterInput<'_>,
     ) -> Opportunity {
         let mut offer = Opportunity {
             policy: self.evidence_policy,
@@ -63,11 +68,17 @@ impl Worker {
             return offer;
         }
         let mut requests = Vec::new();
-        let mut can_overlap = true;
+        let mut can_overlap = lease.lease_evidence.speculative.is_none();
+        let (mut data, columns) = match input {
+            FilterInput::Root(_, columns) => (lease.plan.as_ref(), columns),
+            FilterInput::Field { data, can_race } => {
+                can_overlap &= can_race;
+                (data, &ColMask::all())
+            }
+        };
         // Deletes can only narrow the physical selection. Price the
         // underlying reads as an upper bound, but wait for visibility
         // before issuing any of them speculatively.
-        let mut data = data;
         while let Plan::Deleted { data: child, .. } = data {
             can_overlap = false;
             data = child;
@@ -81,9 +92,10 @@ impl Worker {
                 }
             }
             Plan::Struct { .. } | Plan::Lazy(_) => {
-                let Some(field) =
-                    predicate.and_then(|expr| Self::preview_field(expr, data.dtype()))
-                else {
+                let FilterInput::Root(predicate, _) = input else {
+                    return offer;
+                };
+                let Some(field) = Self::preview_field(predicate, data.dtype()) else {
                     return offer;
                 };
                 let preview = match data {
@@ -181,14 +193,18 @@ impl Worker {
         offer.complete_input = offer.overlap.is_some()
             && seen.len() == 1
             && match data {
-                Plan::Struct { fields, .. } => matches!(fields.validity(), Ok(None)),
+                Plan::Struct { .. } | Plan::Lazy(_) => !data.dtype().is_nullable(),
                 _ => true,
             };
+        if matches!(input, FilterInput::Field { .. }) && !offer.complete_input {
+            offer.overlap = None;
+        }
         if requests.is_empty() {
             offer.cold_bytes = live
                 .len()
                 .saturating_mul(Self::leaf_row_elem_bytes(data, columns));
-            if let Some(Plan::Struct { fields, .. }) = fallback
+            if matches!(input, FilterInput::Field { .. })
+                && let Plan::Struct { fields, .. } = lease.plan.as_ref()
                 && let Some(ids) = fields.object_ids()
                 && let [id] = ids.as_slice()
             {
@@ -200,9 +216,8 @@ impl Worker {
             offer.price_race(&self.shared.scheduler, Some(self.shared.evidence_peers()));
         }
         if offer.profile.is_high_latency() {
-            offer.independent_work = self.shared.scheduler.has_formable_io()
-                || self.shared.scheduler.in_flight_reads() > 0
-                || self.deque.summary().ready_count > 0;
+            offer.independent_work =
+                self.shared.scheduler.has_live_io() || self.deque.summary().ready_count > 0;
         }
         offer
     }

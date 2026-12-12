@@ -16,6 +16,52 @@ use crate::io::types::{ByteRead, IoIntent, IoLimits, Priority, ReadResult, ReadT
 use super::CountWaker;
 
 #[test]
+fn useful_io_follows_live_members_while_credit_follows_acknowledgement() {
+    let io = Arc::new(IoScheduler::new(IoLimits::new(128, 2), None));
+    let object = io.register(ObjectSpec::object_storage("coalesced", Some(64)));
+    let target = |offset| ReadTarget::new(object, ByteRead::range(offset, 8));
+    let subscribe = |offset, intent| {
+        let scope = io.scope();
+        let mut session = scope.session();
+        let _ = session.submit(target(offset), intent);
+        scope.flush(&mut session);
+        scope
+    };
+    let fetch = IoIntent::Fetch(Priority::Demand);
+    let left = subscribe(0, fetch);
+    let passive = subscribe(16, IoIntent::Announce);
+    let right = subscribe(56, fetch);
+    let mut reads = Vec::new();
+    assert_eq!(io.take_reads(2, &mut reads), 1);
+    assert_eq!(reads[0].read, ByteRead::range(0, 64));
+    drop(left);
+    assert!(io.has_live_io());
+    drop(right);
+    assert!(!io.has_live_io());
+    assert_eq!(io.in_flight_bytes(), 64);
+    let a = subscribe(16, fetch);
+    let b = subscribe(16, fetch);
+    assert!(io.has_live_io());
+    drop(a);
+    assert!(io.has_live_io());
+    drop(b);
+    assert!(!io.has_live_io());
+    drop(passive);
+    let hint = subscribe(0, IoIntent::Prefetch);
+    assert!(io.has_live_io());
+    assert!(io.unregister(object));
+    assert!(!io.has_live_io());
+    drop(hint);
+    assert_eq!(io.in_flight_bytes(), 64);
+    io.complete(
+        reads[0].id,
+        Err(Arc::new(vortex_error::vortex_err!("cancelled"))),
+    );
+    assert_eq!(io.in_flight_reads(), 0);
+    assert_eq!(io.orphaned_reads.0.load(Ordering::Acquire), 0);
+}
+
+#[test]
 fn cancelling_a_scan_settles_nested_fetches_before_or_after_flush() {
     for flushed in [true, false] {
         let io = Arc::new(IoScheduler::default());

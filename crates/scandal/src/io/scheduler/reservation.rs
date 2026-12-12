@@ -112,15 +112,54 @@ pub(super) struct ReadCharge {
 pub(super) struct ReadReservation {
     slots: Arc<ReadSlots>,
     charge: ReadCharge,
+    // Count active logical keys, not subscribers. Only the transition to
+    // or from zero affects the scheduler's estimate of useful work.
+    live_members: usize,
 }
 
 impl ReadReservation {
+    pub(super) fn commit(&mut self, live_members: usize) {
+        debug_assert!(live_members > 0, "dispatch requires a live seed");
+        self.live_members = live_members;
+    }
+
+    pub(super) fn join(&mut self, scheduler: &IoScheduler) {
+        if self.live_members == 0 {
+            scheduler.orphaned_reads.0.fetch_sub(1, Ordering::Release);
+        }
+        self.live_members += 1;
+    }
+
+    pub(super) fn withdraw(&mut self, scheduler: &IoScheduler) -> bool {
+        if self.live_members == 1 {
+            self.abandon(scheduler);
+            true
+        } else {
+            self.live_members -= 1;
+            false
+        }
+    }
+
+    pub(super) fn is_live(&self) -> bool {
+        self.live_members != 0
+    }
+
+    pub(super) fn abandon(&mut self, scheduler: &IoScheduler) {
+        if self.live_members != 0 {
+            self.live_members = 0;
+            scheduler.orphaned_reads.0.fetch_add(1, Ordering::Release);
+        }
+    }
+
     pub(super) fn release(self, scheduler: &IoScheduler) -> Option<ObjectId> {
         scheduler
             .in_flight_bytes
             .0
             .fetch_sub(self.charge.bytes, Ordering::AcqRel);
         scheduler.in_flight_reads.0.fetch_sub(1, Ordering::AcqRel);
+        if self.live_members == 0 {
+            scheduler.orphaned_reads.0.fetch_sub(1, Ordering::Release);
+        }
         self.slots.release(scheduler)
     }
 }
@@ -166,6 +205,7 @@ impl IoScheduler {
             return Ok(ReadReservation {
                 slots: Arc::clone(&shard.slots),
                 charge,
+                live_members: 1,
             });
         }
         in_flight.fetch_sub(bytes, Ordering::AcqRel);

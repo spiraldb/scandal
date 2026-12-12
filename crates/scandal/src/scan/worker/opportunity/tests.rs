@@ -112,13 +112,13 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
         OrderMode::Unordered,
     );
     let worker = scan.worker();
+    let live = RowSet::from_range(5..7);
+    let lease = |reads, exact| Lease::new(0..20, live.clone(), Arc::new(plan(reads, exact)));
     let price = |read, exact, expr: &BoundExpression| {
         worker.opportunity(
-            &plan([read; 2], exact),
-            None,
-            &RowSet::from_range(5..7),
-            &ColMask::all(),
-            Some(expr),
+            &lease([read; 2], exact),
+            &live,
+            FilterInput::Root(expr, &ColMask::all()),
         )
     };
 
@@ -129,17 +129,21 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     assert_eq!(price(read, true, &filter).overlap, Some(read));
     assert!(price(read, true, &filter).complete_input);
 
+    let mut nested = lease([read; 2], true);
+    nested.lease_evidence.speculative = Some(Arc::new(scheduler.scope()));
+    let occupied = worker.opportunity(&nested, &live, FilterInput::Root(&filter, &ColMask::all()));
+    assert_eq!(occupied.cold_bytes, 1024);
+    assert!(occupied.overlap.is_none());
+
     // Either order exposes the smaller page. Capacity changes should
     // change its price without forcing projection or a second preview.
     let mut wide = read;
     wide.target.read = ByteRead::range(1536, 2048);
     for pair in [[wide, read], [read, wide]] {
         let mut offer = worker.opportunity(
-            &plan(pair, true),
-            None,
-            &RowSet::from_range(5..7),
-            &ColMask::all(),
-            Some(&filter),
+            &lease(pair, true),
+            &live,
+            FilterInput::Root(&filter, &ColMask::all()),
         );
         offer.price_race(&scheduler, Some(2));
         assert_eq!(offer.race(1), None);

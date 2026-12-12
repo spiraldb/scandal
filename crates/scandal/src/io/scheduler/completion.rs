@@ -22,7 +22,7 @@ mod tests;
 
 use self::delivery::Deliveries;
 use self::retention::Interest;
-use super::demand::{DeferredCacheDrops, Demand, DemandKey, EntryState, FetchWaiter};
+use super::demand::{DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter};
 use super::{IoScheduler, ObjectShard};
 
 /// A cached member charged by its own size must own its backing allocation.
@@ -67,11 +67,14 @@ impl IoScheduler {
         let Some(group) = in_flight.get_mut(&seq) else {
             return *retired;
         };
-        if group.members.iter().any(|key| {
-            entries
-                .get(key)
-                .is_some_and(|entry| entry.live_priority().is_some())
-        }) {
+        debug_assert_eq!(
+            group.reservation.is_live(),
+            group
+                .members
+                .iter()
+                .any(|key| entries.get(key).is_some_and(DemandEntry::is_live))
+        );
+        if group.reservation.is_live() {
             return false;
         }
         for key in group.members.drain(..) {
@@ -291,7 +294,7 @@ impl IoScheduler {
                     let mut dropped_held_bytes = 0usize;
                     for key in keys {
                         let (changed, freed_host, lost_consumers) =
-                            Self::withdraw(&mut demand, key, &mut deferred, |entry| {
+                            self.withdraw(&mut demand, key, &mut deferred, |entry| {
                                 entry.remove_scope(scope_id, &mut withdrawn)
                             });
                         orphaned |= lost_consumers;

@@ -23,7 +23,7 @@ use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 
-use super::{DataPage, Host, ID, PAGE_BYTES, Page, drive, run_trace, with_fallback};
+use super::{DataPage, Host, ID, PAGE_BYTES, Page, PositiveIndex, drive, run_trace, with_fallback};
 
 #[derive(Debug)]
 struct TwoIndexes {
@@ -238,6 +238,10 @@ struct Pair {
 }
 
 fn pair(cheap_first: bool) -> VortexResult<Pair> {
+    pair_with_field_index(cheap_first, false)
+}
+
+fn pair_with_field_index(cheap_first: bool, field_index: bool) -> VortexResult<Pair> {
     let io = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let target = |path, len| {
         let object = io.register(ObjectSpec::object_storage(path, Some(u64::from(len))));
@@ -276,13 +280,19 @@ fn pair(cheap_first: bool) -> VortexResult<Pair> {
     let page = target("s3://fixture/cheap-page", PAGE_BYTES);
     let decodes = Arc::new(AtomicUsize::new(0));
     let other_page = target("s3://fixture/expensive-page", PAGE_BYTES);
-    let keys = [other_page, page].map(|read| {
+    let mut keys = [other_page, page].map(|read| {
         Arc::new(Plan::Leaf(Arc::new(Page {
             data: DataPage(read),
             extra: None,
             decodes: Arc::clone(&decodes),
         })))
     });
+    if field_index {
+        keys[0] = Arc::new(Plan::Indexed {
+            data: Arc::clone(&keys[0]),
+            evidence: Arc::new(PositiveIndex(target("s3://fixture/field-index", 1))),
+        });
+    }
     let lowerings = Arc::new(AtomicUsize::new(0));
     let plan = Arc::new(Plan::Indexed {
         data: Arc::new(Plan::Struct {
@@ -336,7 +346,11 @@ fn dropping_a_handed_back_queue_releases_probe_and_page() -> VortexResult<()> {
 
 #[test]
 fn abandoned_probe_cannot_justify_a_second_remote_probe() -> VortexResult<()> {
-    let pair = pair(true)?;
+    check_abandoned_probe(pair(true)?)?;
+    check_abandoned_probe(pair_with_field_index(true, true)?)
+}
+
+fn check_abandoned_probe(pair: Pair) -> VortexResult<()> {
     let mut worker = pair.scan.worker();
     assert!(matches!(worker.poll()?, Step::Blocked(_)));
     let probe = dispatch(&pair.io, pair.evidence.positive_byte);
@@ -352,7 +366,10 @@ fn abandoned_probe_cannot_justify_a_second_remote_probe() -> VortexResult<()> {
                 pair.io.take_reads(2, &mut reads);
                 assert!(!reads.is_empty() || waiter.has_advanced());
                 for read in reads {
-                    assert_eq!(read.object, pair.pages[1].object);
+                    assert_eq!(
+                        read.object, pair.pages[1].object,
+                        "an abandoned root probe must not justify a field probe"
+                    );
                     respond(&pair.io, read, 2);
                 }
             }

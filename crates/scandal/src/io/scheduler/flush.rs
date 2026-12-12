@@ -170,6 +170,7 @@ impl IoScheduler {
 
                         let Demand {
                             in_flight_count,
+                            in_flight,
                             held_host_count,
                             entries,
                             wanted_ranges,
@@ -222,6 +223,8 @@ impl IoScheduler {
                                 entry.shared_scopes.push(scope_id);
                             }
 
+                            let was_passive = matches!(entry.state, EntryState::InFlight { .. })
+                                && !entry.is_live();
                             if !req.intent.delivers_completion() {
                                 entry.retain(hint);
                             }
@@ -251,11 +254,18 @@ impl IoScheduler {
                                         ));
                                     }
                                 }
-                                EntryState::InFlight { .. } => {
+                                EntryState::InFlight { read_id } => {
+                                    let seq = read_id.read_seq();
                                     if let Some(priority) = fetch_priority {
                                         entry
                                             .fetches
                                             .push(subscriber(priority, batch_opt.take_batch()));
+                                    }
+                                    if was_passive
+                                        && entry.is_live()
+                                        && let Some(group) = in_flight.get_mut(&seq)
+                                    {
+                                        group.reservation.join(self);
                                     }
                                 }
                                 EntryState::Wanted { seed_key } => {

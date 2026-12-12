@@ -183,6 +183,7 @@ pub struct IoScheduler {
     formable_len: PaddedUsize,
     forming_reads: PaddedUsize,
     in_flight_reads: PaddedUsize,
+    orphaned_reads: PaddedUsize,
     in_flight_bytes: PaddedUsize,
     gap_slab_bytes: PaddedUsize,
     held_host_bytes: PaddedUsize,
@@ -237,6 +238,7 @@ impl IoScheduler {
             formable_len: PaddedUsize(AtomicUsize::new(0)),
             forming_reads: PaddedUsize(AtomicUsize::new(0)),
             in_flight_reads: PaddedUsize(AtomicUsize::new(0)),
+            orphaned_reads: PaddedUsize(AtomicUsize::new(0)),
             in_flight_bytes: PaddedUsize(AtomicUsize::new(0)),
             gap_slab_bytes: PaddedUsize(AtomicUsize::new(0)),
             held_host_bytes: PaddedUsize(AtomicUsize::new(0)),
@@ -525,7 +527,8 @@ impl IoScheduler {
             if !demand.in_flight.is_empty() {
                 orphaned = true;
                 let mut retired = self.retired_reads.lock();
-                for (seq, group) in demand.in_flight.drain() {
+                for (seq, mut group) in demand.in_flight.drain() {
+                    group.reservation.abandon(self);
                     retired.insert(PhysicalReadId::pack(id, seq), group.reservation);
                 }
             }
@@ -691,6 +694,13 @@ impl IoScheduler {
     #[must_use]
     pub fn has_formable_io(&self) -> bool {
         self.formable_len.0.load(Ordering::Acquire) > 0
+    }
+
+    /// Pricing hint only. A cancelled transfer still holds its reservation
+    /// but its acknowledgement cannot hide the latency of useful work.
+    pub(crate) fn has_live_io(&self) -> bool {
+        self.has_formable_io()
+            || self.in_flight_reads() > self.orphaned_reads.0.load(Ordering::Acquire)
     }
 
     /// Whether a seed is queued or another drain could still requeue it.

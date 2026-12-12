@@ -181,7 +181,7 @@ impl EvidencePlan {
             offer.overlap = None;
         }
         offer.price_race(scheduler, peers);
-        offer.independent_work = scheduler.has_formable_io() || scheduler.in_flight_reads() > 0;
+        offer.independent_work = scheduler.has_live_io();
         let action = EvidenceAction::choose(cost, || offer);
         if let Some(observer) = observer {
             observer.emit(observe::EvidenceEvent::Repriced {
