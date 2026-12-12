@@ -100,6 +100,10 @@ impl OrcFile {
 }
 
 impl LazyNode for OrcFile {
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+
     fn dtype(&self) -> &DType {
         &self.dtype
     }

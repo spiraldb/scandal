@@ -83,6 +83,10 @@ struct ZonedPlan {
 }
 
 impl LazyNode for ZonedPlan {
+    fn has_exact_row_count(&self) -> bool {
+        self.plan.has_exact_row_count()
+    }
+
     fn row_count(&self) -> u64 {
         self.plan.row_count()
     }

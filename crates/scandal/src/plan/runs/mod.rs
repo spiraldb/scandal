@@ -13,6 +13,24 @@ use super::{Plan, PlanSequence, ScanQuery};
 pub type PlanRun = (Arc<Plan>, Range<u64>);
 
 impl Plan {
+    /// Keep partial child reads fallible until the consumer materializes them.
+    pub(crate) fn sequence_window(inner: &Arc<dyn PlanSequence>, rows: Range<u64>) -> Arc<Self> {
+        if rows.is_empty() {
+            return Arc::new(Self::Empty {
+                dtype: inner.dtype().clone(),
+            });
+        }
+        let start = inner.child_index_at_row(rows.start).unwrap_or(inner.len());
+        let end = inner
+            .child_index_at_row(rows.end - 1)
+            .map_or(inner.len(), |i| i + 1);
+        Arc::new(Self::Sequence(Arc::new(SequenceSlice {
+            inner: Arc::clone(inner),
+            children: start..end,
+            rows,
+        })))
+    }
+
     /// Splits the plan into at most `parts` runs over consecutive rows, cut at the boundaries of
     /// its top-level children and balanced by `weight`, the cost of a child's row range.
     ///
@@ -128,11 +146,19 @@ impl PlanSequence for SequenceSlice {
 
     fn child_row_range(&self, idx: usize) -> Range<u64> {
         let range = self.inner.child_row_range(self.children.start + idx);
-        range.start - self.rows.start..range.end - self.rows.start
+        range.start.saturating_sub(self.rows.start)..range.end.min(self.rows.end) - self.rows.start
     }
 
     fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
-        self.inner.materialize(self.children.start + idx, query)
+        let index = self.children.start + idx;
+        let range = self.inner.child_row_range(index);
+        let child = self.inner.materialize(index, query)?;
+        if self.rows.start <= range.start && self.rows.end >= range.end {
+            return Ok(child);
+        }
+        let start = self.rows.start.saturating_sub(range.start);
+        let end = self.rows.end.min(range.end) - range.start;
+        Ok(crate::split::WindowedPlan::slice(&child, start..end))
     }
 }
 

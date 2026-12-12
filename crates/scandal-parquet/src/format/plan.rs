@@ -7,7 +7,7 @@ use std::sync::Arc;
 use parquet::file::metadata::ParquetMetaDataBuilder;
 use rustc_hash::FxHashSet;
 use scandal::format::FilePlan;
-use scandal::format::ScanRequest;
+use scandal::format::{ScanNeeds, ScanRequest};
 use scandal::io::ObjectId;
 use scandal::plan::LazyNode;
 use scandal::plan::{ColMask, FieldMask, FieldPath, IoCx};
@@ -213,14 +213,24 @@ impl ParquetFile {
             let indexed = self
                 .page_indexed(object, request, &request.open_conjuncts, &surviving, io)
                 .await?;
-            let plan = builder
-                .with_conjuncts(request.open_conjuncts.to_vec())
-                .build_pruned_with_schema_map(
-                    Arc::clone(&indexed.metadata),
-                    indexed.schema_map.clone(),
-                    io,
-                )
-                .await?;
+            let builder = builder.with_conjuncts(request.open_conjuncts.to_vec());
+            let metadata = Arc::clone(&indexed.metadata);
+            let schema_map = indexed.schema_map.clone();
+            // The bloom pass above already checked every open conjunct. Ordinary scans can
+            // prune pages as workers claim groups. Keep eager pruning available for dynamic
+            // accounting and requests that depend on the layout of the surviving zones.
+            let plan = if surviving.len() > 1
+                && !has_open_dyn
+                && needs == &ScanNeeds::default()
+                && request.index_probes.is_none()
+                && !request.blueprint.is_aggregate()
+            {
+                builder.build_with_schema_map(metadata, schema_map)?
+            } else {
+                builder
+                    .build_pruned_with_schema_map(metadata, schema_map, io)
+                    .await?
+            };
             zones = all_kept.then(|| self.planned_zones(indexed)).flatten();
             plan
         };

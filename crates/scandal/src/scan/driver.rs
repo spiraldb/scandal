@@ -387,23 +387,11 @@ impl OutputControl {
 #[derive(Debug)]
 pub(crate) struct ReversedPlanSequence {
     inner: Arc<dyn PlanSequence>,
-    cum_ends: Box<[u64]>,
 }
 
 impl ReversedPlanSequence {
     pub(crate) fn new(inner: Arc<dyn PlanSequence>) -> Self {
-        let n = inner.len();
-        let mut cum_ends = Vec::with_capacity(n);
-        let mut acc = 0_u64;
-        for idx in 0..n {
-            let r = inner.child_row_range(n - 1 - idx);
-            acc = acc.saturating_add(r.end.saturating_sub(r.start));
-            cum_ends.push(acc);
-        }
-        Self {
-            inner,
-            cum_ends: cum_ends.into_boxed_slice(),
-        }
+        Self { inner }
     }
 }
 
@@ -421,23 +409,21 @@ impl PlanSequence for ReversedPlanSequence {
     }
 
     fn child_row_range(&self, idx: usize) -> Range<u64> {
-        let start = if idx == 0 {
-            0
-        } else {
-            self.cum_ends
-                .get(idx - 1)
-                .copied()
-                .unwrap_or(self.row_count())
-        };
-        let end = self.cum_ends.get(idx).copied().unwrap_or(self.row_count());
-        start..end
+        let rows = self.row_count();
+        let child_count = self.len();
+        if idx >= child_count {
+            return rows..rows;
+        }
+        // Contiguous children partition 0..rows, so reflect both boundaries.
+        let range = self.inner.child_row_range(child_count - 1 - idx);
+        rows - range.end..rows - range.start
     }
 
     fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
         let rev_idx = self
-            .inner
             .len()
-            .checked_sub(1 + idx)
+            .checked_sub(1)
+            .and_then(|last| last.checked_sub(idx))
             .ok_or_else(|| vortex_err!("ReversedPlanSequence index {idx} out of bounds"))?;
         self.inner.materialize(rev_idx, query)
     }

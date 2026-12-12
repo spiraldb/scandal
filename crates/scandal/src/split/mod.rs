@@ -8,3 +8,6 @@ pub(crate) use prune::PinnedNodeFuture;
 
 pub use splitter::{LazyExpansion, Split, SplitProgress, SplitState, Splitter, SplitterStats};
 pub use window::{ResolvedDeleteSource, WindowedFieldTable, WindowedLeaf, WindowedPlan};
+
+#[cfg(test)]
+mod tests;

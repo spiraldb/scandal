@@ -168,6 +168,10 @@ impl VortexFileNode {
 }
 
 impl LazyNode for VortexFileNode {
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+
     fn dtype(&self) -> &DType {
         self.footer.layout().dtype()
     }

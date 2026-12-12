@@ -80,6 +80,10 @@ impl IcebergTable {
 }
 
 impl LazyNode for IcebergTable {
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+
     fn row_count(&self) -> u64 {
         self.files.row_count()
     }

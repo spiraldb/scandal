@@ -51,6 +51,9 @@ use crate::metadata::ParquetMetadataLoader;
 use crate::metadata::ParquetSchemaMap;
 use crate::stats::{ParquetStatsExtractor, ParquetZoneSource, RowGroupZoneCache};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug)]
 struct EmptyStructLeaf {
     dtype: DType,
@@ -284,12 +287,17 @@ impl ParquetPlanBuilder {
         })
     }
 
-    /// The file row of row group `rg_idx`'s first row.
-    fn row_group_first_row(metadata: &ParquetMetaData, rg_idx: usize) -> u64 {
-        metadata.row_groups()[..rg_idx]
-            .iter()
-            .map(|rg| u64::try_from(rg.num_rows()).unwrap_or(0))
-            .sum()
+    /// File deletes address physical rows, including groups removed by pruning. Sequence
+    /// offsets instead count only surviving groups and cannot be used to slice deletes.
+    fn file_row_offsets(&self, metadata: &ParquetMetaData) -> Option<Vec<u64>> {
+        self.file_deletes.as_ref()?;
+        let mut offsets = Vec::with_capacity(metadata.num_row_groups());
+        let mut first_row = 0u64;
+        for group in metadata.row_groups() {
+            offsets.push(first_row);
+            first_row = first_row.saturating_add(u64::try_from(group.num_rows()).unwrap_or(0));
+        }
+        Some(offsets)
     }
 
     /// Restricts lowering to pre-pruned `surviving_row_groups`.
@@ -534,22 +542,18 @@ impl ParquetPlanBuilder {
         schema_map: ParquetSchemaMap,
     ) -> VortexResult<Arc<Plan>> {
         let bloom_store = self.take_bloom_store(&metadata);
-        let rg_indices: Vec<usize> = match self.surviving_row_groups {
-            Some(ref rgs) => rgs
-                .iter()
-                .copied()
-                .filter(|&rg_idx| {
-                    rg_idx < metadata.num_row_groups() && metadata.row_group(rg_idx).num_rows() > 0
-                })
-                .collect(),
-            None => (0..metadata.num_row_groups())
-                .filter(|&rg_idx| metadata.row_group(rg_idx).num_rows() > 0)
-                .collect(),
-        };
+        let mut rg_indices = self
+            .surviving_row_groups
+            .take()
+            .unwrap_or_else(|| (0..metadata.num_row_groups()).collect());
+        rg_indices.retain(|&idx| {
+            idx < metadata.num_row_groups() && metadata.row_group(idx).num_rows() > 0
+        });
         let relevant_leaves = self.compute_relevant_zone_leaves(&metadata, &schema_map);
-        let projected_leaves =
-            self.compute_projected_leaves(&metadata, &schema_map, relevant_leaves.as_deref());
         if rg_indices.len() > 1 {
+            let projected_leaves =
+                self.compute_projected_leaves(&metadata, &schema_map, relevant_leaves.as_deref());
+            let file_row_offsets = self.file_row_offsets(&metadata);
             let mut rg_row_offsets = Vec::with_capacity(rg_indices.len());
             let mut total_rows = 0u64;
             for &rg_idx in &rg_indices {
@@ -563,8 +567,9 @@ impl ParquetPlanBuilder {
                     metadata,
                     schema_map: Arc::new(schema_map),
                     bloom_store,
-                    rg_indices: rg_indices.into(),
-                    rg_row_offsets: rg_row_offsets.into(),
+                    rg_indices,
+                    file_row_offsets,
+                    rg_row_offsets,
                     total_rows,
                     relevant_leaves,
                     projected_leaves,
@@ -626,6 +631,7 @@ impl ParquetPlanBuilder {
         let mut rg_plans = Vec::with_capacity(num_surviving_rgs);
         let mut total_rows = 0u64;
 
+        let file_row_offsets = self.file_row_offsets(&metadata);
         for (rg_idx, live_opt, cache_opt) in live_per_rg {
             let rg_rows = u64::try_from(metadata.row_group(rg_idx).num_rows()).unwrap_or(0);
             if rg_rows == 0 {
@@ -660,7 +666,6 @@ impl ParquetPlanBuilder {
             if windows.is_empty() {
                 continue;
             }
-            let rg_first_row = Self::row_group_first_row(&metadata, rg_idx);
 
             for win in windows {
                 let win_len = win.end.saturating_sub(win.start);
@@ -668,7 +673,9 @@ impl ParquetPlanBuilder {
                     continue;
                 }
                 total_rows = total_rows.saturating_add(win_len);
-                let first_row = rg_first_row + win.start;
+                let first_row = file_row_offsets
+                    .as_ref()
+                    .map_or(0, |offsets| offsets[rg_idx] + win.start);
 
                 let need_zones =
                     !self.skip_runtime_zone_index || !self.dynamic_zone_cols.is_empty();
@@ -933,8 +940,9 @@ struct ParquetRowGroupSequence {
     metadata: Arc<ParquetMetaData>,
     schema_map: Arc<ParquetSchemaMap>,
     bloom_store: Arc<ParquetBloomStore>,
-    rg_indices: Arc<[usize]>,
-    rg_row_offsets: Arc<[u64]>,
+    rg_indices: Vec<usize>,
+    file_row_offsets: Option<Vec<u64>>,
+    rg_row_offsets: Vec<u64>,
     total_rows: u64,
     relevant_leaves: Option<Arc<[usize]>>,
     projected_leaves: Option<Arc<[usize]>>,
@@ -1091,7 +1099,6 @@ impl PlanSequence for ParquetRowGroupSequence {
             !self.builder.skip_runtime_zone_index || !self.builder.dynamic_zone_cols.is_empty();
         let mut win_plans = Vec::with_capacity(windows.len());
         let mut win_total_rows = 0u64;
-        let rg_first_row = ParquetPlanBuilder::row_group_first_row(&self.metadata, rg_idx);
 
         for win in windows {
             let win_len = win.end.saturating_sub(win.start);
@@ -1099,7 +1106,10 @@ impl PlanSequence for ParquetRowGroupSequence {
                 continue;
             }
             win_total_rows = win_total_rows.saturating_add(win_len);
-            let first_row = rg_first_row + win.start;
+            let first_row = self
+                .file_row_offsets
+                .as_ref()
+                .map_or(0, |offsets| offsets[rg_idx] + win.start);
 
             let zones = need_zones.then(|| {
                 Arc::new(

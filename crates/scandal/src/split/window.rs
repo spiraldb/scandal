@@ -4,6 +4,8 @@
 //! `DeleteSource`) so any `Split::plan` produced by `Splitter` executes directly in `Scan` with
 //! zero redundant rows and zero manual VTables (`AGENTS.md` #1).
 
+mod deferred;
+
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -338,34 +340,7 @@ impl WindowedPlan {
                     }),
                 }
             }
-            Plan::Sequence(seq) => {
-                let mut sliced_children = Vec::new();
-                let start_idx = seq.child_index_at_row(clamped.start).unwrap_or(seq.len());
-                for i in start_idx..seq.len() {
-                    let cr = seq.child_row_range(i);
-                    if cr.start >= clamped.end {
-                        break;
-                    }
-                    let c_rows = cr.end.saturating_sub(cr.start);
-                    let sub_lo = clamped.start.saturating_sub(cr.start);
-                    let sub_hi = (clamped.end - cr.start).min(c_rows);
-                    if sub_lo < sub_hi
-                        && let Ok(child) = seq.materialize(i, None)
-                    {
-                        sliced_children.push(Self::slice(&child, sub_lo..sub_hi));
-                    }
-                }
-                if sliced_children.len() == 1
-                    && let Some(only) = sliced_children.pop()
-                {
-                    return only;
-                }
-                Arc::new(Plan::Concat {
-                    row_count: win_len,
-                    dtype: seq.dtype().clone(),
-                    children: sliced_children,
-                })
-            }
+            Plan::Sequence(seq) => Plan::sequence_window(seq, clamped),
             Plan::Concat {
                 dtype, children, ..
             } => {
@@ -417,7 +392,14 @@ impl WindowedPlan {
                     validity: validity.as_ref().map(|v| Self::slice(v, clamped)),
                 })
             }
-            Plan::Lazy(_) | Plan::Nested(_) => Arc::clone(plan),
+            Plan::Lazy(node) => Arc::new(Plan::Lazy(Arc::new(deferred::Window {
+                inner: Arc::clone(node),
+                rows: clamped,
+            }))),
+            Plan::Nested(node) => Arc::new(Plan::Nested(Arc::new(deferred::Window {
+                inner: Arc::clone(node),
+                rows: clamped,
+            }))),
         }
     }
 

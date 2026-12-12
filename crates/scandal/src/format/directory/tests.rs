@@ -11,6 +11,7 @@ use crate::compile::Blueprint;
 use crate::format::{FileFormat, ScanRequest};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::plan::{IoCx, LazyNode, Plan};
+use crate::split::{SplitProgress, Splitter};
 
 /// A format whose files open, with no reads, as `rows` rows of `dtype` that expand to nothing.
 #[derive(Debug)]
@@ -27,6 +28,10 @@ struct StubFile {
 }
 
 impl LazyNode for StubFile {
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+
     fn row_count(&self) -> u64 {
         self.rows
     }
@@ -151,4 +156,39 @@ fn unopened_file_of_another_type_is_rejected() {
         "{err:?}"
     );
     assert_eq!(kept.0.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn splitting_distinguishes_empty_from_unopened_files() -> VortexResult<()> {
+    let dtype = int(Nullability::NonNullable);
+    let empty = Directory::new(dtype.clone()).into_plan();
+    assert!(
+        matches!(Splitter::new(empty, 2).step()?, SplitProgress::Done(splits) if splits.is_empty())
+    );
+
+    for estimate in [0, 17] {
+        for prefix in [None, Some(0), Some(10)] {
+            let mut directory = Directory::new(dtype.clone()).with_unopened_rows(estimate);
+            if let Some(rows) = prefix {
+                directory = directory.opened(Arc::new(StubFile {
+                    dtype: dtype.clone(),
+                    rows,
+                }));
+            }
+            let plan = directory
+                .unopened(
+                    ObjectSpec::nvme("unknown", None),
+                    Arc::new(StubFormat {
+                        dtype: dtype.clone(),
+                        rows: 1000,
+                        opened: AtomicUsize::new(0),
+                    }),
+                )
+                .into_plan();
+            assert!(
+                matches!(Splitter::new(plan, 2).step(), Err(error) if error.to_string().contains("exact physical row counts"))
+            );
+        }
+    }
+    Ok(())
 }

@@ -150,6 +150,10 @@ impl IcebergDataFile {
 }
 
 impl LazyNode for IcebergDataFile {
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+
     fn dtype(&self) -> &DType {
         &self.bounds.dtype
     }
