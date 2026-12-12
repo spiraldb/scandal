@@ -1,25 +1,52 @@
 //! Plan-time questions asked of a whole plan: engine rules ask the table's plan, which answers
 //! from its nodes' metadata, combining a concatenation's children in plan order.
 
+use std::sync::Arc;
+
 use vortex_array::scalar::Scalar;
 
-use super::{AggRequest, FieldId, Plan};
+use super::{AggRequest, EvidenceSource, FieldId, LazyNode, Plan, ValueBound, ZoneMask};
 use crate::format::{ZoneAnswers, ZoneGrain};
 
+/// A borrowed view of the capabilities at this node. Constructing the view
+/// never visits children, projects statistics, or starts an acquisition.
+/// The source owns the snapshot and mapping. A view cannot outlive either.
+#[derive(Clone, Copy)]
+pub enum EvidenceView<'a> {
+    Footer(&'a dyn LazyNode),
+    Indexed {
+        data: &'a Plan,
+        source: &'a dyn EvidenceSource,
+    },
+    Partitions(&'a [Arc<Plan>]),
+    /// A selection preserves bounds, but changes the inputs of exact aggregates.
+    Restricted(&'a Plan),
+    Empty,
+    Unavailable,
+}
+
 impl Plan {
+    #[must_use]
+    pub fn evidence(&self) -> EvidenceView<'_> {
+        match self {
+            Self::Lazy(node) => EvidenceView::Footer(node.as_ref()),
+            Self::Indexed { data, evidence } => EvidenceView::Indexed {
+                data,
+                source: evidence.as_ref(),
+            },
+            Self::Concat { children, .. } => EvidenceView::Partitions(children),
+            Self::Deleted { data, .. } => EvidenceView::Restricted(data),
+            Self::Empty { .. } => EvidenceView::Empty,
+            _ => EvidenceView::Unavailable,
+        }
+    }
+
     /// Answers an aggregate over the plan's live rows as a partial state from its nodes'
     /// metadata, combining a concatenation's children, or `None` when any part cannot answer
     /// exactly. See [`super::LazyNode::summarize`].
     #[must_use]
     pub fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
-        match self {
-            Self::Lazy(node) => node.summarize(request),
-            Self::Empty { .. } if request.is_row_count() => Some(Scalar::from(0_u64)),
-            Self::Concat { children, .. } => {
-                combine(request, children.iter().map(|c| c.summarize(request)))
-            }
-            _ => None,
-        }
+        self.evidence().summary(request)
     }
 
     /// Answers `requests` zone by zone at `grain` over the plan's rows, concatenating a
@@ -31,9 +58,9 @@ impl Plan {
         requests: &[AggRequest],
         grain: ZoneGrain,
     ) -> Option<ZoneAnswers> {
-        match self {
-            Self::Lazy(node) => node.zone_aggregates(requests, grain),
-            Self::Concat { children, .. } => {
+        match self.evidence() {
+            EvidenceView::Footer(node) => node.zone_aggregates(requests, grain),
+            EvidenceView::Partitions(children) => {
                 let parts = children
                     .iter()
                     .filter(|child| {
@@ -51,12 +78,47 @@ impl Plan {
     /// [`super::LazyNode::has_membership_index`].
     #[must_use]
     pub fn has_membership_index(&self, column: FieldId) -> bool {
-        match self {
-            Self::Lazy(node) => node.has_membership_index(column),
-            Self::Concat { children, .. } => children
+        match self.evidence() {
+            EvidenceView::Footer(node) => node.has_membership_index(column),
+            EvidenceView::Partitions(children) => children
                 .iter()
                 .any(|child| child.has_membership_index(column)),
             _ => false,
+        }
+    }
+}
+
+impl EvidenceView<'_> {
+    /// Ask only for resident state. A missing partial preserves the fallback
+    /// for the entire request, including gaps in physical zone coverage.
+    #[must_use]
+    pub fn summary(self, request: &AggRequest) -> Option<Scalar> {
+        match self {
+            Self::Footer(node) => node.summarize(request),
+            Self::Restricted(data) if request.func.is::<ValueBound>() => data.summarize(request),
+            Self::Indexed { data, source } => {
+                if !request.func.is::<ValueBound>() && !data.preserves_physical_rows() {
+                    return None;
+                }
+                let rows = data.row_domain().exact_count()?;
+                if request.is_row_count() {
+                    return Some(Scalar::from(rows));
+                }
+                let facts = source.resident_zone_facts(request.input.as_ref()).ok()??;
+                let bounds = source.zone_bounds();
+                if !facts.covers(&bounds, rows) {
+                    return None;
+                }
+                let all = ZoneMask {
+                    live: vec![true; bounds.len()],
+                };
+                combine(request, facts.partials(request, &all).into_iter())
+            }
+            Self::Empty if request.is_row_count() => Some(Scalar::from(0_u64)),
+            Self::Partitions(children) => {
+                combine(request, children.iter().map(|c| c.summarize(request)))
+            }
+            _ => None,
         }
     }
 }

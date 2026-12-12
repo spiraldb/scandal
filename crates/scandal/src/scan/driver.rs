@@ -23,8 +23,8 @@ use crate::io::{IoAdmission, IoIntent, IoLimits, IoRequest, IoScheduler};
 use crate::kernel::{LateMatCostGate, LateMaterializationMode};
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
 use crate::plan::{
-    AggRequest, BoundExpression, Chunking, Emit, NumericalAggregateOpts, Plan, PlanSequence,
-    RowSpan, ScanQuery,
+    AggRequest, BoundExpression, Chunking, Emit, EvidenceView, NumericalAggregateOpts, Plan,
+    PlanSequence, RowSpan, ScanQuery, ValueBound, ValueBoundOptions,
 };
 use crate::split::Splitter;
 use crate::sync::{OrderBuffer, RowLimit, Waiter};
@@ -96,6 +96,15 @@ impl PriorityOrder {
         AggRequest::expr(self.expr.clone(), func)
     }
 
+    pub(crate) fn bound_request(&self) -> AggRequest {
+        AggRequest::expr(
+            self.expr.clone(),
+            ValueBound.bind(ValueBoundOptions {
+                upper: self.descending,
+            }),
+        )
+    }
+
     /// Compares two optional extreme-value scalars so best candidates sort first; missing/null
     /// stats sort last.
     #[must_use]
@@ -127,16 +136,25 @@ impl PriorityOrder {
         if children.len() <= 1 {
             return None;
         }
-        let req = self.agg_request();
+        let req = self.bound_request();
+        let exact = self.agg_request();
         let mut any_stat = false;
         let mut scored: Vec<(Option<Scalar>, Range<u64>, Arc<Plan>)> =
             Vec::with_capacity(children.len());
         let mut off = base_offset;
         for child in children {
             let end = off.saturating_add(child.row_count());
-            let stat = match child.as_ref() {
-                Plan::Lazy(lazy) => lazy.summarize(&req),
-                _ => None,
+            let mut view = child.evidence();
+            let mut restricted = false;
+            while let EvidenceView::Restricted(data) = view {
+                restricted = true;
+                view = data.evidence();
+            }
+            let stat = match view {
+                // Do not recursively traverse a table to score one branch.
+                EvidenceView::Partitions(_) => None,
+                _ if restricted => view.summary(&req),
+                _ => view.summary(&req).or_else(|| view.summary(&exact)),
             };
             if stat.as_ref().is_some_and(|s| !s.is_null()) {
                 any_stat = true;
@@ -158,16 +176,16 @@ impl PriorityOrder {
     }
 }
 
-/// Controls for comparing optional I/O-backed secondary indexes.
+/// Controls for optional zone maps and I/O-backed secondary indexes.
 /// Resident proofs and all residual predicates remain active in every mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EvidencePolicy {
     /// Use available work, latency and memory grants to choose or overlap reads.
     #[default]
     Adaptive,
-    /// Probe every applicable index and wait for its result.
+    /// Wait for applicable zone maps and indexes before reading data.
     AlwaysWait,
-    /// Bypass optional index reads.
+    /// Bypass optional zone and index reads.
     AlwaysRead,
 }
 

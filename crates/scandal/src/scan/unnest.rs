@@ -82,7 +82,33 @@ pub(crate) struct UnnestOffsetsPlan {
     partial_span_offset: Option<u64>,
 }
 
+/// First unconsumed physical parent and, for a split list, its element boundary.
+/// Keep this independent of the speculative cursor advanced by take_next_page.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UnnestResume {
+    parent: u64,
+    partial_span_offset: Option<u64>,
+}
+
+impl UnnestResume {
+    pub(crate) fn remaining(self, rows: &RowSet, reverse: bool) -> RowSet {
+        let range = if reverse {
+            0..self.parent + 1
+        } else {
+            self.parent..u64::MAX
+        };
+        rows.intersect(&RowSet::from_range(range))
+    }
+}
+
 impl UnnestOffsetsPlan {
+    pub(crate) fn resume_point(&self, reverse: bool) -> UnnestResume {
+        UnnestResume {
+            parent: self.parent_ordinals[self.next_index(reverse)],
+            partial_span_offset: self.partial_span_offset,
+        }
+    }
+
     /// Returns `true` when all parent entries (and any split span slices) have been paged out.
     #[inline]
     pub(crate) fn is_exhausted(&self) -> bool {
@@ -518,6 +544,16 @@ pub(crate) fn resolve_unnest_offsets(
         normalize_non_monotonic_ranges(raw_runs)
     };
 
+    // Dynamic revalidation can discard the split parent. Its element boundary
+    // and any pages still buffered for it must never transfer to its successor.
+    let partial_span_offset = state.unnest_resume.and_then(|resume| {
+        if parent_rows.contains(resume.parent) {
+            resume.partial_span_offset
+        } else {
+            state.pending_unnest_subpages.clear();
+            None
+        }
+    });
     Ok(UnnestOffsetsPlan {
         parent_rows,
         parent_ordinals: Arc::from(parent_ords),
@@ -526,7 +562,7 @@ pub(crate) fn resolve_unnest_offsets(
         is_monotonic_disjoint,
         has_any_synth_null,
         consumed_entries: 0,
-        partial_span_offset: None,
+        partial_span_offset,
     })
 }
 

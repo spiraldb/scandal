@@ -5,6 +5,7 @@ mod plan;
 mod summary;
 #[cfg(test)]
 mod tests;
+mod window;
 mod zone_maps;
 mod zone_stats;
 mod zone_table;

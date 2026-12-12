@@ -19,6 +19,24 @@ pub(crate) struct RunState<K> {
     pub(crate) preloaded_deleted: RowSet,
 }
 
+impl<K: MergeKey> RunState<K> {
+    /// Outer None vetoes passthrough. An exhausted run contributes an empty tree slot.
+    fn passthrough_head(&self) -> Option<Option<K>> {
+        match self.zones.get(self.zone_cursor) {
+            None => Some(None),
+            Some((
+                _,
+                Some(ZoneKeySpan::Bounded {
+                    min,
+                    has_nulls: false,
+                    ..
+                }),
+            )) => Some(Some(min.clone())),
+            _ => None,
+        }
+    }
+}
+
 /// Zone-level passthrough check and transitive overlapping-cluster builder across `RunState<K>`s.
 pub(crate) struct ZoneClusterPlanner;
 
@@ -27,43 +45,29 @@ impl ZoneClusterPlanner {
     /// live runs (`has_nulls == false`) via [`LoserTree::check_passthrough_zone`].
     pub(crate) fn try_pop_passthrough<K: MergeKey>(
         runs: &mut [RunState<K>],
-        policy: MergePolicy,
+        cached: &mut Option<LoserTree<K>>,
         order: SortOrder,
     ) -> Option<(usize, Arc<Plan>, Range<u64>)> {
-        let all_live_bounded_non_null = runs.iter().all(|r| {
-            if r.zone_cursor >= r.zones.len() {
-                true
-            } else {
-                matches!(
-                    r.zones[r.zone_cursor].1,
-                    Some(ZoneKeySpan::Bounded {
-                        has_nulls: false,
-                        ..
-                    })
-                )
+        // Take ownership so any failed proof invalidates the tournament before
+        // overlap planning can advance multiple cursors. Only a strict winner
+        // passes, so zone heads never need row-level duplicate resolution.
+        let cmp = |a: &K, b: &K| a.cmp_order(b, order);
+        let mut tree = match cached.take() {
+            Some(tree) => tree,
+            None => {
+                let heads = runs
+                    .iter()
+                    .map(RunState::passthrough_head)
+                    .collect::<Option<_>>()?;
+                LoserTree::new(heads, MergePolicy::KeepAll, cmp)
             }
-        });
-        if !all_live_bounded_non_null {
-            return None;
-        }
-
-        let mut front_mins: Vec<Option<K>> = Vec::with_capacity(runs.len());
-        for r in runs.iter() {
-            if r.zone_cursor < r.zones.len()
-                && let Some(ZoneKeySpan::Bounded { min, .. }) = &r.zones[r.zone_cursor].1
-            {
-                front_mins.push(Some(min.clone()));
-            } else {
-                front_mins.push(None);
-            }
-        }
-        let tree = LoserTree::new(front_mins, policy, |a, b| a.cmp_order(b, order));
+        };
         let (win_s, _) = tree.peek_winner()?;
         let Some(ZoneKeySpan::Bounded { max, .. }) = &runs[win_s].zones[runs[win_s].zone_cursor].1
         else {
             return None;
         };
-        if tree.check_passthrough_zone(max, |a, b| a.cmp_order(b, order)) != Some(win_s) {
+        if tree.check_passthrough_zone(max, cmp) != Some(win_s) {
             return None;
         }
         let z_idx = runs[win_s].zone_cursor;
@@ -77,6 +81,12 @@ impl ZoneClusterPlanner {
             return None;
         }
         runs[win_s].zone_cursor += 1;
+        // Replay only the winning path, O(log K) per consecutive disjoint zone.
+        // A newly exposed unknown or nullable head forces a fresh proof next time.
+        if let Some(mut next) = runs[win_s].passthrough_head() {
+            let _ = tree.next_step(|_| next.take(), cmp);
+            *cached = Some(tree);
+        }
         Some((win_s, Arc::clone(&runs[win_s].plan), z_range))
     }
 
@@ -261,3 +271,6 @@ impl ZoneClusterPlanner {
         out
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -10,13 +10,14 @@ use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ChunkedArray, ConstantArray, PrimitiveArray};
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{Buffer, BufferAllocatorRef};
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::compile::ZoneStats;
-use crate::plan::{AggRequest, FieldId, IsSortedDescending, UpperBound, ValueBound};
+use crate::plan::{AggRequest, AggregateFnRef, DynamicExprUpdates, FieldId, IsSortedDescending};
 
 /// Which zones a [`LazyNode::zone_aggregates`](crate::plan::LazyNode::zone_aggregates) answer
 /// covers.
@@ -38,7 +39,7 @@ pub struct ZoneAnswers {
     /// One array per request, in request order, each `rows.len()` long and typed as the request's
     /// [`AggRequest::return_dtype`] made nullable (an all-null bool column for a request with no
     /// result over its input). A zone is null where metadata cannot prove its result.
-    /// Exact for every aggregate except bounds such as [`ValueBound`], which need only hold.
+    /// Exact for every aggregate except bounds such as [`crate::plan::ValueBound`], which need only hold.
     pub columns: Vec<ArrayRef>,
     /// The zones are finer than the format's default scan unit (Parquet pages rather than row
     /// groups), so an ordered scan relying on them must ask for
@@ -149,7 +150,7 @@ pub struct ZoneAnswerCache {
 }
 
 /// The grain and per-request keys of one [`ZoneAnswerCache`] entry.
-type QuestionSet = (ZoneGrain, Vec<String>);
+type QuestionSet = (ZoneGrain, Vec<(Option<BoundExpression>, AggregateFnRef)>);
 
 impl ZoneAnswerCache {
     /// The cached answers to `requests` at `grain`, computing them with `answer` on first ask.
@@ -160,21 +161,27 @@ impl ZoneAnswerCache {
         grain: ZoneGrain,
         answer: impl FnOnce() -> Option<ZoneAnswers>,
     ) -> Option<ZoneAnswers> {
-        let key = (grain, requests.iter().map(question_key).collect());
+        // Display strings conflate e.g. a literal field named "a.b" and
+        // a child b of a. Dynamic snapshots belong to the query planner.
+        if requests
+            .iter()
+            .any(|r| r.input.as_ref().and_then(DynamicExprUpdates::new).is_some())
+        {
+            return None;
+        }
+        let key: QuestionSet = (
+            grain,
+            requests
+                .iter()
+                .map(|req| (req.input.clone(), req.func.clone()))
+                .collect(),
+        );
         if let Some(hit) = self.answers.lock().get(&key) {
             return hit.clone();
         }
         // Computed outside the lock: racing askers may both answer, and the first one is kept.
         let answers = answer();
         self.answers.lock().entry(key).or_insert(answers).clone()
-    }
-}
-
-/// A request's identity within one file: its input expression and aggregate with options.
-fn question_key(request: &AggRequest) -> String {
-    match &request.input {
-        Some(input) => format!("{input}|{}", request.func),
-        None => format!("*|{}", request.func),
     }
 }
 
@@ -257,16 +264,6 @@ impl FileZone {
         }
         if let Some(opts) = request.func.as_opt::<IsSortedDescending>() {
             return sorted(true, opts.strict);
-        }
-        if let Some(opts) = request.func.as_opt::<ValueBound>() {
-            // Bounds need not be exact: the stats are already sanitized (`NaN` dropped, float
-            // zeros widened), so whatever bound survives is valid.
-            return if opts.upper {
-                // Not the raw `max`: an unincremented truncated string max is no upper bound.
-                self.stats.upper_bound().map(UpperBound::into_scalar)
-            } else {
-                self.stats.min.clone()
-            };
         }
         request.try_satisfy_from_zone_stats(Some(&self.stats), self.rows, Some(dtype))
     }

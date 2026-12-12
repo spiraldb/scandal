@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::scan::compute::should_use_full_span;
+use crate::scan::planner::fields::FieldDemand;
 
 impl Worker {
     pub(super) fn lookup_dict_filter_cache(
@@ -89,6 +90,7 @@ impl Worker {
 
         // Pass 1: evaluate all in-memory zone maps synchronously (0 I/O, 0 task allocs).
         for &c_idx in &order {
+            FieldDemand::promote_partial(&mut state.satisfaction, c_idx, &active_rows);
             if state
                 .satisfaction
                 .get(c_idx)
@@ -125,6 +127,11 @@ impl Worker {
         }
 
         // Allocate tasks only after all inline checks have had a chance to prune the lease.
+        io_candidates.retain(|candidate| {
+            let idx = candidate.c_idx;
+            FieldDemand::promote_partial(&mut state.satisfaction, idx, &active_rows);
+            !self.planner.residuals(&state.satisfaction).covers(idx)
+        });
         if !io_candidates.is_empty() {
             let mut est_bytes = 0usize;
             let mut tasks = Vec::with_capacity(io_candidates.len());
@@ -173,6 +180,7 @@ impl Worker {
 
         while step < order.len() {
             let c_idx = order[step];
+            FieldDemand::promote_partial(&mut state.satisfaction, c_idx, &active_rows);
             if state
                 .satisfaction
                 .get(c_idx)
@@ -246,6 +254,12 @@ impl Worker {
                                 |s| s.unsatisfied_rows(&active_rows),
                             );
                             let is_partial = eval_rows.len() < active_rows.len();
+                            let generation = self
+                                .planner
+                                .updates
+                                .get(c_idx)
+                                .and_then(Option::as_ref)
+                                .map(|updates| updates.version());
                             if let Some(task) = self.spawn_nested_filter_task(
                                 Arc::clone(nested_node),
                                 eval_rows.clone(),
@@ -253,6 +267,7 @@ impl Worker {
                             ) {
                                 let est_bytes = bufs.total_bytes();
                                 let pending = PendingNode::NestedFilter {
+                                    generation,
                                     state,
                                     order,
                                     step,
@@ -278,6 +293,12 @@ impl Worker {
                         .get(c_idx)
                         .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(&active_rows));
                     let is_partial = eval_rows.len() < active_rows.len();
+                    let generation = self
+                        .planner
+                        .updates
+                        .get(c_idx)
+                        .and_then(Option::as_ref)
+                        .map(|updates| updates.version());
                     if let Some(task) = self.spawn_nested_filter_task(
                         Arc::clone(nested_node),
                         eval_rows.clone(),
@@ -285,6 +306,7 @@ impl Worker {
                     ) {
                         let est_bytes = bufs.total_bytes();
                         let pending = PendingNode::NestedFilter {
+                            generation,
                             state,
                             order,
                             step,
@@ -1117,6 +1139,7 @@ impl Worker {
         }
         let mut observed_ppms: SmallVec<[Option<u64>; 8]> = SmallVec::new();
         for &c_idx in order.get(step..).unwrap_or(&[]) {
+            FieldDemand::promote_partial(&mut state.satisfaction, c_idx, active_rows);
             if state
                 .satisfaction
                 .get(c_idx)
@@ -1133,16 +1156,14 @@ impl Worker {
             .masks
             .decode_cols(self.planner.request.blueprint.is_aggregate());
         let row_sel_ppm = self.late_mat_gate.combined_selectivity_ppm(&observed_ppms);
-        let remaining_conjuncts = order.get((step + 1)..).map_or(0, |s| s.len() as u64);
+        let remaining_conjuncts = observed_ppms.len().saturating_sub(1) as u64;
         let decode_col_count = decode_cols
             .indices()
             .map(<[_]>::len)
             .or_else(|| decode_cols.field_masks().map(<[_]>::len))
             .unwrap_or(1) as u64;
         let remaining_cols = remaining_conjuncts.saturating_add(decode_col_count).max(1);
-        let remaining_bytes = state
-            .lease
-            .live_rows
+        let remaining_bytes = active_rows
             .len()
             .saturating_mul(8)
             .saturating_mul(remaining_cols);
@@ -1161,7 +1182,7 @@ impl Worker {
 
         // Skip fusion when all projected/aggregated outputs can fold without payload leaf reads
         // (e.g. `COUNT(*)` with empty `decode_cols`).
-        if decode_cols.is_empty() && dict_codes.is_none() && step + 1 >= order.len() {
+        if decode_cols.is_empty() && dict_codes.is_none() && remaining_conjuncts == 0 {
             return Ok(false);
         }
 

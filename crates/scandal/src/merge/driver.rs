@@ -17,7 +17,7 @@ use vortex_array::arrays::{BoolArray, ChunkedArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
-use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 
 use crate::io::{
     IoLimits, IoScheduler, IoScope, IoSession, Priority, ReadBatch, ReadBatchBuilder,
@@ -94,6 +94,8 @@ pub struct Merge<K = i64> {
     overlapping_runs: Vec<Vec<i64>>,
 
     runs: Vec<RunState<K>>,
+    open_error: Option<VortexError>,
+    zone_heads: Option<LoserTree<K>>,
     key_col: FieldId,
     composite_spec: Option<CompositeKeySpec>,
     proj_cols: ColMask,
@@ -126,8 +128,10 @@ impl Merge<i64> {
         Self {
             sources,
             legacy_zones: Vec::new(),
+            zone_heads: None,
             overlapping_runs: Vec::new(),
             runs: Vec::new(),
+            open_error: None,
             key_col: FieldId(0),
             composite_spec: None,
             proj_cols: ColMask::all(),
@@ -297,6 +301,9 @@ impl Merge<RowKey> {
 
 impl<K: MergeKey> Merge<K> {
     /// Opens a sans-IO $K$-way `Merge` over sorted `(Plan, optional_zone_spans)` runs (`0..K`, oldest -> newest).
+    ///
+    /// Preload run deletes before opening. Unresolved deletes or failed sequence
+    /// materialization surface on the first [`Self::step_io`] before any output.
     #[must_use]
     pub fn open_runs(
         runs: Vec<(Arc<Plan>, Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>)>,
@@ -309,25 +316,31 @@ impl<K: MergeKey> Merge<K> {
         let io_scope = scheduler.scope();
         let io_session = scheduler.session(&io_scope);
         let sources: Vec<Arc<Plan>> = runs.iter().map(|(p, _)| Arc::clone(p)).collect();
-        let run_states: Vec<RunState<K>> = runs
+        let run_states = runs
             .into_iter()
             .map(|(plan, opt_spans)| {
                 let zones = MergePlanIo::build_run_zones(&plan, opt_spans);
-                let preloaded_deleted = MergePlanIo::extract_preloaded_deletes(&plan);
-                RunState {
+                let preloaded_deleted = MergePlanIo::extract_preloaded_deletes(&plan)?;
+                Ok(RunState {
                     plan,
                     zones,
                     zone_cursor: 0,
                     preloaded_deleted,
-                }
+                })
             })
-            .collect();
-        let has_live = run_states.iter().any(|r| !r.zones.is_empty());
+            .collect::<VortexResult<Vec<_>>>();
+        let (run_states, open_error) = match run_states {
+            Ok(runs) => (runs, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        let has_live = open_error.is_some() || run_states.iter().any(|r| !r.zones.is_empty());
         Self {
             sources,
             legacy_zones: Vec::new(),
+            zone_heads: None,
             overlapping_runs: Vec::new(),
             runs: run_states,
+            open_error,
             key_col,
             composite_spec: None,
             proj_cols,
@@ -356,7 +369,7 @@ impl<K: MergeKey> Merge<K> {
         mut self,
         fetches: Vec<(usize, ReadTarget, RunZoneSpanDecoder<K>)>,
     ) -> Self {
-        if self.state == MergeState::Done || fetches.is_empty() {
+        if self.open_error.is_some() || self.state == MergeState::Done || fetches.is_empty() {
             return self;
         }
         let mut builder = ReadBatchBuilder::with_capacity(fetches.len());
@@ -412,6 +425,10 @@ impl<K: MergeKey> Merge<K> {
 
     /// Advances the sans-IO $K$-way `Merge` state machine by one step (`0` syscalls, `0` blocking).
     pub fn step_io(&mut self) -> VortexResult<MergeProgress> {
+        if let Some(error) = self.open_error.take() {
+            self.state = MergeState::Done;
+            return Err(error);
+        }
         loop {
             match self.state {
                 MergeState::Done => return Ok(MergeProgress::Done),
@@ -463,6 +480,7 @@ impl<K: MergeKey> Merge<K> {
                     if let Some(spans) = (decode)(handle, self.order)?
                         && let Some(run) = self.runs.get_mut(run_idx)
                     {
+                        self.zone_heads = None;
                         run.zones = MergePlanIo::build_run_zones(&run.plan, Some(spans));
                     }
                 }
@@ -478,15 +496,20 @@ impl<K: MergeKey> Merge<K> {
     }
 
     fn plan_next_window(&mut self) -> VortexResult<Option<MergeProgress>> {
-        let any_live = self.runs.iter().any(|r| r.zone_cursor < r.zones.len());
-        if !any_live {
+        let exhausted = match &self.zone_heads {
+            Some(tree) => tree.is_exhausted(),
+            None => self.runs.iter().all(|r| r.zone_cursor >= r.zones.len()),
+        };
+        if exhausted {
             self.state = MergeState::Done;
             return Ok(Some(MergeProgress::Done));
         }
 
-        if let Some((win_s, plan, z_range)) =
-            ZoneClusterPlanner::try_pop_passthrough(&mut self.runs, self.policy, self.order)
-        {
+        if let Some((win_s, plan, z_range)) = ZoneClusterPlanner::try_pop_passthrough(
+            &mut self.runs,
+            &mut self.zone_heads,
+            self.order,
+        ) {
             let z_rows = z_range.end.saturating_sub(z_range.start);
             self.stats.passthrough_zones += 1;
             self.stats.passthrough_rows += z_rows;

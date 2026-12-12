@@ -238,6 +238,7 @@ enum PendingNode {
         continuation: LeaseNestedContinuation,
     },
     NestedFilter {
+        generation: Option<u64>,
         state: LeaseState,
         order: Vec<usize>,
         step: usize,
@@ -620,8 +621,9 @@ impl Worker {
                         self.ewma.record(c_idx, 0, state.lease.live_rows.len(), 0);
                         self.ewma
                             .record_dynamic_selectivity(c_idx, cached.dyn_gen, 0);
-                        state.span_guard.take();
-                        self.output.mark_pruned(state.lease.row_range.clone());
+                        if state.span_guard.take().is_none() {
+                            self.output.mark_pruned(state.lease.row_range.clone());
+                        }
                         return false;
                     }
                 }
@@ -1466,6 +1468,12 @@ impl Worker {
                     self.finish_terminal_empty_unnest(state)?;
                     return Ok(None);
                 }
+                // Only a completed page commits its cursor. If a later parent proof
+                // expires, retry from here, even if another page is already queued.
+                if self.planner.has_any_dynamic_conjunct() {
+                    state.unnest_resume =
+                        Some(next_offsets.resume_point(self.output.is_reverse_rows()));
+                }
                 match output {
                     DecodedOutput::Empty => {
                         if !state.pending_unnest_subpages.is_empty()
@@ -2117,9 +2125,7 @@ impl Worker {
         &mut self,
         work: ComputeWork,
     ) -> VortexResult<Option<ComputeWork>> {
-        if !work.inner.state.pending_unnest_subpages.is_empty()
-            || !self.has_stale_dynamic_satisfaction(&work.inner.state.satisfaction)
-        {
+        if !self.has_stale_dynamic_satisfaction(&work.inner.state.satisfaction) {
             return Ok(Some(work));
         }
         let crate::scan::compute::ComputeWorkInner {
@@ -2130,6 +2136,7 @@ impl Worker {
         } = *work.inner;
         match kind {
             ComputeKind::FilterStep { active_rows, .. }
+            | ComputeKind::ResolveFilterLists { active_rows, .. }
             | ComputeKind::DictValues { active_rows, .. }
             | ComputeKind::DictCodes { active_rows, .. } => {
                 state.lease.live_rows = active_rows;
@@ -2146,6 +2153,10 @@ impl Worker {
         mut state: LeaseState,
         bufs: &ReadBuffers,
     ) -> VortexResult<()> {
+        if let Some(resume) = state.unnest_resume {
+            state.lease.live_rows =
+                resume.remaining(&state.lease.live_rows, self.output.is_reverse_rows());
+        }
         let global_range = state.lease.row_range.clone();
         if !self.prune_live_rows_with_retained_evidence(
             &global_range,
@@ -2268,9 +2279,7 @@ impl Worker {
             }
             LeasePhase::UnnestOffsets { target } => {
                 let mut state = state;
-                if state.pending_unnest_subpages.is_empty()
-                    && self.revalidate_satisfaction(&mut state.satisfaction)
-                {
+                if self.revalidate_satisfaction(&mut state.satisfaction) {
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
                 self.finish_unnest_offsets_io(state, target, bufs)
@@ -2282,9 +2291,7 @@ impl Worker {
                 elem_rows,
             } => {
                 let mut state = state;
-                if state.pending_unnest_subpages.is_empty()
-                    && self.revalidate_satisfaction(&mut state.satisfaction)
-                {
+                if self.revalidate_satisfaction(&mut state.satisfaction) {
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
                 self.finish_unnest_elem_filter_io(
@@ -2299,9 +2306,7 @@ impl Worker {
             }
             LeasePhase::UnnestProject { target, final_plan } => {
                 let mut state = state;
-                if state.pending_unnest_subpages.is_empty()
-                    && self.revalidate_satisfaction(&mut state.satisfaction)
-                {
+                if self.revalidate_satisfaction(&mut state.satisfaction) {
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
                 self.finish_unnest_project_io(state, target, final_plan, &bufs, false, false)

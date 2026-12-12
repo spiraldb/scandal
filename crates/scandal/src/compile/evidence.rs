@@ -1,5 +1,9 @@
 //! Vectorized `EvidenceSource` proof compiler and evaluator built on `vortex_expr::stats`.
 
+mod facts;
+
+pub use facts::ZoneFacts;
+
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll, Waker};
 

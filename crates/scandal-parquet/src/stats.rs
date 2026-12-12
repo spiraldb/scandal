@@ -34,12 +34,12 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
+use scandal::compile::evidence::ZoneFacts;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use scandal::plan::{
-    AggRequest, ColMask, DynamicExprUpdates, EvidenceSource, FieldId, FieldMaskOps, IoCx, RowSet,
-    ZoneBounds, ZoneMask,
+    ColMask, DynamicExprUpdates, EvidenceSource, FieldId, FieldMaskOps, IoCx, RowSet, ZoneBounds,
 };
 
 use super::bloom::ParquetBloomStore;
@@ -820,6 +820,9 @@ pub struct ParquetZoneSource {
     relevant_leaves: Option<Arc<[usize]>>,
     shared_cache: RowGroupZoneCache,
     resolved_bounds: OnceLock<ResolvedWindowBounds>,
+    // Unlike raw page data, projected facts cannot live in RowGroupZoneCache:
+    // equal-sized compacted windows can represent disjoint physical rows.
+    projected: RwLock<FxHashMap<BoundExpression, Arc<ZoneFacts>>>,
 }
 
 impl std::fmt::Debug for ParquetZoneSource {
@@ -873,6 +876,7 @@ impl ParquetZoneSource {
             relevant_leaves: None,
             shared_cache,
             resolved_bounds: OnceLock::new(),
+            projected: RwLock::default(),
         }
     }
 
@@ -930,6 +934,7 @@ impl ParquetZoneSource {
             relevant_leaves: None,
             shared_cache,
             resolved_bounds: OnceLock::new(),
+            projected: RwLock::default(),
         }
     }
 
@@ -938,6 +943,8 @@ impl ParquetZoneSource {
     /// explosion from unreferenced wide variable-length columns (e.g. 35-page `l_comment`)!
     #[must_use]
     pub fn with_relevant_leaves(mut self, leaves: Option<Arc<[usize]>>) -> Self {
+        self.resolved_bounds = OnceLock::new();
+        self.projected.get_mut().clear();
         self.relevant_leaves = leaves;
         self
     }
@@ -1636,6 +1643,8 @@ impl EvidenceSource for ParquetRowGroupEvidence {
     }
 }
 
+const MAX_PROJECTED_CELLS: usize = 4096;
+
 impl EvidenceSource for ParquetZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds_ref().clone()
@@ -1646,7 +1655,7 @@ impl EvidenceSource for ParquetZoneSource {
             return None;
         }
         let res = self.resolved();
-        if bounds.len() != res.bounds.len() || !res.all_full_raw_zones {
+        if bounds != &res.bounds || !res.all_full_raw_zones {
             return None;
         }
         let key = (
@@ -1670,7 +1679,7 @@ impl EvidenceSource for ParquetZoneSource {
             return None;
         }
         let res = self.resolved();
-        if bounds.len() != res.bounds.len() {
+        if bounds != &res.bounds {
             return None;
         }
         if let Some(cached) = self.try_cached_proof(proof, bounds) {
@@ -1703,117 +1712,51 @@ impl EvidenceSource for ParquetZoneSource {
         }))
     }
 
-    fn bind_zone_stat(
+    fn resident_zone_facts(
         &self,
-        input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        input: Option<&BoundExpression>,
+    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+        let Some(input) = input else {
+            return Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))));
+        };
         let Some(path) = FieldMaskOps::pure_field_path(input) else {
-            return Box::pin(async { Ok(None) });
+            return Ok(None);
         };
-        let data_res = if path.parts().is_empty() {
-            match FieldMaskOps::top_field_id(input) {
-                Some(col) => self.get_or_extract_column(col),
-                None => return Box::pin(async { Ok(None) }),
-            }
-        } else if path.parts().len() == 1
-            && let Some(col) = FieldMaskOps::top_field_id(input)
-            && self
-                .schema_map
-                .leaf_range(col)
-                .is_some_and(|r| r.len() == 1)
-        {
-            self.get_or_extract_column(col)
-        } else {
-            let parquet_schema = self.metadata.file_metadata().schema_descr();
-            match self.schema_map.resolve_leaf_for_path(&path, parquet_schema) {
-                Some((leaf_idx, arrow_field)) => {
-                    self.get_or_extract_leaf(leaf_idx, arrow_field.as_ref())
-                }
-                None => return Box::pin(async { Ok(None) }),
-            }
+        let key = input.clone();
+        if let Some(hit) = self.projected.read().get(&key) {
+            return Ok(Some(Arc::clone(hit)));
+        }
+        // Resolve by physical name. A projected table schema can renumber
+        // fields of the same type, and a struct root has no scalar statistics.
+        let Some((leaf, field)) = self
+            .schema_map
+            .resolve_leaf_for_path(&path, self.metadata.file_metadata().schema_descr())
+        else {
+            return Ok(None);
         };
-        let data = match data_res {
-            Ok(d) => d,
-            Err(e) => return Box::pin(async move { Err(e) }),
-        };
+        let physical = super::metadata::arrow_field_to_vortex_dtype(&field, &self.session)?;
+        if !physical.eq_ignore_nullability(input.dtype()) {
+            return Ok(None);
+        }
+        let data = self.get_or_extract_leaf(leaf, &field)?;
         if matches!(data, ColumnZoneData::Unavailable) {
-            return Box::pin(async { Ok(None) });
+            return Ok(None);
         }
         let bounds = self.bounds_ref();
-        let nzones = bounds.len();
-        let mut zones = Vec::with_capacity(nzones);
-        for z_idx in 0..nzones {
-            let Some(compacted_sub) = bounds.range(z_idx) else {
-                zones.push(None);
-                continue;
-            };
-            let orig_sub = self.orig_subrange(z_idx).unwrap_or(compacted_sub);
-            zones.push(Self::stats_for_subrange(&data, &orig_sub, self.rg_rows));
+        let zones = (0..bounds.len())
+            .map(|z| {
+                let original = self.orig_subrange(z)?;
+                Self::stats_for_subrange(&data, &original, self.rg_rows)
+            })
+            .collect();
+        let facts = Arc::new(ZoneFacts::column(bounds.clone(), input.clone(), zones)?);
+        // Bound retained projections for wide schemas with many page cuts.
+        // An oversized request can still use the transient vector.
+        let mut cache = self.projected.write();
+        if cache.len().saturating_add(1).saturating_mul(bounds.len()) > MAX_PROJECTED_CELLS {
+            return Ok(Some(facts));
         }
-        let res = ZoneStats::bind_stat_array(&zones, bounds, input.dtype(), agg, stat_dtype);
-        Box::pin(async move { res })
-    }
-
-    fn eval_aggregate(
-        &self,
-        req: &AggRequest,
-        live_zones: &ZoneMask,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-        let req = req.clone();
-        let live_flags = live_zones.live.clone();
-        Box::pin(async move {
-            let bounds = self.bounds_ref();
-            let n = bounds.len();
-            let mut partials = Vec::with_capacity(n);
-            let col_data = if req.is_row_count() {
-                None
-            } else if let Some(path) = req.pure_field_path() {
-                if path.parts().is_empty() {
-                    match req.top_field_id() {
-                        Some(col) => Some(self.get_or_extract_column(col)?),
-                        None => return Ok(vec![None; n]),
-                    }
-                } else {
-                    let parquet_schema = self.metadata.file_metadata().schema_descr();
-                    match self.schema_map.resolve_leaf_for_path(&path, parquet_schema) {
-                        Some((leaf_idx, arrow_field)) => {
-                            Some(self.get_or_extract_leaf(leaf_idx, arrow_field.as_ref())?)
-                        }
-                        None => return Ok(vec![None; n]),
-                    }
-                }
-            } else {
-                return Ok(vec![None; n]);
-            };
-
-            for z_idx in 0..n {
-                if !live_flags.get(z_idx).copied().unwrap_or(false) {
-                    partials.push(None);
-                    continue;
-                }
-                let Some(compacted_sub) = bounds.range(z_idx) else {
-                    partials.push(None);
-                    continue;
-                };
-                let zone_rows = compacted_sub.end.saturating_sub(compacted_sub.start);
-                if req.is_row_count() {
-                    partials.push(req.try_satisfy_from_zone_stats(None, zone_rows, None));
-                    continue;
-                }
-                let orig_sub = self.orig_subrange(z_idx).unwrap_or(compacted_sub);
-                let partial = col_data.as_ref().and_then(|data| {
-                    let st = Self::stats_for_subrange(data, &orig_sub, self.rg_rows)?;
-                    req.try_satisfy_from_zone_stats(Some(&st), zone_rows, None)
-                });
-                partials.push(partial);
-            }
-
-            Ok(partials)
-        })
+        Ok(Some(Arc::clone(cache.entry(key).or_insert(facts))))
     }
 }
 

@@ -5719,6 +5719,129 @@ fn wave1_unnest_paginates_high_fanout_and_preserves_parent_row_idx() -> VortexRe
 }
 
 #[test]
+fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexResult<()> {
+    let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+    let elem_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let list_dt = DType::List(Arc::new(elem_dt.clone()), Nullability::NonNullable);
+    let dt = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["tag", "vals"]),
+            vec![elem_dt, list_dt.clone()],
+        ),
+        Nullability::NonNullable,
+    );
+    let path = FieldPath::from_name("vals");
+    let virtual_dt = UnnestSpec::virtual_row_dtype(&dt, &path, UnnestNullHandling::Drop)?;
+    let proj = pack([("v", col("vals"))], Nullability::NonNullable).bind(&virtual_dt)?;
+    let spec = UnnestSpec::new(path, proj);
+
+    // Tighten at a parent boundary, inside a surviving list, and inside
+    // a rejected list whose successor must start at its own first element.
+    for (mode, split, tags, nested, expected) in [
+        (
+            OrderMode::Unordered,
+            2,
+            [250_i64, 400],
+            false,
+            vec![0_i64, 1],
+        ),
+        (OrderMode::RowOrdered, 2, [250, 400], false, vec![0, 1]),
+        (OrderMode::Reverse, 2, [400, 250], false, vec![3, 2]),
+        (
+            OrderMode::RowOrdered,
+            5,
+            [250, 400],
+            false,
+            vec![0, 1, 2, 3, 4],
+        ),
+        (OrderMode::Unordered, 5, [400, 250], false, vec![0, 1, 5, 6]),
+        (
+            OrderMode::Reverse,
+            5,
+            [400, 250],
+            false,
+            vec![9, 8, 7, 6, 5],
+        ),
+        (
+            OrderMode::Reverse,
+            5,
+            [250, 400],
+            false,
+            vec![9, 8, 4, 3, 2, 1, 0],
+        ),
+        // A nested predicate may need residual evaluation on a later generation.
+        // The entire parent batch is already decoded before its first chunk leaves.
+        (OrderMode::RowOrdered, 5, [250, 400], true, (0..7).collect()),
+    ] {
+        let end = if split == 2 {
+            4
+        } else if mode == OrderMode::Reverse {
+            10
+        } else {
+            7
+        };
+        let tags_arr = PrimitiveArray::from_iter(tags).into_array();
+        let tag = if nested {
+            Arc::new(Plan::Nested(Arc::new(FreshNestedNode(tags_arr))))
+        } else {
+            TrackingLeaf::new(tags_arr).0
+        };
+        let offsets = PrimitiveArray::from_iter([0_u32, split, end]).into_array();
+        let elements = PrimitiveArray::from_iter(0_i64..i64::from(end)).into_array();
+        let list = Arc::new(Plan::List {
+            row_count: 2,
+            dtype: list_dt.clone(),
+            offsets: TrackingLeaf::new(offsets).0,
+            elements: TrackingLeaf::new(elements).0,
+            validity: None,
+        });
+        let plan = Arc::new(Plan::Struct {
+            row_count: 2,
+            fields: Arc::new(VecFieldTable {
+                dtype: dt.clone(),
+                cols: vec![tag, list],
+            }),
+        });
+        let source = Arc::new(EvolvingDynamicSource {
+            generation: AtomicU64::new(0),
+            mode: Mutex::new(0),
+        });
+        let pred = DynamicExpression.try_new_bound_expr(
+            DynamicExpressionOptions::new(Arc::clone(&source) as Arc<dyn DynamicExpressionSource>),
+            [col("tag").bind(&dt)?],
+        )?;
+        let bp = Blueprint::compile_emit(Some(pred), Emit::unnest(spec.clone()));
+        let scan = Scan::open(plan, ScanRequest::new(Arc::new(bp)), mode)
+            .with_chunking(Chunking::Aligned { max_rows: 2 });
+        let mut worker = scan.worker();
+        let mut values = Vec::new();
+        loop {
+            match worker.step()? {
+                Progress::Batch(batch) => {
+                    let st = batch.execute::<StructArray>(&mut ctx)?;
+                    let page = st
+                        .unmasked_field(0)
+                        .clone()
+                        .execute::<PrimitiveArray>(&mut ctx)?;
+                    if values.is_empty() {
+                        assert_eq!(page.as_slice::<i64>(), &expected[..2]);
+                        // Narrow to 200..=299 after the first page is committed.
+                        *source.mode.lock() = 1;
+                        source.generation.store(1, Ordering::Release);
+                    }
+                    values.extend_from_slice(page.as_slice::<i64>());
+                }
+                Progress::Yield => {}
+                Progress::Blocked(_) => panic!("in-memory UNNEST unexpectedly blocked"),
+                Progress::Done => break,
+            }
+        }
+        assert_eq!(values, expected, "{mode:?}, tags={tags:?}, nested={nested}");
+    }
+    Ok(())
+}
+
+#[test]
 fn wave1_outer_plan_indexed_prunes_remaining_chunks_on_mid_scan_dynamic_advance() -> VortexResult<()>
 {
     let dt = DType::Struct(

@@ -25,6 +25,8 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 use parquet::schema::types::{ColumnPath, SchemaDescriptor};
 use rustc_hash::FxHashSet;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::PValue;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -32,8 +34,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use scandal::compile::Blueprint;
 use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
-    ColMask, CompareOperator, EvidenceSource, FieldId, FieldMask, FloatOrder, IoCx, Plan, RowSet,
-    ScalarCompareMode, SeekGranularity, bound,
+    AggRequest, ColMask, CompareOperator, EvidenceSource, FieldId, FieldMask, FloatOrder, IoCx,
+    Plan, RowSet, ScalarCompareMode, SeekGranularity, ZoneMask, bound,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -865,6 +867,55 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
         .ok_or_else(|| vortex_err!("Expected windowed try_cached_proof hit"))?;
     assert!(!win_cached.value(0));
 
+    // Independently compiled MAX(key) must share the proof input's projected
+    // facts. A window with the same zone count cannot borrow its exact maximum.
+    let key = bound::get_item("key", bound::root(schema_map.vortex_dtype().clone()));
+    let max = AggRequest::top_field(
+        schema_map.vortex_dtype(),
+        FieldId(0),
+        Max.bind(NumericalAggregateOpts::default()),
+    )?;
+    let facts = scoped
+        .resident_zone_facts(Some(&key))?
+        .ok_or_else(|| vortex_err!("missing key facts"))?;
+    let clipped = ParquetZoneSource::new_for_windows_with_cache(
+        0,
+        std::slice::from_ref(&(100..150)),
+        Arc::clone(&meta),
+        schema_map.clone(),
+        session.clone(),
+        Arc::clone(&bloom_store),
+        scoped.shared_cache(),
+    )
+    .with_relevant_leaves(Some(Arc::clone(&relevant)));
+    let scope = scheduler.scope();
+    let mut session_io = scheduler.session(&scope);
+    let mut io = IoCx::new(&scheduler, &mut session_io, Some(&scope));
+    let one = ZoneMask { live: vec![true] };
+    let (full, _, _) = run_sans_io(
+        &scheduler,
+        &file_bytes,
+        windowed.eval_aggregate(&max, &one, &mut io),
+    )?;
+    assert_eq!(
+        full[0]
+            .as_ref()
+            .and_then(|s| s.as_primitive_opt()?.pvalue()),
+        Some(PValue::I32(199))
+    );
+    let (partial, _, _) = run_sans_io(
+        &scheduler,
+        &file_bytes,
+        clipped.eval_aggregate(&max, &one, &mut io),
+    )?;
+    assert_eq!(partial, vec![None]);
+    let (bound, _, _) = run_sans_io(
+        &scheduler,
+        &file_bytes,
+        clipped.bind_zone_stat(&key, &max.func, key.dtype(), &mut io),
+    )?;
+    assert!(bound.is_some());
+
     // 3. Explicit unfiltered `with_conjuncts(vec![])` avoids Cartesian cut expansion, and
     //    `with_skip_runtime_zone_index(true)` lowers directly to `Plan::Struct`.
     let unfiltered_plan = ParquetPlanBuilder::new(session.clone(), reg_id)
@@ -881,6 +932,46 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
         .with_skip_runtime_zone_index(true)
         .build_with_schema_map(Arc::clone(&meta), schema_map)?;
     assert!(matches!(*unindexed_plan, Plan::Struct { .. }));
+
+    let scoped = Arc::new(scoped);
+    let indexed = Plan::Indexed {
+        data: Arc::clone(&unindexed_plan),
+        evidence: Arc::<ParquetZoneSource>::clone(&scoped),
+    };
+    let answer = indexed.summarize(&max);
+    assert_eq!(
+        answer.as_ref().and_then(|s| s.as_primitive_opt()?.pvalue()),
+        Some(PValue::I32(199))
+    );
+    // Projecting metric to ordinal zero must not return key's maximum.
+    let projected = DType::struct_(
+        [(
+            "metric",
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+        )],
+        Nullability::NonNullable,
+    );
+    let metric = AggRequest::top_field(
+        &projected,
+        FieldId(0),
+        Max.bind(NumericalAggregateOpts::default()),
+    )?;
+    let metric_max = indexed.summarize(&metric);
+    assert_eq!(
+        metric_max
+            .as_ref()
+            .and_then(|s| s.as_primitive_opt()?.pvalue()),
+        Some(PValue::I32(1597))
+    );
+    assert!(
+        scoped
+            .resident_zone_facts(Some(&bound::root(projected)))?
+            .is_none()
+    );
+    let reused = scoped
+        .resident_zone_facts(max.input.as_ref())?
+        .ok_or_else(|| vortex_err!("lost key facts"))?;
+    assert!(Arc::ptr_eq(&facts, &reused));
 
     // 4. `PageRangePlanner::plan_ranges` coalesces all contiguous `comment` pages into 1 byte range!
     let pi = meta

@@ -27,8 +27,8 @@ use crate::splits::{compute_natural_chunk_windows, compute_struct_morsel_windows
 
 /// On-demand synchronous [`PlanSequence`] over the morsel windows of a multi-chunk `StructLayout`.
 ///
-/// Allocates $O(1)$ at `open()` regardless of chunk count (no hardcoded threshold or batch size),
-/// preserves full `N`-worker bisect-on-steal parallelism across `0..windows.len()`, and materializes
+/// Shares the file split index with other windows, uses constant space per sequence,
+/// preserves full `N`-worker bisect-on-steal parallelism across `0..indices.len()`, and materializes
 /// each window's [`VortexFieldTable`] only when a worker actually claims it — with late runtime
 /// [`ScanQuery`] pushdown.
 struct VortexStructSequence {
@@ -50,26 +50,27 @@ struct VortexStructSequence {
     /// (e.g. after a file-level zone map satisfied a filter conjunct) share one memoized table.
     last_runtime_queries: Mutex<Option<(Arc<ScanQuery>, SharedFieldScanQueries)>>,
     windows: Arc<[Range<u64>]>,
-    base_row: u64,
-    row_count: u64,
+    /// Indices into the shared split index and the file rows covered by this view.
+    indices: Range<usize>,
+    rows: Range<u64>,
 }
 
 impl fmt::Debug for VortexStructSequence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VortexStructSequence")
-            .field("windows", &self.windows.len())
-            .field("row_count", &self.row_count)
+            .field("windows", &self.len())
+            .field("row_count", &self.row_count())
             .finish_non_exhaustive()
     }
 }
 
 impl PlanSequence for VortexStructSequence {
     fn len(&self) -> usize {
-        self.windows.len()
+        self.indices.len()
     }
 
     fn row_count(&self) -> u64 {
-        self.row_count
+        self.rows.end - self.rows.start
     }
 
     fn dtype(&self) -> &DType {
@@ -77,8 +78,8 @@ impl PlanSequence for VortexStructSequence {
     }
 
     fn child_row_range(&self, idx: usize) -> Range<u64> {
-        let win = &self.windows[idx];
-        win.start.saturating_sub(self.base_row)..win.end.saturating_sub(self.base_row)
+        let win = &self.windows[self.indices.clone()][idx];
+        win.start.saturating_sub(self.rows.start)..win.end.min(self.rows.end) - self.rows.start
     }
 
     fn materialize(
@@ -86,10 +87,10 @@ impl PlanSequence for VortexStructSequence {
         idx: usize,
         runtime_query: Option<&ScanQuery>,
     ) -> VortexResult<Arc<Plan>> {
-        let Some(win) = self.windows.get(idx) else {
+        let Some(win) = self.windows[self.indices.clone()].get(idx) else {
             vortex_bail!(
                 "VortexStructSequence index {idx} out of bounds (len={})",
-                self.windows.len()
+                self.len()
             );
         };
         if runtime_query.is_some_and(ScanQuery::is_empty) {
@@ -128,7 +129,8 @@ impl PlanSequence for VortexStructSequence {
                     }
                 }
             };
-        let win_rows = win.end.saturating_sub(win.start);
+        let win = win.start.max(self.rows.start)..win.end.min(self.rows.end);
+        let win_rows = win.end - win.start;
         let exhaustive = self.exhaustive_morsel_split
             && scan_query.as_deref().is_none_or(|q| !q.has_opaque_filters);
         let table = VortexFieldTable::with_window(
@@ -139,7 +141,7 @@ impl PlanSequence for VortexStructSequence {
             self.session.clone(),
             self.object_id,
             Arc::clone(&self.next_share_id),
-            Some(win.clone()),
+            Some(win),
             Arc::clone(&self.shared_state),
         )
         .with_zone_evidence(self.skip_zone_evidence, self.uses_zone_aggregates)
@@ -159,7 +161,7 @@ impl PlanSequence for VortexStructSequence {
 /// Lowers into `Plan::Struct` backed by a lazy $O(K)$ [`VortexFieldTable`], or partitions
 /// top-level multi-block `StructLayout`s into a zero-threshold on-demand `Plan::Sequence` of
 /// chunk/fanout-aligned `Plan::Struct` morsel windows so `Scan` scales across `1..N` worker threads
-/// with $O(1)$ open cost.
+/// with one shared split index.
 #[derive(Debug, Default)]
 pub struct StructLowerer;
 
@@ -208,71 +210,41 @@ impl VortexLayoutLowerer for StructLowerer {
         let exhaustive_morsel_split = covers_full_struct;
 
         let field_masks = cx.scan_query().map(|q| q.field_masks.as_slice());
-        let natural_arc: Option<Arc<[Range<u64>]>> =
-            if cx.target_morsel_rows().is_none() && cx.row_window().is_none() {
-                Some(cx.shared_state().get_or_try_natural_windows_with_masks(
-                    layout,
-                    cx.split_cols(),
-                    field_masks,
-                    || {
-                        compute_natural_chunk_windows(
-                            layout,
-                            cx.split_cols(),
-                            field_masks,
-                            cx.shared_state(),
-                        )
-                    },
-                )?)
-            } else {
-                None
-            };
-
-        let (windows, active_rows): (Arc<[Range<u64>]>, u64) = if let Some(nat) = natural_arc {
-            (nat, full_rows)
-        } else {
-            let raw: Vec<Range<u64>> = match cx.target_morsel_rows() {
+        let target = cx.target_morsel_rows();
+        let windows = cx.shared_state().get_or_try_morsel_windows(
+            layout,
+            cx.split_cols(),
+            field_masks,
+            target,
+            || match target {
                 Some(target) => compute_struct_morsel_windows(
                     layout,
                     target,
                     cx.split_cols(),
                     field_masks,
                     cx.shared_state(),
-                )?,
-                None => cx
-                    .shared_state()
-                    .get_or_try_natural_windows_with_masks(
-                        layout,
-                        cx.split_cols(),
-                        field_masks,
-                        || {
-                            compute_natural_chunk_windows(
-                                layout,
-                                cx.split_cols(),
-                                field_masks,
-                                cx.shared_state(),
-                            )
-                        },
-                    )?
-                    .to_vec(),
-            };
-            if let Some(window) = cx.row_window() {
-                let clamped = window.start.min(full_rows)..window.end.min(full_rows);
-                let total = clamped.end.saturating_sub(clamped.start);
-                let clipped: Vec<Range<u64>> = raw
-                    .into_iter()
-                    .filter_map(|w| {
-                        let lo = w.start.max(clamped.start);
-                        let hi = w.end.min(clamped.end);
-                        (lo < hi).then_some(lo..hi)
-                    })
-                    .collect();
-                (Arc::from(clipped), total)
-            } else {
-                (Arc::from(raw), full_rows)
-            }
+                ),
+                None => compute_natural_chunk_windows(
+                    layout,
+                    cx.split_cols(),
+                    field_masks,
+                    cx.shared_state(),
+                ),
+            },
+        )?;
+
+        // A pruned scan can call us once per surviving chunk. Keep a view of the shared
+        // index so these calls never copy or walk the entire file's split list.
+        let (indices, rows) = if let Some(window) = cx.row_window() {
+            let rows = window.start.min(full_rows)..window.end.min(full_rows);
+            let first = windows.partition_point(|w| w.end <= rows.start);
+            let last = windows.partition_point(|w| w.start < rows.end);
+            (first..last, rows)
+        } else {
+            (0..windows.len(), 0..full_rows)
         };
 
-        if windows.is_empty() {
+        if indices.is_empty() || (rows.is_empty() && cx.row_window().is_some()) {
             return Ok(Arc::new(Plan::Concat {
                 row_count: 0,
                 dtype: layout.dtype().clone(),
@@ -280,8 +252,8 @@ impl VortexLayoutLowerer for StructLowerer {
             }));
         }
 
-        if windows.len() == 1 {
-            let win = windows[0].clone();
+        if indices.len() == 1 {
+            let win = rows;
             let win_rows = win.end.saturating_sub(win.start);
             let row_window = (win.start != 0 || win.end != full_rows).then_some(win);
             let table = VortexFieldTable::with_window(
@@ -310,7 +282,6 @@ impl VortexLayoutLowerer for StructLowerer {
             .is_some()
             .then(|| Arc::new(RwLock::new(FxHashMap::default())));
 
-        let base_row = windows[0].start;
         Ok(Arc::new(Plan::Sequence(Arc::new(VortexStructSequence {
             layout: Arc::clone(layout),
             registry: cx.registry().clone(),
@@ -328,8 +299,8 @@ impl VortexLayoutLowerer for StructLowerer {
             object_identity: cx.object_identity().cloned(),
             last_runtime_queries: Mutex::new(None),
             windows,
-            base_row,
-            row_count: active_rows,
+            indices,
+            rows,
         }))))
     }
 }

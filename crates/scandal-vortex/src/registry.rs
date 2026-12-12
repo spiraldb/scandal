@@ -467,7 +467,7 @@ pub struct PrebuiltZoneStatColumns {
 type CachedZoneStatsEntry = (StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>);
 type CachedSlotEntry = (LayoutRef, Option<LayoutRef>);
 type CachedChunkOffsetsEntry = (LayoutRef, Arc<[u64]>);
-type CachedNaturalWindowsEntry = (
+type CachedMorselWindowsEntry = (
     LayoutRef,
     Option<Box<[FieldId]>>,
     Option<Box<[FieldMask]>>,
@@ -594,7 +594,7 @@ impl DecodedZoneStatsCache {
     }
 }
 
-type NaturalWindowsKey = (usize, Option<u64>, u64, u64);
+type MorselWindowsKey = (usize, Option<u64>, Option<u64>, u64, u64);
 
 fn hash_split_cols_key(split_cols: Option<&[FieldId]>) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -643,7 +643,7 @@ pub struct VortexSharedState {
     list_elements: RwLock<FxHashMap<(usize, ObjectId), Vec<CachedListElementsEntry>>>,
     slot_cache: RwLock<FxHashMap<(usize, usize), CachedSlotEntry>>,
     chunk_offsets: RwLock<FxHashMap<usize, CachedChunkOffsetsEntry>>,
-    natural_windows: RwLock<FxHashMap<NaturalWindowsKey, CachedNaturalWindowsEntry>>,
+    morsel_windows: RwLock<FxHashMap<MorselWindowsKey, CachedMorselWindowsEntry>>,
     zoned_agg_fns: RwLock<FxHashMap<usize, CachedZonedAggFnsEntry>>,
     #[allow(clippy::mutable_key_type)]
     zone_proof_cache: RwLock<FxHashMap<(ObjectId, u32, ExactBoundExpr), Mask>>,
@@ -694,7 +694,7 @@ impl VortexSharedState {
             list_elements: RwLock::new(FxHashMap::default()),
             slot_cache: RwLock::new(FxHashMap::default()),
             chunk_offsets: RwLock::new(FxHashMap::default()),
-            natural_windows: RwLock::new(FxHashMap::default()),
+            morsel_windows: RwLock::new(FxHashMap::default()),
             zoned_agg_fns: RwLock::new(FxHashMap::default()),
             zone_proof_cache: RwLock::new(FxHashMap::default()),
             zone_prunable_filters: RwLock::new(FxHashMap::default()),
@@ -789,19 +789,41 @@ impl VortexSharedState {
     where
         F: FnOnce() -> VortexResult<Vec<Range<u64>>>,
     {
+        self.get_or_try_morsel_windows(layout, split_cols, field_masks, None, compute)
+    }
+
+    /// Share the split index across all surviving row windows. An explicit target uses
+    /// different split heuristics even when it happens to equal the natural row cap.
+    pub(crate) fn get_or_try_morsel_windows<F>(
+        &self,
+        layout: &LayoutRef,
+        split_cols: Option<&[FieldId]>,
+        field_masks: Option<&[FieldMask]>,
+        target: Option<u64>,
+        compute: F,
+    ) -> VortexResult<Arc<[Range<u64>]>>
+    where
+        F: FnOnce() -> VortexResult<Vec<Range<u64>>>,
+    {
         let layout_ptr = Arc::as_ptr(layout) as *const () as usize;
         let cols_key = hash_split_cols_key(split_cols);
         let masks_key = hash_field_masks_key(field_masks);
-        let key = (layout_ptr, self.max_morsel_rows, cols_key, masks_key);
+        let key = (
+            layout_ptr,
+            self.max_morsel_rows,
+            target,
+            cols_key,
+            masks_key,
+        );
         if let Some((cached_layout, cached_cols, cached_masks, windows)) =
-            self.natural_windows.read().get(&key)
+            self.morsel_windows.read().get(&key)
             && Arc::ptr_eq(cached_layout, layout)
             && cached_cols.as_deref() == split_cols
             && cached_masks.as_deref() == field_masks
         {
             return Ok(Arc::clone(windows));
         }
-        let mut guard = self.natural_windows.write();
+        let mut guard = self.morsel_windows.write();
         if let Some((cached_layout, cached_cols, cached_masks, windows)) = guard.get(&key)
             && Arc::ptr_eq(cached_layout, layout)
             && cached_cols.as_deref() == split_cols
