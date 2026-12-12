@@ -1078,7 +1078,7 @@ impl ScandalExec {
         if matches!(consumer, PlanConsumer::Stream)
             && self.lazy_files
             && self.dynamic_filters.is_empty()
-            && self.table.has_exact_lazy_schema()
+            && self.table.lazy_layout().is_some()
             && !self.table.may_have_deletes()
             && self.order_mode == OrderMode::Unordered
             && self.zone_sort_order.is_none()
@@ -1306,11 +1306,22 @@ impl ScandalExec {
         if let Some(kv) = self.kv_cache.as_ref() {
             scan_options = scan_options.with_kv_cache(Arc::clone(kv));
         }
-        let mut scan =
+        // Runtime bloom counters are owned by a particular join. Keep those
+        // execution bindings on the direct path together with expanded parts.
+        let mut scan = if lazy_scouts_per_worker.is_some()
+            && request.index_probes.is_none()
+            && let Some(layout) = self.table.lazy_layout()
+        {
+            layout
+                .plan(request, self.order_mode)
+                .map_err(vortex_to_df_err)?
+                .start(Arc::clone(&scheduler))
+        } else {
             Scan::open_with_scheduler(root_plan, request, Arc::clone(&scheduler), self.order_mode)
-                .with_options(scan_options)
-                .with_session(self.vortex_session.clone())
-                .with_expected_workers(expected_workers);
+        }
+        .with_options(scan_options)
+        .with_session(self.vortex_session.clone())
+        .with_expected_workers(expected_workers);
         if self
             .ordered_sort_spec
             .as_ref()

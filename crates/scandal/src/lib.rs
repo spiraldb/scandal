@@ -7,6 +7,12 @@
 //! evidence pruning, and morsel-driven execution built directly on Vortex v3's
 //! [`BoundExpression`], [`ScalarFnVTable`], [`AggregateFnRef`], [`FieldMask`], and
 //! [`BufferHandle`](vortex_array::buffer::BufferHandle).
+//!
+//! Freeze a [`format::Directory`] into a [`Layout`] to share format metadata.
+//! [`Layout::plan`] binds a query and ordering to that snapshot. Each
+//! [`ScanPlan::start`] creates an independent [`Scan`] on a host scheduler.
+//! The host drives its workers and completes reads. Hosts with an already
+//! expanded tree enter the same driver at [`Scan::open_with_scheduler`].
 
 #![allow(
     clippy::absolute_paths,
@@ -78,6 +84,7 @@ pub use cache::{
     decode_aggregate_partials, decode_array, decode_row_set, encode_aggregate_partials,
     encode_array, encode_row_set,
 };
+pub use format::Layout;
 pub use io::{
     ByteRead, Completion, DeviceId, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
     IoScope, IoSession, MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead,
@@ -107,7 +114,8 @@ pub use plan::traits::{
     SeekGranularity, ShareId, SlotId, StrictComparison, UpperBound, ZoneBounds, ZoneMask,
 };
 pub use plan::{
-    Chunking, ConstantEvidenceSource, PinnedArcKey, Plan, ScanQuery, UnnestNullHandling, UnnestSpec,
+    Chunking, ConstantEvidenceSource, PinnedArcKey, Plan, RowDomain, RowSpan, ScanQuery,
+    UnnestNullHandling, UnnestSpec,
 };
 #[cfg(feature = "probe")]
 pub use probe::{
@@ -118,8 +126,8 @@ pub use probe::{
 };
 pub use scan::{
     ComputeResult, ComputeWork, DriveStep, Frontier, FrontierWork, InlineExecutor, Lease,
-    OrderMode, PriorityOrder, Progress, Scan, ScanOptions, Scout, Step, Worker, WorkerExecutor,
-    WorkerStats,
+    OrderMode, PriorityOrder, Progress, Scan, ScanOptions, ScanPlan, Scout, Step, Worker,
+    WorkerExecutor, WorkerStats,
 };
 pub use session::{ScanV3Session, ScanV3SessionExt};
 pub use split::{Split, SplitProgress, SplitState, Splitter};

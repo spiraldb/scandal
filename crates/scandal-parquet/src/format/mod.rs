@@ -152,6 +152,10 @@ impl ParquetFile {
 }
 
 impl LazyNode for ParquetFile {
+    fn is_reusable_metadata(&self) -> bool {
+        true
+    }
+
     fn has_exact_row_count(&self) -> bool {
         true
     }

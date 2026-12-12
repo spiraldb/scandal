@@ -2,12 +2,10 @@
 
 use std::mem;
 
-use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
-use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::Nullability;
 use vortex_error::{vortex_bail, vortex_err};
 use vortex_session::VortexSession;
@@ -29,18 +27,6 @@ impl Worker {
         PinnedNodeFuture::new(deletes, live_rows, &self.scheduler, |del, rows, io_cx| {
             del.fetch_deleted(rows, io_cx)
         })
-    }
-
-    /// Sets the request lazy nodes expand for, when the scan has one, and the plan's `root`
-    /// node, the one that gets its deletes.
-    pub(in crate::scan) fn expanding(
-        mut self,
-        request: Arc<ScanRequest>,
-        root: Option<Arc<dyn LazyNode>>,
-    ) -> Self {
-        self.request = request;
-        self.root = root;
-        self
     }
 
     pub(super) fn is_lazy_root(&self, lazy: &Arc<dyn LazyNode>) -> bool {
@@ -812,8 +798,8 @@ impl Worker {
         if !self.resolve_dynamic_snapshots_on_lease(&mut state) {
             return Ok(());
         }
-        if !self.output.has_row_limit() && !self.blueprint.uses_zone_aggregates() {
-            for (c_idx, conj) in self.blueprint.conjuncts.iter().enumerate() {
+        if !self.output.has_row_limit() && !self.request.blueprint.uses_zone_aggregates() {
+            for (c_idx, conj) in self.request.blueprint.conjuncts.iter().enumerate() {
                 if conj.is_advisory_dynamic()
                     && state.satisfaction.get(c_idx).is_none_or(|s| !s.is_all())
                 {
@@ -846,14 +832,14 @@ impl Worker {
         bufs: &ReadBuffers,
         missing: &mut Vec<IoRequest>,
     ) -> VortexResult<()> {
-        if self.blueprint.is_unnest()
+        if self.request.blueprint.is_unnest()
             || self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::AlwaysLate
         {
             return Ok(());
         }
         let mut candidates = Vec::new();
         state.collect_speculative_list_candidates(
-            &self.blueprint,
+            &self.request.blueprint,
             &state.lease.plan,
             &state.lease.live_rows,
             needed_cols,
@@ -925,30 +911,31 @@ impl Worker {
     ) -> VortexResult<()> {
         let residual = self.needs_residual_filter(&state);
         let needed_cols = if residual {
-            self.blueprint.masks.total_cols.clone()
+            self.request.blueprint.masks.total_cols.clone()
         } else {
-            self.blueprint
+            self.request
+                .blueprint
                 .masks
-                .decode_cols(self.blueprint.is_aggregate())
+                .decode_cols(self.request.blueprint.is_aggregate())
                 .clone()
         };
 
-        if !residual && self.blueprint.is_aggregate() && needed_cols.is_empty() {
+        if !residual && self.request.blueprint.is_aggregate() && needed_cols.is_empty() {
             self.queue_decode_lease_compute(state, bufs.clone());
             return Ok(());
         }
         if !residual
-            && self.blueprint.is_aggregate()
+            && self.request.blueprint.is_aggregate()
             && self.try_fold_struct_indexed_aggregates(&mut state)?
         {
             let _ = state.span_guard.take();
             return Ok(());
         }
-        if !residual && self.blueprint.is_group_by() {
+        if !residual && self.request.blueprint.is_group_by() {
             if self.try_fold_struct_indexed_group_by(&mut state)? {
                 return Ok(());
             }
-            if self.blueprint.conjuncts.is_empty()
+            if self.request.blueprint.conjuncts.is_empty()
                 && state.lease.live_rows.len() == state.lease.plan.row_count()
                 && state.lease.plan.row_count() > 0
                 && let Some((values_plan, key_dtype)) = self.resolve_distinct_dict_values(&state)?
@@ -963,7 +950,7 @@ impl Worker {
             }
         }
         if !residual
-            && let Some(spec) = self.blueprint.unnest_spec().cloned()
+            && let Some(spec) = self.request.blueprint.unnest_spec().cloned()
             && let Some(target) =
                 super::unnest::try_resolve_unnest_list_target(&state.lease.plan, &spec.list_path)?
         {
@@ -972,7 +959,7 @@ impl Worker {
 
         let masks = masks_for_plan(&state.lease.plan, &needed_cols);
         if state.has_ready_unresolved_lists(
-            &self.blueprint,
+            &self.request.blueprint,
             &state.lease.plan,
             &state.lease.live_rows,
             &masks,
@@ -993,7 +980,7 @@ impl Worker {
 
         let mut reqs = Vec::new();
         state.collect_reads_masked(
-            &self.blueprint,
+            &self.request.blueprint,
             &state.lease.plan,
             &state.lease.live_rows,
             &needed_cols,
@@ -1032,16 +1019,17 @@ impl Worker {
         is_lookahead: bool,
     ) -> VortexResult<()> {
         let needed_cols = if self.needs_residual_filter(&state) {
-            self.blueprint.masks.total_cols.clone()
+            self.request.blueprint.masks.total_cols.clone()
         } else {
-            self.blueprint
+            self.request
+                .blueprint
                 .masks
-                .decode_cols(self.blueprint.is_aggregate())
+                .decode_cols(self.request.blueprint.is_aggregate())
                 .clone()
         };
         let masks = masks_for_plan(&state.lease.plan, &needed_cols);
         if state.has_ready_unresolved_lists(
-            &self.blueprint,
+            &self.request.blueprint,
             &state.lease.plan,
             &state.lease.live_rows,
             &masks,
@@ -1063,7 +1051,7 @@ impl Worker {
         if check_missing_reads {
             let mut reqs = Vec::new();
             state.collect_reads_masked(
-                &self.blueprint,
+                &self.request.blueprint,
                 &state.lease.plan,
                 &state.lease.live_rows,
                 &needed_cols,
@@ -1095,7 +1083,7 @@ impl Worker {
 
         let mut uncached_nested = Vec::new();
         state.collect_uncached_nested_nodes(
-            &self.blueprint,
+            &self.request.blueprint,
             &state.lease.plan,
             &state.lease.live_rows,
             &masks,
@@ -1123,7 +1111,7 @@ impl Worker {
         &self,
         state: &LeaseState,
     ) -> VortexResult<Option<(Arc<Plan>, DType)>> {
-        let Emit::GroupBy { keys, aggs } = &self.blueprint.emit else {
+        let Emit::GroupBy { keys, aggs } = &self.request.blueprint.emit else {
             return Ok(None);
         };
         if keys.len() != 1 || !aggs.is_empty() {
@@ -1173,7 +1161,7 @@ impl Worker {
     ) -> VortexResult<()> {
         let val_rows = RowSet::from_range(0..values_plan.row_count());
         let mut reqs = Vec::new();
-        state.collect_reads(&self.blueprint, &values_plan, &val_rows, &mut reqs)?;
+        state.collect_reads(&self.request.blueprint, &values_plan, &val_rows, &mut reqs)?;
         let missing: Vec<_> = reqs
             .into_iter()
             .filter(|r| !bufs.satisfies_request(r))
@@ -1203,7 +1191,7 @@ impl Worker {
         let val_rows = RowSet::from_range(0..values_plan.row_count());
         let mut uncached_nested = Vec::new();
         state.collect_uncached_nested_nodes(
-            &self.blueprint,
+            &self.request.blueprint,
             &values_plan,
             &val_rows,
             &[FieldMask::All],
@@ -1263,7 +1251,7 @@ impl Worker {
         let mut reqs = Vec::new();
         super::unnest::collect_unnest_offsets_reads(
             &state,
-            &self.blueprint,
+            &self.request.blueprint,
             &target,
             &state.lease.live_rows,
             &mut reqs,
@@ -1307,13 +1295,8 @@ impl Worker {
         mut state: LeaseState,
     ) -> VortexResult<()> {
         if !state.pending_unnest_subpages.is_empty() {
-            let mut chunks = mem::take(&mut state.pending_unnest_subpages);
-            let batch = if chunks.len() == 1 {
-                chunks.remove(0)
-            } else {
-                let dtype = chunks[0].dtype().clone();
-                ChunkedArray::try_new(chunks, dtype)?.into_array()
-            };
+            let chunks = mem::take(&mut state.pending_unnest_subpages);
+            let batch = LeaseState::combine_unnest_pages(chunks, self.output.is_reverse_rows())?;
             let span_guard = state.span_guard.take();
             return self.stage_folded_batch(state.lease.row_range, span_guard, batch);
         }
@@ -1357,11 +1340,12 @@ impl Worker {
         if self.cancelled.load(Ordering::Acquire) || self.output.is_done() {
             return self.finish_terminal_empty_unnest(state);
         }
-        let Some(cu) = self.blueprint.compiled_unnest().cloned() else {
+        let Some(cu) = self.request.blueprint.compiled_unnest().cloned() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
         let has_elem_or_post_filter = !cu.elem_conjuncts.is_empty()
             || self
+                .request
                 .blueprint
                 .unnest_spec()
                 .is_some_and(|s| s.post_filter.is_some());
@@ -1370,7 +1354,9 @@ impl Worker {
         } else {
             self.chunking.max_rows()
         };
-        let Some(page_offsets) = offsets_plan.take_next_page(page_raw_rows) else {
+        let Some(page_offsets) =
+            offsets_plan.take_next_page(page_raw_rows, self.output.is_reverse_rows())
+        else {
             return self.finish_terminal_empty_unnest(state);
         };
         let rem_offsets = (!offsets_plan.is_exhausted()).then(|| Box::new(offsets_plan));
@@ -1448,7 +1434,7 @@ impl Worker {
         bufs: &ReadBuffers,
         is_lookahead: bool,
     ) -> VortexResult<()> {
-        let Some(cu) = self.blueprint.compiled_unnest().cloned() else {
+        let Some(cu) = self.request.blueprint.compiled_unnest().cloned() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
         if elem_rows.is_empty() {
@@ -1509,11 +1495,11 @@ impl Worker {
         bufs: &ReadBuffers,
         is_lookahead: bool,
     ) -> VortexResult<()> {
-        let Some(cu) = self.blueprint.compiled_unnest().cloned() else {
+        let Some(cu) = self.request.blueprint.compiled_unnest().cloned() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
         if state.has_ready_unresolved_lists(
-            &self.blueprint,
+            &self.request.blueprint,
             &target.elements,
             &elem_rows,
             &cu.masks.elem_filter_masks,
@@ -1539,7 +1525,7 @@ impl Worker {
 
         let mut reqs = Vec::new();
         state.collect_reads_with_masks(
-            &self.blueprint,
+            &self.request.blueprint,
             &target.elements,
             &elem_rows,
             &cu.masks.elem_filter_masks,
@@ -1586,11 +1572,11 @@ impl Worker {
         bufs: &ReadBuffers,
         is_lookahead: bool,
     ) -> VortexResult<()> {
-        let Some(cu) = self.blueprint.compiled_unnest().cloned() else {
+        let Some(cu) = self.request.blueprint.compiled_unnest().cloned() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
         if state.has_ready_unresolved_lists(
-            &self.blueprint,
+            &self.request.blueprint,
             &target.elements,
             &elem_rows,
             &cu.masks.elem_filter_masks,
@@ -1616,7 +1602,7 @@ impl Worker {
 
         let mut reqs = Vec::new();
         state.collect_reads_with_masks(
-            &self.blueprint,
+            &self.request.blueprint,
             &target.elements,
             &elem_rows,
             &cu.masks.elem_filter_masks,
@@ -1679,14 +1665,14 @@ impl Worker {
         check_missing_reads: bool,
         is_lookahead: bool,
     ) -> VortexResult<()> {
-        let Some(cu) = self.blueprint.compiled_unnest().cloned() else {
+        let Some(cu) = self.request.blueprint.compiled_unnest().cloned() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
 
         let parent_has_lists = !cu.masks.parent_masks.is_empty()
             && !final_plan.surviving_parent_rows.is_empty()
             && state.has_ready_unresolved_lists(
-                &self.blueprint,
+                &self.request.blueprint,
                 &state.lease.plan,
                 &final_plan.surviving_parent_rows,
                 &cu.masks.parent_masks,
@@ -1696,7 +1682,7 @@ impl Worker {
         let elem_has_lists = !cu.masks.elem_remaining_project_masks.is_empty()
             && !final_plan.final_elem_rows.is_empty()
             && state.has_ready_unresolved_lists(
-                &self.blueprint,
+                &self.request.blueprint,
                 &target.elements,
                 &final_plan.final_elem_rows,
                 &cu.masks.elem_remaining_project_masks,
@@ -1720,7 +1706,7 @@ impl Worker {
             let mut reqs = Vec::new();
             super::unnest::collect_unnest_project_reads(
                 &state,
-                &self.blueprint,
+                &self.request.blueprint,
                 &state.lease.plan,
                 &target,
                 &final_plan,
@@ -1745,7 +1731,7 @@ impl Worker {
         let mut uncached_nested = Vec::new();
         if !cu.masks.parent_masks.is_empty() && !final_plan.surviving_parent_rows.is_empty() {
             state.collect_uncached_nested_nodes(
-                &self.blueprint,
+                &self.request.blueprint,
                 &state.lease.plan,
                 &final_plan.surviving_parent_rows,
                 &cu.masks.parent_masks,
@@ -1757,7 +1743,7 @@ impl Worker {
             && !final_plan.final_elem_rows.is_empty()
         {
             state.collect_uncached_nested_nodes(
-                &self.blueprint,
+                &self.request.blueprint,
                 &target.elements,
                 &final_plan.final_elem_rows,
                 &cu.masks.elem_remaining_project_masks,
@@ -1856,12 +1842,17 @@ impl Worker {
                 let mut announce_reqs = Vec::new();
                 if sel_ppm.is_some_and(|ppm| ppm > 0)
                     && state
-                        .collect_reads(&self.blueprint, codes_plan, active_rows, &mut announce_reqs)
+                        .collect_reads(
+                            &self.request.blueprint,
+                            codes_plan,
+                            active_rows,
+                            &mut announce_reqs,
+                        )
                         .is_ok()
                 {
                     for val_plan in ancestor_validities {
                         let _ = state.collect_reads(
-                            &self.blueprint,
+                            &self.request.blueprint,
                             val_plan,
                             active_rows,
                             &mut announce_reqs,
@@ -1882,12 +1873,13 @@ impl Worker {
                 }
                 if sel_ppm.is_some_and(|ppm| ppm > 500_000) {
                     let decode_cols = self
+                        .request
                         .blueprint
                         .masks
-                        .decode_cols(self.blueprint.is_aggregate());
+                        .decode_cols(self.request.blueprint.is_aggregate());
                     if state
                         .collect_reads_masked(
-                            &self.blueprint,
+                            &self.request.blueprint,
                             &state.lease.plan,
                             active_rows,
                             decode_cols,
@@ -1920,13 +1912,14 @@ impl Worker {
                 .is_some_and(|ppm| ppm > 500_000) =>
             {
                 let decode_cols = self
+                    .request
                     .blueprint
                     .masks
-                    .decode_cols(self.blueprint.is_aggregate());
+                    .decode_cols(self.request.blueprint.is_aggregate());
                 let mut announce_reqs = Vec::new();
                 if state
                     .collect_reads_masked(
-                        &self.blueprint,
+                        &self.request.blueprint,
                         &state.lease.plan,
                         active_rows,
                         decode_cols,
@@ -1985,7 +1978,7 @@ impl Worker {
         if lease.live_rows.is_empty() {
             return Ok(false);
         }
-        let bp = Arc::clone(&self.blueprint);
+        let bp = Arc::clone(&self.request.blueprint);
         let reqs = bp.aggregates();
         if reqs.is_empty() {
             return Ok(false);
@@ -2104,7 +2097,7 @@ impl Worker {
         if state.lease.live_rows.is_empty() || fields.validity()?.is_some() {
             return Ok(false);
         }
-        let Emit::GroupBy { keys, aggs } = self.blueprint.emit.clone() else {
+        let Emit::GroupBy { keys, aggs } = self.request.blueprint.emit.clone() else {
             return Ok(false);
         };
         if keys.len() != 1 || keys[0].dtype().is_float() {

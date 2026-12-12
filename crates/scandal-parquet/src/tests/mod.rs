@@ -1,3 +1,4 @@
+mod layout_reuse;
 mod nested;
 #[cfg(feature = "probe")]
 mod parquet_semi_join_e2e;

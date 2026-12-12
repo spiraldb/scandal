@@ -47,9 +47,9 @@ impl Worker {
         is_lookahead: bool,
     ) -> VortexResult<()> {
         let order = self.ewma.ordered_conjuncts_with_priors(
-            self.blueprint.conjuncts.len(),
+            self.request.blueprint.conjuncts.len(),
             0,
-            &self.blueprint.conjunct_priors,
+            &self.request.blueprint.conjunct_priors,
         );
         let active_rows = state.lease.live_rows.clone();
         if order.len() > 1 && matches!(state.lease.plan.as_ref(), Plan::Struct { .. }) {
@@ -88,7 +88,7 @@ impl Worker {
                 is_lookahead,
             );
         };
-        let bp = Arc::clone(&self.blueprint);
+        let bp = Arc::clone(&self.request.blueprint);
         let mut io_candidates: Vec<(
             usize,
             bool,
@@ -259,7 +259,7 @@ impl Worker {
         if !self.resolve_dynamic_snapshots_on_lease(&mut state) {
             return Ok(());
         }
-        let bp = Arc::clone(&self.blueprint);
+        let bp = Arc::clone(&self.request.blueprint);
         let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
         let root_dtype = plan_dtype(&state.lease.plan).cloned();
 
@@ -610,7 +610,7 @@ impl Worker {
                         let val_rows = RowSet::from_range(0..values_plan.row_count());
                         let mut val_reqs = Vec::new();
                         state.collect_reads(
-                            &self.blueprint,
+                            &self.request.blueprint,
                             &values_plan,
                             &val_rows,
                             &mut val_reqs,
@@ -688,7 +688,7 @@ impl Worker {
                         if state.col_cache.get_full(slot, morsel_rows).is_none() {
                             let field_plan_path = PlanPath::root_field(id.0);
                             state.collect_reads_at_plan_path(
-                                &self.blueprint,
+                                &self.request.blueprint,
                                 child,
                                 full_rs,
                                 child_masks,
@@ -729,7 +729,7 @@ impl Worker {
                     {
                         let field_plan_path = PlanPath::root_field(id.0);
                         state.collect_reads_at_plan_path(
-                            &self.blueprint,
+                            &self.request.blueprint,
                             child,
                             target_rows,
                             child_masks,
@@ -742,7 +742,7 @@ impl Worker {
                 if let Some(vp) = &root_validity_plan {
                     let val_plan_path = PlanPath::root_validity();
                     state.collect_reads_at_plan_path(
-                        &self.blueprint,
+                        &self.request.blueprint,
                         vp,
                         &eval_rows,
                         &[FieldMask::All],
@@ -797,7 +797,7 @@ impl Worker {
                     if !state.col_cache.has(slot, target_rows)
                         && (!is_partial || !state.col_cache.has(slot, &active_rows))
                         && state.has_ready_unresolved_lists_at_plan_path(
-                            &self.blueprint,
+                            &self.request.blueprint,
                             child,
                             target_rows,
                             child_masks,
@@ -813,7 +813,7 @@ impl Worker {
                 if !has_ready_list
                     && let Some(vp) = &root_validity_plan
                     && state.has_ready_unresolved_lists_at_plan_path(
-                        &self.blueprint,
+                        &self.request.blueprint,
                         vp,
                         &eval_rows,
                         &[FieldMask::All],
@@ -965,7 +965,7 @@ impl Worker {
         bufs: &ReadBuffers,
         is_lookahead: bool,
     ) -> VortexResult<()> {
-        let bp = Arc::clone(&self.blueprint);
+        let bp = Arc::clone(&self.request.blueprint);
         let c_idx = order[step];
         let is_dyn = self
             .conjunct_dyn_updates
@@ -1015,9 +1015,19 @@ impl Worker {
             );
         }
         let mut codes_reqs = Vec::new();
-        state.collect_reads(&self.blueprint, &codes_plan, &active_rows, &mut codes_reqs)?;
+        state.collect_reads(
+            &self.request.blueprint,
+            &codes_plan,
+            &active_rows,
+            &mut codes_reqs,
+        )?;
         for val_plan in &ancestor_validities {
-            state.collect_reads(&self.blueprint, val_plan, &active_rows, &mut codes_reqs)?;
+            state.collect_reads(
+                &self.request.blueprint,
+                val_plan,
+                &active_rows,
+                &mut codes_reqs,
+            )?;
         }
         let codes_req_bytes: u64 = codes_reqs
             .iter()
@@ -1226,7 +1236,7 @@ impl Worker {
         dict_codes: Option<(&Arc<Plan>, &[Arc<Plan>])>,
         filter_reqs: &mut Vec<IoRequest>,
     ) -> VortexResult<bool> {
-        if self.blueprint.is_unnest() || filter_reqs.is_empty() || state.late_mat_recorded {
+        if self.request.blueprint.is_unnest() || filter_reqs.is_empty() || state.late_mat_recorded {
             return Ok(false);
         }
         let first_obj_id = filter_reqs[0].target.object;
@@ -1261,9 +1271,10 @@ impl Worker {
             observed_ppms.push(self.ewma.selectivity_ppm(c_idx, 0));
         }
         let decode_cols = self
+            .request
             .blueprint
             .masks
-            .decode_cols(self.blueprint.is_aggregate());
+            .decode_cols(self.request.blueprint.is_aggregate());
         let row_sel_ppm = self.late_mat_gate.combined_selectivity_ppm(&observed_ppms);
         let remaining_conjuncts = order.get((step + 1)..).map_or(0, |s| s.len() as u64);
         let decode_col_count = decode_cols
@@ -1318,7 +1329,7 @@ impl Worker {
             }
             let next_masks = masks_for_plan(
                 &state.lease.plan,
-                &self.blueprint.conjuncts[next_c].filter_cols,
+                &self.request.blueprint.conjuncts[next_c].filter_cols,
             );
             if Self::contains_nested_or_list_plan_masked(&state.lease.plan, &next_masks) {
                 if !state.late_mat_recorded {
@@ -1337,14 +1348,14 @@ impl Worker {
         let mut extra_payload_raw = Vec::new();
         if let Some((codes_plan, ancestor_validities)) = dict_codes {
             state.collect_reads(
-                &self.blueprint,
+                &self.request.blueprint,
                 codes_plan,
                 active_rows,
                 &mut extra_filter_raw,
             )?;
             for val_plan in ancestor_validities {
                 state.collect_reads(
-                    &self.blueprint,
+                    &self.request.blueprint,
                     val_plan,
                     active_rows,
                     &mut extra_filter_raw,
@@ -1360,10 +1371,10 @@ impl Worker {
                 continue;
             }
             state.collect_reads_masked(
-                &self.blueprint,
+                &self.request.blueprint,
                 &state.lease.plan,
                 active_rows,
-                &self.blueprint.conjuncts[next_c].filter_cols,
+                &self.request.blueprint.conjuncts[next_c].filter_cols,
                 &mut extra_filter_raw,
             )?;
         }
@@ -1372,7 +1383,7 @@ impl Worker {
 
         if !decode_cols.is_empty() {
             state.collect_reads_masked(
-                &self.blueprint,
+                &self.request.blueprint,
                 &state.lease.plan,
                 active_rows,
                 decode_cols,
@@ -1380,7 +1391,7 @@ impl Worker {
             )?;
             let mut list_cands = Vec::new();
             state.collect_speculative_list_candidates(
-                &self.blueprint,
+                &self.request.blueprint,
                 &state.lease.plan,
                 active_rows,
                 decode_cols,

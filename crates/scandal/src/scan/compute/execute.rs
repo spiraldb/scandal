@@ -692,7 +692,11 @@ impl ComputeWork {
                         next_offsets: *next_offsets,
                     }
                 } else {
-                    let output = flush_terminal_unnest_output(&mut state, DecodedOutput::Empty)?;
+                    let output = flush_terminal_unnest_output(
+                        &mut state,
+                        DecodedOutput::Empty,
+                        runtime.reverse_row_count.is_some(),
+                    )?;
                     let row_range = state.lease.row_range.clone();
                     let span_guard = state.span_guard.take();
                     let result_cache = state.pending_result_cache.take();
@@ -755,10 +759,10 @@ impl ComputeWork {
                 )?;
                 if let Some(next_offsets) = rem_offsets {
                     state.pending_result_cache = None;
-                    let next_uncompleted_parent = next_offsets
-                        .parent_ordinals
-                        .get(next_offsets.next_entry_idx)
-                        .copied();
+                    let next_uncompleted_parent = next_offsets.next_parent_offset(
+                        runtime.reverse_row_count.is_some(),
+                        state.lease.row_range.end - state.lease.row_range.start,
+                    );
                     state.nested_cache.clear();
                     drop(bufs);
                     ComputeOutcome::UnnestPageDecoded {
@@ -769,7 +773,11 @@ impl ComputeWork {
                         output: decoded,
                     }
                 } else {
-                    let output = flush_terminal_unnest_output(&mut state, decoded)?;
+                    let output = flush_terminal_unnest_output(
+                        &mut state,
+                        decoded,
+                        runtime.reverse_row_count.is_some(),
+                    )?;
                     let row_range = state.lease.row_range.clone();
                     let span_guard = state.span_guard.take();
                     let result_cache = state.pending_result_cache.take();
@@ -794,6 +802,7 @@ impl ComputeWork {
 fn flush_terminal_unnest_output(
     state: &mut LeaseState,
     tail: DecodedOutput,
+    reverse: bool,
 ) -> VortexResult<DecodedOutput> {
     if state.pending_unnest_subpages.is_empty() {
         return Ok(tail);
@@ -804,16 +813,27 @@ fn flush_terminal_unnest_output(
     {
         chunks.push(arr);
     }
-    if chunks.is_empty() {
-        return Ok(DecodedOutput::Empty);
+    Ok(DecodedOutput::Project(LeaseState::combine_unnest_pages(
+        chunks, reverse,
+    )?))
+}
+
+impl LeaseState {
+    /// Pages arrive in delivery order, each decoded in physical order. Restore
+    /// physical page order before the normal ordered emitter reverses rows.
+    pub(crate) fn combine_unnest_pages(
+        mut chunks: Vec<ArrayRef>,
+        reverse: bool,
+    ) -> VortexResult<ArrayRef> {
+        if chunks.len() == 1 {
+            return Ok(chunks.remove(0));
+        }
+        if reverse {
+            chunks.reverse();
+        }
+        let dtype = chunks[0].dtype().clone();
+        Ok(ChunkedArray::try_new(chunks, dtype)?.into_array())
     }
-    if chunks.len() == 1 {
-        return Ok(DecodedOutput::Project(chunks.remove(0)));
-    }
-    let dtype = chunks[0].dtype().clone();
-    Ok(DecodedOutput::Project(
-        ChunkedArray::try_new(chunks, dtype)?.into_array(),
-    ))
 }
 
 #[expect(clippy::too_many_arguments)]

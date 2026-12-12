@@ -4,7 +4,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use vortex_array::ArrayRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
@@ -19,20 +19,23 @@ use crate::cache::ScanKvCache;
 use crate::compile::Blueprint;
 use crate::format::{PrunedZones, ScanRequest};
 use crate::host::HostScanTelemetry;
-use crate::host::telemetry::SharedScanTelemetry;
-use crate::io::{IoIntent, IoLimits, IoRequest, IoScheduler, IoScope};
+use crate::io::{IoIntent, IoLimits, IoRequest, IoScheduler};
 use crate::kernel::{LateMatCostGate, LateMaterializationMode};
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
 use crate::plan::{
-    AggRequest, BoundExpression, Chunking, DynamicExprUpdates, Emit, NumericalAggregateOpts, Plan,
-    PlanSequence, ScanQuery, SeekGranularity,
+    AggRequest, BoundExpression, Chunking, Emit, NumericalAggregateOpts, Plan, PlanSequence,
+    RowSpan, ScanQuery,
 };
 use crate::split::Splitter;
 use crate::sync::{OrderBuffer, RowLimit, Waiter};
 
-use super::frontier::{ConcatRun, Frontier, Scout};
-use super::steal::StealPool;
-use super::worker::{SharedDictFilterCache, Worker};
+use super::worker::Worker;
+
+mod plan;
+mod work;
+pub use plan::ScanPlan;
+use plan::ScanShape;
+pub(super) use work::Work;
 
 /// Advisory scheduling preference for [`OrderMode::Unordered`] scans.
 ///
@@ -314,7 +317,7 @@ pub(crate) enum OutputControl {
     },
     RowOrdered {
         buffer: Arc<OrderBuffer<ArrayRef>>,
-        reverse_rows: bool,
+        reverse_row_count: Option<u64>,
     },
 }
 
@@ -329,13 +332,16 @@ impl OutputControl {
 
     #[inline]
     pub(crate) fn is_reverse_rows(&self) -> bool {
-        matches!(
-            self,
+        self.reverse_row_count().is_some()
+    }
+
+    pub(crate) fn reverse_row_count(&self) -> Option<u64> {
+        match self {
             Self::RowOrdered {
-                reverse_rows: true,
-                ..
-            }
-        )
+                reverse_row_count, ..
+            } => *reverse_row_count,
+            Self::Unordered { .. } => None,
+        }
     }
 
     #[inline]
@@ -416,7 +422,7 @@ impl PlanSequence for ReversedPlanSequence {
         }
         // Contiguous children partition 0..rows, so reflect both boundaries.
         let range = self.inner.child_row_range(child_count - 1 - idx);
-        rows - range.end..rows - range.start
+        RowSpan::new(range).reversed(rows).rows()
     }
 
     fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
@@ -429,43 +435,21 @@ impl PlanSequence for ReversedPlanSequence {
     }
 }
 
-/// Driver 1: parallel work-stealing `Scan` over a `Plan` + `Blueprint`.
+/// A single execution, including its host bindings and outstanding work.
 pub struct Scan {
-    plan: Arc<Plan>,
-    blueprint: Arc<Blueprint>,
-    frontier: Arc<Frontier>,
-    steal_pool: Arc<StealPool>,
-    scheduler: Arc<IoScheduler>,
-    io_scope: Arc<IoScope>,
-    session: VortexSession,
-    canonical_slots: Arc<CanonicalSlots>,
-    dict_filter_cache: SharedDictFilterCache,
-    conjunct_dyn_updates: Arc<[Option<DynamicExprUpdates>]>,
-    ewma: Arc<ConjunctEwmaTable>,
-    telemetry: Arc<SharedScanTelemetry>,
-    cancelled: Arc<AtomicBool>,
-    active_workers: Arc<AtomicUsize>,
-    expected_workers: usize,
-    output: OutputControl,
-    order_mode: OrderMode,
-    requested_limit: Option<u64>,
-    priority_order: Option<PriorityOrder>,
-    row_idx_offset: u64,
-    chunking: Chunking,
-    late_mat_gate: LateMatCostGate,
-    kv_cache: Option<Arc<ScanKvCache>>,
-    max_concurrent_lazy_scouts: usize,
-    request: Arc<ScanRequest>,
+    shape: ScanShape,
+    work: Work,
+    started: AtomicBool,
 }
 
 impl fmt::Debug for Scan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Scan")
-            .field("order_mode", &self.order_mode)
-            .field("requested_limit", &self.requested_limit)
-            .field("expected_workers", &self.expected_workers)
-            .field("row_idx_offset", &self.row_idx_offset)
-            .field("chunking", &self.chunking)
+            .field("order_mode", &self.shape.order_mode)
+            .field("requested_limit", &self.shape.requested_limit)
+            .field("expected_workers", &self.work.expected_workers)
+            .field("row_idx_offset", &self.work.row_idx_offset)
+            .field("chunking", &self.work.chunking)
             .finish_non_exhaustive()
     }
 }
@@ -502,90 +486,26 @@ impl Scan {
         scheduler: Arc<IoScheduler>,
         order_mode: OrderMode,
     ) -> Self {
-        let mut request: Arc<ScanRequest> = request.into();
+        Self::bind(ScanShape::new(plan, order_mode), request.into(), scheduler)
+    }
+
+    fn bind(shape: ScanShape, mut request: Arc<ScanRequest>, scheduler: Arc<IoScheduler>) -> Self {
         if request.pruned.is_none() {
-            let mut counted = (*request).clone();
-            counted.pruned = Some(Arc::new(PrunedZones::default()));
-            request = Arc::new(counted);
+            Arc::make_mut(&mut request).pruned = Some(Arc::new(PrunedZones::default()));
         }
-        let blueprint = Arc::clone(&request.blueprint);
-        let reverse_rows = order_mode == OrderMode::Reverse && !blueprint.is_reduction();
-        let frontier = Arc::new(Frontier::new());
-        let rows = plan.row_count();
-        let has_lazy_work = match plan.as_ref() {
-            Plan::Lazy(_) => true,
-            Plan::Concat { children, .. } => {
-                children.iter().any(|c| matches!(c.as_ref(), Plan::Lazy(_)))
-            }
-            _ => false,
-        };
-        if rows > 0 || has_lazy_work {
-            if let Plan::Sequence(seq) = plan.as_ref()
-                && seq.len() > 1
-            {
-                let eff_seq: Arc<dyn PlanSequence> = if reverse_rows {
-                    Arc::new(ReversedPlanSequence::new(Arc::clone(seq)))
-                } else {
-                    Arc::clone(seq)
-                };
-                frontier.push_concat_run(Arc::new(ConcatRun::from_sequence(
-                    0,
-                    eff_seq,
-                    SeekGranularity::Row,
-                )));
-            } else if let Plan::Concat { children, .. } = plan.as_ref()
-                && children.len() > 1
-            {
-                let eff_children = if reverse_rows {
-                    children.iter().rev().cloned().collect()
-                } else {
-                    children.clone()
-                };
-                frontier.push_concat_run(Arc::new(ConcatRun::new(
-                    0,
-                    eff_children,
-                    SeekGranularity::Row,
-                )));
-            } else {
-                frontier.push_scout(Scout {
-                    row_range: 0..rows,
-                    plan: Arc::clone(&plan),
-                });
-            }
+        let reduction = request.blueprint.is_reduction();
+        let frontier = shape.frontier(reduction);
+        let rows = shape.root.row_count();
+        let output =
+            Self::build_output_control(rows, shape.order_mode, shape.requested_limit, reduction);
+        let work = Work::new(frontier, request, scheduler, output);
+        if !reduction && shape.requested_limit == Some(0) && rows > 0 {
+            work.telemetry.mark_cancelled_early();
         }
-        let output = Self::build_output_control(rows, order_mode, None, blueprint.is_reduction());
-        let io_scope = Arc::new(scheduler.scope());
-        let conjunct_dyn_updates: Arc<[Option<DynamicExprUpdates>]> = blueprint
-            .conjuncts
-            .iter()
-            .map(|c| DynamicExprUpdates::new(&c.eval))
-            .collect();
         Self {
-            plan,
-            blueprint,
-            frontier,
-            steal_pool: StealPool::new(),
-            scheduler,
-            io_scope,
-            session: super::worker::WORKER_SESSION.clone(),
-            canonical_slots: Arc::new(CanonicalSlots::new()),
-            dict_filter_cache: Arc::new(super::compute::ShardedDictFilterCache::new()),
-            conjunct_dyn_updates,
-            ewma: Arc::new(ConjunctEwmaTable::new()),
-            telemetry: Arc::new(SharedScanTelemetry::new()),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            active_workers: Arc::new(AtomicUsize::new(0)),
-            expected_workers: 1,
-            output,
-            order_mode,
-            requested_limit: None,
-            priority_order: None,
-            row_idx_offset: 0,
-            chunking: Self::DEFAULT_CHUNKING,
-            late_mat_gate: LateMatCostGate::new(),
-            kv_cache: None,
-            max_concurrent_lazy_scouts: 1,
-            request,
+            shape,
+            work,
+            started: AtomicBool::new(false),
         }
     }
 
@@ -604,7 +524,7 @@ impl Scan {
         if matches!(order_mode, OrderMode::RowOrdered | OrderMode::Reverse) {
             OutputControl::RowOrdered {
                 buffer: Arc::new(OrderBuffer::new(total_rows, requested_limit)),
-                reverse_rows: order_mode == OrderMode::Reverse,
+                reverse_row_count: (order_mode == OrderMode::Reverse).then_some(total_rows),
             }
         } else {
             match requested_limit {
@@ -620,16 +540,24 @@ impl Scan {
         }
     }
 
+    fn require_configurable(&mut self) {
+        assert!(
+            !*self.started.get_mut(),
+            "configure the query before attaching workers"
+        );
+    }
+
     fn rebuild_output_control(&mut self) {
-        let is_reduction = self.blueprint.is_reduction();
-        self.output = Self::build_output_control(
-            self.plan.row_count(),
-            self.order_mode,
-            self.requested_limit,
+        let is_reduction = self.work.request.blueprint.is_reduction();
+        self.work.output = Self::build_output_control(
+            self.shape.root.row_count(),
+            self.shape.order_mode,
+            self.shape.requested_limit,
             is_reduction,
         );
-        if !is_reduction && self.requested_limit == Some(0) && self.plan.row_count() > 0 {
-            self.telemetry.mark_cancelled_early();
+        if !is_reduction && self.shape.requested_limit == Some(0) && self.shape.root.row_count() > 0
+        {
+            self.work.telemetry.mark_cancelled_early();
         }
     }
 
@@ -637,22 +565,13 @@ impl Scan {
     /// [`OrderMode::Unordered`] Top-K scans). Ignored when `order_mode != OrderMode::Unordered`.
     #[must_use]
     pub fn with_priority_order(mut self, order: PriorityOrder) -> Self {
-        if self.order_mode != OrderMode::Unordered {
+        if *self.started.get_mut() || self.shape.order_mode != OrderMode::Unordered {
             return self;
         }
-        // If the root plan is a multi-child `Plan::Concat` with `LazyNode` stats, rebuild the
-        // initial frontier run in best-first order before any worker starts claiming children.
-        if let Plan::Concat { children, .. } = self.plan.as_ref()
-            && let Some(ordered) = order.order_concat_children(0, children)
-        {
-            let fresh_frontier = Arc::new(Frontier::new());
-            fresh_frontier.push_concat_run(Arc::new(ConcatRun::from_ordered_children(
-                ordered,
-                SeekGranularity::Row,
-            )));
-            self.frontier = fresh_frontier;
-        }
-        self.priority_order = Some(order);
+        self.shape.priority_order = Some(order);
+        self.work.frontier = self
+            .shape
+            .frontier(self.work.request.blueprint.is_reduction());
         self
     }
 
@@ -661,46 +580,71 @@ impl Scan {
     /// Ignored when the active [`Emit`] is a reduction ([`Emit::Aggregate`] or [`Emit::GroupBy`]),
     /// and automatically preserved & applied if [`Self::with_emit`] subsequently switches back to
     /// [`Emit::Project`] or [`Emit::Unnest`].
+    ///
+    /// # Panics
+    /// Panics if a worker has already attached to this execution.
     #[must_use]
     pub fn with_row_limit(mut self, limit: u64) -> Self {
-        self.requested_limit = Some(limit);
+        self.require_configurable();
+        self.shape.requested_limit = Some(limit);
         self.rebuild_output_control();
         self
     }
 
     /// Configures or replaces the bound filter predicate on this `Scan` while preserving `Emit`.
+    ///
+    /// # Panics
+    /// Panics if a worker has already attached to this execution.
     #[must_use]
     pub fn with_filter(mut self, filter: BoundExpression) -> Self {
-        self.blueprint = Arc::new(self.blueprint.with_filter(Some(filter)));
-        self.conjunct_dyn_updates = self
-            .blueprint
-            .conjuncts
-            .iter()
-            .map(|c| DynamicExprUpdates::new(&c.eval))
-            .collect();
+        self.require_configurable();
+        self.work.rebind(
+            &self.shape.root,
+            self.work.request.blueprint.with_filter(Some(filter)),
+        );
         self
     }
 
     /// Configures the mutually exclusive output mode (`Emit::Project`, `Emit::Aggregate`,
     /// `Emit::GroupBy`, or `Emit::Unnest`) on this `Scan`, rebuilding `OutputControl` so reduction
     /// emits disable `RowOrdered` / `row_limit` while row-emitting modes restore both.
+    ///
+    /// # Panics
+    /// Panics after worker attachment or when adding a physical row index to
+    /// a plan whose row boundaries are still estimates. Prefer binding the
+    /// desired output with [`crate::format::Layout::plan`] to handle errors.
     #[must_use]
     pub fn with_emit(mut self, emit: Emit) -> Self {
-        self.blueprint = Arc::new(self.blueprint.with_emit(emit));
-        self.conjunct_dyn_updates = self
-            .blueprint
-            .conjuncts
-            .iter()
-            .map(|c| DynamicExprUpdates::new(&c.eval))
-            .collect();
+        self.require_configurable();
+        if emit.depends_on_row_idx() {
+            assert!(
+                self.shape.root.row_domain().exact_count().is_some(),
+                "row index projection requires exact physical row counts"
+            );
+            Arc::make_mut(&mut self.work.request).needs.row_address = true;
+        }
+        let was_reduction = self.work.request.blueprint.is_reduction();
+        self.work.rebind(
+            &self.shape.root,
+            self.work.request.blueprint.with_emit(emit),
+        );
+        if self.shape.order_mode == OrderMode::Reverse
+            && was_reduction != self.work.request.blueprint.is_reduction()
+        {
+            self.work.frontier = self.shape.frontier(!was_reduction);
+        }
         self.rebuild_output_control();
         self
     }
 
     /// Overrides the [`VortexSession`] used by scan workers and Arrow host streams.
+    ///
+    /// # Panics
+    /// Panics if a worker has already attached to this execution.
     #[must_use]
     pub fn with_session(mut self, session: VortexSession) -> Self {
-        self.session = session;
+        self.require_configurable();
+        self.work.session = session;
         self
     }
 
@@ -708,32 +652,40 @@ impl Scan {
     /// single file in DataFusion so dictionary values are canonicalized once per file).
     #[must_use]
     pub fn with_canonical_slots(mut self, slots: Arc<CanonicalSlots>) -> Self {
-        self.canonical_slots = slots;
+        self.work.canonical_slots = slots;
         self
     }
 
     /// Sets the global row-index base offset added to `vortex.row_idx` projections (e.g. when
     /// scanning a sub-range `[start..end)` of a file).
+    ///
+    /// # Panics
+    /// Panics if a worker has already attached to this execution.
     #[must_use]
-    pub const fn with_row_idx_offset(mut self, offset: u64) -> Self {
-        self.row_idx_offset = offset;
+    pub fn with_row_idx_offset(mut self, offset: u64) -> Self {
+        self.require_configurable();
+        self.work.row_idx_offset = offset;
         self
     }
 
     /// Applies a declarative [`ScanOptions`] bundle to this [`Scan`].
+    ///
+    /// # Panics
+    /// Panics if a worker has already attached to this execution.
     #[must_use]
     pub fn with_options(mut self, options: ScanOptions) -> Self {
-        self.chunking = options.chunking;
-        self.expected_workers = options.expected_workers.max(1);
-        self.row_idx_offset = options.row_idx_offset;
-        self.late_mat_gate = options.late_mat_gate;
-        self.kv_cache = options.kv_cache;
+        self.require_configurable();
+        self.work.chunking = options.chunking;
+        self.work.expected_workers = options.expected_workers.max(1);
+        self.work.row_idx_offset = options.row_idx_offset;
+        self.work.late_mat_gate = options.late_mat_gate;
+        self.work.kv_cache = options.kv_cache;
         if let Some(cache) = options.metadata_cache
-            && let Some(sched) = Arc::get_mut(&mut self.scheduler)
+            && let Some(sched) = Arc::get_mut(&mut self.work.scheduler)
         {
             sched.set_metadata_cache(cache);
         }
-        self.max_concurrent_lazy_scouts = options.max_concurrent_lazy_scouts.max(1);
+        self.work.max_concurrent_lazy_scouts = options.max_concurrent_lazy_scouts.max(1);
         self
     }
 
@@ -741,60 +693,60 @@ impl Scan {
     #[must_use]
     pub fn options(&self) -> ScanOptions {
         ScanOptions {
-            chunking: self.chunking,
-            expected_workers: self.expected_workers,
-            row_idx_offset: self.row_idx_offset,
-            late_mat_gate: self.late_mat_gate,
-            kv_cache: self.kv_cache.clone(),
-            metadata_cache: Some(Arc::clone(self.scheduler.metadata_cache())),
-            max_concurrent_lazy_scouts: self.max_concurrent_lazy_scouts,
+            chunking: self.work.chunking,
+            expected_workers: self.work.expected_workers,
+            row_idx_offset: self.work.row_idx_offset,
+            late_mat_gate: self.work.late_mat_gate,
+            kv_cache: self.work.kv_cache.clone(),
+            metadata_cache: Some(Arc::clone(self.work.scheduler.metadata_cache())),
+            max_concurrent_lazy_scouts: self.work.max_concurrent_lazy_scouts,
         }
     }
 
     /// Attaches a shared [`ScanKvCache`] to this [`Scan`].
     #[must_use]
     pub fn with_kv_cache(mut self, kv_cache: Arc<ScanKvCache>) -> Self {
-        self.kv_cache = Some(kv_cache);
+        self.work.kv_cache = Some(kv_cache);
         self
     }
 
     /// Returns the optional [`ScanKvCache`] attached to this [`Scan`].
     #[must_use]
     pub const fn kv_cache(&self) -> Option<&Arc<ScanKvCache>> {
-        self.kv_cache.as_ref()
+        self.work.kv_cache.as_ref()
     }
 
     /// Configures the sans-IO [`LateMatCostGate`] governing 1-RTT fusion vs. 2-RTT late materialization.
     #[must_use]
     pub const fn with_late_mat_gate(mut self, gate: LateMatCostGate) -> Self {
-        self.late_mat_gate = gate;
+        self.work.late_mat_gate = gate;
         self
     }
 
     /// Configures the [`LateMaterializationMode`] (`Adaptive`, `AlwaysLate`, or `AlwaysFuseSingleRtt`).
     #[must_use]
     pub const fn with_late_materialization_mode(mut self, mode: LateMaterializationMode) -> Self {
-        self.late_mat_gate = self.late_mat_gate.with_mode(mode);
+        self.work.late_mat_gate = self.work.late_mat_gate.with_mode(mode);
         self
     }
 
     /// Returns the configured [`LateMatCostGate`].
     #[must_use]
     pub const fn late_mat_gate(&self) -> LateMatCostGate {
-        self.late_mat_gate
+        self.work.late_mat_gate
     }
 
     /// Configures output batch [`Chunking`] (used to bound fan-out batch sizes under [`Emit::Unnest`]).
     #[must_use]
     pub const fn with_chunking(mut self, chunking: Chunking) -> Self {
-        self.chunking = chunking;
+        self.work.chunking = chunking;
         self
     }
 
     /// Returns the configured [`Chunking`] contract.
     #[must_use]
     pub const fn chunking(&self) -> Chunking {
-        self.chunking
+        self.work.chunking
     }
 
     /// Hints the expected number of concurrent workers joining this [`Scan`] so the first worker
@@ -802,52 +754,52 @@ impl Scan {
     #[must_use]
     /// Overrides the expected concurrent worker count for this scan.
     pub fn with_expected_workers(mut self, expected_workers: usize) -> Self {
-        self.expected_workers = expected_workers.max(1);
+        self.work.expected_workers = expected_workers.max(1);
         self
     }
 
     /// Returns the expected concurrent worker count for this scan.
     #[must_use]
     pub const fn expected_workers(&self) -> usize {
-        self.expected_workers
+        self.work.expected_workers
     }
 
     /// Returns the scan's requested row limit, if any.
     #[must_use]
     pub const fn requested_limit(&self) -> Option<u64> {
-        self.requested_limit
+        self.shape.requested_limit
     }
 
     /// Returns `true` when any pushed conjunct carries a dynamic filter subscription.
     #[must_use]
     pub fn has_dynamic_filters(&self) -> bool {
-        self.conjunct_dyn_updates.iter().any(Option::is_some)
+        self.work.conjunct_dyn_updates.iter().any(Option::is_some)
     }
 
     /// Returns `true` when this scan runs with a TopK / priority ordering.
     #[must_use]
     pub const fn has_priority_order(&self) -> bool {
-        self.priority_order.is_some()
+        self.shape.priority_order.is_some()
     }
 
     /// Shares an existing [`ConjunctEwmaTable`] across scans (e.g. across partitioned file scans
     /// or repeated query executions).
     #[must_use]
     pub fn with_ewma(mut self, ewma: Arc<ConjunctEwmaTable>) -> Self {
-        self.ewma = ewma;
+        self.work.ewma = ewma;
         self
     }
 
     /// Returns the scan's shared [`ConjunctEwmaTable`].
     #[must_use]
     pub fn ewma(&self) -> &Arc<ConjunctEwmaTable> {
-        &self.ewma
+        &self.work.ewma
     }
 
     /// Returns the [`VortexSession`] configured on this `Scan`.
     #[must_use]
     pub fn session(&self) -> &VortexSession {
-        &self.session
+        &self.work.session
     }
 
     /// Creates a `Splitter` to partition `plan` into `n` distributed splits.
@@ -859,43 +811,22 @@ impl Scan {
     /// Spawns a new `Worker` sharing this scan's `Frontier`, `IoScheduler`, `DynamicFilter`, and `CanonicalSlots`.
     #[must_use]
     pub fn worker(&self) -> Worker {
-        Worker::new_with_host(
-            Arc::clone(&self.frontier),
-            Arc::clone(&self.steal_pool),
-            Arc::clone(&self.blueprint),
-            &self.scheduler,
-            Arc::clone(&self.io_scope),
-            self.session.clone(),
-            Arc::clone(&self.canonical_slots),
-            Arc::clone(&self.ewma),
-            self.output.clone(),
-            Arc::clone(&self.active_workers),
-            self.expected_workers,
-            Arc::clone(&self.telemetry),
-            Arc::clone(&self.cancelled),
-            Arc::clone(&self.dict_filter_cache),
-            Arc::clone(&self.conjunct_dyn_updates),
-            self.priority_order.clone(),
-            self.row_idx_offset,
-            self.chunking,
-            self.late_mat_gate,
-            self.kv_cache.clone(),
-            self.max_concurrent_lazy_scouts,
-        )
-        .expanding(
-            Arc::clone(&self.request),
-            match self.plan.as_ref() {
+        self.started.store(true, Ordering::Relaxed);
+        Worker::bind(
+            &self.work,
+            self.shape.priority_order.clone(),
+            match self.shape.root.as_ref() {
                 Plan::Lazy(root) => Some(Arc::clone(root)),
                 _ => None,
             },
         )
     }
 
-    /// Announces prospective [`IoRequest`] targets on this scan's shared [`IoScope`] via
+    /// Announces prospective [`IoRequest`] targets on this scan's shared [`crate::io::IoScope`] via
     /// [`IoIntent::Announce`] (`seed_priority == None`), enabling column-major coalescing across
     /// chunks on the first worker's `Fetch` without initiating speculative physical reads.
     pub fn announce_reads(&self, reqs: impl IntoIterator<Item = IoRequest>) {
-        let mut session = self.scheduler.session(self.io_scope.as_ref());
+        let mut session = self.work.scheduler.session(self.work.io_scope.as_ref());
         let mut any = false;
         for req in reqs {
             let _ = session.submit_placed(req.target, IoIntent::Announce, req.placement());
@@ -907,8 +838,9 @@ impl Scan {
             any = true;
         }
         if any {
-            self.scheduler
-                .flush(&mut session, Some(self.io_scope.as_ref()));
+            self.work
+                .scheduler
+                .flush(&mut session, Some(self.work.io_scope.as_ref()));
         }
     }
 
@@ -916,22 +848,22 @@ impl Scan {
     /// retained `IoScope` buffers, buffered `OrderBuffer` batches, `CanonicalSlots`, and
     /// `dict_filter_cache` entries (`P0-3`).
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.telemetry.mark_cancelled_early();
-        self.io_scope.clear();
-        if let Some(ob) = self.output.order_buffer() {
+        self.work.cancelled.store(true, Ordering::Release);
+        self.work.telemetry.mark_cancelled_early();
+        self.work.io_scope.clear();
+        if let Some(ob) = self.work.output.order_buffer() {
             ob.cancel();
         }
-        self.canonical_slots.clear();
-        self.dict_filter_cache.clear();
-        self.frontier.notify_waiters();
-        self.steal_pool.notify_all();
+        self.work.canonical_slots.clear();
+        self.work.dict_filter_cache.clear();
+        self.work.frontier.notify_waiters();
+        self.work.steal_pool.notify_all();
     }
 
     /// Returns `true` if [`Self::cancel`] has been called.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.work.cancelled.load(Ordering::Acquire)
     }
 
     /// Returns `true` while the scan still has unclaimed work units (or expanding scouts /
@@ -939,7 +871,7 @@ impl Scan {
     #[must_use]
     pub fn has_unclaimed_work(&self) -> bool {
         !self.is_cancelled()
-            && (self.frontier.has_unclaimed_work() || self.steal_pool.total_len() > 0)
+            && (self.work.frontier.has_unclaimed_work() || self.work.steal_pool.total_len() > 0)
     }
 
     /// Returns the number of unclaimed work units currently queued on the scan frontier plus
@@ -949,9 +881,10 @@ impl Scan {
         if self.is_cancelled() {
             0
         } else {
-            self.frontier
+            self.work
+                .frontier
                 .unclaimed_work()
-                .saturating_add(self.steal_pool.total_len())
+                .saturating_add(self.work.steal_pool.total_len())
         }
     }
 
@@ -959,41 +892,52 @@ impl Scan {
     /// unclaimed `ConcatRun` chunks, or stealable worker slots.
     #[must_use]
     pub fn is_exhausted(&self) -> bool {
-        self.is_cancelled() || (self.frontier.is_exhausted() && self.steal_pool.total_len() == 0)
+        self.is_cancelled()
+            || (self.work.frontier.is_exhausted() && self.work.steal_pool.total_len() == 0)
     }
 
     /// Returns a live [`HostScanTelemetry`] snapshot aggregated across all workers.
     #[must_use]
     pub fn telemetry(&self) -> HostScanTelemetry {
-        let mut telemetry = self.telemetry.snapshot();
-        if let Some(pruned) = &self.request.pruned {
+        let mut telemetry = self.work.telemetry.snapshot();
+        if let Some(pruned) = &self.work.request.pruned {
             telemetry.zones_pruned_static += pruned.static_zones();
             telemetry.zones_pruned_dynamic += pruned.dynamic_zones();
         }
         telemetry
     }
 
-    /// Returns the shared `IoScheduler`.
+    /// Membership index counters for this execution, if requested.
+    #[must_use]
+    pub fn index_probes(&self) -> Option<crate::format::IndexProbeCounts> {
+        self.work
+            .request
+            .index_probes
+            .as_ref()
+            .map(|counter| counter.snapshot())
+    }
+
+    /// Returns the shared IoScheduler.
     #[must_use]
     pub fn scheduler(&self) -> &Arc<IoScheduler> {
-        &self.scheduler
+        &self.work.scheduler
     }
 
     /// Returns the `OrderMode`.
     #[must_use]
     pub fn order_mode(&self) -> OrderMode {
-        self.order_mode
+        self.shape.order_mode
     }
 
     /// Returns the `Blueprint`.
     #[must_use]
     pub fn blueprint(&self) -> &Arc<Blueprint> {
-        &self.blueprint
+        &self.work.request.blueprint
     }
 
     /// Returns the root `Plan`.
     #[must_use]
     pub fn plan(&self) -> &Arc<Plan> {
-        &self.plan
+        &self.shape.root
     }
 }

@@ -7,6 +7,7 @@ pub mod traits;
 pub mod unnest;
 
 mod chunk_deletes;
+mod domain;
 mod is_sorted_desc;
 mod pieces;
 mod preload_deletes;
@@ -23,6 +24,7 @@ pub use chunk_deletes::ChunkDeletes;
 pub use combinators::{
     CastLeaf, ConstantEvidenceSource, ConstantLeaf, FieldMapping, RemapFieldTable, RowIdLeaf,
 };
+pub use domain::{RowDomain, RowSpan};
 pub use is_sorted_desc::IsSortedDescending;
 pub use query::ScanQuery;
 pub use runs::PlanRun;

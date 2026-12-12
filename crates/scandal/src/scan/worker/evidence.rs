@@ -15,7 +15,7 @@ use crate::scan::group_by::{
 impl Worker {
     #[inline]
     pub(super) fn current_dyn_gens(&self) -> SmallVec<[u64; 4]> {
-        (0..self.blueprint.conjuncts.len())
+        (0..self.request.blueprint.conjuncts.len())
             .map(|c_idx| self.conjunct_dyn_gen(c_idx))
             .collect()
     }
@@ -41,7 +41,7 @@ impl Worker {
 
         self.refresh_all_dynamic_proofs();
         let mut combined: Option<Mask> = None;
-        let num_conjuncts = self.blueprint.conjuncts.len();
+        let num_conjuncts = self.request.blueprint.conjuncts.len();
         for c_idx in 0..num_conjuncts {
             let Some(proof) = self
                 .conjunct_dyn_proofs
@@ -349,16 +349,16 @@ impl Worker {
                 }
 
                 let live_rows = RowSet::from_range(0..total_rows);
-                if self.blueprint.conjuncts.is_empty()
+                if self.request.blueprint.conjuncts.is_empty()
                     || !self.has_unsatisfied_conjuncts(&satisfaction)
                 {
                     let empty_res = ResolvedEvidence {
                         falsified_zones: vec![false; nzones],
                         falsified_dynamic: vec![false; nzones],
-                        satisfied_per_conjunct: vec![None; self.blueprint.conjuncts.len()],
+                        satisfied_per_conjunct: vec![None; self.request.blueprint.conjuncts.len()],
                         index_per_conjunct: vec![
                             IndexEvidence::Unknown;
-                            self.blueprint.conjuncts.len()
+                            self.request.blueprint.conjuncts.len()
                         ],
                     };
                     let out = self.finish_scout_indexed(
@@ -499,8 +499,8 @@ impl Worker {
                 // Neither the node's summary nor its cache identity includes
                 // deletes supplied by the caller at expansion time.
                 let pending_deletes = self.request.deletes.is_some() && self.is_lazy_root(lazy);
-                if !pending_deletes && self.blueprint.is_aggregate() && !has_any_filter {
-                    let bp = Arc::clone(&self.blueprint);
+                if !pending_deletes && self.request.blueprint.is_aggregate() && !has_any_filter {
+                    let bp = Arc::clone(&self.request.blueprint);
                     let reqs = bp.aggregates();
                     let summaries: Vec<Option<Scalar>> =
                         reqs.iter().map(|req| lazy.summarize(req)).collect();
@@ -601,7 +601,7 @@ impl Worker {
         for (z, &falsified) in resolved.falsified_zones.iter().enumerate().take(nzones) {
             if falsified {
                 zone_live[z] = false;
-                if self.blueprint.is_aggregate() {
+                if self.request.blueprint.is_aggregate() {
                     self.stats.zones_folded_zero_io += 1;
                 }
                 if resolved.falsified_dynamic.get(z).copied().unwrap_or(false) {
@@ -653,7 +653,7 @@ impl Worker {
                     && idx_rows.intersect(&RowSet::from_range(r)).is_empty()
                 {
                     *is_live = false;
-                    if self.blueprint.is_aggregate() {
+                    if self.request.blueprint.is_aggregate() {
                         self.stats.zones_folded_zero_io += 1;
                     }
                     if any_dyn_index {
@@ -718,7 +718,7 @@ impl Worker {
         }
 
         // 3. Zero-I/O aggregate summaries on per-zone satisfied zones.
-        if self.blueprint.is_aggregate()
+        if self.request.blueprint.is_aggregate()
             && data.preserves_physical_rows()
             && resolved
                 .index_per_conjunct
@@ -730,7 +730,7 @@ impl Worker {
                     zone_live[z]
                         && crate::scan::ScanAggState::can_pushdown(
                             !self.has_unsatisfied_conjuncts(&satisfaction)
-                                || (0..self.blueprint.conjuncts.len()).all(|c_idx| {
+                                || (0..self.request.blueprint.conjuncts.len()).all(|c_idx| {
                                     satisfaction
                                         .get(c_idx)
                                         .is_some_and(ConjunctSatisfaction::is_all)
@@ -753,7 +753,7 @@ impl Worker {
                 let waker = Waker::noop();
                 let mut cx = Context::from_waker(waker);
 
-                let bp = Arc::clone(&self.blueprint);
+                let bp = Arc::clone(&self.request.blueprint);
                 let reqs = bp.aggregates();
                 let per_agg_partials: Vec<Option<Vec<Option<Scalar>>>> = {
                     let mut fut = evidence.eval_aggregates(reqs, &live_mask, &mut io_cx);
@@ -817,7 +817,7 @@ impl Worker {
         }
 
         // 3b. Zero-I/O constant-zone folding for single-key `Emit::GroupBy` (`GROUP BY` / `DISTINCT`).
-        if let crate::plan::Emit::GroupBy { keys, aggs } = self.blueprint.emit.clone()
+        if let crate::plan::Emit::GroupBy { keys, aggs } = self.request.blueprint.emit.clone()
             && keys.len() == 1
             && !keys[0].dtype().is_float()
             && data.preserves_physical_rows()
@@ -832,7 +832,7 @@ impl Worker {
                     zone_live[z]
                         && crate::scan::ScanAggState::can_pushdown(
                             !self.has_unsatisfied_conjuncts(&satisfaction)
-                                || (0..self.blueprint.conjuncts.len()).all(|c_idx| {
+                                || (0..self.request.blueprint.conjuncts.len()).all(|c_idx| {
                                     satisfaction
                                         .get(c_idx)
                                         .is_some_and(ConjunctSatisfaction::is_all)
@@ -1032,7 +1032,12 @@ impl Worker {
                 )?;
                 return Ok(());
             }
-            if !plan_has_multi_child_split(&data) {
+            // A zone-only range gives row_idx and unnest page guards the wrong
+            // origin because live rows still address the entire data plan.
+            if !plan_has_multi_child_split(&data)
+                && !self.request.blueprint.is_unnest()
+                && !self.emit_depends_on_global_row_idx()
+            {
                 for z in 0..bounds.len() {
                     if let Some(zr) = bounds.range(z) {
                         let rev_start = row_range
@@ -1103,7 +1108,7 @@ impl Worker {
         if let Some(dp) = self.conjunct_dyn_proofs.get(c_idx).and_then(Option::as_ref) {
             return !dp.single_path_null_can_satisfy;
         }
-        !self.blueprint.conjuncts[c_idx].single_path_null_can_satisfy
+        !self.request.blueprint.conjuncts[c_idx].single_path_null_can_satisfy
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1119,7 +1124,7 @@ impl Worker {
     ) -> Option<VortexResult<ResolvedEvidence>> {
         self.refresh_all_dynamic_proofs();
         let nzones = bounds.len();
-        let n_conj = self.blueprint.conjuncts.len();
+        let n_conj = self.request.blueprint.conjuncts.len();
         let mut falsified_zones = vec![false; nzones];
         let mut falsified_dynamic = vec![false; nzones];
         let mut satisfied_per_conjunct = vec![None; n_conj];
@@ -1138,7 +1143,7 @@ impl Worker {
             {
                 continue;
             }
-            let conj = &self.blueprint.conjuncts[c_idx];
+            let conj = &self.request.blueprint.conjuncts[c_idx];
             let dyn_proof = self.conjunct_dyn_proofs.get(c_idx).and_then(Option::as_ref);
             let is_dynamic = dyn_proof.is_some();
             let (eval_expr, falsify_opt, satisfy_opt, roi_cols, allow_index) =
@@ -1322,7 +1327,7 @@ impl Worker {
     ) -> PinnedNodeFuture<dyn EvidenceSource, EvidenceTaskArgs, VortexResult<ResolvedEvidence>>
     {
         self.refresh_all_dynamic_proofs();
-        let blueprint = Arc::clone(&self.blueprint);
+        let blueprint = Arc::clone(&self.request.blueprint);
         let mut conj_specs = Vec::with_capacity(blueprint.conjuncts.len());
         for (c_idx, conj) in blueprint.conjuncts.iter().enumerate() {
             let skip = only_conjunct.is_some_and(|(only, _)| only != c_idx)
@@ -1668,7 +1673,7 @@ impl Worker {
     fn estimate_scout_index_bytes(&mut self, evidence: &dyn EvidenceSource) -> usize {
         self.refresh_all_dynamic_proofs();
         let mut total = 0usize;
-        for (c_idx, conj) in self.blueprint.conjuncts.iter().enumerate() {
+        for (c_idx, conj) in self.request.blueprint.conjuncts.iter().enumerate() {
             let eval_expr = self
                 .conjunct_dyn_proofs
                 .get(c_idx)
@@ -1762,7 +1767,13 @@ impl Worker {
             SatisfactionVec::new(),
         );
         if empty_state
-            .collect_reads_masked(&self.blueprint, data, live_rows, filter_cols, &mut reqs)
+            .collect_reads_masked(
+                &self.request.blueprint,
+                data,
+                live_rows,
+                filter_cols,
+                &mut reqs,
+            )
             .is_ok()
             && !reqs.is_empty()
         {

@@ -31,7 +31,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
-use vortex_array::arrays::{Chunked, ChunkedArray, PrimitiveArray};
+use vortex_array::arrays::{Chunked, PrimitiveArray};
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
@@ -73,7 +73,7 @@ use super::compute::{
     PlanPath, Step, WorkerExecutor, col_mask_contains_path, masks_for_plan, peel_dict_plan,
     plan_dtype, resolve_path_in_plan, step_list_element_masks,
 };
-use super::driver::{OutputControl, PriorityOrder, Progress};
+use super::driver::{OutputControl, PriorityOrder, Progress, Work};
 use super::frontier::{
     ConcatRun, Frontier, FrontierWork, Lease, LeaseEvidenceVec, RetainedEvidence, SatisfactionVec,
     Scout,
@@ -427,8 +427,7 @@ pub struct Worker {
     steal_pool: Arc<StealPool>,
     deque: Arc<WorkerDeque>,
     steal_victim_hint: usize,
-    blueprint: Arc<Blueprint>,
-    /// The request lazy nodes expand for.
+    /// The compiled query shared by execution and lazy expansion.
     request: Arc<ScanRequest>,
     /// The plan's root, when lazy: the one node that gets the request's deletes.
     root: Option<Arc<dyn LazyNode>>,
@@ -518,7 +517,7 @@ impl Worker {
         let output = match order_buffer {
             Some(buffer) => OutputControl::RowOrdered {
                 buffer,
-                reverse_rows: false,
+                reverse_row_count: None,
             },
             None => {
                 let remaining = row_limit
@@ -530,64 +529,30 @@ impl Worker {
                 }
             }
         };
-        let conjunct_dyn_updates: Arc<[Option<DynamicExprUpdates>]> = blueprint
-            .conjuncts
-            .iter()
-            .map(|c| DynamicExprUpdates::new(&c.eval))
-            .collect();
-        Self::new_with_host(
+        let mut work = Work::new(
             frontier,
-            StealPool::new(),
-            blueprint,
-            scheduler,
-            Arc::new(scheduler.scope()),
-            WORKER_SESSION.clone(),
-            canonical_slots,
-            ewma,
+            Arc::new(ScanRequest::new(blueprint)),
+            Arc::clone(scheduler),
             output,
-            Arc::new(AtomicUsize::new(0)),
-            1,
-            Arc::new(SharedScanTelemetry::new()),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(super::compute::ShardedDictFilterCache::new()),
-            conjunct_dyn_updates,
-            None,
-            0,
-            super::Scan::DEFAULT_CHUNKING,
-            LateMatCostGate::new(),
-            None,
-            1,
-        )
+        );
+        work.canonical_slots = canonical_slots;
+        work.ewma = ewma;
+        Self::bind(&work, None, None)
     }
 
+    /// Attach worker-local slots, dynamic proofs and pending operations to one execution.
     #[must_use]
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn new_with_host(
-        frontier: Arc<Frontier>,
-        steal_pool: Arc<StealPool>,
-        blueprint: Arc<Blueprint>,
-        scheduler: &Arc<IoScheduler>,
-        io_scope: Arc<IoScope>,
-        session: VortexSession,
-        canonical_slots: Arc<CanonicalSlots>,
-        ewma: Arc<ConjunctEwmaTable>,
-        output: OutputControl,
-        active_workers: Arc<AtomicUsize>,
-        expected_workers: usize,
-        telemetry: Arc<SharedScanTelemetry>,
-        cancelled: Arc<AtomicBool>,
-        dict_filter_cache: SharedDictFilterCache,
-        conjunct_dyn_updates: Arc<[Option<DynamicExprUpdates>]>,
+    pub(in crate::scan) fn bind(
+        work: &Work,
         priority_order: Option<PriorityOrder>,
-        row_idx_offset: u64,
-        chunking: Chunking,
-        late_mat_gate: LateMatCostGate,
-        kv_cache: Option<Arc<ScanKvCache>>,
-        max_concurrent_lazy_scouts: usize,
+        root: Option<Arc<dyn LazyNode>>,
     ) -> Self {
-        let worker_idx = active_workers.fetch_add(1, Ordering::AcqRel);
-        let deque = steal_pool.register();
-        let io_session = scheduler.session(io_scope.as_ref());
+        let blueprint = &work.request.blueprint;
+        let conjunct_dyn_updates = &work.conjunct_dyn_updates;
+        let session = work.session.clone();
+        let worker_idx = work.active_workers.fetch_add(1, Ordering::AcqRel);
+        let deque = work.steal_pool.register();
+        let io_session = work.scheduler.session(work.io_scope.as_ref());
         let wake_queue = WaitQueue::new();
         let wake_bridge = Arc::new(WorkerWakeBridge {
             queue: wake_queue.clone(),
@@ -638,16 +603,15 @@ impl Worker {
             }
         }
         Self {
-            frontier,
-            steal_pool,
+            frontier: Arc::clone(&work.frontier),
+            steal_pool: Arc::clone(&work.steal_pool),
             deque,
             steal_victim_hint: worker_idx.wrapping_add(1),
-            request: Arc::new(ScanRequest::new(Arc::clone(&blueprint))),
-            root: None,
-            blueprint: Arc::clone(&blueprint),
-            scheduler: Arc::clone(scheduler),
+            request: Arc::clone(&work.request),
+            root,
+            scheduler: Arc::clone(&work.scheduler),
             io_session,
-            io_scope,
+            io_scope: Arc::clone(&work.io_scope),
             io_dirty: false,
             last_coalesce_max_size: None,
             last_object_rtt_ns: 0,
@@ -657,17 +621,17 @@ impl Worker {
             wave_in_flight: false,
             last_slot_est_bytes: 0,
             order_buffer_backpressured: false,
-            canonical_slots,
-            ewma,
-            output,
-            active_workers,
-            expected_workers: expected_workers.max(1),
-            telemetry,
+            canonical_slots: Arc::clone(&work.canonical_slots),
+            ewma: Arc::clone(&work.ewma),
+            output: work.output.clone(),
+            active_workers: Arc::clone(&work.active_workers),
+            expected_workers: work.expected_workers.max(1),
+            telemetry: Arc::clone(&work.telemetry),
             flushed_telemetry: HostScanTelemetry::default(),
-            cancelled,
+            cancelled: Arc::clone(&work.cancelled),
             slots: Vec::with_capacity(4),
-            dict_filter_cache,
-            conjunct_dyn_updates,
+            dict_filter_cache: Arc::clone(&work.dict_filter_cache),
+            conjunct_dyn_updates: Arc::clone(&work.conjunct_dyn_updates),
             conjunct_dyn_proofs,
             cached_dynamic_zone_falsify: None,
             wake_queue,
@@ -679,11 +643,11 @@ impl Worker {
             exec_ctx: ExecutionCtx::new(session.clone()),
             session,
             priority_order,
-            row_idx_offset,
-            chunking,
-            late_mat_gate,
-            kv_cache,
-            max_concurrent_lazy_scouts: max_concurrent_lazy_scouts.max(1),
+            row_idx_offset: work.row_idx_offset,
+            chunking: work.chunking,
+            late_mat_gate: work.late_mat_gate,
+            kv_cache: work.kv_cache.clone(),
+            max_concurrent_lazy_scouts: work.max_concurrent_lazy_scouts.max(1),
             cached_lazy_query: None,
             prepared_indexes: FxHashMap::default(),
         }
@@ -737,7 +701,7 @@ impl Worker {
                 continue;
             }
             self.ewma.advance_dyn_gen(c_idx, cur_gen);
-            let conj = &self.blueprint.conjuncts[c_idx];
+            let conj = &self.request.blueprint.conjuncts[c_idx];
             let snap_eval = Blueprint::snapshot_dynamic_expr(&conj.eval);
             let falsify_proof = compile_falsify(&snap_eval, &self.session).and_then(|p| {
                 crate::compile::evidence::CompiledProof::compile(p)
@@ -823,6 +787,7 @@ impl Worker {
             return cached.clone();
         }
         let prepared = self
+            .request
             .blueprint
             .conjuncts
             .get(c_idx)
@@ -845,14 +810,11 @@ impl Worker {
         {
             Arc::clone(cached_q)
         } else {
-            let built = Arc::new(crate::plan::ScanQuery::from_blueprint(
-                &self.blueprint,
-                lazy_dtype,
-            ));
+            let built = Arc::new(self.request.expansion_query(lazy_dtype));
             self.cached_lazy_query = Some((lazy_dtype.clone(), cur_gens, Arc::clone(&built)));
             built
         };
-        let conjuncts = &self.blueprint.conjuncts;
+        let conjuncts = &self.request.blueprint.conjuncts;
         ResidualConjuncts::new(conjuncts.len(), satisfaction).lazy_query(
             base,
             has_row_restriction,
@@ -863,19 +825,20 @@ impl Worker {
     #[inline]
     fn lease_runtime(&self) -> LeaseRuntime {
         LeaseRuntime {
-            blueprint: Arc::clone(&self.blueprint),
+            blueprint: Arc::clone(&self.request.blueprint),
             canonical_slots: Arc::clone(&self.canonical_slots),
             ewma: Arc::clone(&self.ewma),
             dict_filter_cache: Arc::clone(&self.dict_filter_cache),
             conjunct_dyn_gens: self.current_dyn_gens_arc(),
             row_idx_offset: self.row_idx_offset,
+            reverse_row_count: self.output.reverse_row_count(),
             session: self.session.clone(),
         }
     }
 
     #[inline]
     fn ensure_satisfaction_len(&self, sat: &mut SatisfactionVec) {
-        let want = self.blueprint.conjuncts.len();
+        let want = self.request.blueprint.conjuncts.len();
         if sat.len() < want {
             sat.resize(want, ConjunctSatisfaction::None);
         }
@@ -883,7 +846,7 @@ impl Worker {
 
     #[inline]
     fn has_unsatisfied_conjuncts(&self, sat: &[ConjunctSatisfaction]) -> bool {
-        ResidualConjuncts::new(self.blueprint.conjuncts.len(), sat).any_remaining()
+        ResidualConjuncts::new(self.request.blueprint.conjuncts.len(), sat).any_remaining()
     }
 
     #[inline]
@@ -909,7 +872,7 @@ impl Worker {
 
     #[inline]
     fn is_past_limit_cutoff(&self, row_start: u64) -> bool {
-        if self.blueprint.is_unnest() {
+        if self.request.blueprint.is_unnest() {
             // Under `Emit::Unnest`, parent row ordinals do not 1:1 bound unnested output rows
             // (early parent rows can unnest to 0 rows), so disable speculative parent cutoff.
             return self.output.is_done();
@@ -933,7 +896,7 @@ impl Worker {
         if total == 0 {
             return Ok(());
         }
-        if self.blueprint.is_unnest() {
+        if self.request.blueprint.is_unnest() {
             if let Some(chunked) = arr.as_opt::<Chunked>() {
                 let mut rem = total;
                 for sub_chunk in chunked.chunks() {
@@ -1084,6 +1047,14 @@ impl Worker {
         }
     }
 
+    fn in_delivery_order(&self, arr: ArrayRef) -> VortexResult<ArrayRef> {
+        if self.output.is_reverse_rows() && arr.len() > 1 {
+            arr.take(PrimitiveArray::from_iter((0..arr.len() as u64).rev()).into_array())
+        } else {
+            Ok(arr)
+        }
+    }
+
     pub(super) fn stage_folded_batch(
         &mut self,
         row_range: Range<u64>,
@@ -1099,17 +1070,8 @@ impl Worker {
             return Ok(());
         }
         match self.output.clone() {
-            OutputControl::RowOrdered {
-                buffer: ob,
-                reverse_rows,
-            } => {
-                let arr = if reverse_rows && arr.len() > 1 {
-                    let rev_idx =
-                        PrimitiveArray::from_iter((0..arr.len() as u64).rev()).into_array();
-                    arr.take(rev_idx)?
-                } else {
-                    arr
-                };
+            OutputControl::RowOrdered { buffer: ob, .. } => {
+                let arr = self.in_delivery_order(arr)?;
                 let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
                 let guard = span_guard.unwrap_or_else(|| ob.guard(row_range));
                 guard.emit_batch(n, arr, 0);
@@ -1686,13 +1648,12 @@ impl Worker {
                                 && sub_end > guard.range().start
                                 && sub_end < guard.range().end
                             {
-                                let mut chunks = mem::take(&mut state.pending_unnest_subpages);
-                                let combined = if chunks.len() == 1 {
-                                    chunks.remove(0)
-                                } else {
-                                    let dtype = chunks[0].dtype().clone();
-                                    ChunkedArray::try_new(chunks, dtype)?.into_array()
-                                };
+                                let chunks = mem::take(&mut state.pending_unnest_subpages);
+                                let combined = LeaseState::combine_unnest_pages(
+                                    chunks,
+                                    self.output.is_reverse_rows(),
+                                )?;
+                                let combined = self.in_delivery_order(combined)?;
                                 let n = u64::try_from(combined.len()).unwrap_or(u64::MAX);
                                 guard.advance(sub_end, n, combined);
                             }
@@ -1787,9 +1748,12 @@ impl Worker {
                                 } else {
                                     let mut chunks = mem::take(&mut state.pending_unnest_subpages);
                                     chunks.push(arr);
-                                    let dtype = chunks[0].dtype().clone();
-                                    ChunkedArray::try_new(chunks, dtype)?.into_array()
+                                    LeaseState::combine_unnest_pages(
+                                        chunks,
+                                        self.output.is_reverse_rows(),
+                                    )?
                                 };
+                                let combined = self.in_delivery_order(combined)?;
                                 let n = u64::try_from(combined.len()).unwrap_or(u64::MAX);
                                 if let Some(guard) = &mut state.span_guard {
                                     guard.advance(sub_end, n, combined);
@@ -1827,6 +1791,7 @@ impl Worker {
                                 && state.pending_unnest_subpages.is_empty()
                                 && guard_range.start == ob.next_expected_row()
                             {
+                                let arr = self.in_delivery_order(arr)?;
                                 self.after_unnest_offsets_resolved(
                                     state,
                                     target,
@@ -1907,7 +1872,7 @@ impl Worker {
                         Ok(None)
                     }
                     DecodedOutput::AggregateBatch(agg_arr) => {
-                        let bp = Arc::clone(&self.blueprint);
+                        let bp = Arc::clone(&self.request.blueprint);
                         let reqs = bp.aggregates();
                         self.agg_state
                             .fold_batch(&agg_arr, reqs, &mut self.exec_ctx)?;
@@ -1944,7 +1909,7 @@ impl Worker {
                 }
                 DecodedOutput::AggregateRows(count) => {
                     if let Some(rc) = result_cache {
-                        let reqs = self.blueprint.aggregates();
+                        let reqs = self.request.blueprint.aggregates();
                         let mut lease_agg = ScanAggState::try_new(reqs)?;
                         lease_agg.fold_row_count(count)?;
                         if let Ok(partials) = lease_agg.export_partials() {
@@ -1962,7 +1927,7 @@ impl Worker {
                     Ok(None)
                 }
                 DecodedOutput::AggregateBatch(agg_arr) => {
-                    let bp = Arc::clone(&self.blueprint);
+                    let bp = Arc::clone(&self.request.blueprint);
                     let reqs = bp.aggregates();
                     if let Some(rc) = result_cache {
                         let mut lease_agg = ScanAggState::try_new(reqs)?;
@@ -1988,18 +1953,8 @@ impl Worker {
                         self.maybe_enqueue_array_result_cache(rc, &arr);
                     }
                     match self.output.clone() {
-                        OutputControl::RowOrdered {
-                            buffer: ob,
-                            reverse_rows,
-                        } => {
-                            let arr = if reverse_rows && arr.len() > 1 {
-                                let rev_idx =
-                                    PrimitiveArray::from_iter((0..arr.len() as u64).rev())
-                                        .into_array();
-                                arr.take(rev_idx)?
-                            } else {
-                                arr
-                            };
+                        OutputControl::RowOrdered { buffer: ob, .. } => {
+                            let arr = self.in_delivery_order(arr)?;
                             let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
                             let guard = span_guard.unwrap_or_else(|| ob.guard(row_range));
                             guard.emit_batch(n, arr, 0);
@@ -2023,7 +1978,7 @@ impl Worker {
                             remaining: None, ..
                         } => {
                             if self.ready_batches.is_empty()
-                                && (!self.blueprint.is_unnest()
+                                && (!self.request.blueprint.is_unnest()
                                     || arr.len() <= self.unnest_chunk_max_rows())
                             {
                                 return Ok(Some(arr));
@@ -2090,7 +2045,7 @@ impl Worker {
                         self.telemetry.mark_cancelled_early();
                     }
                     let take_usize = usize::try_from(claimed).unwrap_or(arr.len());
-                    if self.blueprint.is_unnest() {
+                    if self.request.blueprint.is_unnest() {
                         return Ok(Some(super::unnest::slice_unnest_batch(
                             &arr,
                             0..take_usize,
@@ -2365,9 +2320,9 @@ impl Worker {
             return Ok(());
         }
         let order = self.ewma.ordered_conjuncts_with_priors(
-            self.blueprint.conjuncts.len(),
+            self.request.blueprint.conjuncts.len(),
             0,
-            &self.blueprint.conjunct_priors,
+            &self.request.blueprint.conjunct_priors,
         );
         let active_rows = state.lease.live_rows.clone();
         self.advance_filter_step(state, order.to_vec(), 0, active_rows, bufs, false)
@@ -2579,14 +2534,14 @@ impl Worker {
                 }
 
                 if !self.runahead_initialized {
-                    let ewma_cold = (0..self.blueprint.conjuncts.len())
+                    let ewma_cold = (0..self.request.blueprint.conjuncts.len())
                         .all(|c_idx| self.ewma.selectivity_ppm(c_idx, 0).is_none());
                     let cold_ewma_probe = ewma_cold
                         && self.stats.late_mat_morsels > 0
                         && self.stats.fused_single_rtt_morsels == 0
                         && self.late_mat_gate.mode
                             == crate::kernel::LateMaterializationMode::Adaptive
-                        && !self.blueprint.conjuncts.is_empty();
+                        && !self.request.blueprint.conjuncts.is_empty();
                     if cold_ewma_probe {
                         // Cold EWMA probe wave on adaptive late materialization: cap Wave 1 at
                         // 2 morsels (`last_slot_est_bytes * 2`) without marking

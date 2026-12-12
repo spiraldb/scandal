@@ -25,6 +25,8 @@ use crate::plan::{ColMask, DeleteSource, FieldId, LazyNode, ScanQuery};
 /// out, never which rows it returns.
 #[derive(Clone, Debug)]
 pub struct ScanRequest {
+    /// Execution-local callback for a deferred file open. Never retained by a layout.
+    pub(crate) keep_opened: Option<Arc<dyn super::KeepOpened>>,
     /// The compiled projection, filter and emit.
     pub blueprint: Arc<Blueprint>,
     /// The query's static conjuncts, known before the scan started.
@@ -66,6 +68,7 @@ impl ScanRequest {
     pub fn new(blueprint: Arc<Blueprint>) -> Self {
         let conjuncts: Arc<[CompiledConjunct]> = Arc::from(blueprint.conjuncts.as_slice());
         Self {
+            keep_opened: None,
             blueprint,
             static_conjuncts: Arc::clone(&conjuncts),
             open_conjuncts: conjuncts,
@@ -92,6 +95,20 @@ impl ScanRequest {
         self.scan_query
             .clone()
             .unwrap_or_else(|| Arc::new(ScanQuery::from_blueprint(&self.blueprint, dtype)))
+    }
+
+    /// Fresh dynamic snapshots for execution, retaining the host's resolved
+    /// field masks and ancestor constraints across each generation.
+    pub(crate) fn expansion_query(&self, dtype: &DType) -> ScanQuery {
+        let mut query = ScanQuery::from_blueprint(&self.blueprint, dtype);
+        if let Some(resolved) = &self.scan_query {
+            query.field_masks.clone_from(&resolved.field_masks);
+            query.inherit_restrictions(resolved);
+        }
+        if self.needs.row_address {
+            query = query.with_compaction_allowed(false);
+        }
+        query
     }
 
     /// The request for a node below the one this request was made for, that the scan needs only
@@ -127,6 +144,7 @@ impl ScanRequest {
     #[must_use]
     pub fn with_blueprint(self, blueprint: Arc<Blueprint>) -> Self {
         Self {
+            keep_opened: self.keep_opened,
             index_probes: self.index_probes,
             needs: self.needs,
             tuning: self.tuning,

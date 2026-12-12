@@ -155,9 +155,7 @@ pub(crate) fn execute_decode_lease(
             let arr = if is_direct_projection(&proj_expr, decoded.dtype()) {
                 decoded
             } else if expr_contains_row_idx(&proj_expr) {
-                let base = runtime
-                    .row_idx_offset
-                    .saturating_add(state.lease.row_range.start);
+                let base = runtime.row_idx_base(&state.lease);
                 let mut row_ids = Vec::with_capacity(decoded.len());
                 for run in live_rows.to_runs_vec() {
                     for r in run {
@@ -200,7 +198,7 @@ pub(crate) fn execute_decode_lease(
         Emit::Unnest(_) => execute_unnest_on_decoded_batch(
             decoded,
             &live_rows,
-            state.lease.row_range.start,
+            runtime.row_idx_base(&state.lease),
             runtime,
             exec_ctx,
         ),

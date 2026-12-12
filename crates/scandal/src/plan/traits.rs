@@ -1799,6 +1799,14 @@ pub enum PruneDecision {
 /// [`Plan::zone_aggregates`]) rather than inspecting footers or manifests. [`Self::expand`]
 /// plans the node for one query's [`ScanRequest`], reading what metadata it needs.
 pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
+    /// Can this node be shared by unrelated scans on independent hosts?
+    /// Opt in only for physical metadata whose expansions bind object ids in
+    /// the supplied I/O context. Nodes capturing a query, callback or scheduler
+    /// slot must retain the default.
+    fn is_reusable_metadata(&self) -> bool {
+        false
+    }
+
     /// The rows the node's plans address, before any deletes. A node that cannot know them
     /// without reading (an unopened file) answers an estimate and no `count` from
     /// [`Self::summarize`].
