@@ -51,9 +51,9 @@ use object_store::{
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::plan::AggRequest;
 #[cfg(feature = "probe")]
 use scandal::plan::SortOrder;
+use scandal::plan::{AggRequest, Plan};
 #[cfg(feature = "probe")]
 use scandal_datafusion::ScandalSortedProbeExec;
 use scandal_datafusion::{
@@ -1489,6 +1489,10 @@ async fn iceberg_puffin_dv_sql_and_zero_delete_gets_on_pruned_files() -> VortexR
     vortex_ensure!(
         registration_reads == 0,
         "Expected Iceberg registration to read no file, read {registration_reads} ranges"
+    );
+    vortex_ensure!(
+        matches!(ice_prov.table().plan().as_ref(), Plan::Lazy(_)),
+        "Expected the Iceberg table to register as one node"
     );
 
     let ctx = SessionContext::new_with_config(df_cfg);

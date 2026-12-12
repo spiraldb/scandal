@@ -23,8 +23,9 @@ use crate::IcebergPartitionEntry;
 impl ScandalTableProvider {
     /// Opens an Apache Iceberg v3 table from its manifest entries as one [`IcebergTable`] node:
     /// files the manifest prunes are never read, and deletion vectors are read only by scans
-    /// that keep their file. With the table's schema in `config`, registration reads no file;
-    /// without it, it reads the first data file's footer for the schema.
+    /// that keep their file. With the table's schema in `config`, registration reads no file
+    /// (and the table may have none); without it, it reads the first data file's footer for the
+    /// schema.
     pub async fn try_from_iceberg_partitions(
         store: Arc<dyn ObjectStore>,
         entries: impl IntoIterator<Item = IcebergPartitionEntry>,
@@ -38,11 +39,6 @@ impl ScandalTableProvider {
             }
         }))
         .await?;
-        if entries.is_empty() {
-            return Err(DataFusionError::Plan(
-                "an Iceberg table needs at least one data file".to_string(),
-            ));
-        }
         let session = config.session();
         let formats = entries
             .iter()
@@ -68,15 +64,18 @@ impl ScandalTableProvider {
                 .from_arrow_schema(schema)
                 .map_err(vortex_to_df_err)?,
             // The first data file says what the table holds.
-            None => io
-                .open(
-                    formats[0].as_ref(),
-                    io.objects[0],
-                    FileOpenOptions::default(),
-                )
-                .await?
-                .dtype()
-                .clone(),
+            None => match formats.first().zip(io.objects.first()) {
+                Some((format, &object)) => io
+                    .open(format.as_ref(), object, FileOpenOptions::default())
+                    .await?
+                    .dtype()
+                    .clone(),
+                None => {
+                    return Err(DataFusionError::Plan(
+                        "an Iceberg table with no data files needs its schema".to_string(),
+                    ));
+                }
+            },
         };
         let schema = exposed_schema(&config, &dtype)?;
         let has_deletion_vectors = entries.iter().any(|entry| entry.puffin_dv.is_some());

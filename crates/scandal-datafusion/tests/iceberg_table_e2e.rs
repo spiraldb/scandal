@@ -7,8 +7,9 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_select::filter::filter_record_batch;
 use bytes::Bytes;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::datasource::MemTable;
@@ -21,10 +22,11 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use scandal::compile::ZoneStats;
 use scandal::plan::{FieldId, Plan, SortOrder};
 use scandal_datafusion::{
-    IcebergDataFormat, IcebergPartitionEntry, ScandalExec, ScandalFormat, ScandalObjectEntry,
-    ScandalProbeHydrateExec, ScandalTableConfig, ScandalTableProvider, VortexZoneBloomIndex,
-    register_scandal_new_rules, register_scandal_rules,
+    IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation, ScandalExec, ScandalFormat,
+    ScandalObjectEntry, ScandalProbeHydrateExec, ScandalTableConfig, ScandalTableProvider,
+    VortexZoneBloomIndex, register_scandal_new_rules, register_scandal_rules,
 };
+use scandal_iceberg::PuffinDv;
 use vortex::VortexSessionDefault as _;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ChunkedArray;
@@ -101,10 +103,11 @@ fn write_vortex(batch: &RecordBatch) -> VortexResult<Bytes> {
     Ok(Bytes::copy_from_slice(frozen.as_slice()))
 }
 
-/// The table's files, written to one store, and their rows.
+/// The table's files, written to one store, their deletion vectors, and their live rows.
 struct Fixture {
     store: Arc<dyn ObjectStore>,
     objects: Vec<ScandalObjectEntry>,
+    deletes: Vec<Option<IcebergPuffinLocation>>,
     batches: Vec<RecordBatch>,
 }
 
@@ -128,8 +131,28 @@ impl Fixture {
         Ok(Self {
             store,
             objects,
+            deletes: vec![None; batches.len()],
             batches,
         })
+    }
+
+    /// Deletes `rows` of file `file` through a Puffin deletion vector, which only the Iceberg
+    /// registration reads.
+    async fn with_deletes(mut self, file: usize, rows: &[u64]) -> VortexResult<Self> {
+        let bytes = Bytes::from(PuffinDv::encode(&rows.iter().copied().collect())?);
+        let path = ObjectPath::from(format!("t/deletes/{file}.puffin"));
+        let len = u32::try_from(bytes.len()).map_err(|e| vortex_err!("{e}"))?;
+        self.store
+            .put(&path, bytes.into())
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        self.deletes[file] = Some(IcebergPuffinLocation::whole_object(path, len));
+        let batch = &self.batches[file];
+        let live = BooleanArray::from_iter(
+            (0..batch.num_rows() as u64).map(|row| Some(!rows.contains(&row))),
+        );
+        self.batches[file] = filter_record_batch(batch, &live).map_err(|e| vortex_err!("{e}"))?;
+        Ok(self)
     }
 
     /// The files as a directory.
@@ -160,7 +183,8 @@ impl Fixture {
             .objects
             .iter()
             .zip(&self.batches)
-            .map(|(object, batch)| {
+            .zip(&self.deletes)
+            .map(|((object, batch), deletes)| {
                 let column = |i: usize| {
                     batch
                         .column(i)
@@ -181,6 +205,9 @@ impl Fixture {
                     if let Some(stats) = column(i) {
                         entry = entry.with_column_bounds(FieldId(i), stats);
                     }
+                }
+                if let Some(deletes) = deletes {
+                    entry = entry.with_puffin_dv(deletes.clone());
                 }
                 entry
             });
@@ -304,6 +331,10 @@ async fn top_k_by_row_address() -> VortexResult<()> {
     let fixture = Fixture::new().await?;
     let sql = "SELECT k, p0, p1, p2, p3 FROM t ORDER BY h DESC LIMIT 7";
     let expected = fixture.oracle(sql, None).await?;
+    vortex_ensure!(
+        winners_in(&expected, 0) && winners_in(&expected, 1),
+        "the winners must come from both files: {expected:?}"
+    );
     for (name, provider) in [
         (
             "directory",
@@ -420,5 +451,134 @@ async fn bloom_index_by_row_range() -> VortexResult<()> {
         pruned.push(telemetry.zones_pruned_by_index);
     }
     vortex_ensure!(pruned[0] == pruned[1], "{pruned:?}");
+    Ok(())
+}
+
+/// Whether any of `rows` (each starting with `k`) is in file `file`.
+fn winners_in(rows: &[String], file: i64) -> bool {
+    rows.iter().any(|row| {
+        row.split('|')
+            .next()
+            .and_then(|k| k.parse::<i64>().ok())
+            .is_some_and(|k| (file * ROWS..(file + 1) * ROWS).contains(&k))
+    })
+}
+
+/// The `n` rows of file `file` with the highest `h`, as file-local row numbers.
+fn top_rows(file: i64, n: usize) -> Vec<u64> {
+    let mut rows: Vec<u64> = (0..ROWS as u64).collect();
+    rows.sort_by_key(|&row| std::cmp::Reverse(hash(file * ROWS + row as i64)));
+    rows.truncate(n);
+    rows
+}
+
+/// A table whose deletion vectors delete rows keeps late-materialized top-k and sorted probes
+/// off, as either rule does for any table with deletes, and still answers both queries: the
+/// second file's best rows by `h` are deleted, and so are the keys probed for.
+#[cfg(feature = "probe")]
+#[tokio::test(flavor = "multi_thread")]
+async fn deletion_vectors_keep_row_addressed_features_off() -> VortexResult<()> {
+    use scandal_datafusion::ScandalSortedProbeExec;
+
+    let deleted = top_rows(1, 5);
+    let fixture = Fixture::new().await?.with_deletes(1, &deleted).await?;
+
+    let top_k = "SELECT k, p0, p1, p2, p3 FROM t ORDER BY h DESC LIMIT 7";
+    let expected = fixture.oracle(top_k, None).await?;
+    let planned = Planned::new(
+        fixture.iceberg(ScandalTableConfig::new()).await?,
+        top_k,
+        None,
+    )
+    .await?;
+    vortex_ensure!(
+        planned.nodes::<ScandalProbeHydrateExec>().is_empty(),
+        "deletes keep late materialization off:\n{}",
+        planned.display()
+    );
+    let actual = planned.rows().await?;
+    vortex_ensure!(actual == expected, "{actual:?} != {expected:?}");
+
+    // The deleted rows' keys, and two live ones.
+    let keys: Vec<i64> = deleted
+        .iter()
+        .map(|&row| ROWS + row as i64)
+        .chain([3, ROWS + 4_000])
+        .collect();
+    let dim = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("b", DataType::Int64, false)])),
+        vec![Arc::new(Int64Array::from(keys))],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+    let probe = "SELECT k, p0 FROM t WHERE k IN (SELECT b FROM dim) ORDER BY k";
+    let expected = fixture.oracle(probe, Some(&dim)).await?;
+    vortex_ensure!(
+        expected.len() + deleted.len() == 7 || deleted.contains(&4_000),
+        "{expected:?}"
+    );
+    let config = ScandalTableConfig::new().with_sort_order("k", SortOrder::ascending_sql());
+    let planned = Planned::new(fixture.iceberg(config).await?, probe, Some(&dim)).await?;
+    vortex_ensure!(
+        planned.nodes::<ScandalSortedProbeExec>().is_empty(),
+        "deletes keep sorted probes off:\n{}",
+        planned.display()
+    );
+    let actual = planned.rows().await?;
+    vortex_ensure!(actual == expected, "{actual:?} != {expected:?}");
+    Ok(())
+}
+
+/// A data file the manifest prunes becomes an empty part that keeps its rows, so the bloom
+/// index still finds the other file's range.
+#[tokio::test(flavor = "multi_thread")]
+async fn manifest_pruned_files_keep_their_rows() -> VortexResult<()> {
+    let fixture = Fixture::new().await?;
+    let index = Arc::new(
+        VortexZoneBloomIndex::try_from_file_batches(
+            &schema(),
+            &fixture
+                .batches
+                .iter()
+                .map(|batch| vec![batch.clone()])
+                .collect::<Vec<_>>(),
+            &[1],
+            ZONE_ROWS as u64,
+            0.001,
+        )
+        .map_err(|e| vortex_err!("{e}"))?
+        .with_io_roi_gate(false),
+    );
+    let (a, b) = (hash(ROWS + 3_100), hash(ROWS + 3_200));
+    let bloom = format!("SELECT k, h FROM t WHERE k >= {ROWS} AND h IN ({a}, {b}, 7) ORDER BY k");
+    let expected = fixture.oracle(&bloom, None).await?;
+    vortex_ensure!(expected.len() == 2, "{expected:?}");
+    let config = ScandalTableConfig::new().with_vortex_bloom_index(Arc::clone(&index));
+    let planned = Planned::new(fixture.iceberg(config).await?, &bloom, None).await?;
+    let actual = planned.rows().await?;
+    vortex_ensure!(actual == expected, "{actual:?} != {expected:?}");
+    let scans = planned.nodes::<ScandalExec>();
+    let telemetry = scans
+        .first()
+        .and_then(|scan| scan.runtime_bloom())
+        .map(|bloom| bloom.telemetry())
+        .unwrap_or_default();
+    // Seven of the second file's eight zones hold neither key.
+    vortex_ensure!(telemetry.zones_pruned_by_index >= 6, "{telemetry:?}");
+    Ok(())
+}
+
+/// An Iceberg table with no data files registers from its schema and holds no rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_table_registers_from_its_schema() -> VortexResult<()> {
+    let provider = ScandalTableProvider::try_from_iceberg_partitions(
+        Arc::new(InMemory::new()),
+        Vec::new(),
+        ScandalTableConfig::new().with_arrow_schema(schema()),
+    )
+    .await
+    .map_err(|e| vortex_err!("{e}"))?;
+    let planned = Planned::new(provider, "SELECT COUNT(*), MAX(k) FROM t", None).await?;
+    let actual = planned.rows().await?;
+    vortex_ensure!(actual == ["0|"], "{actual:?}");
     Ok(())
 }
