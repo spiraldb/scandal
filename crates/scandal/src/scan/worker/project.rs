@@ -18,10 +18,8 @@ impl Worker {
                 .zip(self.planner.updates.iter())
                 .any(|(conj, updates)| {
                     updates.is_some()
-                        && Self::contains_nested_plan_masked(
-                            plan,
-                            &masks_for_plan(plan, &conj.filter_cols),
-                        )
+                        && ReadGoal::Collect
+                            .needs_stage(plan, &masks_for_plan(plan, &conj.filter_cols))
                 })
     }
 
@@ -29,7 +27,6 @@ impl Worker {
         &mut self,
         mut state: LeaseState,
         bufs: &ReadBuffers,
-        is_lookahead: bool,
     ) -> VortexResult<()> {
         let FieldDemand {
             columns: mut needed_cols,
@@ -66,7 +63,6 @@ impl Worker {
                         values_plan,
                         key_dtype,
                         bufs,
-                        is_lookahead,
                     );
                 }
             }
@@ -78,13 +74,13 @@ impl Worker {
                         &spec.list_path,
                     )?
                 {
-                    return self.start_unnest_offsets_phase(state, target, bufs, is_lookahead);
+                    return self.start_unnest_offsets_phase(state, target, bufs);
                 }
             }
             Projection::Decode => {}
         }
 
-        self.project_columns(state, needed_cols, bufs, true, is_lookahead)
+        self.project_columns(state, needed_cols, bufs, true)
     }
 
     pub(super) fn finish_project_io(
@@ -92,7 +88,6 @@ impl Worker {
         state: LeaseState,
         bufs: &ReadBuffers,
         check_missing_reads: bool,
-        is_lookahead: bool,
     ) -> VortexResult<()> {
         let needed_cols = match &state.aggregate_inputs {
             Some(inputs) => inputs.columns.clone(),
@@ -104,7 +99,7 @@ impl Worker {
                 .columns
             }
         };
-        self.project_columns(state, needed_cols, bufs, check_missing_reads, is_lookahead)
+        self.project_columns(state, needed_cols, bufs, check_missing_reads)
     }
 
     fn project_columns(
@@ -113,7 +108,6 @@ impl Worker {
         needed_cols: ColMask,
         bufs: &ReadBuffers,
         check_missing_reads: bool,
-        is_lookahead: bool,
     ) -> VortexResult<()> {
         let masks = masks_for_plan(&state.lease.plan, &needed_cols);
         if state.has_ready_unresolved_lists(
@@ -148,15 +142,15 @@ impl Worker {
             if !reqs.is_empty() {
                 let (carried, mut missing) = bufs.prepare_reads(reqs);
                 if missing.is_empty() {
-                    return self.finish_project_io(state, &carried, false, is_lookahead);
+                    return self.finish_project_io(state, &carried, false);
                 }
                 self.maybe_append_speculative_list_reads(
                     &state,
                     &needed_cols,
                     &carried,
                     &mut missing,
-                )?;
-                return self.submit_io(state, LeasePhase::Project, missing, carried, is_lookahead);
+                );
+                return self.submit_io(state, LeasePhase::Project, missing, carried);
             }
         }
 
@@ -183,7 +177,6 @@ impl Worker {
         values_plan: Arc<Plan>,
         key_dtype: DType,
         bufs: &ReadBuffers,
-        is_lookahead: bool,
     ) -> VortexResult<()> {
         let val_rows = values_plan.dictionary_value_rows()?;
         let mut reqs = Vec::new();
@@ -203,7 +196,6 @@ impl Worker {
                 },
                 missing,
                 carried,
-                is_lookahead,
             );
         }
         self.finish_distinct_dict_values_io(state, values_plan, key_dtype, &carried)

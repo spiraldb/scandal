@@ -540,6 +540,9 @@ mod discovery;
 #[path = "worker_matrix/evidence.rs"]
 mod evidence;
 
+#[path = "worker_matrix/payload.rs"]
+mod payload;
+
 #[path = "worker_matrix/segments.rs"]
 mod segments;
 

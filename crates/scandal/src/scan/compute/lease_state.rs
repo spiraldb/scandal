@@ -11,7 +11,7 @@ use vortex_mask::Mask;
 
 use crate::cache::CacheKey;
 use crate::compile::Blueprint;
-use crate::io::IoRequest;
+use crate::io::{IoRequest, scheduler::ReadAhead};
 use crate::morsel::ColumnCache;
 use crate::plan::{
     ColMask, Field, FieldId, FieldMask, FieldMaskOps, LeafNode, NestedNode, PinnedArcKey, Plan,
@@ -253,6 +253,8 @@ pub(crate) struct LeaseState {
     /// Tracks whether this lease has already been credited in `fused_single_rtt_morsels` or
     /// `late_mat_morsels` once it reached row-level filter I/O scheduling.
     pub(crate) late_mat_recorded: bool,
+    /// Drop outstanding optional interests with their last possible consumer.
+    pub(crate) read_ahead: Option<ReadAhead>,
     pub(crate) wave1_fused_filters: bool,
     pub(crate) wave1_fused_payload: bool,
     /// Optional Tier-2 result cache write metadata established at `start_lease` on a cache miss.
@@ -277,6 +279,7 @@ impl LeaseState {
             unnest_resume: None,
             pending_unnest_subpages: Vec::new(),
             late_mat_recorded: false,
+            read_ahead: None,
             wave1_fused_filters: false,
             wave1_fused_payload: false,
             pending_result_cache: None,

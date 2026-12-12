@@ -1,6 +1,7 @@
 //! Ordered read dependencies shared by submission and speculative cost gates.
 
 use rustc_hash::FxHashMap;
+use vortex_error::VortexResult;
 
 use crate::io::{IoRequest, MemoryPlacement, ReadTarget};
 use crate::plan::ReadBuffers;
@@ -12,28 +13,30 @@ impl ReadBuffers {
     pub(in crate::scan::worker) fn prepare_reads(
         &self,
         mut requests: Vec<IoRequest>,
-    ) -> (Self, Vec<IoRequest>) {
+    ) -> (Self, ReadDependencies) {
         let mut carried = self.clone();
         requests.retain(|req| !carried.ensure_subrange_entry(req));
-        (carried, requests)
+        (carried, ReadDependencies::new(requests))
     }
 }
 
 type Key = (ReadTarget, MemoryPlacement);
 
-/// Keep the first occurrence in the caller's vector. A speculative wave occupies
-/// a suffix so the gate can charge only new reads and discard them on rejection.
-pub(in crate::scan::worker) struct ReadDependencies<'a> {
-    requests: &'a mut Vec<IoRequest>,
+/// The current decoder must wait for the deduplicated prefix. Later phases
+/// may benefit from the suffix, but cannot require it until they plan demand.
+pub(in crate::scan::worker) struct ReadDependencies {
+    requests: Vec<IoRequest>,
+    required_len: usize,
     positions: Option<FxHashMap<Key, usize>>,
 }
 
-impl<'a> ReadDependencies<'a> {
+impl ReadDependencies {
     const LINEAR_LIMIT: usize = 8;
 
-    pub(in crate::scan::worker) fn new(requests: &'a mut Vec<IoRequest>) -> Self {
+    pub(in crate::scan::worker) fn new(requests: Vec<IoRequest>) -> Self {
         let mut batch = Self {
             requests,
+            required_len: 0,
             positions: None,
         };
         let mut unique = 0;
@@ -45,11 +48,29 @@ impl<'a> ReadDependencies<'a> {
             }
         }
         batch.requests.truncate(unique);
+        batch.required_len = unique;
         batch
     }
 
-    pub(in crate::scan::worker) fn requests(&self) -> &[IoRequest] {
+    pub(in crate::scan::worker) fn is_empty(&self) -> bool {
+        self.requests.is_empty()
+    }
+
+    pub(in crate::scan::worker) fn required(&self) -> &[IoRequest] {
+        &self.requests[..self.required_len]
+    }
+
+    pub(in crate::scan::worker) fn into_required(mut self) -> Vec<IoRequest> {
+        self.requests.truncate(self.required_len);
         self.requests
+    }
+
+    pub(in crate::scan::worker) fn optional(&self) -> &[IoRequest] {
+        &self.requests[self.required_len..]
+    }
+
+    pub(in crate::scan::worker) fn requests(&self) -> &[IoRequest] {
+        &self.requests
     }
 
     fn key(req: &IoRequest) -> Key {
@@ -91,6 +112,19 @@ impl<'a> ReadDependencies<'a> {
         false
     }
 
+    /// A format may append some reads before reporting an error. Drop that
+    /// candidate before deduplication so it cannot upgrade any existing read.
+    /// If the candidate becomes necessary, demand planning reports the error.
+    pub(in crate::scan::worker) fn collect_optional<T>(
+        out: &mut Vec<T>,
+        collect: impl FnOnce(&mut Vec<T>) -> VortexResult<()>,
+    ) {
+        let start = out.len();
+        if collect(out).is_err() {
+            out.truncate(start);
+        }
+    }
+
     pub(in crate::scan::worker) fn extend_missing(
         &mut self,
         requests: Vec<IoRequest>,
@@ -105,6 +139,7 @@ impl<'a> ReadDependencies<'a> {
 
     // Upgrades to existing reads survive a declined speculative wave.
     pub(in crate::scan::worker) fn truncate(&mut self, len: usize) {
+        assert!((self.required_len..=self.requests.len()).contains(&len));
         if let Some(index) = &mut self.positions {
             for req in &self.requests[len..] {
                 index.remove(&Self::key(req));

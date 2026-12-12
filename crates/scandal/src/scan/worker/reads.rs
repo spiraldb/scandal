@@ -5,6 +5,7 @@ mod batch;
 mod tests;
 
 use super::*;
+use crate::io::scheduler::ReadAhead;
 pub(super) use batch::ReadDependencies;
 
 impl Worker {
@@ -13,31 +14,35 @@ impl Worker {
         state: &LeaseState,
         needed_cols: &ColMask,
         bufs: &ReadBuffers,
-        missing: &mut Vec<IoRequest>,
-    ) -> VortexResult<()> {
+        reads: &mut ReadDependencies,
+    ) {
         if self.planner.request.blueprint.is_unnest()
             || self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::AlwaysLate
         {
-            return Ok(());
+            return;
         }
         let headroom_bytes = self.scheduler.prefetch_headroom_bytes() as u64;
         if headroom_bytes == 0 {
-            return Ok(());
+            return;
         }
         let mut candidates = Vec::new();
-        state.collect_speculative_list_candidates(
-            &self.planner.request.blueprint,
-            &state.lease.plan,
-            &state.lease.live_rows,
-            needed_cols,
-            &mut candidates,
-        )?;
+        if state
+            .collect_speculative_list_candidates(
+                &self.planner.request.blueprint,
+                &state.lease.plan,
+                &state.lease.live_rows,
+                needed_cols,
+                &mut candidates,
+            )
+            .is_err()
+        {
+            return;
+        }
         if candidates.is_empty() {
-            return Ok(());
+            return;
         }
         let pipelined_morsels = self.estimate_pipelined_wave_morsels();
         let mut used_headroom = 0_u64;
-        let mut reads = ReadDependencies::new(missing);
         for cand in candidates {
             let start = reads.requests().len();
             reads.extend_missing(cand.reqs, bufs);
@@ -67,36 +72,22 @@ impl Worker {
                 reads.truncate(start);
             }
         }
-        Ok(())
     }
 
     pub(super) fn submit_io(
         &mut self,
         mut state: LeaseState,
         phase: LeasePhase,
-        mut reqs: Vec<IoRequest>,
+        mut reads: ReadDependencies,
         carried_bufs: ReadBuffers,
-        is_lookahead: bool,
     ) -> VortexResult<()> {
-        let mut reads = ReadDependencies::new(&mut reqs);
         // A sibling can require a stronger alignment for an existing demand.
         // Resolve this before freezing the fetch batch. New siblings remain hints.
-        let demand_count = reads.requests().len();
         self.announce_sibling_reads(&state, &phase, &carried_bufs, &mut reads);
-        let deduped = &reads.requests()[..demand_count];
-        let mut req_bytes = 0usize;
-        let mut targets = Vec::with_capacity(deduped.len());
-        let mut builder = ReadBatchBuilder::with_capacity(deduped.len());
-        for req in deduped {
-            let target = req.target;
-            let placement = req.placement();
-            req_bytes = req_bytes.saturating_add(target.read.len());
-            targets.push((target, placement));
-            builder.add_fetch_placed_opts(target, placement, req.scope_retain());
-        }
-        state.record_storage_bytes_read(u64::try_from(req_bytes).unwrap_or(u64::MAX));
-        if let Some((first_target, _)) = targets.first()
-            && let Some(spec) = self.scheduler.registration(first_target.object)
+        let required_bytes = ReadDependencies::bytes(reads.required());
+        state.record_storage_bytes_read(required_bytes);
+        if let Some(first) = reads.required().first()
+            && let Some(spec) = self.scheduler.registration(first.target.object)
         {
             self.scheduling.coalesce_bytes = Some(
                 spec.coalesce
@@ -107,20 +98,35 @@ impl Worker {
 
         let priority = if self.is_pioneer(state.lease.row_range.start) {
             Priority::Pioneer
-        } else if is_lookahead {
-            Priority::Prefetch
         } else {
             Priority::Demand
         };
-        let batch = builder.submit_into(&mut self.io_session, priority);
+        let batch = ReadBatch::stage(
+            &mut self.io_session,
+            priority,
+            reads
+                .required()
+                .iter()
+                .map(|req| (req.target, req.placement(), req.scope_retain())),
+        );
+        let ahead = (!reads.optional().is_empty())
+            .then(|| ReadAhead::stage(&self.scheduler, &mut self.io_session, reads.optional()));
         self.io_dirty = true;
-        let est_bytes = carried_bufs.total_bytes().saturating_add(req_bytes);
+        // A hint has no completion slot but still occupies the proposed
+        // transfer window until the required batch can advance.
+        let proposed =
+            usize::try_from(ReadDependencies::bytes(reads.optional())).unwrap_or(usize::MAX);
+        let est_bytes = carried_bufs
+            .total_bytes()
+            .saturating_add(usize::try_from(required_bytes).unwrap_or(usize::MAX))
+            .saturating_add(proposed);
         self.push_pending_io(
             PendingIo {
                 state,
                 phase,
                 batch,
-                targets,
+                ahead,
+                required: reads.into_required(),
                 carried_bufs,
             },
             est_bytes,
@@ -135,7 +141,7 @@ impl Worker {
         state: &LeaseState,
         phase: &LeasePhase,
         carried_bufs: &ReadBuffers,
-        reads: &mut ReadDependencies<'_>,
+        reads: &mut ReadDependencies,
     ) {
         let (LeasePhase::Filter {
             order,
@@ -166,32 +172,32 @@ impl Worker {
                 codes_plan,
                 ..
             } = phase
-            && state
-                .collect_reads(blueprint, codes_plan, active_rows, &mut reqs)
-                .is_ok()
         {
-            for validity in ancestor_validities {
-                let _ = state.collect_reads(blueprint, validity, active_rows, &mut reqs);
-            }
-            reads.extend_missing(mem::take(&mut reqs), carried_bufs);
+            ReadDependencies::collect_optional(&mut reqs, |out| {
+                state.collect_reads(blueprint, codes_plan, active_rows, out)?;
+                for validity in ancestor_validities {
+                    state.collect_reads(blueprint, validity, active_rows, out)?;
+                }
+                Ok(())
+            });
         }
-        if selectivity > 500_000
-            && state
-                .collect_reads_masked(
+        if selectivity > 500_000 {
+            ReadDependencies::collect_optional(&mut reqs, |out| {
+                state.collect_reads_masked(
                     blueprint,
                     &state.lease.plan,
                     active_rows,
                     blueprint.masks.decode_cols(blueprint.is_aggregate()),
-                    &mut reqs,
+                    out,
                 )
-                .is_ok()
-        {
-            reads.extend_missing(reqs, carried_bufs);
+            });
         }
+        reads.extend_missing(reqs, carried_bufs);
         for req in &reads.requests()[demand_count..] {
             let _ = self
                 .io_session
                 .submit_placed(req.target, IoIntent::Announce, req.placement());
         }
+        reads.truncate(demand_count);
     }
 }

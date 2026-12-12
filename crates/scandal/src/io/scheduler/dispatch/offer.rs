@@ -91,7 +91,7 @@ impl ReadOffer {
         let (read, members) = match read {
             ByteRead::Suffix { .. } => (read, vec![key]),
             ByteRead::Range { offset, len, .. } => {
-                let config = coalesce.map(|mut c| {
+                let config = coalesce.filter(|_| demand.can_coalesce(key)).map(|mut c| {
                     // Only the first indispensable request can exceed a byte
                     // window. Optional neighbors still have to fit.
                     if scheduler.limits.in_flight_bytes != 0 {
@@ -221,9 +221,13 @@ impl ReadOffer {
             && self.members.iter().all(|key| {
                 demand.entries.get(key).is_some_and(|entry| {
                     matches!(entry.state, EntryState::Wanted { .. })
+                        // Another driver may have failed a mixed read and
+                        // requeued this neighbor in isolation during funding.
+                        && (self.members.len() == 1 || demand.can_coalesce(*key))
                         && (self.speculative_span || entry.has_required_seed())
                         && entry.alignment <= self.read.alignment()
-                        && session.is_none_or(|id| entry.fetches.iter().any(|w| w.session_id == id))
+                        && (key.1.is_host() || self.read.preserves_alignment(key.0.with_alignment(entry.alignment)))
+                        && session.is_none_or(|id| entry.has_session(id))
                 })
             })
     }
@@ -245,7 +249,7 @@ impl ReadOffer {
         };
         let id = PhysicalReadId::pack(shard.id, seq);
         let placement = self.seed.key.1;
-        demand.commit_coalesced_members(&self.members, id);
+        let speculative_span = demand.commit_coalesced_members(&self.members, id);
         demand.in_flight_count += 1;
         demand.in_flight.insert(
             seq,
@@ -254,6 +258,7 @@ impl ReadOffer {
                 placement,
                 reservation,
                 members: self.members,
+                speculative_span,
             },
         );
         PhysicalRead {

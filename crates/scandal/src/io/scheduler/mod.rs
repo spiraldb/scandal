@@ -1,6 +1,8 @@
 //! Owned hardened sans-IO `IoScheduler` (`DESIGN.md` §4.1–4.2, `PR #12594`, `R4`, `R12`, `R19`, `S2`, `S9`).
 
 mod admission;
+mod ahead;
+pub(crate) use ahead::ReadAhead;
 mod completion;
 mod demand;
 mod dispatch;
@@ -10,6 +12,7 @@ mod reservation;
 mod shards;
 #[cfg(test)]
 mod tests;
+mod withdrawal;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
