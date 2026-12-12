@@ -403,12 +403,18 @@ impl StealPool {
         self.total_len.load(Ordering::Acquire)
     }
 
+    /// Capture before probing. Materialize a waiter only if the worker must park.
+    #[inline]
+    pub(crate) fn epoch(&self) -> u64 {
+        self.wake_queue.epoch()
+    }
+
     /// Returns an epoch-checked [`Waiter`] notified whenever any stealable slot becomes ready,
     /// `total_len` reaches `0`, or the scan cancels.
     #[inline]
     #[must_use]
-    pub(crate) fn waiter(&self) -> Waiter {
-        self.wake_queue.waiter()
+    pub(crate) fn waiter_at(&self, epoch: u64) -> Waiter {
+        self.wake_queue.waiter_at(epoch)
     }
 
     /// Wakes one worker waiting on `StealPool` (e.g. on `push_back`).

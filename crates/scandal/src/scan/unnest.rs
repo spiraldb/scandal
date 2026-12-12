@@ -1383,8 +1383,8 @@ pub(crate) fn execute_unnest_decode(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<DecodedOutput> {
     let (Some(spec), Some(cu)) = (
-        runtime.blueprint.unnest_spec().cloned(),
-        runtime.blueprint.compiled_unnest().cloned(),
+        runtime.bindings.blueprint.unnest_spec().cloned(),
+        runtime.bindings.blueprint.compiled_unnest().cloned(),
     ) else {
         vortex_bail!("Internal error: execute_unnest_decode called on non-Unnest Blueprint");
     };
@@ -1626,7 +1626,7 @@ fn decode_parent_plan_with_orig_cache(
                 .unwrap_or_else(|| format!("c_{idx}").into());
             let child_masks = FieldMaskOps::step(masks, &Field::Name(name.clone()));
             let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-            let slot = runtime.blueprint.slot_for_field_id(FieldId(idx));
+            let slot = runtime.bindings.blueprint.slot_for_field_id(FieldId(idx));
             let child_path = FieldPath::from_name(name.clone());
             names.push(name);
             if is_full_child
@@ -1904,7 +1904,7 @@ fn finish_unnest_virtual_row(
             wrap_in_run_end(active_ends, parent_ids_arr, virtual_row.len())
         };
         let rebound = rebind_bound_expr(proj_expr, virtual_row.dtype())?;
-        let applied = if runtime.blueprint.has_dict_projection_pushdown() {
+        let applied = if runtime.bindings.blueprint.has_dict_projection_pushdown() {
             eval_expr_with_dict_pushdown(
                 &rebound,
                 &virtual_row,
@@ -1916,7 +1916,7 @@ fn finish_unnest_virtual_row(
             apply_bound_with_row_idx(&rebound, &virtual_row, &row_ids_arr)?
         };
         execute_projected_array(applied, exec_ctx)?
-    } else if runtime.blueprint.has_dict_projection_pushdown() {
+    } else if runtime.bindings.blueprint.has_dict_projection_pushdown() {
         let rebound = rebind_bound_expr(proj_expr, virtual_row.dtype())?;
         let applied =
             eval_expr_with_dict_pushdown(&rebound, &virtual_row, None, runtime, exec_ctx)?;
@@ -2223,8 +2223,8 @@ pub(crate) fn execute_unnest_on_decoded_batch(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<DecodedOutput> {
     let (Some(spec), Some(cu)) = (
-        runtime.blueprint.unnest_spec().cloned(),
-        runtime.blueprint.compiled_unnest().cloned(),
+        runtime.bindings.blueprint.unnest_spec().cloned(),
+        runtime.bindings.blueprint.compiled_unnest().cloned(),
     ) else {
         vortex_bail!(
             "Internal error: execute_unnest_on_decoded_batch called on non-Unnest Blueprint"

@@ -609,7 +609,7 @@ impl Worker {
                         .saturating_mul(1_000_000)
                         .checked_div(prev_len)
                         .unwrap_or(0);
-                    self.ewma.record(c_idx, 0, 100, sel_ppm);
+                    self.bindings.ewma.record(c_idx, 0, 100, sel_ppm);
                     if next_rows.is_empty() {
                         let row_range = state.lease.row_range.clone();
                         let span_guard = state.span_guard.take();

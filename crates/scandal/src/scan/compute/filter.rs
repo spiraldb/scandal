@@ -428,14 +428,15 @@ pub(crate) fn apply_dict_codes_filter(
                 && !values_arr.is_canonical()
                 && !CanonicalSlots::should_sparse_take(surv, values_arr.len())
             {
-                values_arr =
-                    runtime
-                        .canonical_slots
-                        .get_or_insert_with(share_id, &values_arr, |v| {
-                            v.clone()
-                                .execute::<Canonical>(exec_ctx)
-                                .map(IntoArray::into_array)
-                        })?;
+                values_arr = runtime.bindings.canonical_slots.get_or_insert_with(
+                    share_id,
+                    &values_arr,
+                    |v| {
+                        v.clone()
+                            .execute::<Canonical>(exec_ctx)
+                            .map(IntoArray::into_array)
+                    },
+                )?;
             }
             let full_dict = DictArray::try_new(codes_arr, values_arr)?.into_array();
             let dict_len = full_dict.len() as u64;
@@ -460,14 +461,15 @@ pub(crate) fn apply_dict_codes_filter(
             && !values_arr.is_canonical()
             && !CanonicalSlots::should_sparse_take(codes_arr.len(), values_arr.len())
         {
-            values_arr =
-                runtime
-                    .canonical_slots
-                    .get_or_insert_with(share_id, &values_arr, |v| {
-                        v.clone()
-                            .execute::<Canonical>(exec_ctx)
-                            .map(IntoArray::into_array)
-                    })?;
+            values_arr = runtime.bindings.canonical_slots.get_or_insert_with(
+                share_id,
+                &values_arr,
+                |v| {
+                    v.clone()
+                        .execute::<Canonical>(exec_ctx)
+                        .map(IntoArray::into_array)
+                },
+            )?;
         }
         let full_dict = DictArray::try_new(codes_arr, values_arr)?.into_array();
         state
@@ -486,7 +488,7 @@ pub(crate) fn apply_residual_filters_to_decoded(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     let mut cur_rows = live_rows.clone();
-    for (c_idx, conj) in runtime.blueprint.conjuncts.iter().enumerate() {
+    for (c_idx, conj) in runtime.bindings.blueprint.conjuncts.iter().enumerate() {
         if state
             .satisfaction
             .get(c_idx)

@@ -520,8 +520,12 @@ impl Worker {
                         } else {
                             matched
                         };
-                        self.ewma
-                            .record(c_idx, next_active.len(), active_rows.len().max(1), 0);
+                        self.bindings.ewma.record(
+                            c_idx,
+                            next_active.len(),
+                            active_rows.len().max(1),
+                            0,
+                        );
                         if c_idx < state.satisfaction.len() {
                             state.satisfaction[c_idx] =
                                 ConjunctSatisfaction::satisfied_for(generation);
@@ -790,7 +794,10 @@ impl Worker {
                     && state.satisfaction.get(c_idx).is_none_or(|s| !s.is_all())
                 {
                     let cur_gen = self.conjunct_dyn_gen(c_idx);
-                    if self.ewma.should_skip_advisory_dynamic(c_idx, cur_gen)
+                    if self
+                        .bindings
+                        .ewma
+                        .should_skip_advisory_dynamic(c_idx, cur_gen)
                         && let Some(slot) = state.satisfaction.get_mut(c_idx)
                     {
                         *slot = ConjunctSatisfaction::AllAtGen(cur_gen);
@@ -1803,7 +1810,7 @@ impl Worker {
             } => {
                 let sel_ppm = order
                     .get(*step)
-                    .and_then(|&c_idx| self.ewma.selectivity_ppm(c_idx, 0));
+                    .and_then(|&c_idx| self.bindings.ewma.selectivity_ppm(c_idx, 0));
                 let mut announce_reqs = Vec::new();
                 if sel_ppm.is_some_and(|ppm| ppm > 0)
                     && state
@@ -1874,7 +1881,7 @@ impl Worker {
                 active_rows,
             } if order
                 .get(*step)
-                .and_then(|&c_idx| self.ewma.selectivity_ppm(c_idx, 0))
+                .and_then(|&c_idx| self.bindings.ewma.selectivity_ppm(c_idx, 0))
                 .is_some_and(|ppm| ppm > 500_000) =>
             {
                 let decode_cols = self

@@ -72,9 +72,9 @@ use crate::sync::{OrderBuffer, OrderedStep, RowLimit, WaitQueue, Waiter};
 pub(crate) use super::compute::SharedDictFilterCache;
 use super::compute::{
     CachedDictFilter, ComputeKind, ComputeOutcome, ComputeResult, ComputeWork, DecodedOutput,
-    DictValuesKey, DriveStep, LeaseRuntime, LeaseState, NestedCacheKey, PendingNestedNode,
-    PlanPath, Step, WorkerExecutor, col_mask_contains_path, masks_for_plan, peel_dict_plan,
-    plan_dtype, resolve_path_in_plan, step_list_element_masks,
+    DictValuesKey, DriveStep, LeaseBindings, LeaseRuntime, LeaseState, NestedCacheKey,
+    PendingNestedNode, PlanPath, Step, WorkerExecutor, col_mask_contains_path, masks_for_plan,
+    peel_dict_plan, plan_dtype, resolve_path_in_plan, step_list_element_masks,
 };
 use super::driver::{OutputControl, PriorityOrder, Progress, Work};
 use super::frontier::{
@@ -441,8 +441,7 @@ pub struct Worker {
     /// `OrderBuffer::try_admit` (`reorder_ceiling_bytes`).
     order_buffer_backpressured: bool,
     lazy_scout_blocked: bool,
-    canonical_slots: Arc<CanonicalSlots>,
-    ewma: Arc<ConjunctEwmaTable>,
+    bindings: Arc<LeaseBindings>,
     output: OutputControl,
     active_workers: Arc<AtomicUsize>,
     expected_workers: usize,
@@ -450,7 +449,6 @@ pub struct Worker {
     flushed_telemetry: HostScanTelemetry,
     cancelled: Arc<AtomicBool>,
     slots: Vec<PipelineSlot>,
-    dict_filter_cache: SharedDictFilterCache,
     cached_dynamic_zone_falsify:
         Option<(PinnedArcKey<dyn EvidenceSource>, SmallVec<[u64; 4]>, Mask)>,
     wake_queue: WaitQueue,
@@ -465,7 +463,6 @@ pub struct Worker {
     session: VortexSession,
     exec_ctx: ExecutionCtx,
     priority_order: Option<PriorityOrder>,
-    row_idx_offset: u64,
     chunking: Chunking,
     evidence_policy: super::EvidencePolicy,
     late_mat_gate: LateMatCostGate,
@@ -558,8 +555,15 @@ impl Worker {
             last_slot_est_bytes: 0,
             order_buffer_backpressured: false,
             lazy_scout_blocked: false,
-            canonical_slots: Arc::clone(&work.canonical_slots),
-            ewma: Arc::clone(&work.ewma),
+            bindings: Arc::new(LeaseBindings {
+                blueprint: Arc::clone(&work.request.blueprint),
+                canonical_slots: Arc::clone(&work.canonical_slots),
+                ewma: Arc::clone(&work.ewma),
+                dict_filter_cache: Arc::clone(&work.dict_filter_cache),
+                row_idx_offset: work.row_idx_offset,
+                reverse_row_count: work.output.reverse_row_count(),
+                session: session.clone(),
+            }),
             output: work.output.clone(),
             active_workers: Arc::clone(&work.active_workers),
             expected_workers: work.expected_workers.max(1),
@@ -567,7 +571,6 @@ impl Worker {
             flushed_telemetry: HostScanTelemetry::default(),
             cancelled: Arc::clone(&work.cancelled),
             slots: Vec::with_capacity(4),
-            dict_filter_cache: Arc::clone(&work.dict_filter_cache),
             cached_dynamic_zone_falsify: None,
             wake_queue,
             wake_bridge,
@@ -578,7 +581,6 @@ impl Worker {
             exec_ctx,
             session,
             priority_order,
-            row_idx_offset: work.row_idx_offset,
             chunking: work.chunking,
             late_mat_gate: work.late_mat_gate,
             evidence_policy: work.evidence_policy,
@@ -590,7 +592,7 @@ impl Worker {
     pub(super) fn refresh_all_dynamic_proofs(&mut self) {
         self.planner
             .refresh(&self.session, &mut self.exec_ctx, |idx, generation| {
-                self.ewma.advance_dyn_gen(idx, generation);
+                self.bindings.ewma.advance_dyn_gen(idx, generation);
             });
     }
 
@@ -618,8 +620,11 @@ impl Worker {
                         }
                     }
                     Some(false) | None => {
-                        self.ewma.record(c_idx, 0, state.lease.live_rows.len(), 0);
-                        self.ewma
+                        self.bindings
+                            .ewma
+                            .record(c_idx, 0, state.lease.live_rows.len(), 0);
+                        self.bindings
+                            .ewma
                             .record_dynamic_selectivity(c_idx, cached.dyn_gen, 0);
                         if state.span_guard.take().is_none() {
                             self.output.mark_pruned(state.lease.row_range.clone());
@@ -635,14 +640,8 @@ impl Worker {
     #[inline]
     fn lease_runtime(&self) -> LeaseRuntime {
         LeaseRuntime {
-            blueprint: Arc::clone(&self.planner.request.blueprint),
-            canonical_slots: Arc::clone(&self.canonical_slots),
-            ewma: Arc::clone(&self.ewma),
-            dict_filter_cache: Arc::clone(&self.dict_filter_cache),
+            bindings: Arc::clone(&self.bindings),
             conjunct_dyn_gens: self.planner.current_dyn_gens_arc(),
-            row_idx_offset: self.row_idx_offset,
-            reverse_row_count: self.output.reverse_row_count(),
-            session: self.session.clone(),
         }
     }
 
@@ -774,7 +773,7 @@ impl Worker {
     /// Returns the `ConjunctEwmaTable`.
     #[must_use]
     pub fn ewma(&self) -> &Arc<ConjunctEwmaTable> {
-        &self.ewma
+        &self.bindings.ewma
     }
 
     /// Returns a snapshot of `WorkerStats`.
@@ -1070,8 +1069,8 @@ impl Worker {
             // 1. Snapshot worker + steal-pool wake epochs BEFORE polling/admitting slots so any
             //    concurrent `PendingNode`, `PendingEvidence`, or stealable `PendingIo` completion
             //    is guaranteed to advance them, then poll all active slots + own deque.
-            let wake_waiter = self.wake_queue.waiter();
-            let steal_waiter = self.steal_pool.waiter();
+            let wake_epoch = self.wake_queue.epoch();
+            let steal_epoch = self.steal_pool.epoch();
             let polled_progress = self.poll_slots()?;
             if self.wave_in_flight {
                 let dq = self.deque.summary();
@@ -1197,8 +1196,8 @@ impl Worker {
             // 7. All active local / deque slots are blocked on I/O/async, or all are empty.
             if !self.slots.is_empty() || !self.deque.is_empty() {
                 if let Some(waiter) = self.build_blocked_waiter(
-                    wake_waiter,
-                    steal_waiter,
+                    self.wake_queue.waiter_at(wake_epoch),
+                    self.steal_pool.waiter_at(steal_epoch),
                     frontier_epoch,
                     limit_waiter.as_ref(),
                 ) {
@@ -1248,6 +1247,7 @@ impl Worker {
                         continue;
                     }
                     OrderedStep::Blocked(waiter) => {
+                        let wake_waiter = self.wake_queue.waiter_at(wake_epoch);
                         if limit_waiter.as_ref().is_some_and(Waiter::has_advanced) {
                             continue;
                         }
@@ -1271,6 +1271,8 @@ impl Worker {
                 return Ok(Step::Done);
             }
             if self.steal_pool.total_len() > 0 {
+                let wake_waiter = self.wake_queue.waiter_at(wake_epoch);
+                let steal_waiter = self.steal_pool.waiter_at(steal_epoch);
                 if steal_waiter.has_advanced() {
                     continue;
                 }
@@ -2025,7 +2027,12 @@ impl Worker {
     /// Returns `true` if at least one slot transitioned or completed.
     fn poll_slots(&mut self) -> VortexResult<bool> {
         let mut progressed = false;
-        let slots = std::mem::take(&mut self.slots);
+        // Preserve the allocation on the common synchronous path. The stealable
+        // deque still needs polling even when local compute is already ready.
+        let slots = match self.slots.as_slice() {
+            [] | [PipelineSlot::ReadyCompute { .. }] => Vec::new(),
+            _ => std::mem::take(&mut self.slots),
+        };
         let mut iter = slots.into_iter();
         while let Some(slot) = iter.next() {
             match slot {
@@ -2170,7 +2177,7 @@ impl Worker {
             }
             return Ok(());
         }
-        let order = self.ewma.ordered_conjuncts_with_priors(
+        let order = self.bindings.ewma.ordered_conjuncts_with_priors(
             self.planner.request.blueprint.conjuncts.len(),
             0,
             &self.planner.request.blueprint.conjunct_priors,
@@ -2365,6 +2372,12 @@ impl Worker {
 
             let is_lookahead = !self.slots.is_empty() || !self.deque.is_empty();
             if is_lookahead {
+                // With no I/O window there is no lookahead to admit. Check
+                // this local limit before touching shared scheduler counters.
+                let coalesce_cap = self.current_coalesce_max_size();
+                if coalesce_cap == 0 {
+                    break;
+                }
                 let active_lazy_scouts = self.slots.iter().filter(|s| s.is_scout_lazy()).count();
                 let total_headroom = self.scheduler.prefetch_headroom_bytes();
                 if total_headroom == 0 {
@@ -2374,14 +2387,13 @@ impl Worker {
                 let peer_floor = active_workers.max(self.expected_workers);
                 let active_peers = peer_floor.max(self.scheduler.active_sessions()).max(1);
                 let fair_share = total_headroom / active_peers;
-                let coalesce_cap = self.current_coalesce_max_size();
-                if fair_share == 0 || coalesce_cap == 0 {
+                if fair_share == 0 {
                     break;
                 }
 
                 if !self.runahead_initialized {
                     let ewma_cold = (0..self.planner.request.blueprint.conjuncts.len())
-                        .all(|c_idx| self.ewma.selectivity_ppm(c_idx, 0).is_none());
+                        .all(|c_idx| self.bindings.ewma.selectivity_ppm(c_idx, 0).is_none());
                     let cold_ewma_probe = ewma_cold
                         && self.stats.late_mat_morsels > 0
                         && self.stats.fused_single_rtt_morsels == 0
