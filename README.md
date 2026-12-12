@@ -8,13 +8,13 @@ Vortex is a framework for storing, scanning, and computing over compressed colum
 
 ## A note on AI
 
-I have long dreamt of this system. Vortex was an effort to build towards it. But without AI, it was simply going to take a long time to build a system that brings so many technical subjects together in novel ways and integrates with numerous query engines and file formats. I had to make progress on Vortex one step at a time, even when I wasn’t entirely sure where I was headed.
+I have long dreamt of this system. Vortex is an effort to build towards this system. But without AI a system that spans so many technical subjects, assembles them in interesting ways, and integrates with numerous query engines and file formats was simply going to take a very long time.
 
-The advances in AI this year have made it feasible to explore the space and build greenfield experiments at frankly absurd speed, allowing me to explore all sorts of competing architectural ideas that would previously have either taken me months, or I would have to opt for a direction without sufficient experimentation of the consequences.
+Working in a system like Vortex means making and merging incremental progress when I wasn’t even entirely sure of the end direction. The advances in AI this year have made it feasible to explore the space and build greenfield experiments at frankly absurd speed, allowing me to explore all sorts of competing architectural ideas that would previously have either taken me months, or I would have to opt for a direction without sufficient experimentation of the consequences.
 
-So yes, the repo is AI-authored. But without AI, I don’t think it would be able to exist. I will try to keep the book as close to my ideas as possible, so I would ask you please to excuse the sloppy code while I continue to experiment and iterate toward the system I believe Scandal can be.
+So yes, the repo is AI authored. But without AI I don’t think it would be able to exist. I will try to keep the book as close to my ideas as possible, and ask you please to excuse the sloppy code while I continue to experiment and iterate toward the system I believe scandal can be.
 
-— Nicholas Gates
+* Nicholas Gates
 
 ## Why an N + M scan engine?
 
