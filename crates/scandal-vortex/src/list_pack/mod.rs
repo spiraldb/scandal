@@ -20,7 +20,7 @@ impl VortexLayoutLowerer for ListLowerer {
         crate::layout_ids::list()
     }
 
-    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
+    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>> {
         lower_list(layout, cx, MappingKind::Offsets)
     }
 }
@@ -34,7 +34,7 @@ impl VortexLayoutLowerer for ListViewLowerer {
         crate::layout_ids::listview()
     }
 
-    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
+    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>> {
         lower_list(layout, cx, MappingKind::Views)
     }
 }
@@ -46,7 +46,7 @@ enum MappingKind {
 
 fn lower_list(
     layout: &LayoutRef,
-    cx: &VortexLowerCx<'_>,
+    cx: &VortexLowerCx,
     kind: MappingKind,
 ) -> VortexResult<Arc<Plan>> {
     vortex_ensure!(
@@ -63,12 +63,7 @@ fn lower_list(
 
     // Only metadata follows the parent window. Offset boundaries need one
     // extra value, while views store an independent pair for each row.
-    let child_cx = cx
-        .with_row_window(None)
-        .with_partitioned_struct()
-        .with_skip_zone_evidence(true)
-        .with_scan_query(None)
-        .with_object_identity(None);
+    let child_cx = cx.metadata(None);
     let required = |slot, name: &str| {
         cx.shared_state()
             .get_or_try_slot(layout, slot)?
@@ -114,23 +109,14 @@ fn lower_list(
     // exactly once. Views may overlap, skip or reorder elements.
     let exhaustive = window == (0..full_rows) || cx.is_exhaustive_morsel_split();
     let allow_aggregate = mapping.sizes().is_none() && !layout.dtype().is_nullable() && exhaustive;
-    let query = cx.scan_query().map(|req| {
-        Arc::new(req.narrow_list_elements_for_layout(elements_layout.dtype(), allow_aggregate))
-    });
+    let elements_cx = cx.list_elements(elements_layout.dtype(), allow_aggregate);
     let elements = cx
         .shared_state()
         .get_or_try_insert_list_elements_with_query(
             &elements_layout,
             cx.object_id(),
-            query.as_ref(),
-            || {
-                child_cx
-                    .with_exhaustive_morsel_split(false)
-                    .with_skip_zone_evidence(cx.skip_zone_evidence_override())
-                    .with_in_list_elements()
-                    .with_scan_query(query.clone())
-                    .lower(&elements_layout)
-            },
+            elements_cx.scan_query_arc(),
+            || elements_cx.lower(&elements_layout),
         )?;
     Ok(Arc::new(Plan::List {
         row_count,

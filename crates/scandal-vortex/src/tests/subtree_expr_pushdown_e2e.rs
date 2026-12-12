@@ -276,7 +276,7 @@ impl VortexLayoutLowerer for CustomZoneSummaryLowerer {
         custom_zone_summary_id()
     }
 
-    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
+    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>> {
         self.telemetry.calls.lock().push(ObservedLowerCall {
             dtype: layout.dtype().clone(),
             scan_query: cx.scan_query().cloned(),
@@ -790,6 +790,7 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
                 .ok_or_else(|| vortex_err!("expected ScanQuery at payload.val"))?;
             let expected_child_filter = gt_eq(root(), lit(200_i64)).bind(&i64_dt)?;
             assert_eq!(sq.row_predicates()[0].expression, expected_child_filter);
+            assert!(!sq.compaction_allowed(), "siblings must stay aligned");
             assert_eq!(
                 sq.emit(),
                 Some(&Emit::Project(BoundExpression::new_root(i64_dt.clone())))

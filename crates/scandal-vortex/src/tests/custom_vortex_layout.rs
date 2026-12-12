@@ -1,7 +1,7 @@
 //! External-Crate Custom Vortex Layout Extensibility Proof (`0` `pub(crate)` backdoors):
 //!
 //! Proves that a downstream crate using **strictly public `scandal` APIs** can implement custom
-//! [`VortexLayoutLowerer`]s registered in [`VortexLowererRegistry`] / [`VortexPlanBuilder`]:
+//! [`VortexLayoutLowerer`]s registered in [`VortexLowererRegistry`] / [`VortexLazyTableFile`]:
 //! 1. `CustomTenantStructLowerer` (`vortex.struct`): partitions a Vortex file into per-zone
 //!    `Plan::Indexed` + `Plan::Struct` (`CustomLazyFieldTable` implementing `FieldTable` in $O(K)$),
 //!    delegating each projected field's child `LayoutRef` back into `VortexLowererRegistry::lower`.
@@ -34,9 +34,8 @@
     clippy::use_debug
 )]
 
-use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::StreamExt;
@@ -60,27 +59,24 @@ use vortex_buffer::{BufferMut, ByteBuffer, ByteBufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_expr::stats::StatsSession;
 use vortex_file::{
-    OpenOptionsSessionExt, SegmentSpec, WriteOptionsSessionExt, WriteStrategyBuilder,
-    register_default_encodings,
+    OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyBuilder, register_default_encodings,
 };
 use vortex_io::runtime::single::block_on as vx_block_on;
 use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::zoned::Zoned;
-use vortex_layout::segments::SegmentSource;
 use vortex_layout::session::LayoutSession;
 use vortex_layout::{LayoutId, LayoutRef};
 use vortex_session::VortexSession;
 
 // Strictly public `scandal` imports (compiled as an external integration test crate):
 use crate::{
-    FlatLowerer, VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
-    VortexSharedState,
+    FlatLowerer, VortexLayoutLowerer, VortexLazyTableFile, VortexLowerCx, VortexLowererRegistry,
 };
 use scandal::compile::{Blueprint, ZoneStats};
 use scandal::format::ScanRequest;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
-use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
+use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, ColMask, EvalCx, EvidenceSource, FieldId,
     FieldMaskOps, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSequence, RowSet,
@@ -185,7 +181,7 @@ impl VortexLayoutLowerer for CustomTenantFlatLowerer {
         LayoutId::new("vortex.flat")
     }
 
-    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
+    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>> {
         self.metrics
             .flat_delegations
             .fetch_add(1, Ordering::Relaxed);
@@ -220,7 +216,7 @@ impl VortexLayoutLowerer for CustomZonedDelegator {
         LayoutId::new("vortex.zoned")
     }
 
-    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
+    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>> {
         self.metrics
             .zoned_delegations
             .fetch_add(1, Ordering::Relaxed);
@@ -238,22 +234,14 @@ impl VortexLayoutLowerer for CustomZonedDelegator {
 
 struct CustomLazyFieldTable {
     layout: LayoutRef,
-    window: Range<u64>,
-    registry: VortexLowererRegistry,
-    segments: Arc<dyn SegmentSource>,
-    segment_map: Arc<[SegmentSpec]>,
-    session: VortexSession,
-    object_id: ObjectId,
-    next_share_id: Arc<AtomicU64>,
-    shared_state: Arc<VortexSharedState>,
+    cx: VortexLowerCx,
     metrics: Arc<CustomLowererMetrics>,
 }
 
 impl std::fmt::Debug for CustomLazyFieldTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CustomLazyFieldTable")
-            .field("window", &self.window)
-            .field("object_id", &self.object_id)
+            .field("context", &self.cx)
             .finish_non_exhaustive()
     }
 }
@@ -264,20 +252,6 @@ impl FieldTable for CustomLazyFieldTable {
     }
 
     fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        let Some(_sf) = self.layout.dtype().as_struct_fields_opt() else {
-            vortex_bail!("expected struct dtype");
-        };
-        let cx = VortexLowerCx::new(
-            &self.registry,
-            Arc::clone(&self.segments),
-            Arc::clone(&self.segment_map),
-            &self.session,
-            self.object_id,
-            Arc::clone(&self.next_share_id),
-        )
-        .with_target_morsel_rows(None)
-        .with_window_and_state(Some(self.window.clone()), Arc::clone(&self.shared_state));
-
         let mut out = Vec::new();
         for idx in FieldMaskOps::resolve_struct_indices(self.layout.dtype(), masks) {
             if let Some(child_layout) = self.layout.slot(idx + 1)? {
@@ -285,7 +259,14 @@ impl FieldTable for CustomLazyFieldTable {
                     .field_projections
                     .fetch_add(1, Ordering::Relaxed);
                 // Delegate each projected column's `LayoutRef` back into `VortexLowererRegistry`!
-                let field_plan = self.registry.lower(&child_layout, &cx)?;
+                let child = self
+                    .cx
+                    .field(self.layout.dtype(), idx, child_layout.dtype())?;
+                let demand = child
+                    .scan_query()
+                    .expect("the active root supplies field demand");
+                assert!(!demand.compaction_allowed());
+                let field_plan = child.lower(&child_layout)?;
                 out.push((idx, field_plan));
             }
         }
@@ -374,7 +355,7 @@ impl CustomTenantStructLowerer {
     fn decode_key_zone_bounds(
         &self,
         layout: &LayoutRef,
-        cx: &VortexLowerCx<'_>,
+        cx: &VortexLowerCx,
     ) -> VortexResult<Option<(u64, Vec<(i64, i64)>)>> {
         let Some(key_layout) = layout.slot(1)? else {
             return Ok(None);
@@ -457,7 +438,7 @@ impl VortexLayoutLowerer for CustomTenantStructLowerer {
         LayoutId::new("vortex.struct")
     }
 
-    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
+    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>> {
         self.metrics.struct_lowers.fetch_add(1, Ordering::Relaxed);
         let full_rows = layout.row_count();
         if let Some(win) = cx.row_window() {
@@ -466,14 +447,7 @@ impl VortexLayoutLowerer for CustomTenantStructLowerer {
                 row_count: win_rows,
                 fields: Arc::new(CustomLazyFieldTable {
                     layout: Arc::clone(layout),
-                    window: win,
-                    registry: cx.registry().clone(),
-                    segments: Arc::clone(cx.segments()),
-                    segment_map: Arc::clone(cx.segment_map()),
-                    session: cx.session().clone(),
-                    object_id: cx.object_id(),
-                    next_share_id: Arc::clone(cx.next_share_id()),
-                    shared_state: Arc::clone(cx.shared_state()),
+                    cx: cx.clone(),
                     metrics: Arc::clone(&self.metrics),
                 }),
             }));
@@ -613,18 +587,16 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     let driver = Arc::new(MemoryObjectDriver::new());
     driver.insert(obj_id, vx_bytes.clone());
 
-    // Build custom-lowered `Plan` using ONLY public `VortexPlanBuilder` + `register_lowerer`!
-    let mut builder = VortexPlanBuilder::new(session.clone(), obj_id).with_registry(registry);
-    builder.register_lowerer(Arc::new(CustomTenantFlatLowerer {
+    registry.register(Arc::new(CustomTenantFlatLowerer {
         metrics: Arc::clone(&metrics),
     }));
-    let custom_plan = builder.build(
-        vxf.footer().layout(),
-        vxf.segment_source(),
-        Arc::clone(vxf.footer().segment_map()),
-    )?;
+    let custom_plan = Arc::new(Plan::Lazy(Arc::new(
+        VortexLazyTableFile::new(obj_id, vxf.dtype().clone(), session.clone())
+            .with_cached_footer(vxf.footer().clone())
+            .with_registry(registry),
+    )));
     assert_eq!(custom_plan.row_count(), TOTAL_ROWS as u64);
-    assert!(metrics.struct_lowers.load(Ordering::Relaxed) >= 11);
+    assert_eq!(metrics.struct_lowers.load(Ordering::Relaxed), 0);
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -654,6 +626,7 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
             }
         }
     };
+    assert!(metrics.struct_lowers.load(Ordering::Relaxed) >= 11);
     assert_eq!(splits.len(), 4);
     let total_est_rows: u64 = splits.iter().map(|s| s.estimated_rows).sum();
     assert_eq!(

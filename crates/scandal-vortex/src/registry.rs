@@ -1081,11 +1081,12 @@ impl VortexSharedState {
 }
 
 /// Context passed to [`VortexLayoutLowerer::lower`] during recursive layout lowering.
-pub struct VortexLowerCx<'a> {
-    registry: &'a VortexLowererRegistry,
+#[derive(Clone)]
+pub struct VortexLowerCx {
+    registry: VortexLowererRegistry,
     segments: Arc<dyn SegmentSource>,
     segment_map: Arc<[SegmentSpec]>,
-    session: &'a VortexSession,
+    session: VortexSession,
     object_id: ObjectId,
     next_share_id: Arc<AtomicU64>,
     row_window: Option<Range<u64>>,
@@ -1101,7 +1102,7 @@ pub struct VortexLowerCx<'a> {
     shared_state: Arc<VortexSharedState>,
 }
 
-impl fmt::Debug for VortexLowerCx<'_> {
+impl fmt::Debug for VortexLowerCx {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VortexLowerCx")
             .field("object_id", &self.object_id)
@@ -1111,22 +1112,22 @@ impl fmt::Debug for VortexLowerCx<'_> {
     }
 }
 
-impl<'a> VortexLowerCx<'a> {
+impl VortexLowerCx {
     /// Creates a new lowering context.
     #[must_use]
     pub fn new(
-        registry: &'a VortexLowererRegistry,
+        registry: &VortexLowererRegistry,
         segments: Arc<dyn SegmentSource>,
         segment_map: Arc<[SegmentSpec]>,
-        session: &'a VortexSession,
+        session: &VortexSession,
         object_id: ObjectId,
         next_share_id: Arc<AtomicU64>,
     ) -> Self {
         Self {
-            registry,
+            registry: registry.clone(),
             segments,
             segment_map,
-            session,
+            session: session.clone(),
             object_id,
             next_share_id,
             row_window: None,
@@ -1241,12 +1242,6 @@ impl<'a> VortexLowerCx<'a> {
         self
     }
 
-    /// Whether this subtree contains only physical metadata.
-    #[must_use]
-    pub(crate) const fn skip_zone_evidence_override(&self) -> bool {
-        self.skip_zone_evidence
-    }
-
     /// Offsets and validity are physical metadata. For data layouts the
     /// same region decides evidence demand in both Vortex entry points.
     #[must_use]
@@ -1266,28 +1261,49 @@ impl<'a> VortexLowerCx<'a> {
         self
     }
 
-    /// Creates a derived context with a replaced `row_window`, sharing all other state.
+    /// Narrow a physical window without transferring a whole-domain proof.
     #[must_use]
     pub fn with_row_window(&self, row_window: Option<Range<u64>>) -> Self {
-        Self {
-            registry: self.registry,
-            segments: Arc::clone(&self.segments),
-            segment_map: Arc::clone(&self.segment_map),
-            session: self.session,
-            object_id: self.object_id,
-            next_share_id: Arc::clone(&self.next_share_id),
-            row_window,
-            target_morsel_rows: self.target_morsel_rows,
-            retain_segments: self.retain_segments,
-            in_list_elements: self.in_list_elements,
-            is_partitioned_struct: self.is_partitioned_struct,
-            is_exhaustive_morsel_split: self.is_exhaustive_morsel_split,
-            skip_zone_evidence: self.skip_zone_evidence,
-            split_cols: self.split_cols.clone(),
-            scan_query: self.scan_query.clone(),
-            object_identity: self.object_identity.clone(),
-            shared_state: Arc::clone(&self.shared_state),
+        let mut child = self.window(row_window);
+        if child.row_window != self.row_window
+            && let Some(query) = child.scan_query.take()
+        {
+            child.scan_query = Some(Arc::new(Arc::unwrap_or_clone(query).with_row_restriction()));
         }
+        child
+    }
+
+    /// A partition of an exhaustive layout, or a translation of its coordinates.
+    pub(crate) fn window(&self, row_window: Option<Range<u64>>) -> Self {
+        Self {
+            row_window,
+            ..self.clone()
+        }
+    }
+
+    /// Offsets, sizes and validity have their own physical coordinates.
+    #[must_use]
+    pub fn metadata(&self, window: Option<Range<u64>>) -> Self {
+        self.window(window)
+            .with_partitioned_struct()
+            .with_skip_zone_evidence(true)
+            .with_scan_query(None)
+            .with_object_identity(None)
+    }
+
+    /// Bind list elements. Only a complete, non-nullable offset mapping
+    /// can pass a whole-list reduction into the element domain.
+    #[must_use]
+    pub fn list_elements(&self, dtype: &DType, exhaustive_offsets: bool) -> Self {
+        let query = self
+            .scan_query()
+            .map(|q| Arc::new(q.narrow_list_elements_for_layout(dtype, exhaustive_offsets)));
+        self.window(None)
+            .with_partitioned_struct()
+            .with_exhaustive_morsel_split(false)
+            .with_in_list_elements()
+            .with_scan_query(query)
+            .with_object_identity(None)
     }
 
     /// Marks lowered `FlatLayout` leaves in this subtree (e.g. `Dict` `values` or `List` `elements`)
@@ -1350,7 +1366,7 @@ impl<'a> VortexLowerCx<'a> {
     /// Returns the `VortexSession`.
     #[must_use]
     pub fn session(&self) -> &VortexSession {
-        self.session
+        &self.session
     }
 
     /// Returns the `ObjectId` of the file being lowered.
@@ -1373,8 +1389,8 @@ impl<'a> VortexLowerCx<'a> {
 
     /// Returns a reference to the [`VortexLowererRegistry`].
     #[must_use]
-    pub fn registry(&self) -> &'a VortexLowererRegistry {
-        self.registry
+    pub fn registry(&self) -> &VortexLowererRegistry {
+        &self.registry
     }
 }
 
@@ -1385,7 +1401,7 @@ pub trait VortexLayoutLowerer: Send + Sync + fmt::Debug + 'static {
     fn id(&self) -> LayoutId;
 
     /// Lowers `layout` into a `scandal::Plan`.
-    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>>;
+    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>>;
 }
 
 /// Registry of [`VortexLayoutLowerer`]s keyed by Vortex [`LayoutId`].
@@ -1434,7 +1450,7 @@ impl VortexLowererRegistry {
     }
 
     /// Lowers `layout` using the registered lowerer for `layout.encoding_id()`.
-    pub fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
+    pub fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>> {
         let id = layout.encoding_id();
         let Some(lowerer) = self.lowerers.get(&id) else {
             vortex_bail!("no VortexLayoutLowerer registered for layout id `{id}`");

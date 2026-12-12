@@ -21,7 +21,7 @@ use scandal::io::{
 use scandal::kernel::RowSet;
 use scandal::plan::{
     AggRequest, DeleteSource, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, IoCx,
-    LazyNode, PartitionIndex, PartitionSource, Plan, ScanQuery, ValueBound, ZoneSelection,
+    LazyNode, Plan, ScanQuery, ValueBound, ZoneSelection,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -160,7 +160,7 @@ pub fn selection_to_deletes(selection: &Selection, active_range: &Range<u64>) ->
     }
 }
 
-impl VortexLowerCx<'_> {
+impl VortexLowerCx {
     /// Lower a physical window in the region supplied by the scan. Split
     /// columns and nested evidence follow that same view, even after schema
     /// adaptation or discharge of an ancestor predicate.
@@ -211,12 +211,12 @@ impl VortexLowerCx<'_> {
 
     /// Prepare a context for a file opened with the built-in layout registry.
     #[cfg(test)]
-    pub fn for_footer<'a>(
+    pub fn for_footer(
         footer: &Footer,
-        session: &'a VortexSession,
+        session: &VortexSession,
         segments: Arc<dyn SegmentSource>,
         object_id: ObjectId,
-    ) -> VortexLowerCx<'a> {
+    ) -> VortexLowerCx {
         VortexLowerCx::new(
             builtin_lowerer_registry(),
             segments,
@@ -465,84 +465,6 @@ fn collect_layout_segment_announces(
 /// (such as DuckDB's `MultiFileSession` or DataFusion's file metadata cache) can cache it.
 pub type FooterCacheHook = Arc<dyn Fn(&Footer) + Send + Sync>;
 
-/// Optional synchronous mid-scan file-pruning callback returning `Ok(true)` when a runtime dynamic
-/// filter (e.g. Top-K or hash-join pushdown) proves this file can contribute zero rows.
-pub type FilePruneHook = Arc<dyn Fn() -> VortexResult<bool> + Send + Sync>;
-
-struct PrunablePartitions {
-    inner: Arc<dyn PartitionSource>,
-    pruner: FilePruneHook,
-}
-
-impl fmt::Debug for PrunablePartitions {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PrunablePartitions")
-            .field("inner", &self.inner)
-            .finish_non_exhaustive()
-    }
-}
-
-impl PartitionSource for PrunablePartitions {
-    fn may_open_files(&self) -> bool {
-        self.inner.may_open_files()
-    }
-
-    fn region_count(&self) -> usize {
-        self.inner.region_count()
-    }
-
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
-        self.inner.positions()
-    }
-
-    fn dtype(&self) -> &DType {
-        self.inner.dtype()
-    }
-
-    fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
-        if (self.pruner)()? {
-            return Ok(Arc::new(Plan::Empty {
-                dtype: self.inner.dtype().clone(),
-            }));
-        }
-        self.inner.materialize(idx, query)
-    }
-}
-
-fn wrap_plan_with_pruner(plan: Arc<Plan>, pruner: &FilePruneHook) -> Arc<Plan> {
-    match plan.as_ref() {
-        Plan::RowSequence(scandal::plan::RowSequence::OnDemand(seq)) => {
-            Plan::from_partition_source(Arc::new(PrunablePartitions {
-                inner: Arc::clone(seq),
-                pruner: Arc::clone(pruner),
-            }))
-        }
-        Plan::Indexed { data, evidence } => {
-            let wrapped = wrap_plan_with_pruner(Arc::clone(data), pruner);
-            if Arc::ptr_eq(&wrapped, data) {
-                plan
-            } else {
-                Arc::new(Plan::Indexed {
-                    data: wrapped,
-                    evidence: Arc::clone(evidence),
-                })
-            }
-        }
-        Plan::Deleted { data, deletes } => {
-            let wrapped = wrap_plan_with_pruner(Arc::clone(data), pruner);
-            if Arc::ptr_eq(&wrapped, data) {
-                plan
-            } else {
-                Arc::new(Plan::Deleted {
-                    data: wrapped,
-                    deletes: Arc::clone(deletes),
-                })
-            }
-        }
-        _ => plan,
-    }
-}
-
 /// A lazy file unit inside a multi-file Scan v3 table plan.
 ///
 /// No I/O occurs until a worker claims this node; at that point it reads the footer completely
@@ -559,10 +481,9 @@ pub struct VortexLazyTableFile {
     session: VortexSession,
     cached_footer: Option<Footer>,
     on_footer: Option<FooterCacheHook>,
-    pruner: Option<FilePruneHook>,
     row_range: Option<Range<u64>>,
     selection: Selection,
-    registry: VortexLowererRegistry,
+    registry: Option<VortexLowererRegistry>,
     shared_state: Option<Arc<VortexSharedState>>,
     decoded_cache: Option<Arc<DecodedSegmentCache>>,
     expected_workers: usize,
@@ -575,7 +496,6 @@ impl fmt::Debug for VortexLazyTableFile {
             .field("known_file_size", &self.known_file_size)
             .field("known_row_count", &self.known_row_count)
             .field("has_cached_footer", &self.cached_footer.is_some())
-            .field("has_pruner", &self.pruner.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -605,10 +525,9 @@ impl VortexLazyTableFile {
             session,
             cached_footer: None,
             on_footer: None,
-            pruner: None,
             row_range: None,
             selection: Selection::All,
-            registry: builtin_lowerer_registry().clone(),
+            registry: None,
             shared_state: None,
             decoded_cache: None,
             expected_workers: 1,
@@ -619,7 +538,7 @@ impl VortexLazyTableFile {
     /// They receive demand only when the active scan opens the file.
     #[must_use]
     pub fn with_registry(mut self, registry: VortexLowererRegistry) -> Self {
-        self.registry = registry;
+        self.registry = Some(registry);
         self
     }
 
@@ -688,17 +607,6 @@ impl VortexLazyTableFile {
         self
     }
 
-    /// Attaches a synchronous mid-scan file-pruning callback evaluated both before opening/lowering
-    /// this file and before materializing each chunk of an already-opened file.
-    #[must_use]
-    pub fn with_pruner(
-        mut self,
-        pruner: impl Fn() -> VortexResult<bool> + Send + Sync + 'static,
-    ) -> Self {
-        self.pruner = Some(Arc::new(pruner));
-        self
-    }
-
     /// Restricts this file to a per-file row range and selection.
     #[must_use]
     pub fn with_row_filter(mut self, row_range: Option<Range<u64>>, selection: Selection) -> Self {
@@ -707,19 +615,28 @@ impl VortexLazyTableFile {
         self
     }
 
-    /// Exact partials require an unrestricted file, including when the pruner currently keeps it.
+    /// Exact partials require an unrestricted file.
     #[must_use]
     pub fn summarize_cached_stats(&self, req: &AggRequest) -> Option<Scalar> {
-        if self.pruner.is_some()
-            || self.row_range.is_some()
-            || !matches!(self.selection, Selection::All)
-        {
+        if self.row_range.is_some() || !matches!(self.selection, Selection::All) {
             return None;
         }
         self.cached_source()?.eval_aggregate_sync(req)
     }
 
+    // A custom registry can reinterpret a built-in encoding. Only its
+    // lowerers can supply evidence or identities for those logical values.
+    fn physical_identity(&self) -> Option<ObjectIdentity> {
+        self.registry
+            .is_none()
+            .then(|| self.object_identity.clone())
+            .flatten()
+    }
+
     fn cached_source(&self) -> Option<VortexFileZoneSource> {
+        if self.registry.is_some() {
+            return None;
+        }
         let footer = self.cached_footer.as_ref()?;
         if footer.dtype() != &self.dtype {
             return None;
@@ -737,13 +654,6 @@ impl VortexLazyTableFile {
         preloaded: FxHashMap<u32, BufferHandle>,
         query: Arc<ScanQuery>,
     ) -> VortexResult<Arc<Plan>> {
-        if let Some(pruner) = &self.pruner
-            && pruner()?
-        {
-            return Ok(Arc::new(Plan::Empty {
-                dtype: self.dtype.clone(),
-            }));
-        }
         if footer.dtype() != &self.dtype {
             vortex_bail!(
                 "Vortex table file dtype {} does not match table dtype {}",
@@ -772,14 +682,16 @@ impl VortexLazyTableFile {
             Arc::new(st)
         };
         let plan = VortexLowerCx::new(
-            &self.registry,
+            self.registry
+                .as_ref()
+                .map_or_else(|| builtin_lowerer_registry(), |registry| registry),
             Arc::new(UnreachableSegmentSource),
             Arc::clone(footer.segment_map()),
             &self.session,
             self.object_id,
             global_next_share_id(),
         )
-        .with_object_identity(self.object_identity.clone())
+        .with_object_identity(self.physical_identity())
         .lower_selected(
             footer.layout(),
             query,
@@ -787,12 +699,10 @@ impl VortexLazyTableFile {
             selection,
             shared_state,
         )?;
-        if let Some(pruner) = &self.pruner {
-            return Ok(wrap_plan_with_pruner(plan, pruner));
-        }
         // Footer statistics describe the full physical file. The scan or
         // splitter evaluates them against its own residuals and live inputs.
         if whole
+            && self.registry.is_none()
             && needs_evidence
             && file_rows > 0
             && plan.has_exact_row_count()
@@ -851,10 +761,7 @@ impl LazyNode for VortexLazyTableFile {
     }
 
     fn cache_identity(&self) -> Option<PlanCacheIdentity> {
-        if self.pruner.is_some() {
-            return None;
-        }
-        let object = self.object_identity.clone()?;
+        let object = self.physical_identity()?;
         let file_rows = self
             .cached_footer
             .as_ref()
@@ -896,16 +803,6 @@ impl LazyNode for VortexLazyTableFile {
             let dtype = self.dtype.clone();
             return Box::pin(async move { Ok(Arc::new(Plan::Empty { dtype })) });
         }
-        if let Some(pruner) = &self.pruner {
-            match pruner() {
-                Ok(true) => {
-                    let dtype = self.dtype.clone();
-                    return Box::pin(async move { Ok(Arc::new(Plan::Empty { dtype })) });
-                }
-                Ok(false) => {}
-                Err(err) => return Box::pin(async move { Err(err) }),
-            }
-        }
         if let Some(footer) = self.cached_footer.clone() {
             return Box::pin(async move {
                 self.lower_opened_footer(&footer, FxHashMap::default(), query)
@@ -931,8 +828,9 @@ impl LazyNode for VortexLazyTableFile {
 
 #[cfg(test)]
 mod tests {
+    use scandal::plan::{CompareOperator, dynamic};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicI64, Ordering};
 
     use crate::VortexV3DataSource;
     use futures::TryStreamExt;
@@ -1210,14 +1108,7 @@ mod tests {
             }
 
             let root_dt = footers[0].dtype().clone();
-            let bp = Arc::new(Blueprint::compile(
-                &root_dt,
-                None,
-                ColMask::from_indices(vec![FieldId(0)]),
-            )?);
-
             let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-            let winner = Arc::new(AtomicUsize::new(usize::MAX));
             let mut obj_to_idx = rustc_hash::FxHashMap::default();
             let mut lazy_files = Vec::with_capacity(num_files);
 
@@ -1229,27 +1120,42 @@ mod tests {
                     Some(bytes.len() as u64),
                 ));
                 obj_to_idx.insert(obj_id, file_idx);
-                let winning_file = Arc::clone(&winner);
                 let lazy =
                     super::VortexLazyTableFile::new(obj_id, root_dt.clone(), session.clone())
                         .with_known_file_size(Some(bytes.len() as u64))
-                        .with_cached_footer(footer)
-                        .with_pruner(move || {
-                            let best = winning_file.load(Ordering::Acquire);
-                            Ok(best != usize::MAX && best != file_idx)
-                        });
-                assert!(lazy.summarize(&AggRequest::row_count()).is_none());
+                        .with_cached_footer(footer);
                 lazy_files.push(Arc::new(lazy));
             }
 
             lazy_files.reverse();
             let key = col("event_time").bind(&root_dt)?;
-            let plan = VortexLazyTableFile::build_table_plan(lazy_files, root_dt);
+            let plan = VortexLazyTableFile::build_table_plan(lazy_files, root_dt.clone());
             for (best, priority) in [
                 (0, PriorityOrder::ascending(key.clone())),
-                (num_files - 1, PriorityOrder::descending(key)),
+                (num_files - 1, PriorityOrder::descending(key.clone())),
             ] {
-                winner.store(usize::MAX, Ordering::Release);
+                // A cutoff belongs to one execution. No state on a physical
+                // file is reset when another scan chooses the opposite order.
+                let (op, initial, limit) = if best == 0 {
+                    (CompareOperator::Lt, i64::MAX, rows_per_file)
+                } else {
+                    (CompareOperator::Gte, i64::MIN, (best as i64) * 1_000_000)
+                };
+                let cutoff = Arc::new(AtomicI64::new(initial));
+                let current = Arc::clone(&cutoff);
+                let predicate = dynamic(
+                    op,
+                    move || Scalar::from(current.load(Ordering::Acquire)).into_value(),
+                    key.dtype().clone(),
+                    true,
+                    col("event_time"),
+                )
+                .bind(&root_dt)?;
+                let bp = Arc::new(Blueprint::compile(
+                    &root_dt,
+                    Some(predicate),
+                    ColMask::from_indices(vec![FieldId(0)]),
+                )?);
                 let scan = Scan::builder_with_scheduler(
                     Arc::clone(&plan),
                     scandal::format::ScanRequest::new(Arc::clone(&bp)),
@@ -1279,7 +1185,7 @@ mod tests {
                                 progressed = true;
                                 // Simulate a Top-K cutoff that leaves only the best file.
                                 if batches == 1 {
-                                    winner.store(best, Ordering::Release);
+                                    cutoff.store(limit, Ordering::Release);
                                 }
                             }
                             Progress::Yield => {

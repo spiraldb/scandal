@@ -20,8 +20,6 @@ use scandal::plan::{ColMask, Field, FieldMask, FieldMaskOps, IoCx, Plan};
 
 use crate::DEFAULT_VORTEX_MORSEL_ROWS;
 use crate::query_plan::global_next_share_id;
-#[cfg(test)]
-use crate::registry::VortexLayoutLowerer;
 use crate::registry::{
     DecodedZoneStatsCache, VortexLowerCx, VortexLowererRegistry, VortexSharedState,
 };
@@ -234,21 +232,6 @@ impl VortexPlanBuilder {
     #[must_use]
     pub const fn with_initial_read_size(mut self, bytes: u32) -> Self {
         self.initial_read_size = Some(bytes);
-        self
-    }
-
-    #[cfg(test)]
-    /// Replaces or extends the [`VortexLowererRegistry`] with custom layout lowerers.
-    #[must_use]
-    pub fn with_registry(mut self, registry: VortexLowererRegistry) -> Self {
-        self.registry = registry;
-        self
-    }
-
-    #[cfg(test)]
-    /// Registers a single custom [`VortexLayoutLowerer`].
-    pub fn register_lowerer(&mut self, lowerer: Arc<dyn VortexLayoutLowerer>) -> &mut Self {
-        self.registry.register(lowerer);
         self
     }
 

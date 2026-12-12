@@ -124,7 +124,7 @@ impl ScanQuery {
         !self.predicates.is_empty()
             || self.unnest.is_some()
             || self.emit().is_some_and(Emit::is_reduction)
-            || (self.has_opaque_filters && !self.field_masks.is_empty())
+            || (matches!(self.output, LayoutOutput::Inputs) && !self.field_masks.is_empty())
     }
 
     /// Fields needed to evaluate this subtree.
@@ -149,7 +149,12 @@ impl ScanQuery {
         }
     }
 
-    fn child_output(&self, emit: Option<Emit>, filters: &[LayoutPredicate]) -> LayoutOutput {
+    fn child_output(
+        &self,
+        emit: Option<Emit>,
+        filters: &[LayoutPredicate],
+        intact: bool,
+    ) -> LayoutOutput {
         if let Some(emit) = emit {
             return LayoutOutput::Evaluate(Arc::new(emit));
         }
@@ -160,7 +165,7 @@ impl ScanQuery {
             LayoutOutput::PredicateOnly => true,
             LayoutOutput::Evaluate(_) => !self.has_opaque_filters && self.unnest.is_none(),
         };
-        if complete && self.predicates.len() == 1 && filters.len() == 1 {
+        if complete && intact && self.predicates.len() == 1 && filters.len() == 1 {
             LayoutOutput::PredicateOnly
         } else {
             LayoutOutput::Inputs
@@ -408,6 +413,7 @@ impl ScanQuery {
         let field_masks = FieldMaskOps::step(&self.field_masks, &Field::Name(name.clone()));
 
         let mut filters = Vec::new();
+        let mut intact = true;
         let mut has_opaque_filters = self.has_opaque_filters;
         if let Some(Emit::Unnest(spec)) = self.emit()
             && spec.list_path.parts().first() != Some(&Field::Name(name.clone()))
@@ -419,6 +425,7 @@ impl ScanQuery {
         for predicate in self.predicates.iter() {
             let mut conjuncts = Vec::new();
             split_and_conjuncts(&predicate.expression, &mut conjuncts);
+            intact &= conjuncts.len() == 1;
             for c in conjuncts {
                 if let Some(narrowed) = narrow_expr_to_struct_field(c, &name, field_dtype) {
                     filters.push(predicate.rebind(narrowed));
@@ -445,12 +452,16 @@ impl ScanQuery {
 
         Self {
             aggregate_slots: self.child_slots(output.as_ref(), slots),
-            output: self.child_output(output, &filters),
+            output: self.child_output(output, &filters, intact),
             predicates: filters.into(),
             field_masks: field_masks.into(),
             has_opaque_filters,
             unnest,
-            coordinates: self.coordinates,
+            // Siblings address the same rows, independently of filter coverage.
+            coordinates: match self.coordinates {
+                Coordinates::Elements => Coordinates::Elements,
+                Coordinates::Rows | Coordinates::Positioned => Coordinates::Positioned,
+            },
         }
     }
 
@@ -480,11 +491,13 @@ impl ScanQuery {
         let field_masks = FieldMaskOps::step(&self.field_masks, &Field::ElementType);
 
         let mut filters = Vec::new();
+        let mut intact = true;
         let mut has_opaque_filters = self.has_opaque_filters || !allow_agg_pushdown;
         let mut had_any_parent_filter = false;
         for predicate in self.predicates.iter() {
             let mut conjuncts = Vec::new();
             split_and_conjuncts(&predicate.expression, &mut conjuncts);
+            intact &= conjuncts.len() == 1;
             for c in conjuncts {
                 had_any_parent_filter = true;
                 if let Some(narrowed) = narrow_filter_to_list_elements(c, elem_dtype) {
@@ -517,7 +530,7 @@ impl ScanQuery {
 
         Self {
             aggregate_slots: self.child_slots(output.as_ref(), slots),
-            output: self.child_output(output, &filters),
+            output: self.child_output(output, &filters, intact),
             predicates: filters.into(),
             field_masks: field_masks.into(),
             has_opaque_filters,
@@ -983,40 +996,8 @@ fn narrow_emit_to_list_elements(
             }
         }
         Emit::GroupBy { keys, aggs } => {
-            let mut child_keys = Vec::new();
-            let mut narrowed_key_count = 0usize;
-            for k in keys {
-                if let Some(nk) = unwrap_list_transform_on_root(k, elem_dtype) {
-                    narrowed_key_count += 1;
-                    push_unique(&mut child_keys, nk);
-                }
-            }
-            let mut child_aggs = Vec::new();
-            let mut has_non_pushable_ref = false;
-            for (slot, req) in aggs.iter().enumerate() {
-                if let Some(input) = &req.input {
-                    if let Some(nr) = narrow_agg_to_list_elements(req, elem_dtype) {
-                        slots.push(slot);
-                        child_aggs.push(nr);
-                    } else {
-                        let mut tmp = Vec::new();
-                        collect_list_element_projections(input, elem_dtype, &mut tmp);
-                        if !tmp.is_empty() {
-                            has_non_pushable_ref = true;
-                        }
-                    }
-                }
-            }
-            if can_push_agg
-                && !keys.is_empty()
-                && narrowed_key_count == keys.len()
-                && !has_non_pushable_ref
-            {
-                return Some(Emit::GroupBy {
-                    keys: child_keys,
-                    aggs: child_aggs,
-                });
-            }
+            // Group keys refer to parent lists. Element values can supply
+            // the inputs, never the identity or multiplicity of a group.
             let mut exprs = Vec::new();
             for k in keys {
                 collect_list_element_projections(k, elem_dtype, &mut exprs);
@@ -1079,11 +1060,8 @@ fn collect_list_element_projections(
 
 fn narrow_agg_to_list_elements(req: &AggRequest, elem_dtype: &DType) -> Option<AggRequest> {
     let input = req.input.as_ref()?;
-    if let Some(body) = unwrap_list_transform_on_root(input, elem_dtype)
-        && req.func.return_dtype(body.dtype()).is_some()
-    {
-        return Some(AggRequest::expr(body, req.func.clone()));
-    }
+    // Accept only an explicit list reduction. Type compatibility alone
+    // cannot turn a function of lists into a function of elements.
     if input.as_opt::<ListSum>().is_some()
         && input.children().len() == 1
         && (req.func.is::<Sum>() || req.func.is::<SumV2>())

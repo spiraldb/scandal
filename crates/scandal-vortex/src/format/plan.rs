@@ -299,7 +299,7 @@ impl VortexFileNode {
         params: &VortexScanParams<'_>,
         size_for_workers: bool,
         io: &IoCx<'_>,
-    ) -> VortexLowerCx<'_> {
+    ) -> VortexLowerCx {
         let mut state = VortexSharedState::with_preloaded_segments((*self.zone_segments).clone())
             .with_zone_stats_cache(Arc::clone(&self.zone_stats))
             .with_defer_canonical(true);

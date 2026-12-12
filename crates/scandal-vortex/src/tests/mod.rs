@@ -130,7 +130,7 @@ impl VortexLayoutLowerer for CustomTestLowerer {
         LayoutId::new("custom.test_layout")
     }
 
-    fn lower(&self, _layout: &LayoutRef, _cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
+    fn lower(&self, _layout: &LayoutRef, _cx: &VortexLowerCx) -> VortexResult<Arc<Plan>> {
         vortex_bail!("custom test lowerer invoked")
     }
 }

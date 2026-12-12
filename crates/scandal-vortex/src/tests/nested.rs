@@ -617,7 +617,9 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
         //    `a.b` (nested child 3) MUST wrap in `Plan::Indexed` (`VortexZoneSource`), whereas
         //    `a.f0` (nested child 0, same index as root `a`!) MUST NOT wrap in `Plan::Indexed`!
         let first_win = match plan.as_ref() {
-            Plan::RowSequence(RowSequence::OnDemand(seq)) => seq.materialize(0, None)?,
+            Plan::RowSequence(RowSequence::OnDemand(seq)) => {
+                seq.materialize(0, Some(&qplan.query_for(&root_dt)))?
+            }
             other => Arc::new(other.clone()),
         };
         let Plan::Struct {
