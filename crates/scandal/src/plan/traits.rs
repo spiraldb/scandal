@@ -94,6 +94,15 @@ pub enum ConjunctSatisfaction {
 }
 
 impl ConjunctSatisfaction {
+    /// Only read the generation for a proof that depends on it.
+    pub(crate) fn covers_at(&self, version: impl FnOnce() -> Option<u64>) -> bool {
+        match self {
+            Self::All => true,
+            Self::AllAtGen(generation) => version() == Some(*generation),
+            Self::None | Self::Partial(_) => false,
+        }
+    }
+
     /// Constructs `AllAtGen(g)` for dynamic conjuncts and `All` for static conjuncts.
     #[inline]
     #[must_use]

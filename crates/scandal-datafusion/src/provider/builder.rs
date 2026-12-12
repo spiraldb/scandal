@@ -296,9 +296,7 @@ pub(super) fn i64_to_df_scalar(val: i64, dt: &DataType) -> Option<ScalarValue> {
     }
 }
 
-/// Extracts exact non-null integer `[min, max]` bounds per column across every file's metadata
-/// (used internally to elide 100%-tautological runtime `DynamicFilter` bounds without altering
-/// DataFusion's join selection statistics).
+/// Extracts exact non-null integer `[min, max]` bounds per column across all files for scan statistics.
 pub(super) fn extract_file_int_bounds(
     schema: &Schema,
     files: &[Arc<dyn LazyNode>],

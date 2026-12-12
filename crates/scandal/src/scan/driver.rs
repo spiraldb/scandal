@@ -490,6 +490,14 @@ impl Scan {
     }
 
     fn bind(shape: ScanShape, mut request: Arc<ScanRequest>, scheduler: Arc<IoScheduler>) -> Self {
+        // The direct-tree path has the same positional contract as Layout::plan.
+        // A lazy child cannot compact rows ahead of an ordered buffer or row_idx.
+        if !request.needs.row_address
+            && (matches!(shape.order_mode, OrderMode::RowOrdered | OrderMode::Reverse)
+                || request.blueprint.emit.depends_on_row_idx())
+        {
+            Arc::make_mut(&mut request).spec.needs.row_address = true;
+        }
         if request.pruned.is_none() {
             Arc::make_mut(&mut request).pruned = Some(Arc::new(PrunedZones::default()));
         }
@@ -598,10 +606,8 @@ impl Scan {
     #[must_use]
     pub fn with_filter(mut self, filter: BoundExpression) -> Self {
         self.require_configurable();
-        self.work.rebind(
-            &self.shape.root,
-            self.work.request.blueprint.with_filter(Some(filter)),
-        );
+        self.work
+            .rebind(self.work.request.blueprint.with_filter(Some(filter)));
         self
     }
 
@@ -621,13 +627,11 @@ impl Scan {
                 self.shape.root.row_domain().exact_count().is_some(),
                 "row index projection requires exact physical row counts"
             );
-            Arc::make_mut(&mut self.work.request).needs.row_address = true;
+            Arc::make_mut(&mut self.work.request).spec.needs.row_address = true;
         }
         let was_reduction = self.work.request.blueprint.is_reduction();
-        self.work.rebind(
-            &self.shape.root,
-            self.work.request.blueprint.with_emit(emit),
-        );
+        self.work
+            .rebind(self.work.request.blueprint.with_emit(emit));
         if self.shape.order_mode == OrderMode::Reverse
             && was_reduction != self.work.request.blueprint.is_reduction()
         {
@@ -773,7 +777,12 @@ impl Scan {
     /// Returns `true` when any pushed conjunct carries a dynamic filter subscription.
     #[must_use]
     pub fn has_dynamic_filters(&self) -> bool {
-        self.work.conjunct_dyn_updates.iter().any(Option::is_some)
+        self.work
+            .request
+            .blueprint
+            .dyn_updates()
+            .iter()
+            .any(Option::is_some)
     }
 
     /// Returns `true` when this scan runs with a TopK / priority ordering.

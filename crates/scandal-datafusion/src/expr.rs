@@ -26,7 +26,6 @@ use datafusion::physical_expr::{
 use datafusion::physical_expr_common::physical_expr::{
     snapshot_generation, snapshot_physical_expr,
 };
-use rustc_hash::FxHashMap;
 use scandal::plan::FieldId;
 
 /// Lightweight comparable scalar used for zone-stat min/max ordering in `agg_exec`, `exec`, and `rules`.
@@ -908,46 +907,17 @@ pub fn extract_dynamic_field_ids(
     ids
 }
 
-/// Snapshot of already-resolved runtime dynamic filter bounds available when lazy scan initialization runs.
+/// Host decisions that can be made before opening any files. The compiled
+/// query supplies all filter snapshots used by formats and workers.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OpenTimeDynamicPruning {
-    pub predicates: Vec<PushedPredicate>,
     pub always_false: bool,
     pub has_unresolved: bool,
 }
 
-/// Extracts any already-populated bounds from `dynamic_exprs` at lazy `init_shared_state()` time
-/// (after `HashJoinExec` has finished building its hash table and before the probe scan begins)
-/// so RowGroups, `ColumnIndex` pages, and Vortex zones outside `[min, max]` are pruned upfront in 0 I/O.
 #[must_use]
 pub(crate) fn extract_open_time_dynamic_pruning(
     dynamic_exprs: &[Arc<dyn PhysicalExpr>],
-    projection: &[usize],
-    table_schema: &Schema,
-    file_int_bounds: &FxHashMap<FieldId, (i64, i64)>,
-    session: &VortexSession,
-) -> OpenTimeDynamicPruning {
-    extract_open_time_dynamic_pruning_opts(
-        dynamic_exprs,
-        projection,
-        table_schema,
-        file_int_bounds,
-        session,
-        true,
-    )
-}
-
-/// Like [`extract_open_time_dynamic_pruning`], with `include_discrete_sets` controlling whether
-/// `IN`-list (`PhysicalInListExpr`) conjuncts are included in open-time pruning or deferred to
-/// `Worker` (`EvidenceSource::eval_index` + two-factor Bloom I/O ROI gate).
-#[must_use]
-pub(crate) fn extract_open_time_dynamic_pruning_opts(
-    dynamic_exprs: &[Arc<dyn PhysicalExpr>],
-    projection: &[usize],
-    table_schema: &Schema,
-    file_int_bounds: &FxHashMap<FieldId, (i64, i64)>,
-    session: &VortexSession,
-    include_discrete_sets: bool,
 ) -> OpenTimeDynamicPruning {
     let mut out = OpenTimeDynamicPruning::default();
     for expr in dynamic_exprs {
@@ -965,70 +935,9 @@ pub(crate) fn extract_open_time_dynamic_pruning_opts(
             out.always_false = true;
             return out;
         }
-        for conj in split_physical_conjunction(&snapshot) {
-            if contains_dynamic_filter(conj) {
-                out.has_unresolved = true;
-                continue;
-            }
-            if !include_discrete_sets && expr_any(conj).is::<PhysicalInListExpr>() {
-                out.has_unresolved = true;
-                continue;
-            }
-            if let Some(bin) = expr_any(conj).downcast_ref::<PhysicalBinaryExpr>() {
-                if let (Some((col, _)), Some(sv)) = (
-                    extract_physical_col(bin.left(), projection, table_schema),
-                    extract_physical_lit(bin.right()),
-                ) && is_tautological_int_bound(col, *bin.op(), sv, file_int_bounds)
-                {
-                    continue;
-                }
-                if let (Some(sv), Some((col, _))) = (
-                    extract_physical_lit(bin.left()),
-                    extract_physical_col(bin.right(), projection, table_schema),
-                ) && let Some(flipped) = flip_operator(*bin.op())
-                    && is_tautological_int_bound(col, flipped, sv, file_int_bounds)
-                {
-                    continue;
-                }
-            }
-            match translate_physical_expr(conj, projection, table_schema, session) {
-                TranslatedFilter::Exact(pred) | TranslatedFilter::Inexact(pred) => {
-                    if !out.predicates.contains(&pred) {
-                        out.predicates.push(pred);
-                    }
-                }
-                TranslatedFilter::Unsupported => {}
-            }
-        }
+        out.has_unresolved |= contains_dynamic_filter(&snapshot);
     }
     out
-}
-
-fn is_tautological_int_bound(
-    col: FieldId,
-    op: datafusion::logical_expr::Operator,
-    sv: &ScalarValue,
-    file_int_bounds: &FxHashMap<FieldId, (i64, i64)>,
-) -> bool {
-    let Some(&(file_min, file_max)) = file_int_bounds.get(&col) else {
-        return false;
-    };
-    let val = match sv {
-        ScalarValue::Int8(Some(v)) => i64::from(*v),
-        ScalarValue::Int16(Some(v)) => i64::from(*v),
-        ScalarValue::Int32(Some(v)) => i64::from(*v),
-        ScalarValue::Int64(Some(v)) | ScalarValue::Date64(Some(v)) => *v,
-        ScalarValue::Date32(Some(v)) => i64::from(*v),
-        _ => return false,
-    };
-    use datafusion::logical_expr::Operator;
-    match op {
-        Operator::GtEq => val <= file_min,
-        Operator::Gt => val < file_min,
-        Operator::LtEq => val >= file_max,
-        Operator::Lt => val > file_max,
-        _ => false,
-    }
 }
 
 fn extract_physical_proj_idx(expr: &Arc<dyn PhysicalExpr>) -> Option<usize> {

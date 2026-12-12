@@ -230,7 +230,10 @@ impl LeaseRuntime {
 
     #[inline]
     pub(crate) fn has_unsatisfied_conjuncts(&self, sat: &[ConjunctSatisfaction]) -> bool {
-        (0..self.blueprint.conjuncts.len()).any(|idx| sat.get(idx).is_none_or(|s| !s.is_all()))
+        self.blueprint
+            .residuals(sat)
+            .snapshot(self.conjunct_dyn_gens.as_deref().unwrap_or_default())
+            .any_remaining()
     }
 
     #[inline]

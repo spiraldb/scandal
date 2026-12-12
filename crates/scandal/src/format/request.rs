@@ -1,49 +1,33 @@
 //! [`ScanRequest`]: what an engine asks of one query's scan of a plan node.
 
+mod predicates;
+use predicates::OpenPredicates;
+
+#[cfg(test)]
+mod tests;
+
+use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
+use vortex_expr::bound::and;
 
 use super::IndexProbeCounters;
+use crate::compile::blueprint::ResidualConjuncts;
 use crate::compile::{Blueprint, CompiledConjunct};
-use crate::plan::{ColMask, DeleteSource, FieldId, LazyNode, ScanQuery};
+use crate::plan::{AggRequest, DeleteSource, FieldId, LazyNode, ScanQuery};
 
-/// One query's request to expand a plan node (a file, a directory, a table): the compiled query,
-/// what the engine needs of the plan ([`ScanNeeds`]) and how it would like it laid out
-/// ([`ScanTuning`]), what to delete and what to count.
-///
-/// The scan hands each [`crate::plan::LazyNode`] it expands the query's request with
-/// [`Self::scan_query`] narrowed to that node; a node that expands its own children (a table
-/// with per-file deletes) hands each the request it needs.
-///
-/// The [`Blueprint`] carries the projection, the filter the scan evaluates (including dynamic
-/// conjuncts that tighten while it runs), and the emitted shape. A format prunes at open time with
-/// [`Self::open_conjuncts`]. A format must honour [`Self::needs`], some of which change what the
-/// plan holds ([`ScanNeeds::row_address`]); [`Self::tuning`] only changes how the plan is laid
-/// out, never which rows it returns.
+/// Query semantics that survive a restart. The compiled expression tree owns
+/// every filter, output expression and projection dependency. A table type
+/// resolves names when a file exposes a different schema.
 #[derive(Clone, Debug)]
-pub struct ScanRequest {
-    /// Execution-local callback for a deferred file open. Never retained by a layout.
-    pub(crate) keep_opened: Option<Arc<dyn super::KeepOpened>>,
-    /// The compiled projection, filter and emit.
-    pub blueprint: Arc<Blueprint>,
-    /// The query's static conjuncts, known before the scan started.
-    pub static_conjuncts: Arc<[CompiledConjunct]>,
-    /// The conjuncts to prune with at open time: the static ones plus a snapshot of the dynamic
-    /// ones as they stand when the file opens.
-    pub open_conjuncts: Arc<[CompiledConjunct]>,
-    /// Whether [`Self::open_conjuncts`] holds dynamic conjuncts beyond the static ones, so zones
-    /// it prunes past [`Self::static_conjuncts`] count as dynamically pruned.
-    pub has_open_dynamic_conjuncts: bool,
-    /// The blueprint as a [`ScanQuery`] resolved against the table's type, when the engine has
-    /// one; a format resolves it against the file's type otherwise.
-    pub scan_query: Option<Arc<ScanQuery>>,
-    /// When set, the engine probes each zone with run-time membership predicates (join keys,
-    /// `IN`-lists): the format keeps per-zone evidence addressable, attaches its own membership
-    /// indexes (Parquet bloom filters, say) to it, and counts their probes here.
-    pub index_probes: Option<Arc<IndexProbeCounters>>,
+pub struct ScanSpec {
+    pub(crate) blueprint: Arc<Blueprint>,
+    table_dtype: Option<DType>,
+    opaque: bool,
+    preserve_positions: bool,
     /// What the engine needs of the plan: a format honours each or fails the plan.
     pub needs: ScanNeeds,
     /// How the engine would like the plan laid out: a format may ignore any of it.
@@ -58,69 +42,216 @@ pub struct ScanRequest {
     /// [`LazyNode::row_count`]: crate::plan::LazyNode::row_count
     /// [`ChunkDeletes`]: crate::plan::ChunkDeletes
     pub deletes: Option<Arc<dyn DeleteSource>>,
-    /// Where nodes count the zones they prune while expanding, for scan telemetry.
-    pub pruned: Option<Arc<PrunedZones>>,
 }
 
-impl ScanRequest {
-    /// A request for `blueprint` that needs nothing beyond its rows, with default tuning, and prunes with all its conjuncts.
+impl ScanSpec {
+    /// The authoritative compiled query.
     #[must_use]
-    pub fn new(blueprint: Arc<Blueprint>) -> Self {
-        let conjuncts: Arc<[CompiledConjunct]> = Arc::from(blueprint.conjuncts.as_slice());
-        Self {
+    pub const fn blueprint(&self) -> &Arc<Blueprint> {
+        &self.blueprint
+    }
+
+    pub(crate) fn bind(self) -> ScanRequest {
+        ScanRequest {
+            open: OpenPredicates::bind(&self.blueprint, None),
+            spec: self,
+            region: None,
             keep_opened: None,
-            blueprint,
-            static_conjuncts: Arc::clone(&conjuncts),
-            open_conjuncts: conjuncts,
-            has_open_dynamic_conjuncts: false,
-            scan_query: None,
             index_probes: None,
-            needs: ScanNeeds::default(),
-            tuning: ScanTuning::default(),
-            deletes: None,
             pruned: None,
         }
     }
+}
 
-    /// A request for `query` alone over rows of type `dtype`, for expanding a node directly
-    /// rather than through a scan: an unfiltered blueprint reading every column.
-    pub fn from_query(dtype: &DType, query: ScanQuery) -> VortexResult<Self> {
-        let blueprint = Blueprint::compile(dtype, None, ColMask::all())?;
-        Ok(Self::new(Arc::new(blueprint)).with_scan_query(Arc::new(query)))
+/// A query bound for expansion. Formats read the immutable [`ScanSpec`]
+/// through the request and obtain a derived region view with [`Self::query_for`].
+/// Counters and host callbacks belong only to this execution.
+#[derive(Clone, Debug)]
+pub struct ScanRequest {
+    pub(crate) spec: ScanSpec,
+    region: Option<Arc<ScanQuery>>,
+    open: Option<Arc<OpenPredicates>>,
+    pub(crate) keep_opened: Option<Arc<dyn super::KeepOpened>>,
+    /// Where membership indexes credit probes for this execution.
+    pub index_probes: Option<Arc<IndexProbeCounters>>,
+    /// Where nodes count zones pruned while expanding.
+    pub pruned: Option<Arc<PrunedZones>>,
+}
+
+impl Deref for ScanRequest {
+    type Target = ScanSpec;
+
+    fn deref(&self) -> &Self::Target {
+        &self.spec
+    }
+}
+
+impl ScanRequest {
+    /// Bind an engine's compiled query with default requirements.
+    #[must_use]
+    pub fn new(blueprint: Arc<Blueprint>) -> Self {
+        ScanSpec {
+            blueprint,
+            table_dtype: None,
+            opaque: false,
+            preserve_positions: false,
+            needs: ScanNeeds::default(),
+            tuning: ScanTuning::default(),
+            deletes: None,
+        }
+        .bind()
     }
 
-    /// [`Self::scan_query`], or the blueprint resolved against `dtype` when the engine gave none.
+    /// Resolve the compiled dependencies against a table schema before file expansion.
+    #[must_use]
+    pub fn with_table_dtype(mut self, dtype: DType) -> Self {
+        self.spec.table_dtype = Some(dtype);
+        self
+    }
+
+    /// Compile a standalone region for direct expansion. A view with no emit
+    /// selects its demanded fields. Preserve pruning-only list semantics in the
+    /// original view handed to the format.
+    pub fn from_query(dtype: &DType, query: ScanQuery) -> VortexResult<Self> {
+        let filter = query.filters.iter().cloned().reduce(and);
+        let blueprint = match &query.output {
+            Some(emit) => Blueprint::compile_emit(filter, emit.clone()),
+            None if query.field_masks.is_empty() => Blueprint::project_all(dtype, filter),
+            None => Blueprint::compile_masks(dtype, filter, &query.field_masks)?,
+        };
+        let mut request = Self::new(Arc::new(blueprint));
+        request.spec.opaque = query.has_opaque_filters;
+        request.spec.preserve_positions = !query.compaction_allowed();
+        if query.output.is_none() {
+            // A pruning-only subtree must not become a row-producing projection.
+            let mut region = query;
+            region.filters = request
+                .open_conjuncts()
+                .iter()
+                .map(|c| c.eval.clone())
+                .collect();
+            request.region = Some(Arc::new(region));
+        } else {
+            request.spec.table_dtype = Some(dtype.clone());
+        }
+        Ok(request)
+    }
+
+    /// Predicates for opening this region, derived solely from the compiled query.
+    #[must_use]
+    pub fn open_conjuncts(&self) -> &[CompiledConjunct] {
+        self.open
+            .as_ref()
+            .map_or(&self.blueprint.conjuncts, |open| &open.all)
+    }
+
+    /// Static predicates in this region for attributing zone pruning.
+    #[must_use]
+    pub fn static_conjuncts(&self) -> &[CompiledConjunct] {
+        self.open
+            .as_ref()
+            .and_then(|open| open.static_only.as_deref())
+            .unwrap_or_else(|| self.open_conjuncts())
+    }
+
+    /// Whether this region includes predicates derived from live inputs.
+    #[must_use]
+    pub fn has_open_dynamic_conjuncts(&self) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|open| open.static_only.is_some())
+    }
+
+    /// May the format discard whole zones before building the plan? File-relative
+    /// deletes can be sliced onto surviving zones. An enclosing selection or row
+    /// address consumer needs the complete coordinate space.
+    #[must_use]
+    pub fn allows_open_pruning(&self) -> bool {
+        !self.needs.row_address
+            && !self.preserve_positions
+            && self
+                .region
+                .as_deref()
+                .is_none_or(ScanQuery::compaction_allowed)
+    }
+
+    /// Resolve the subtree query, preserving any enclosing row restrictions.
+    /// Even when whole zones can be skipped, rows inside a surviving zone must
+    /// stay aligned with the file's deletion vector.
     #[must_use]
     pub fn query_for(&self, dtype: &DType) -> Arc<ScanQuery> {
-        self.scan_query
-            .clone()
-            .unwrap_or_else(|| Arc::new(ScanQuery::from_blueprint(&self.blueprint, dtype)))
+        let mut query = self.region.clone().unwrap_or_else(|| {
+            let filters = self
+                .open_conjuncts()
+                .iter()
+                .map(|c| c.eval.clone())
+                .collect();
+            Arc::new(self.restrict(ScanQuery::from_snapshots(
+                &self.blueprint,
+                self.table_dtype.as_ref().unwrap_or(dtype),
+                filters,
+            )))
+        });
+        if self.deletes.is_some() && (!query.has_opaque_filters || query.compaction_allowed()) {
+            query = Arc::new(Arc::unwrap_or_clone(query).with_row_restriction());
+        } else if self.needs.row_address && query.compaction_allowed() {
+            query = Arc::new(Arc::unwrap_or_clone(query).with_compaction_allowed(false));
+        }
+        query
     }
 
     /// Fresh dynamic snapshots for execution, retaining the host's resolved
     /// field masks and ancestor constraints across each generation.
     pub(crate) fn expansion_query(&self, dtype: &DType) -> ScanQuery {
-        let mut query = ScanQuery::from_blueprint(&self.blueprint, dtype);
-        if let Some(resolved) = &self.scan_query {
-            query.field_masks.clone_from(&resolved.field_masks);
-            query.inherit_restrictions(resolved);
-        }
-        if self.needs.row_address {
-            query = query.with_compaction_allowed(false);
+        let dtype = self.table_dtype.as_ref().unwrap_or(dtype);
+        self.restrict(ScanQuery::from_blueprint(&self.blueprint, dtype))
+    }
+
+    fn restrict(&self, query: ScanQuery) -> ScanQuery {
+        let mut query = query
+            .with_has_opaque_filters(self.opaque)
+            .with_compaction_allowed(!self.preserve_positions && !self.needs.row_address);
+        if let Some(parent) = &self.region {
+            query.inherit_restrictions(parent);
         }
         query
+    }
+
+    pub(crate) fn with_region(mut self, query: Arc<ScanQuery>) -> Self {
+        if query.filters.len() != self.open_conjuncts().len()
+            || self.has_open_dynamic_conjuncts()
+                && !query
+                    .filters
+                    .iter()
+                    .eq(self.open_conjuncts().iter().map(|c| &c.eval))
+        {
+            self.open = OpenPredicates::bind(&self.blueprint, Some(&query));
+        }
+        self.region = Some(query);
+        self
     }
 
     /// The request for a node below the one this request was made for, that the scan needs only
     /// `query` of: the same needs, tuning and counters, without deletes, which address the rows of the
     /// node the request was made for.
     #[must_use]
-    pub fn below(&self, query: Arc<ScanQuery>) -> Self {
-        Self {
-            scan_query: Some(query),
-            deletes: None,
-            ..self.clone()
+    pub(crate) fn below(&self, query: Arc<ScanQuery>) -> Self {
+        let mut child = self.clone().with_region(query);
+        child.spec.deletes = None;
+        child
+    }
+
+    /// Derive a child file view without rebinding the query or execution counters.
+    /// A delete mask held by the parent needs every original file position.
+    #[must_use]
+    pub fn for_file(&self, dtype: &DType, has_deletes: bool) -> Self {
+        let mut query = self.query_for(dtype);
+        if has_deletes {
+            query = Arc::new(
+                ScanQuery::from_field_masks(query.field_masks.clone()).with_row_restriction(),
+            );
         }
+        self.below(query)
     }
 
     /// Whether the scan answers this request of `node` from its metadata alone: an aggregate
@@ -128,30 +259,43 @@ impl ScanRequest {
     /// it just opened leaves such a child lazy, so the scan folds it without reading.
     #[must_use]
     pub fn folds_from(&self, node: &dyn LazyNode) -> bool {
-        self.blueprint.is_aggregate()
-            && self.blueprint.conjuncts.is_empty()
-            && self.deletes.is_none()
-            && self
-                .blueprint
-                .aggregates()
-                .iter()
-                .all(|request| node.summarize(request).is_some())
+        self.summary_requests(self.blueprint.residuals(&[]), self.deletes.is_some())
+            .is_some_and(|requests| requests.iter().all(|req| node.summarize(req).is_some()))
+    }
+
+    /// A whole-node summary only proves output for an unrestricted aggregate.
+    /// Workers can supply ancestor proofs and know whether deletes still apply here.
+    pub(crate) fn summary_requests(
+        &self,
+        residuals: ResidualConjuncts<'_>,
+        pending_deletes: bool,
+    ) -> Option<&[AggRequest]> {
+        if !self.blueprint.is_aggregate()
+            || pending_deletes
+            || residuals.any_remaining()
+            || self.opaque
+            || self
+                .region
+                .as_deref()
+                .is_some_and(|query| query.has_opaque_filters)
+        {
+            return None;
+        }
+        Some(self.blueprint.aggregates())
     }
 
     /// The request for `blueprint` instead, pruning with all its conjuncts and resolving its
     /// query against each node's type, while keeping the needs, tuning, deletes, index probes and
     /// pruned-zone counter: for a host that recompiles its blueprint once the plan's type is known.
     #[must_use]
-    pub fn with_blueprint(self, blueprint: Arc<Blueprint>) -> Self {
-        Self {
-            keep_opened: self.keep_opened,
-            index_probes: self.index_probes,
-            needs: self.needs,
-            tuning: self.tuning,
-            deletes: self.deletes,
-            pruned: self.pruned,
-            ..Self::new(blueprint)
+    pub fn with_blueprint(mut self, blueprint: Arc<Blueprint>) -> Self {
+        if let Some(parent) = self.region.take() {
+            self.spec.opaque |= parent.has_opaque_filters;
+            self.spec.preserve_positions |= !parent.compaction_allowed();
         }
+        self.open = OpenPredicates::bind(&blueprint, None);
+        self.spec.blueprint = blueprint;
+        self
     }
 
     /// Counts the zones nodes prune while expanding in `pruned`.
@@ -169,29 +313,6 @@ impl ScanRequest {
         }
     }
 
-    /// Prunes at open time with `static_conjuncts` and `open_conjuncts` rather than the
-    /// blueprint's conjuncts; `has_open_dynamic_conjuncts` says whether `open_conjuncts` adds
-    /// dynamic ones.
-    #[must_use]
-    pub fn with_pruning(
-        mut self,
-        static_conjuncts: Arc<[CompiledConjunct]>,
-        open_conjuncts: Arc<[CompiledConjunct]>,
-        has_open_dynamic_conjuncts: bool,
-    ) -> Self {
-        self.static_conjuncts = static_conjuncts;
-        self.open_conjuncts = open_conjuncts;
-        self.has_open_dynamic_conjuncts = has_open_dynamic_conjuncts;
-        self
-    }
-
-    /// Resolves projection masks with `scan_query` rather than against the file's type.
-    #[must_use]
-    pub fn with_scan_query(mut self, scan_query: Arc<ScanQuery>) -> Self {
-        self.scan_query = Some(scan_query);
-        self
-    }
-
     /// Asks the format to attach its membership indexes, counting their probes in `counters`.
     #[must_use]
     pub fn with_index_probes(mut self, counters: Arc<IndexProbeCounters>) -> Self {
@@ -202,21 +323,21 @@ impl ScanRequest {
     /// Replaces what the request needs of the plan.
     #[must_use]
     pub fn with_needs(mut self, needs: ScanNeeds) -> Self {
-        self.needs = needs;
+        self.spec.needs = needs;
         self
     }
 
     /// Replaces how the request would like the plan laid out.
     #[must_use]
     pub fn with_tuning(mut self, tuning: ScanTuning) -> Self {
-        self.tuning = tuning;
+        self.spec.tuning = tuning;
         self
     }
 
     /// Deletes `deletes`, in file row ordinals, from the planned file.
     #[must_use]
     pub fn with_deletes(mut self, deletes: Arc<dyn DeleteSource>) -> Self {
-        self.deletes = Some(deletes);
+        self.spec.deletes = Some(deletes);
         self
     }
 }

@@ -1,0 +1,196 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use vortex_array::ExecutionCtx;
+use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+use vortex_array::scalar::Scalar;
+use vortex_error::VortexResult;
+
+use super::fields::{FieldDemand, Projection};
+use super::{EvidenceScope, IndexAction, IndexProbe, IndexSkip, Planner};
+use crate::compile::{Blueprint, EvidenceEvaluator};
+use crate::format::ScanRequest;
+use crate::plan::{
+    AggRequest, CompareOperator, ConjunctSatisfaction, EvidenceCost, IndexEvidence, RowSet, col,
+    dynamic, is_null, lit, lt,
+};
+
+fn schema() -> DType {
+    DType::Struct(
+        StructFields::new(
+            FieldNames::from(["k"]),
+            vec![DType::Primitive(PType::I64, Nullability::Nullable)],
+        ),
+        Nullability::NonNullable,
+    )
+}
+
+#[test]
+fn path_proofs_respect_parent_validity_and_null_matches() -> VortexResult<()> {
+    let dtype = schema().as_nullable();
+    let bp = Blueprint::project_all(&dtype, Some(lt(col("k"), lit(7_i64)).bind(&dtype)?));
+    let conjunct = &bp.conjuncts[0];
+    let path = |nullable_parent| EvidenceScope::Path {
+        conjunct: 0,
+        nullable_parent,
+    };
+    let rows = RowSet::from_range(3..8);
+    for scope in [EvidenceScope::Root, path(false)] {
+        let plan = scope
+            .bind(0, conjunct, None, &[])
+            .unwrap()
+            .evaluate(IndexAction::Probe, None);
+        let exact = IndexEvidence::Exact(rows.clone());
+        assert_eq!(plan.strength.restrict(exact.clone()), exact);
+        assert!(
+            scope
+                .bind(0, conjunct, None, &[ConjunctSatisfaction::All])
+                .is_none()
+        );
+    }
+
+    let plan = path(true)
+        .bind(0, conjunct, None, &[])
+        .unwrap()
+        .evaluate(IndexAction::Probe, None);
+    assert!(plan.falsify.is_some());
+    assert!(plan.satisfy.is_none());
+    assert_eq!(
+        plan.strength.restrict(IndexEvidence::Exact(rows.clone())),
+        IndexEvidence::Candidates(rows)
+    );
+
+    let accepts_null = Blueprint::project_all(&dtype, Some(is_null(col("k")).bind(&dtype)?));
+    let conjunct = &accepts_null.conjuncts[0];
+    assert!(path(false).bind(0, conjunct, None, &[]).is_some());
+    assert!(path(true).bind(0, conjunct, None, &[]).is_none());
+    Ok(())
+}
+
+#[test]
+fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
+    let dtype = schema();
+    let cutoff = Arc::new(AtomicI64::new(20));
+    let current = Arc::clone(&cutoff);
+    let filter = dynamic(
+        CompareOperator::Lt,
+        move || Scalar::from(current.load(Ordering::Relaxed)).into_value(),
+        DType::Primitive(PType::I64, Nullability::NonNullable),
+        true,
+        col("k"),
+    )
+    .bind(&dtype)?;
+    let bp = Arc::new(Blueprint::compile_aggregates(
+        Some(filter),
+        vec![AggRequest::row_count()],
+    ));
+    let conjunct = &bp.conjuncts[0];
+    let session = EvidenceEvaluator::default_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let mut planner = Planner::new(
+        Arc::new(ScanRequest::new(Arc::clone(&bp))),
+        session,
+        &mut ctx,
+    );
+    // Partial proofs use the original row ordinals even when all rows
+    // survive. Compaction would apply them to unrelated rows.
+    let partial = [ConjunctSatisfaction::Partial(RowSet::from_range(3..6))];
+    let positioned = planner.sequence_query(&dtype, &partial, false).unwrap();
+    assert!(!positioned.compaction_allowed());
+    assert!(!planner.request.below(positioned).allows_open_pruning());
+    let before = planner.proofs[0].clone().expect("dynamic comparison");
+    let sat = [ConjunctSatisfaction::AllAtGen(before.dyn_gen)];
+    assert!(
+        EvidenceScope::Root
+            .bind(0, conjunct, Some(&before), &sat)
+            .is_none()
+    );
+    let satisfied = planner.lazy_scan_query(&dtype, &sat, false);
+    assert!(satisfied.filters.is_empty());
+    let child = planner.request.below(satisfied);
+    assert!(child.open_conjuncts().is_empty());
+    assert!(!child.has_open_dynamic_conjuncts());
+
+    assert_eq!(
+        FieldDemand::choose(&bp, planner.residuals(&sat)).projection,
+        Projection::RowsOnly
+    );
+    assert!(
+        planner
+            .request
+            .summary_requests(planner.residuals(&sat), false)
+            .is_some()
+    );
+
+    // Tighten while a child is waiting on its footer. Replaying the old proof
+    // must leave the new filter in the child, even before refreshing indexes.
+    cutoff.store(5, Ordering::Relaxed);
+    let fallback = FieldDemand::choose(&bp, planner.residuals(&sat));
+    assert_eq!(fallback.projection, Projection::Decode);
+    assert!(!fallback.columns.is_empty());
+    assert!(
+        planner
+            .request
+            .summary_requests(planner.residuals(&sat), false)
+            .is_none()
+    );
+    let rebound = planner
+        .sequence_query(&dtype, &sat, false)
+        .expect("updated query");
+    let mut changes = Vec::new();
+    planner.refresh(session, &mut ctx, |idx, generation| {
+        changes.push((idx, generation))
+    });
+    let after = planner.proofs[0].clone().expect("updated comparison");
+    assert_eq!(changes, [(0, after.dyn_gen)]);
+    assert_eq!(rebound.filters, std::slice::from_ref(&after.snap_eval));
+    assert_ne!(before.snap_eval, after.snap_eval);
+    let child = planner.request.below(rebound);
+    assert_eq!(child.open_conjuncts()[0].eval, after.snap_eval);
+    assert!(child.open_conjuncts()[0].satisfy_proof.is_none());
+    assert!(child.static_conjuncts().is_empty());
+    assert!(child.has_open_dynamic_conjuncts());
+    let plan = EvidenceScope::Root
+        .bind(0, conjunct, Some(&after), &sat)
+        .unwrap()
+        .evaluate(IndexAction::Probe, None);
+    assert!(matches!(plan.index, Some(IndexProbe::Direct(expr)) if expr == after.snap_eval));
+    assert!(plan.satisfy.is_none());
+    let rows = RowSet::from_range(1..3);
+    assert_eq!(
+        plan.strength.restrict(IndexEvidence::Exact(rows.clone())),
+        IndexEvidence::Candidates(rows)
+    );
+    Ok(())
+}
+
+#[test]
+fn io_probes_require_both_sufficient_savings_and_remote_read_size() {
+    let choose = |estimated_bytes, leaf, remote| {
+        IndexAction::choose(
+            Some(EvidenceCost::IoIndex { estimated_bytes }),
+            || leaf,
+            || remote,
+        )
+    };
+    assert_eq!(
+        choose(21, 100, false),
+        IndexAction::Skip(IndexSkip::TooManyBytes)
+    );
+    assert_eq!(
+        choose(20, 100, false),
+        IndexAction::Defer {
+            estimated_bytes: 20
+        }
+    );
+    assert_eq!(
+        choose(20, 1_048_575, true),
+        IndexAction::Skip(IndexSkip::ExtraRoundTrip)
+    );
+    assert_eq!(
+        choose(20, 1_048_576, true),
+        IndexAction::Defer {
+            estimated_bytes: 20
+        }
+    );
+}

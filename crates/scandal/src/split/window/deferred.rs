@@ -69,10 +69,9 @@ impl LazyNode for Window<dyn LazyNode> {
                 .query_for(self.dtype())
                 .as_ref()
                 .clone()
-                .with_has_opaque_filters(true)
-                .with_compaction_allowed(false);
+                .with_row_restriction();
             let mut parent = request.below(Arc::new(query));
-            parent.needs.row_address = true;
+            parent.spec.needs.row_address = true;
             let expanded = self.inner.expand(&parent, io).await?;
             if expanded.row_count() == 0 && expanded.has_exact_row_count() {
                 return Ok(expanded);

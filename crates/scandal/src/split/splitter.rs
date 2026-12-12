@@ -13,6 +13,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::compile::Blueprint;
+use crate::format::ScanRequest;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::RowSet;
 use crate::plan::{
@@ -109,7 +110,7 @@ enum FrontierSlot {
     Unresolved(PlanSegment),
     ExpandingLazy {
         seg: PlanSegment,
-        task: PinnedNodeFuture<dyn LazyNode, crate::format::ScanRequest, VortexResult<Arc<Plan>>>,
+        task: PinnedNodeFuture<dyn LazyNode, ScanRequest, VortexResult<Arc<Plan>>>,
     },
     PruningIndexed {
         seg: PlanSegment,
@@ -148,8 +149,7 @@ impl std::fmt::Debug for SplitterPhase {
 pub struct Splitter {
     target_splits: usize,
     scheduler: Arc<IoScheduler>,
-    blueprint: Option<Arc<Blueprint>>,
-    request: Option<Arc<crate::format::ScanRequest>>,
+    request: Option<Arc<ScanRequest>>,
     cols: Option<ColMask>,
     child_sources: Vec<Arc<str>>,
     lazy_expansion: LazyExpansion,
@@ -171,7 +171,6 @@ impl Splitter {
         Self {
             target_splits: target_splits.max(1),
             scheduler: Arc::new(IoScheduler::new(IoLimits::default(), None)),
-            blueprint: None,
             request: None,
             cols: None,
             child_sources: Vec::new(),
@@ -194,15 +193,17 @@ impl Splitter {
     /// Attaches a compiled [`Blueprint`] to prune dead files and zones before balancing splits.
     #[must_use]
     pub fn with_blueprint(mut self, blueprint: Arc<Blueprint>) -> Self {
-        self.blueprint = Some(blueprint);
-        self
+        let Some(request) = self.request.take() else {
+            return self.with_request(Arc::new(ScanRequest::new(blueprint)));
+        };
+        let request = Arc::unwrap_or_clone(request).with_blueprint(blueprint);
+        self.with_request(Arc::new(request))
     }
 
     /// Expands lazy nodes for `request` (without its deletes, which address the rows of the
     /// node the request was made for), pruning with its blueprint.
     #[must_use]
-    pub fn with_request(mut self, request: Arc<crate::format::ScanRequest>) -> Self {
-        self.blueprint = Some(Arc::clone(&request.blueprint));
+    pub fn with_request(mut self, request: Arc<ScanRequest>) -> Self {
         self.request = Some(request);
         self
     }
@@ -293,12 +294,7 @@ impl Splitter {
             self.phase = SplitterPhase::Expanding { slots };
         }
 
-        let expand_cols = self.effective_cols();
-        let has_filters = self
-            .blueprint
-            .as_ref()
-            .is_some_and(|bp| !bp.conjuncts.is_empty());
-
+        let expand_cols = self.cols.clone().unwrap_or_else(ColMask::all);
         loop {
             let SplitterPhase::Expanding { ref mut slots } = self.phase else {
                 return Ok(SplitProgress::Done(Vec::new()));
@@ -312,10 +308,8 @@ impl Splitter {
             Self::classify_slots(
                 slots,
                 self.target_splits,
-                has_filters,
                 self.lazy_expansion,
-                self.blueprint.as_ref(),
-                self.request.as_ref(),
+                self.request.as_deref(),
                 &expand_cols,
                 &self.scheduler,
                 &mut self.stats,
@@ -421,16 +415,6 @@ impl Splitter {
         }
     }
 
-    fn effective_cols(&self) -> ColMask {
-        if let Some(c) = &self.cols {
-            return c.clone();
-        }
-        if let Some(bp) = &self.blueprint {
-            return bp.masks.total_cols.clone();
-        }
-        ColMask::all()
-    }
-
     fn seed_initial_slots(&self, root_plan: &Arc<Plan>, total: u64) -> Vec<FrontierSlot> {
         if let Plan::Concat { children, .. } = root_plan.as_ref()
             && !self.child_sources.is_empty()
@@ -475,18 +459,17 @@ impl Splitter {
         Some(spec.identity.location)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn classify_slots(
         slots: &mut Vec<FrontierSlot>,
         target_splits: usize,
-        has_filters: bool,
         lazy_policy: LazyExpansion,
-        blueprint: Option<&Arc<Blueprint>>,
-        request: Option<&Arc<crate::format::ScanRequest>>,
+        request: Option<&ScanRequest>,
         expand_cols: &ColMask,
         scheduler: &Arc<IoScheduler>,
         stats: &mut SplitterStats,
     ) -> VortexResult<()> {
+        let blueprint = request.map(|req| &req.blueprint);
+        let has_filters = blueprint.is_some_and(|bp| !bp.conjuncts.is_empty());
         // Loop synchronously to flatten `Concat`s and peel `Deleted` / `Zoned` wrappers
         // until every slot is either an active async task or `Ready`.
         loop {
@@ -541,59 +524,49 @@ impl Splitter {
                                 stats.pruned_rows.saturating_add(seg.estimated_rows);
                             continue;
                         }
-                        if let Some(bp) = blueprint {
-                            let mut lazy_query =
-                                crate::plan::ScanQuery::from_blueprint(bp, lazy.dtype());
+                        let restrict = |query: crate::plan::ScanQuery| {
                             if seg.has_deletes() {
-                                lazy_query = lazy_query
-                                    .with_compaction_allowed(false)
-                                    .with_has_opaque_filters(true);
+                                query.with_row_restriction()
+                            } else {
+                                query
                             }
-                            if lazy.prune(&lazy_query) == crate::plan::PruneDecision::Prune {
-                                changed = true;
-                                stats.segments_pruned += 1;
-                                stats.pruned_rows =
-                                    stats.pruned_rows.saturating_add(seg.estimated_rows);
-                                continue;
-                            }
+                        };
+                        let bound =
+                            request.map(|req| (req, restrict(req.expansion_query(lazy.dtype()))));
+                        if let Some((_, query)) = &bound
+                            && lazy.prune(query) == crate::plan::PruneDecision::Prune
+                        {
+                            changed = true;
+                            stats.segments_pruned += 1;
+                            stats.pruned_rows =
+                                stats.pruned_rows.saturating_add(seg.estimated_rows);
+                            continue;
                         }
                         if can_stop_lazy && seg.pending_deletes.is_none() {
                             next.push(FrontierSlot::Ready(seg));
                         } else {
                             changed = true;
                             stats.lazy_expansions += 1;
-                            let base = match (request, blueprint) {
-                                (Some(request), _) => Some((**request).clone()),
-                                (None, Some(bp)) => {
-                                    Some(crate::format::ScanRequest::new(Arc::clone(bp)))
+                            let (mut base, query) = match bound {
+                                Some((req, query)) => (req.clone(), query),
+                                None => {
+                                    let Ok(bp) =
+                                        Blueprint::compile(lazy.dtype(), None, expand_cols.clone())
+                                    else {
+                                        next.push(FrontierSlot::Ready(seg));
+                                        continue;
+                                    };
+                                    let query = crate::plan::ScanQuery::from_field_masks(
+                                        expand_cols.to_field_masks(lazy.dtype()),
+                                    );
+                                    (ScanRequest::new(Arc::new(bp)), restrict(query))
                                 }
-                                (None, None) => {
-                                    Blueprint::compile(lazy.dtype(), None, expand_cols.clone())
-                                        .ok()
-                                        .map(|bp| crate::format::ScanRequest::new(Arc::new(bp)))
-                                }
-                            };
-                            let Some(mut base) = base else {
-                                next.push(FrontierSlot::Ready(seg));
-                                continue;
-                            };
-                            let lazy_arc = Arc::clone(lazy);
-                            let mut query = match blueprint {
-                                Some(bp) => {
-                                    crate::plan::ScanQuery::from_blueprint(bp, lazy.dtype())
-                                }
-                                None => crate::plan::ScanQuery::from_field_masks(
-                                    expand_cols.to_field_masks(lazy.dtype()),
-                                ),
                             };
                             if seg.has_deletes() {
-                                base.needs.row_address = true;
-                                query = query
-                                    .with_compaction_allowed(false)
-                                    .with_has_opaque_filters(true);
+                                base.spec.needs.row_address = true;
                             }
                             let task = PinnedNodeFuture::new(
-                                lazy_arc,
+                                Arc::clone(lazy),
                                 base.below(Arc::new(query)),
                                 scheduler,
                                 |node, q, io_cx| node.expand(q, io_cx),

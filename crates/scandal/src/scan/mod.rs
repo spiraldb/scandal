@@ -5,6 +5,7 @@ pub mod compute;
 pub mod driver;
 pub mod frontier;
 pub mod group_by;
+mod planner;
 pub(crate) mod steal;
 #[doc(hidden)]
 pub use steal::{BenchStealPool, BenchWorkerDeque};

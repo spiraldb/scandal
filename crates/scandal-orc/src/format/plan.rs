@@ -40,10 +40,11 @@ impl OrcFile {
         for (stride, window) in self.stride_windows().enumerate() {
             let evidence = self.stride_evidence(stride, window.end - window.start);
             // Row addresses must cover the whole file, so nothing is pruned for them.
-            if !request.needs.row_address && evidence.refutes(&request.open_conjuncts, io, &mut ctx)
+            if request.allows_open_pruning()
+                && evidence.refutes(request.open_conjuncts(), io, &mut ctx)
             {
-                if request.has_open_dynamic_conjuncts
-                    && !evidence.refutes(&request.static_conjuncts, io, &mut ctx)
+                if request.has_open_dynamic_conjuncts()
+                    && !evidence.refutes(request.static_conjuncts(), io, &mut ctx)
                 {
                     dynamic_zones_pruned += 1;
                 } else {

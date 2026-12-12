@@ -43,7 +43,7 @@ pub use self::layout::Layout;
 pub use self::parts::PlanPart;
 pub(crate) use self::parts::expand_whole;
 pub use self::request::{
-    OrderedScanHint, PrunedZones, ScanNeeds, ScanRequest, ScanTuning, ZoneOrderHint,
+    OrderedScanHint, PrunedZones, ScanNeeds, ScanRequest, ScanSpec, ScanTuning, ZoneOrderHint,
 };
 pub use self::zones::{FileZone, FileZones, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use crate::io::ObjectSpec;

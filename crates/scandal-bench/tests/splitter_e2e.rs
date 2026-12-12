@@ -438,7 +438,6 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
             ParquetMetadataLoader::new(id_1, pq_1.len() as u64),
             2_400,
             dt.clone(),
-            Arc::from([]),
             session.clone(),
         )))),
         Arc::new(Plan::Lazy(Arc::new(
@@ -450,7 +449,6 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
             ParquetMetadataLoader::new(id_3, pq_3.len() as u64),
             3_500,
             dt.clone(),
-            Arc::from([]),
             session.clone(),
         )))),
     ];
@@ -563,7 +561,6 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
     let id4 = store.register_object(&scheduler, "f4.vortex", f4_vx.clone(), None);
     let id5 = store.register_object(&scheduler, "f5.parquet", f5_pq.clone(), None);
 
-    let conj_arc: Arc<[_]> = Arc::from(bp.conjuncts.clone());
     let qp = Arc::new(VortexQueryPlan::from_blueprint(Arc::clone(&bp), &dt));
     let plan = Arc::new(Plan::Concat {
         row_count: 6_000,
@@ -578,7 +575,6 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
                 ParquetMetadataLoader::new(id1, f1_pq.len() as u64),
                 1_000,
                 dt.clone(),
-                Arc::clone(&conj_arc),
                 session.clone(),
             )))),
             Arc::new(Plan::Lazy(Arc::new(
@@ -590,7 +586,6 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
                 ParquetMetadataLoader::new(id3, f3_pq.len() as u64),
                 1_000,
                 dt.clone(),
-                Arc::clone(&conj_arc),
                 session.clone(),
             )))),
             Arc::new(Plan::Lazy(Arc::new(
@@ -602,7 +597,6 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
                 ParquetMetadataLoader::new(id5, f5_pq.len() as u64),
                 1_000,
                 dt,
-                conj_arc,
                 session.clone(),
             )))),
         ],
@@ -742,7 +736,6 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
     let every_4th: Vec<u64> = (0..1_000_u64).filter(|r| r % 4 == 0).collect();
     let del_quarter = RowSet::from_indices(every_4th);
 
-    let conj_arc: Arc<[_]> = Arc::from(bp.conjuncts.clone());
     let qp = Arc::new(VortexQueryPlan::from_blueprint(Arc::clone(&bp), &dt));
     let plan = Arc::new(Plan::Concat {
         row_count: 4_000,
@@ -766,7 +759,6 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
                     ParquetMetadataLoader::new(id1, f1_all_deleted.len() as u64),
                     1_000,
                     dt.clone(),
-                    Arc::clone(&conj_arc),
                     session.clone(),
                 )))),
                 deletes: Arc::new(CountingDeleteSource {
@@ -792,7 +784,6 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
                     ParquetMetadataLoader::new(id3, f3_pq.len() as u64),
                     1_000,
                     dt,
-                    conj_arc,
                     session.clone(),
                 )))),
                 deletes: Arc::new(CountingDeleteSource {
@@ -1074,7 +1065,6 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
         ParquetMetadataLoader::new(rg_id, pq_v1_bytes.len() as u64),
         1_000,
         table_dtype(),
-        Arc::from([]),
         session.clone(),
     ))));
     let mut rg_splitter = Scan::splitter(rg_lazy, 4).with_scheduler(Arc::clone(&rg_sched));

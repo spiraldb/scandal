@@ -3,18 +3,17 @@
 
 use std::sync::Arc;
 
-use scandal::compile::CompiledConjunct;
 use scandal::format::{ScanNeeds, ScanRequest, ZoneGrain};
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldPath,
-    NumericalAggregateOpts, ValueBound, ValueBoundOptions, bound,
+    self, AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, CompareOperator,
+    FieldPath, NumericalAggregateOpts, ValueBound, ValueBoundOptions, bound,
 };
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
@@ -82,7 +81,7 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
         &dt,
         Some(bound::gt_eq(col(&dt, "id"), bound::lit(250_000_i64))),
     )?;
-    let request = ScanRequest::new(Arc::clone(&bp));
+    let request = ScanRequest::new(bp);
     let (plan, dynamic) = fixture.plan("deleted", &request)?;
     assert_eq!(
         plan.row_count(),
@@ -92,9 +91,15 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
     assert_eq!(dynamic, 0, "static conjuncts prune statically");
 
     // The same conjunct arriving as a dynamic filter counts every zone it prunes.
-    let conjuncts: Arc<[CompiledConjunct]> = Arc::from(bp.conjuncts.as_slice());
-    let dynamic_request =
-        ScanRequest::new(Arc::clone(&bp)).with_pruning(Arc::from(Vec::new()), conjuncts, true);
+    let filter = plan::dynamic(
+        CompareOperator::Gte,
+        || Scalar::from(250_000_i64).into_value(),
+        DType::Primitive(PType::I64, Nullability::NonNullable),
+        true,
+        plan::col("id"),
+    )
+    .bind(&dt)?;
+    let dynamic_request = ScanRequest::new(blueprint(&dt, Some(filter))?);
     let (plan, dynamic) = fixture.plan("deleted", &dynamic_request)?;
     assert_eq!(plan.row_count(), last_zone_rows);
     assert_eq!(dynamic, u64::try_from(zones.zone_count() - 1).unwrap_or(0));

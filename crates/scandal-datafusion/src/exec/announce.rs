@@ -16,18 +16,9 @@ use scandal_tokio::SharedIoPump;
 use vortex_array::aggregate_fn::fns::{max::Max, min::Min, null_count::NullCount};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::{PValue, Scalar};
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::VortexResult;
 
 use crate::provider::drive_with_pump;
-
-// Combined `scandal` worker telemetry and `SharedIoPump` I/O wake-lag diagnostics for a [`ScandalExec`].
-
-pub(crate) fn infer_plan_dtype(plan: &Plan) -> VortexResult<DType> {
-    match plan {
-        Plan::Lazy(_) => Err(vortex_err!("Plan::Lazy has no synchronous DType")),
-        _ => Ok(plan.dtype().clone()),
-    }
-}
 
 pub(super) fn flatten_multi_file_morsels(
     file_plans: Vec<Arc<Plan>>,
@@ -99,9 +90,7 @@ pub(super) fn collect_generic_plan_targets(
     cols: &ColMask,
     out: &mut Vec<IoRequest>,
 ) -> VortexResult<()> {
-    let masks = infer_plan_dtype(plan)
-        .ok()
-        .map_or_else(|| vec![FieldMask::All], |dt| cols.to_field_masks(&dt));
+    let masks = cols.to_field_masks(plan.dtype());
     collect_generic_plan_targets_masks(plan, &masks, out)
 }
 
@@ -322,7 +311,7 @@ pub(super) async fn reorder_plan_zones_for_topk(
     let mut sess = scheduler.session(&scope);
     let mut io_cx = IoCx::new(scheduler, &mut sess, Some(&scope));
 
-    let root_dtype = infer_plan_dtype(&plan).unwrap_or(DType::Null);
+    let root_dtype = plan.dtype().clone();
     let bound_fn = if opts.descending {
         Max.bind(NumericalAggregateOpts::default())
     } else {
@@ -352,7 +341,7 @@ pub(super) async fn reorder_plan_zones_for_topk(
                 };
                 let unit_dtype_opt = (cached_bound_req.is_none()
                     || (opts.nulls_first && sort_col_nullable && cached_nc_req.is_none()))
-                .then(|| infer_plan_dtype(data).unwrap_or(DType::Null));
+                .then(|| data.dtype().clone());
                 let bound_req_owned = if cached_bound_req.is_some() {
                     None
                 } else {

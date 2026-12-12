@@ -77,10 +77,8 @@ impl Plan {
             Self::Empty { .. } => Ok(Vec::new()),
             Self::Concat { children, .. } => {
                 let scheduler = Arc::clone(io.scheduler());
-                let request = ScanRequest {
-                    deletes: None,
-                    ..request.clone()
-                };
+                let mut request = request.clone();
+                request.spec.deletes = None;
                 let mut start = 0_u64;
                 let placed: Vec<(Arc<Self>, u64)> = children
                     .iter()

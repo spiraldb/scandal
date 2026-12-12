@@ -134,11 +134,11 @@ impl IcebergDataFile {
     /// Whether the manifest's bounds prove the request's open-time conjuncts false for every
     /// row: then the file costs no reads, neither its footer nor its deletes.
     pub(crate) fn pruned_by_manifest(&self, request: &ScanRequest, io: &mut IoCx<'_>) -> bool {
-        if request.needs.row_address || !self.bounds.prunes(&request.open_conjuncts, io) {
+        if !request.allows_open_pruning() || !self.bounds.prunes(request.open_conjuncts(), io) {
             return false;
         }
-        let dynamic = request.has_open_dynamic_conjuncts
-            && !self.bounds.prunes(&request.static_conjuncts, io);
+        let dynamic = request.has_open_dynamic_conjuncts()
+            && !self.bounds.prunes(request.static_conjuncts(), io);
         request.record_pruned(u64::from(!dynamic), u64::from(dynamic));
         true
     }

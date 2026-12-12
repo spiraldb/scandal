@@ -110,16 +110,10 @@ impl PlanSequence for VortexStructSequence {
                     self.shared_field_queries.clone(),
                 ),
                 (Some(rq), _) => {
-                    let effective = if self
-                        .fallback_scan_query
-                        .as_deref()
-                        .is_some_and(|fb| fb.has_opaque_filters)
-                        && !rq.has_opaque_filters
-                    {
-                        rq.clone().with_has_opaque_filters(true)
-                    } else {
-                        rq.clone()
-                    };
+                    let mut effective = rq.clone();
+                    if let Some(fallback) = self.fallback_scan_query.as_deref() {
+                        effective.inherit_restrictions(fallback);
+                    }
                     let mut guard = self.last_runtime_queries.lock();
                     if let Some((cached_q, cached_shared)) = guard.as_ref()
                         && cached_q.as_ref() == &effective

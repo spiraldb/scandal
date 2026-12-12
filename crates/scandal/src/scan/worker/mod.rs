@@ -13,11 +13,9 @@ mod tests;
 mod evidence;
 mod filter;
 mod kv_cache;
-mod planner;
 mod project;
 
 use self::kv_cache::{ActiveKvLookup, KvLookupContinuation};
-use self::planner::ResidualConjuncts;
 use super::unnest;
 
 use std::collections::VecDeque;
@@ -28,7 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll, Wake, Waker};
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::{Chunked, PrimitiveArray};
@@ -57,12 +55,13 @@ use crate::io::{
 use crate::kernel::{LateMatCostGate, ObjectLatencyProfile};
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
 use crate::plan::{
-    AggRequest, Chunking, ColMask, ConjunctSatisfaction, DeleteSource, DynamicExprUpdates,
-    EvidenceCost, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, FieldPath,
-    IndexEvidence, IoCx, LazyNode, NestedNode, PinnedArcKey, Plan, PreloadedDeletes, ReadBuffers,
-    RowSet, ScanQuery, SeekGranularity, ShareId, ZoneBounds, ZoneMask,
+    AggRequest, Chunking, ColMask, ConjunctSatisfaction, DeleteSource, EvidenceCost,
+    EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, IndexEvidence, IoCx,
+    LazyNode, NestedNode, PinnedArcKey, Plan, ReadBuffers, RowSet, SeekGranularity, ShareId,
+    ZoneBounds, ZoneMask,
 };
 use crate::scan::ScanAggState;
+use crate::scan::planner::expansion::DeleteAction;
 use crate::split::{PinnedNodeFuture, WindowedPlan};
 use crate::sync::{OrderBuffer, OrderedStep, RowLimit, WaitQueue, Waiter};
 
@@ -80,8 +79,8 @@ use super::frontier::{
 };
 use super::steal::{StealPool, StealableSlot, WorkerDeque};
 
-const OBJECT_STORE_MIN_LEAF_BYTES_FOR_IO_INDEX: u64 = 1_048_576;
-const IO_INDEX_MAX_COST_RATIO: f64 = 0.20;
+use super::planner::{EvidencePlan, Planner};
+
 /// Upper bound on stealable lookahead slots queued per worker (`WorkerDeque`) so small contiguous
 /// chunks coalesce into one `PhysicalRead` while remaining stealable by idle peers (real workloads
 /// are further governed by `(headroom / active_workers).min(coalesce.max_size)`).
@@ -128,32 +127,10 @@ struct ResolvedEvidence {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct CachedDynamicProofs {
-    pub(super) dyn_gen: u64,
-    pub(super) snap_eval: BoundExpression,
-    pub(super) falsify_proof: Option<Arc<crate::compile::evidence::CompiledProof>>,
-    pub(super) single_path_snap_eval: Option<BoundExpression>,
-    pub(super) single_path_falsify: Option<Arc<crate::compile::evidence::CompiledProof>>,
-    pub(super) single_path_null_can_satisfy: bool,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct EvidenceConjunctSpec {
-    pub(super) eval_expr: BoundExpression,
-    pub(super) falsify_opt: Option<Arc<crate::compile::evidence::CompiledProof>>,
-    pub(super) satisfy_opt: Option<Arc<crate::compile::evidence::CompiledProof>>,
-    pub(super) skip: bool,
-    pub(super) run_idx: bool,
-    pub(super) prepared_idx: Option<Arc<dyn crate::plan::PreparedIndex>>,
-    pub(super) downgrade_exact_index: bool,
-    pub(super) is_dynamic: bool,
-}
-
-#[derive(Clone, Debug)]
 struct EvidenceTaskArgs {
     bounds: ZoneBounds,
     row_range: Range<u64>,
-    conjuncts: Vec<EvidenceConjunctSpec>,
+    conjuncts: Vec<Option<EvidencePlan>>,
     session: VortexSession,
 }
 
@@ -428,7 +405,7 @@ pub struct Worker {
     deque: Arc<WorkerDeque>,
     steal_victim_hint: usize,
     /// The compiled query shared by execution and lazy expansion.
-    request: Arc<ScanRequest>,
+    planner: Planner,
     /// The plan's root, when lazy: the one node that gets the request's deletes.
     root: Option<Arc<dyn LazyNode>>,
     scheduler: Arc<IoScheduler>,
@@ -460,8 +437,6 @@ pub struct Worker {
     cancelled: Arc<AtomicBool>,
     slots: Vec<PipelineSlot>,
     dict_filter_cache: SharedDictFilterCache,
-    conjunct_dyn_updates: Arc<[Option<DynamicExprUpdates>]>,
-    conjunct_dyn_proofs: Vec<Option<CachedDynamicProofs>>,
     cached_dynamic_zone_falsify:
         Option<(PinnedArcKey<dyn EvidenceSource>, SmallVec<[u64; 4]>, Mask)>,
     wake_queue: WaitQueue,
@@ -481,16 +456,6 @@ pub struct Worker {
     late_mat_gate: LateMatCostGate,
     kv_cache: Option<Arc<ScanKvCache>>,
     max_concurrent_lazy_scouts: usize,
-    cached_lazy_query: Option<(DType, Vec<Option<u64>>, Arc<ScanQuery>)>,
-    /// Per-worker cache of prepared secondary indexes keyed by `(EvidenceSource, conjunct_idx, dyn_gen)`.
-    prepared_indexes: FxHashMap<
-        (
-            crate::plan::PinnedArcKey<dyn EvidenceSource>,
-            usize,
-            Option<u64>,
-        ),
-        Option<(EvidenceCost, Arc<dyn crate::plan::PreparedIndex>)>,
-    >,
 }
 
 impl fmt::Debug for Worker {
@@ -548,7 +513,6 @@ impl Worker {
         root: Option<Arc<dyn LazyNode>>,
     ) -> Self {
         let blueprint = &work.request.blueprint;
-        let conjunct_dyn_updates = &work.conjunct_dyn_updates;
         let session = work.session.clone();
         let worker_idx = work.active_workers.fetch_add(1, Ordering::AcqRel);
         let deque = work.steal_pool.register();
@@ -557,57 +521,14 @@ impl Worker {
         let wake_bridge = Arc::new(WorkerWakeBridge {
             queue: wake_queue.clone(),
         });
-        let mut conjunct_dyn_proofs = vec![None; conjunct_dyn_updates.len()];
-        let mut init_exec_ctx = ExecutionCtx::new(session.clone());
-        for (c_idx, upd_opt) in conjunct_dyn_updates.iter().enumerate() {
-            if let Some(upd) = upd_opt.as_ref() {
-                let cur_gen = upd.version();
-                let conj = &blueprint.conjuncts[c_idx];
-                let snap_eval = Blueprint::snapshot_dynamic_expr(&conj.eval);
-                let falsify_proof = EvidenceEvaluator::compile_falsify_with_session(
-                    &snap_eval, &session,
-                )
-                .and_then(|p| {
-                    crate::compile::evidence::CompiledProof::compile(p)
-                        .ok()
-                        .map(Arc::new)
-                });
-                let (single_path_snap_eval, single_path_falsify, single_path_null_can_satisfy) =
-                    match &conj.single_path_expr {
-                        Some((_, path_expr)) => {
-                            let path_snap = Blueprint::snapshot_dynamic_expr(path_expr);
-                            let path_falsify = EvidenceEvaluator::compile_falsify_with_session(
-                                &path_snap, &session,
-                            )
-                            .and_then(|p| {
-                                crate::compile::evidence::CompiledProof::compile(p)
-                                    .ok()
-                                    .map(Arc::new)
-                            });
-                            let null_sat = Blueprint::leaf_expr_null_can_satisfy(
-                                &path_snap,
-                                &mut init_exec_ctx,
-                            );
-                            (Some(path_snap), path_falsify, null_sat)
-                        }
-                        None => (None, None, true),
-                    };
-                conjunct_dyn_proofs[c_idx] = Some(CachedDynamicProofs {
-                    dyn_gen: cur_gen,
-                    snap_eval,
-                    falsify_proof,
-                    single_path_snap_eval,
-                    single_path_falsify,
-                    single_path_null_can_satisfy,
-                });
-            }
-        }
+        let mut exec_ctx = ExecutionCtx::new(session.clone());
+        let planner = Planner::new(Arc::clone(&work.request), &session, &mut exec_ctx);
         Self {
             frontier: Arc::clone(&work.frontier),
             steal_pool: Arc::clone(&work.steal_pool),
             deque,
             steal_victim_hint: worker_idx.wrapping_add(1),
-            request: Arc::clone(&work.request),
+            planner,
             root,
             scheduler: Arc::clone(&work.scheduler),
             io_session,
@@ -631,8 +552,6 @@ impl Worker {
             cancelled: Arc::clone(&work.cancelled),
             slots: Vec::with_capacity(4),
             dict_filter_cache: Arc::clone(&work.dict_filter_cache),
-            conjunct_dyn_updates: Arc::clone(&work.conjunct_dyn_updates),
-            conjunct_dyn_proofs,
             cached_dynamic_zone_falsify: None,
             wake_queue,
             wake_bridge,
@@ -640,7 +559,7 @@ impl Worker {
             ready_batches: VecDeque::new(),
             stats: WorkerStats::default(),
             agg_state: ScanAggState::new(blueprint.aggregates()),
-            exec_ctx: ExecutionCtx::new(session.clone()),
+            exec_ctx,
             session,
             priority_order,
             row_idx_offset: work.row_idx_offset,
@@ -648,103 +567,26 @@ impl Worker {
             late_mat_gate: work.late_mat_gate,
             kv_cache: work.kv_cache.clone(),
             max_concurrent_lazy_scouts: work.max_concurrent_lazy_scouts.max(1),
-            cached_lazy_query: None,
-            prepared_indexes: FxHashMap::default(),
         }
-    }
-
-    #[inline]
-    pub(super) fn has_any_dynamic_conjunct(&self) -> bool {
-        self.conjunct_dyn_updates.iter().any(Option::is_some)
-    }
-
-    pub(super) fn current_dyn_gens_vec(&self) -> Vec<Option<u64>> {
-        self.conjunct_dyn_updates
-            .iter()
-            .map(|opt| opt.as_ref().map(DynamicExprUpdates::version))
-            .collect()
-    }
-
-    pub(super) fn current_dyn_gens_arc(&self) -> Option<Arc<[Option<u64>]>> {
-        if !self.has_any_dynamic_conjunct() {
-            return None;
-        }
-        Some(Arc::from(self.current_dyn_gens_vec()))
     }
 
     pub(super) fn refresh_all_dynamic_proofs(&mut self) {
-        if !self.has_any_dynamic_conjunct() {
-            return;
-        }
-        let compile_falsify = |expr: &BoundExpression, session: &VortexSession| {
-            if let Some(sc) = expr.as_opt::<Literal>()
-                && let Some(b) = sc.as_bool_opt()
-            {
-                return match b.value() {
-                    Some(true) => None,
-                    Some(false) | None => Some(bound_lit(true)),
-                };
-            }
-            EvidenceEvaluator::compile_falsify_with_session(expr, session)
-        };
-        for (c_idx, upd_opt) in self.conjunct_dyn_updates.iter().enumerate() {
-            let Some(upd) = upd_opt.as_ref() else {
-                continue;
-            };
-            let cur_gen = upd.version();
-            if self
-                .conjunct_dyn_proofs
-                .get(c_idx)
-                .and_then(Option::as_ref)
-                .is_some_and(|p| p.dyn_gen == cur_gen)
-            {
-                continue;
-            }
-            self.ewma.advance_dyn_gen(c_idx, cur_gen);
-            let conj = &self.request.blueprint.conjuncts[c_idx];
-            let snap_eval = Blueprint::snapshot_dynamic_expr(&conj.eval);
-            let falsify_proof = compile_falsify(&snap_eval, &self.session).and_then(|p| {
-                crate::compile::evidence::CompiledProof::compile(p)
-                    .ok()
-                    .map(Arc::new)
+        self.planner
+            .refresh(&self.session, &mut self.exec_ctx, |idx, generation| {
+                self.ewma.advance_dyn_gen(idx, generation);
             });
-            let (single_path_snap_eval, single_path_falsify, single_path_null_can_satisfy) =
-                match &conj.single_path_expr {
-                    Some((_, path_expr)) => {
-                        let path_snap = Blueprint::snapshot_dynamic_expr(path_expr);
-                        let path_falsify =
-                            compile_falsify(&path_snap, &self.session).and_then(|p| {
-                                crate::compile::evidence::CompiledProof::compile(p)
-                                    .ok()
-                                    .map(Arc::new)
-                            });
-                        let null_sat =
-                            Blueprint::leaf_expr_null_can_satisfy(&path_snap, &mut self.exec_ctx);
-                        (Some(path_snap), path_falsify, null_sat)
-                    }
-                    None => (None, None, true),
-                };
-            self.conjunct_dyn_proofs[c_idx] = Some(CachedDynamicProofs {
-                dyn_gen: cur_gen,
-                snap_eval,
-                falsify_proof,
-                single_path_snap_eval,
-                single_path_falsify,
-                single_path_null_can_satisfy,
-            });
-        }
     }
 
     pub(super) fn resolve_dynamic_snapshots_on_lease(&mut self, state: &mut LeaseState) -> bool {
-        if !self.has_any_dynamic_conjunct() {
+        if !self.planner.has_any_dynamic_conjunct() {
             return true;
         }
         self.refresh_all_dynamic_proofs();
-        for (c_idx, upd_opt) in self.conjunct_dyn_updates.iter().enumerate() {
+        for (c_idx, upd_opt) in self.planner.updates.iter().enumerate() {
             if upd_opt.is_none() {
                 continue;
             }
-            let Some(cached) = self.conjunct_dyn_proofs.get(c_idx).and_then(Option::as_ref) else {
+            let Some(cached) = self.planner.proofs.get(c_idx).and_then(Option::as_ref) else {
                 continue;
             };
             if let Some(sc) = cached.snap_eval.as_opt::<Literal>()
@@ -772,64 +614,14 @@ impl Worker {
         true
     }
 
-    pub(super) fn get_or_prepare_index(
-        &mut self,
-        evidence: &Arc<dyn EvidenceSource>,
-        c_idx: usize,
-    ) -> Option<(EvidenceCost, Arc<dyn crate::plan::PreparedIndex>)> {
-        let dyn_gen = self.current_dyn_gens_vec().get(c_idx).copied().flatten();
-        let key = (
-            crate::plan::PinnedArcKey::new(Arc::clone(evidence)),
-            c_idx,
-            dyn_gen,
-        );
-        if let Some(cached) = self.prepared_indexes.get(&key) {
-            return cached.clone();
-        }
-        let prepared = self
-            .request
-            .blueprint
-            .conjuncts
-            .get(c_idx)
-            .and_then(|conj| evidence.prepare_index(conj))
-            .map(|(cost, idx)| (cost, Arc::from(idx)));
-        self.prepared_indexes.insert(key, prepared.clone());
-        prepared
-    }
-
-    pub(super) fn lazy_scan_query(
-        &mut self,
-        lazy_dtype: &DType,
-        satisfaction: &[ConjunctSatisfaction],
-        has_row_restriction: bool,
-    ) -> Arc<crate::plan::ScanQuery> {
-        let cur_gens = self.current_dyn_gens_vec();
-        let base = if let Some((cached_dt, cached_gens, cached_q)) = &self.cached_lazy_query
-            && cached_dt == lazy_dtype
-            && cached_gens == &cur_gens
-        {
-            Arc::clone(cached_q)
-        } else {
-            let built = Arc::new(self.request.expansion_query(lazy_dtype));
-            self.cached_lazy_query = Some((lazy_dtype.clone(), cur_gens, Arc::clone(&built)));
-            built
-        };
-        let conjuncts = &self.request.blueprint.conjuncts;
-        ResidualConjuncts::new(conjuncts.len(), satisfaction).lazy_query(
-            base,
-            has_row_restriction,
-            |idx| Blueprint::snapshot_dynamic_expr(&conjuncts[idx].eval),
-        )
-    }
-
     #[inline]
     fn lease_runtime(&self) -> LeaseRuntime {
         LeaseRuntime {
-            blueprint: Arc::clone(&self.request.blueprint),
+            blueprint: Arc::clone(&self.planner.request.blueprint),
             canonical_slots: Arc::clone(&self.canonical_slots),
             ewma: Arc::clone(&self.ewma),
             dict_filter_cache: Arc::clone(&self.dict_filter_cache),
-            conjunct_dyn_gens: self.current_dyn_gens_arc(),
+            conjunct_dyn_gens: self.planner.current_dyn_gens_arc(),
             row_idx_offset: self.row_idx_offset,
             reverse_row_count: self.output.reverse_row_count(),
             session: self.session.clone(),
@@ -838,7 +630,7 @@ impl Worker {
 
     #[inline]
     fn ensure_satisfaction_len(&self, sat: &mut SatisfactionVec) {
-        let want = self.request.blueprint.conjuncts.len();
+        let want = self.planner.request.blueprint.conjuncts.len();
         if sat.len() < want {
             sat.resize(want, ConjunctSatisfaction::None);
         }
@@ -846,12 +638,7 @@ impl Worker {
 
     #[inline]
     fn has_unsatisfied_conjuncts(&self, sat: &[ConjunctSatisfaction]) -> bool {
-        ResidualConjuncts::new(self.request.blueprint.conjuncts.len(), sat).any_remaining()
-    }
-
-    #[inline]
-    fn needs_residual_filter(&self, state: &LeaseState) -> bool {
-        self.has_unsatisfied_conjuncts(&state.satisfaction)
+        self.planner.residuals(sat).any_remaining()
     }
 
     #[inline]
@@ -872,7 +659,7 @@ impl Worker {
 
     #[inline]
     fn is_past_limit_cutoff(&self, row_start: u64) -> bool {
-        if self.request.blueprint.is_unnest() {
+        if self.planner.request.blueprint.is_unnest() {
             // Under `Emit::Unnest`, parent row ordinals do not 1:1 bound unnested output rows
             // (early parent rows can unnest to 0 rows), so disable speculative parent cutoff.
             return self.output.is_done();
@@ -896,7 +683,7 @@ impl Worker {
         if total == 0 {
             return Ok(());
         }
-        if self.request.blueprint.is_unnest() {
+        if self.planner.request.blueprint.is_unnest() {
             if let Some(chunked) = arr.as_opt::<Chunked>() {
                 let mut rem = total;
                 for sub_chunk in chunked.chunks() {
@@ -1872,7 +1659,7 @@ impl Worker {
                         Ok(None)
                     }
                     DecodedOutput::AggregateBatch(agg_arr) => {
-                        let bp = Arc::clone(&self.request.blueprint);
+                        let bp = Arc::clone(&self.planner.request.blueprint);
                         let reqs = bp.aggregates();
                         self.agg_state
                             .fold_batch(&agg_arr, reqs, &mut self.exec_ctx)?;
@@ -1909,7 +1696,7 @@ impl Worker {
                 }
                 DecodedOutput::AggregateRows(count) => {
                     if let Some(rc) = result_cache {
-                        let reqs = self.request.blueprint.aggregates();
+                        let reqs = self.planner.request.blueprint.aggregates();
                         let mut lease_agg = ScanAggState::try_new(reqs)?;
                         lease_agg.fold_row_count(count)?;
                         if let Ok(partials) = lease_agg.export_partials() {
@@ -1927,7 +1714,7 @@ impl Worker {
                     Ok(None)
                 }
                 DecodedOutput::AggregateBatch(agg_arr) => {
-                    let bp = Arc::clone(&self.request.blueprint);
+                    let bp = Arc::clone(&self.planner.request.blueprint);
                     let reqs = bp.aggregates();
                     if let Some(rc) = result_cache {
                         let mut lease_agg = ScanAggState::try_new(reqs)?;
@@ -1978,7 +1765,7 @@ impl Worker {
                             remaining: None, ..
                         } => {
                             if self.ready_batches.is_empty()
-                                && (!self.request.blueprint.is_unnest()
+                                && (!self.planner.request.blueprint.is_unnest()
                                     || arr.len() <= self.unnest_chunk_max_rows())
                             {
                                 return Ok(Some(arr));
@@ -2045,7 +1832,7 @@ impl Worker {
                         self.telemetry.mark_cancelled_early();
                     }
                     let take_usize = usize::try_from(claimed).unwrap_or(arr.len());
-                    if self.request.blueprint.is_unnest() {
+                    if self.planner.request.blueprint.is_unnest() {
                         return Ok(Some(super::unnest::slice_unnest_batch(
                             &arr,
                             0..take_usize,
@@ -2248,14 +2035,12 @@ impl Worker {
     }
 
     pub(super) fn revalidate_satisfaction(&self, sat: &mut [ConjunctSatisfaction]) -> bool {
-        if !self.has_any_dynamic_conjunct() {
+        if !self.planner.has_any_dynamic_conjunct() {
             return false;
         }
         let mut invalidated = false;
         for (c_idx, slot) in sat.iter_mut().enumerate() {
-            if let ConjunctSatisfaction::AllAtGen(g) = *slot
-                && self.conjunct_dyn_gen(c_idx) != g
-            {
+            if self.planner.expired(c_idx, slot) {
                 *slot = ConjunctSatisfaction::None;
                 invalidated = true;
             }
@@ -2265,12 +2050,12 @@ impl Worker {
 
     #[inline]
     fn has_stale_dynamic_satisfaction(&self, sat: &[ConjunctSatisfaction]) -> bool {
-        if !self.has_any_dynamic_conjunct() {
+        if !self.planner.has_any_dynamic_conjunct() {
             return false;
         }
-        sat.iter().enumerate().any(|(c_idx, slot)| {
-            matches!(*slot, ConjunctSatisfaction::AllAtGen(g) if self.conjunct_dyn_gen(c_idx) != g)
-        })
+        sat.iter()
+            .enumerate()
+            .any(|(c_idx, slot)| self.planner.expired(c_idx, slot))
     }
 
     fn try_revalidate_ready_compute(
@@ -2320,9 +2105,9 @@ impl Worker {
             return Ok(());
         }
         let order = self.ewma.ordered_conjuncts_with_priors(
-            self.request.blueprint.conjuncts.len(),
+            self.planner.request.blueprint.conjuncts.len(),
             0,
-            &self.request.blueprint.conjunct_priors,
+            &self.planner.request.blueprint.conjunct_priors,
         );
         let active_rows = state.lease.live_rows.clone();
         self.advance_filter_step(state, order.to_vec(), 0, active_rows, bufs, false)
@@ -2534,14 +2319,14 @@ impl Worker {
                 }
 
                 if !self.runahead_initialized {
-                    let ewma_cold = (0..self.request.blueprint.conjuncts.len())
+                    let ewma_cold = (0..self.planner.request.blueprint.conjuncts.len())
                         .all(|c_idx| self.ewma.selectivity_ppm(c_idx, 0).is_none());
                     let cold_ewma_probe = ewma_cold
                         && self.stats.late_mat_morsels > 0
                         && self.stats.fused_single_rtt_morsels == 0
                         && self.late_mat_gate.mode
                             == crate::kernel::LateMaterializationMode::Adaptive
-                        && !self.request.blueprint.conjuncts.is_empty();
+                        && !self.planner.request.blueprint.conjuncts.is_empty();
                     if cold_ewma_probe {
                         // Cold EWMA probe wave on adaptive late materialization: cap Wave 1 at
                         // 2 morsels (`last_slot_est_bytes * 2`) without marking
@@ -2662,7 +2447,7 @@ impl Worker {
                     && self.deque.is_empty()
                     && self.output.order_buffer().is_none()
                     && self.priority_order.is_none()
-                    && !self.has_any_dynamic_conjunct();
+                    && !self.planner.has_any_dynamic_conjunct();
                 let target_wave_bytes = if discovering {
                     let discovery = crate::kernel::admission::AdmissionWindow::new(
                         self.max_concurrent_lazy_scouts,
@@ -2702,7 +2487,7 @@ impl Worker {
                 // HashJoin dynamic pruning): zones queued on `frontier` must wait for the first
                 // batch to tighten the dynamic threshold before later zones are admitted.
                 if self.priority_order.is_none()
-                    && !self.has_any_dynamic_conjunct()
+                    && !self.planner.has_any_dynamic_conjunct()
                     && let Some((work, satisfaction, retained_evidence)) =
                         self.frontier.pop_front_if(|front_rs, is_lazy_scout| {
                             let lazy_ok = active_lazy_scouts < self.max_concurrent_lazy_scouts
@@ -2902,14 +2687,10 @@ impl Worker {
             let i = usize::try_from(idx).unwrap_or(usize::MAX);
             // Fast path: when no ancestor conjunct satisfaction was propagated, pass `None` so
             // `PlanSequence` reuses its pre-compiled `ScanQuery` with zero per-chunk allocation.
-            let runtime_query = if let Some(seq_dtype) = run.sequence_dtype()
-                && (!run_sat.iter().all(ConjunctSatisfaction::is_none)
-                    || self.has_any_dynamic_conjunct())
-            {
-                Some(self.lazy_scan_query(seq_dtype, &run_sat, false))
-            } else {
-                None
-            };
+            let runtime_query = run.sequence_dtype().and_then(|dtype| {
+                self.planner
+                    .sequence_query(dtype, &run_sat, !run_ev.is_empty())
+            });
             let materialized = match run.materialize_child(i, runtime_query.as_deref()) {
                 Ok(m) => m,
                 Err(e) => {

@@ -11,10 +11,14 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::{ResolvedDeleteSource, SplitProgress, Splitter};
+use vortex_expr::bound::lit;
+
+use crate::compile::Blueprint;
 use crate::format::ScanRequest;
 use crate::kernel::RowSet;
 use crate::plan::{
-    DeleteSource, IoCx, LazyNode, Plan, PlanSequence, PreloadedDeletes, RowIdLeaf, ScanQuery,
+    DeleteSource, IoCx, LazyNode, Plan, PlanSequence, PreloadedDeletes, PruneDecision, RowIdLeaf,
+    ScanQuery,
 };
 
 static DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
@@ -49,6 +53,7 @@ impl PlanSequence for Groups {
 
 #[derive(Debug)]
 enum File {
+    Predicate,
     QueryAware,
     Compacted,
     Pruned,
@@ -64,6 +69,13 @@ impl LazyNode for File {
     fn dtype(&self) -> &DType {
         &DTYPE
     }
+    fn prune(&self, query: &ScanQuery) -> PruneDecision {
+        if matches!(self, Self::Predicate) && query.filters == [lit(false)] {
+            PruneDecision::Prune
+        } else {
+            PruneDecision::Keep
+        }
+    }
     fn expand<'a>(
         &'a self,
         request: &'a ScanRequest,
@@ -71,6 +83,13 @@ impl LazyNode for File {
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             match self {
+                Self::Predicate => {
+                    let query = request.query_for(&DTYPE);
+                    assert!(query.filters.is_empty());
+                    assert!(request.open_conjuncts().is_empty());
+                    assert!(query.has_opaque_filters && !query.compaction_allowed());
+                    Ok(Arc::new(Plan::Leaf(Arc::new(RowIdLeaf::new(0, 5)))))
+                }
                 Self::QueryAware
                     if request.needs.row_address
                         && !request.query_for(&DTYPE).compaction_allowed() =>
@@ -82,6 +101,32 @@ impl LazyNode for File {
             }
         })
     }
+}
+
+#[test]
+fn last_splitter_binding_controls_lazy_pruning_and_expansion() -> VortexResult<()> {
+    let file = Arc::new(Plan::Lazy(Arc::new(File::Predicate)));
+    let reject = Arc::new(Blueprint::project_all(&DTYPE, Some(lit(false))));
+    let restricted = ScanQuery::from_blueprint(&reject, &DTYPE).with_row_restriction();
+    let request = Arc::new(ScanRequest::new(reject).with_region(Arc::new(restricted)));
+    let keep = Arc::new(Blueprint::project_all(&DTYPE, None));
+
+    let mut splitter = Splitter::new(Arc::clone(&file), 1)
+        .with_request(Arc::clone(&request))
+        .with_blueprint(Arc::clone(&keep));
+    let SplitProgress::Done(splits) = splitter.step()? else {
+        vortex_bail!("unexpected I/O");
+    };
+    assert_eq!(splits.len(), 1);
+    assert_eq!(splits[0].row_range, 0..5);
+    assert_eq!(splitter.stats().lazy_expansions, 1);
+
+    let mut splitter = Splitter::new(file, 1)
+        .with_blueprint(keep)
+        .with_request(request);
+    assert!(matches!(splitter.step()?, SplitProgress::Done(splits) if splits.is_empty()));
+    assert_eq!(splitter.stats().lazy_expansions, 0);
+    Ok(())
 }
 
 #[derive(Debug)]
