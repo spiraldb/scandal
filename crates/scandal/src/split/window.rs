@@ -16,6 +16,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use crate::io::{IoRequest, ObjectId};
 use crate::kernel::RowSet;
+use crate::plan::ListMapping;
 use crate::plan::{
     DeleteSource, EvalCx, FieldMask, FieldMaskOps, FieldTable, IoCx, KeySlice, LeafNode, Plan,
     PreloadedDeletes, ReadBuffers, RowSequence, RowSpan, SeekGranularity, SortOrder,
@@ -341,23 +342,31 @@ impl WindowedPlan {
             }
             Plan::List {
                 dtype,
-                offsets,
+                mapping,
                 elements,
                 validity,
                 ..
             } => {
-                let offsets_win = if win_len == 0 {
-                    0..0
-                } else {
-                    clamped.start
-                        ..clamped.end.checked_add(1).ok_or_else(|| {
-                            vortex_error::vortex_err!("list offset window overflow")
-                        })?
+                let mapping = match mapping {
+                    ListMapping::Offsets(offsets) => {
+                        let offsets_win = if win_len == 0 {
+                            0..0
+                        } else {
+                            clamped.start..clamped.end.checked_add(1).ok_or_else(|| {
+                                vortex_error::vortex_err!("list offset window overflow")
+                            })?
+                        };
+                        ListMapping::Offsets(Self::slice(offsets, offsets_win)?)
+                    }
+                    ListMapping::Views { offsets, sizes } => ListMapping::Views {
+                        offsets: Self::slice(offsets, clamped.clone())?,
+                        sizes: Self::slice(sizes, clamped.clone())?,
+                    },
                 };
                 Arc::new(Plan::List {
                     row_count: win_len,
                     dtype: dtype.clone(),
-                    offsets: Self::slice(offsets, offsets_win)?,
+                    mapping,
                     elements: Arc::clone(elements),
                     validity: validity
                         .as_ref()
@@ -425,7 +434,7 @@ impl WindowedPlan {
                 }
                 SeekGranularity::Row
             }
-            Plan::List { offsets, .. } => Self::seek_granularity(offsets),
+            Plan::List { mapping, .. } => Self::seek_granularity(mapping.offsets()),
             Plan::Lazy(_) | Plan::Nested(_) => SeekGranularity::RowGroup,
             Plan::Empty { .. } => SeekGranularity::Row,
         }
@@ -536,8 +545,17 @@ impl WindowedPlan {
                 }
             }
             Plan::List {
-                offsets, elements, ..
-            } => Self::visit_objects(offsets, found) && Self::visit_objects(elements, found),
+                mapping,
+                elements,
+                validity,
+                ..
+            } => {
+                mapping.columns().all(|p| Self::visit_objects(p, found))
+                    && validity
+                        .as_deref()
+                        .is_none_or(|p| Self::visit_objects(p, found))
+                    && Self::visit_objects(elements, found)
+            }
             Plan::Lazy(_) | Plan::Nested(_) => true,
         }
     }

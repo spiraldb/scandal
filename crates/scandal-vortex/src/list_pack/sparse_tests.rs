@@ -2,21 +2,19 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use futures::FutureExt;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::{ListViewArray, PrimitiveArray};
-use vortex_array::dtype::{DType, FieldMask, Nullability, PType};
-use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_error::{VortexResult, vortex_bail};
 
 use scandal::SegmentBudget;
+use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::io::{IoLimits, IoScheduler};
-use scandal::kernel::{LateMatCostGate, LateMaterializationMode, RowSet};
-use scandal::plan::{
-    IoCx, NestedNode, PartitionIndex, PartitionSource, Plan, RowIdLeaf, ScanQuery,
-};
-
-use super::VortexListViewNestedNode;
+use scandal::kernel::LateMaterializationMode;
+use scandal::plan::{ListMapping, PartitionIndex, PartitionSource, Plan, RowIdLeaf, ScanQuery};
+use scandal::scan::{OrderMode, Progress, Scan};
 
 static ELEMENT_DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
 
@@ -69,24 +67,35 @@ fn read_boundary(
 ) -> VortexResult<Vec<u64>> {
     let session = crate::tests::make_vortex_session();
     let mut ctx = session.create_execution_ctx();
-    let node = VortexListViewNestedNode {
+    let plan = Arc::new(Plan::List {
         row_count: 1,
         dtype: DType::List(Arc::new(source.dtype().clone()), Nullability::NonNullable),
         elements: Plan::from_partition_source(source),
-        offsets: RowIdLeaf::new(4095, 1).into_plan(),
-        sizes: RowIdLeaf::new(2, 1).into_plan(),
+        mapping: ListMapping::Views {
+            offsets: RowIdLeaf::new(4095, 1).into_plan(),
+            sizes: RowIdLeaf::new(2, 1).into_plan(),
+        },
         validity: None,
-        session: session.clone(),
+    });
+    let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
+    let scan = Scan::builder_with_scheduler(
+        plan,
+        ScanRequest::new(bp),
+        Arc::new(IoScheduler::new(IoLimits::unlimited(), budget)),
+        OrderMode::RowOrdered,
+    )
+    .with_session(session.clone())
+    .with_late_materialization_mode(mode)
+    .start();
+    let mut worker = scan.worker();
+    let result = loop {
+        match worker.step()? {
+            Progress::Batch(batch) => break batch,
+            Progress::Yield => {}
+            Progress::Blocked(_) => vortex_bail!("row ID elements unexpectedly blocked"),
+            Progress::Done => vortex_bail!("missing selected row"),
+        }
     };
-    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), budget));
-    let scope = scheduler.scope();
-    let mut io_session = scope.session();
-    let mut io = IoCx::new(&scope, &mut io_session);
-    io.set_late_mat_gate(LateMatCostGate::new().with_mode(mode));
-    let result = node
-        .execute(&RowSet::from_range(0..1), &[FieldMask::All], &mut io)
-        .now_or_never()
-        .ok_or_else(|| vortex_err!("row ID elements unexpectedly blocked"))??;
     let list = result.execute::<ListViewArray>(&mut ctx)?;
     let values = list
         .list_elements_at(0, &mut ctx)?
@@ -116,6 +125,8 @@ fn missing_elements_cannot_shift_the_next_partition_into_their_place() {
         prune_first: true,
         ..Default::default()
     });
-    let result = read_boundary(source, LateMaterializationMode::AlwaysLate, None);
-    assert!(result.is_err());
+    let Err(error) = read_boundary(source, LateMaterializationMode::AlwaysLate, None) else {
+        panic!("read through a missing element partition");
+    };
+    assert!(error.to_string().contains("pruned partition"), "{error}");
 }

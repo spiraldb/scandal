@@ -1,18 +1,20 @@
-use std::ops::Range;
-
-use vortex_array::arrays::{ConstantArray, PrimitiveArray};
-use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::{DType, Nullability, PType};
-use vortex_array::scalar::NumericOperator;
+use vortex_array::ExecutionCtx;
+use vortex_array::dtype::Nullability;
 use vortex_array::validity::Validity;
-use vortex_array::{ExecutionCtx, IntoArray};
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::VortexResult;
 
-use crate::plan::{Field, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet};
+use crate::compile::Blueprint;
+use crate::io::IoRequest;
+use crate::plan::{
+    Field, FieldId, FieldMask, FieldMaskOps, ListMapping, ListSelection, Plan, ReadBuffers, RowSet,
+};
+
+mod resolve;
+pub(crate) use resolve::ResolvedList;
 
 use super::{
-    LeaseRuntime, LeaseState, PlanPath, PlanStep, ResolvedListOffsets, decode_plan_at_plan_path,
-    dtype_contains_list, step_list_element_masks,
+    LeaseRuntime, LeaseState, PlanPath, PlanStep, decode_plan_at_plan_path, dtype_contains_list,
+    step_list_element_masks,
 };
 
 #[expect(clippy::too_many_arguments)]
@@ -142,18 +144,10 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
         Plan::List {
             row_count,
             dtype,
-            offsets,
+            mapping,
             elements,
             validity,
         } => {
-            let Some(bounds) = rows.bounds() else {
-                return Ok(false);
-            };
-            let lo = bounds.start.min(*row_count);
-            let hi = bounds.end.min(*row_count);
-            if lo >= hi {
-                return Ok(false);
-            }
             if let Some(existing) = state.get_resolved_list(plan_path, rows) {
                 if existing.elem_rows.is_empty() {
                     return Ok(false);
@@ -174,167 +168,138 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
                 );
             }
 
-            let offsets_rows = RowSet::from_range(lo..(hi + 1));
-            let mut offset_reqs = Vec::new();
-            let offsets_path = plan_path.push(PlanStep::ListOffsets);
-            state.collect_reads_at_plan_path(
-                &runtime.bindings.blueprint,
-                offsets,
-                &offsets_rows,
-                &[FieldMask::All],
-                &offsets_path,
-                None,
-                &mut offset_reqs,
-            )?;
-            if let Some(val_plan) = validity {
-                let val_rows = RowSet::from_range(lo..hi);
-                let val_path = plan_path.push(PlanStep::ListValidity);
-                state.collect_reads_at_plan_path(
-                    &runtime.bindings.blueprint,
-                    val_plan,
-                    &val_rows,
-                    &[FieldMask::All],
-                    &val_path,
-                    None,
-                    &mut offset_reqs,
-                )?;
-            }
-            if offset_reqs.iter().any(|r| bufs.get_request(r).is_none()) {
+            let selected = mapping.select(rows, *row_count)?;
+            let inputs = ListMetadata::new(mapping, &selected, validity.as_deref());
+            if !inputs.ready(state, &runtime.bindings.blueprint, plan_path, bufs)? {
                 return Ok(false);
             }
-            let offsets_raw = decode_plan_at_plan_path(
-                state,
-                runtime,
-                offsets,
-                &offsets_rows,
-                bufs,
-                &[FieldMask::All],
-                &offsets_path,
-                None,
-                false,
+            let mut decode = |&(step, plan, rows): &Column<'_>| {
+                decode_plan_at_plan_path(
+                    state,
+                    runtime,
+                    plan,
+                    rows,
+                    bufs,
+                    &[FieldMask::All],
+                    &plan_path.push(step),
+                    None,
+                    false,
+                    exec_ctx,
+                )
+            };
+            let indices = inputs.indices.try_map(&mut decode)?;
+            let validity = match inputs.validity.as_ref() {
+                Some(column) => Validity::Array(decode(column)?),
+                None if dtype.nullability() == Nullability::Nullable => Validity::AllValid,
+                None => Validity::NonNullable,
+            };
+            let resolved = ResolvedList::new(
+                &selected,
+                indices,
+                validity,
+                elements.require_row_count("List element coordinates")?,
                 exec_ctx,
             )?;
-            let raw_validity = match (validity, dtype.nullability()) {
-                (Some(val_plan), _) => {
-                    let val_rows = RowSet::from_range(lo..hi);
-                    let val_path = plan_path.push(PlanStep::ListValidity);
-                    Validity::Array(decode_plan_at_plan_path(
-                        state,
-                        runtime,
-                        val_plan,
-                        &val_rows,
-                        bufs,
-                        &[FieldMask::All],
-                        &val_path,
-                        None,
-                        false,
-                        exec_ctx,
-                    )?)
-                }
-                (None, Nullability::Nullable) => Validity::AllValid,
-                (None, Nullability::NonNullable) => Validity::NonNullable,
-            };
-
-            let dense_span = hi.saturating_sub(lo);
-            let resolved = if offsets_raw.is_empty() {
-                ResolvedListOffsets {
-                    elem_rows: RowSet::empty(),
-                    offsets: offsets_raw,
-                    validity: raw_validity,
-                }
-            } else if rows.len() < dense_span {
-                let offsets_u64 = offsets_raw
-                    .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
-                    .execute::<PrimitiveArray>(exec_ctx)?;
-                let offsets_slice = offsets_u64.as_slice::<u64>();
-                let mut elem_runs: Vec<Range<u64>> = Vec::new();
-                let mut new_offsets: Vec<u64> =
-                    Vec::with_capacity(usize::try_from(rows.len()).unwrap_or(0).saturating_add(1));
-                let mut cur_off = 0u64;
-                new_offsets.push(0);
-
-                for run in rows.to_runs_vec() {
-                    let r_lo = run.start.max(lo);
-                    let r_hi = run.end.min(hi);
-                    if r_lo >= r_hi {
-                        continue;
-                    }
-                    let rel_lo = usize::try_from(r_lo - lo).unwrap_or(0);
-                    let rel_hi = usize::try_from(r_hi - lo).unwrap_or(0);
-                    let e_start = offsets_slice[rel_lo];
-                    let e_end = offsets_slice[rel_hi];
-                    if e_start < e_end {
-                        if let Some(last) = elem_runs.last_mut()
-                            && last.end == e_start
-                        {
-                            last.end = e_end;
-                        } else {
-                            elem_runs.push(e_start..e_end);
-                        }
-                    }
-                    for idx in rel_lo..rel_hi {
-                        let len = offsets_slice[idx + 1].saturating_sub(offsets_slice[idx]);
-                        cur_off = cur_off.saturating_add(len);
-                        new_offsets.push(cur_off);
-                    }
-                }
-
-                let filtered_validity = match raw_validity {
-                    Validity::Array(v_arr) => {
-                        if let Some(sub_mask) = rows.slice_to_mask(lo..hi)
-                            && !sub_mask.all_true()
-                        {
-                            Validity::Array(v_arr.filter(sub_mask)?)
-                        } else {
-                            Validity::Array(v_arr)
-                        }
-                    }
-                    other => other,
-                };
-                let offsets_arr = PrimitiveArray::from_iter(new_offsets)
-                    .into_array()
-                    .cast(offsets_raw.dtype().clone())?;
-                ResolvedListOffsets {
-                    elem_rows: if elem_runs.is_empty() {
-                        RowSet::empty()
-                    } else {
-                        RowSet::from_ranges(elem_runs)
-                    },
-                    offsets: offsets_arr,
-                    validity: filtered_validity,
-                }
-            } else {
-                let elem_start = offsets_raw
-                    .execute_scalar(0, exec_ctx)?
-                    .as_primitive()
-                    .as_::<u64>()
-                    .ok_or_else(|| vortex_err!("list start offset does not fit in u64"))?;
-                let elem_end = offsets_raw
-                    .execute_scalar(offsets_raw.len() - 1, exec_ctx)?
-                    .as_primitive()
-                    .as_::<u64>()
-                    .ok_or_else(|| vortex_err!("list end offset does not fit in u64"))?;
-                let rebased_offsets = if elem_start == 0 {
-                    offsets_raw
-                } else {
-                    let sub = ConstantArray::new(elem_start, offsets_raw.len())
-                        .into_array()
-                        .cast(offsets_raw.dtype().clone())?;
-                    offsets_raw.numeric(sub, NumericOperator::Sub)?
-                };
-                ResolvedListOffsets {
-                    elem_rows: if elem_start < elem_end {
-                        RowSet::from_range(elem_start..elem_end)
-                    } else {
-                        RowSet::empty()
-                    },
-                    offsets: rebased_offsets,
-                    validity: raw_validity,
-                }
-            };
-
             state.insert_resolved_list(plan_path.clone(), rows.clone(), resolved);
             Ok(true)
         }
+    }
+}
+
+type Column<'a> = (PlanStep, &'a Plan, &'a RowSet);
+
+/// Give discovery, readiness and decode the same metadata columns, positions
+/// and cache identities, even when children are synthesized on demand.
+pub(super) struct ListMetadata<'a> {
+    indices: ListMapping<Column<'a>>,
+    validity: Option<Column<'a>>,
+}
+
+impl<'a> ListMetadata<'a> {
+    pub(super) fn new(
+        mapping: &'a ListMapping,
+        selected: &'a ListSelection,
+        validity: Option<&'a Plan>,
+    ) -> Self {
+        let offsets = (
+            PlanStep::ListOffsets,
+            mapping.offsets().as_ref(),
+            &selected.offsets,
+        );
+        let indices = match mapping.sizes() {
+            Some(sizes) => ListMapping::Views {
+                offsets,
+                sizes: (PlanStep::ListSizes, sizes.as_ref(), &selected.parents),
+            },
+            None => ListMapping::Offsets(offsets),
+        };
+        Self {
+            indices,
+            validity: validity.map(|v| (PlanStep::ListValidity, v, &selected.parents)),
+        }
+    }
+
+    pub(super) fn collect(
+        &self,
+        state: &LeaseState,
+        blueprint: &Blueprint,
+        path: &PlanPath,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<()> {
+        for &(step, plan, rows) in self.indices.columns().chain(self.validity.iter()) {
+            state.collect_reads_at_plan_path(
+                blueprint,
+                plan,
+                rows,
+                &[FieldMask::All],
+                &path.push(step),
+                None,
+                out,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn collect_nested(
+        &self,
+        state: &LeaseState,
+        blueprint: &Blueprint,
+        path: &PlanPath,
+        out: &mut Vec<super::PendingNestedNode>,
+    ) -> VortexResult<()> {
+        for &(step, plan, rows) in self.indices.columns().chain(self.validity.iter()) {
+            if super::ReadGoal::Collect.needs_stage(plan, &[FieldMask::All]) {
+                state.collect_uncached_nested_at_plan_path(
+                    blueprint,
+                    plan,
+                    rows,
+                    &[FieldMask::All],
+                    &path.push(step),
+                    false,
+                    out,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn ready(
+        &self,
+        state: &LeaseState,
+        blueprint: &Blueprint,
+        path: &PlanPath,
+        bufs: &ReadBuffers,
+    ) -> VortexResult<bool> {
+        if self.indices.offsets().2.is_empty() {
+            return Ok(false);
+        }
+        let mut nested = Vec::new();
+        self.collect_nested(state, blueprint, path, &mut nested)?;
+        if !nested.is_empty() {
+            return Ok(false);
+        }
+        let mut requests = Vec::new();
+        self.collect(state, blueprint, path, &mut requests)?;
+        Ok(requests.iter().all(|r| bufs.get_request(r).is_some()))
     }
 }

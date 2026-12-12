@@ -1024,13 +1024,15 @@ fn collect_plan_targets(
             collect_plan_targets(values, &all_masks, reqs)?;
         }
         Plan::List {
-            offsets,
+            mapping,
             elements,
             validity,
             ..
         } => {
             let all_masks = [FieldMask::All];
-            collect_plan_targets(offsets, &all_masks, reqs)?;
+            for column in mapping.columns() {
+                collect_plan_targets(column, &all_masks, reqs)?;
+            }
             collect_plan_targets(elements, &all_masks, reqs)?;
             if let Some(val_plan) = validity {
                 collect_plan_targets(val_plan, &all_masks, reqs)?;

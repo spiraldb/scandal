@@ -39,6 +39,7 @@ use crate::io::{
 };
 use crate::kernel::CoalesceConfig;
 use crate::morsel::CanonicalSlots;
+use crate::plan::ListMapping;
 use crate::plan::{
     AggRequest, AggregateFnRef, Chunking, ColMask, CompareOperator, DeleteSource,
     DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvalCx,
@@ -1830,7 +1831,7 @@ fn deep_list_field_mask_prunes_unreferenced_nested_elements_zero_io() -> VortexR
     let inner_list = Arc::new(Plan::List {
         row_count: 3,
         dtype: inner_list_dt,
-        offsets: inner_offsets,
+        mapping: ListMapping::Offsets(inner_offsets),
         elements: inner_elements,
         validity: None,
     });
@@ -1869,7 +1870,7 @@ fn deep_list_field_mask_prunes_unreferenced_nested_elements_zero_io() -> VortexR
             ),
             Nullability::NonNullable,
         ),
-        offsets: outer_offsets,
+        mapping: ListMapping::Offsets(outer_offsets),
         elements: outer_elements,
         validity: None,
     });
@@ -3192,7 +3193,7 @@ fn unnest_plan_list_prunes_element_zones_late_materializes_subfields_and_emits_r
     let list_plan = Arc::new(Plan::List {
         row_count: 4,
         dtype: list_dt,
-        offsets: offsets_plan,
+        mapping: ListMapping::Offsets(offsets_plan),
         elements: elem_plan,
         validity: None,
     });
@@ -3317,7 +3318,7 @@ fn unnest_null_handling_modes_with_nonnullable_struct_subfields() -> VortexResul
         let list_plan = Arc::new(Plan::List {
             row_count: 4,
             dtype: list_dt.clone(),
-            offsets: offsets_col,
+            mapping: ListMapping::Offsets(offsets_col),
             elements: elem_plan,
             validity: Some(val_col),
         });
@@ -3463,7 +3464,7 @@ fn unnest_zero_column_count_star_reads_only_offsets_and_validity() -> VortexResu
     let list_plan = Arc::new(Plan::List {
         row_count: 4,
         dtype: list_dt,
-        offsets: offsets_col,
+        mapping: ListMapping::Offsets(offsets_col),
         elements: elem_col,
         validity: Some(val_col),
     });
@@ -3542,7 +3543,7 @@ fn unnest_nested_list_path_and_nullable_ancestor_struct() -> VortexResult<()> {
         let list_plan = Arc::new(Plan::List {
             row_count: 3,
             dtype: list_dt.clone(),
-            offsets,
+            mapping: ListMapping::Offsets(offsets),
             elements: elems,
             validity: None,
         });
@@ -3839,7 +3840,7 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
         let lp = Arc::new(Plan::List {
             row_count: thresholds.len() as u64,
             dtype: list_dt.clone(),
-            offsets: o_col,
+            mapping: ListMapping::Offsets(o_col),
             elements: e_col,
             validity: None,
         });
@@ -4103,7 +4104,7 @@ fn unnest_regression_tests_for_nested_merge_run_end_elements_and_deleted_wrapper
     let list_plan = Arc::new(Plan::List {
         row_count: 2,
         dtype: list_dt.clone(),
-        offsets: off_col,
+        mapping: ListMapping::Offsets(off_col),
         elements: elem_plan,
         validity: None,
     });
@@ -4210,7 +4211,9 @@ fn unnest_regression_tests_for_nested_merge_run_end_elements_and_deleted_wrapper
     let re_list_plan = Arc::new(Plan::List {
         row_count: 2,
         dtype: re_list_dt,
-        offsets: TrackingLeaf::new(PrimitiveArray::from_iter([0_u32, 2, 4]).into_array()).0,
+        mapping: ListMapping::Offsets(
+            TrackingLeaf::new(PrimitiveArray::from_iter([0_u32, 2, 4]).into_array()).0,
+        ),
         elements: re_elem_plan,
         validity: None,
     });
@@ -5550,7 +5553,7 @@ impl FieldTable for SynthesizingListAndNestedTable {
                         Arc::new(Plan::List {
                             row_count: (self.offsets_arr.len() - 1) as u64,
                             dtype: list_dt,
-                            offsets: fresh_offsets,
+                            mapping: ListMapping::Offsets(fresh_offsets),
                             elements: fresh_elems,
                             validity: None,
                         }),
@@ -5644,7 +5647,7 @@ fn wave1_unnest_paginates_high_fanout_and_preserves_parent_row_idx() -> VortexRe
         let list_plan = Arc::new(Plan::List {
             row_count: n,
             dtype: list_dt.clone(),
-            offsets: off_plan,
+            mapping: ListMapping::Offsets(off_plan),
             elements: elem_plan,
             validity: None,
         });
@@ -5810,7 +5813,7 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
         let list = Arc::new(Plan::List {
             row_count: 2,
             dtype: list_dt.clone(),
-            offsets: TrackingLeaf::new(offsets).0,
+            mapping: ListMapping::Offsets(TrackingLeaf::new(offsets).0),
             elements: TrackingLeaf::new(elements).0,
             validity: None,
         });
@@ -6482,3 +6485,6 @@ fn file_grant_survives_until_last_descendant_compute_is_published() -> VortexRes
 mod deferred;
 mod partitions;
 mod ranked;
+
+mod list_access;
+mod pruned_pages;

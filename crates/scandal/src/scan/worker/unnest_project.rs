@@ -41,6 +41,30 @@ impl Worker {
             );
         }
 
+        if ReadGoal::Collect.needs_stage(&target.elements, &cu.masks.elem_filter_masks) {
+            let mut uncached = Vec::new();
+            state.collect_uncached_nested_nodes(
+                &self.planner.request.blueprint,
+                &target.elements,
+                &elem_rows,
+                &cu.masks.elem_filter_masks,
+                false,
+                &mut uncached,
+            )?;
+            if !uncached.is_empty() {
+                return self.submit_nested(
+                    state,
+                    &carried,
+                    uncached,
+                    LeasePhase::UnnestElemFilter {
+                        target,
+                        offsets_plan,
+                        rem_offsets,
+                        elem_rows,
+                    },
+                );
+            }
+        }
         let kind = if state.has_ready_unresolved_lists(
             &self.planner.request.blueprint,
             &target.elements,
@@ -172,11 +196,19 @@ impl Worker {
                 &mut uncached_nested,
             )?;
         }
-        self.decode_after_nested(
+        if !uncached_nested.is_empty() {
+            return self.submit_nested(
+                state,
+                bufs,
+                uncached_nested,
+                LeasePhase::UnnestProject { target, final_plan },
+            );
+        }
+        self.queue_decode(
             state,
-            bufs,
-            uncached_nested,
-            LeaseNestedContinuation::UnnestDecode { target, final_plan },
-        )
+            bufs.clone(),
+            ComputeKind::UnnestDecode { target, final_plan },
+        );
+        Ok(())
     }
 }

@@ -11,6 +11,7 @@ mod fields;
 mod filter;
 mod lease_state;
 mod lists;
+mod preview;
 mod project;
 mod rows;
 mod staging;
@@ -50,8 +51,7 @@ pub(crate) use self::filter::{
 pub(crate) use self::lease_state::MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES;
 pub(crate) use self::lease_state::{
     CachedDictFilter, DictValuesKey, LeaseState, NestedCacheKey, PendingNestedNode,
-    PendingResultCacheMeta, PlanPath, PlanStep, ResolvedListOffsets, ShardedDictFilterCache,
-    SharedDictFilterCache,
+    PendingResultCacheMeta, PlanPath, PlanStep, ShardedDictFilterCache, SharedDictFilterCache,
 };
 pub(crate) use self::lists::{resolve_ready_lists, resolve_ready_lists_at_plan_path};
 pub(crate) use self::project::{

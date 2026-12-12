@@ -212,46 +212,26 @@ impl Worker {
         )
     }
 
-    pub(super) fn decode_after_nested(
+    /// A nested operation can unlock another stage of discovery. Resume
+    /// the same phase as a completed physical read and recheck its inputs.
+    pub(super) fn submit_nested(
         &mut self,
         state: LeaseState,
         bufs: &ReadBuffers,
         uncached: Vec<PendingNestedNode>,
-        continuation: LeaseNestedContinuation,
+        phase: LeasePhase,
     ) -> VortexResult<()> {
-        if uncached.is_empty() {
-            self.queue_decode(state, bufs.clone(), continuation);
-        } else {
-            let pending = PendingNode::LeaseNested {
-                state,
-                carried_bufs: bufs.clone(),
-                tasks: self.spawn_nested_tasks(uncached),
-                continuation,
-            };
-            self.poll_pending_node_slot(pending, bufs.total_bytes())?;
-        }
+        let pending = PendingNode::LeaseNested {
+            state,
+            carried_bufs: bufs.clone(),
+            tasks: self.spawn_nested_tasks(uncached),
+            phase,
+        };
+        self.poll_pending_node_slot(pending, bufs.total_bytes())?;
         Ok(())
     }
 
-    pub(super) fn queue_decode(
-        &mut self,
-        state: LeaseState,
-        bufs: ReadBuffers,
-        continuation: LeaseNestedContinuation,
-    ) {
-        let kind = match continuation {
-            LeaseNestedContinuation::DecodeLease => ComputeKind::DecodeLease,
-            LeaseNestedContinuation::DistinctDictValues {
-                values_plan,
-                key_dtype,
-            } => ComputeKind::DecodeDistinctDictValues {
-                values_plan,
-                key_dtype,
-            },
-            LeaseNestedContinuation::UnnestDecode { target, final_plan } => {
-                ComputeKind::UnnestDecode { target, final_plan }
-            }
-        };
+    pub(super) fn queue_decode(&mut self, state: LeaseState, bufs: ReadBuffers, kind: ComputeKind) {
         let est_bytes = bufs.total_bytes();
         let work = ComputeWork::new(false, self.lease_runtime(), state, bufs, kind);
         self.push_ready_compute(work, est_bytes);

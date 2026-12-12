@@ -102,34 +102,9 @@ fn collect_piece_targets(
             }
             Ok(())
         }
-        Plan::RowSequence(seq @ RowSequence::OnDemand(_)) => {
-            for i in 0..seq.region_count() {
-                collect_generic_plan_targets_masks(&seq.materialize(i, None)?, masks, out)?;
-            }
-            Ok(())
-        }
-        Plan::List {
-            offsets,
-            elements,
-            validity,
-            ..
-        } => {
-            collect_generic_plan_targets_masks(offsets, &[FieldMask::All], out)?;
-            if let Some(val) = validity {
-                collect_generic_plan_targets_masks(val, &[FieldMask::All], out)?;
-            }
-            let elem_masks = if masks.is_empty() || masks.iter().any(FieldMask::matches_all) {
-                vec![FieldMask::All]
-            } else {
-                let stepped = FieldMaskOps::step(masks, &Field::ElementType);
-                if stepped.is_empty() {
-                    vec![FieldMask::All]
-                } else {
-                    stepped
-                }
-            };
-            collect_generic_plan_targets_masks(elements, &elem_masks, out)
-        }
+        // The core schedules these after selecting the relevant positions.
+        // Do not expand an entire child domain to issue optional announcements.
+        Plan::RowSequence(RowSequence::OnDemand(_)) | Plan::List { .. } => Ok(()),
         Plan::Dict { codes, values, .. } => {
             collect_generic_plan_targets_masks(values, &[FieldMask::All], out)?;
             collect_generic_plan_targets_masks(codes, &[FieldMask::All], out)

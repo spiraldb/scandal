@@ -40,6 +40,7 @@ use scandal::io::{
     ObjectIdentity, ObjectSpec, Priority, ReadResult, ReadTarget,
 };
 use scandal::kernel::{LateMatCostGate, LateMaterializationMode, ObjectLatencyProfile};
+use scandal::plan::ListMapping;
 use scandal::plan::{
     ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers,
     RowSet, and, col, gt_eq, lit, lt,
@@ -880,7 +881,7 @@ mod tests {
             let inner_list = Arc::new(Plan::List {
                 row_count: 128,
                 dtype: inner_list_dt.clone(),
-                offsets: Arc::new(Plan::Leaf(off_inner)),
+                mapping: ListMapping::Offsets(Arc::new(Plan::Leaf(off_inner))),
                 elements: elem_plan,
                 validity: None,
             });
@@ -888,7 +889,7 @@ mod tests {
             let outer_list = Arc::new(Plan::List {
                 row_count: 64,
                 dtype: outer_list_dt,
-                offsets: Arc::new(Plan::Leaf(off_outer)),
+                mapping: ListMapping::Offsets(Arc::new(Plan::Leaf(off_outer))),
                 elements: inner_list,
                 validity: None,
             });

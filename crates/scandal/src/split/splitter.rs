@@ -1130,9 +1130,9 @@ impl Splitter {
                 children.iter().any(|child| Self::has_opaque_window(child))
             }
             Plan::List {
-                offsets, validity, ..
+                mapping, validity, ..
             } => {
-                Self::has_opaque_window(offsets)
+                mapping.columns().any(|p| Self::has_opaque_window(p))
                     || validity.as_deref().is_some_and(Self::has_opaque_window)
             }
             Plan::Empty { .. }

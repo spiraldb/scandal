@@ -26,13 +26,13 @@ impl ReadGoal {
             }
             Plan::List { .. } if self == Self::Decode => true,
             Plan::List {
-                offsets,
+                mapping,
                 elements,
                 validity,
                 ..
             } => {
                 let elem_masks = step_list_element_masks(masks);
-                visit(offsets, &[FieldMask::All])
+                mapping.columns().any(|p| visit(p, &[FieldMask::All]))
                     || visit(elements, &elem_masks)
                     || validity
                         .as_deref()

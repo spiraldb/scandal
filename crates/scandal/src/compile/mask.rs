@@ -16,11 +16,14 @@ use vortex_expr::{ArrayExprExt, BoundLambda, Expression, Lambda};
 use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 use vortex_functions::select::Select;
 
-use crate::plan::{AggRequest, ColMask, Emit, FieldId, UnnestSpec};
+use crate::plan::{AggRequest, ColMask, Emit, FieldId, FieldMaskOps, UnnestSpec};
 
 /// Partitioned parent and element [`FieldMask`]s extracted for [`Emit::Unnest`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnnestMaskSplit {
+    /// Virtual input in bound schema order, narrowed to post-filter and projection demand.
+    /// Constant expressions may have no root at all.
+    pub virtual_input: Option<DType>,
     /// Element-scoped masks needed by `UnnestSpec::element_filter` (`root()` = element).
     pub elem_filter_masks: Vec<FieldMask>,
     /// Element-scoped masks needed by `UnnestSpec::post_filter` + `projection` (`root()` = element).
@@ -323,7 +326,8 @@ impl QueryMasks {
                     continue;
                 };
                 let parts = fp.parts();
-                if !lp.is_empty() && parts.starts_with(lp) {
+                // At the root every virtual field belongs to the element.
+                if parts.starts_with(lp) {
                     let suffix = &parts[lp.len()..];
                     if suffix.is_empty() {
                         Self::merge_masks(
@@ -338,7 +342,7 @@ impl QueryMasks {
                             &[FieldMask::Exact(FieldPath::from(suffix.to_vec()))],
                         );
                     }
-                } else if !lp.is_empty() && lp.starts_with(parts) {
+                } else if lp.starts_with(parts) {
                     Self::merge_masks(
                         &mut elem_project_masks,
                         &mut elem_proj_all,
@@ -378,11 +382,30 @@ impl QueryMasks {
             Vec::new()
         } else if elem_project_masks.iter().any(FieldMask::matches_all) {
             vec![FieldMask::All]
+        } else if elem_filter_masks.is_empty() {
+            elem_project_masks.clone()
         } else {
+            // We can merge cached struct fields by name, but independently decoded
+            // lists may use different offsets and element coordinates. If a list
+            // needs any new descendant, decode its entire projected subset together.
+            let mut fresh_lists = FxHashSet::default();
+            let mut residual = Vec::with_capacity(elem_project_masks.len());
+            for mask in &elem_project_masks {
+                let needed = !Self::elem_mask_covered_by(&elem_filter_masks, mask);
+                if needed && let Some(prefix) = Self::list_boundary(mask) {
+                    fresh_lists.insert(prefix);
+                }
+                residual.push(needed);
+            }
             elem_project_masks
                 .iter()
-                .filter(|pm| !Self::elem_mask_covered_by(&elem_filter_masks, pm))
-                .cloned()
+                .zip(residual)
+                .filter_map(|(mask, needed)| {
+                    let decode = needed
+                        || Self::list_boundary(mask)
+                            .is_some_and(|prefix| fresh_lists.contains(prefix));
+                    decode.then(|| mask.clone())
+                })
                 .collect()
         };
 
@@ -421,6 +444,7 @@ impl QueryMasks {
         }
 
         UnnestMaskSplit {
+            virtual_input: virt_root_dt.map(|dt| FieldMaskOps::project_dtype(dt, &virt_masks)),
             elem_filter_masks,
             elem_project_masks,
             elem_remaining_project_masks,
@@ -428,6 +452,17 @@ impl QueryMasks {
             parent_masks,
             physical_root_masks,
         }
+    }
+
+    fn list_boundary(mask: &FieldMask) -> Option<&[Field]> {
+        let (FieldMask::Exact(path) | FieldMask::Prefix(path)) = mask else {
+            return None;
+        };
+        let parts = path.parts();
+        let idx = parts
+            .iter()
+            .position(|field| matches!(field, Field::ElementType))?;
+        Some(&parts[..idx])
     }
 
     fn elem_mask_covered_by(filter_masks: &[FieldMask], pm: &FieldMask) -> bool {
