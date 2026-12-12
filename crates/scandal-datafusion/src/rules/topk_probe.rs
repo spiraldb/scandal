@@ -38,9 +38,7 @@ use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::TryStreamExt;
@@ -51,8 +49,8 @@ use scandal::compile::Blueprint;
 use scandal::format::{PlanPart, ScanNeeds, ScanRequest, ScanTuning};
 use scandal::io::{CoalesceConfig, IoRequest, ReadTarget};
 use scandal::plan::{
-    ColMask, EvalCx, Field as VxField, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx,
-    LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers, RowSequence, RowSet,
+    ColMask, EvalCx, Field as VxField, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable,
+    IoCx, LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers, RowSequence, RowSet,
     SeekGranularity,
 };
 use scandal::probe::{PointProbeProgress, Probe, ProbeBatch, ProbeWave, RandomProbe, RowAddress};
@@ -64,8 +62,9 @@ use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
 use vortex_error::{VortexResult, vortex_err};
 
+use super::sorted_input::SortedInput;
 use crate::exec::{ScandalExec, reconcile_batch};
-use crate::expr::extract_dynamic_field_ids;
+use crate::expr::{extract_dynamic_field_ids, rebind_columns};
 use crate::provider::{TableIo, drive_with_pump, vortex_to_df_err};
 
 pub(crate) const ROW_ADDR_ROW_IDX_COL: &str = "__scandal_row_idx";
@@ -356,7 +355,7 @@ impl ExecutionPlan for ScandalProbeHydrateExec {
     fn reset_state(self: Arc<Self>) -> DFResult<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(Self::new(
             Arc::clone(&self.input),
-            Arc::clone(&self.probe_source),
+            self.probe_source.reset_scan(),
             self.orig_table_projection.clone(),
             self.kept_table_cols.clone(),
             self.deferred_table_cols.clone(),
@@ -518,8 +517,14 @@ async fn hydrate_deferred_columns_via_random_probe(
     let pump = &io.pump;
 
     let sess = probe_source.vortex_session().clone();
-    let proj_mask =
-        ColMask::from_indices(deferred_table_cols.iter().copied().map(FieldId).collect());
+    // Winner addresses are physical, but payload ordinals belong to
+    // the table. Resolve the names again inside each file.
+    let proj_mask = ColMask::from_paths(
+        deferred_schema
+            .fields()
+            .iter()
+            .map(|field| FieldPath::from_name(field.name().as_str())),
+    );
     // Keep winner order and duplicates when translating physical rows into probe addresses.
     let parts = plan_for_row_addresses(probe_source, &rows, proj_mask.clone(), &io).await?;
     let starts: Vec<u64> = parts.iter().map(|part| part.rows.start).collect();
@@ -607,76 +612,17 @@ async fn hydrate_deferred_columns_via_random_probe(
     reconcile_batch(raw_rb, &deferred_schema, &identity_perm, true)
 }
 
-#[derive(Clone)]
-enum FilterChainStep {
-    Filter(Arc<FilterExec>),
-    PassthroughUnary(Arc<dyn ExecutionPlan>),
-}
-
-fn downcast_plan<T: 'static>(plan: &Arc<dyn ExecutionPlan>) -> Option<&T> {
-    (plan.as_ref() as &dyn Any).downcast_ref::<T>()
-}
-
-fn downcast_arc<T: ExecutionPlan + 'static>(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<T>> {
-    if (plan.as_ref() as &dyn Any).is::<T>() {
-        let any_arc: Arc<dyn Any + Send + Sync> = Arc::clone(plan) as Arc<dyn Any + Send + Sync>;
-        Arc::downcast::<T>(any_arc).ok()
-    } else {
-        None
-    }
-}
-
-fn peel_transparent(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    let mut cur = Arc::clone(plan);
-    while matches!(cur.name(), "CooperativeExec" | "BufferExec") && cur.children().len() == 1 {
-        let next = Arc::clone(cur.children()[0]);
-        cur = next;
-    }
-    cur
-}
-
-fn combine_fetch(a: Option<usize>, b: Option<usize>) -> Option<usize> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
-    }
-}
-
 fn try_rewrite_topk_probe(
     node: &Arc<dyn ExecutionPlan>,
     max_fetch: usize,
     min_payload_cols: usize,
 ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
-    let (outer_proj_opt, sort_arc, eff_fetch) =
-        if let Some(spm) = downcast_plan::<SortPreservingMergeExec>(node) {
-            let mid = peel_transparent(spm.input());
-            if let Some(sort) = downcast_arc::<SortExec>(&mid) {
-                let f = combine_fetch(spm.fetch(), sort.fetch());
-                (None, sort, f)
-            } else if let Some(proj) = downcast_arc::<ProjectionExec>(&mid) {
-                let inner = peel_transparent(proj.input());
-                let Some(sort) = downcast_arc::<SortExec>(&inner) else {
-                    return Ok(None);
-                };
-                let f = combine_fetch(spm.fetch(), sort.fetch());
-                (Some(proj), sort, f)
-            } else {
-                return Ok(None);
-            }
-        } else if let Some(sort) = downcast_arc::<SortExec>(node) {
-            if sort.preserve_partitioning()
-                && sort.input().properties().partitioning.partition_count() > 1
-            {
-                return Ok(None);
-            }
-            let f = sort.fetch();
-            (None, sort, f)
-        } else {
-            return Ok(None);
-        };
-    let sort_exec = sort_arc.as_ref();
+    let Some(input) = SortedInput::recognize(node) else {
+        return Ok(None);
+    };
+    let sort_exec = input.sort;
+    let scandal = input.scan;
+    let eff_fetch = input.fetch;
 
     let Some(k) = eff_fetch else {
         return Ok(None);
@@ -685,16 +631,11 @@ fn try_rewrite_topk_probe(
         return Ok(None);
     }
 
-    let Some((scandal, filter_steps)) = extract_filter_chain_to_scandal(sort_exec.input()) else {
-        return Ok(None);
-    };
-
     if scandal.has_row_address()
         || !scandal.table().plan().has_exact_row_count()
         || scandal.order_mode() != OrderMode::Unordered
         || scandal.is_lazy_files()
         || scandal.nested_field_masks().is_some()
-        || scandal.limit().is_some()
         || scandal.storage().num_files() == 0
     {
         return Ok(None);
@@ -705,39 +646,25 @@ fn try_rewrite_topk_probe(
         return Ok(None);
     }
 
-    // Collect every projected slot required in Phase 1:
-    // 1. All columns referenced by `SortExec` sort expressions.
-    // 2. All columns referenced by intermediate `FilterExec` predicates.
-    // 3. All columns referenced by `ScandalExec::dynamic_filters()`.
-    // Map intermediate slots through any `FilterExec` projections down to `orig_proj` slots.
-    let map_slot_below_steps = |mut slot: usize, up_to_step: usize| -> Option<usize> {
-        for step in filter_steps[..up_to_step].iter().rev() {
-            if let FilterChainStep::Filter(f) = step
-                && let Some(p) = f.projection()
-            {
-                slot = *p.get(slot)?;
-            }
-        }
-        Some(slot)
-    };
-
-    let mut needed_slots: Vec<usize> = Vec::new();
+    // Hydration restores the scan schema. All intermediate operators must
+    // preserve its slots so sort and predicate columns address the same input.
+    let mut needed_slots = Vec::new();
     for se in sort_exec.expr().iter() {
-        for col in collect_columns(&se.expr) {
-            let Some(scan_slot) = map_slot_below_steps(col.index(), filter_steps.len()) else {
-                return Ok(None);
-            };
-            needed_slots.push(scan_slot);
-        }
+        needed_slots.extend(collect_columns(&se.expr).iter().map(Column::index));
     }
-    for (s_idx, step) in filter_steps.iter().enumerate() {
-        if let FilterChainStep::Filter(f) = step {
-            for col in collect_columns(f.predicate()) {
-                let Some(scan_slot) = map_slot_below_steps(col.index(), s_idx) else {
-                    return Ok(None);
-                };
-                needed_slots.push(scan_slot);
+    for step in &input.steps {
+        if step.is::<ProjectionExec>() {
+            return Ok(None);
+        }
+        if let Some(filter) = step.downcast_ref::<FilterExec>() {
+            if filter.projection().is_some() {
+                return Ok(None);
             }
+            needed_slots.extend(
+                collect_columns(filter.predicate())
+                    .iter()
+                    .map(Column::index),
+            );
         }
     }
     let dyn_tbl_ids = extract_dynamic_field_ids(
@@ -747,6 +674,13 @@ fn try_rewrite_topk_probe(
     );
 
     let mut kept_table_cols: Vec<usize> = Vec::new();
+    // Keep nested outputs in the scan. The random probe only gathers
+    // top-level scalar columns, and can still defer the other payloads.
+    for (slot, field) in scandal.schema().fields().iter().enumerate() {
+        if field.data_type().is_nested() {
+            needed_slots.push(slot);
+        }
+    }
     for slot in needed_slots {
         let Some(&tbl_col) = orig_proj.get(slot) else {
             return Ok(None);
@@ -811,20 +745,21 @@ fn try_rewrite_topk_probe(
     let narrow_schema = narrow_scandal.schema();
     let mut narrow_plan: Arc<dyn ExecutionPlan> = Arc::new(narrow_scandal);
 
-    for step in &filter_steps {
-        narrow_plan = match step {
-            FilterChainStep::Filter(f) => {
-                let Some(remapped_pred) =
-                    remap_expr_slots(f.predicate(), &old_slot_to_narrow, narrow_schema.as_ref())
-                else {
-                    return Ok(None);
-                };
-                Arc::new(FilterExec::try_new(remapped_pred, narrow_plan)?)
-            }
-            FilterChainStep::PassthroughUnary(unary) => Arc::clone(unary).replace_children(
+    for step in &input.steps {
+        narrow_plan = if let Some(filter) = step.downcast_ref::<FilterExec>() {
+            let Some(predicate) = remap_expr_slots(
+                filter.predicate(),
+                &old_slot_to_narrow,
+                narrow_schema.as_ref(),
+            ) else {
+                return Ok(None);
+            };
+            Arc::new(FilterExec::try_new(predicate, narrow_plan)?)
+        } else {
+            Arc::clone(step).replace_children(
                 vec![narrow_plan],
                 ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-            )?,
+            )?
         };
     }
 
@@ -857,7 +792,7 @@ fn try_rewrite_topk_probe(
     let row_idx_col_idx = kept_table_cols.len();
     let clean_probe_source = Arc::new(scandal.clone_clean_for_probe());
 
-    let mut result: Arc<dyn ExecutionPlan> = Arc::new(ScandalProbeHydrateExec::new(
+    let result = Arc::new(ScandalProbeHydrateExec::new(
         narrow_topk,
         clean_probe_source,
         orig_proj,
@@ -868,54 +803,7 @@ fn try_rewrite_topk_probe(
         sort_exec.expr().clone(),
     ));
 
-    if let Some(outer_proj) = outer_proj_opt {
-        result = Arc::new(ProjectionExec::try_new(outer_proj.expr().to_vec(), result)?);
-    }
-    Ok(Some(result))
-}
-
-fn extract_filter_chain_to_scandal(
-    plan: &Arc<dyn ExecutionPlan>,
-) -> Option<(Arc<ScandalExec>, Vec<FilterChainStep>)> {
-    let mut cur = Arc::clone(plan);
-    let mut steps_top_down = Vec::new();
-    loop {
-        cur = peel_transparent(&cur);
-        if let Some(scandal) = downcast_arc::<ScandalExec>(&cur) {
-            steps_top_down.reverse();
-            return Some((scandal, steps_top_down));
-        }
-        if let Some(filter) = downcast_arc::<FilterExec>(&cur) {
-            if filter.projection().is_some() {
-                // Only simple projections without index reordering are skipped; projected filters
-                // change output arity before hydration, so bail out cleanly when FilterExec projects.
-                return None;
-            }
-            let input = Arc::clone(filter.input());
-            steps_top_down.push(FilterChainStep::Filter(filter));
-            cur = input;
-            continue;
-        }
-        if cur.name() == "CoalesceBatchesExec" && cur.children().len() == 1 {
-            let next = Arc::clone(cur.children()[0]);
-            steps_top_down.push(FilterChainStep::PassthroughUnary(cur));
-            cur = next;
-            continue;
-        }
-        if downcast_plan::<CoalescePartitionsExec>(&cur).is_some() && cur.children().len() == 1 {
-            let next = Arc::clone(cur.children()[0]);
-            cur = next;
-            continue;
-        }
-        if let Some(rep) = downcast_plan::<RepartitionExec>(&cur) {
-            if matches!(rep.partitioning(), Partitioning::Hash(_, _)) {
-                return None;
-            }
-            cur = Arc::clone(rep.input());
-            continue;
-        }
-        return None;
-    }
+    Ok(Some(input.project(result)?))
 }
 
 fn remap_expr_slots(
@@ -923,26 +811,7 @@ fn remap_expr_slots(
     slot_map: &FxHashMap<usize, usize>,
     target_schema: &Schema,
 ) -> Option<Arc<dyn PhysicalExpr>> {
-    let mut ok = true;
-    let transformed = Arc::clone(expr)
-        .transform_down(|node| {
-            if let Some(col) = (node.as_ref() as &dyn Any).downcast_ref::<Column>() {
-                let Some(&new_idx) = slot_map.get(&col.index()) else {
-                    ok = false;
-                    return Ok(Transformed::no(node));
-                };
-                let Some(field) = target_schema.fields().get(new_idx) else {
-                    ok = false;
-                    return Ok(Transformed::no(node));
-                };
-                return Ok(Transformed::yes(
-                    Arc::new(Column::new(field.name(), new_idx)) as Arc<dyn PhysicalExpr>,
-                ));
-            }
-            Ok(Transformed::no(node))
-        })
-        .ok()?;
-    ok.then_some(transformed.data)
+    rebind_columns(expr, target_schema, |slot| slot_map.get(&slot).copied()).ok()
 }
 
 const fn supports_zone_order_type(dt: &DataType) -> bool {

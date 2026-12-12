@@ -18,6 +18,22 @@
 //!   [`AggregatePushdownRule`] ([`ScandalAggExec`] & [`ScandalGroupByExec`]),
 //!   [`NestedFieldProjectionRule`], [`TopKZoneOrderRule`], and (`#[cfg(feature = "probe")]`)
 //!   `SortedProbeJoinRule` (`ScandalSortedProbeExec`).
+//!
+//! Install rules with [`register_scandal_rules`] or [`register_scandal_new_rules`]
+//! to protect fused limits before DataFusion's filter pushdown passes. Adding
+//! individual rules after those passes cannot undo a predicate that already
+//! crossed a limit. DataFusion owns join filter publication and its key budget.
+//! DataFusion 56 defaults to 150 distinct keys and 128 KiB. Adjust
+//! `datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values` and
+//! `datafusion.optimizer.hash_join_inlist_pushdown_max_size` to make larger
+//! build sets available to Bloom indexes. An opaque hash lookup can filter
+//! rows but cannot supply keys for index probes.
+//!
+//! Register Scandal after configuring custom optimizer passes so the
+//! installers can protect every native pushdown phase.
+//!
+//! Reuse the table across concurrent queries with separate physical plans.
+//! Reset a physical plan only after its previous execution has ended.
 
 pub mod agg_exec;
 pub mod agg_pushdown;

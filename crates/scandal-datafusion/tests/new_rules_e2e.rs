@@ -20,8 +20,7 @@
 //!      every zone's `[min, max]` spans the entire domain (`[0000..., ffff...]`, so min-max zone maps
 //!      alone prune **0** zones!) prune dead Parquet RowGroups (`Sbbf`) and Vortex zones
 //!      (`VortexZoneBloomIndex`) mid-flight via `EvidenceSource::eval_index` + ScanDAL's two-factor
-//!      Bloom ROI gate across both small (`<= 12` keys, DataFusion `InListExpr`) and larger (`64`
-//!      keys, build-side discrete key tap) join sets, with 100% exact join result parity!
+//!      Bloom cost gate. Check native discrete sets and the opaque lookup fallback.
 #![allow(clippy::tests_outside_test_module)]
 
 use std::any::Any;
@@ -52,10 +51,9 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use scandal::scan::OrderMode;
 use scandal_datafusion::{
-    ReverseScanRule, RuntimeBloomFilterPushdown, ScandalExec, ScandalFormat,
-    ScandalProbeHydrateExec, ScandalTableConfig, ScandalTableProvider,
-    TopKLateMaterializeProbeRule, VortexZoneBloomIndex, ZonemapSortEliminationRule,
-    register_scandal_new_rules, register_scandal_rules,
+    ReverseScanRule, ScandalExec, ScandalFormat, ScandalProbeHydrateExec, ScandalTableConfig,
+    ScandalTableProvider, TopKLateMaterializeProbeRule, VortexZoneBloomIndex,
+    ZonemapSortEliminationRule, register_scandal_new_rules, register_scandal_rules,
 };
 use tempfile::TempDir;
 use vortex_array::IntoArray;
@@ -75,6 +73,13 @@ use vortex_io::runtime::single::block_on as vx_block_on;
 use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
+
+#[path = "new_rules_e2e/membership.rs"]
+mod membership;
+#[path = "new_rules_e2e/runtime_fetch.rs"]
+mod runtime_fetch;
+#[path = "new_rules_e2e/runtime_reset.rs"]
+mod runtime_reset;
 
 fn make_vortex_writer_session() -> VortexSession {
     let session = VortexSession::empty()
@@ -194,6 +199,10 @@ async fn register_native_parquet(
 
 fn make_scandal_ctx(partitions: usize) -> SessionContext {
     let cfg = SessionConfig::new().with_target_partitions(partitions);
+    configured_ctx(cfg)
+}
+
+fn configured_ctx(cfg: SessionConfig) -> SessionContext {
     let builder = SessionStateBuilder::new()
         .with_config(cfg)
         .with_default_features();
@@ -1173,13 +1182,14 @@ async fn runtime_bloom_filter_pushdown_prunes_non_monotonic_uuid_joins_parquet_a
         .map_err(|e| vortex_err!("{e}"))?,
     );
 
-    // Test both:
-    // - Small build set (8 matching keys in zone 5 + 4 unmatched = 12 keys -> DataFusion emits `InListExpr`)
-    // - Larger build set (32 matching keys in zone 5 + 32 unmatched = 64 keys -> DataFusion switches
-    //   `DynamicFilterPhysicalExpr` to `HashTableLookupExpr`, handled by `ScandalBloomBuildTapExec`!)
-    for (case_label, n_match, n_miss) in [
-        ("small_12_keys", 8_usize, 4_usize),
-        ("medium_64_keys", 32, 32),
+    // Same input, with and without an enumerable set. A larger native
+    // budget can expose more keys without a second build-side collector.
+    for (case_label, n_match, n_miss, cap) in [
+        ("small_12_keys", 8_usize, 4_usize, None),
+        ("medium_64_keys", 32, 32, None),
+        ("opaque_64_keys", 32, 32, Some(0)),
+        ("default_256_keys", 128, 128, None),
+        ("large_256_keys", 128, 128, Some(4096)),
     ] {
         let (dim_schema, dim_batch) = build_uuid_dim_batch(5, zone_rows, n_match, n_miss)?;
 
@@ -1262,7 +1272,13 @@ async fn runtime_bloom_filter_pushdown_prunes_non_monotonic_uuid_joins_parquet_a
             .map_err(|e| vortex_err!("{e}"))?;
 
             for (fmt_label, prov) in [("Parquet", pq_prov), ("Vortex", vx_prov)] {
-                let ctx = make_scandal_ctx(2);
+                let mut cfg = SessionConfig::new().with_target_partitions(2);
+                if let Some(cap) = cap {
+                    cfg.options_mut()
+                        .optimizer
+                        .hash_join_inlist_pushdown_max_distinct_values = cap;
+                }
+                let ctx = configured_ctx(cfg);
                 ctx.register_table("facts", Arc::new(prov))
                     .map_err(|e| vortex_err!("{e}"))?;
                 ctx.register_table(
@@ -1315,16 +1331,35 @@ async fn runtime_bloom_filter_pushdown_prunes_non_monotonic_uuid_joins_parquet_a
                     .runtime_bloom()
                     .map(|rb| rb.telemetry())
                     .unwrap_or_default();
+                if cap == Some(0) || case_label == "default_256_keys" {
+                    vortex_ensure!(
+                        rb_telem.index_probes == 0,
+                        "opaque lookup unexpectedly supplied membership probes: {rb_telem:?}"
+                    );
+                    let emitted = scans[0].telemetry().scan.rows_emitted;
+                    vortex_ensure!(
+                        emitted < zone_rows as u64,
+                        "{fmt_label} ({case_label}) opaque filter passed through {emitted} rows"
+                    );
+                    continue;
+                }
                 let dyn_pruned = scans[0].telemetry().scan.zones_pruned_dynamic;
-                // Only 1 out of 8 zones (`zone 5`) contains matching keys; at least 6 of the 7
-                // dead zones must be pruned by SBBF!
+                let expected = membership::expected_rejections(
+                    (fmt_label == "Parquet").then_some(pq_path.as_path()),
+                    &fact_batch,
+                    &dim_batch,
+                    usize::from(join_sql.contains("uuid_hex")),
+                    zone_rows,
+                )?;
+                vortex_ensure!(expected > 0, "fixture lacks a rejectable zone");
                 vortex_ensure!(
-                    rb_telem.index_probes >= 7 && rb_telem.zones_pruned_by_index >= 6,
-                    "{fmt_label} ({case_label}): expected >= 6 dead zones pruned by SBBF on `{join_sql}`, got {rb_telem:?}"
+                    rb_telem.index_probes == num_zones as u64
+                        && rb_telem.zones_pruned_by_index == expected,
+                    "{fmt_label} ({case_label}) expected {expected} rejections on {join_sql}, got {rb_telem:?}"
                 );
                 vortex_ensure!(
-                    dyn_pruned >= 6,
-                    "{fmt_label} ({case_label}): expected ScanTelemetry::zones_pruned_dynamic >= 6, got {dyn_pruned}"
+                    dyn_pruned >= expected,
+                    "missing dynamic rejections {dyn_pruned} < {expected}"
                 );
             }
         }
@@ -1423,8 +1458,6 @@ async fn runtime_bloom_filter_pushdown_prunes_non_monotonic_uuid_joins_parquet_a
         tiny_rb.index_probes == 0,
         "Two-factor Bloom ROI gate MUST skip SBBF I/O on tiny 16-row leaves, got {tiny_rb:?}"
     );
-
-    let _ = RuntimeBloomFilterPushdown::new().with_max_discrete_keys(2_048);
 
     // Regression (P0 #3 & #4): RIGHT OUTER JOIN and IS NOT DISTINCT FROM (`NullEqualsNull`) must
     // preserve unmatched right rows and NULL-matching rows (never pruned by build-side Bloom).

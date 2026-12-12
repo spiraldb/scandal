@@ -370,6 +370,8 @@ impl ScandalTableConfig {
 
     /// Attaches a per-zone Split-Block Bloom Filter secondary index for Vortex tables
     /// (`RuntimeBloomFilterPushdown` / `EvidenceSource::eval_index`).
+    /// Supply batches from the same immutable table snapshot in physical row order,
+    /// including deleted rows. Schema checks cannot establish snapshot identity.
     #[must_use]
     pub fn with_vortex_bloom_index(
         mut self,

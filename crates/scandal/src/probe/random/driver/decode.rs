@@ -410,6 +410,9 @@ pub(super) fn project_dtype(dtype: &DType, proj_cols: &ColMask) -> DType {
             StructFields::new(FieldNames::default(), Vec::new()),
             Nullability::NonNullable,
         ),
-        _ => dtype.clone(),
+        _ => match proj_cols.field_masks() {
+            Some(masks) => FieldMaskOps::project_dtype(dtype, masks),
+            None => dtype.clone(),
+        },
     }
 }

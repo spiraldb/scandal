@@ -15,22 +15,19 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::{LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr};
+use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::repartition::RepartitionExec;
-use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use scandal::format::ZoneGrain;
 use scandal::kernel::SortDirection;
 use scandal::plan::FieldId;
 use scandal::scan::OrderMode;
 
+use super::sorted_input::SortedInput;
 use super::zone_order::TableZones;
 use crate::exec::ScandalExec;
 
@@ -130,96 +127,29 @@ impl PhysicalOptimizerRule for ReverseScanRule {
     }
 }
 
-#[derive(Clone)]
-enum ChainStep {
-    Projection(Arc<ProjectionExec>),
-    Filter(Arc<FilterExec>),
-    PassthroughUnary(Arc<dyn ExecutionPlan>),
-}
-
-fn downcast_plan<T: 'static>(plan: &Arc<dyn ExecutionPlan>) -> Option<&T> {
-    (plan.as_ref() as &dyn Any).downcast_ref::<T>()
-}
-
-fn downcast_arc<T: ExecutionPlan + 'static>(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<T>> {
-    if (plan.as_ref() as &dyn Any).is::<T>() {
-        let any_arc: Arc<dyn Any + Send + Sync> = Arc::clone(plan) as Arc<dyn Any + Send + Sync>;
-        Arc::downcast::<T>(any_arc).ok()
-    } else {
-        None
-    }
-}
-
-fn peel_transparent(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    let mut cur = Arc::clone(plan);
-    while matches!(cur.name(), "CooperativeExec" | "BufferExec") && cur.children().len() == 1 {
-        let next = Arc::clone(cur.children()[0]);
-        cur = next;
-    }
-    cur
-}
-
-fn combine_fetch(a: Option<usize>, b: Option<usize>) -> Option<usize> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
-    }
-}
-
 fn try_eliminate_sort(
     node: &Arc<dyn ExecutionPlan>,
     allow_forward: bool,
     allow_reverse: bool,
 ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
-    let (outer_proj_opt, sort_arc, eff_fetch) =
-        if let Some(spm) = downcast_plan::<SortPreservingMergeExec>(node) {
-            let mid = peel_transparent(spm.input());
-            if let Some(sort) = downcast_arc::<SortExec>(&mid) {
-                let f = combine_fetch(spm.fetch(), sort.fetch());
-                (None, sort, f)
-            } else if let Some(proj) = downcast_arc::<ProjectionExec>(&mid) {
-                let inner = peel_transparent(proj.input());
-                let Some(sort) = downcast_arc::<SortExec>(&inner) else {
-                    return Ok(None);
-                };
-                let f = combine_fetch(spm.fetch(), sort.fetch());
-                (Some(proj), sort, f)
-            } else {
-                return Ok(None);
-            }
-        } else if let Some(sort) = downcast_arc::<SortExec>(node) {
-            // Multiple partitions without an enclosing `SortPreservingMergeExec` cannot collapse to 1
-            // partition when `preserve_partitioning` is required.
-            if sort.preserve_partitioning()
-                && sort.input().properties().partitioning.partition_count() > 1
-            {
-                return Ok(None);
-            }
-            let f = sort.fetch();
-            (None, sort, f)
-        } else {
-            return Ok(None);
-        };
-    let sort_exec = sort_arc.as_ref();
-
-    let Some((scandal, steps, has_residual_filter)) = extract_chain_to_scandal(sort_exec.input())
-    else {
+    let Some(input) = SortedInput::recognize(node) else {
         return Ok(None);
     };
+    let sort_exec = input.sort;
+    let scandal = input.scan;
+    let eff_fetch = input.fetch;
 
     if scandal.order_mode() != OrderMode::Unordered
         || scandal.is_lazy_files()
         || scandal.has_deletes()
-        || scandal.limit().is_some()
     {
         return Ok(None);
     }
 
     // Remap every `PhysicalSortExpr` in `sort_exec.expr()` through intermediate `ProjectionExec`s
     // down to `ScandalExec`'s projected schema slots.
-    let Some(scan_ordering) = remap_sort_ordering_to_scandal(sort_exec.expr(), &steps, &scandal)
+    let Some(scan_ordering) =
+        remap_sort_ordering_to_scandal(sort_exec.expr(), &input.steps, scandal)
     else {
         return Ok(None);
     };
@@ -238,6 +168,9 @@ fn try_eliminate_sort(
         return Ok(None);
     }
     let lead_col = FieldId(lead_tbl_idx);
+    if !scandal.has_physical_column(lead_col) {
+        return Ok(None);
+    }
     let is_float = lead_field.data_type().is_floating();
     let is_multi_key = scan_ordering.len() > 1;
 
@@ -322,7 +255,7 @@ fn try_eliminate_sort(
 
     let can_push_limit_to_scan = eff_fetch.is_some()
         && !verify_intra_zone
-        && !has_residual_filter
+        && !input.steps.iter().any(|step| step.is::<FilterExec>())
         && !scandal.has_inexact_pushed_filter()
         && scandal.dynamic_filters().is_empty();
     let scan_limit = if can_push_limit_to_scan {
@@ -340,10 +273,14 @@ fn try_eliminate_sort(
         scan_limit,
     ));
 
-    let mut cur = rebuild_chain_above_scandal(ordered_scandal, &steps)?;
-    if let Some(outer_proj) = outer_proj_opt {
-        cur = Arc::new(ProjectionExec::try_new(outer_proj.expr().to_vec(), cur)?);
+    let mut cur = ordered_scandal;
+    for step in &input.steps {
+        cur = Arc::clone(step).replace_children(
+            vec![cur],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
     }
+    cur = input.project(cur)?;
     if let Some(k) = eff_fetch
         && !can_push_limit_to_scan
     {
@@ -352,57 +289,9 @@ fn try_eliminate_sort(
     Ok(Some(cur))
 }
 
-fn extract_chain_to_scandal(
-    plan: &Arc<dyn ExecutionPlan>,
-) -> Option<(Arc<ScandalExec>, Vec<ChainStep>, bool)> {
-    let mut cur = Arc::clone(plan);
-    let mut steps_top_down = Vec::new();
-    let mut has_residual_filter = false;
-
-    loop {
-        cur = peel_transparent(&cur);
-        if let Some(scandal) = downcast_arc::<ScandalExec>(&cur) {
-            steps_top_down.reverse();
-            return Some((scandal, steps_top_down, has_residual_filter));
-        }
-        if let Some(proj) = downcast_arc::<ProjectionExec>(&cur) {
-            let input = Arc::clone(proj.input());
-            steps_top_down.push(ChainStep::Projection(proj));
-            cur = input;
-            continue;
-        }
-        if let Some(filter) = downcast_arc::<FilterExec>(&cur) {
-            has_residual_filter = true;
-            let input = Arc::clone(filter.input());
-            steps_top_down.push(ChainStep::Filter(filter));
-            cur = input;
-            continue;
-        }
-        if cur.name() == "CoalesceBatchesExec" && cur.children().len() == 1 {
-            let next = Arc::clone(cur.children()[0]);
-            steps_top_down.push(ChainStep::PassthroughUnary(cur));
-            cur = next;
-            continue;
-        }
-        if downcast_plan::<CoalescePartitionsExec>(&cur).is_some() && cur.children().len() == 1 {
-            let next = Arc::clone(cur.children()[0]);
-            cur = next;
-            continue;
-        }
-        if let Some(rep) = downcast_plan::<RepartitionExec>(&cur) {
-            if matches!(rep.partitioning(), Partitioning::Hash(_, _)) {
-                return None;
-            }
-            cur = Arc::clone(rep.input());
-            continue;
-        }
-        return None;
-    }
-}
-
 fn remap_sort_ordering_to_scandal(
     ordering: &LexOrdering,
-    steps_bottom_up: &[ChainStep],
+    steps_bottom_up: &[&Arc<dyn ExecutionPlan>],
     scandal: &ScandalExec,
 ) -> Option<LexOrdering> {
     let mut exprs = Vec::with_capacity(ordering.len());
@@ -410,18 +299,14 @@ fn remap_sort_ordering_to_scandal(
         let top_col = (sort_expr.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
         let mut col_idx = top_col.index();
         for step in steps_bottom_up.iter().rev() {
-            match step {
-                ChainStep::Projection(proj) => {
-                    let pe = proj.expr().get(col_idx)?;
-                    let inner_col = (pe.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
-                    col_idx = inner_col.index();
-                }
-                ChainStep::Filter(filt) => {
-                    if let Some(p) = filt.projection() {
-                        col_idx = *p.get(col_idx)?;
-                    }
-                }
-                ChainStep::PassthroughUnary(_) => {}
+            if let Some(proj) = step.downcast_ref::<ProjectionExec>() {
+                let pe = proj.expr().get(col_idx)?;
+                let inner_col = (pe.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+                col_idx = inner_col.index();
+            } else if let Some(filter) = step.downcast_ref::<FilterExec>()
+                && let Some(projection) = filter.projection()
+            {
+                col_idx = *projection.get(col_idx)?;
             }
         }
         let scan_schema = scandal.schema();
@@ -432,28 +317,6 @@ fn remap_sort_ordering_to_scandal(
         });
     }
     LexOrdering::new(exprs)
-}
-
-fn rebuild_chain_above_scandal(
-    mut cur: Arc<dyn ExecutionPlan>,
-    steps_bottom_up: &[ChainStep],
-) -> DFResult<Arc<dyn ExecutionPlan>> {
-    for step in steps_bottom_up {
-        cur = match step {
-            ChainStep::Projection(proj) => {
-                Arc::new(ProjectionExec::try_new(proj.expr().to_vec(), cur)?)
-            }
-            ChainStep::Filter(filter) => Arc::clone(filter).replace_children(
-                vec![cur],
-                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-            )?,
-            ChainStep::PassthroughUnary(unary) => Arc::clone(unary).replace_children(
-                vec![cur],
-                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-            )?,
-        };
-    }
-    Ok(cur)
 }
 
 fn supports_ordered_zonemap_type(dt: &DataType) -> bool {
@@ -501,6 +364,9 @@ pub(crate) fn has_beneficial_topk_zone_separation(
     col: FieldId,
     options: SortOptions,
 ) -> bool {
+    if !scandal.has_physical_column(col) {
+        return false;
+    }
     let Some(field) = scandal.table_schema().fields().get(col.0) else {
         return false;
     };

@@ -142,7 +142,9 @@ impl ScandalOptimizerRules {
         self
     }
 
-    /// Returns all active [`PhysicalOptimizerRule`] instances in execution order.
+    /// Returns the enabled rewrites in execution order. The list omits fetch guards.
+    /// Use [`Self::install_into`] or [`Self::register`] to protect fused limits before
+    /// both native filter pushdown phases.
     #[must_use]
     pub fn rules(&self) -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
         let mut out: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> = Vec::with_capacity(5);
@@ -167,62 +169,19 @@ impl ScandalOptimizerRules {
 
     /// Installs the enabled rules onto `rules` at the exact pre/post `FilterPushdown` positions.
     pub fn install_into(&self, rules: &mut Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>) {
-        let mut pre_rules: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> =
-            Vec::with_capacity(3);
-        if self.enable_unnest_pushdown {
-            pre_rules.push(Arc::new(ScandalUnnestRule::new()));
-        }
-        #[cfg(feature = "probe")]
-        if self.enable_sorted_probe_join {
-            pre_rules.push(Arc::new(SortedProbeJoinRule::new()));
-        }
-        if self.enable_topk_zone_order {
-            pre_rules.push(Arc::new(TopKZoneOrderRule::new()));
-        }
-
-        let pre_pos = rules
-            .iter()
-            .position(|r| r.name() == "PushdownSort")
-            .or_else(|| {
-                rules.iter().rposition(|r| {
-                    let n = r.name();
-                    n.eq_ignore_ascii_case("filter_pushdown")
-                        || n.eq_ignore_ascii_case("FilterPushdown(Post)")
-                })
-            })
-            .unwrap_or(rules.len());
-        rules.splice(pre_pos..pre_pos, pre_rules);
-
-        let mut post_rules: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> =
-            Vec::with_capacity(2);
-        if self.enable_nested_field_projection {
-            post_rules.push(Arc::new(NestedFieldProjectionRule::new()));
-        }
-        if self.enable_aggregate_pushdown {
-            post_rules.push(Arc::new(AggregatePushdownRule::new()));
-        }
-
-        let post_pos = rules
-            .iter()
-            .rposition(|r| {
-                let n = r.name();
-                n.eq_ignore_ascii_case("filter_pushdown")
-                    || n.eq_ignore_ascii_case("FilterPushdown(Post)")
-            })
-            .map_or(rules.len(), |idx| idx + 1);
-        rules.splice(post_pos..post_pos, post_rules);
+        crate::rules::install(rules, self.rules());
     }
 
     /// Registers all enabled rules onto a DataFusion [`SessionStateBuilder`].
     #[must_use]
-    pub fn register(&self, mut builder: SessionStateBuilder) -> SessionStateBuilder {
-        let mut base = builder.physical_optimizers().take().unwrap_or_default();
-        self.install_into(&mut base.rules);
-        builder.with_physical_optimizer_rules(base.rules)
+    pub fn register(&self, builder: SessionStateBuilder) -> SessionStateBuilder {
+        crate::rules::register(builder, self.rules())
     }
 }
 
-/// Returns the hardened safe-by-default `scandal-datafusion` [`PhysicalOptimizerRule`] list.
+/// Returns the default Scandal rewrites without the phase-specific fetch guards.
+/// Use [`register_scandal_rules`] or [`ScandalOptimizerRules::install_into`] to place
+/// those guards before DataFusion pushes filters across fused limits.
 #[must_use]
 pub fn scandal_optimizer_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     ScandalOptimizerRules::default().rules()
@@ -273,6 +232,7 @@ impl PhysicalOptimizerRule for TopKZoneOrderRule {
                 let mid = peel_coop(spm.input());
                 if let Some(sort_exec) = downcast_plan::<SortExec>(&mid)
                     && let Some(sort_fetch) = sort_exec.fetch()
+                    && crate::rules::has_global_sort_prefix(sort_exec, Some(spm))
                 {
                     let eff_fetch = spm.fetch().map_or(sort_fetch, |f| f.min(sort_fetch));
                     if eff_fetch > 0 && eff_fetch <= 65_536 {
@@ -372,7 +332,8 @@ impl PhysicalOptimizerRule for SortedProbeJoinRule {
             let Some(hj) = downcast_plan::<HashJoinExec>(&node) else {
                 return Ok(Transformed::no(node));
             };
-            if hj.filter().is_some()
+            if hj.fetch().is_some()
+                || hj.filter().is_some()
                 || hj.on().len() != 1
                 || hj.null_equality() == NullEquality::NullEqualsNull
             {
@@ -449,6 +410,14 @@ impl PhysicalOptimizerRule for SortedProbeJoinRule {
                 }
                 None => scandal_exec.projection().to_vec(),
             };
+
+            if !scandal_exec.has_physical_column(FieldId(table_key_idx))
+                || final_table_proj
+                    .iter()
+                    .any(|&idx| !scandal_exec.has_physical_column(FieldId(idx)))
+            {
+                return Ok(Transformed::no(node));
+            }
 
             let remapped_sort = match pushed_sort_opt {
                 None => None,
@@ -559,6 +528,9 @@ fn peel_to_scandal_exec_with_sort(
     let mut pushed_sort: Option<(LexOrdering, Option<usize>)> = None;
     loop {
         cur = peel_coop(&cur);
+        if cur.fetch().is_some() {
+            return None;
+        }
         if (cur.as_ref() as &dyn Any).is::<ScandalExec>() {
             let cloned: Arc<dyn Any + Send + Sync> = cur as Arc<dyn Any + Send + Sync>;
             let scandal = (*Arc::downcast::<ScandalExec>(cloned).ok()?).clone_clean_for_probe();
@@ -567,7 +539,7 @@ fn peel_to_scandal_exec_with_sort(
         if let Some(sort_exec) = downcast_plan::<SortExec>(&cur) {
             // Never hoist `SortExec(fetch = Some(k))` above a Semi/Anti join:
             // `TopK(T) SEMI JOIN K != TopK(T SEMI JOIN K)`.
-            if pushed_sort.is_some() || sort_exec.fetch().is_some() {
+            if pushed_sort.is_some() {
                 return None;
             }
             pushed_sort = Some((sort_exec.expr().clone(), None));
@@ -622,6 +594,9 @@ fn try_attach_zone_sort(
     options: arrow_schema::SortOptions,
 ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
     let cur = peel_coop(&plan);
+    if cur.fetch().is_some() {
+        return Ok(None);
+    }
     if let Some(scandal) = downcast_plan::<ScandalExec>(&cur) {
         if scandal.zone_sort_order().is_some() || scandal.has_deletes() || scandal.limit().is_some()
         {

@@ -1,5 +1,6 @@
 //! Reconcile physical columns with the requested DataFusion output.
 
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 use arrow_array::{
@@ -28,38 +29,41 @@ pub(crate) fn reconcile_batch(
         .map_err(DataFusionError::from);
     }
 
-    if is_identity_perm {
-        if batch.num_columns() != target_fields.len() {
-            return Err(DataFusionError::Internal(format!(
-                "ScandalExec column count mismatch: batch has {} columns, projected schema has {}",
-                batch.num_columns(),
-                target_fields.len()
-            )));
-        }
-        let mut needs_rebuild = false;
-        for (i, field) in target_fields.iter().enumerate() {
-            if batch.column(i).data_type() != field.data_type() {
-                needs_rebuild = true;
-                break;
-            }
-        }
-        if !needs_rebuild && batch.schema().as_ref() == projected_schema.as_ref() {
-            return Ok(batch);
-        }
+    let source = batch.schema();
+    if is_identity_perm && source == *projected_schema {
+        return Ok(batch);
     }
 
+    // Bind by name only if the physical order differs. The usual
+    // projection (including duplicates) keeps its precomputed permutation.
+    let mut by_name = None;
     let mut cols: Vec<ArrowArrayRef> = Vec::with_capacity(target_fields.len());
-    for (i, field) in target_fields.iter().enumerate() {
-        let &src_idx = col_perm.get(i).ok_or_else(|| {
-            DataFusionError::Internal(format!("Missing column permutation entry for slot {i}"))
-        })?;
-        if src_idx >= batch.num_columns() {
-            return Err(DataFusionError::Internal(format!(
-                "Column permutation index {src_idx} out of bounds for batch with {} columns",
-                batch.num_columns()
-            )));
-        }
-        let col = batch.column(src_idx);
+    for (field, &slot) in target_fields.iter().zip(col_perm) {
+        let index = if source
+            .fields()
+            .get(slot)
+            .is_some_and(|f| f.name() == field.name())
+        {
+            slot
+        } else {
+            let names = by_name.get_or_insert_with(|| {
+                source
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| (f.name(), i))
+                    .collect::<FxHashMap<_, _>>()
+            });
+            if names.len() != source.fields().len() {
+                return Err(DataFusionError::Execution(
+                    "Ambiguous physical field names".into(),
+                ));
+            }
+            *names.get(field.name()).ok_or_else(|| {
+                DataFusionError::Execution(format!("Missing projected field {}", field.name()))
+            })?
+        };
+        let col = batch.column(index);
         cols.push(reconcile_column_array(col, field.as_ref())?);
     }
     RecordBatch::try_new(Arc::clone(projected_schema), cols).map_err(DataFusionError::from)

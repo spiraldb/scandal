@@ -7,9 +7,8 @@ use scandal::format::{PlanPart, ScanRequest};
 use scandal::plan::{IoCx, Plan};
 
 use crate::provider::{TableIo, drive_with_pump, vortex_to_df_err};
-use crate::rules::runtime_bloom::wrap_vortex_plan_with_bloom_index;
+use crate::rules::runtime_bloom::BoundSidecar;
 use crate::rules::topk_probe::wrap_plan_with_row_address;
-use crate::rules::{RuntimeBloomAttachment, VortexZoneBloomIndex};
 
 /// Plans one scan's table from one [`ScanRequest`]: the table's nodes decide its plan,
 /// crediting what they pruned to the request's [`PrunedZones`]; this adds only what the engine
@@ -18,8 +17,7 @@ pub(super) struct FilePlanner {
     request: Arc<ScanRequest>,
     /// How many of the table's files expand at once.
     concurrency: usize,
-    runtime_bloom: Option<Arc<RuntimeBloomAttachment>>,
-    bloom_index: Option<Arc<VortexZoneBloomIndex>>,
+    sidecar: Option<Arc<BoundSidecar>>,
 }
 
 impl FilePlanner {
@@ -27,20 +25,12 @@ impl FilePlanner {
         Self {
             request,
             concurrency,
-            runtime_bloom: None,
-            bloom_index: None,
+            sidecar: None,
         }
     }
 
-    /// Wraps each file's plan with the table's zone bloom `index` for the file, counting its
-    /// probes on `runtime_bloom`.
-    pub(super) fn with_blooms(
-        mut self,
-        runtime_bloom: Option<Arc<RuntimeBloomAttachment>>,
-        index: Option<Arc<VortexZoneBloomIndex>>,
-    ) -> Self {
-        self.runtime_bloom = runtime_bloom;
-        self.bloom_index = index;
+    pub(super) fn with_sidecar(mut self, sidecar: Option<Arc<BoundSidecar>>) -> Self {
+        self.sidecar = sidecar;
         self
     }
 
@@ -49,9 +39,7 @@ impl FilePlanner {
         let scope = io.scope();
         let mut session = scope.session();
         let mut cx = IoCx::new(&scope, &mut session);
-        if !self.request.needs.row_address
-            && self.bloom_index.is_none()
-            && !table.has_exact_row_count()
+        if !self.request.needs.row_address && self.sidecar.is_none() && !table.has_exact_row_count()
         {
             // An estimated file may only know its surviving rows after pruning.
             // Keep the files separate for per-type aggregate and query binding.
@@ -72,12 +60,10 @@ impl FilePlanner {
     }
 
     fn finish(&self, part: PlanPart) -> DFResult<Arc<Plan>> {
-        let plan = wrap_vortex_plan_with_bloom_index(
-            part.plan,
-            &part.rows,
-            self.bloom_index.as_ref(),
-            self.runtime_bloom.as_deref(),
-        );
+        let plan = match &self.sidecar {
+            Some(sidecar) => sidecar.attach(part.plan, &part.rows),
+            None => part.plan,
+        };
         if !self.request.needs.row_address {
             return Ok(plan);
         }

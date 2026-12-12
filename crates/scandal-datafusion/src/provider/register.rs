@@ -9,8 +9,8 @@ use futures::future::try_join_all;
 use rustc_hash::FxHashMap;
 use scandal::format::{Directory, FileFormat};
 use scandal::io::ObjectSpec;
-use scandal::plan::IoCx;
 use scandal::plan::LazyNode;
+use scandal::plan::{FieldId, IoCx};
 
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_arrow::ArrowSessionExt;
@@ -95,6 +95,28 @@ impl ScandalTableProvider {
         };
         let schema = exposed_schema(&config, &dtype)?;
 
+        // The directory can advertise the table type even when its files
+        // disagree. Remember unsafe ordinals before releasing their metadata.
+        let mut rebound = Vec::new();
+        if let Some(table) = dtype.as_struct_fields_opt() {
+            let mut changed = vec![false; table.nfields()];
+            for file in opened.iter().filter(|file| file.dtype() != &dtype) {
+                let Some(fields) = file.dtype().as_struct_fields_opt() else {
+                    changed.fill(true);
+                    break;
+                };
+                for (i, (name, ty)) in table.names().iter().zip(table.fields()).enumerate() {
+                    changed[i] |= fields.field_name(i) != Some(name)
+                        || fields.field_by_index(i).is_none_or(|actual| actual != ty);
+                }
+            }
+            rebound.extend(
+                changed
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, diff)| diff.then_some(FieldId(i))),
+            );
+        }
         let mut total_rows = 0_u64;
         let mut rows_exact = true;
         let mut may_have_deletes = config.has_deletes;
@@ -119,11 +141,17 @@ impl ScandalTableProvider {
             };
         }
         let file_int_bounds = if config.cache_metadata && kept.len() == count {
-            extract_file_int_bounds(schema.as_ref(), &kept)
+            let mut bounds = extract_file_int_bounds(schema.as_ref(), &kept);
+            if !rebound.is_empty() {
+                Arc::make_mut(&mut bounds)
+                    .retain(|column, _| rebound.binary_search(column).is_err());
+            }
+            bounds
         } else {
             Arc::new(FxHashMap::default())
         };
         let table = ScandalTable::new(directory.into_plan().map_err(vortex_to_df_err)?)
+            .with_rebound_columns(rebound)
             .with_formats(formats)
             .with_deletes(may_have_deletes);
         let total_bytes = storage.total_bytes();
