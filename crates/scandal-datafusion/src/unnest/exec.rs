@@ -45,7 +45,8 @@ use vortex_expr::{Expression, and_collect};
 
 use super::rule::PostUnnestTransform;
 use crate::exec::{
-    GlobalScanCounters, ScandalExec, ScandalExecTelemetry, SharedScanState, reconcile_column_array,
+    CreditPruned, GlobalScanCounters, ScandalExec, ScandalExecTelemetry, SharedScanState,
+    reconcile_column_array,
 };
 use crate::expr::{
     PushedPredicate, extract_dynamic_field_ids, extract_open_time_dynamic_pruning, is_infallible,

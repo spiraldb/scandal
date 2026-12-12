@@ -217,7 +217,7 @@ fn try_eliminate_sort(
         return Ok(None);
     }
 
-    let Some(cached_files) = scandal.all_file_metadata() else {
+    let Ok(cached_files) = scandal.table().file_nodes() else {
         return Ok(None);
     };
     if cached_files.is_empty() || cached_files.len() != scandal.storage().num_files() {
@@ -508,7 +508,7 @@ pub(crate) fn has_beneficial_topk_zone_separation(
     col: FieldId,
     options: SortOptions,
 ) -> bool {
-    let Some(cached_files) = scandal.all_file_metadata() else {
+    let Ok(cached_files) = scandal.table().file_nodes() else {
         return true;
     };
     if cached_files.is_empty() || cached_files.len() != scandal.storage().num_files() {

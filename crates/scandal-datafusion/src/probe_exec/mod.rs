@@ -35,7 +35,7 @@ use futures::future::try_join_all;
 use parking_lot::Mutex;
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::kernel::{ProbeKey, SortDirection, SortOrder, ZoneKeySpan};
-use scandal::plan::{ColMask, FieldId, IoCx};
+use scandal::plan::{ColMask, FieldId};
 use scandal::probe::sorted::{MatchMode, SortedProbe, SortedProbeProgress, SortedProbeStats};
 use scandal_tokio::SharedIoPump;
 use tokio::sync::OnceCell;
@@ -46,9 +46,7 @@ use vortex_session::VortexSession;
 mod cached;
 
 use crate::exec::{ScandalExec, reconcile_batch};
-use crate::provider::{
-    drive_with_pump, register_storage_objects, registered_spec, vortex_to_df_err,
-};
+use crate::provider::{register_storage_objects, vortex_to_df_err};
 
 /// Telemetry snapshot recorded by [`ScandalSortedProbeExec`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -378,22 +376,17 @@ impl ScandalSortedProbeExec {
 
         let mut all_probes: Vec<SortedProbe<K>> = Vec::with_capacity(target_parts);
 
-        for (&(obj_id, _, _), source_file) in obj_specs.iter().zip(self.probe_source.files().iter())
-        {
-            let file = match source_file.metadata() {
-                Some(file) => Arc::clone(file),
-                None => {
-                    // The footer alone: planning reads the key's finest zones, which the probe
-                    // asks for in its request.
-                    let scope = scheduler.scope();
-                    let mut io_session = scheduler.session(&scope);
-                    let mut io = IoCx::new(&scheduler, &mut io_session, Some(&scope));
-                    let spec = registered_spec(&scheduler, obj_id)?;
-                    drive_with_pump(source_file.format().open(&spec, &mut io), &pump)
-                        .await
-                        .map_err(vortex_to_df_err)?
-                }
-            };
+        // An unopened file opens as the probe plans it, reading the footer alone: planning reads
+        // the key's finest zones, which the probe asks for in its request.
+        let files = self.probe_source.table().file_nodes()?;
+        if files.len() != obj_specs.len() {
+            return Err(DataFusionError::Internal(format!(
+                "a table of {} files over {} objects",
+                files.len(),
+                obj_specs.len()
+            )));
+        }
+        for file in files {
             let probes = self
                 .plan_cached_probes::<K>(
                     file.as_ref(),

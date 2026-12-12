@@ -28,7 +28,7 @@ use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use scandal::compile::Blueprint;
-use scandal::format::{OrderedScanHint, ScanHints, ScanRequest, ZoneOrderHint};
+use scandal::format::{OrderedScanHint, PrunedZones, ScanHints, ScanRequest, ZoneOrderHint};
 use scandal::io::{IoIntent, IoLimits, IoScheduler, ObjectSpec};
 use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan, ScanQuery};
 use scandal::scan::{OrderMode, Scan};
@@ -45,7 +45,7 @@ use crate::expr::{
     extract_open_time_dynamic_pruning_opts, remap_physical_expr_to_table, translate_physical_expr,
 };
 use crate::provider::{
-    ScandalFile, ScandalStorage, ScandalTableConfig, build_schema_statistics, format_names,
+    ScandalStorage, ScandalTable, ScandalTableConfig, build_schema_statistics,
     register_storage_objects, register_storage_objects_with_runtime, vortex_to_df_err,
 };
 
@@ -59,8 +59,8 @@ mod stream;
 
 pub(crate) use announce::infer_plan_dtype;
 use announce::*;
+pub(crate) use open_file::CreditPruned;
 use open_file::FilePlanner;
-pub(crate) use open_file::PlanningPruned;
 pub use shared::ScandalExecTelemetry;
 pub(crate) use shared::{ExecStreamTicket, GlobalScanCounters, SharedScanState, StreamSlotTracker};
 pub(crate) use stream::reconcile_batch;
@@ -86,7 +86,7 @@ impl OrderedScanSpec {
 
 #[derive(Debug)]
 pub struct ScandalExec {
-    files: Arc<[ScandalFile]>,
+    table: ScandalTable,
     storage: ScandalStorage,
     table_schema: SchemaRef,
     projected_schema: SchemaRef,
@@ -124,11 +124,11 @@ pub struct ScandalExec {
 }
 
 impl ScandalExec {
-    /// Constructs a [`ScandalExec`] over `files`, one per object of `storage`, with initial
-    /// projection, filters, and limit.
+    /// Constructs a [`ScandalExec`] over `table`, whose files are the objects of `storage` in
+    /// order, with initial projection, filters, and limit.
     #[expect(clippy::too_many_arguments)]
     pub fn try_new(
-        files: Arc<[ScandalFile]>,
+        table: ScandalTable,
         storage: ScandalStorage,
         table_schema: SchemaRef,
         projection: Vec<usize>,
@@ -192,7 +192,7 @@ impl ScandalExec {
             .map(Arc::clone);
 
         Ok(Self {
-            files,
+            table,
             storage,
             table_schema,
             projected_schema,
@@ -343,24 +343,16 @@ impl ScandalExec {
         ScandalExecTelemetry { scan, pump }
     }
 
-    /// The scanned files, one per object of [`Self::storage`].
+    /// The scanned table, whose files are the objects of [`Self::storage`] in order.
     #[must_use]
-    pub const fn files(&self) -> &Arc<[ScandalFile]> {
-        &self.files
+    pub const fn table(&self) -> &ScandalTable {
+        &self.table
     }
 
     /// The scanned files' format names, distinct, in file order (`"parquet+vortex"`).
     #[must_use]
-    pub fn format_names(&self) -> String {
-        format_names(&self.files)
-    }
-
-    /// Every file's metadata, when registration kept all of it.
-    pub(crate) fn all_file_metadata(&self) -> Option<Vec<Arc<dyn scandal::plan::LazyNode>>> {
-        self.files
-            .iter()
-            .map(|file| file.metadata().map(Arc::clone))
-            .collect()
+    pub fn format_names(&self) -> &str {
+        self.table.format_names()
     }
 
     /// Backing storage specification.
@@ -610,7 +602,7 @@ impl ScandalExec {
     /// zone statistics) may describe rows a scan never returns.
     #[must_use]
     pub fn has_deletes(&self) -> bool {
-        self.config.has_deletes || self.files.iter().any(ScandalFile::may_have_deletes)
+        self.config.has_deletes || self.table.may_have_deletes()
     }
 
     /// Static predicates pushed down into this scan.
@@ -660,7 +652,7 @@ impl ScandalExec {
         let metrics = ExecutionPlanMetricsSet::new();
         let global_counters = Arc::new(GlobalScanCounters::new(&metrics));
         Self {
-            files: Arc::clone(&self.files),
+            table: self.table.clone(),
             storage: self.storage.clone(),
             table_schema: Arc::clone(&self.table_schema),
             projected_schema: Arc::clone(&self.projected_schema),
@@ -749,7 +741,7 @@ impl ScandalExec {
         Arc<IoScheduler>,
         Arc<SharedIoPump>,
         bool,
-        Arc<PlanningPruned>,
+        Arc<PrunedZones>,
     )>
     where
         F: Fn(&DType, &[PushedPredicate]) -> DFResult<Arc<Blueprint>> + Send + Sync,
@@ -781,7 +773,7 @@ impl ScandalExec {
         Arc<IoScheduler>,
         Arc<SharedIoPump>,
         bool,
-        Arc<PlanningPruned>,
+        Arc<PrunedZones>,
     )> {
         let mut zone_cols = extra_zone_cols.to_vec();
         if let Some((sort_col, _)) = self.zone_sort_order
@@ -956,7 +948,7 @@ impl ScandalExec {
             &schema_fallback_dtype,
         ));
         let has_open_dyn_preds = !open_dyn.predicates.is_empty();
-        let pruned = Arc::new(PlanningPruned::default());
+        let pruned = Arc::new(PrunedZones::default());
 
         let mut open_cols = blueprint.masks.total_cols.clone();
         if !zone_cols.is_empty() {
@@ -1034,11 +1026,16 @@ impl ScandalExec {
                 scheduler,
                 pump,
                 is_cloud_coalesced,
-                Arc::new(PlanningPruned::dynamic(pruned_est)),
+                {
+                    let pruned = PrunedZones::default();
+                    pruned.record(0, pruned_est);
+                    Arc::new(pruned)
+                },
             ));
         }
 
         let mut file_request = ScanRequest::new(Arc::clone(&blueprint))
+            .with_pruned(Arc::clone(&pruned))
             .with_pruning(
                 Arc::from(static_bp.conjuncts.as_slice()),
                 Arc::from(open_pruning_bp.conjuncts.as_slice()),
@@ -1071,7 +1068,7 @@ impl ScandalExec {
             file_request = file_request.with_index_probes(index_probes);
         }
         let planner = Arc::new(
-            FilePlanner::new(Arc::new(file_request), Arc::clone(&pruned))
+            FilePlanner::new(Arc::new(file_request))
                 .with_blooms(runtime_bloom_opt, vx_bloom_idx_opt),
         );
 
@@ -1092,19 +1089,25 @@ impl ScandalExec {
                     obj_specs,
                 )
             };
-            let open_futs = obj_specs.iter().zip(self.files.iter()).enumerate().map(
-                |(file_idx, (&(obj_id, ..), file))| {
-                    let sched = Arc::clone(&scheduler);
-                    let pmp = Arc::clone(&pump);
-                    let planner = Arc::clone(&planner);
-                    async move {
-                        let io_scope = sched.scope();
-                        let mut io_session = sched.session(&io_scope);
-                        let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
-                        planner.plan(file_idx, obj_id, file, &mut io_cx, &pmp).await
-                    }
-                },
-            );
+            let files = self.table.files();
+            if files.len() != obj_specs.len() {
+                return Err(DataFusionError::Internal(format!(
+                    "a table of {} files over {} objects",
+                    files.len(),
+                    obj_specs.len()
+                )));
+            }
+            let open_futs = files.iter().enumerate().map(|(file_idx, file)| {
+                let sched = Arc::clone(&scheduler);
+                let pmp = Arc::clone(&pump);
+                let planner = Arc::clone(&planner);
+                async move {
+                    let io_scope = sched.scope();
+                    let mut io_session = sched.session(&io_scope);
+                    let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
+                    planner.plan(file_idx, file, &mut io_cx, &pmp).await
+                }
+            });
             let plans = try_join_all(open_futs).await?;
             (pump, plans)
         };
@@ -1231,11 +1234,12 @@ impl ScandalExec {
                         let sched = Arc::clone(scheduler);
                         let pmp = Arc::clone(&pump);
                         let planner = Arc::clone(planner);
-                        let file = self.files[idx].clone();
+                        let file = Arc::clone(&self.table.files()[idx]);
                         futs.push(async move {
                             // A format reads an unknown length off its first (suffix) read.
                             let (resolved_len, obj_ident) = (entry.size, entry.object_identity());
-                            let obj_id = if let Some(rt) = rt_inner {
+                            // Registered before the file opens, so its open finds this spec.
+                            let _registered = if let Some(rt) = rt_inner {
                                 if obj_ident.version.is_some() {
                                     rt.register_object_store_with_spec(
                                         ObjectSpec::new(
@@ -1271,7 +1275,7 @@ impl ScandalExec {
                             let scope = sched.scope();
                             let mut session = sched.session(&scope);
                             let mut io = IoCx::new(&sched, &mut session, Some(&scope));
-                            let plan = planner.plan(idx, obj_id, &file, &mut io, &pmp).await?;
+                            let plan = planner.plan(idx, &file, &mut io, &pmp).await?;
                             Ok::<(usize, Arc<Plan>), DataFusionError>((idx, plan))
                         });
                     }
@@ -1304,16 +1308,15 @@ impl ScandalExec {
                     while next_idx < total && futs.len() < max_conc {
                         let idx = next_idx;
                         next_idx += 1;
-                        let obj_id = obj_specs[idx].0;
                         let sched = Arc::clone(scheduler);
                         let pmp = Arc::clone(&pump);
                         let planner = Arc::clone(planner);
-                        let file = self.files[idx].clone();
+                        let file = Arc::clone(&self.table.files()[idx]);
                         futs.push(async move {
                             let scope = sched.scope();
                             let mut session = sched.session(&scope);
                             let mut io = IoCx::new(&sched, &mut session, Some(&scope));
-                            let plan = planner.plan(idx, obj_id, &file, &mut io, &pmp).await?;
+                            let plan = planner.plan(idx, &file, &mut io, &pmp).await?;
                             Ok::<(usize, Arc<Plan>), DataFusionError>((idx, plan))
                         });
                     }

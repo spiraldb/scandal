@@ -40,11 +40,13 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use scandal::plan::Plan;
 #[cfg(feature = "probe")]
 use scandal::plan::SortOrder;
 use scandal_datafusion::{
     ScandalFormat, ScandalObjectEntry, ScandalOptimizerRules, ScandalPartition, ScandalStorage,
-    ScandalTableConfig, ScandalTableProvider, SessionStateBuilderExt, scandal_optimizer_rules,
+    ScandalTable, ScandalTableConfig, ScandalTableProvider, SessionStateBuilderExt,
+    scandal_optimizer_rules,
 };
 use tempfile::TempDir;
 use vortex_array::IntoArray;
@@ -970,8 +972,13 @@ async fn default_rules_empty_tables_and_all_null_columns_parity_vortex_parquet()
     // 0-file empty table AND 0-row physical file tables (Vortex + Parquet)
     scandal_ctx.register_table(
         "zero_files_vx",
-        Arc::new(ScandalTableProvider::new_with_metadata(
-            Arc::from([]),
+        Arc::new(ScandalTableProvider::from_table(
+            ScandalTable::new(Arc::new(Plan::Empty {
+                dtype: vx_sess
+                    .arrow()
+                    .from_arrow_schema(&schema)
+                    .map_err(|e| datafusion::error::DataFusionError::External(e.into()))?,
+            })),
             ScandalStorage::LocalFiles {
                 files: Arc::from([]),
             },

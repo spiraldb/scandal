@@ -51,6 +51,7 @@ use object_store::{
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use scandal::plan::AggRequest;
 #[cfg(feature = "probe")]
 use scandal::plan::SortOrder;
 #[cfg(feature = "probe")]
@@ -3445,7 +3446,11 @@ async fn sf10_high_span_hash_join_row_predicate_and_q6_zone_cache_sql_parity() -
     assert_sql_parity(&oracle_ctx, &vx_ctx, q6_sql, true).await?;
 
     vortex_ensure!(
-        vx_prov.files().iter().all(|file| file.metadata().is_some()),
+        vx_prov
+            .table()
+            .files()
+            .iter()
+            .all(|file| file.summarize(&AggRequest::row_count()).is_some()),
         "Expected registration to keep every Vortex file's metadata"
     );
 
@@ -4225,9 +4230,15 @@ async fn heterogeneous_five_format_table_sql_single_scandal_exec() -> VortexResu
     // physical count. The Iceberg file's deletion vector is read only by scans, so its live
     // count is unknown, the file may have deletes, and the table's row count is an estimate.
     let live: Vec<(Option<u64>, bool)> = mixed_prov
+        .table()
         .files()
         .iter()
-        .map(|file| (file.live_row_count(), file.may_have_deletes()))
+        .map(|file| {
+            let live = file
+                .summarize(&AggRequest::row_count())
+                .and_then(|rows| rows.as_primitive_opt()?.as_::<u64>());
+            (live, live != Some(file.row_count()))
+        })
         .collect();
     vortex_ensure!(
         live == [

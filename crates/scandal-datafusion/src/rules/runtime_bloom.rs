@@ -245,20 +245,10 @@ fn downcast_plan<T: 'static>(plan: &Arc<dyn ExecutionPlan>) -> Option<&T> {
     (plan.as_ref() as &dyn Any).downcast_ref::<T>()
 }
 
-/// Whether any file of the scan could answer a membership probe: a format-owned index in its
-/// cached metadata, or the host-built Vortex sidecar.
-fn supports_bloom_format(scandal: &ScandalExec) -> bool {
-    scandal.files().iter().any(|file| file.metadata().is_some())
-        || scandal.config().vortex_bloom_index.is_some()
-}
-
-/// Whether some file keeps a membership index on `col`.
+/// Whether some file keeps a membership index on `col`: one its format owns, as the table plan
+/// says, or the host-built Vortex sidecar.
 fn has_bloom_index_for_col(scandal: &ScandalExec, col: FieldId) -> bool {
-    let format_owned = scandal
-        .files()
-        .iter()
-        .filter_map(|file| file.metadata())
-        .any(|meta| meta.has_membership_index(col));
+    let format_owned = scandal.table().plan().has_membership_index(col);
     let sidecar = scandal
         .config()
         .vortex_bloom_index
@@ -292,9 +282,6 @@ fn is_bloom_eligible_arrow_type(dt: &DataType) -> bool {
 }
 
 fn try_attach_standalone_bloom(scandal: &ScandalExec) -> Option<Arc<dyn ExecutionPlan>> {
-    if !supports_bloom_format(scandal) {
-        return None;
-    }
     let mut cols = extract_dynamic_field_ids(
         scandal.dynamic_filters(),
         scandal.projection(),
@@ -458,9 +445,6 @@ fn resolve_probe_scandal_column(
     output_col_idx: usize,
 ) -> Option<ProbeColumnTarget> {
     if let Some(scandal) = downcast_plan::<ScandalExec>(plan) {
-        if !supports_bloom_format(scandal) {
-            return None;
-        }
         let &tbl_idx = scandal.projection().get(output_col_idx)?;
         let table_col = FieldId(tbl_idx);
         if !has_bloom_index_for_col(scandal, table_col) {
@@ -503,9 +487,6 @@ fn attach_collector_to_probe_plan(
     collector: Arc<RuntimeDiscreteKeyCollector>,
 ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
     if let Some(scandal) = downcast_plan::<ScandalExec>(plan) {
-        if !supports_bloom_format(scandal) {
-            return Ok(None);
-        }
         let Some(&tbl_idx) = scandal.projection().get(output_col_idx) else {
             return Ok(None);
         };

@@ -9,7 +9,7 @@ use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _, stream};
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail};
 
-use super::{FileFormat, ScanRequest};
+use super::{FileFormat, FilePlan, ScanRequest};
 use crate::io::{IoScheduler, ObjectSpec};
 use crate::plan::{IoCx, LazyNode, Plan};
 
@@ -132,7 +132,17 @@ impl UnopenedFile {
         if request.folds_from(file.as_ref()) {
             return Ok(Arc::new(Plan::Lazy(file)));
         }
-        file.expand(request, io).await
+        let plan = file.expand(request, io).await?;
+        // The caller asked for finest zones, which the file it cannot see answers: unless its
+        // plan already does, the plan answers them from the file.
+        if request.hints.finest_zones.is_empty() || matches!(plan.as_ref(), Plan::Lazy(_)) {
+            return Ok(plan);
+        }
+        Ok(FilePlan {
+            zones: Some(file),
+            ..FilePlan::new(plan)
+        }
+        .into_plan(request))
     }
 }
 

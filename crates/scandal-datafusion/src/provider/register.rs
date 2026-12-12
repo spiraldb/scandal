@@ -7,7 +7,7 @@ use arrow_schema::SchemaRef;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use futures::future::try_join_all;
 use rustc_hash::FxHashMap;
-use scandal::format::{FileFormat, FileOpenOptions};
+use scandal::format::{Directory, FileFormat, FileOpenOptions};
 use scandal::io::{IoScheduler, ObjectId};
 use scandal::plan::IoCx;
 use scandal::plan::LazyNode;
@@ -15,9 +15,9 @@ use scandal_tokio::SharedIoPump;
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_arrow::ArrowSessionExt;
 
-use super::file::LiveRows;
+use super::table::{LiveRows, join_format_names};
 use super::{
-    ScandalFile, ScandalStorage, ScandalTableConfig, ScandalTableProvider, drive_with_pump,
+    ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider, drive_with_pump,
     extract_file_int_bounds, normalize_exposed_schema, register_storage_objects,
     register_storage_objects_with_runtime, registered_spec, vortex_to_df_err,
 };
@@ -161,9 +161,12 @@ impl ScandalTableProvider {
 
         let mut total_rows = 0_u64;
         let mut rows_exact = true;
+        let mut may_have_deletes = config.has_deletes;
         let mut kept = Vec::with_capacity(files.len());
-        let mut scandal_files = Vec::with_capacity(files.len());
-        for (file, opened) in files.into_iter().zip(opened) {
+        let formats = join_format_names(files.iter().map(|file| file.format.name()));
+        let count = files.len();
+        let mut directory = Directory::new(dtype.clone());
+        for ((file, opened), &object) in files.into_iter().zip(opened).zip(&io.objects) {
             let described = file.describe.as_ref().map(|describe| describe(&dtype));
             let Some(metadata) = opened.or(described.clone()) else {
                 return Err(DataFusionError::Internal(
@@ -173,21 +176,24 @@ impl ScandalTableProvider {
             let live = metadata.live_row_count();
             rows_exact &= live.is_some();
             total_rows = total_rows.saturating_add(live.unwrap_or_else(|| metadata.row_count()));
-            let may_have_deletes =
-                file.has_deletes || config.has_deletes || live != Some(metadata.row_count());
-            let mut scandal_file = ScandalFile::new(file.format).with_deletes(may_have_deletes);
-            // Described files are only ever planned from their description.
-            if config.cache_metadata || described.is_some() {
+            may_have_deletes |= file.has_deletes || live != Some(metadata.row_count());
+            // Described files are only ever planned from their description; the others are
+            // kept open only when the config caches metadata, and otherwise open per scan.
+            directory = if config.cache_metadata || described.is_some() {
                 kept.push(Arc::clone(&metadata));
-                scandal_file = scandal_file.with_metadata(metadata);
-            }
-            scandal_files.push(scandal_file);
+                directory.opened(metadata)
+            } else {
+                directory.unopened(registered_spec(&io.scheduler, object)?, file.format)
+            };
         }
-        let file_int_bounds = if config.cache_metadata && kept.len() == scandal_files.len() {
+        let file_int_bounds = if config.cache_metadata && kept.len() == count {
             extract_file_int_bounds(schema.as_ref(), &kept)
         } else {
             Arc::new(FxHashMap::default())
         };
+        let table = ScandalTable::new(directory.into_plan())
+            .with_formats(formats)
+            .with_deletes(may_have_deletes);
         let total_bytes = match &storage {
             ScandalStorage::LocalFiles { files } => files.iter().map(|f| f.len).sum(),
             ScandalStorage::ObjectStore { objects, .. } => {
@@ -196,7 +202,7 @@ impl ScandalTableProvider {
         };
 
         Ok(Self {
-            files: scandal_files.into(),
+            table,
             storage,
             schema,
             total_rows,
