@@ -29,6 +29,44 @@ use super::{CacheKey, CacheNamespace};
 
 const FP_DOMAIN_VERSION: &[u8] = b"scandal.kv.fp.v1";
 
+/// Epoch of expression-evaluation semantics folded into every *derived* key
+/// ([`CanonicalFingerprint::conjunct_key`], [`CanonicalFingerprint::scan_result_key`]).
+///
+/// Raw-byte keys (`metadata_key`, `block_key`) omit it: their values do not depend on evaluation.
+/// Bump it on any change that can alter an evaluated value: a scalar-function or aggregate
+/// kernel fix, a change to encoding compute, or an upgrade of the pinned Vortex revision
+/// ([`EVAL_SEMANTICS_VORTEX_REV`]). A bump orphans old derived entries instead of serving them.
+pub const EVAL_SEMANTICS_EPOCH: u32 = 1;
+
+/// The Vortex revision [`EVAL_SEMANTICS_EPOCH`] was last reviewed against. A test compares it
+/// with the workspace manifest, so upgrading Vortex fails until someone reviews new scalar
+/// functions for determinism, updates this revision and decides whether to bump the epoch.
+pub const EVAL_SEMANTICS_VORTEX_REV: &str = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f";
+
+/// Scalar functions inside the `vortex.` namespace whose value depends on something other than
+/// their inputs: row position, plan structure, runtime-updated filters, or a host-side residual.
+const NON_DETERMINISTIC_VORTEX_FN_PREFIXES: &[&str] = &[
+    "vortex.row_idx",
+    "vortex.row_count",
+    "vortex.plan.",
+    "vortex.dynamic",
+    "vortex.datafusion.",
+    "vortex.test.",
+];
+
+/// Returns `true` iff a scalar function's value is a pure function of its inputs and options,
+/// so results that contain it may be shared across queries, users and processes.
+///
+/// Fails closed: only Vortex built-ins qualify, minus [`NON_DETERMINISTIC_VORTEX_FN_PREFIXES`].
+/// Host and plugin functions (DataFusion, DuckDB, SPQL hosts) are refused even when their
+/// options serialize, because nothing declares them free of clocks, randomness or I/O.
+pub(crate) fn is_deterministic_scalar_fn(id: &str) -> bool {
+    id.starts_with("vortex.")
+        && !NON_DETERMINISTIC_VORTEX_FN_PREFIXES
+            .iter()
+            .any(|prefix| id.starts_with(prefix))
+}
+
 /// Physical storage identity of a cacheable [`crate::plan::Plan`] slice.
 ///
 /// Always strips transient scheduler latency hints (`without_latency_hint()`) so identical files
@@ -148,6 +186,7 @@ impl CanonicalFingerprint {
         let mut h = Hasher::new();
         h.update(FP_DOMAIN_VERSION);
         h.update(b":conjunct_bitmap:");
+        h.update(&EVAL_SEMANTICS_EPOCH.to_le_bytes());
         h.update(&plan_id.fingerprint_bytes());
         if !hash_dtype(&mut h, root_dtype) {
             return None;
@@ -188,6 +227,7 @@ impl CanonicalFingerprint {
         let mut h = Hasher::new();
         h.update(FP_DOMAIN_VERSION);
         h.update(b":scan_output:");
+        h.update(&EVAL_SEMANTICS_EPOCH.to_le_bytes());
         h.update(&plan_id.fingerprint_bytes());
         if !hash_dtype(&mut h, root_dtype) {
             return None;
@@ -387,7 +427,7 @@ fn hash_scalar_fn(h: &mut Hasher, scalar_fn: &ScalarFnRef) -> bool {
     }
     let fn_id = scalar_fn.id();
     let id_str = fn_id.as_ref();
-    if id_str == "vortex.row_idx" {
+    if !is_deterministic_scalar_fn(id_str) {
         return false;
     }
     hash_str(h, id_str);
