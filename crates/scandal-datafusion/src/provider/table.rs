@@ -18,6 +18,8 @@ pub struct ScandalTable {
     plan: Arc<Plan>,
     formats: Arc<str>,
     may_have_deletes: bool,
+    /// Only the provider's unopened directory can guarantee a type check at every open.
+    pub(super) exact_lazy_schema: bool,
 }
 
 impl ScandalTable {
@@ -30,6 +32,7 @@ impl ScandalTable {
             plan,
             formats: Arc::from("scandal"),
             may_have_deletes,
+            exact_lazy_schema: false,
         }
     }
 
@@ -51,6 +54,10 @@ impl ScandalTable {
     pub const fn with_deletes(mut self, may_have_deletes: bool) -> Self {
         self.may_have_deletes = may_have_deletes;
         self
+    }
+
+    pub(crate) const fn has_exact_lazy_schema(&self) -> bool {
+        self.exact_lazy_schema
     }
 
     /// The table's plan.

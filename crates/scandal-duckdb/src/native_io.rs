@@ -376,6 +376,10 @@ pub(crate) enum IoWait {
 }
 
 impl DuckDbIo {
+    pub(crate) fn has_remote_objects(&self) -> bool {
+        self.0.has_remote_objects.load(Ordering::Relaxed)
+    }
+
     /// Performs `scheduler`'s reads through `reader`.
     pub(crate) fn new(scheduler: Arc<IoScheduler>, reader: Arc<dyn ObjectReader>) -> Self {
         Self(Arc::new(Inner {

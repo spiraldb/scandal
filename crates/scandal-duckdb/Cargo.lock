@@ -3922,6 +3922,7 @@ dependencies = [
  "parking_lot",
  "roaring",
  "rustc-hash",
+ "scandal2",
  "smallvec",
  "tokio",
  "vortex-array",
@@ -4090,6 +4091,13 @@ dependencies = [
  "vortex-scan",
  "vortex-session",
  "vortex-utils",
+]
+
+[[package]]
+name = "scandal2"
+version = "0.1.0"
+dependencies = [
+ "hashbrown 0.17.2",
 ]
 
 [[package]]

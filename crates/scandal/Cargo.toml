@@ -15,6 +15,7 @@ tokio = ["dep:tokio"]
 vortex-io = ["dep:vortex-io"]
 
 [dependencies]
+scandal2 = { path = "../scandal2" }
 alp = { workspace = true }
 arc-swap = { workspace = true }
 blake3 = { workspace = true }

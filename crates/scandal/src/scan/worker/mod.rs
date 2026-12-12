@@ -2680,7 +2680,8 @@ impl Worker {
                 // chunk run, the current run has `<= 1` unclaimed chunk left, and no `ScoutLazy`
                 // is already in flight, open the next lazy child from the immediate non-empty
                 // parent (guarding against `RowOrdered` `LIMIT` cutoffs!).
-                if active_lazy_scouts < self.max_concurrent_lazy_scouts
+                if !self.output.has_row_limit()
+                    && active_lazy_scouts < self.max_concurrent_lazy_scouts
                     && in_flight_bytes < fair_share
                     && self.local_runs.len() >= 2
                     && self
@@ -2715,6 +2716,29 @@ impl Worker {
                         }
                     }
                 }
+
+                // LIMIT suppresses speculative payloads, but a stalled footer
+                // must not prevent another admitted file from producing the
+                // first result. With only lazy scouts pending, allow a bounded
+                // discovery wave and one demand slot for a ready descendant.
+                let discovering = self.max_concurrent_lazy_scouts > 1
+                    && active_lazy_scouts > 0
+                    && self.slots.len() == active_lazy_scouts
+                    && self.deque.is_empty()
+                    && self.output.order_buffer().is_none()
+                    && self.priority_order.is_none()
+                    && !self.has_any_dynamic_conjunct();
+                let target_wave_bytes = if discovering {
+                    let discovery =
+                        scandal2::Window::new(self.max_concurrent_lazy_scouts, fair_share);
+                    target_wave_bytes.max(discovery.discovery_bytes(
+                        active_lazy_scouts,
+                        pending_bytes,
+                        MIN_RUNAHEAD_FLOOR_BYTES,
+                    ))
+                } else {
+                    target_wave_bytes
+                };
 
                 // Stop once this wave reaches our AIMD target byte window (flagging
                 // `runahead_capped` if memory headroom would allow a larger wave on stall).

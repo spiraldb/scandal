@@ -56,6 +56,8 @@ pub mod arrow_stream;
 mod open_file;
 mod shared;
 mod stream;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use announce::infer_plan_dtype;
 use announce::*;
@@ -87,6 +89,13 @@ impl OrderedScanSpec {
 type CompileBlueprint<'a> =
     dyn Fn(&DType, &[PushedPredicate]) -> DFResult<Arc<Blueprint>> + Send + Sync + 'a;
 
+/// Only a regular stream can consume a directory whose parts have no row offsets yet.
+enum PlanConsumer<'a> {
+    Stream,
+    Parts,
+    Custom(&'a CompileBlueprint<'a>),
+}
+
 /// The table planned for one scan: the plans of its parts in its row domain, the plan the scan
 /// runs over them, and the request both were planned for.
 pub(crate) struct OpenedPlan {
@@ -103,6 +112,8 @@ pub(crate) struct OpenedPlan {
     pub(crate) pump: Arc<SharedIoPump>,
     /// Whether reads coalesce over cloud-sized gaps.
     pub(crate) is_cloud_coalesced: bool,
+    /// Present when stream workers open the directory themselves.
+    lazy_scouts_per_worker: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -713,7 +724,7 @@ impl ScandalExec {
             &[],
             one_zone_per_morsel,
             &OpenTimeDynamicPruning::default(),
-            None,
+            PlanConsumer::Parts,
         )
         .await
     }
@@ -737,7 +748,7 @@ impl ScandalExec {
             extra_dict_cols,
             one_zone_per_morsel,
             open_dyn,
-            Some(&compile_bp),
+            PlanConsumer::Custom(&compile_bp),
         )
         .await
     }
@@ -748,8 +759,12 @@ impl ScandalExec {
         extra_dict_cols: &[FieldId],
         one_zone_per_morsel: bool,
         open_dyn: &OpenTimeDynamicPruning,
-        custom_compile_bp: Option<&CompileBlueprint<'_>>,
+        consumer: PlanConsumer<'_>,
     ) -> DFResult<OpenedPlan> {
+        let custom_compile_bp = match consumer {
+            PlanConsumer::Custom(compile) => Some(compile),
+            PlanConsumer::Parts | PlanConsumer::Stream => None,
+        };
         let mut zone_cols = extra_zone_cols.to_vec();
         if let Some((sort_col, _)) = self.zone_sort_order
             && !zone_cols.contains(&sort_col)
@@ -996,6 +1011,7 @@ impl ScandalExec {
             pruned.record(0, pruned_est);
             return Ok(OpenedPlan {
                 root: empty_plan,
+                lazy_scouts_per_worker: None,
                 parts: Vec::new(),
                 request: Arc::new(ScanRequest::new(blueprint).with_pruned(pruned)),
                 open_cols,
@@ -1041,22 +1057,8 @@ impl ScandalExec {
             file_request = file_request.with_index_probes(index_probes);
         }
         let file_request = Arc::new(file_request);
-        let planner = Arc::new(
-            FilePlanner::new(
-                Arc::clone(&file_request),
-                // Files opened at registration all expand at once; unopened ones a bounded
-                // number at a time, since each reads its footer first.
-                if self.lazy_files {
-                    self.config.lazy_footer_concurrency.max(1)
-                } else {
-                    usize::MAX
-                },
-            )
-            .with_blooms(runtime_bloom_opt, vx_bloom_idx_opt),
-        );
-
         // Every object is registered before any file opens, so a file opened by the scan finds
-        // its object's spec; the table plan is planned whole, in parts in its row domain.
+        // its object's spec even when it opens after execution begins.
         let (pump, _) = if let Some(ref rt) = rt_opt {
             let specs = register_storage_objects_with_runtime(&self.storage, rt, coalesce)
                 .map_err(vortex_to_df_err)?;
@@ -1070,6 +1072,47 @@ impl ScandalExec {
                 obj_specs,
             )
         };
+        // ScanOptions limits scouts per worker. Fall back to bounded expansion when
+        // even one scout per partition would exceed the table's footer budget.
+        let footer_budget = self.config.lazy_footer_concurrency.max(1);
+        if matches!(consumer, PlanConsumer::Stream)
+            && self.lazy_files
+            && self.dynamic_filters.is_empty()
+            && self.table.has_exact_lazy_schema()
+            && !self.table.may_have_deletes()
+            && self.order_mode == OrderMode::Unordered
+            && self.zone_sort_order.is_none()
+            && !one_zone
+            && !with_row_addr
+            && self.table.plan().dtype() == &schema_fallback_dtype
+            && (1..=footer_budget).contains(&self.output_partitions)
+        {
+            // Unopened files may estimate zero rows. Only expansion knows what survives.
+            return Ok(OpenedPlan {
+                root: Arc::clone(self.table.plan()),
+                parts: Vec::new(),
+                request: file_request,
+                open_cols,
+                scheduler,
+                pump,
+                is_cloud_coalesced,
+                lazy_scouts_per_worker: Some(footer_budget / self.output_partitions),
+            });
+        }
+        let planner = Arc::new(
+            FilePlanner::new(
+                Arc::clone(&file_request),
+                // Files opened at registration all expand at once; unopened ones a bounded
+                // number at a time, since each reads its footer first.
+                if self.lazy_files {
+                    footer_budget
+                } else {
+                    usize::MAX
+                },
+            )
+            .with_blooms(runtime_bloom_opt, vx_bloom_idx_opt),
+        );
+
         let all_file_plans = {
             let io_scope = scheduler.scope();
             let mut io_session = scheduler.session(&io_scope);
@@ -1156,6 +1199,7 @@ impl ScandalExec {
         };
         Ok(OpenedPlan {
             root: root_plan,
+            lazy_scouts_per_worker: None,
             parts,
             request,
             open_cols,
@@ -1200,12 +1244,20 @@ impl ScandalExec {
             scheduler,
             pump,
             is_cloud_coalesced,
+            lazy_scouts_per_worker,
             ..
         } = self
-            .open_plan_with_zone_cols_and_dyn_pruning(&dyn_field_ids, &[], false, &open_dyn, None)
+            .open_plan_with_zone_cols_and_dyn_pruning(
+                &dyn_field_ids,
+                &[],
+                false,
+                &open_dyn,
+                PlanConsumer::Stream,
+            )
             .await?;
 
-        let should_announce = is_cloud_coalesced
+        let should_announce = lazy_scouts_per_worker.is_none()
+            && is_cloud_coalesced
             && self.limit.is_none()
             && self.zone_sort_order.is_none()
             && self.runtime_bloom.is_none()
@@ -1248,6 +1300,9 @@ impl ScandalExec {
 
         let expected_workers = self.output_partitions.max(1);
         let mut scan_options = ScanOptions::new();
+        if let Some(scouts) = lazy_scouts_per_worker {
+            scan_options = scan_options.with_max_concurrent_lazy_scouts(scouts);
+        }
         if let Some(kv) = self.kv_cache.as_ref() {
             scan_options = scan_options.with_kv_cache(Arc::clone(kv));
         }

@@ -3,6 +3,8 @@
 //! One owner advances the state machine. I/O and vector kernels execute outside
 //! the owner and may complete on any thread in any order. The host owns buffers,
 //! indexed by ordinal, and releases them when the region retires.
+mod admission;
+pub use admission::Window;
 use hashbrown::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -107,8 +109,7 @@ struct Active {
 /// A grant covers both submitted and ready work, including compute.
 pub struct Scheduler {
     layout: Arc<dyn Layout>,
-    slots: usize,
-    bytes: usize,
+    window: Window,
     next: u64,
     pending: Option<Region>,
     active: HashMap<u64, Active>,
@@ -127,8 +128,7 @@ impl Scheduler {
         }
         Ok(Self {
             layout,
-            slots,
-            bytes,
+            window: Window::new(slots, bytes),
             next: 0,
             pending: None,
             active: HashMap::new(),
@@ -229,19 +229,22 @@ impl Scheduler {
             let can_defer = self
                 .deferred
                 .front()
-                .is_none_or(|id| self.next - id < self.slots as u64);
+                .is_none_or(|id| self.next - id < self.window.slots as u64);
             if can_defer
                 && read_slots > 0
                 && self.next < self.layout.len()
-                && self.active.len() < self.slots
+                && self.window.has_slot(self.active.len())
             {
                 let ordinal = self.next;
                 let region = *self
                     .pending
                     .get_or_insert_with(|| self.layout.region(ordinal));
-                if region.bytes > self.bytes {
+                if region.bytes > self.window.bytes {
                     self.fail(Error::Oversized(ordinal));
-                } else if region.bytes <= self.bytes - self.metrics.retained {
+                } else if self
+                    .window
+                    .admits(self.active.len(), self.metrics.retained, region.bytes)
+                {
                     self.pending = None;
                     self.next += 1;
                     let (stage, kind) = if region.metadata {

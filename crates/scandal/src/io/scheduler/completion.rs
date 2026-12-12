@@ -377,8 +377,11 @@ impl IoScheduler {
     ) -> usize {
         let (mut freed, mut freed_slabs) = current_demand.evict_held_host_bytes(target_bytes);
         if freed < target_bytes {
-            let shards = self.shards.load();
-            'outer: for shard in shards.iter().flatten() {
+            'outer: for slot in self.shards.iter() {
+                let guard = slot.load();
+                let Some(shard) = guard.as_ref() else {
+                    continue;
+                };
                 for (s_idx, sub) in shard.sub_shards.iter().enumerate() {
                     if shard.id == current_id && s_idx == current_sub_idx {
                         continue;

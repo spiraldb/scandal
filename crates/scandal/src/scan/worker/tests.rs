@@ -559,70 +559,83 @@ fn ephemeral_lazy_dicts_with_colliding_share_id_never_aba_and_bound_cache_size()
     Ok(())
 }
 
-#[test]
-fn idle_worker_blocks_on_frontier_waiter_until_lazy_scout_expands_or_cancels() -> VortexResult<()> {
-    #[derive(Debug)]
-    struct IoBlockingLazy {
-        object: ObjectId,
-        dtype: DType,
+#[derive(Debug)]
+struct IoBlockingLazy {
+    split: bool,
+    object: ObjectId,
+    dtype: DType,
+}
+
+impl LazyNode for IoBlockingLazy {
+    fn row_count(&self) -> u64 {
+        0
     }
 
-    impl LazyNode for IoBlockingLazy {
-        fn row_count(&self) -> u64 {
-            0
-        }
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
 
-        fn dtype(&self) -> &DType {
-            &self.dtype
-        }
-
-        fn expand<'a>(
-            &'a self,
-            _request: &'a crate::format::ScanRequest,
-            io: &'a mut IoCx<'_>,
-        ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-            let target = ReadTarget::new(self.object, ByteRead::range(0, 16));
-            let dtype = self.dtype.clone();
-            let mut b = ReadBatchBuilder::with_capacity(1);
-            let _slot = b.add_fetch(target);
-            let batch = io.session_mut().submit_batch(b, Priority::Demand);
-            io.flush();
-            Box::pin(async move {
-                let _bufs = std::future::poll_fn(|cx| match batch.poll() {
-                    ReadBatchStep::Ready(res) => Poll::Ready(res),
-                    ReadBatchStep::Blocked(waiter) => {
-                        if waiter.register(cx.waker().clone()) {
-                            match batch.poll() {
-                                ReadBatchStep::Ready(res) => Poll::Ready(res),
-                                ReadBatchStep::Blocked(_) => {
-                                    cx.waker().wake_by_ref();
-                                    Poll::Pending
-                                }
+    fn expand<'a>(
+        &'a self,
+        _request: &'a crate::format::ScanRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        let target = ReadTarget::new(self.object, ByteRead::range(0, 16));
+        let dtype = self.dtype.clone();
+        let mut b = ReadBatchBuilder::with_capacity(1);
+        let _slot = b.add_fetch(target);
+        let batch = io.session_mut().submit_batch(b, Priority::Demand);
+        io.flush();
+        Box::pin(async move {
+            let _bufs = std::future::poll_fn(|cx| match batch.poll() {
+                ReadBatchStep::Ready(res) => Poll::Ready(res),
+                ReadBatchStep::Blocked(waiter) => {
+                    if waiter.register(cx.waker().clone()) {
+                        match batch.poll() {
+                            ReadBatchStep::Ready(res) => Poll::Ready(res),
+                            ReadBatchStep::Blocked(_) => {
+                                cx.waker().wake_by_ref();
+                                Poll::Pending
                             }
-                        } else {
-                            Poll::Pending
                         }
+                    } else {
+                        Poll::Pending
                     }
-                })
-                .await
-                .map_err(|e| vortex_error::vortex_err!("{e}"))?;
+                }
+            })
+            .await
+            .map_err(|e| vortex_error::vortex_err!("{e}"))?;
+            let group = |values: Vec<i64>| {
+                let row_count = values.len() as u64;
                 let leaf = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
-                    arr: PrimitiveArray::from_iter([10_i64, 20]).into_array(),
+                    arr: PrimitiveArray::from_iter(values).into_array(),
                     object: None,
                     byte_len: 0,
                     decodes: Arc::new(AtomicUsize::new(0)),
                 })));
-                Ok(Arc::new(Plan::Struct {
-                    row_count: 2,
+                Arc::new(Plan::Struct {
+                    row_count,
                     fields: Arc::new(VecFieldTable {
-                        dtype,
+                        dtype: dtype.clone(),
                         cols: vec![leaf],
                     }),
+                })
+            };
+            if self.split {
+                Ok(Arc::new(Plan::Concat {
+                    row_count: 2,
+                    dtype: dtype.clone(),
+                    children: vec![group(vec![10]), group(vec![20])],
                 }))
-            })
-        }
+            } else {
+                Ok(group(vec![10, 20]))
+            }
+        })
     }
+}
 
+#[test]
+fn idle_worker_blocks_on_frontier_waiter_until_lazy_scout_expands_or_cancels() -> VortexResult<()> {
     let st_dt = DType::Struct(
         StructFields::new(
             FieldNames::from(["x"]),
@@ -638,6 +651,7 @@ fn idle_worker_blocks_on_frontier_waiter_until_lazy_scout_expands_or_cancels() -
         Some(16),
     ));
     let root = Arc::new(Plan::Lazy(Arc::new(IoBlockingLazy {
+        split: false,
         object,
         dtype: st_dt.clone(),
     })));
@@ -5939,5 +5953,80 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
             .any(|d| d.read == ByteRead::range(1000, 64)),
         "expected b0 follow-up read to be flushed promptly despite ready UnlockIo, got {dispatched:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn limit_can_use_second_file_while_first_footer_stalls() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let objects: Vec<_> = (0..8)
+        .map(|i| scheduler.register(ObjectSpec::nvme(format!("mem://stall/{i}"), Some(16))))
+        .collect();
+    let children = objects
+        .iter()
+        .map(|object| {
+            Arc::new(Plan::Lazy(Arc::new(IoBlockingLazy {
+                split: true,
+                object: *object,
+                dtype: dtype.clone(),
+            })))
+        })
+        .collect();
+    let root = Arc::new(Plan::Concat {
+        row_count: 0,
+        dtype: dtype.clone(),
+        children,
+    });
+    let request = ScanRequest::new(Arc::new(Blueprint::project_all(
+        &dtype,
+        Some(gt_eq(col("x"), lit(20_i64)).bind(&dtype)?),
+    )));
+    let scan =
+        Scan::open_with_scheduler(root, request, Arc::clone(&scheduler), OrderMode::Unordered)
+            .with_row_limit(1)
+            .with_options(crate::scan::ScanOptions::new().with_max_concurrent_lazy_scouts(2));
+    let mut worker = scan.worker();
+    assert!(matches!(worker.step()?, Progress::Blocked(_)));
+    let mut reads = Vec::new();
+    scheduler.take_reads(8, &mut reads);
+    assert_eq!(reads.len(), 2);
+    let ready = reads.iter().find(|r| r.object == objects[1]).unwrap();
+    scheduler.complete(
+        ready.id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::zeroed(16)),
+            None,
+        )),
+    );
+    let mut turns = 0;
+    let batch = loop {
+        turns += 1;
+        match worker.step()? {
+            Progress::Batch(batch) => break batch,
+            Progress::Yield if turns < 16 => continue,
+            other => {
+                return Err(vortex_error::vortex_err!(
+                    "first footer held back ready output: {other:?}"
+                ));
+            }
+        }
+    };
+    assert_eq!(batch.len(), 1);
+    let stalled = reads.iter().find(|r| r.object == objects[0]).unwrap();
+    scheduler.complete(
+        stalled.id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::zeroed(16)),
+            None,
+        )),
+    );
+    assert!(matches!(worker.step()?, Progress::Done));
     Ok(())
 }

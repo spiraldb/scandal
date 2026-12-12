@@ -4,6 +4,7 @@ mod completion;
 mod demand;
 mod dispatch;
 mod flush;
+mod shards;
 #[cfg(test)]
 mod tests;
 
@@ -12,7 +13,6 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use arc_swap::ArcSwap;
 use hashbrown::HashMap;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
@@ -29,6 +29,7 @@ use crate::kernel::ObjectLatencyProfile;
 use crate::sync::{WaitQueue, Waiter};
 
 use self::demand::{BatchDeliveries, Demand, EntryState, SessionDeliveries};
+use self::shards::ShardIndex;
 
 pub(super) const NUM_SUB_SHARDS: usize = 16;
 
@@ -137,6 +138,24 @@ struct Registry {
     next_id: u32,
 }
 
+impl Registry {
+    fn existing(
+        &self,
+        identity: &ObjectIdentity,
+        profile: Option<ObjectLatencyProfile>,
+    ) -> Option<ObjectId> {
+        let &id = self.by_identity.get(identity)?;
+        if let Some(p) = profile {
+            let shard = &self.by_id[&id];
+            shard.latency_rtt_ns.store(p.rtt_ns, Ordering::Relaxed);
+            shard
+                .latency_bw_bps
+                .store(p.bandwidth_bytes_per_sec, Ordering::Relaxed);
+        }
+        Some(id)
+    }
+}
+
 #[repr(align(128))]
 struct PaddedUsize(AtomicUsize);
 
@@ -159,7 +178,7 @@ pub struct IoScheduler {
     limits: IoLimits,
     budget: Option<SegmentBudget>,
     registry: RwLock<Registry>,
-    shards: ArcSwap<Vec<Option<Arc<ObjectShard>>>>,
+    shards: ShardIndex,
     formable: [PaddedFormable; NUM_SUB_SHARDS],
     pioneer_formable: PaddedFormable,
     pioneer_formable_len: PaddedUsize,
@@ -210,7 +229,7 @@ impl IoScheduler {
                 by_identity: HashMap::with_hasher(FxBuildHasher),
                 next_id: 1,
             }),
-            shards: ArcSwap::from_pointee(Vec::new()),
+            shards: ShardIndex::default(),
             formable: std::array::from_fn(|_| PaddedFormable(Mutex::new(VecDeque::new()))),
             pioneer_formable: PaddedFormable(Mutex::new(VecDeque::new())),
             pioneer_formable_len: PaddedUsize(AtomicUsize::new(0)),
@@ -267,28 +286,16 @@ impl IoScheduler {
         let explicit_profile = spec.identity.decode_latency_hint();
         let profile = spec.latency_profile();
         spec.identity = spec.identity.without_latency_hint();
-        if let Some(&existing) = self.registry.read().by_identity.get(&spec.identity) {
-            if let Some(p) = explicit_profile
-                && let Some(shard) = self.registry.read().by_id.get(&existing)
-            {
-                shard.latency_rtt_ns.store(p.rtt_ns, Ordering::Relaxed);
-                shard
-                    .latency_bw_bps
-                    .store(p.bandwidth_bytes_per_sec, Ordering::Relaxed);
-            }
-            return existing;
+        if let Some(id) = self
+            .registry
+            .read()
+            .existing(&spec.identity, explicit_profile)
+        {
+            return id;
         }
         let mut reg = self.registry.write();
-        if let Some(&existing) = reg.by_identity.get(&spec.identity) {
-            if let Some(p) = explicit_profile
-                && let Some(shard) = reg.by_id.get(&existing)
-            {
-                shard.latency_rtt_ns.store(p.rtt_ns, Ordering::Relaxed);
-                shard
-                    .latency_bw_bps
-                    .store(p.bandwidth_bytes_per_sec, Ordering::Relaxed);
-            }
-            return existing;
+        if let Some(id) = reg.existing(&spec.identity, explicit_profile) {
+            return id;
         }
         let id = ObjectId(reg.next_id);
         reg.next_id = reg.next_id.wrapping_add(1);
@@ -306,23 +313,13 @@ impl IoScheduler {
         });
         reg.by_identity.insert(spec.identity, id);
         reg.by_id.insert(id, Arc::clone(&shard));
-        let idx = id.0 as usize;
-        let current = self.shards.load();
-        let mut next = (**current).clone();
-        if next.len() <= idx {
-            next.resize(idx + 1, None);
-        }
-        next[idx] = Some(shard);
-        self.shards.store(Arc::new(next));
+        self.shards.publish(id, Some(shard));
         id
     }
 
     #[inline]
     fn shard(&self, id: ObjectId) -> Option<Arc<ObjectShard>> {
-        self.shards
-            .load()
-            .get(id.0 as usize)
-            .and_then(|s| s.as_ref().map(Arc::clone))
+        self.shards.get(id)?.load_full()
     }
 
     /// Looks up the `ObjectSpec` for a registered `ObjectId`.
@@ -469,13 +466,7 @@ impl IoScheduler {
             let mut reg = self.registry.write();
             if let Some(shard) = reg.by_id.remove(&id) {
                 let _ = reg.by_identity.remove(&shard.spec.identity);
-                let idx = id.0 as usize;
-                let current = self.shards.load();
-                if idx < current.len() {
-                    let mut next = (**current).clone();
-                    next[idx] = None;
-                    self.shards.store(Arc::new(next));
-                }
+                self.shards.publish(id, None);
                 Some(shard)
             } else {
                 None

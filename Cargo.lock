@@ -3344,6 +3344,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "roaring",
  "rustc-hash",
+ "scandal2",
  "smallvec",
  "tokio",
  "vortex-array",
