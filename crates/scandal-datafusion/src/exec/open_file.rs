@@ -71,7 +71,7 @@ impl FilePlanner {
             self.bloom_index.as_ref(),
             self.runtime_bloom.as_deref(),
         );
-        if !self.request.hints.row_address {
+        if !self.request.needs.row_address {
             return Ok(plan);
         }
         if plan.row_count() != part.rows.end - part.rows.start {

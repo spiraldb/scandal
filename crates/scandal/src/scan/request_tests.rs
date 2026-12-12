@@ -1,4 +1,4 @@
-//! A scan runs its request: every lazy node it expands, however late, sees the request's hints
+//! A scan runs its request: every lazy node it expands, however late, sees the request's needs and tuning
 //! and counts the zones it prunes in the scan's telemetry.
 
 use std::sync::Arc;
@@ -10,21 +10,21 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::VortexResult;
 
 use crate::compile::Blueprint;
-use crate::format::{ScanHints, ScanRequest};
+use crate::format::{ScanNeeds, ScanRequest, ScanTuning};
 use crate::io::{IoLimits, IoScheduler};
-use crate::plan::{ColMask, IoCx, LazyNode, Plan};
+use crate::plan::{ColMask, FieldId, IoCx, LazyNode, Plan};
 
 use super::{OrderMode, Progress, Scan};
 
 /// A file whose metadata prunes all its zones, `static_zones` of them by static conjuncts and
-/// `dynamic_zones` more by dynamic ones, recording the hints of each request it expands for.
+/// `dynamic_zones` more by dynamic ones, recording the needs and tuning of each request it expands for.
 #[derive(Debug)]
 struct PrunedFile {
     dtype: DType,
     rows: u64,
     static_zones: u64,
     dynamic_zones: u64,
-    seen: Arc<Mutex<Vec<ScanHints>>>,
+    seen: Arc<Mutex<Vec<(ScanNeeds, ScanTuning)>>>,
 }
 
 impl LazyNode for PrunedFile {
@@ -41,7 +41,7 @@ impl LazyNode for PrunedFile {
         request: &'a ScanRequest,
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        self.seen.lock().push(request.hints.clone());
+        self.seen.lock().push((request.needs.clone(), request.tuning.clone()));
         request.record_pruned(self.static_zones, self.dynamic_zones);
         ready(Ok(Arc::new(Plan::Empty {
             dtype: self.dtype.clone(),
@@ -68,13 +68,18 @@ fn deferred_expansions_see_the_request_and_credit_their_pruning() -> VortexResul
         dtype: dtype.clone(),
         children: vec![file(3, 0), file(1, 2)],
     });
-    let hints = ScanHints {
+    let needs = ScanNeeds {
+        finest_zones: vec![FieldId(0)],
+        ..ScanNeeds::default()
+    };
+    let tuning = ScanTuning {
         expected_workers: 3,
         target_morsel_rows: Some(64),
-        ..ScanHints::default()
+        ..ScanTuning::default()
     };
     let request = ScanRequest::new(Arc::new(Blueprint::compile(&dtype, None, ColMask::all())?))
-        .with_hints(hints.clone());
+        .with_needs(needs.clone())
+        .with_tuning(tuning.clone());
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scan = Scan::open_with_scheduler(plan, request, scheduler, OrderMode::Unordered);
 
@@ -89,7 +94,7 @@ fn deferred_expansions_see_the_request_and_credit_their_pruning() -> VortexResul
     }
 
     assert_eq!(rows, 0);
-    assert_eq!(*seen.lock(), [hints.clone(), hints]);
+    assert_eq!(*seen.lock(), [(needs.clone(), tuning.clone()), (needs, tuning)]);
     let telemetry = scan.telemetry();
     assert_eq!(
         (

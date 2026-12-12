@@ -246,8 +246,9 @@ impl LazyNode for DuckDbFile {
     }
 
     /// Plans the table's surviving `RowGroup`s, each one zone of evidence with its deletes
-    /// applied. The hints change nothing: a `RowGroup` is already the unit DuckDB addresses, orders
-    /// and keeps statistics for, so every layout a hint asks for is the same plan.
+    /// applied. Neither needs nor tuning change anything: a `RowGroup` is already the unit DuckDB
+    /// addresses, orders and keeps statistics for, so every layout a request asks for is the same
+    /// plan.
     fn expand<'a>(
         &'a self,
         request: &'a ScanRequest,
@@ -278,7 +279,7 @@ impl DuckDbFile {
                 Arc::clone(&self.meta_store),
             )
             .with_lazy_row_groups(self.lazy_row_groups);
-            if request.hints.row_address {
+            if request.needs.row_address {
                 // Row addresses span the whole table, so nothing is pruned at open time.
                 return Ok(FilePlan::new(builder.build()?));
             }

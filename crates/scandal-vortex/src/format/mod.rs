@@ -228,11 +228,11 @@ impl<'a> VortexScanParams<'a> {
     /// carries no [`ScanQuery`].
     #[must_use]
     pub fn for_request(request: &'a ScanRequest, dtype: &DType) -> Self {
-        let hints = &request.hints;
+        let (needs, tuning) = (&request.needs, &request.tuning);
         let one_zone_per_morsel =
-            hints.zone_order.is_some() || hints.ordered.is_some() || request.index_probes.is_some();
+            needs.zone_order.is_some() || needs.ordered.is_some() || request.index_probes.is_some();
         let (static_conjuncts, open_conjuncts): (&[CompiledConjunct], &[CompiledConjunct]) =
-            if hints.row_address {
+            if needs.row_address {
                 (&[], &[])
             } else {
                 (&request.static_conjuncts, &request.open_conjuncts)
@@ -240,17 +240,17 @@ impl<'a> VortexScanParams<'a> {
         Self {
             static_conjuncts,
             open_conjuncts,
-            has_open_dynamic_conjuncts: request.has_open_dynamic_conjuncts && !hints.row_address,
-            dynamic_zone_cols: &hints.dynamic_zone_cols,
+            has_open_dynamic_conjuncts: request.has_open_dynamic_conjuncts && !needs.row_address,
+            dynamic_zone_cols: &needs.dynamic_zone_cols,
             scan_query: Some(
                 request.scan_query.clone().unwrap_or_else(|| {
                     Arc::new(ScanQuery::from_blueprint(&request.blueprint, dtype))
                 }),
             ),
-            target_morsel_rows: hints.target_morsel_rows,
-            prefer_natural_chunks: hints.target_morsel_rows.is_none() && !one_zone_per_morsel,
+            target_morsel_rows: tuning.target_morsel_rows,
+            prefer_natural_chunks: tuning.target_morsel_rows.is_none() && !one_zone_per_morsel,
             one_zone_per_morsel,
-            expected_workers: hints.expected_workers,
+            expected_workers: tuning.expected_workers,
             deletes: request.deletes.as_ref(),
         }
     }
@@ -268,7 +268,7 @@ impl VortexFileNode {
             let mut params = VortexScanParams::for_request(request, self.dtype());
             // An ordered scan over fine zones gets one morsel per zone of the key's zone map,
             // so each morsel lines up with the zone statistics `zone_aggregates` answers from.
-            if let Some(ordered) = request.hints.ordered
+            if let Some(ordered) = request.needs.ordered
                 && ordered.fine_zones
                 && params.target_morsel_rows.is_none()
                 && let Some(zone_len) = self.zone_len(ordered.column)

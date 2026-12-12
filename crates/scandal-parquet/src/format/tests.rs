@@ -14,7 +14,7 @@ use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_error::{VortexResult, vortex_err};
 
 use scandal::compile::Blueprint;
-use scandal::format::{ScanHints, ScanRequest, ZoneGrain};
+use scandal::format::{ScanNeeds, ScanRequest, ScanTuning, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::LazyNode;
 use scandal::plan::{AggRequest, ColMask, FieldId, IoCx, Plan, bound};
@@ -138,9 +138,9 @@ impl File {
             Some(filter),
             ColMask::from_indices(vec![FieldId(1)]),
         )?;
-        let request = ScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
+        let request = ScanRequest::new(Arc::new(blueprint)).with_tuning(ScanTuning {
             expected_workers: 4,
-            ..ScanHints::default()
+            ..ScanTuning::default()
         });
         let scope = self.scheduler.scope();
         let mut session = self.scheduler.session(&scope);
@@ -157,11 +157,15 @@ impl File {
     /// count and the reads planning took.
     fn plan_row_addresses(&self, file: &ParquetFile) -> VortexResult<(usize, usize)> {
         let blueprint = Blueprint::compile(file.dtype(), None, ColMask::all())?;
-        let request = ScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
-            row_address: true,
-            random_access: true,
-            ..ScanHints::default()
-        });
+        let request = ScanRequest::new(Arc::new(blueprint))
+            .with_needs(ScanNeeds {
+                row_address: true,
+                ..ScanNeeds::default()
+            })
+            .with_tuning(ScanTuning {
+                random_access: true,
+                ..ScanTuning::default()
+            });
         let scope = self.scheduler.scope();
         let mut session = self.scheduler.session(&scope);
         let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));

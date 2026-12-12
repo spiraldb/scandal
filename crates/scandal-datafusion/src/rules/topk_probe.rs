@@ -49,7 +49,7 @@ use rustc_hash::FxHashMap;
 use scandal::ScanQuery;
 use scandal::budget::S3FifoCache;
 use scandal::compile::Blueprint;
-use scandal::format::{PlanPart, ScanHints, ScanRequest};
+use scandal::format::{PlanPart, ScanNeeds, ScanRequest, ScanTuning};
 use scandal::io::{CoalesceConfig, IoLimits, IoRequest, IoScheduler, ReadTarget};
 use scandal::plan::{
     ColMask, EvalCx, Field as VxField, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx,
@@ -1223,11 +1223,15 @@ async fn plan_for_row_addresses(
 ) -> DFResult<Vec<PlanPart>> {
     let blueprint =
         Blueprint::compile(plan.dtype(), None, ColMask::all()).map_err(vortex_to_df_err)?;
-    let request = ScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
-        row_address: true,
-        random_access: true,
-        ..ScanHints::default()
-    });
+    let request = ScanRequest::new(Arc::new(blueprint))
+        .with_needs(ScanNeeds {
+            row_address: true,
+            ..ScanNeeds::default()
+        })
+        .with_tuning(ScanTuning {
+            random_access: true,
+            ..ScanTuning::default()
+        });
     let scope = scheduler.scope();
     let mut session = scheduler.session(&scope);
     let mut io = IoCx::new(scheduler, &mut session, Some(&scope));

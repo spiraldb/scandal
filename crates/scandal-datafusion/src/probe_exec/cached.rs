@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use datafusion::common::Result as DFResult;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::format::{OrderedScanHint, ScanHints, ScanRequest};
+use scandal::format::{OrderedScanHint, ScanNeeds, ScanRequest, ScanTuning};
 use scandal::io::IoScheduler;
 use scandal::kernel::{ProbeKey, SortDirection, ZoneKeySpan};
 use scandal::plan::{ColMask, IoCx, Plan};
@@ -44,8 +44,12 @@ impl ScandalSortedProbeExec {
         };
         let blueprint =
             Blueprint::compile(table.dtype(), None, read_cols).map_err(vortex_to_df_err)?;
-        let request = ScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
-            target_morsel_rows,
+        let request = ScanRequest::new(Arc::new(blueprint))
+            .with_tuning(ScanTuning {
+                target_morsel_rows,
+                ..ScanTuning::default()
+            })
+            .with_needs(ScanNeeds {
             ordered: Some(OrderedScanHint {
                 column: key,
                 descending: self.sort_order.direction == SortDirection::Descending,
@@ -54,7 +58,7 @@ impl ScandalSortedProbeExec {
             }),
             // The probe skips by the key's finest zones.
             finest_zones: vec![key],
-            ..ScanHints::default()
+            ..ScanNeeds::default()
         });
         let scope = scheduler.scope();
         let mut session = scheduler.session(&scope);

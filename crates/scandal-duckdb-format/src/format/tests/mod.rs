@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use scandal::compile::CompiledConjunct;
-use scandal::format::{ScanHints, ScanRequest, ZoneGrain};
+use scandal::format::{ScanNeeds, ScanRequest, ZoneGrain};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldPath,
     NumericalAggregateOpts, ValueBound, ValueBoundOptions, bound,
@@ -100,9 +100,9 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
     assert_eq!(dynamic, u64::try_from(zones.zone_count() - 1).unwrap_or(0));
 
     // Row addresses cover the whole table, so nothing is pruned.
-    let addressed = request.with_hints(ScanHints {
+    let addressed = request.with_needs(ScanNeeds {
         row_address: true,
-        ..ScanHints::default()
+        ..ScanNeeds::default()
     });
     let (plan, _) = fixture.plan("deleted", &addressed)?;
     assert_eq!(plan.row_count(), zones.rows.iter().sum::<u64>());
