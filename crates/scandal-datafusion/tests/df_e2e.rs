@@ -1542,68 +1542,37 @@ async fn iceberg_puffin_dv_sql_and_zero_delete_gets_on_pruned_files() -> VortexR
     Ok(())
 }
 
-#[cfg(all(feature = "iceberg", feature = "orc"))]
+#[cfg(feature = "orc")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn heterogeneous_four_format_table_sql_single_scandal_exec() -> VortexResult<()> {
-    use roaring::RoaringTreemap;
-    use scandal_datafusion::{
-        IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation, ScandalPartition,
-    };
-    use scandal_iceberg::PuffinDv;
+async fn heterogeneous_three_format_table_sql_single_scandal_exec() -> VortexResult<()> {
+    use scandal_datafusion::ScandalPartition;
 
     let vx_session = make_vortex_writer_session();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
 
-    // Build 4 partitions (500 rows each = 2,000 raw rows, 1,900 live rows after Iceberg Puffin DV):
+    // Build 3 partitions (500 rows each = 1,500 rows):
     //   0. Vortex  (`0..500`)
     //   1. Parquet (`500..1000`)
-    //   2. Iceberg (`1000..1500` over Parquet + Puffin DV deleting every 5th row = 100 deleted -> 400 live)
-    //   3. ORC     (`1500..2000` encoded via `encode_orc_stripe_bytes`, 1-RTT `StripeFooter + IndexStreams`)
+    //   2. ORC     (`1000..1500` encoded via `encode_orc_stripe_bytes`, 1-RTT `StripeFooter + IndexStreams`)
     let p0_vx_batch = build_fact_batch(0, 500)?;
     let p1_pq_batch = build_fact_batch(500, 500)?;
-    let p2_ice_raw = build_fact_batch(1_000, 500)?;
-    let p3_orc_batch = build_fact_batch(1_500, 500)?;
-
-    // Build surviving oracle batch for Partition 2 (`r % 5 != 0`)
-    let mut dv_map = RoaringTreemap::new();
-    let mut keep_mask = Vec::with_capacity(500);
-    for r in 0_u64..500 {
-        if r % 5 == 0 {
-            dv_map.insert(r);
-            keep_mask.push(false);
-        } else {
-            keep_mask.push(true);
-        }
-    }
-    let p2_ice_live = arrow_select::filter::filter_record_batch(
-        &p2_ice_raw,
-        &arrow_array::BooleanArray::from(keep_mask),
-    )
-    .map_err(|e| vortex_err!("{e}"))?;
+    let p3_orc_batch = build_fact_batch(1_000, 500)?;
 
     let vx_bytes = write_vortex_bytes(&vx_session, &p0_vx_batch, 250)?;
     let pq_bytes = write_parquet_bytes(&p1_pq_batch, 250)?;
-    let ice_bytes = write_parquet_bytes(&p2_ice_raw, 250)?;
-    let dv_bytes = Bytes::from(PuffinDv::encode(&dv_map)?);
     let orc_bytes = encode_orc_stripe_bytes(&p3_orc_batch)?;
 
     let vx_path = ObjectPath::from("mixed/p0.vortex");
     let pq_path = ObjectPath::from("mixed/p1.parquet");
-    let ice_path = ObjectPath::from("mixed/p2_ice.parquet");
-    let dv_path = ObjectPath::from("mixed/p2_ice.puffin");
     let orc_path = ObjectPath::from("mixed/p3.orc");
 
     let vx_len = u64::try_from(vx_bytes.len()).unwrap_or(0);
     let pq_len = u64::try_from(pq_bytes.len()).unwrap_or(0);
-    let ice_len = u64::try_from(ice_bytes.len()).unwrap_or(0);
-    let dv_len = u32::try_from(dv_bytes.len()).unwrap_or(0);
     let orc_len = u64::try_from(orc_bytes.len()).unwrap_or(0);
 
     for (p, b) in [
         (&vx_path, vx_bytes),
         (&pq_path, pq_bytes),
-        (&ice_path, ice_bytes),
-        (&dv_path, dv_bytes),
         (&orc_path, orc_bytes),
     ] {
         store
@@ -1617,14 +1586,6 @@ async fn heterogeneous_four_format_table_sql_single_scandal_exec() -> VortexResu
         [
             ScandalPartition::Vortex(ScandalObjectEntry::with_size(vx_path, vx_len)),
             ScandalPartition::Parquet(ScandalObjectEntry::with_size(pq_path, pq_len)),
-            ScandalPartition::Iceberg(
-                IcebergPartitionEntry::new(
-                    IcebergDataFormat::Parquet,
-                    ScandalObjectEntry::with_size(ice_path, ice_len),
-                    500,
-                )
-                .with_puffin_dv(IcebergPuffinLocation::whole_object(dv_path, dv_len)),
-            ),
             ScandalPartition::Orc(ScandalObjectEntry::with_size(orc_path, orc_len)),
         ],
         ScandalTableConfig::new(),
@@ -1639,7 +1600,7 @@ async fn heterogeneous_four_format_table_sql_single_scandal_exec() -> VortexResu
     let oracle_ctx = SessionContext::new_with_config(df_cfg.clone());
     let mem_mixed = datafusion::datasource::MemTable::try_new(
         p0_vx_batch.schema(),
-        vec![vec![p0_vx_batch, p1_pq_batch, p2_ice_live, p3_orc_batch]],
+        vec![vec![p0_vx_batch, p1_pq_batch, p3_orc_batch]],
     )
     .map_err(|e| vortex_err!("{e}"))?;
     let mem_dim = datafusion::datasource::MemTable::try_new(
@@ -1663,7 +1624,7 @@ async fn heterogeneous_four_format_table_sql_single_scandal_exec() -> VortexResu
     ctx.register_table("dim", Arc::new(mem_dim2))
         .map_err(|e| vortex_err!("{e}"))?;
 
-    // Verify physical plan uses strictly ONE `ScandalExec` across all 4 formats!
+    // Verify physical plan uses strictly ONE `ScandalExec` across all 3 formats!
     let total_sql = "SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM mixed_fact";
     let phys = ctx
         .sql(total_sql)
@@ -1678,7 +1639,7 @@ async fn heterogeneous_four_format_table_sql_single_scandal_exec() -> VortexResu
             && ["vortex", "parquet", "orc"]
                 .iter()
                 .all(|name| execs[0].format_names().split('+').any(|n| n == *name)),
-        "Expected strictly 1 ScandalExec over every format of the 4-format table, found {}: {:?}",
+        "Expected strictly 1 ScandalExec over every format of the 3-format table, found {}: {:?}",
         execs.len(),
         execs.iter().map(|e| e.format_names()).collect::<Vec<_>>()
     );
@@ -3448,9 +3409,9 @@ async fn sf10_high_span_hash_join_row_predicate_and_q6_zone_cache_sql_parity() -
     vortex_ensure!(
         vx_prov
             .table()
-            .files()
-            .iter()
-            .all(|file| file.summarize(&AggRequest::row_count()).is_some()),
+            .plan()
+            .summarize(&AggRequest::row_count())
+            .is_some(),
         "Expected registration to keep every Vortex file's metadata"
     );
 
@@ -4114,46 +4075,25 @@ async fn duckdb_path_and_object_store_sql_zone_pruning_and_deletes_parity() -> V
     Ok(())
 }
 
-#[cfg(all(feature = "iceberg", feature = "orc", feature = "duckdb"))]
+#[cfg(all(feature = "orc", feature = "duckdb"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn heterogeneous_five_format_table_sql_single_scandal_exec() -> VortexResult<()> {
-    use roaring::RoaringTreemap;
-    use scandal_datafusion::{
-        DuckDbPartitionEntry, IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation,
-        ScandalPartition,
-    };
-    use scandal_iceberg::PuffinDv;
+async fn heterogeneous_four_format_duckdb_table_sql_single_scandal_exec() -> VortexResult<()> {
+    use scandal_datafusion::{DuckDbPartitionEntry, ScandalPartition};
 
     let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
     let vx_session = make_vortex_writer_session();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
 
-    // Build 5 partitions (500 raw rows each = 2,500 raw rows, 2,350 live rows after Iceberg Puffin DV
-    // + DuckDB `RowVersionManager` delete vector):
+    // Build 4 partitions (500 raw rows each = 2,000 raw rows, 1,950 live rows after the DuckDB
+    // `RowVersionManager` delete vector):
     //   0. Vortex  (`0..500`)
     //   1. Parquet (`500..1000`)
-    //   2. Iceberg (`1000..1500` over Parquet + Puffin DV deleting `r % 5 == 0` -> 400 live)
     //   3. ORC     (`1500..2000` 1-RTT `StripeFooter + IndexStreams`)
     //   4. DuckDB  (`2000..2500` `.duckdb` v1.5.2 + `DELETE WHERE (id - 2000) % 10 = 0` -> 450 live)
     let p0_vx_batch = build_fact_batch(0, 500)?;
     let p1_pq_batch = build_fact_batch(500, 500)?;
-    let p2_ice_raw = build_fact_batch(1_000, 500)?;
     let p3_orc_batch = build_fact_batch(1_500, 500)?;
     let p4_duck_raw = build_fact_batch(2_000, 500)?;
-
-    let mut dv_map = RoaringTreemap::new();
-    let mut ice_keep = Vec::with_capacity(500);
-    for r in 0_u64..500 {
-        if r % 5 == 0 {
-            dv_map.insert(r);
-            ice_keep.push(false);
-        } else {
-            ice_keep.push(true);
-        }
-    }
-    let p2_ice_live =
-        arrow_select::filter::filter_record_batch(&p2_ice_raw, &BooleanArray::from(ice_keep))
-            .map_err(|e| vortex_err!("{e}"))?;
 
     let duck_keep: Vec<bool> = (0_i64..500).map(|r| r % 10 != 0).collect();
     let p4_duck_live =
@@ -4162,8 +4102,6 @@ async fn heterogeneous_five_format_table_sql_single_scandal_exec() -> VortexResu
 
     let vx_bytes = write_vortex_bytes(&vx_session, &p0_vx_batch, 250)?;
     let pq_bytes = write_parquet_bytes(&p1_pq_batch, 250)?;
-    let ice_bytes = write_parquet_bytes(&p2_ice_raw, 250)?;
-    let dv_bytes = Bytes::from(PuffinDv::encode(&dv_map)?);
     let orc_bytes = encode_orc_stripe_bytes(&p3_orc_batch)?;
     let duck_file = tmp.path().join("p4.duckdb");
     let duck_bytes = write_duckdb_fact_file(
@@ -4176,23 +4114,17 @@ async fn heterogeneous_five_format_table_sql_single_scandal_exec() -> VortexResu
 
     let vx_path = ObjectPath::from("mixed5/p0.vortex");
     let pq_path = ObjectPath::from("mixed5/p1.parquet");
-    let ice_path = ObjectPath::from("mixed5/p2_ice.parquet");
-    let dv_path = ObjectPath::from("mixed5/p2_ice.puffin");
     let orc_path = ObjectPath::from("mixed5/p3.orc");
     let duck_path = ObjectPath::from("mixed5/p4.duckdb");
 
     let vx_len = u64::try_from(vx_bytes.len()).unwrap_or(0);
     let pq_len = u64::try_from(pq_bytes.len()).unwrap_or(0);
-    let ice_len = u64::try_from(ice_bytes.len()).unwrap_or(0);
-    let dv_len = u32::try_from(dv_bytes.len()).unwrap_or(0);
     let orc_len = u64::try_from(orc_bytes.len()).unwrap_or(0);
     let duck_len = u64::try_from(duck_bytes.len()).unwrap_or(0);
 
     for (p, b) in [
         (&vx_path, vx_bytes),
         (&pq_path, pq_bytes),
-        (&ice_path, ice_bytes),
-        (&dv_path, dv_bytes),
         (&orc_path, orc_bytes),
         (&duck_path, duck_bytes),
     ] {
@@ -4207,14 +4139,6 @@ async fn heterogeneous_five_format_table_sql_single_scandal_exec() -> VortexResu
         [
             ScandalPartition::Vortex(ScandalObjectEntry::with_size(vx_path, vx_len)),
             ScandalPartition::Parquet(ScandalObjectEntry::with_size(pq_path, pq_len)),
-            ScandalPartition::Iceberg(
-                IcebergPartitionEntry::new(
-                    IcebergDataFormat::Parquet,
-                    ScandalObjectEntry::with_size(ice_path, ice_len),
-                    500,
-                )
-                .with_puffin_dv(IcebergPuffinLocation::whole_object(dv_path, dv_len)),
-            ),
             ScandalPartition::Orc(ScandalObjectEntry::with_size(orc_path, orc_len)),
             ScandalPartition::DuckDb(DuckDbPartitionEntry::new(
                 ScandalObjectEntry::with_size(duck_path, duck_len),
@@ -4227,33 +4151,24 @@ async fn heterogeneous_five_format_table_sql_single_scandal_exec() -> VortexResu
     .map_err(|e| vortex_err!("{e}"))?;
 
     // Every format counts its live rows from metadata: DuckDB's deleted tuples come off its
-    // physical count. The Iceberg file's deletion vector is read only by scans, so its live
-    // count is unknown, the file may have deletes, and the table's row count is an estimate.
-    let live: Vec<(Option<u64>, bool)> = mixed_prov
-        .table()
-        .files()
-        .iter()
-        .map(|file| {
-            let live = file
-                .summarize(&AggRequest::row_count())
-                .and_then(|rows| rows.as_primitive_opt()?.as_::<u64>());
-            (live, live != Some(file.row_count()))
-        })
-        .collect();
+    // physical count, so the table knows its live rows exactly and that some file deletes rows.
+    let plan = mixed_prov.table().plan();
+    let live = plan
+        .summarize(&AggRequest::row_count())
+        .and_then(|rows| rows.as_primitive_opt()?.as_::<u64>());
     vortex_ensure!(
-        live == [
-            (Some(500), false),
-            (Some(500), false),
-            (None, true),
-            (Some(500), false),
-            (Some(450), true),
-        ],
-        "Unexpected per-file live rows and deletes: {live:?}"
+        (
+            live,
+            plan.row_count(),
+            mixed_prov.table().may_have_deletes()
+        ) == (Some(1_950), 2_000, true),
+        "Unexpected live rows {live:?} of {} and deletes",
+        plan.row_count()
     );
     let num_rows = datafusion::catalog::TableProvider::statistics(&mixed_prov).map(|s| s.num_rows);
     vortex_ensure!(
-        num_rows == Some(Precision::Inexact(2_450)),
-        "Expected an inexact 2,450-row estimate, got {num_rows:?}"
+        num_rows == Some(Precision::Exact(1_950)),
+        "Expected exactly 1,950 rows, got {num_rows:?}"
     );
 
     let dim_batch = build_dim_batch()?;
@@ -4262,34 +4177,28 @@ async fn heterogeneous_five_format_table_sql_single_scandal_exec() -> VortexResu
     let oracle_ctx = SessionContext::new_with_config(df_cfg.clone());
     let mem_mixed = MemTable::try_new(
         p0_vx_batch.schema(),
-        vec![vec![
-            p0_vx_batch,
-            p1_pq_batch,
-            p2_ice_live,
-            p3_orc_batch,
-            p4_duck_live,
-        ]],
+        vec![vec![p0_vx_batch, p1_pq_batch, p3_orc_batch, p4_duck_live]],
     )
     .map_err(|e| vortex_err!("{e}"))?;
     let mem_dim = MemTable::try_new(dim_batch.schema(), vec![vec![dim_batch.clone()]])
         .map_err(|e| vortex_err!("{e}"))?;
     oracle_ctx
-        .register_table("mixed_fact_5", Arc::new(mem_mixed))
+        .register_table("mixed_fact_4", Arc::new(mem_mixed))
         .map_err(|e| vortex_err!("{e}"))?;
     oracle_ctx
         .register_table("dim", Arc::new(mem_dim))
         .map_err(|e| vortex_err!("{e}"))?;
 
     let ctx = SessionContext::new_with_config(df_cfg);
-    ctx.register_table("mixed_fact_5", Arc::new(mixed_prov))
+    ctx.register_table("mixed_fact_4", Arc::new(mixed_prov))
         .map_err(|e| vortex_err!("{e}"))?;
     let mem_dim2 = MemTable::try_new(dim_batch.schema(), vec![vec![dim_batch]])
         .map_err(|e| vortex_err!("{e}"))?;
     ctx.register_table("dim", Arc::new(mem_dim2))
         .map_err(|e| vortex_err!("{e}"))?;
 
-    // Verify physical plan uses strictly ONE `ScandalExec(Mixed)` across all 5 formats simultaneously!
-    let total_sql = "SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM mixed_fact_5";
+    // Verify physical plan uses strictly ONE `ScandalExec(Mixed)` across all 4 formats simultaneously!
+    let total_sql = "SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM mixed_fact_4";
     let phys = ctx
         .sql(total_sql)
         .await
@@ -4303,29 +4212,29 @@ async fn heterogeneous_five_format_table_sql_single_scandal_exec() -> VortexResu
             && ["vortex", "parquet", "orc", "duckdb"]
                 .iter()
                 .all(|name| execs[0].format_names().split('+').any(|n| n == *name)),
-        "Expected strictly 1 ScandalExec over every format of the 5-format table, found {}: {:?}",
+        "Expected strictly 1 ScandalExec over every format of the 4-format table, found {}: {:?}",
         execs.len(),
         execs.iter().map(|e| e.format_names()).collect::<Vec<_>>()
     );
 
     let queries: &[(&str, bool)] = &[
-        ("SELECT COUNT(*) FROM mixed_fact_5", true),
+        ("SELECT COUNT(*) FROM mixed_fact_4", true),
         (total_sql, true),
         (
             "SELECT region_id, COUNT(*), ROUND(SUM(amount), 2) \
-             FROM mixed_fact_5 WHERE amount > 20.0 AND active = true \
+             FROM mixed_fact_4 WHERE amount > 20.0 AND active = true \
              GROUP BY region_id ORDER BY region_id",
             true,
         ),
         (
-            "SELECT id, pname FROM mixed_fact_5 \
+            "SELECT id, pname FROM mixed_fact_4 \
              WHERE pname LIKE '%item_14%' AND note IS NOT NULL \
              ORDER BY id",
             true,
         ),
         (
             "SELECT d.d_tier, COUNT(*), ROUND(SUM(f.amount * d.d_weight), 2) \
-             FROM mixed_fact_5 f INNER JOIN dim d ON f.region_id = d.d_id \
+             FROM mixed_fact_4 f INNER JOIN dim d ON f.region_id = d.d_id \
              WHERE d.d_tier = 'gold' GROUP BY d.d_tier",
             true,
         ),

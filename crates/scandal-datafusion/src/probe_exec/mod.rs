@@ -354,7 +354,7 @@ impl ScandalSortedProbeExec {
         };
         let scheduler = Arc::new(IoScheduler::new(effective_limits, src_cfg.build_budget()));
         let coalesce = src_cfg.effective_coalesce(storage);
-        let (io_driver, obj_specs) =
+        let (io_driver, _) =
             register_storage_objects(storage, &scheduler, coalesce).map_err(vortex_to_df_err)?;
         let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
 
@@ -372,34 +372,19 @@ impl ScandalSortedProbeExec {
         };
         let proj_mask = ColMask::from_indices(proj_ids);
         let target_parts = self.output_partitions.max(1);
-        let splits_per_file = target_parts.div_ceil(obj_specs.len().max(1)).max(1);
-
-        let mut all_probes: Vec<SortedProbe<K>> = Vec::with_capacity(target_parts);
-
         // An unopened file opens as the probe plans it, reading the footer alone: planning reads
         // the key's finest zones, which the probe asks for in its request.
-        let files = self.probe_source.table().file_nodes()?;
-        if files.len() != obj_specs.len() {
-            return Err(DataFusionError::Internal(format!(
-                "a table of {} files over {} objects",
-                files.len(),
-                obj_specs.len()
-            )));
-        }
-        for file in files {
-            let probes = self
-                .plan_cached_probes::<K>(
-                    file.as_ref(),
-                    &proj_mask,
-                    &sorted_keys,
-                    src_cfg.target_morsel_rows,
-                    splits_per_file,
-                    &scheduler,
-                    &pump,
-                )
-                .await?;
-            all_probes.extend(probes);
-        }
+        let all_probes = self
+            .plan_table_probes::<K>(
+                self.probe_source.table().plan(),
+                &proj_mask,
+                &sorted_keys,
+                src_cfg.target_morsel_rows,
+                target_parts,
+                &scheduler,
+                &pump,
+            )
+            .await?;
 
         let mut queues: Vec<VecDeque<SortedProbe<K>>> =
             (0..target_parts).map(|_| VecDeque::new()).collect();

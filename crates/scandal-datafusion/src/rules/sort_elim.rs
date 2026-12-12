@@ -217,13 +217,6 @@ fn try_eliminate_sort(
         return Ok(None);
     }
 
-    let Ok(cached_files) = scandal.table().file_nodes() else {
-        return Ok(None);
-    };
-    if cached_files.is_empty() || cached_files.len() != scandal.storage().num_files() {
-        return Ok(None);
-    }
-
     // Remap every `PhysicalSortExpr` in `sort_exec.expr()` through intermediate `ProjectionExec`s
     // down to `ScandalExec`'s projected schema slots.
     let Some(scan_ordering) = remap_sort_ordering_to_scandal(sort_exec.expr(), &steps, &scandal)
@@ -256,7 +249,7 @@ fn try_eliminate_sort(
         .map(|(_, ord)| ord.direction == SortDirection::Descending);
 
     let Some(table) = TableZones::read(
-        &cached_files,
+        scandal.table().plan(),
         lead_col,
         ZoneGrain::Finest,
         lead_field.is_nullable(),
@@ -494,7 +487,7 @@ fn supports_ordered_zonemap_type(dt: &DataType) -> bool {
 /// Returns `true` when best-first Top-K zone reordering (`zone_sort_order`) can prune enough
 /// non-overlapping tail zones to justify collapsing (or ordering) a [`ScandalExec`].
 ///
-/// When some file's metadata is not kept, returns `true`. When cached
+/// When the table's nodes cannot describe its zones, returns `true`. When cached
 /// zone statistics exist, checks whether sorting zones best-first yields non-trivial Top-K
 /// dynamic-filter pruning:
 /// - Under `NULLS FIRST`, if at least one zone may contain NULLs while >= 25% of zones are
@@ -508,17 +501,11 @@ pub(crate) fn has_beneficial_topk_zone_separation(
     col: FieldId,
     options: SortOptions,
 ) -> bool {
-    let Ok(cached_files) = scandal.table().file_nodes() else {
-        return true;
-    };
-    if cached_files.is_empty() || cached_files.len() != scandal.storage().num_files() {
-        return true;
-    }
     let Some(field) = scandal.table_schema().fields().get(col.0) else {
         return false;
     };
     TableZones::read(
-        &cached_files,
+        scandal.table().plan(),
         col,
         ZoneGrain::Reorderable,
         field.is_nullable(),

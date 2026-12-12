@@ -253,7 +253,7 @@ fn has_bloom_index_for_col(scandal: &ScandalExec, col: FieldId) -> bool {
         .config()
         .vortex_bloom_index
         .as_ref()
-        .is_some_and(|idx| idx.files.iter().any(|f| f.columns.contains_key(&col)));
+        .is_some_and(|idx| idx.ranges.iter().any(|r| r.columns.contains_key(&col)));
     format_owned || sidecar
 }
 
@@ -1303,21 +1303,27 @@ impl RecordBatchStream for BloomTapStream {
 #[derive(Debug)]
 pub struct VortexZoneBloomIndex {
     zone_rows: u64,
-    files: Vec<VortexFileBloomFilters>,
+    ranges: Vec<RangeBloomFilters>,
     simulated_io_cost: bool,
 }
 
+/// The filters of one range of the table's rows, its zones counted from the range's start.
 #[derive(Debug)]
-struct VortexFileBloomFilters {
-    total_rows: u64,
+struct RangeBloomFilters {
+    rows: Range<u64>,
     columns: FxHashMap<FieldId, Vec<Option<Arc<Sbbf>>>>,
     bytes_per_zone: FxHashMap<FieldId, u64>,
 }
 
 impl VortexZoneBloomIndex {
-    /// Builds a [`VortexZoneBloomIndex`] across `file_batches` (one `&[RecordBatch]` slice per file
-    /// in table order) for `indexed_cols` at `zone_rows` granularity (`8_192` rows in standard
-    /// Vortex `ZonedLayout`) and target false-positive probability `fpp` (e.g. `0.01`).
+    /// Builds a [`VortexZoneBloomIndex`] across `file_batches`, consecutive ranges of the table's
+    /// rows in row order (each file of a directory, say, or each data file of an Iceberg table),
+    /// for `indexed_cols` at `zone_rows` granularity (`8_192` rows in standard Vortex
+    /// `ZonedLayout`), zones counted from each range's start, and target false-positive
+    /// probability `fpp` (e.g. `0.01`).
+    ///
+    /// The index is keyed by those row ranges alone: a scan uses a range's filters for the part
+    /// of the table plan placed at exactly that range, when the part planned all its rows.
     pub fn try_from_file_batches(
         schema: &Schema,
         file_batches: &[Vec<RecordBatch>],
@@ -1328,7 +1334,8 @@ impl VortexZoneBloomIndex {
         let z_rows = zone_rows.max(1);
         let z_rows_usize = usize::try_from(z_rows).unwrap_or(8_192);
         let clamped_fpp = fpp.clamp(0.000_1, 0.25);
-        let mut files = Vec::with_capacity(file_batches.len());
+        let mut ranges = Vec::with_capacity(file_batches.len());
+        let mut start = 0_u64;
 
         for batches in file_batches {
             let total_rows: u64 = batches
@@ -1390,16 +1397,17 @@ impl VortexZoneBloomIndex {
                 }
             }
 
-            files.push(VortexFileBloomFilters {
-                total_rows,
+            ranges.push(RangeBloomFilters {
+                rows: start..start + total_rows,
                 columns,
                 bytes_per_zone,
             });
+            start += total_rows;
         }
 
         Ok(Self {
             zone_rows: z_rows,
-            files,
+            ranges,
             simulated_io_cost: true,
         })
     }
@@ -1411,6 +1419,19 @@ impl VortexZoneBloomIndex {
     pub const fn with_io_roi_gate(mut self, enabled: bool) -> Self {
         self.simulated_io_cost = enabled;
         self
+    }
+
+    /// The entry of the range exactly `rows`, if the index has one.
+    fn range_at(&self, rows: &Range<u64>) -> Option<usize> {
+        // Empty ranges share their start with the next, so look past them.
+        let first = self
+            .ranges
+            .partition_point(|range| range.rows.start < rows.start);
+        self.ranges[first..]
+            .iter()
+            .take_while(|range| range.rows.start == rows.start)
+            .position(|range| range.rows == *rows)
+            .map(|at| first + at)
     }
 
     /// Configured zone row length.
@@ -1635,24 +1656,26 @@ fn populate_sbbf_from_arrow(arr: &dyn Array, sbbf: &mut Sbbf) -> bool {
     }
 }
 
+/// Wraps `plan`, the part of the table plan placed at the table's rows `rows`, with the
+/// filters `index` keeps for exactly that range, when the part planned all of it.
 pub(crate) fn wrap_vortex_plan_with_bloom_index(
     plan: Arc<Plan>,
-    file_idx: usize,
+    rows: &Range<u64>,
     index: Option<&Arc<VortexZoneBloomIndex>>,
     attachment: Option<&RuntimeBloomAttachment>,
 ) -> Arc<Plan> {
     let Some(idx) = index else {
         return plan;
     };
-    if file_idx >= idx.files.len() {
+    let Some(entry) = idx.range_at(rows) else {
+        return plan;
+    };
+    if idx.ranges[entry].columns.is_empty() {
         return plan;
     }
-    if idx.files[file_idx].columns.is_empty() {
-        return plan;
-    }
-    // Only wrap uncompressed full-file or unfiltered zone windows whose cumulative row offsets
-    // align directly with `0..total_rows`.
-    if plan.row_count() != idx.files[file_idx].total_rows {
+    // Only wrap uncompressed full-range or unfiltered zone windows whose cumulative row offsets
+    // align directly with the range.
+    if plan.row_count() != rows.end - rows.start {
         return plan;
     }
     let counters = attachment.map_or_else(
@@ -1660,12 +1683,12 @@ pub(crate) fn wrap_vortex_plan_with_bloom_index(
         |att| Arc::clone(&att.counters),
     );
     let mut base_row = 0_u64;
-    wrap_vortex_node(plan, file_idx, idx, &counters, &mut base_row)
+    wrap_vortex_node(plan, entry, idx, &counters, &mut base_row)
 }
 
 fn wrap_vortex_node(
     plan: Arc<Plan>,
-    file_idx: usize,
+    entry: usize,
     index: &Arc<VortexZoneBloomIndex>,
     counters: &Arc<IndexProbeCounters>,
     base_row: &mut u64,
@@ -1680,7 +1703,7 @@ fn wrap_vortex_node(
             for child in children {
                 wrapped.push(wrap_vortex_node(
                     Arc::clone(child),
-                    file_idx,
+                    entry,
                     index,
                     counters,
                     base_row,
@@ -1697,7 +1720,7 @@ fn wrap_vortex_node(
             *base_row = base_row.saturating_add(seq.row_count());
             Arc::new(Plan::Sequence(Arc::new(VortexBloomSequence {
                 inner: Arc::clone(seq),
-                file_idx,
+                entry,
                 base_row: seq_base,
                 index: Arc::clone(index),
                 counters: Arc::clone(counters),
@@ -1705,8 +1728,7 @@ fn wrap_vortex_node(
         }
         Plan::Deleted { data, deletes } => {
             let mut sub_base = *base_row;
-            let wrapped =
-                wrap_vortex_node(Arc::clone(data), file_idx, index, counters, &mut sub_base);
+            let wrapped = wrap_vortex_node(Arc::clone(data), entry, index, counters, &mut sub_base);
             *base_row = sub_base;
             Arc::new(Plan::Deleted {
                 data: wrapped,
@@ -1723,7 +1745,7 @@ fn wrap_vortex_node(
                     inner: Some(Arc::clone(evidence)),
                     fallback_bounds: evidence.zone_bounds(),
                     index: Arc::clone(index),
-                    file_idx,
+                    entry,
                     file_row_start: start,
                     win_rows,
                     counters: Arc::clone(counters),
@@ -1744,7 +1766,7 @@ fn wrap_vortex_node(
                     inner: None,
                     fallback_bounds: bounds,
                     index: Arc::clone(index),
-                    file_idx,
+                    entry,
                     file_row_start: start,
                     win_rows,
                     counters: Arc::clone(counters),
@@ -1761,7 +1783,7 @@ fn wrap_vortex_node(
 #[derive(Debug)]
 struct VortexBloomSequence {
     inner: Arc<dyn PlanSequence>,
-    file_idx: usize,
+    entry: usize,
     base_row: u64,
     index: Arc<VortexZoneBloomIndex>,
     counters: Arc<IndexProbeCounters>,
@@ -1790,7 +1812,7 @@ impl PlanSequence for VortexBloomSequence {
         let mut child_base = self.base_row.saturating_add(r.start);
         Ok(wrap_vortex_node(
             child,
-            self.file_idx,
+            self.entry,
             &self.index,
             &self.counters,
             &mut child_base,
@@ -1803,7 +1825,7 @@ struct VortexBloomEvidenceSource {
     inner: Option<Arc<dyn EvidenceSource>>,
     fallback_bounds: ZoneBounds,
     index: Arc<VortexZoneBloomIndex>,
-    file_idx: usize,
+    entry: usize,
     file_row_start: u64,
     win_rows: u64,
     counters: Arc<IndexProbeCounters>,
@@ -1870,7 +1892,7 @@ impl EvidenceSource for VortexBloomEvidenceSource {
     }
 
     fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
-        let file_bloom = self.index.files.get(self.file_idx)?;
+        let range_bloom = self.index.ranges.get(self.entry)?;
         let clauses = MembershipClause::extract_all(predicate);
         if clauses.is_empty() {
             return None;
@@ -1886,7 +1908,7 @@ impl EvidenceSource for VortexBloomEvidenceSource {
         let mut total_bytes = 0_u64;
         let mut any_col = false;
         for clause in &clauses {
-            if let Some(&per_z) = file_bloom.bytes_per_zone.get(&clause.column) {
+            if let Some(&per_z) = range_bloom.bytes_per_zone.get(&clause.column) {
                 any_col = true;
                 total_bytes = total_bytes.saturating_add(per_z.saturating_mul(touched_zones));
             }
@@ -1909,7 +1931,7 @@ impl EvidenceSource for VortexBloomEvidenceSource {
         _row_range: Range<u64>,
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
-        let Some(file_bloom) = self.index.files.get(self.file_idx) else {
+        let Some(range_bloom) = self.index.ranges.get(self.entry) else {
             return Box::pin(async { Ok(IndexEvidence::Unknown) });
         };
         let clauses = MembershipClause::extract_all(conjunct);
@@ -1939,7 +1961,7 @@ impl EvidenceSource for VortexBloomEvidenceSource {
 
             let mut zone_falsified = false;
             for clause in &clauses {
-                let Some(col_filters) = file_bloom.columns.get(&clause.column) else {
+                let Some(col_filters) = range_bloom.columns.get(&clause.column) else {
                     continue;
                 };
                 let Some(Some(sbbf)) = col_filters.get(z_idx) else {

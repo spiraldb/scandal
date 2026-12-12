@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use datafusion::common::{DataFusionError, Result as DFResult};
 use scandal::plan::{AggRequest, LazyNode, Plan};
 
 use super::builder::vx_scalar_u64;
@@ -11,8 +10,9 @@ use super::builder::vx_scalar_u64;
 /// nodes: each file a node its format opened, or one that opens it when a scan reaches it.
 ///
 /// Every question a rule asks of the table (rows, zones, membership indexes) is asked of this
-/// plan; the provider keeps no per-file state beside it. The files' order is the order of the
-/// storage's objects, which only registration maps to the host's I/O driver.
+/// plan, and every feature that addresses its rows (row addresses, sorted runs, bloom sidecars)
+/// works in its row domain, through the parts it expands into
+/// ([`scandal::plan::LazyNode::expand_parts`]): the provider never looks inside it for files.
 #[derive(Clone, Debug)]
 pub struct ScandalTable {
     plan: Arc<Plan>,
@@ -21,14 +21,11 @@ pub struct ScandalTable {
 }
 
 impl ScandalTable {
-    /// The table `plan`, whose rows some file may delete unless every file's node knows its
-    /// live rows exactly and they are all it addresses.
+    /// The table `plan`, whose rows some file may delete unless its nodes know its live rows
+    /// exactly and they are all it addresses.
     #[must_use]
     pub fn new(plan: Arc<Plan>) -> Self {
-        let may_have_deletes = plan
-            .table_files()
-            .iter()
-            .any(|file| file.live_row_count() != Some(file.row_count()));
+        let may_have_deletes = plan.live_row_count() != Some(plan.row_count());
         Self {
             plan,
             formats: Arc::from("scandal"),
@@ -62,26 +59,6 @@ impl ScandalTable {
         &self.plan
     }
 
-    /// The table's files, one per object of its storage, in scan order.
-    #[must_use]
-    pub fn files(&self) -> &[Arc<Plan>] {
-        self.plan.table_files()
-    }
-
-    /// Each file's node, or an error naming the first file that is not one.
-    pub(crate) fn file_nodes(&self) -> DFResult<Vec<Arc<dyn LazyNode>>> {
-        self.files()
-            .iter()
-            .enumerate()
-            .map(|(idx, file)| match file.as_ref() {
-                Plan::Lazy(node) => Ok(Arc::clone(node)),
-                _ => Err(DataFusionError::Internal(format!(
-                    "file {idx} of the table is not a plan node"
-                ))),
-            })
-            .collect()
-    }
-
     /// The distinct names of the table's formats, joined by `+`.
     #[must_use]
     pub fn format_names(&self) -> &str {
@@ -93,23 +70,6 @@ impl ScandalTable {
     #[must_use]
     pub const fn may_have_deletes(&self) -> bool {
         self.may_have_deletes
-    }
-}
-
-/// A table plan's files.
-pub(crate) trait TableFiles {
-    /// The files of a table plan: a concatenation's children, nothing for an empty plan, or
-    /// else the plan itself.
-    fn table_files(self: &Arc<Self>) -> &[Arc<Plan>];
-}
-
-impl TableFiles for Plan {
-    fn table_files(self: &Arc<Self>) -> &[Arc<Plan>] {
-        match self.as_ref() {
-            Self::Concat { children, .. } => children,
-            Self::Empty { .. } => &[],
-            _ => std::slice::from_ref(self),
-        }
     }
 }
 

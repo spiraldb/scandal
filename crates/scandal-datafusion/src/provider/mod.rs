@@ -35,6 +35,8 @@ use crate::formats::ScandalFormat;
 use crate::formats::{PartitionFile, ScandalPartition, TableFormat};
 
 mod builder;
+#[cfg(feature = "iceberg")]
+mod iceberg;
 mod register;
 mod table;
 use builder::*;
@@ -257,6 +259,15 @@ impl ScandalStorage {
             store,
             objects: objects.into(),
             sidecars: Arc::from([]),
+        }
+    }
+
+    /// The bytes of the table's objects, as far as their sizes are known.
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        match self {
+            Self::LocalFiles { files } => files.iter().map(|f| f.len).sum(),
+            Self::ObjectStore { objects, .. } => objects.iter().filter_map(|o| o.size).sum(),
         }
     }
 
@@ -527,9 +538,10 @@ impl ScandalTableProvider {
     /// plan may be any [`scandal::plan::Plan`] (see [`ScandalTable::new`]) or a single
     /// [`scandal::plan::LazyNode`] (see [`ScandalTable::from_node`]).
     ///
-    /// A table with one node per object (a [`scandal::format::Directory`]) plans each file on
-    /// its own; any other is planned whole, which scans need no file-addressed feature for:
-    /// late-materialized top-k, sorted probes and bloom sidecars require one node per object.
+    /// Every feature that addresses the table's rows (late-materialized top-k, sorted probes,
+    /// bloom sidecars) works in the plan's row domain, whatever its nodes: a
+    /// [`scandal::format::Directory`] of files or one node over many objects, such as an
+    /// Iceberg table.
     #[must_use]
     pub fn from_table(
         table: ScandalTable,
@@ -773,22 +785,6 @@ impl ScandalTableProvider {
         Self::try_from_object_store(format, store, entries, config).await
     }
 
-    /// Opens an Apache Iceberg v3 table from its manifest entries: files the manifest prunes are
-    /// never read, and deletion vectors are read only by scans that keep their file.
-    #[cfg(feature = "iceberg")]
-    pub async fn try_from_iceberg_partitions(
-        store: Arc<dyn ObjectStore>,
-        entries: impl IntoIterator<Item = crate::IcebergPartitionEntry>,
-        config: ScandalTableConfig,
-    ) -> DFResult<Self> {
-        Self::try_from_mixed(
-            store,
-            entries.into_iter().map(ScandalPartition::Iceberg),
-            config,
-        )
-        .await
-    }
-
     /// Opens an Apache ORC table of single-stripe objects on `store`.
     #[cfg(feature = "orc")]
     pub async fn try_from_orc_object_store(
@@ -839,8 +835,8 @@ impl ScandalTableProvider {
         .await
     }
 
-    /// Opens a table whose files on `store` each have their own format (Vortex, Parquet,
-    /// Iceberg, ORC, DuckDB, or a caller's), served through one [`ScandalExec`].
+    /// Opens a table whose files on `store` each have their own format (Vortex, Parquet, ORC,
+    /// DuckDB, or a caller's), served through one [`ScandalExec`].
     pub async fn try_from_mixed(
         store: Arc<dyn ObjectStore>,
         partitions: impl IntoIterator<Item = ScandalPartition>,
@@ -873,22 +869,15 @@ impl ScandalTableProvider {
         }))
         .await?;
         let mut objects = Vec::with_capacity(resolved.len());
-        let mut sidecars = Vec::new();
         let mut pending = Vec::with_capacity(resolved.len());
         for file in resolved {
             objects.push(file.object);
-            sidecars.extend(file.sidecars);
             pending.push(PendingFile {
                 format: file.format,
-                describe: file.describe,
                 has_deletes: file.has_deletes,
             });
         }
-        let storage = ScandalStorage::ObjectStore {
-            store,
-            objects: objects.into(),
-            sidecars: sidecars.into(),
-        };
+        let storage = ScandalStorage::object_store(store, objects);
         Self::register(storage, pending, config).await
     }
 

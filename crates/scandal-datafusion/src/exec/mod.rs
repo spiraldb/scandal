@@ -22,14 +22,12 @@ use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSe
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
-use futures::future::try_join_all;
-use futures::stream::FuturesUnordered;
-use futures::{StreamExt, TryStreamExt};
+use futures::TryStreamExt;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use scandal::compile::Blueprint;
 use scandal::format::{OrderedScanHint, PrunedZones, ScanHints, ScanRequest, ZoneOrderHint};
-use scandal::io::{IoIntent, IoLimits, IoScheduler, ObjectSpec};
+use scandal::io::{IoIntent, IoLimits, IoScheduler};
 use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan, ScanQuery};
 use scandal::scan::{OrderMode, Scan};
 use scandal::{ScanKvCache, ScanOptions};
@@ -1070,58 +1068,38 @@ impl ScandalExec {
         let planner = Arc::new(
             FilePlanner::new(
                 Arc::new(file_request),
-                self.config.lazy_footer_concurrency.max(1),
+                // Files opened at registration all expand at once; unopened ones a bounded
+                // number at a time, since each reads its footer first.
+                if self.lazy_files {
+                    self.config.lazy_footer_concurrency.max(1)
+                } else {
+                    usize::MAX
+                },
             )
             .with_blooms(runtime_bloom_opt, vx_bloom_idx_opt),
         );
 
-        let (pump, all_file_plans) = if self.lazy_files {
-            self.expand_lazy_files_bounded(&scheduler, coalesce, &planner)
-                .await?
+        // Every object is registered before any file opens, so a file opened by the scan finds
+        // its object's spec; the table plan is planned whole, in parts in its row domain.
+        let (pump, _) = if let Some(ref rt) = rt_opt {
+            let specs = register_storage_objects_with_runtime(&self.storage, rt, coalesce)
+                .map_err(vortex_to_df_err)?;
+            (Arc::clone(rt.pump()), specs)
         } else {
-            let (pump, obj_specs) = if let Some(ref rt) = rt_opt {
-                let specs = register_storage_objects_with_runtime(&self.storage, rt, coalesce)
+            let (io_driver, obj_specs) =
+                register_storage_objects(&self.storage, &scheduler, coalesce)
                     .map_err(vortex_to_df_err)?;
-                (Arc::clone(rt.pump()), specs)
-            } else {
-                let (io_driver, obj_specs) =
-                    register_storage_objects(&self.storage, &scheduler, coalesce)
-                        .map_err(vortex_to_df_err)?;
-                (
-                    SharedIoPump::new(Arc::clone(&scheduler), io_driver),
-                    obj_specs,
-                )
-            };
-            // One unit per object when the table plan has a node per object; otherwise (one node
-            // over many objects, such as an Iceberg table) the whole plan as one unit, which no
-            // feature that addresses rows by file can use.
-            let files = match self.table.files() {
-                files if files.len() == obj_specs.len() => files,
-                _ if with_row_addr || self.config.vortex_bloom_index.is_some() => {
-                    return Err(DataFusionError::NotImplemented(format!(
-                        "row addresses and bloom sidecars need one table node per object, not \
-                         {} nodes over {} objects",
-                        self.table.files().len(),
-                        obj_specs.len()
-                    )));
-                }
-                _ => std::slice::from_ref(self.table.plan()),
-            };
-            let open_futs = files.iter().enumerate().map(|(file_idx, file)| {
-                let sched = Arc::clone(&scheduler);
-                let pmp = Arc::clone(&pump);
-                let planner = Arc::clone(&planner);
-                async move {
-                    let io_scope = sched.scope();
-                    let mut io_session = sched.session(&io_scope);
-                    let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
-                    planner.plan(file_idx, file, &mut io_cx, &pmp).await
-                }
-            });
-            let plans = try_join_all(open_futs).await?;
-            (pump, plans)
+            (
+                SharedIoPump::new(Arc::clone(&scheduler), io_driver),
+                obj_specs,
+            )
         };
-
+        let all_file_plans = {
+            let io_scope = scheduler.scope();
+            let mut io_session = scheduler.session(&io_scope);
+            let mut io_cx = IoCx::new(&scheduler, &mut io_session, Some(&io_scope));
+            planner.plan(self.table.plan(), &mut io_cx, &pump).await?
+        };
         let fallback_dtype = all_file_plans
             .first()
             .and_then(|p| infer_plan_dtype(p).ok())
@@ -1200,145 +1178,6 @@ impl ScandalExec {
             is_cloud_coalesced,
             pruned,
         ))
-    }
-
-    /// Registers and plans files listed but not opened at registration, at most
-    /// `lazy_footer_concurrency` at a time.
-    async fn expand_lazy_files_bounded(
-        &self,
-        scheduler: &Arc<IoScheduler>,
-        coalesce: Option<scandal::io::CoalesceConfig>,
-        planner: &Arc<FilePlanner>,
-    ) -> DFResult<(Arc<SharedIoPump>, Vec<Arc<Plan>>)> {
-        let max_conc = self.config.lazy_footer_concurrency.max(1);
-        let rt_opt = self.config.runtime.clone();
-        match &self.storage {
-            ScandalStorage::ObjectStore { store, objects, .. } => {
-                let (pump, standalone_drv) = if let Some(ref rt) = rt_opt {
-                    (Arc::clone(rt.pump()), None)
-                } else {
-                    let rt_handle = tokio::runtime::Handle::try_current().ok();
-                    let driver = Arc::new(scandal_tokio::ObjectStoreDriver::new(
-                        Arc::clone(store),
-                        rt_handle,
-                    ));
-                    let io_driver: Arc<dyn scandal::host::HostIoDriver> =
-                        Arc::clone(&driver) as Arc<dyn scandal::host::HostIoDriver>;
-                    let pump = SharedIoPump::new(Arc::clone(scheduler), io_driver);
-                    (pump, Some(driver))
-                };
-
-                let total = objects.len();
-                let mut ordered: Vec<Option<Arc<Plan>>> = vec![None; total];
-                let mut futs = FuturesUnordered::new();
-                let mut next_idx = 0usize;
-
-                while next_idx < total || !futs.is_empty() {
-                    while next_idx < total && futs.len() < max_conc {
-                        let idx = next_idx;
-                        next_idx += 1;
-                        let entry = objects[idx].clone();
-                        let st = Arc::clone(store);
-                        let drv_opt = standalone_drv.as_ref().map(Arc::clone);
-                        let rt_inner = rt_opt.as_ref().map(Arc::clone);
-                        let sched = Arc::clone(scheduler);
-                        let pmp = Arc::clone(&pump);
-                        let planner = Arc::clone(planner);
-                        let file = Arc::clone(&self.table.files()[idx]);
-                        futs.push(async move {
-                            // A format reads an unknown length off its first (suffix) read.
-                            let (resolved_len, obj_ident) = (entry.size, entry.object_identity());
-                            // Registered before the file opens, so its open finds this spec.
-                            let _registered = if let Some(rt) = rt_inner {
-                                if obj_ident.version.is_some() {
-                                    rt.register_object_store_with_spec(
-                                        ObjectSpec::new(
-                                            obj_ident.clone(),
-                                            128,
-                                            coalesce,
-                                            resolved_len,
-                                        ),
-                                        st,
-                                        entry.path,
-                                    )
-                                } else {
-                                    rt.register_object_store_path(
-                                        st,
-                                        entry.path,
-                                        resolved_len,
-                                        128,
-                                        coalesce,
-                                    )
-                                }
-                            } else {
-                                let id = sched.register(ObjectSpec::new(
-                                    obj_ident.clone(),
-                                    128,
-                                    coalesce,
-                                    resolved_len,
-                                ));
-                                if let Some(drv) = drv_opt {
-                                    drv.register_path(id, entry.path);
-                                }
-                                id
-                            };
-                            let scope = sched.scope();
-                            let mut session = sched.session(&scope);
-                            let mut io = IoCx::new(&sched, &mut session, Some(&scope));
-                            let plan = planner.plan(idx, &file, &mut io, &pmp).await?;
-                            Ok::<(usize, Arc<Plan>), DataFusionError>((idx, plan))
-                        });
-                    }
-                    if let Some(res) = futs.next().await {
-                        let (idx, plan) = res?;
-                        ordered[idx] = Some(plan);
-                    }
-                }
-                let plans = ordered.into_iter().flatten().collect();
-                Ok((pump, plans))
-            }
-            ScandalStorage::LocalFiles { files } => {
-                let (pump, obj_specs) = if let Some(ref rt) = rt_opt {
-                    let specs = register_storage_objects_with_runtime(&self.storage, rt, coalesce)
-                        .map_err(vortex_to_df_err)?;
-                    (Arc::clone(rt.pump()), specs)
-                } else {
-                    let (io_driver, obj_specs) =
-                        register_storage_objects(&self.storage, scheduler, coalesce)
-                            .map_err(vortex_to_df_err)?;
-                    let pump = SharedIoPump::new(Arc::clone(scheduler), io_driver);
-                    (pump, obj_specs)
-                };
-                let total = obj_specs.len().min(files.len());
-                let mut ordered: Vec<Option<Arc<Plan>>> = vec![None; total];
-                let mut futs = FuturesUnordered::new();
-                let mut next_idx = 0usize;
-
-                while next_idx < total || !futs.is_empty() {
-                    while next_idx < total && futs.len() < max_conc {
-                        let idx = next_idx;
-                        next_idx += 1;
-                        let sched = Arc::clone(scheduler);
-                        let pmp = Arc::clone(&pump);
-                        let planner = Arc::clone(planner);
-                        let file = Arc::clone(&self.table.files()[idx]);
-                        futs.push(async move {
-                            let scope = sched.scope();
-                            let mut session = sched.session(&scope);
-                            let mut io = IoCx::new(&sched, &mut session, Some(&scope));
-                            let plan = planner.plan(idx, &file, &mut io, &pmp).await?;
-                            Ok::<(usize, Arc<Plan>), DataFusionError>((idx, plan))
-                        });
-                    }
-                    if let Some(res) = futs.next().await {
-                        let (idx, plan) = res?;
-                        ordered[idx] = Some(plan);
-                    }
-                }
-                let plans = ordered.into_iter().flatten().collect();
-                Ok((pump, plans))
-            }
-        }
     }
 
     async fn init_shared_state(&self) -> DFResult<SharedScanState> {

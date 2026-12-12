@@ -47,14 +47,12 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::TryStreamExt;
-use futures::future::try_join_all;
 use rustc_hash::FxHashMap;
 use scandal::ScanQuery;
 use scandal::budget::S3FifoCache;
 use scandal::compile::Blueprint;
-use scandal::format::{ScanHints, ScanRequest};
+use scandal::format::{PlanPart, ScanHints, ScanRequest};
 use scandal::io::{CoalesceConfig, IoLimits, IoRequest, IoScheduler, ReadTarget};
-use scandal::plan::LazyNode;
 use scandal::plan::{
     ColMask, EvalCx, Field as VxField, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx,
     LeafNode, Plan, PlanSequence, ReadBuffers, RowSet, SeekGranularity,
@@ -541,28 +539,34 @@ async fn hydrate_deferred_columns_via_random_probe(
         .coalesce
         .unwrap_or_else(CoalesceConfig::point_probe);
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-    let (io_driver, obj_specs) =
+    let (io_driver, _) =
         register_storage_objects(probe_source.storage(), &scheduler, Some(coalesce))
             .map_err(vortex_to_df_err)?;
     let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
 
     let sess = probe_source.vortex_session().clone();
-    // Every file is planned, unopened ones opening now, in the objects' order.
-    let files = probe_source.table().file_nodes()?;
-    if files.len() != obj_specs.len() {
-        return Err(DataFusionError::Internal(format!(
-            "a table of {} files over {} objects",
-            files.len(),
-            obj_specs.len()
-        )));
-    }
-    let open_futs = files.into_iter().map(|file| {
-        let sched = Arc::clone(&scheduler);
-        let pmp = Arc::clone(&pump);
-        async move { plan_for_row_addresses(file.as_ref(), &sched, &pmp).await }
-    });
-    let file_plans = try_join_all(open_futs).await?;
-
+    // The table is planned whole and unpruned, unopened files opening now, in parts in its row
+    // domain; each address, a table row number, is read from the part holding it.
+    let parts = plan_for_row_addresses(probe_source.table().plan(), &scheduler, &pump).await?;
+    let starts: Vec<u64> = parts.iter().map(|part| part.rows.start).collect();
+    let addrs = addrs
+        .into_iter()
+        .map(|addr| {
+            let row = addr.local_row;
+            let part = starts.partition_point(|&start| start <= row).checked_sub(1);
+            part.filter(|&part| parts[part].rows.contains(&row))
+                .and_then(|part| {
+                    Some(RowAddress::new(
+                        u32::try_from(part).ok()?,
+                        row - starts[part],
+                    ))
+                })
+                .ok_or_else(|| {
+                    DataFusionError::Internal(format!("row address {row} is outside the table"))
+                })
+        })
+        .collect::<DFResult<Vec<_>>>()?;
+    let file_plans = parts.into_iter().map(|part| part.plan).collect();
     let pre_open_metrics = pump.metrics();
     let proj_mask =
         ColMask::from_indices(deferred_table_cols.iter().copied().map(FieldId).collect());
@@ -1010,11 +1014,12 @@ pub(crate) fn extend_dtype_with_row_address(dtype: &DType) -> DType {
     )
 }
 
-pub(crate) fn wrap_file_plan_with_row_address(
+/// Wraps `plan`, the table's rows from `first_row` on, with each row's table row number.
+pub(crate) fn wrap_plan_with_row_address(
     plan: Arc<Plan>,
-    file_id: u32,
+    first_row: u64,
 ) -> VortexResult<Arc<Plan>> {
-    wrap_plan_at_offset(plan, file_id, 0)
+    wrap_plan_at_offset(plan, 0, first_row)
 }
 
 fn wrap_plan_at_offset(plan: Arc<Plan>, file_id: u32, base_row: u64) -> VortexResult<Arc<Plan>> {
@@ -1297,14 +1302,15 @@ impl LeafNode for EmptyExtendedLeaf {
     }
 }
 
-/// Plans all of cached `file`, unpruned, for reading rows by address.
+/// Plans all of the table `plan`, unpruned, for reading rows by address, in parts in its row
+/// domain, each planning all its rows.
 async fn plan_for_row_addresses(
-    file: &dyn LazyNode,
+    plan: &Arc<Plan>,
     scheduler: &Arc<IoScheduler>,
     pump: &Arc<SharedIoPump>,
-) -> DFResult<Arc<Plan>> {
+) -> DFResult<Vec<PlanPart>> {
     let blueprint =
-        Blueprint::compile(file.dtype(), None, ColMask::all()).map_err(vortex_to_df_err)?;
+        Blueprint::compile(plan.dtype(), None, ColMask::all()).map_err(vortex_to_df_err)?;
     let request = ScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
         row_address: true,
         random_access: true,
@@ -1313,7 +1319,8 @@ async fn plan_for_row_addresses(
     let scope = scheduler.scope();
     let mut session = scheduler.session(&scope);
     let mut io = IoCx::new(scheduler, &mut session, Some(&scope));
-    drive_with_pump(file.expand(&request, &mut io), pump)
+    let parts = drive_with_pump(plan.expand_parts(&request, &mut io, usize::MAX), pump)
         .await
-        .map_err(vortex_to_df_err)
+        .map_err(vortex_to_df_err)?;
+    Ok(parts)
 }
