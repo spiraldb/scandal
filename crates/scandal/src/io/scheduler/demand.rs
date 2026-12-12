@@ -1,6 +1,7 @@
 //! Per-object `Demand` state machine, priority seed rings, and bidirectional range coalescing.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 
 use hashbrown::HashMap;
@@ -88,6 +89,27 @@ pub(super) struct CoalescedSlab {
     pub(super) scopes: SmallVec<[ScopeId; 2]>,
     pub(super) sessions: SmallVec<[SessionId; 2]>,
     pub(super) _permit: Option<CachedPermit>,
+}
+
+impl CoalescedSlab {
+    /// Locate the newest full hit for a normalized key in this object's stripe.
+    /// Alignment is applied when delivering the slice, just as for held entries.
+    pub(super) fn lookup(
+        slabs: &VecDeque<Self>,
+        (read, placement): DemandKey,
+    ) -> Option<(&BufferHandle, Range<usize>)> {
+        let ByteRead::Range { offset, len, .. } = read else {
+            return None;
+        };
+        let end = offset.checked_add(u64::from(len))?;
+        let slab = slabs
+            .iter()
+            .rev()
+            .find(|s| s.placement == placement && s.offset <= offset && end <= s.end)?;
+        let start = usize::try_from(offset - slab.offset).ok()?;
+        let stop = start.checked_add(len as usize)?;
+        (stop <= slab.buffer.len()).then_some((&slab.buffer, start..stop))
+    }
 }
 
 pub(super) struct Demand {

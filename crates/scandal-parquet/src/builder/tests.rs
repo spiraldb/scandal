@@ -10,19 +10,26 @@ use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{ColMask, IoCx, LazyNode, Plan, PreloadedDeletes, RowSequence, RowSet, bound};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use super::{ParquetPlanBuilder, ParquetSession, StaticLiveRowsDeleteSource};
+use super::groups::StaticLiveRowsDeleteSource;
+use super::{ParquetPlanBuilder, ParquetSession};
 use crate::ParquetFile;
 use crate::metadata::pq_err;
 use crate::tests::run_sans_io;
 
 #[test]
 fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
-    // All four groups span [0, 2], but only groups 1 and 3 contain 1. Bloom filters
-    // remove the other two before the sequence assigns compact child ranges.
-    let values = Int32Array::from_iter_values((0..2048).map(|i| match i % 3 {
-        0 => 0,
-        1 if (i / 512) % 2 == 1 => 1,
-        _ => 2,
+    // Only groups 1 and 3 include the probe in their footer range. Their
+    // delete positions still count groups 0 and 2.
+    let values = Int32Array::from_iter_values((0..2048).map(|i| {
+        if (i / 512) % 2 == 0 {
+            3
+        } else {
+            match i % 3 {
+                0 => 0,
+                1 => 1,
+                _ => 2,
+            }
+        }
     }));
     let batch = RecordBatch::try_from_iter([("k", Arc::new(values) as ArrayRef)])
         .map_err(|e| vortex_err!("{e}"))?;
@@ -31,7 +38,6 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
         .set_data_page_row_count_limit(256)
         .set_write_batch_size(256)
         .set_statistics_enabled(EnabledStatistics::Page)
-        .set_bloom_filter_enabled(true)
         .build();
     let mut out = Vec::new();
     let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).map_err(pq_err)?;
@@ -66,7 +72,7 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
         .with_deletes(Arc::<StaticLiveRowsDeleteSource>::clone(&deletes));
     let (planned, _, _) = run_sans_io(&scheduler, &bytes, file.plan_file(&request, &mut io))?;
     let Plan::RowSequence(RowSequence::OnDemand(groups)) = planned.plan.as_ref() else {
-        vortex_bail!("expected lazy row groups after bloom pruning");
+        vortex_bail!("expected lazy row groups after footer pruning");
     };
     assert_eq!(groups.region_count(), 2);
     assert_eq!(

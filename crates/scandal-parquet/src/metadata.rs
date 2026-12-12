@@ -28,11 +28,11 @@ use vortex_session::VortexSession;
 
 use scandal::cache::PlanCacheIdentity;
 use scandal::compile::CompiledConjunct;
+use scandal::format::ScanRequest;
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity, Priority, ReadTarget};
-use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan};
+use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, LazyNode, Plan};
 
-use super::ParquetPlanBuilder;
-use super::bloom::ParquetBloomStore;
+use super::ParquetFile;
 use super::page_index::{PageIndexLeaves, PageIndexScan};
 use super::stats::ParquetStatsExtractor;
 
@@ -248,6 +248,33 @@ impl ParquetSchemaMap {
             root_leaf_ranges: Arc::from(root_leaf_ranges),
             leaf_to_root: Arc::from(leaf_to_root),
         })
+    }
+
+    /// Resolve projection and predicate dependencies without converting unused root types.
+    pub(crate) fn for_scan(
+        metadata: &Arc<ParquetMetaData>,
+        cols: &ColMask,
+        conjuncts: &[CompiledConjunct],
+        extra: &[FieldId],
+        session: &VortexSession,
+    ) -> VortexResult<Self> {
+        let schema = metadata.file_metadata().schema_descr();
+        let mut roots = extra.to_vec();
+        for mask in std::iter::once(cols).chain(conjuncts.iter().map(|c| &c.filter_cols)) {
+            if let Some(ids) = mask.indices() {
+                roots.extend_from_slice(ids);
+            } else if let Some(paths) = mask.field_masks() {
+                for (idx, field) in schema.root_schema().get_fields().iter().enumerate() {
+                    let name = scandal::plan::Field::Name(FieldName::from(field.name()));
+                    if !FieldMaskOps::step(paths, &name).is_empty() {
+                        roots.push(FieldId(idx));
+                    }
+                }
+            } else {
+                return Self::try_new(metadata, ArrowReaderOptions::new(), session);
+            }
+        }
+        Self::try_new_selective(metadata, ArrowReaderOptions::new(), Some(&roots), session)
     }
 
     /// Returns the cached `ArrowReaderMetadata` built without destructive `with_schema` overrides (preserves `INT96`!).
@@ -890,83 +917,16 @@ impl ParquetMetadataLoader {
         session: &VortexSession,
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
-        let resolved_proj_roots: Option<Vec<FieldId>> = if cols.is_all() {
-            None
-        } else if let Some(proj_ids) = cols.indices() {
-            Some(proj_ids.to_vec())
-        } else if let Some(masks) = cols.field_masks() {
-            let root_fields = base_meta
-                .file_metadata()
-                .schema_descr()
-                .root_schema()
-                .get_fields();
-            let mut ids = Vec::new();
-            for (idx, rf) in root_fields.iter().enumerate() {
-                let step = scandal::plan::FieldMaskOps::step(
-                    masks,
-                    &scandal::plan::Field::Name(scandal::plan::FieldName::from(rf.name())),
-                );
-                if !step.is_empty() {
-                    ids.push(FieldId(idx));
-                }
-            }
-            Some(ids)
-        } else {
-            None
-        };
-        let selective_roots: Option<Vec<FieldId>> = match resolved_proj_roots {
-            Some(mut roots) => {
-                roots.extend_from_slice(extra_indexed_cols);
-                let mut all_needed = false;
-                for c in conjuncts {
-                    if let Some(f_ids) = c.filter_cols.indices() {
-                        roots.extend_from_slice(f_ids);
-                    } else if let Some(f_masks) = c.filter_cols.field_masks() {
-                        let root_fields = base_meta
-                            .file_metadata()
-                            .schema_descr()
-                            .root_schema()
-                            .get_fields();
-                        for (idx, rf) in root_fields.iter().enumerate() {
-                            let step = scandal::plan::FieldMaskOps::step(
-                                f_masks,
-                                &scandal::plan::Field::Name(scandal::plan::FieldName::from(
-                                    rf.name(),
-                                )),
-                            );
-                            if !step.is_empty() {
-                                roots.push(FieldId(idx));
-                            }
-                        }
-                    } else {
-                        all_needed = true;
-                        break;
-                    }
-                }
-                if all_needed { None } else { Some(roots) }
-            }
-            None => None,
-        };
-        let schema_map = ParquetSchemaMap::try_new_selective(
-            &base_meta,
-            ArrowReaderOptions::new(),
-            selective_roots.as_deref(),
-            session,
-        )?;
+        let schema_map =
+            ParquetSchemaMap::for_scan(&base_meta, cols, conjuncts, extra_indexed_cols, session)?;
 
-        // Tier 1: Prune RowGroups via hardened footer min/max/null statistics (0 extra I/O).
-        let tier1_rgs =
+        // Only resident facts can reject groups during file discovery.
+        let surviving_rgs =
             ParquetStatsExtractor::prune_row_groups(&base_meta, &schema_map, conjuncts, session)?;
-        if tier1_rgs.is_empty() {
-            return Ok((base_meta, schema_map, tier1_rgs));
+        if surviving_rgs.is_empty() {
+            return Ok((base_meta, schema_map, surviving_rgs));
         }
 
-        // Tier 2: Probe SBBF Bloom filters BEFORE fetching any ColumnIndex/OffsetIndex (`#151`)
-        // so a Bloom miss skips BOTH data pages AND page-index I/O!
-        let bloom_store = ParquetBloomStore::new(self.object_id, Arc::clone(&base_meta));
-        let surviving_rgs = bloom_store
-            .prune_row_groups(&tier1_rgs, conjuncts, &schema_map, io)
-            .await?;
         let Some(leaves) = PageIndexLeaves::for_scan(
             &base_meta,
             &schema_map,
@@ -996,8 +956,8 @@ impl ParquetMetadataLoader {
     }
 }
 
-/// Lazy file-level Parquet node (`Plan::Lazy`) that defers footer + selective page-index loading
-/// until `Scout` / `Splitter` expansion.
+/// A scheduler-bound file that opens its footer at expansion and delegates planning
+/// to the same path as an already opened [`ParquetFile`].
 #[derive(Debug)]
 pub struct ParquetLazyFileNode {
     object_id: ObjectId,
@@ -1009,7 +969,7 @@ pub struct ParquetLazyFileNode {
     exact_rows: bool,
     dtype: DType,
     session: VortexSession,
-    expected_workers: usize,
+    expected_workers: Option<usize>,
 }
 
 impl ParquetLazyFileNode {
@@ -1043,13 +1003,12 @@ impl ParquetLazyFileNode {
             exact_rows: false,
             dtype,
             session,
-            expected_workers: ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS,
+            expected_workers: None,
         }
     }
 
     /// Creates a `ParquetLazyFileNode` with an already-parsed footer, skipping the footer I/O
-    /// and Thrift parse during expansion while still loading `ColumnIndex`/`OffsetIndex` and
-    /// pruning row groups.
+    /// and Thrift parse during expansion. Page indexes remain optional.
     #[must_use]
     pub fn with_preloaded_footer(
         object_id: ObjectId,
@@ -1068,7 +1027,7 @@ impl ParquetLazyFileNode {
             row_count,
             dtype,
             session,
-            expected_workers: ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS,
+            expected_workers: None,
         }
     }
 
@@ -1086,7 +1045,7 @@ impl ParquetLazyFileNode {
             exact_rows: false,
             dtype,
             session,
-            expected_workers: ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS,
+            expected_workers: None,
         }
     }
 
@@ -1107,11 +1066,11 @@ impl ParquetLazyFileNode {
     /// Sets the expected worker count used for row-group splitting during expansion.
     #[must_use]
     pub const fn with_expected_workers(mut self, expected_workers: usize) -> Self {
-        self.expected_workers = if expected_workers == 0 {
+        self.expected_workers = Some(if expected_workers == 0 {
             1
         } else {
             expected_workers
-        };
+        });
         self
     }
 }
@@ -1142,97 +1101,53 @@ impl LazyNode for ParquetLazyFileNode {
 
     fn expand<'a>(
         &'a self,
-        request: &'a scandal::format::ScanRequest,
+        request: &'a ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        let query = &*request.query_for(self.dtype());
-        // An enclosing delete mask or row-address consumer needs every file
-        // position. Use the same decision for footer, page and Bloom pruning.
-        let conjuncts = if request.allows_open_pruning() {
-            request.open_conjuncts()
-        } else {
-            &[]
-        };
-        let masks = query.field_masks();
-        let (cols, dynamic_zone_cols) = if masks.iter().any(scandal::plan::FieldMask::matches_all) {
-            (ColMask::all(), Vec::new())
-        } else {
-            let root_ids: Vec<FieldId> =
-                scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
-                    .into_iter()
-                    .map(FieldId)
-                    .collect();
-            let dynamic_zone_cols = if conjuncts.is_empty() {
-                root_ids.clone()
-            } else {
-                Vec::new()
-            };
-            // Preserve nested `FieldMask`s on `ColMask` while keeping `indices()` populated for `selective_roots`!
-            let col_mask = if masks.iter().all(|m| match m {
-                scandal::plan::FieldMask::All => true,
-                scandal::plan::FieldMask::Prefix(fp) | scandal::plan::FieldMask::Exact(fp) => {
-                    fp.parts().len() <= 1
-                }
-            }) {
-                ColMask::from_indices(root_ids)
-            } else {
-                ColMask::from_masks(masks.to_vec())
-            };
-            (col_mask, dynamic_zone_cols)
-        };
         Box::pin(async move {
-            let sub_scope = io.child_scope();
-            let mut sub_sess = sub_scope.session();
-            let mut sub_io = IoCx::new(&sub_scope, &mut sub_sess);
+            let scope = io.child_scope();
+            let mut session = scope.session();
+            let mut io = IoCx::new(&scope, &mut session);
+            let resolved;
             let loader = match &self.loader {
-                Some(loader) => loader.clone(),
-                None => ParquetMetadataLoader::resolve(self.object_id, &mut sub_io).await?,
+                Some(loader) => loader,
+                None => {
+                    resolved = ParquetMetadataLoader::resolve(self.object_id, &mut io).await?;
+                    &resolved
+                }
             };
-            let (meta, schema_map, surviving_rgs) = if let Some(preloaded) = &self.preloaded_footer
-            {
-                loader
-                    .load_pruned_from_footer(
-                        Arc::clone(preloaded),
-                        None,
-                        &cols,
-                        conjuncts,
-                        &[],
-                        true,
-                        &self.session,
-                        &mut sub_io,
-                    )
-                    .await?
-            } else {
-                loader
-                    .load_pruned(&cols, conjuncts, &self.session, &mut sub_io)
-                    .await?
-            };
+            let file = ParquetFile::open_for_scan(
+                loader,
+                self.preloaded_footer.as_ref(),
+                request,
+                self.session.clone(),
+                &mut io,
+            )
+            .await?;
             // A listed file's schema was taken from another file: hold it to that schema.
             if self.loader.is_none() {
                 vortex_ensure!(
-                    matches_table_schema(schema_map.vortex_dtype(), &self.dtype),
+                    matches_table_schema(file.dtype(), &self.dtype),
                     "Parquet file schema {} does not match the table schema {}",
-                    schema_map.vortex_dtype(),
+                    file.dtype(),
                     self.dtype
                 );
             }
-            let resolved_identity = self.object_identity.clone().or_else(|| {
-                sub_scope
-                    .scheduler()
-                    .registration(loader.object_id)
-                    .map(|spec| spec.identity)
+            let tuned = self.expected_workers.map(|workers| {
+                let mut tuning = request.tuning.clone();
+                tuning.expected_workers = workers;
+                request.clone().with_tuning(tuning)
             });
-            ParquetPlanBuilder::new(self.session.clone(), loader.object_id)
-                .with_object_identity_opt(resolved_identity)
-                .with_file_len(loader.file_len)
-                .with_file_deletes(request.deletes.clone())
-                .with_surviving_row_groups(surviving_rgs)
-                .with_conjuncts(conjuncts.to_vec())
-                .with_projected_cols(cols)
-                .with_dynamic_zone_cols(dynamic_zone_cols)
-                .with_expected_workers(self.expected_workers)
-                .build_pruned_with_schema_map(meta, schema_map, &mut sub_io)
-                .await
+            let request = tuned.as_ref().unwrap_or(request);
+            let plan = file
+                .plan_bound(
+                    self.object_id,
+                    request,
+                    &mut io,
+                    self.object_identity.clone(),
+                )
+                .await?;
+            Ok(plan.into_plan(request))
         })
     }
 }

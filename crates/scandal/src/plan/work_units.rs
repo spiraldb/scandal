@@ -31,7 +31,9 @@ impl Plan {
             Self::Lazy(_) => true,
             Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.has_lazy_nodes(),
             Self::RowSequence(RowSequence::Stored(children)) => children.has_lazy_nodes(),
-            Self::RowSequence(RowSequence::OnDemand(source)) => source.may_open_files(),
+            // A partition can expose more work without opening another file.
+            // For example a Parquet row group can split into page windows.
+            Self::RowSequence(RowSequence::OnDemand(_)) => true,
             Self::Struct { .. }
             | Self::List { .. }
             | Self::Dict { .. }

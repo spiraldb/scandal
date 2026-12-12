@@ -32,7 +32,7 @@ pub(in crate::scan) struct Planner {
     pub(in crate::scan) proofs: Vec<Option<CachedDynamicProofs>>,
     cached_lazy_query: Option<(DType, Vec<Option<u64>>, Expansion)>,
     /// Prepared static indexes live only for this cursor.
-    prepared_indexes: FxHashMap<PreparedKey, Option<Prepared>>,
+    prepared_indexes: FxHashMap<PreparedKey, Prepared>,
 }
 
 impl Planner {
@@ -124,7 +124,7 @@ impl Planner {
     ) -> Option<Prepared> {
         let key = (PinnedArcKey::new(Arc::clone(evidence)), c_idx);
         if let Some(cached) = self.prepared_indexes.get(&key) {
-            return cached.clone();
+            return Some(cached.clone());
         }
         let prepared = self
             .request
@@ -132,14 +132,14 @@ impl Planner {
             .conjuncts
             .get(c_idx)
             .and_then(|conj| evidence.prepare_index(conj))
-            .map(|(cost, idx)| (cost, Arc::from(idx)));
+            .map(|(cost, idx)| (cost, Arc::from(idx)))?;
         // A pinned source can own a whole file. Bound the working set even
         // on a long sequence of distinct sources.
         if self.prepared_indexes.len() >= Self::MAX_PREPARED {
             self.prepared_indexes.clear();
         }
         self.prepared_indexes.insert(key, prepared.clone());
-        prepared
+        Some(prepared)
     }
 
     pub(in crate::scan) fn residuals<'a>(

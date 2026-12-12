@@ -31,6 +31,7 @@ pub struct ScanSpec {
     table_dtype: Option<DType>,
     opaque: bool,
     preserve_positions: bool,
+    require_field_tables: bool,
     /// What the engine needs of the plan: a format honours each or fails the plan.
     pub needs: ScanNeeds,
     /// How the engine would like the plan laid out: a format may ignore any of it.
@@ -98,11 +99,31 @@ impl ScanRequest {
             table_dtype: None,
             opaque: false,
             preserve_positions: false,
+            require_field_tables: false,
             needs: ScanNeeds::default(),
             tuning: ScanTuning::default(),
             deletes: None,
         }
         .bind()
+    }
+
+    /// The consumer rewrites field tables synchronously after expanding a file.
+    /// Preserve lazy partitions, but expose each partition's fields when it is
+    /// materialized. A positional scan alone does not require this.
+    #[must_use]
+    pub fn with_materialized_fields(mut self) -> Self {
+        self.spec.require_field_tables = true;
+        self
+    }
+
+    /// Whether the consumer needs to inspect fields before worker execution.
+    #[must_use]
+    pub fn requires_field_tables(&self) -> bool {
+        self.require_field_tables
+            || self.tuning.random_access
+            || self.needs.ordered.is_some()
+            || self.needs.zone_order.is_some()
+            || !self.needs.finest_zones.is_empty()
     }
 
     /// Resolve the compiled dependencies against a table schema before file expansion.
@@ -286,7 +307,7 @@ impl ScanRequest {
         }
     }
 
-    /// Asks the format to attach its membership indexes, counting their probes in `counters`.
+    /// Count probes made by this execution. This does not request index acquisition.
     #[must_use]
     pub fn with_index_probes(mut self, counters: Arc<IndexProbeCounters>) -> Self {
         self.index_probes = Some(counters);

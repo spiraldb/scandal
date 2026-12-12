@@ -786,9 +786,7 @@ impl ScandalExec {
 
         let is_ordered_scan = self.ordered_sort_spec.is_some();
         let with_row_addr = self.with_row_address;
-        let one_zone = is_ordered_scan
-            || self.runtime_bloom.is_some()
-            || self.config.vortex_bloom_index.is_some();
+        let preserve_sidecar_zones = self.config.vortex_bloom_index.is_some();
 
         let base_table_dtype = self
             .vortex_session
@@ -934,6 +932,10 @@ impl ScandalExec {
                 zone_aggregation: false,
                 dict_cols: extra_dict_cols.to_vec(),
             });
+        if with_row_addr {
+            // The row-address adapter annotates field tables synchronously.
+            file_request = file_request.with_materialized_fields();
+        }
         if let Some(attachment) = &self.runtime_bloom {
             file_request = file_request.with_index_probes(attachment.index_probes());
         }
@@ -1002,7 +1004,7 @@ impl ScandalExec {
                 .unwrap_or(fallback_dtype);
             let children = if is_ordered_scan {
                 flatten_multi_file_morsels(live_file_plans, false)
-            } else if !one_zone {
+            } else if !preserve_sidecar_zones {
                 flatten_multi_file_morsels(live_file_plans, !local && self.limit.is_none())
             } else {
                 live_file_plans

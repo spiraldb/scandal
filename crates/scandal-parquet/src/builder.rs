@@ -1,12 +1,10 @@
 //! `ParquetSession`, `ParquetPlanBuilder`, and `ParquetIoPump` entry points for sans-IO Parquet lowering.
 
 use std::ops::Range;
-use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use bytes::Bytes;
-use futures::future::BoxFuture;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 #[cfg(test)]
@@ -14,7 +12,6 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::DType;
 use vortex_array::dtype::session::DTypeSession;
 use vortex_array::memory::MemorySession;
 use vortex_array::optimizer::kernels::KernelSession;
@@ -30,19 +27,21 @@ use vortex_session::VortexSession;
 use vortex_temporal::initialize as init_temporal;
 use vortex_uuid::initialize as init_uuid;
 
-use scandal::ScanQuery;
+mod groups;
+use groups::RowGroups;
 use scandal::compile::CompiledConjunct;
 use scandal::io::{ByteRead, IoScheduler, ObjectId, ObjectIdentity, PhysicalRead, ReadResult};
-use scandal::plan::{
-    ColMask, DeleteSource, FieldId, IoCx, PartitionIndex, PartitionSource, Plan, RowSet,
-};
+use scandal::plan::{ColMask, DeleteSource, FieldId, Plan, RowSet};
 
 use crate::bloom::ParquetBloomStore;
-use crate::chunk::{ParquetRowGroupFieldTable, ParquetRowGroupShared, SharedRowGroupDictCache};
+use crate::format::PageRefinement;
 #[cfg(test)]
 use crate::metadata::ParquetMetadataLoader;
 use crate::metadata::ParquetSchemaMap;
-use crate::stats::{ParquetStatsExtractor, ParquetZoneSource, RowGroupZoneCache};
+use crate::stats::{ParquetStatsExtractor, ParquetZoneSource};
+use scandal::format::IndexProbeCounters;
+#[cfg(test)]
+use scandal::plan::IoCx;
 
 #[cfg(test)]
 mod tests;
@@ -96,7 +95,9 @@ pub(crate) struct ParquetPlanBuilder {
     dynamic_zone_cols: Vec<FieldId>,
     skip_runtime_zone_index: bool,
     file_deletes: Option<Arc<dyn DeleteSource>>,
-    bloom_store: Option<Arc<ParquetBloomStore>>,
+    counters: Option<Arc<IndexProbeCounters>>,
+    pages: Option<Arc<PageRefinement>>,
+    pub(crate) membership_leaves: Vec<usize>,
 }
 
 impl ParquetPlanBuilder {
@@ -163,7 +164,9 @@ impl ParquetPlanBuilder {
             dynamic_zone_cols: Vec::new(),
             skip_runtime_zone_index: false,
             file_deletes: None,
-            bloom_store: None,
+            counters: None,
+            pages: None,
+            membership_leaves: Vec::new(),
         }
     }
 
@@ -204,20 +207,28 @@ impl ParquetPlanBuilder {
         self
     }
 
-    /// Reads bloom filters through `store`, which may already hold those an earlier pruning pass
-    /// of the same file read, rather than through a store of the plan's own.
-    #[must_use]
-    pub fn with_bloom_store(mut self, store: Arc<ParquetBloomStore>) -> Self {
-        self.bloom_store = Some(store);
+    pub(crate) fn with_probe_counters(mut self, counters: Option<Arc<IndexProbeCounters>>) -> Self {
+        self.counters = counters;
         self
     }
 
-    /// The bloom store the plan reads through: the one [`Self::with_bloom_store`] gave, or a new
-    /// one over `metadata`.
-    fn take_bloom_store(&mut self, metadata: &Arc<ParquetMetaData>) -> Arc<ParquetBloomStore> {
-        self.bloom_store.take().unwrap_or_else(|| {
-            Arc::new(ParquetBloomStore::new(self.object_id, Arc::clone(metadata)))
+    pub(crate) fn with_membership_leaves(mut self, leaves: Vec<usize>) -> Self {
+        self.membership_leaves = leaves;
+        self
+    }
+
+    pub(super) fn has_membership(&self, metadata: &ParquetMetaData, group: usize) -> bool {
+        let cols = metadata.row_group(group).columns();
+        self.membership_leaves.iter().any(|&leaf| {
+            cols.get(leaf)
+                .and_then(ParquetBloomStore::filter_bytes)
+                .is_some()
         })
+    }
+
+    pub(crate) fn with_page_refinement(mut self, pages: PageRefinement) -> Self {
+        self.pages = Some(Arc::new(pages));
+        self
     }
 
     /// File deletes address physical rows, including groups removed by pruning. Sequence
@@ -368,7 +379,7 @@ impl ParquetPlanBuilder {
     }
 
     #[cfg(test)]
-    /// Runs two-phase sans-IO metadata + selective page-index + Bloom/page pruning via `IoCx`
+    /// Runs two-phase sans-IO metadata + selective page-index pruning via `IoCx`
     /// and lowers the pruned `Plan`.
     pub async fn open_pruned(
         self,
@@ -394,70 +405,7 @@ impl ParquetPlanBuilder {
             .with_surviving_row_groups(surviving_rgs)
             .with_conjuncts(conjuncts.to_vec())
             .with_projected_cols(cols.clone())
-            .build_pruned_with_schema_map(meta, schema_map, io)
-            .await
-    }
-
-    /// Lowers `metadata` + `schema_map` after evaluating async Bloom + `ColumnIndex` page pruning via `IoCx`.
-    pub async fn build_pruned_with_schema_map(
-        mut self,
-        metadata: Arc<ParquetMetaData>,
-        schema_map: ParquetSchemaMap,
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<Arc<Plan>> {
-        self.has_explicit_conjuncts = true;
-        if self.conjuncts.is_empty() {
-            return self.build_with_schema_map(metadata, schema_map);
-        }
-        let rg_indices: Vec<usize> = match self.surviving_row_groups {
-            Some(ref rgs) => rgs.clone(),
-            None => (0..metadata.num_row_groups()).collect(),
-        };
-        let relevant_leaves = self.compute_relevant_zone_leaves(&metadata, &schema_map);
-        let needs_bloom_io = rg_indices.iter().any(|&rg_idx| {
-            if rg_idx >= metadata.num_row_groups() {
-                return false;
-            }
-            let rg_meta = metadata.row_group(rg_idx);
-            match relevant_leaves.as_deref() {
-                Some(leaves) => leaves
-                    .iter()
-                    .any(|&leaf_idx| rg_meta.column(leaf_idx).bloom_filter_offset().is_some()),
-                None => rg_meta
-                    .columns()
-                    .iter()
-                    .any(|col| col.bloom_filter_offset().is_some()),
-            }
-        });
-        if !needs_bloom_io {
-            return self.build_with_schema_map(metadata, schema_map);
-        }
-        let bloom_store = self.take_bloom_store(&metadata);
-        let mut live_per_rg = Vec::with_capacity(rg_indices.len());
-        for &rg_idx in &rg_indices {
-            if rg_idx >= metadata.num_row_groups() {
-                continue;
-            }
-            let zones = ParquetZoneSource::new(
-                rg_idx,
-                Arc::clone(&metadata),
-                schema_map.clone(),
-                self.session.clone(),
-                Arc::clone(&bloom_store),
-            )
-            .with_relevant_leaves(relevant_leaves.clone());
-            let live = zones.prune(&self.conjuncts, io).await?;
-            if !live.is_empty() {
-                live_per_rg.push((rg_idx, Some(live), Some(zones.shared_cache())));
-            }
-        }
-        self.build_from_live_rgs(
-            metadata,
-            schema_map,
-            bloom_store,
-            live_per_rg,
-            relevant_leaves,
-        )
+            .build_with_schema_map(meta, schema_map)
     }
 
     #[cfg(test)]
@@ -474,198 +422,49 @@ impl ParquetPlanBuilder {
         metadata: Arc<ParquetMetaData>,
         schema_map: ParquetSchemaMap,
     ) -> VortexResult<Arc<Plan>> {
-        let bloom_store = self.take_bloom_store(&metadata);
-        let mut rg_indices = self
+        let groups = self
             .surviving_row_groups
             .take()
             .unwrap_or_else(|| (0..metadata.num_row_groups()).collect());
-        rg_indices.retain(|&idx| {
-            idx < metadata.num_row_groups() && metadata.row_group(idx).num_rows() > 0
-        });
-        let relevant_leaves = self.compute_relevant_zone_leaves(&metadata, &schema_map);
-        if rg_indices.len() > 1 {
-            let projected_leaves =
-                self.compute_projected_leaves(&metadata, &schema_map, relevant_leaves.as_deref());
-            let file_row_offsets = self.file_row_offsets(&metadata);
-            let mut rg_row_offsets = Vec::with_capacity(rg_indices.len());
-            let mut total_rows = 0u64;
-            for &rg_idx in &rg_indices {
-                rg_row_offsets.push(total_rows);
-                let rg_rows = u64::try_from(metadata.row_group(rg_idx).num_rows()).unwrap_or(0);
-                total_rows = total_rows.saturating_add(rg_rows);
-            }
-            return Ok(Plan::from_partition_source(Arc::new(
-                ParquetRowGroupSequence {
-                    builder: self,
-                    metadata,
-                    schema_map: Arc::new(schema_map),
-                    bloom_store,
-                    rg_indices,
-                    file_row_offsets,
-                    rg_row_offsets,
-                    total_rows,
-                    relevant_leaves,
-                    projected_leaves,
-                    next_share_id: Arc::new(AtomicU64::new(1)),
-                },
-            )));
-        }
-
-        let mut live_per_rg = Vec::with_capacity(rg_indices.len());
-        for rg_idx in rg_indices {
-            if self.conjuncts.is_empty() {
-                live_per_rg.push((rg_idx, None, None));
-            } else {
-                let zones = ParquetZoneSource::new(
-                    rg_idx,
-                    Arc::clone(&metadata),
-                    schema_map.clone(),
-                    self.session.clone(),
-                    Arc::clone(&bloom_store),
-                )
-                .with_relevant_leaves(relevant_leaves.clone());
-                let live = zones.prune_pages_sync(&self.conjuncts)?;
-                if !live.is_empty() {
-                    live_per_rg.push((rg_idx, Some(live), Some(zones.shared_cache())));
-                }
+        let mut positions = Vec::with_capacity(groups.len());
+        let mut total_rows = 0u64;
+        for id in groups {
+            let group = metadata
+                .row_groups()
+                .get(id)
+                .ok_or_else(|| vortex_err!("unknown row group {id}"))?;
+            let rows = u64::try_from(group.num_rows())?;
+            if rows > 0 {
+                positions.push((id, total_rows));
+                total_rows = total_rows
+                    .checked_add(rows)
+                    .ok_or_else(|| vortex_err!("Parquet row count overflow"))?;
             }
         }
-        self.build_from_live_rgs(
-            metadata,
-            schema_map,
-            bloom_store,
-            live_per_rg,
-            relevant_leaves,
-        )
-    }
-
-    fn build_from_live_rgs(
-        self,
-        metadata: Arc<ParquetMetaData>,
-        schema_map: ParquetSchemaMap,
-        bloom_store: Arc<ParquetBloomStore>,
-        live_per_rg: Vec<(usize, Option<RowSet>, Option<RowGroupZoneCache>)>,
-        relevant_leaves: Option<Arc<[usize]>>,
-    ) -> VortexResult<Arc<Plan>> {
-        let arrow_meta = schema_map.arrow_metadata().clone();
-        let effective_file_len = self.file_len.unwrap_or(u64::MAX);
-        let next_share_id = Arc::new(AtomicU64::new(1));
-
-        let num_surviving_rgs = live_per_rg.len();
-        let total_surviving_rows: u64 = live_per_rg
-            .iter()
-            .map(|(rg_idx, _, _)| {
-                u64::try_from(metadata.row_group(*rg_idx).num_rows()).unwrap_or(0)
-            })
-            .sum();
-        let projected_leaves =
-            self.compute_projected_leaves(&metadata, &schema_map, relevant_leaves.as_deref());
-        let shared_schema_map = Arc::new(schema_map);
-        let mut rg_plans = Vec::with_capacity(num_surviving_rgs);
-
-        let file_row_offsets = self.file_row_offsets(&metadata);
-        for (rg_idx, live_opt, cache_opt) in live_per_rg {
-            let rg_rows = u64::try_from(metadata.row_group(rg_idx).num_rows()).unwrap_or(0);
-            if rg_rows == 0 {
-                continue;
-            }
-
-            let rg_zone_cache = cache_opt.unwrap_or_default();
-            let shared_dicts = Arc::new(SharedRowGroupDictCache::new());
-            let shared_rg = Arc::new(ParquetRowGroupShared {
-                object_id: self.object_id,
-                object_identity: self.object_identity.clone(),
-                file_len: effective_file_len,
-                row_group_idx: rg_idx,
-                rg_rows,
-                metadata: Arc::clone(&metadata),
-                arrow_meta: arrow_meta.clone(),
-                schema_map: Arc::clone(&shared_schema_map),
-                session: self.session.clone(),
-                next_share_id: Arc::clone(&next_share_id),
-                shared_dicts,
-            });
-            let windows = self.compute_row_group_windows(
-                &metadata,
-                &shared_schema_map,
-                rg_idx,
-                rg_rows,
-                live_opt.as_ref(),
-                num_surviving_rgs,
-                total_surviving_rows,
-                projected_leaves.as_deref(),
-            );
-            if windows.is_empty() {
-                continue;
-            }
-
-            for win in windows {
-                let win_len = win.end.saturating_sub(win.start);
-                if win_len == 0 {
-                    continue;
-                }
-                let first_row = file_row_offsets
-                    .as_ref()
-                    .map_or(0, |offsets| offsets[rg_idx] + win.start);
-
-                let need_zones =
-                    !self.skip_runtime_zone_index || !self.dynamic_zone_cols.is_empty();
-                let zones = need_zones.then(|| {
-                    Arc::new(
-                        ParquetZoneSource::new_for_windows_with_cache(
-                            rg_idx,
-                            slice::from_ref(&win),
-                            Arc::clone(&metadata),
-                            (*shared_schema_map).clone(),
-                            self.session.clone(),
-                            Arc::clone(&bloom_store),
-                            rg_zone_cache.clone(),
-                        )
-                        .with_relevant_leaves(relevant_leaves.clone()),
-                    )
-                });
-
-                let table = ParquetRowGroupFieldTable::from_shared(Arc::clone(&shared_rg), win)
-                    .with_sorted_key_col(self.sorted_key_col)
-                    .with_dict_pushdown_cols(self.dict_pushdown_cols.clone())
-                    .with_dynamic_zone_source(
-                        zones
-                            .as_ref()
-                            .filter(|_| !self.dynamic_zone_cols.is_empty())
-                            .map(Arc::clone),
-                        self.dynamic_zone_cols.clone(),
-                    );
-
-                let data_plan = Arc::new(Plan::Struct {
-                    row_count: win_len,
-                    fields: Arc::new(table),
-                })
-                .with_file_deletes(self.file_deletes.as_ref(), first_row);
-
-                if let Some(evidence) = zones.filter(|_| !self.skip_runtime_zone_index) {
-                    rg_plans.push(Arc::new(Plan::Indexed {
-                        data: data_plan,
-                        evidence,
-                    }));
-                } else {
-                    rg_plans.push(data_plan);
-                }
-            }
-        }
-
-        if rg_plans.is_empty() {
+        if positions.is_empty() {
             return Ok(Arc::new(Plan::Empty {
-                dtype: shared_schema_map.vortex_dtype().clone(),
+                dtype: schema_map.vortex_dtype().clone(),
             }));
         }
-
-        if rg_plans.len() == 1
-            && let Some(only) = rg_plans.pop()
-        {
-            return Ok(only);
-        }
-
-        Plan::try_from_partitions(shared_schema_map.vortex_dtype().clone(), rg_plans)
+        let relevant_leaves = self.compute_relevant_zone_leaves(&metadata, &schema_map);
+        let projected_leaves =
+            self.compute_projected_leaves(&metadata, &schema_map, relevant_leaves.as_deref());
+        let layout = RowGroups {
+            file_row_offsets: self.file_row_offsets(&metadata),
+            bloom_store: Arc::new(
+                ParquetBloomStore::new(self.object_id, Arc::clone(&metadata))
+                    .with_counters(self.counters.take()),
+            ),
+            metadata,
+            schema_map: Arc::new(schema_map),
+            positions,
+            total_rows,
+            relevant_leaves,
+            projected_leaves,
+            next_share_id: Arc::new(AtomicU64::new(1)),
+            builder: self,
+        };
+        layout.into_plan()
     }
 
     /// Partitions a seekable RowGroup (`OffsetIndex` present) into parallel morsel windows over
@@ -851,228 +650,6 @@ impl ParquetPlanBuilder {
             }
         }
         windows
-    }
-}
-
-/// On-demand synchronous [`PartitionSource`] over surviving RowGroups of a Parquet file.
-///
-/// Materializes per-RowGroup `ColumnIndex` page pruning, `OffsetIndex` window splitting, and
-/// `ParquetRowGroupShared` / `ParquetZoneSource` construction lazily when a worker claims `idx`.
-#[derive(Debug)]
-struct ParquetRowGroupSequence {
-    builder: ParquetPlanBuilder,
-    metadata: Arc<ParquetMetaData>,
-    schema_map: Arc<ParquetSchemaMap>,
-    bloom_store: Arc<ParquetBloomStore>,
-    rg_indices: Vec<usize>,
-    file_row_offsets: Option<Vec<u64>>,
-    rg_row_offsets: Vec<u64>,
-    total_rows: u64,
-    relevant_leaves: Option<Arc<[usize]>>,
-    projected_leaves: Option<Arc<[usize]>>,
-    next_share_id: Arc<AtomicU64>,
-}
-
-#[derive(Debug)]
-struct StaticLiveRowsDeleteSource {
-    live: RowSet,
-}
-
-impl DeleteSource for StaticLiveRowsDeleteSource {
-    fn preloaded(&self) -> scandal::plan::PreloadedDeletes<'_> {
-        scandal::plan::PreloadedDeletes::Included(&self.live)
-    }
-
-    fn fetch_deleted(
-        &self,
-        surviving: &RowSet,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<RowSet>> {
-        let deleted = surviving.difference(&self.live);
-        Box::pin(async move { Ok(deleted) })
-    }
-}
-
-impl PartitionSource for ParquetRowGroupSequence {
-    fn may_open_files(&self) -> bool {
-        false
-    }
-
-    fn region_count(&self) -> usize {
-        self.rg_indices.len()
-    }
-
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
-        Some(self)
-    }
-
-    fn dtype(&self) -> &DType {
-        self.schema_map.vortex_dtype()
-    }
-
-    fn materialize(
-        &self,
-        idx: usize,
-        _runtime_query: Option<&ScanQuery>,
-    ) -> VortexResult<Arc<Plan>> {
-        let Some(&rg_idx) = self.rg_indices.get(idx) else {
-            return Err(vortex_err!(
-                "ParquetRowGroupSequence index {idx} out of bounds (len={})",
-                self.rg_indices.len()
-            ));
-        };
-        let rg_rows = u64::try_from(self.metadata.row_group(rg_idx).num_rows()).unwrap_or(0);
-        if rg_rows == 0 {
-            return Ok(Arc::new(Plan::Empty {
-                dtype: self.schema_map.vortex_dtype().clone(),
-            }));
-        }
-
-        let (partial_live_opt, cache_opt) = if self.builder.conjuncts.is_empty() {
-            (None, None)
-        } else {
-            let zones = ParquetZoneSource::new(
-                rg_idx,
-                Arc::clone(&self.metadata),
-                (*self.schema_map).clone(),
-                self.builder.session.clone(),
-                Arc::clone(&self.bloom_store),
-            )
-            .with_relevant_leaves(self.relevant_leaves.clone());
-            let live = zones.prune_pages_sync(&self.builder.conjuncts)?;
-            if live.is_empty() {
-                return Ok(Arc::new(Plan::Empty {
-                    dtype: self.schema_map.vortex_dtype().clone(),
-                }));
-            }
-            let partial = if live.len() < rg_rows {
-                Some(live)
-            } else {
-                None
-            };
-            (partial, Some(zones.shared_cache()))
-        };
-
-        let windows = self.builder.compute_row_group_windows(
-            &self.metadata,
-            &self.schema_map,
-            rg_idx,
-            rg_rows,
-            None,
-            self.rg_indices.len(),
-            self.total_rows,
-            self.projected_leaves.as_deref(),
-        );
-        if windows.is_empty() {
-            return Ok(Arc::new(Plan::Empty {
-                dtype: self.schema_map.vortex_dtype().clone(),
-            }));
-        }
-
-        let effective_file_len = self.builder.file_len.unwrap_or(u64::MAX);
-        let shared_rg = Arc::new(ParquetRowGroupShared {
-            object_id: self.builder.object_id,
-            object_identity: self.builder.object_identity.clone(),
-            file_len: effective_file_len,
-            row_group_idx: rg_idx,
-            rg_rows,
-            metadata: Arc::clone(&self.metadata),
-            arrow_meta: self.schema_map.arrow_metadata().clone(),
-            schema_map: Arc::clone(&self.schema_map),
-            session: self.builder.session.clone(),
-            next_share_id: Arc::clone(&self.next_share_id),
-            shared_dicts: Arc::new(SharedRowGroupDictCache::new()),
-        });
-
-        let rg_zone_cache = cache_opt.unwrap_or_default();
-        let need_zones =
-            !self.builder.skip_runtime_zone_index || !self.builder.dynamic_zone_cols.is_empty();
-        let mut win_plans = Vec::with_capacity(windows.len());
-
-        for win in windows {
-            let win_len = win.end.saturating_sub(win.start);
-            if win_len == 0 {
-                continue;
-            }
-            let first_row = self
-                .file_row_offsets
-                .as_ref()
-                .map_or(0, |offsets| offsets[rg_idx] + win.start);
-
-            let zones = need_zones.then(|| {
-                Arc::new(
-                    ParquetZoneSource::new_for_windows_with_cache(
-                        rg_idx,
-                        slice::from_ref(&win),
-                        Arc::clone(&self.metadata),
-                        (*self.schema_map).clone(),
-                        self.builder.session.clone(),
-                        Arc::clone(&self.bloom_store),
-                        rg_zone_cache.clone(),
-                    )
-                    .with_relevant_leaves(self.relevant_leaves.clone()),
-                )
-            });
-
-            let table = ParquetRowGroupFieldTable::from_shared(Arc::clone(&shared_rg), win)
-                .with_sorted_key_col(self.builder.sorted_key_col)
-                .with_dict_pushdown_cols(self.builder.dict_pushdown_cols.clone())
-                .with_dynamic_zone_source(
-                    zones
-                        .as_ref()
-                        .filter(|_| !self.builder.dynamic_zone_cols.is_empty())
-                        .map(Arc::clone),
-                    self.builder.dynamic_zone_cols.clone(),
-                );
-
-            let data_plan = Arc::new(Plan::Struct {
-                row_count: win_len,
-                fields: Arc::new(table),
-            })
-            .with_file_deletes(self.builder.file_deletes.as_ref(), first_row);
-
-            if let Some(evidence) = zones.filter(|_| !self.builder.skip_runtime_zone_index) {
-                win_plans.push(Arc::new(Plan::Indexed {
-                    data: data_plan,
-                    evidence,
-                }));
-            } else {
-                win_plans.push(data_plan);
-            }
-        }
-
-        if win_plans.is_empty() {
-            return Ok(Arc::new(Plan::Empty {
-                dtype: self.schema_map.vortex_dtype().clone(),
-            }));
-        }
-        let rg_plan = if win_plans.len() == 1
-            && let Some(only) = win_plans.pop()
-        {
-            only
-        } else {
-            Plan::try_from_partitions(self.schema_map.vortex_dtype().clone(), win_plans)?
-        };
-        if let Some(live) = partial_live_opt {
-            return Ok(Arc::new(Plan::Deleted {
-                data: rg_plan,
-                deletes: Arc::new(StaticLiveRowsDeleteSource { live }),
-            }));
-        }
-        Ok(rg_plan)
-    }
-}
-
-impl PartitionIndex for ParquetRowGroupSequence {
-    fn row_count(&self) -> u64 {
-        self.total_rows
-    }
-
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        let start = self.rg_row_offsets[idx];
-        let rg_rows =
-            u64::try_from(self.metadata.row_group(self.rg_indices[idx]).num_rows()).unwrap_or(0);
-        start..start.saturating_add(rg_rows)
     }
 }
 

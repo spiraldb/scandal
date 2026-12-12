@@ -346,6 +346,22 @@ impl FieldMaskOps {
         extract_top_field_id(expr)
     }
 
+    /// Check all direct root accesses before using a predicate across schemas.
+    /// A whole-row dependency, missing field or implicit cast requires a residual.
+    pub(crate) fn unchanged_inputs(expr: &BoundExpression, schemas: &[&DType]) -> bool {
+        if expr.is_root() {
+            return false;
+        }
+        if expr.children().iter().any(BoundExpression::is_root) {
+            return schemas
+                .iter()
+                .all(|schema| Self::physical_field(expr, schema).is_some());
+        }
+        expr.children()
+            .iter()
+            .all(|child| Self::unchanged_inputs(child, schemas))
+    }
+
     /// Resolve a direct column against the schema that owns its statistics. Query ordinals
     /// may differ after projection or reordering. A nullable parent can introduce nulls
     /// absent from child statistics, and a nested path needs its own evidence.
@@ -1923,6 +1939,16 @@ pub enum PruneDecision {
 /// [`Plan::zone_aggregates`]) rather than inspecting footers or manifests. [`Self::expand`]
 /// plans the node for one query's [`ScanRequest`], reading what metadata it needs.
 pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
+    /// Like [`FieldTable::preview_reads`], without expansion. Only return
+    /// targets already bound to this scan's host and physical row domain.
+    fn preview_reads(
+        &self,
+        _field: FieldId,
+        _row_count: u64,
+        _rows: &RowSet,
+    ) -> Option<ReadPreview> {
+        None
+    }
     /// A resident directory in the same physical row domain, with all file
     /// restrictions and deletes represented by its children. Streaming scans
     /// admit the files individually after trying whole-node proofs. Return
@@ -1930,6 +1956,11 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// This is a cheap structural lookup and must not enumerate children.
     fn file_layout(&self) -> Option<&Arc<Plan>> {
         None
+    }
+
+    /// Whether expansion needs a file discovery grant. In-file refinements return false.
+    fn is_unopened_file(&self) -> bool {
+        self.file_layout().is_none()
     }
 
     /// Can this node be shared by unrelated scans on independent hosts?
@@ -1965,7 +1996,7 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     }
 
     /// Whether the node keeps a membership index (such as a bloom filter) on top-level column
-    /// `column` that [`ScanRequest::index_probes`] would attach.
+    /// `column`.
     fn has_membership_index(&self, _column: FieldId) -> bool {
         false
     }
@@ -2237,6 +2268,14 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
         EvidenceCost::InMemory
     }
 
+    /// Opt in to index lookups after file schema projection. Both cost and
+    /// evaluation must resolve columns by name and type, never by query
+    /// ordinal. The projection checks that referenced fields are unchanged
+    /// and does not forward prepared indexes, statistics or cached proofs.
+    fn supports_projected_index(&self) -> bool {
+        false
+    }
+
     /// Advertise a lookup only for predicates supported by this index. Statistics-only
     /// sources leave this absent so they never compete with a real acquisition.
     fn index_cost(&self, _predicate: &BoundExpression) -> Option<EvidenceCost> {
@@ -2266,6 +2305,17 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
     }
 }
 
+/// Physical reads for one whole field in the parent row domain. An empty
+/// preview means no payload I/O. Return `None` when the cost is unknown.
+#[derive(Debug)]
+pub enum ReadPreview {
+    /// Independently readable demand targets, eligible for bounded prefetch.
+    Exact(Vec<IoRequest>),
+    /// Price only. Expansion, dictionary sharing or finer indexes may change
+    /// the actual targets. These requests must never be submitted.
+    Estimate(Vec<IoRequest>),
+}
+
 /// A declarative group of colocated fields in a [`FieldTable`] that share physical storage
 /// and can be fetched and decoded together in a single pass.
 #[derive(Clone, Debug)]
@@ -2286,6 +2336,17 @@ pub trait FieldTable: Send + Sync + fmt::Debug + 'static {
     /// Never lower fields or wait on a contended cache here. Group-only fields must
     /// return `None`. The caller uses the same row coordinates as [`Self::fields`].
     fn resident_field(&self, _field: FieldId) -> Option<Arc<Plan>> {
+        None
+    }
+    /// Price a physical field from resident metadata without lowering it,
+    /// waiting on a cache, or performing I/O. Check the parent `row_count`
+    /// against the field's window and retain the demand placement.
+    fn preview_reads(
+        &self,
+        _field: FieldId,
+        _row_count: u64,
+        _rows: &RowSet,
+    ) -> Option<ReadPreview> {
         None
     }
     /// Optional declarative colocated field groups for the requested `masks`.

@@ -9,9 +9,12 @@ use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
+use parquet::file::metadata::ParquetMetaDataReader;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use parquet::schema::types::ColumnPath;
 use scandal::format::ScanRequest;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::plan::{FieldMask, FieldPath, IoCx, LazyNode, Plan, ScanQuery, col, gt_eq, lit};
+use scandal::plan::{FieldMask, FieldPath, IoCx, LazyNode, Plan, ScanQuery, col, eq, gt_eq, lit};
 use scandal_parquet::{ParquetIoPump, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -19,6 +22,10 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 const ROWS: i64 = 5_000;
 
 fn parquet_file() -> VortexResult<Bytes> {
+    write_parquet(None)
+}
+
+fn write_parquet(props: Option<WriterProperties>) -> VortexResult<Bytes> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("v", DataType::Int64, false),
@@ -29,7 +36,7 @@ fn parquet_file() -> VortexResult<Bytes> {
         .map_err(|e| vortex_err!("{e}"))?;
     let mut buf = Vec::new();
     let mut writer =
-        ArrowWriter::try_new(&mut buf, schema, None).map_err(|e| vortex_err!("{e}"))?;
+        ArrowWriter::try_new(&mut buf, schema, props).map_err(|e| vortex_err!("{e}"))?;
     let half = batch.num_rows() / 2;
     for offset in [0, half] {
         writer
@@ -152,11 +159,11 @@ fn unknown_length_file_with_another_schema_is_rejected() -> VortexResult<()> {
 
 #[test]
 fn unknown_length_file_projecting_some_columns_fits_the_table() -> VortexResult<()> {
-    // A pruned file schema types the columns it skips as `Null`; they still fit the table.
+    // The physical id is I64. Its type can differ when only v is requested.
     let file = parquet_file()?;
     let (sched, id) = scheduler_with(None);
     let node =
-        ParquetLazyFileNode::with_unknown_len(id, table_dtype(PType::I64), ParquetSession::new());
+        ParquetLazyFileNode::with_unknown_len(id, table_dtype(PType::I32), ParquetSession::new());
     let query = ScanQuery::from_field_masks(vec![FieldMask::Exact(FieldPath::from_name("v"))]);
     let (plan, _) = expand_query(&node, query, &sched, &file)?;
     assert_eq!(plan.row_count(), ROWS as u64);
@@ -190,5 +197,42 @@ fn lazy_file_prunes_only_when_the_request_can_compact_rows() -> VortexResult<()>
     assert_eq!(pruned.row_count(), ROWS as u64 / 2);
     let (aligned, _) = expand_query(&node, query.with_row_restriction(), &sched, &file)?;
     assert_eq!(aligned.row_count(), ROWS as u64);
+    Ok(())
+}
+
+#[test]
+fn preloaded_footer_defers_bloom_and_page_reads() -> VortexResult<()> {
+    let props = WriterProperties::builder()
+        .set_column_bloom_filter_fpp(ColumnPath::from("id"), 1e-6)
+        .set_column_bloom_filter_max_ndv(ColumnPath::from("id"), 2_500)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_data_page_row_count_limit(512)
+        .set_write_batch_size(512)
+        .build();
+    let file = write_parquet(Some(props))?;
+    let footer = ParquetMetaDataReader::new()
+        .parse_and_finish(&file)
+        .map_err(|e| vortex_err!("{e}"))?;
+    let key = footer.row_group(0).column(0);
+    assert!(key.bloom_filter_offset().is_some());
+    assert!(key.column_index_range().is_some());
+    let len = file.len() as u64;
+    let (sched, id) = scheduler_with(Some(len));
+    let dtype = table_dtype(PType::I64);
+    let filter = eq(col("id"), lit(42_i64)).bind(&dtype)?;
+    let query = ScanQuery::new(vec![filter], None, vec![FieldMask::All]);
+    let node = ParquetLazyFileNode::with_preloaded_footer(
+        id,
+        len,
+        Arc::new(footer),
+        ROWS as u64,
+        dtype,
+        ParquetSession::new(),
+    );
+    let (plan, reads) = expand_query(&node, query, &sched, &file)?;
+    // The footer eliminates group 1. Group 0 still has a legal Bloom probe,
+    // so neither its page indexes nor its Bloom filter are needed at open.
+    assert_eq!(plan.row_count(), ROWS as u64 / 2);
+    assert_eq!(reads, 0);
     Ok(())
 }

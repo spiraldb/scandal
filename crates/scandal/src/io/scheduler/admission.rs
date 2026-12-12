@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use super::demand::CoalescedSlab;
 use super::{EntryState, IoScheduler};
 use crate::io::IoRequest;
 
@@ -30,10 +31,11 @@ impl IoScheduler {
         let read = request.target.read.resolve_suffix(shard.object_len());
         let index = shard.sub_shard_for_read(read);
         let demand = shard.sub_shards[index].demand.lock();
-        demand
-            .entries
-            .get(&(read, request.placement()))
-            .is_some_and(|e| !matches!(e.state, EntryState::Wanted { seed_key: None }))
+        let key = (read, request.placement());
+        match demand.entries.get(&key) {
+            Some(entry) => !matches!(entry.state, EntryState::Wanted { seed_key: None }),
+            None => CoalescedSlab::lookup(&demand.gap_slabs, key).is_some(),
+        }
     }
 
     pub(super) fn retained_host_bytes(&self) -> usize {

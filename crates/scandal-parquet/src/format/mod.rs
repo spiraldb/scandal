@@ -2,6 +2,7 @@
 //! from them.
 
 mod page_indexes;
+pub(crate) use page_indexes::PageRefinement;
 mod plan;
 mod summary;
 #[cfg(test)]
@@ -16,7 +17,7 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
 use scandal::format::{FileFormat, ScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
-use scandal::io::{ObjectId, ObjectSpec};
+use scandal::io::ObjectSpec;
 use scandal::plan::{AggRequest, ColMask, FieldId, IoCx, LazyNode, Plan};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -24,7 +25,7 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use self::page_indexes::PageIndexes;
-use crate::{ParquetBloomIndex, ParquetSchemaMap};
+use crate::{ParquetBloomStore, ParquetSchemaMap};
 
 /// Apache Parquet files.
 #[derive(Clone, Debug)]
@@ -84,12 +85,11 @@ impl FileFormat for ParquetFormat {
 
 /// A Parquet file's footer, its column mapping, and its page indexes when they are resident.
 ///
-/// Opened with [`Self::open`], only the footer is in memory: zone answers come from row-group
-/// statistics, and each [`LazyNode::expand`] reads the page indexes of the row groups and
-/// columns it keeps (and of the columns its request asks finest zones of, returning a plan that
-/// answers their zones), without keeping them here. [`Self::open_with_column_page_indexes`] also
-/// keeps the named columns' page indexes, so their zone answers come from pages; and
-/// [`Self::open_with_page_indexes`] keeps every page index, so planning reads no metadata.
+/// [`Self::open`] keeps only the footer, so zone answers come from row-group statistics.
+/// Each scan can acquire page indexes for the surviving groups and columns, deferring
+/// those reads when a Bloom probe could rule out a group. [`Self::open_with_column_page_indexes`]
+/// keeps the named columns' page indexes for page-level answers across scans.
+/// [`Self::open_with_page_indexes`] keeps every page index.
 #[derive(Clone, Debug)]
 pub struct ParquetFile {
     /// The file, registered on each plan's scheduler.
@@ -112,15 +112,28 @@ impl ParquetFile {
         session: VortexSession,
         page_indexes: PageIndexes,
     ) -> VortexResult<Self> {
-        let mut schema_map =
-            ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?;
-        // Without refreshed page-index offsets the map still resolves every column; planning then
-        // reads page locations from the footer instead.
-        let _ = schema_map.refresh_metadata(&metadata);
+        let schema_map = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?;
+        Ok(Self::from_schema(
+            object,
+            schema_map,
+            file_len,
+            session,
+            page_indexes,
+        ))
+    }
+
+    fn from_schema(
+        object: ObjectSpec,
+        schema_map: ParquetSchemaMap,
+        file_len: u64,
+        session: VortexSession,
+        page_indexes: PageIndexes,
+    ) -> Self {
+        let metadata = Arc::clone(schema_map.arrow_metadata().metadata());
         let row_count = (0..metadata.num_row_groups())
             .map(|rg| u64::try_from(metadata.row_group(rg).num_rows()).unwrap_or(0))
             .sum();
-        Ok(Self {
+        Self {
             object,
             metadata,
             schema_map,
@@ -129,7 +142,7 @@ impl ParquetFile {
             session,
             page_indexes,
             zone_answers: Arc::default(),
-        })
+        }
     }
 
     /// The parsed footer, including page indexes when they are resident.
@@ -187,23 +200,14 @@ impl LazyNode for ParquetFile {
     }
 
     fn has_membership_index(&self, column: FieldId) -> bool {
-        let Some(leaves) = self.schema_map.leaf_range(column) else {
-            return false;
-        };
-        leaves.len() == 1
-            && self
-                .metadata
-                .row_groups()
-                .iter()
-                .any(|rg| rg.column(leaves.start).bloom_filter_offset().is_some())
-    }
-}
-
-impl ParquetFile {
-    /// The file's bloom filters, each read on its first probe.
-    #[must_use]
-    pub fn bloom_index(&self, object: ObjectId) -> ParquetBloomIndex {
-        ParquetBloomIndex::new(object, Arc::clone(&self.metadata), self.schema_map.clone())
+        ParquetBloomStore::leaf(&self.schema_map, column).is_some_and(|leaf| {
+            self.metadata.row_groups().iter().any(|rg| {
+                rg.columns()
+                    .get(leaf)
+                    .and_then(ParquetBloomStore::filter_bytes)
+                    .is_some()
+            })
+        })
     }
 }
 

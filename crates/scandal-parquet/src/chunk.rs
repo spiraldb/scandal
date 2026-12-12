@@ -37,8 +37,8 @@ use scandal::io::{
 };
 use scandal::kernel::{CompressedProbe, NullsOrder, SortOrder, SortedNullSpan, ZoneGallop};
 use scandal::plan::{
-    ColMask, EvalCx, FieldId, FieldTable, KeySlice, LeafNode, Plan, ReadBuffers, RowSet,
-    SeekGranularity, ShareId,
+    ColMask, EvalCx, FieldId, FieldTable, KeySlice, LeafNode, Plan, ReadBuffers, ReadPreview,
+    RowSet, SeekGranularity, ShareId,
 };
 
 use super::metadata::{ParquetRangeSlicer, ParquetSchemaMap, arrow_field_to_vortex_dtype, pq_err};
@@ -1357,6 +1357,59 @@ impl ParquetRowGroupFieldTable {
 }
 
 impl FieldTable for ParquetRowGroupFieldTable {
+    fn preview_reads(&self, field: FieldId, row_count: u64, rows: &RowSet) -> Option<ReadPreview> {
+        let shared = &self.shared;
+        let leaves = shared.schema_map.leaf_range(field)?;
+        if leaves.len() != 1
+            || self.window_range.end.checked_sub(self.window_range.start)? != row_count
+        {
+            return None;
+        }
+        let leaf = leaves.start;
+        let dtype = self
+            .dtype()
+            .as_struct_fields_opt()?
+            .field_by_index(field.0)?;
+        let meta = shared
+            .metadata
+            .column_chunk(shared.row_group_idx, leaf)
+            .ok()?;
+        let descr = shared.metadata.file_metadata().schema_descr().column(leaf);
+        if !ParquetPageDecoder::supports_flat_column(&descr, &dtype) {
+            return None;
+        }
+
+        // Borrow the index. The same range planner as the leaf validates it
+        // and falls back to a full chunk if offsets are missing or unsound.
+        let locations = shared
+            .metadata
+            .page_index()
+            .and_then(|pi| pi.offset_index(shared.row_group_idx, leaf))
+            .map(|oi| oi.page_locations().as_slice());
+        let ranges = ParquetPageDecoder::plan_ranges(
+            meta,
+            locations,
+            shared.file_len,
+            shared.rg_rows,
+            &self.window_range,
+            rows,
+            true,
+        )
+        .ok()?;
+        let reads = ParquetRangeSlicer::build_targets(shared.object_id, &ranges)
+            .ok()?
+            .into_iter()
+            .map(|target| IoRequest::new(IoRequestId(0), target, IoIntent::Fetch(Priority::Demand)))
+            .collect();
+        // Dictionary values may be shared, already decoded or read separately.
+        // Never speculate on a combined dictionary and data range.
+        Some(if meta.dictionary_page_offset().is_some() {
+            ReadPreview::Estimate(reads)
+        } else {
+            ReadPreview::Exact(reads)
+        })
+    }
+
     fn resident_field(&self, field: scandal::plan::FieldId) -> Option<Arc<Plan>> {
         self.cached_fields.try_read()?.get(&field.0).cloned()
     }

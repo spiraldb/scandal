@@ -1,10 +1,14 @@
 //! At the last idle point, let one cold filter page race an outstanding
 //! probe. No decode, row selection or predicate discharge happens here.
 
+#[cfg(test)]
+mod tests;
+
 use super::*;
-use crate::compile::QueryMasks;
+use crate::plan::ReadPreview;
 use crate::scan::EvidencePolicy;
 use crate::scan::scheduling::Opportunity;
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
 
 #[derive(Debug, Default)]
 pub(super) enum Overlap {
@@ -15,6 +19,28 @@ pub(super) enum Overlap {
 }
 
 impl Worker {
+    // Match the bound input by name and type, not by query ordinal. A bare
+    // root, nested access or references to multiple physical fields make
+    // the price of one column misleading.
+    fn preview_field(expr: &BoundExpression, dtype: &DType) -> Option<FieldId> {
+        fn visit(expr: &BoundExpression, dtype: &DType, field: &mut Option<FieldId>) -> Option<()> {
+            if expr.is_root() {
+                return None;
+            }
+            if expr.as_opt::<GetItem>().is_some() {
+                let id = FieldMaskOps::physical_field(expr, dtype)?;
+                return (*field.get_or_insert(id) == id).then_some(());
+            }
+            for child in expr.children() {
+                visit(child, dtype, field)?;
+            }
+            Some(())
+        }
+        let mut field = None;
+        visit(expr, dtype, &mut field)?;
+        field
+    }
+
     pub(super) fn opportunity(
         &self,
         data: &Plan,
@@ -34,46 +60,70 @@ impl Worker {
             return offer;
         }
         let mut requests = Vec::new();
-        // Scout pricing must not call fields(), validity() or materialize().
-        // Only a named whole field with a resident leaf shares these coordinates.
-        // Query ordinals need not match physical ordinals. Resolve the current
-        // predicate by name, including when it is a dynamic snapshot.
-        let masks = match (data, predicate) {
-            (Plan::Struct { .. }, Some(expr)) => QueryMasks::referenced_field_masks(expr),
-            _ => masks_for_plan(data, columns),
-        };
+        let mut can_overlap = fallback.is_none();
+        // Deletes can only narrow the physical selection. Price the
+        // underlying reads as an upper bound, but wait for visibility
+        // before issuing any of them speculatively.
+        let mut data = data;
+        while let Plan::Deleted { data: child, .. } = data {
+            can_overlap = false;
+            data = child;
+        }
         match data {
             Plan::Leaf(leaf) => {
+                let masks = masks_for_plan(data, columns);
                 LeaseState::collect_leaf_reads_masked(leaf.as_ref(), live, &masks, &mut requests);
                 if requests.is_empty() {
                     return offer;
                 }
             }
-            Plan::Struct { fields, row_count } => {
-                let [FieldMask::Exact(path) | FieldMask::Prefix(path)] = masks.as_slice() else {
+            Plan::Struct { .. } | Plan::Lazy(_) => {
+                let Some(field) =
+                    predicate.and_then(|expr| Self::preview_field(expr, data.dtype()))
+                else {
                     return offer;
                 };
-                let [Field::Name(name)] = path.parts() else {
-                    return offer;
+                let preview = match data {
+                    Plan::Struct { fields, row_count } => {
+                        let child = fields.resident_field(field);
+                        if let Some(Plan::Leaf(leaf)) = child.as_deref()
+                            && leaf.row_count() == *row_count
+                        {
+                            let mut reads = Vec::new();
+                            LeaseState::collect_leaf_reads_masked(
+                                leaf.as_ref(),
+                                live,
+                                &[FieldMask::All],
+                                &mut reads,
+                            );
+                            Some(ReadPreview::Exact(reads))
+                        } else {
+                            fields.preview_reads(field, *row_count, live)
+                        }
+                    }
+                    Plan::Lazy(node) if node.has_exact_row_count() => {
+                        node.preview_reads(field, node.row_count(), live)
+                    }
+                    _ => None,
                 };
-                if let Some(sf) = fields.dtype().as_struct_fields_opt()
-                    && let Some(idx) = sf.find(name)
-                    && let Some(child) = fields.resident_field(FieldId(idx))
-                    && let Plan::Leaf(leaf) = child.as_ref()
-                    && leaf.row_count() == *row_count
-                {
-                    LeaseState::collect_leaf_reads_masked(
-                        leaf.as_ref(),
-                        live,
-                        &[FieldMask::All],
-                        &mut requests,
-                    );
+                // Unknown targets retain the existing size heuristic. A known
+                // empty set, in contrast, leaves nothing for a probe to save.
+                if let Some(preview) = preview {
+                    requests = match preview {
+                        ReadPreview::Exact(reads) => reads,
+                        ReadPreview::Estimate(reads) => {
+                            can_overlap = false;
+                            reads
+                        }
+                    };
                     if requests.is_empty() {
                         return offer;
                     }
                 }
             }
             Plan::Dict { codes, values, .. } => {
+                can_overlap = false;
+                let masks = masks_for_plan(data, columns);
                 // Price a resident dictionary pair, but leave ordering to the
                 // dictionary path. An entirely cached pair saves no I/O.
                 if let (Plan::Leaf(codes), Plan::Leaf(values)) = (codes.as_ref(), values.as_ref()) {
@@ -111,8 +161,7 @@ impl Worker {
                 continue;
             };
             profile.get_or_insert(backend);
-            if fallback.is_none()
-                && matches!(data, Plan::Leaf(_) | Plan::Struct { .. })
+            if can_overlap
                 && offer.overlap.is_none()
                 && request.placement().is_host()
                 && backend.is_high_latency()

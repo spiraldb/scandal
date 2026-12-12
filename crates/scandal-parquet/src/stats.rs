@@ -39,7 +39,8 @@ use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use scandal::plan::{
-    ColMask, DynamicExprUpdates, EvidenceSource, FieldId, FieldMaskOps, IoCx, RowSet, ZoneBounds,
+    ColMask, DynamicExprUpdates, EvidenceCost, EvidenceSource, FieldId, FieldMaskOps,
+    IndexEvidence, IoCx, RowSet, ZoneBounds,
 };
 
 use super::bloom::ParquetBloomStore;
@@ -816,6 +817,7 @@ pub struct ParquetZoneSource {
     schema_map: ParquetSchemaMap,
     session: VortexSession,
     bloom_store: Arc<ParquetBloomStore>,
+    prior_offers: Option<Arc<[BoundExpression]>>,
     windows: Option<Arc<[Range<u64>]>>,
     relevant_leaves: Option<Arc<[usize]>>,
     shared_cache: RowGroupZoneCache,
@@ -839,7 +841,7 @@ impl ParquetZoneSource {
     /// Constructs a `ParquetZoneSource` for `row_group_idx`, deferring ragged `OffsetIndex` cut-point
     /// computation until zone bounds are actually queried.
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         row_group_idx: usize,
         metadata: Arc<ParquetMetaData>,
         schema_map: ParquetSchemaMap,
@@ -872,6 +874,7 @@ impl ParquetZoneSource {
             schema_map,
             session,
             bloom_store,
+            prior_offers: None,
             windows: None,
             relevant_leaves: None,
             shared_cache,
@@ -884,7 +887,8 @@ impl ParquetZoneSource {
     /// coordinates), exposing **compacted** `0..rg_live_rows` `ZoneBounds` matching `data_plan`
     /// while retaining original RowGroup subranges so `ColumnIndex` page stats resolve accurately.
     #[must_use]
-    pub fn new_for_windows(
+    #[cfg(test)]
+    pub(crate) fn new_for_windows(
         row_group_idx: usize,
         windows: &[Range<u64>],
         metadata: Arc<ParquetMetaData>,
@@ -930,6 +934,7 @@ impl ParquetZoneSource {
             schema_map,
             session,
             bloom_store,
+            prior_offers: None,
             windows: Some(Arc::from(windows)),
             relevant_leaves: None,
             shared_cache,
@@ -1487,97 +1492,12 @@ impl ParquetZoneSource {
         Ok(live)
     }
 
-    /// Evaluates all `conjuncts` over this RowGroup's Bloom filters + ragged `ColumnIndex` pages,
-    /// returning the `RowSet` of surviving rows in `0..rg_rows`.
-    pub async fn prune(
-        &self,
-        conjuncts: &[CompiledConjunct],
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<RowSet> {
-        if self.rg_rows == 0 {
-            return Ok(RowSet::empty());
-        }
-        let mut live = RowSet::from_range(0..self.rg_rows);
-        for conjunct in conjuncts {
-            let (falsified, _) = self.eval_conjunct_row_sets(conjunct, io).await?;
-            if !falsified.is_empty() {
-                live = live.difference(&falsified);
-                if live.is_empty() {
-                    return Ok(live);
-                }
-            }
-        }
-        Ok(live)
-    }
-
-    /// Evaluates a `CompiledConjunct` over this RowGroup's Bloom filters + ragged `ColumnIndex`
-    /// pages, returning `(falsified_rows, satisfied_rows)` as `RowSet`s in `0..rg_rows` (`R15`).
-    pub async fn eval_conjunct_row_sets(
-        &self,
-        conjunct: &CompiledConjunct,
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<(RowSet, RowSet)> {
-        if self.rg_rows == 0 {
-            return Ok((RowSet::empty(), RowSet::empty()));
-        }
-
-        // Step 1: Check row-group Split-Block Bloom Filter (`Sbbf` / `ArrowSbbf`) on equality clauses.
-        if self
-            .bloom_store
-            .falsifies_row_group(self.row_group_idx, &conjunct.eval, &self.schema_map, io)
-            .await?
-        {
-            return Ok((RowSet::from_range(0..self.rg_rows), RowSet::empty()));
-        }
-
-        // Step 2: Evaluate `falsify_proof` and `satisfy_proof` vector-wise across elementary zones.
-        let bounds = self.bounds_ref().clone();
-        let nzones = bounds.len();
-        let mut exec_ctx = EvidenceEvaluator::pruning_execution_ctx();
-        let falsify_mask = match &conjunct.falsify_proof {
-            Some(proof) => Some(
-                EvidenceEvaluator::eval_compiled_proof(proof, self, &bounds, io, &mut exec_ctx)
-                    .await?,
-            ),
-            None => None,
-        };
-        let satisfy_mask = match &conjunct.satisfy_proof {
-            Some(proof) => Some(
-                EvidenceEvaluator::eval_compiled_proof(proof, self, &bounds, io, &mut exec_ctx)
-                    .await?,
-            ),
-            None => None,
-        };
-
-        let mut falsified_runs = Vec::new();
-        let mut satisfied_runs = Vec::new();
-        for z_idx in 0..nzones {
-            let Some(sub) = bounds.range(z_idx) else {
-                continue;
-            };
-            if falsify_mask
-                .as_ref()
-                .is_some_and(|m| z_idx < m.len() && m.value(z_idx))
-            {
-                falsified_runs.push(sub);
-            } else if satisfy_mask
-                .as_ref()
-                .is_some_and(|m| z_idx < m.len() && m.value(z_idx))
-            {
-                satisfied_runs.push(sub);
-            }
-        }
-
-        Ok((
-            RowSet::from_ranges(falsified_runs),
-            RowSet::from_ranges(satisfied_runs),
-        ))
-    }
-
-    /// Returns the shared `ParquetBloomStore` for this file.
+    /// The page inherits the group decision for an unchanged predicate.
+    /// A live predicate can supply new keys while indexes are being read.
     #[must_use]
-    pub fn bloom_store(&self) -> &Arc<ParquetBloomStore> {
-        &self.bloom_store
+    pub(crate) fn after_group(mut self, offers: Arc<[BoundExpression]>) -> Self {
+        self.prior_offers = Some(offers);
+        self
     }
 
     /// Returns per-zone `ZoneStats` for top-level `col` at `zone_idx`.
@@ -1646,6 +1566,46 @@ impl EvidenceSource for ParquetRowGroupEvidence {
 const MAX_PROJECTED_CELLS: usize = 4096;
 
 impl EvidenceSource for ParquetZoneSource {
+    fn supports_projected_index(&self) -> bool {
+        // Both paths use ParquetBloomStore::probes to resolve typed names.
+        true
+    }
+
+    fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
+        if self
+            .prior_offers
+            .as_ref()
+            .is_some_and(|offers| offers.contains(predicate))
+        {
+            return None;
+        }
+        self.bloom_store
+            .index_cost(self.row_group_idx, &self.schema_map, predicate)
+    }
+
+    fn eval_index<'a>(
+        &'a self,
+        conjunct: &'a BoundExpression,
+        _row_range: Range<u64>,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
+        Box::pin(async move {
+            if !self
+                .prior_offers
+                .as_ref()
+                .is_some_and(|offers| offers.contains(conjunct))
+                && self
+                    .bloom_store
+                    .falsifies_row_group(self.row_group_idx, &self.schema_map, conjunct, io)
+                    .await?
+            {
+                self.bloom_store.record_pruned(self.bounds_ref().len());
+                return Ok(IndexEvidence::Candidates(RowSet::empty()));
+            }
+            Ok(IndexEvidence::Unknown)
+        })
+    }
+
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds_ref().clone()
     }

@@ -62,7 +62,7 @@ impl ScanRequest {
                 },
             });
         }
-        let mut child = self.clone();
+        let mut child = self.clone().with_materialized_fields();
         let ids = |columns: &mut Vec<FieldId>| {
             *columns = columns
                 .iter()
@@ -109,7 +109,6 @@ impl ScanRequest {
         child.open = Some(Arc::new(predicates));
         child.spec.table_dtype = Some(file.clone());
         child.spec.opaque = true;
-        child.index_probes = None;
         Ok(child)
     }
 }

@@ -20,6 +20,7 @@ use crate::io::types::{
 use super::IoScheduler;
 
 mod cancellation;
+mod gap_slabs;
 
 struct CountWaker;
 
