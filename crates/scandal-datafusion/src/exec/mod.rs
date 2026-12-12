@@ -796,6 +796,7 @@ impl ScandalExec {
             .with_table_dtype(schema_fallback_dtype.clone())
             .with_needs(needs)
             .with_tuning(ScanTuning {
+                zone_order: self.traversal.zone_hint(),
                 expected_workers: workers,
                 target_morsel_rows: self.config.target_morsel_rows,
                 coarse_morsels: !local,
@@ -820,12 +821,10 @@ impl ScandalExec {
         });
         let file_request = Arc::new(file_request);
         let footer_budget = self.config.lazy_footer_concurrency.max(1);
-        // Ordered scans have physical boundaries and can discover file
-        // contents incrementally. Best-first traversal still rearranges parts.
-        let needs_parts = matches!(self.traversal, Traversal::BestFirst(..))
-            || sidecar.is_some()
-            || with_row_addr;
-        if !needs_parts
+        // Only adapters that annotate individual parts need to expand the
+        // directory up front. The core chooses visits for best-first scans.
+        if sidecar.is_none()
+            && !with_row_addr
             && let Some(root) = self.table.incremental_root()
             && root.dtype() == &schema_fallback_dtype
         {
@@ -853,7 +852,7 @@ impl ScandalExec {
             .filter(|p| !p.is_proven_empty())
             .collect();
         let parts = live_file_plans.clone();
-        let mut root_plan = if live_file_plans.is_empty() {
+        let root_plan = if live_file_plans.is_empty() {
             Arc::new(Plan::Empty {
                 dtype: fallback_dtype,
             })
@@ -894,12 +893,6 @@ impl ScandalExec {
             file_request
         };
 
-        if let Some((sort_col, sort_opts)) = self.zone_sort_order() {
-            root_plan = reorder_plan_zones_for_topk(root_plan, sort_col, sort_opts, &io)
-                .await
-                .map_err(vortex_to_df_err)?;
-        }
-
         Ok(OpenedPlan {
             input: ScanInput::Direct(root_plan),
             predicates: all_preds,
@@ -928,7 +921,11 @@ impl ScandalExec {
             && self.limit.is_none()
             && self.runtime_bloom.is_none()
             && self.config.vortex_bloom_index.is_none()
-            && matches!(self.traversal, Traversal::Unordered);
+            && match self.traversal {
+                Traversal::Unordered => true,
+                Traversal::BestFirst(..) => self.dynamic_filters.is_empty(),
+                Traversal::Ordered(_) => false,
+            };
         let should_cloud_prefetch_all = should_announce
             && !open_dyn.has_unresolved
             && opened.request.blueprint().conjuncts().is_empty()

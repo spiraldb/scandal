@@ -109,22 +109,12 @@ impl ParquetFile {
     /// The statistics reader of `col`'s only leaf, when it is flat.
     fn leaf(&self, col: FieldId) -> Option<Leaf<'_>> {
         let metadata = self.metadata();
-        let leaves = self.schema_map().leaf_range(col)?;
-        if leaves.len() != 1 {
-            return None;
-        }
-        let index = leaves.start;
+        let (index, field) = ParquetStatsExtractor::single_leaf(self.schema_map(), col)?;
         let schema = metadata.file_metadata().schema_descr();
         let descr = schema.columns().get(index)?.as_ref();
         if descr.max_rep_level() > 0 {
             return None;
         }
-        let field = self
-            .schema_map()
-            .arrow_schema()
-            .fields()
-            .get(col.0)?
-            .as_ref();
         let converter = StatisticsConverter::from_column_index(index, field, schema)
             .ok()?
             .with_missing_null_counts_as_zero(false)

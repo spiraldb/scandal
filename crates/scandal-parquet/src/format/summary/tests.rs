@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use arrow_array::{Int32Array, Int64Array, RecordBatch};
+use arrow_array::{Int32Array, Int64Array, RecordBatch, StructArray};
+use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
@@ -8,20 +9,21 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::plan::LazyNode;
+use scandal::format::ZoneGrain;
+use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId,
-    NumericalAggregateOpts,
+    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, LazyNode,
+    NumericalAggregateOpts, Plan, RowSequence, ValueBound, ValueBoundOptions,
 };
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::dtype::Nullability;
 use vortex_array::scalar::Scalar;
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::metadata::pq_err;
-use crate::{ParquetSchemaMap, ParquetSession};
+use crate::{ParquetPlanBuilder, ParquetSchemaMap, ParquetSession};
 
 use super::ParquetFile;
 use crate::format::PageIndexes;
@@ -57,6 +59,13 @@ fn three_row_group_file() -> VortexResult<ParquetFile> {
         ],
     )
     .map_err(|e| vortex_err!("{e}"))?;
+    let file = write_file(batch, props)?;
+    assert_eq!(file.metadata.num_row_groups(), 3);
+    Ok(file)
+}
+
+fn write_file(batch: RecordBatch, props: WriterProperties) -> VortexResult<ParquetFile> {
+    let schema = batch.schema();
     let mut buf = Vec::new();
     let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).map_err(pq_err)?;
     writer.write(&batch).map_err(pq_err)?;
@@ -68,7 +77,6 @@ fn three_row_group_file() -> VortexResult<ParquetFile> {
             .parse_and_finish(&bytes)
             .map_err(pq_err)?,
     );
-    assert_eq!(metadata.num_row_groups(), 3);
     let session = ParquetSession::new();
     let schema_map = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?;
     Ok(ParquetFile {
@@ -76,7 +84,7 @@ fn three_row_group_file() -> VortexResult<ParquetFile> {
         metadata,
         schema_map,
         file_len: u64::try_from(bytes.len()).unwrap_or(0),
-        row_count: 6,
+        row_count: batch.num_rows() as u64,
         session,
         page_indexes: PageIndexes::All,
         zone_answers: Arc::default(),
@@ -102,6 +110,47 @@ fn null_count() -> AggregateFnRef {
 
 fn nullable<T: Into<Scalar>>(v: T) -> Scalar {
     v.into().into_nullable()
+}
+
+#[test]
+fn a_single_descendants_nulls_do_not_count_null_structs() -> VortexResult<()> {
+    let fields: arrow_schema::Fields = vec![Field::new("x", DataType::Int32, true)].into();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "s",
+        DataType::Struct(fields.clone()),
+        true,
+    )]));
+    let column = StructArray::new(
+        fields,
+        vec![Arc::new(Int32Array::from(vec![None, None, Some(7)]))],
+        Some(NullBuffer::from(vec![true, false, true])),
+    );
+    let batch =
+        RecordBatch::try_new(schema, vec![Arc::new(column)]).map_err(|e| vortex_err!("{e}"))?;
+    let file = write_file(
+        batch,
+        WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .build(),
+    )?;
+    assert_eq!(
+        file.metadata
+            .row_group(0)
+            .column(0)
+            .statistics()
+            .and_then(|s| s.null_count_opt()),
+        Some(2)
+    );
+    assert_eq!(ask(&file, 0, null_count()), None);
+    let requests = [AggRequest::top_field(
+        file.dtype(),
+        FieldId(0),
+        null_count(),
+    )?];
+    for grain in [ZoneGrain::Finest, ZoneGrain::Reorderable] {
+        assert!(file.zone_aggregates(&requests, grain).is_none());
+    }
+    Ok(())
 }
 
 #[test]
@@ -142,5 +191,41 @@ fn absent_statistics_do_not_answer() -> VortexResult<()> {
         ask(&file, 2, null_count()),
         Some(Scalar::primitive(0u64, Nullability::NonNullable))
     );
+    Ok(())
+}
+
+#[test]
+fn sparse_group_summaries_follow_requested_ordinals() -> VortexResult<()> {
+    let file = three_row_group_file()?;
+    let plan = ParquetPlanBuilder::new(file.session.clone(), ObjectId(0))
+        .with_surviving_row_groups(vec![0, 2])
+        .build_with_schema_map(Arc::clone(&file.metadata), file.schema_map.clone())?;
+    let Plan::RowSequence(RowSequence::OnDemand(groups)) = plan.as_ref() else {
+        vortex_bail!("expected lazy row groups");
+    };
+    // Sequence ordinal 1 skips the all-null group and addresses footer group 2.
+    let ask = |col, func| -> VortexResult<_> {
+        let request = AggRequest::top_field(file.dtype(), FieldId(col), func)?;
+        groups
+            .partition_summaries(&request, &[1, 0, 1])
+            .ok_or_else(|| vortex_err!("expected group summaries"))
+    };
+    for (upper, exact, first, last) in [(true, max(), 4_i32, 8_i32), (false, min(), 4, -3)] {
+        let expected = vec![
+            Some(nullable(last)),
+            Some(nullable(first)),
+            Some(nullable(last)),
+        ];
+        assert_eq!(ask(1, exact)?, expected);
+        assert_eq!(
+            ask(1, ValueBound.bind(ValueBoundOptions { upper }))?,
+            expected
+        );
+    }
+    assert_eq!(
+        ask(1, null_count())?,
+        [0_u64, 1, 0].map(|n| Some(Scalar::primitive(n, Nullability::NonNullable)))
+    );
+    assert_eq!(ask(2, max())?, vec![None; 3]);
     Ok(())
 }

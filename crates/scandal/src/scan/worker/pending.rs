@@ -138,13 +138,14 @@ impl Worker {
                                 self.start_lease(state)?;
                                 return Ok(true);
                             } else {
-                                self.frontier.push_scout_with_context(
+                                self.frontier.push_opened(
                                     Scout {
                                         row_range: effective_range,
                                         plan: expanded,
                                     },
                                     satisfaction,
                                     retained_evidence,
+                                    self.priority_order.as_ref(),
                                 );
                             }
                         }

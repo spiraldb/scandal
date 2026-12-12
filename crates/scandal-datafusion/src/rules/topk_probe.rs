@@ -3,7 +3,7 @@
 //!
 //! - **Phase 1**: Narrows [`ScandalExec`] to project strictly the sort-key column(s), any required
 //!   filter columns, and each row's zero-I/O virtual `__scandal_row_idx`, its table row number,
-//!   feeding `SortExec(fetch=k)` (plus best-first `zone_sort_order` pruning when applicable).
+//!   feeding a global `SortExec(fetch=k)` with an optional best-first scan hint.
 //! - **Phase 2**: [`ScandalProbeHydrateExec`] collects the `<= k` winning row numbers and hydrates all deferred wide payload columns via [`RandomProbe`] (`ProbeWave::RowIds`),
 //!   skipping physical I/O and decompression on 99.9%+ of non-winning payload rows.
 
@@ -17,7 +17,7 @@ use std::task::Poll;
 use arrow_array::{
     ArrayRef as ArrowArrayRef, RecordBatch, StructArray as ArrowStructArray, UInt64Array,
 };
-use arrow_schema::{DataType, Schema, SchemaRef};
+use arrow_schema::{Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -49,7 +49,7 @@ use scandal::compile::Blueprint;
 use scandal::format::{PlanPart, ScanNeeds, ScanRequest, ScanTuning};
 use scandal::io::{CoalesceConfig, IoRequest, ReadTarget};
 use scandal::plan::{
-    ColMask, EvalCx, Field as VxField, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable,
+    AggRequest, ColMask, EvalCx, Field as VxField, FieldMask, FieldMaskOps, FieldPath, FieldTable,
     IoCx, LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers, RowSequence, RowSet,
     SeekGranularity,
 };
@@ -57,6 +57,7 @@ use scandal::probe::{PointProbeProgress, Probe, ProbeBatch, ProbeWave, RandomPro
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability, PType, StructFields};
+use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
 use vortex_error::{VortexResult, vortex_err};
@@ -64,6 +65,7 @@ use vortex_error::{VortexResult, vortex_err};
 use super::sorted_input::SortedInput;
 use crate::exec::{ScandalExec, reconcile_batch};
 use crate::expr::{extract_dynamic_field_ids, rebind_columns};
+use crate::optimizer::TopKZoneOrderRule;
 use crate::provider::{TableIo, drive_with_pump, vortex_to_df_err};
 
 pub(crate) const ROW_ADDR_ROW_IDX_COL: &str = "__scandal_row_idx";
@@ -718,27 +720,14 @@ fn try_rewrite_topk_probe(
     let mut narrow_scandal =
         scandal.clone_with_projection_and_row_address(kept_table_cols.clone(), true)?;
 
-    // Attach best-first Top-K zone ordering onto Phase 1's narrow scan whenever the leading sort
-    // key is a simple column of a min/max-orderable type AND cached zone bounds show non-trivial
-    // inter-zone separation (preserving multi-partition parallel Phase-1 scan on unsorted data!).
+    // The sort still references the original slots until we rebuild it below.
     let primary_sort = sort_exec.expr().first();
-    if narrow_scandal.can_attach_zone_sort()
-        && let Some(lead_col_expr) =
-            (primary_sort.expr.as_ref() as &dyn Any).downcast_ref::<Column>()
-        && let Some(&lead_tbl_idx) = orig_proj.get(lead_col_expr.index())
-        && let Some(lead_field) = scandal.table_schema().fields().get(lead_tbl_idx)
-        && supports_zone_order_type(lead_field.data_type())
-        && crate::rules::sort_elim::has_beneficial_topk_zone_separation(
-            &narrow_scandal,
-            FieldId(lead_tbl_idx),
-            primary_sort.options,
-        )
+    if let Some(key) = (primary_sort.expr.as_ref() as &dyn Any).downcast_ref::<Column>()
+        && let Some(&slot) = old_slot_to_narrow.get(&key.index())
+        && let Some(hinted) =
+            TopKZoneOrderRule::hinted_scan(&narrow_scandal, slot, primary_sort.options)
     {
-        narrow_scandal = narrow_scandal.clone_with_zone_sort_and_partitions(
-            FieldId(lead_tbl_idx),
-            primary_sort.options,
-            1,
-        );
+        narrow_scandal = hinted;
     }
 
     let narrow_schema = narrow_scandal.schema();
@@ -811,26 +800,6 @@ fn remap_expr_slots(
     target_schema: &Schema,
 ) -> Option<Arc<dyn PhysicalExpr>> {
     rebind_columns(expr, target_schema, |slot| slot_map.get(&slot).copied()).ok()
-}
-
-const fn supports_zone_order_type(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Date32
-            | DataType::Date64
-            | DataType::Utf8
-            | DataType::Utf8View
-    )
 }
 
 // --- Zero-I/O virtual row number `Plan` wrappers for Phase-1 scans ---
@@ -936,6 +905,18 @@ impl PartitionSource for RowAddressSequence {
 
     fn dtype(&self) -> &DType {
         &self.extended_dtype
+    }
+
+    fn partition_summaries(
+        &self,
+        request: &AggRequest,
+        ordinals: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
+        // The appended virtual address has no physical column statistics.
+        if !request.is_row_count() {
+            request.physical_field(self.inner.dtype())?;
+        }
+        self.inner.partition_summaries(request, ordinals)
     }
 
     fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {

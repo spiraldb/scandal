@@ -250,7 +250,7 @@ fn scalar_to_exact_zone_stats(val: &Scalar, row_count: u64) -> ZoneStats {
     }
 }
 
-fn is_float_nan(s: &Scalar) -> bool {
+pub(crate) fn is_float_nan(s: &Scalar) -> bool {
     let Some(prim) = s.as_primitive_opt() else {
         return false;
     };

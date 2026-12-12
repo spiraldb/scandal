@@ -11,6 +11,7 @@
 //! 4. Computes page row spans directly with an empty `page_locations` guard, avoiding
 //!    `StatisticsConverter::data_page_row_counts`'s `page_locations.last().unwrap()` panic!
 
+use std::iter;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -20,7 +21,7 @@ use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::basic::{ColumnOrder, ConvertedType, LogicalType, Type as PhysicalType};
-use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
 use parquet::schema::types::ColumnDescriptor;
 use rustc_hash::FxHashMap;
@@ -169,39 +170,62 @@ impl ParquetStatsExtractor {
         field: FieldId,
         session: &VortexSession,
     ) -> VortexResult<Option<Vec<ZoneStats>>> {
-        let num_rgs = metadata.num_row_groups();
-        if num_rgs == 0 {
+        if metadata.num_row_groups() == 0 {
             return Ok(Some(Vec::new()));
         }
-        let Some(leaf_range) = schema_map.leaf_range(field) else {
-            return Ok(None);
-        };
-        if leaf_range.len() != 1 {
-            return Ok(None);
-        }
-        let leaf_idx = leaf_range.start;
-        let parquet_schema = metadata.file_metadata().schema_descr();
-        let col_descr = parquet_schema.column(leaf_idx);
-        if col_descr.max_rep_level() > 0 {
-            return Ok(None);
-        }
-        let Some(arrow_field) = schema_map.arrow_schema().fields().get(field.0) else {
-            return Ok(None);
-        };
-        Self::extract_leaf_row_group_stats(metadata, leaf_idx, arrow_field, session)
+        Self::selected_group_stats(
+            metadata,
+            schema_map,
+            field,
+            session,
+            metadata.row_groups().iter(),
+        )?
+        .map(Iterator::collect)
+        .transpose()
     }
 
-    fn extract_leaf_row_group_stats(
-        metadata: &ParquetMetaData,
-        leaf_idx: usize,
-        arrow_field: &Field,
-        session: &VortexSession,
-    ) -> VortexResult<Option<Vec<ZoneStats>>> {
-        let num_rgs = metadata.num_row_groups();
-        if num_rgs == 0 {
-            return Ok(Some(Vec::new()));
+    pub(crate) fn single_leaf(
+        schema: &ParquetSchemaMap,
+        field: FieldId,
+    ) -> Option<(usize, &Arc<Field>)> {
+        let leaves = schema.leaf_range(field)?;
+        if leaves.len() != 1 {
+            return None;
         }
+        let arrow_field = schema.arrow_schema().fields().get(field.0)?;
+        // A single descendant still has its own validity. Its null count
+        // includes null parents and present parents with a null child.
+        if arrow_field.data_type().is_nested() {
+            return None;
+        }
+        Some((leaves.start, arrow_field))
+    }
+
+    /// Batch only the requested footer entries, keeping the caller's order.
+    pub(crate) fn selected_group_stats<'a>(
+        metadata: &'a ParquetMetaData,
+        schema_map: &'a ParquetSchemaMap,
+        field: FieldId,
+        session: &VortexSession,
+        groups: impl ExactSizeIterator<Item = &'a RowGroupMetaData> + Clone,
+    ) -> VortexResult<Option<impl Iterator<Item = VortexResult<ZoneStats>>>> {
+        let Some((leaf, arrow_field)) = Self::single_leaf(schema_map, field) else {
+            return Ok(None);
+        };
+        Self::extract_leaf_row_group_stats(metadata, leaf, arrow_field, session, groups)
+    }
+
+    fn extract_leaf_row_group_stats<'a>(
+        metadata: &'a ParquetMetaData,
+        leaf_idx: usize,
+        arrow_field: &'a Field,
+        session: &VortexSession,
+        rgs: impl ExactSizeIterator<Item = &'a RowGroupMetaData> + Clone,
+    ) -> VortexResult<Option<impl Iterator<Item = VortexResult<ZoneStats>>>> {
         let parquet_schema = metadata.file_metadata().schema_descr();
+        if leaf_idx >= parquet_schema.num_columns() {
+            return Ok(None);
+        }
         let col_descr = parquet_schema.column(leaf_idx);
         if col_descr.max_rep_level() > 0 {
             return Ok(None);
@@ -213,24 +237,23 @@ impl ParquetStatsExtractor {
                 .with_missing_null_counts_as_zero(false)
                 .with_column_orders(metadata.file_metadata().column_orders().map(Vec::as_slice));
 
-        let rgs = metadata.row_groups();
         let mins_arrow = converter
-            .row_group_mins(rgs.iter())
+            .row_group_mins(rgs.clone())
             .map_err(|e| vortex_err!("{e}"))?;
         let maxes_arrow = converter
-            .row_group_maxes(rgs.iter())
+            .row_group_maxes(rgs.clone())
             .map_err(|e| vortex_err!("{e}"))?;
         let min_exact = converter
-            .row_group_is_min_value_exact(rgs.iter())
+            .row_group_is_min_value_exact(rgs.clone())
             .map_err(|e| vortex_err!("{e}"))?;
         let max_exact = converter
-            .row_group_is_max_value_exact(rgs.iter())
+            .row_group_is_max_value_exact(rgs.clone())
             .map_err(|e| vortex_err!("{e}"))?;
         let null_counts = converter
-            .row_group_null_counts(rgs.iter())
+            .row_group_null_counts(rgs.clone())
             .map_err(|e| vortex_err!("{e}"))?;
         let nan_counts = converter
-            .row_group_nan_counts(rgs.iter())
+            .row_group_nan_counts(rgs.clone())
             .map_err(|e| vortex_err!("{e}"))?;
 
         let order_sound = Self::is_column_order_sound(
@@ -238,54 +261,51 @@ impl ParquetStatsExtractor {
             Some(metadata.file_metadata().column_order(leaf_idx)),
         );
 
-        let mins_vx =
-            Self::import_stat_bounds_array(Arc::clone(&mins_arrow), arrow_field, session)?;
-        let maxes_vx =
-            Self::import_stat_bounds_array(Arc::clone(&maxes_arrow), arrow_field, session)?;
-        let mut exec_ctx = session.create_execution_ctx();
+        // A singleton probe with absent or deprecated bounds should need
+        // neither a Vortex import nor an execution context.
+        let mut imported = None;
+        Ok(Some(rgs.enumerate().map(move |(idx, rg)| {
+            let stats = rg.column(leaf_idx).statistics();
+            let null_count = array_u64_opt(&null_counts, idx);
+            let nan_count = Self::effective_nan_count(col_descr.as_ref(), &nan_counts, idx);
+            if !order_sound
+                || stats.is_some_and(|s| s.is_min_max_deprecated())
+                || mins_arrow.is_null(idx)
+                || maxes_arrow.is_null(idx)
+            {
+                return Ok(ZoneStats {
+                    min: None,
+                    max: None,
+                    null_count,
+                    nan_count,
+                    is_exact: false,
+                });
+            }
 
-        let mut out = Vec::with_capacity(num_rgs);
-        for (rg_idx, rg) in rgs.iter().enumerate() {
-            let raw_stats = rg.column(leaf_idx).statistics();
-            let deprecated = raw_stats.is_some_and(|s| s.is_min_max_deprecated());
-            let bounds_allowed = order_sound && !deprecated;
-
-            let null_count = array_u64_opt(&null_counts, rg_idx);
-            let nan_count = Self::effective_nan_count(col_descr.as_ref(), &nan_counts, rg_idx);
-
-            let stats_entry =
-                if bounds_allowed && !mins_arrow.is_null(rg_idx) && !maxes_arrow.is_null(rg_idx) {
-                    let raw_min = mins_vx.execute_scalar(rg_idx, &mut exec_ctx)?;
-                    let raw_max = maxes_vx.execute_scalar(rg_idx, &mut exec_ctx)?;
-                    let (rmin, rmax) = if ZoneStats::is_nan_scalar(&raw_min)
-                        || ZoneStats::is_nan_scalar(&raw_max)
-                    {
-                        (None, None)
-                    } else {
-                        (Some(raw_min), Some(raw_max))
-                    };
-                    ZoneStats::from_raw_bounds(
-                        rmin,
-                        rmax,
-                        null_count,
-                        nan_count,
-                        bool_opt(&min_exact, rg_idx) && bool_opt(&max_exact, rg_idx),
-                        mins_vx.dtype(),
-                    )
-                } else {
-                    ZoneStats {
-                        min: None,
-                        max: None,
-                        null_count,
-                        nan_count,
-                        is_exact: false,
-                    }
-                };
-
-            out.push(stats_entry);
-        }
-
-        Ok(Some(out))
+            let (mins, maxes, ctx) = match &mut imported {
+                Some(arrays) => arrays,
+                None => imported.insert((
+                    Self::import_stat_bounds_array(Arc::clone(&mins_arrow), arrow_field, session)?,
+                    Self::import_stat_bounds_array(Arc::clone(&maxes_arrow), arrow_field, session)?,
+                    session.create_execution_ctx(),
+                )),
+            };
+            let min = mins.execute_scalar(idx, ctx)?;
+            let max = maxes.execute_scalar(idx, ctx)?;
+            let (min, max) = if ZoneStats::is_nan_scalar(&min) || ZoneStats::is_nan_scalar(&max) {
+                (None, None)
+            } else {
+                (Some(min), Some(max))
+            };
+            Ok(ZoneStats::from_raw_bounds(
+                min,
+                max,
+                null_count,
+                nan_count,
+                bool_opt(&min_exact, idx) && bool_opt(&max_exact, idx),
+                mins.dtype(),
+            ))
+        })))
     }
 
     /// Extracts hardened page-level `(page_ranges, Vec<ZoneStats>)` for `(row_group_idx, field)`
@@ -297,19 +317,13 @@ impl ParquetStatsExtractor {
         field: FieldId,
         session: &VortexSession,
     ) -> VortexResult<Option<PageZoneStats>> {
-        let Some(leaf_range) = schema_map.leaf_range(field) else {
-            return Ok(None);
-        };
-        if leaf_range.len() != 1 {
-            return Ok(None);
-        }
-        let Some(arrow_field) = schema_map.arrow_schema().fields().get(field.0) else {
+        let Some((leaf, arrow_field)) = Self::single_leaf(schema_map, field) else {
             return Ok(None);
         };
         Self::extract_page_stats_for_leaf(
             metadata,
             row_group_idx,
-            leaf_range.start,
+            leaf,
             arrow_field.as_ref(),
             session,
         )
@@ -488,28 +502,23 @@ impl ParquetStatsExtractor {
                     if path_stats.contains_key(&path) {
                         continue;
                     }
-                    if path.parts().is_empty() {
-                        if let Some(st) = Self::extract_row_group_stats(
-                            metadata,
-                            schema_map,
-                            FieldId(0),
-                            session,
-                        )? {
-                            let filtered = non_empty_rgs
-                                .iter()
-                                .map(|&rg| st.get(rg).cloned())
-                                .collect();
-                            path_stats.insert(path, filtered);
-                        }
-                    } else if let Some((leaf_idx, af)) =
+                    let leaf = if path.parts().is_empty() {
+                        Self::single_leaf(schema_map, FieldId(0))
+                            .map(|(idx, field)| (idx, Arc::clone(field)))
+                    } else {
                         schema_map.resolve_leaf_for_path(&path, parquet_schema)
-                        && let Some(st) =
-                            Self::extract_leaf_row_group_stats(metadata, leaf_idx, &af, session)?
+                    };
+                    let Some((idx, field)) = leaf else {
+                        continue;
+                    };
+                    let groups = non_empty_rgs.iter().map(|&rg| metadata.row_group(rg));
+                    if let Some(stats) =
+                        Self::extract_leaf_row_group_stats(metadata, idx, &field, session, groups)?
                     {
-                        let filtered = non_empty_rgs
-                            .iter()
-                            .map(|&rg| st.get(rg).cloned())
-                            .collect();
+                        let mut filtered = Vec::with_capacity(non_empty_rgs.len());
+                        for stat in stats {
+                            filtered.push(Some(stat?));
+                        }
                         path_stats.insert(path, filtered);
                     }
                 }
@@ -1153,18 +1162,10 @@ impl ParquetZoneSource {
     }
 
     fn extract_single_rg_stat(&self, col: FieldId) -> VortexResult<Option<ZoneStats>> {
-        let Some(leaf_range) = self.schema_map.leaf_range(col) else {
+        let Some((idx, field)) = ParquetStatsExtractor::single_leaf(&self.schema_map, col) else {
             return Ok(None);
         };
-        if leaf_range.len() != 1 {
-            return Ok(None);
-        }
-        let Some(arrow_field): Option<&Arc<Field>> =
-            self.schema_map.arrow_schema().fields().get(col.0)
-        else {
-            return Ok(None);
-        };
-        self.extract_single_rg_stat_for_leaf(leaf_range.start, arrow_field.as_ref())
+        self.extract_single_rg_stat_for_leaf(idx, field)
     }
 
     fn get_or_extract_leaf(
@@ -1204,100 +1205,17 @@ impl ParquetZoneSource {
         leaf_idx: usize,
         arrow_field: &Field,
     ) -> VortexResult<Option<ZoneStats>> {
-        let parquet_schema = self.metadata.file_metadata().schema_descr();
-        if leaf_idx >= parquet_schema.num_columns() {
+        let Some(mut stats) = ParquetStatsExtractor::extract_leaf_row_group_stats(
+            &self.metadata,
+            leaf_idx,
+            arrow_field,
+            &self.session,
+            iter::once(self.metadata.row_group(self.row_group_idx)),
+        )?
+        else {
             return Ok(None);
-        }
-        let col_descr = parquet_schema.column(leaf_idx);
-        if col_descr.max_rep_level() > 0 {
-            return Ok(None);
-        }
-
-        let converter =
-            StatisticsConverter::from_column_index(leaf_idx, arrow_field, parquet_schema)
-                .map_err(|e| vortex_err!("{e}"))?
-                .with_missing_null_counts_as_zero(false)
-                .with_column_orders(
-                    self.metadata
-                        .file_metadata()
-                        .column_orders()
-                        .map(Vec::as_slice),
-                );
-
-        let rg = self.metadata.row_group(self.row_group_idx);
-        let rg_iter = std::iter::once(rg);
-        let mins_arrow = converter
-            .row_group_mins(rg_iter.clone())
-            .map_err(|e| vortex_err!("{e}"))?;
-        let maxes_arrow = converter
-            .row_group_maxes(rg_iter.clone())
-            .map_err(|e| vortex_err!("{e}"))?;
-        let min_exact = converter
-            .row_group_is_min_value_exact(rg_iter.clone())
-            .map_err(|e| vortex_err!("{e}"))?;
-        let max_exact = converter
-            .row_group_is_max_value_exact(rg_iter.clone())
-            .map_err(|e| vortex_err!("{e}"))?;
-        let null_counts = converter
-            .row_group_null_counts(rg_iter.clone())
-            .map_err(|e| vortex_err!("{e}"))?;
-        let nan_counts = converter
-            .row_group_nan_counts(rg_iter)
-            .map_err(|e| vortex_err!("{e}"))?;
-
-        let order_sound = ParquetStatsExtractor::is_column_order_sound(
-            col_descr.as_ref(),
-            Some(self.metadata.file_metadata().column_order(leaf_idx)),
-        );
-        let deprecated = rg
-            .column(leaf_idx)
-            .statistics()
-            .is_some_and(|s| s.is_min_max_deprecated());
-
-        let null_count = array_u64_opt(&null_counts, 0);
-        let nan_count =
-            ParquetStatsExtractor::effective_nan_count(col_descr.as_ref(), &nan_counts, 0);
-
-        let stats_entry =
-            if order_sound && !deprecated && !mins_arrow.is_null(0) && !maxes_arrow.is_null(0) {
-                let mins_vx = ParquetStatsExtractor::import_stat_bounds_array(
-                    Arc::clone(&mins_arrow),
-                    arrow_field,
-                    &self.session,
-                )?;
-                let maxes_vx = ParquetStatsExtractor::import_stat_bounds_array(
-                    Arc::clone(&maxes_arrow),
-                    arrow_field,
-                    &self.session,
-                )?;
-                let mut exec_ctx = self.session.create_execution_ctx();
-                let raw_min = mins_vx.execute_scalar(0, &mut exec_ctx)?;
-                let raw_max = maxes_vx.execute_scalar(0, &mut exec_ctx)?;
-                let (rmin, rmax) =
-                    if ZoneStats::is_nan_scalar(&raw_min) || ZoneStats::is_nan_scalar(&raw_max) {
-                        (None, None)
-                    } else {
-                        (Some(raw_min), Some(raw_max))
-                    };
-                ZoneStats::from_raw_bounds(
-                    rmin,
-                    rmax,
-                    null_count,
-                    nan_count,
-                    bool_opt(&min_exact, 0) && bool_opt(&max_exact, 0),
-                    mins_vx.dtype(),
-                )
-            } else {
-                ZoneStats {
-                    min: None,
-                    max: None,
-                    null_count,
-                    nan_count,
-                    is_exact: false,
-                }
-            };
-
-        Ok(Some(stats_entry))
+        };
+        stats.next().transpose()
     }
 
     /// Resolves hardened `ZoneStats` for `col` on a sub-range `sub` (`sub` lies inside a single

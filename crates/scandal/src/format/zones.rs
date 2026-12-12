@@ -26,7 +26,7 @@ pub enum ZoneGrain {
     /// The finest zones the format keeps statistics for, such as Parquet pages when every row
     /// group has a page index.
     Finest,
-    /// The zones a plan reorders under [`ScanNeeds::zone_order`](super::ScanNeeds::zone_order).
+    /// The zones a plan reorders under [`ScanTuning::zone_order`](super::ScanTuning::zone_order).
     Reorderable,
 }
 

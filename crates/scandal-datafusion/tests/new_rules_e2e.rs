@@ -1678,10 +1678,10 @@ async fn unsorted_parquet_without_sbbf_skips_runtime_bloom_and_topk_preserves_pa
         let scans = collect_nodes_of_type::<ScandalExec>(&phys);
         vortex_ensure!(scans.len() == 1, "Expected 1 ScandalExec on {tbl}");
         vortex_ensure!(
-            scans[0].zone_sort_order().is_none() && scans[0].output_partitions() > 1,
-            "{tbl}: unsorted overlapping zones must keep parallel partitions (zone_sort_order={:?}, partitions={})",
-            scans[0].zone_sort_order(),
-            scans[0].output_partitions()
+            scans[0].zone_sort_order().is_some() && scans[0].output_partitions() > 1,
+            "{tbl}: overlapping zones should keep parallelism with a ranking hint ({} partitions)\n{}",
+            scans[0].output_partitions(),
+            datafusion::physical_plan::displayable(phys.as_ref()).indent(true)
         );
         let out = datafusion::physical_plan::collect(phys, ctx.task_ctx())
             .await

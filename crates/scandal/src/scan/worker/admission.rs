@@ -84,6 +84,7 @@ impl Worker {
                 *stop = AdmissionStop::AwaitFeedback;
                 return Ok(false);
             };
+            self.advance_window(&claim.run);
             let task = self.open_metadata(Arc::clone(&claim.node), true);
             self.poll_pending_node_slot(
                 PendingNode::ScoutLazy {
@@ -109,6 +110,19 @@ impl Worker {
         }
     }
 
+    fn advance_window(&mut self, run: &PartitionRun) {
+        if let Some(next) = run.successor(self.priority_order.as_ref()) {
+            while self
+                .local_runs
+                .last()
+                .is_some_and(|r| r.cursor.remaining() == 0)
+            {
+                self.local_runs.pop();
+            }
+            self.adopt_partition_run(Arc::new(next));
+        }
+    }
+
     fn start_claimed_child(
         &mut self,
         run: &PartitionRun,
@@ -119,6 +133,7 @@ impl Worker {
         let mut run_sat = run.satisfaction.clone();
 
         if let Some(i) = claimed {
+            self.advance_window(run);
             let provisional = permit.is_some() && run.sequence_dtype().is_some();
             let mut run_ev = run.child_context(permit);
             let mut restricted = !run_ev.evidence.is_empty();

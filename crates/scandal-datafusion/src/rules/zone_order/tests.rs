@@ -208,58 +208,6 @@ fn oracle_sequence(
     })
 }
 
-/// The old top-k separation over summaries.
-fn oracle_topk(zones: &[Summary], options: SortOptions) -> bool {
-    if zones.len() <= 1 {
-        return false;
-    }
-    if options.nulls_first {
-        let null_bearing = zones.iter().filter(|z| z.nulls > 0).count();
-        if null_bearing > 0 && (zones.len() - null_bearing) * 4 >= zones.len() {
-            return true;
-        }
-    } else {
-        let all_null = zones
-            .iter()
-            .filter(|z| z.rows > 0 && z.nulls == z.rows)
-            .count();
-        if all_null < zones.len() && all_null * 4 >= zones.len() {
-            return true;
-        }
-    }
-    let mut values: Vec<(&DynamicValue, &DynamicValue)> = zones
-        .iter()
-        .filter_map(|z| Some((z.min.as_ref()?, z.max.as_ref()?)))
-        .collect();
-    if values.len() <= 1 {
-        return false;
-    }
-    let prunable = if options.descending {
-        values.sort_by(|a, b| b.1.partial_cmp_value(a.1).unwrap_or(Ordering::Equal));
-        let pivot = if values[1].0.partial_cmp_value(values[0].0) == Some(Ordering::Greater) {
-            values[1].0
-        } else {
-            values[0].0
-        };
-        values
-            .iter()
-            .filter(|(_, hi)| hi.partial_cmp_value(pivot) == Some(Ordering::Less))
-            .count()
-    } else {
-        values.sort_by(|a, b| a.0.partial_cmp_value(b.0).unwrap_or(Ordering::Equal));
-        let pivot = if values[1].1.partial_cmp_value(values[0].1) == Some(Ordering::Less) {
-            values[1].1
-        } else {
-            values[0].1
-        };
-        values
-            .iter()
-            .filter(|(lo, _)| lo.partial_cmp_value(pivot) == Some(Ordering::Greater))
-            .count()
-    };
-    prunable > 0 && prunable * 4 >= values.len()
-}
-
 #[test]
 fn zone_order_matches_per_zone_oracle() {
     let mut ctx = ExecutionCtx::new(scandal::compile::EvidenceEvaluator::default_session().clone());
@@ -338,13 +286,6 @@ fn zone_order_matches_per_zone_oracle() {
                             );
                             checked += usize::from(expect);
                         }
-                    }
-                    if declared.is_none() {
-                        assert_eq!(
-                            table.topk_separation(want),
-                            oracle_topk(&oracle, want),
-                            "case {case} topk {want:?}: {files:?}"
-                        );
                     }
                 }
             }

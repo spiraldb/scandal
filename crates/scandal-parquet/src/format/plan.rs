@@ -55,7 +55,6 @@ impl ParquetFile {
         let blueprint = request.blueprint();
         let one_zone = tuning.zone_aggregation || needs.ordered.is_some();
         let skip_runtime_zones = needs.dynamic_zone_cols.is_empty()
-            && needs.zone_order.is_none()
             && !one_zone
             && request.allows_open_pruning()
             && !blueprint.is_aggregate();
@@ -79,7 +78,7 @@ impl ParquetFile {
                 builder.with_target_morsel_rows(None)
             };
         } else if tuning.random_access
-            || (needs.zone_order.is_some() && self.metadata.num_row_groups() <= 1)
+            || (request.ranks_dynamic_zones() && self.metadata.num_row_groups() <= 1)
         {
             // Page-sized morsels: the smallest units a zone order or a row lookup addresses.
             builder = builder.with_target_morsel_rows(Some(1));

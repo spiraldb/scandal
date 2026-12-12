@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 
+use super::driver::{PriorityOrder, Rank};
 use super::planner::regions::RegionStep;
 use crate::plan::{ConjunctSatisfaction, EvidenceSource, Plan, RowSet, SeekGranularity};
 use crate::sync::{WaitQueue, Waiter};
@@ -101,6 +102,7 @@ type ReadyWork = (FrontierWork, SatisfactionVec, RegionContext);
 
 #[derive(Debug)]
 struct ReadyVisit {
+    rank: Option<Rank>,
     work: ReadyWork,
     step: RegionStep,
 }
@@ -187,6 +189,7 @@ impl Frontier {
             && lease.lease_evidence.grant.is_none()
             && lease.plan.is_unopened_file();
         let item = ReadyVisit {
+            rank: None,
             step: RegionStep::for_plan(&lease.plan, !lease.lease_evidence.evidence.is_empty()),
             work: (
                 FrontierWork::Lease(lease),
@@ -219,7 +222,7 @@ impl Frontier {
         retained_evidence: RegionContext,
     ) {
         let step = RegionStep::for_plan(&scout.plan, !retained_evidence.evidence.is_empty());
-        self.queue_scout(scout, satisfaction, retained_evidence, step);
+        self.queue_scout(scout, satisfaction, retained_evidence, step, None);
     }
 
     pub(crate) fn retry_open(
@@ -229,7 +232,18 @@ impl Frontier {
         mut context: RegionContext,
     ) {
         context.grant = None;
-        self.queue_scout(scout, proofs, context, RegionStep::RetryOpen);
+        self.queue_scout(scout, proofs, context, RegionStep::RetryOpen, None);
+    }
+
+    pub(crate) fn push_opened(
+        &self,
+        scout: Scout,
+        proofs: SatisfactionVec,
+        context: RegionContext,
+        order: Option<&PriorityOrder>,
+    ) {
+        let step = RegionStep::for_plan(&scout.plan, !context.evidence.is_empty());
+        self.queue_scout(scout, proofs, context, step, order);
     }
 
     fn queue_scout(
@@ -238,7 +252,11 @@ impl Frontier {
         proofs: SatisfactionVec,
         context: RegionContext,
         step: RegionStep,
+        order: Option<&PriorityOrder>,
     ) {
+        // Score resident metadata before acquiring the lock. Preserve grant
+        // precedence even when the best file has no estimate.
+        let rank = order.map(|po| po.rank(&scout.plan));
         let mut state = self.state.lock();
         if state.closed {
             return;
@@ -247,11 +265,45 @@ impl Frontier {
         // When multiple grants exist, prefer completed opens to retries.
         let admitted = context.grant.is_some();
         let entry = ReadyVisit {
+            rank,
             step,
             work: (FrontierWork::Scout(scout), proofs, context),
         };
         if step == RegionStep::RetryOpen {
             state.retries.push_back(entry);
+        } else if let (Some(order), Some(rank)) = (order, &entry.rank) {
+            // Only compete with immediately eligible completions. Never
+            // wait for a better estimate or overtake a required lease.
+            let index = if admitted {
+                state
+                    .queue
+                    .iter()
+                    .take(PriorityOrder::WINDOW)
+                    .take_while(|other| {
+                        !other.work.0.needs_grant(&other.work.2)
+                            && other
+                                .rank
+                                .as_ref()
+                                .is_none_or(|k| order.compare(k, rank).is_le())
+                    })
+                    .count()
+            } else {
+                state.queue.len()
+                    - state
+                        .queue
+                        .iter()
+                        .rev()
+                        .take(PriorityOrder::WINDOW)
+                        .take_while(|other| {
+                            other.work.2.grant.is_none()
+                                && other
+                                    .rank
+                                    .as_ref()
+                                    .is_some_and(|k| order.compare(k, rank).is_gt())
+                        })
+                        .count()
+            };
+            state.queue.insert(index, entry);
         } else if admitted {
             state.queue.push_front(entry);
         } else {
@@ -266,6 +318,11 @@ impl Frontier {
         let mut state = self.state.lock();
         if state.closed {
             return;
+        }
+        // Retire exhausted cursors when publishing successors. A single
+        // worker may traverse the whole input without another steal attempt.
+        while state.runs.last().is_some_and(|r| r.cursor.remaining() == 0) {
+            state.runs.pop();
         }
         state.runs.push(run);
         drop(state);
@@ -362,6 +419,7 @@ impl Frontier {
                 .enumerate()
                 .filter_map(|(idx, r)| {
                     if r.is_lazy_parent != lazy_tier
+                        || r.ranked()
                         || r.cursor.granularity() == SeekGranularity::RowGroup
                     {
                         return None;
@@ -526,8 +584,14 @@ mod tests {
     use vortex_array::dtype::{DType, Nullability, PType};
     use vortex_error::VortexResult;
 
-    use super::{DiscoveryClaim, Frontier, PartitionRun};
-    use crate::plan::{IoCx, LazyNode, Plan, RowSet, SeekGranularity};
+    use super::{
+        DiscoveryClaim, Frontier, FrontierWork, Lease, PartitionRun, PriorityOrder, RegionContext,
+        Scout,
+    };
+    use crate::plan::{
+        AggRequest, ConstantLeaf, IoCx, LazyNode, Plan, RowSet, SeekGranularity, root,
+    };
+    use vortex_array::scalar::Scalar;
 
     fn run(children: Vec<Arc<Plan>>, granularity: SeekGranularity) -> Arc<PartitionRun> {
         let plan = Plan::from_partitions(children[0].dtype().clone(), children);
@@ -539,10 +603,15 @@ mod tests {
 
     #[derive(Debug)]
     struct DummyLazyFile {
+        score: Option<Scalar>,
         dtype: DType,
     }
 
     impl LazyNode for DummyLazyFile {
+        fn visit_summary(&self, _: &AggRequest, _: usize) -> Option<Scalar> {
+            self.score.clone()
+        }
+
         fn row_count(&self) -> u64 {
             16
         }
@@ -563,6 +632,55 @@ mod tests {
                 )
             })
         }
+    }
+
+    #[test]
+    fn opened_files_compete_with_peers_after_required_work() -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::F64, Nullability::Nullable);
+        let order = PriorityOrder::descending(root().bind(&dtype)?);
+        for cap in [usize::MAX, 5] {
+            let frontier = Frontier::new();
+            frontier.set_lazy_scout_limit(cap);
+            frontier.push_lease(Lease::new(
+                0..1,
+                RowSet::from_range(0..1),
+                ConstantLeaf::new(Scalar::from(1_i32), 1).into_plan(),
+            ));
+            for (index, score) in [
+                Some(Scalar::from(f64::NAN)),
+                Some(Scalar::from(1.0_f64)),
+                None,
+                Some(Scalar::from(9.0_f64)),
+                Some(Scalar::from(9_i64)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let start = index as u64 * 16;
+                let scout = Scout {
+                    row_range: start..start + 16,
+                    plan: Arc::new(Plan::Lazy(Arc::new(DummyLazyFile {
+                        dtype: dtype.clone(),
+                        score,
+                    }))),
+                };
+                let context = RegionContext {
+                    grant: frontier.reserve(true, false).unwrap(),
+                    ..RegionContext::default()
+                };
+                frontier.push_opened(scout, Default::default(), context, Some(&order));
+            }
+            assert!(matches!(frontier.pop(), Some(FrontierWork::Lease(_))));
+            for start in [48, 16, 0, 32, 64] {
+                let Some(FrontierWork::Scout(scout)) = frontier.pop() else {
+                    panic!("expected completed file")
+                };
+                assert_eq!(scout.row_range.start, start);
+                frontier.finish_scout();
+            }
+            assert!(frontier.is_exhausted());
+        }
+        Ok(())
     }
 
     #[test]
@@ -655,6 +773,7 @@ mod tests {
         let children = (0..100)
             .map(|_| {
                 Arc::new(Plan::Lazy(Arc::new(DummyLazyFile {
+                    score: None,
                     dtype: dtype.clone(),
                 })))
             })

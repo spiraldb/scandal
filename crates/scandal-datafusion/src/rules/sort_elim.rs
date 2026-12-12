@@ -371,39 +371,6 @@ fn supports_ordered_zonemap_type(dt: &DataType) -> bool {
     )
 }
 
-/// Returns `true` when best-first Top-K zone reordering (`zone_sort_order`) can prune enough
-/// non-overlapping tail zones to justify collapsing (or ordering) a [`ScandalExec`].
-///
-/// When the table's nodes cannot describe its zones, returns `true`. When cached
-/// zone statistics exist, checks whether sorting zones best-first yields non-trivial Top-K
-/// dynamic-filter pruning:
-/// - Under `NULLS FIRST`, if at least one zone may contain NULLs while >= 25% of zones are
-///   strictly non-null, or
-/// - Among zones with known `[min, max]`, once ordered by best candidate bound (`min` ASC or
-///   `max` DESC), if the worst bound (`max` for ASC, `min` for DESC) of the best zone (or 2nd-best
-///   zone) strictly dominates the best candidate bound of at least 25% (and >= 1) of zones!
-#[must_use]
-pub(crate) fn has_beneficial_topk_zone_separation(
-    scandal: &ScandalExec,
-    col: FieldId,
-    options: SortOptions,
-) -> bool {
-    if !scandal.has_physical_column(col) {
-        return false;
-    }
-    let Some(field) = scandal.table_schema().fields().get(col.0) else {
-        return false;
-    };
-    TableZones::read(
-        scandal.table().plan(),
-        col,
-        ZoneGrain::Reorderable,
-        field.is_nullable(),
-        field.data_type().is_floating(),
-    )
-    .is_none_or(|table| table.topk_separation(options))
-}
-
 /// Verifies (in an allocation-free SIMD pass on single-column keys) that `batch` is already
 /// ordered according to `ordering`, falling back to a zone-local `lexsort_to_indices` only if an
 /// intra-zone out-of-order pair exists when file metadata lacked an explicit intra-zone `IsSorted` flag.

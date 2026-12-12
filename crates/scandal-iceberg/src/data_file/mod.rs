@@ -180,6 +180,10 @@ impl LazyNode for IcebergDataFile {
         self.bounds.row_count
     }
 
+    fn visit_summary(&self, request: &AggRequest, _max_regions: usize) -> Option<Scalar> {
+        self.summarize(request)
+    }
+
     fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
         self.bounds.summarize(request, self.deletes.is_some())
     }

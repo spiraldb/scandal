@@ -91,6 +91,15 @@ impl Deref for ScanRequest {
 }
 
 impl ScanRequest {
+    /// A rank key warrants keeping zones independently addressable when
+    /// the consumer can tighten a predicate on that same column.
+    #[must_use]
+    pub fn ranks_dynamic_zones(&self) -> bool {
+        self.tuning
+            .zone_order
+            .is_some_and(|key| self.needs.dynamic_zone_cols.contains(&key.column))
+    }
+
     /// Bind an engine's compiled query with default requirements.
     #[must_use]
     pub fn new(blueprint: Arc<Blueprint>) -> Self {
@@ -122,7 +131,6 @@ impl ScanRequest {
         self.require_field_tables
             || self.tuning.random_access
             || self.needs.ordered.is_some()
-            || self.needs.zone_order.is_some()
             || !self.needs.finest_zones.is_empty()
     }
 
@@ -407,9 +415,6 @@ impl PrunedZones {
 pub struct ScanNeeds {
     /// The engine reads rows in this order, so zones must come out in it.
     pub ordered: Option<OrderedScanHint>,
-    /// The engine reorders zones by this column (top-k), so zones must keep per-zone evidence on
-    /// it, at the finest grain the format splits.
-    pub zone_order: Option<ZoneOrderHint>,
     /// Emit each row's address in the file; implies no open-time pruning, because addresses must
     /// cover the whole file.
     pub row_address: bool,
@@ -436,6 +441,9 @@ pub struct ScanNeeds {
 /// is slower at worst.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScanTuning {
+    /// Advisory preference for visiting promising regions first. This alone
+    /// never requires finer partitioning or reading a zone map.
+    pub zone_order: Option<ZoneOrderHint>,
     /// Workers that will scan the plan concurrently; formats size morsels to keep them busy.
     pub expected_workers: usize,
     /// Rows per morsel the engine prefers, overriding the format's default.
