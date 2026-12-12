@@ -3,17 +3,14 @@
 
 use std::any::Any;
 use std::fmt;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
-use std::task::{Context, Poll};
+use std::sync::Arc;
 
 use arrow_array::{ArrayRef as ArrowArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::SchemaRef;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result as DFResult, Statistics};
-use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{
@@ -27,88 +24,23 @@ use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
     PushedDown,
 };
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::statistics::StatisticsArgs;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion_physical_expr_common::physical_expr::is_volatile;
-use futures::{Stream, TryStreamExt};
-use parking_lot::Mutex;
-use rustc_hash::FxHashSet;
 use scandal::compile::Blueprint;
 use scandal::plan::{Emit, FieldId, FieldPath, UnnestNullHandling, UnnestSpec};
 use scandal::scan::OrderMode;
-use tokio::sync::OnceCell;
 use vortex_array::dtype::DType;
 use vortex_datafusion::convert::{DefaultExpressionConverter, ExpressionConverter};
 use vortex_expr::{Expression, and_collect};
 
 use super::rule::PostUnnestTransform;
 use crate::exec::{
-    GlobalScanCounters, ScandalExec, ScandalExecTelemetry, SharedScanState, reconcile_column_array,
+    ScanStreams, ScandalExec, ScandalExecTelemetry, SharedScanState, reconcile_column_array,
 };
 use crate::expr::{PushedPredicate, extract_open_time_dynamic_pruning, is_infallible};
 use crate::provider::vortex_to_df_err;
-
-struct UnnestExecutionRun {
-    task_ctx_ptr: usize,
-    task_ctx_weak: Weak<TaskContext>,
-    seen_partitions: Mutex<FxHashSet<usize>>,
-    created_streams: AtomicUsize,
-    live_streams: AtomicUsize,
-    init: OnceCell<SharedScanState>,
-}
-
-struct UnnestRunTicket {
-    run: Arc<UnnestExecutionRun>,
-    runs: Arc<Mutex<Vec<Arc<UnnestExecutionRun>>>>,
-    last_telemetry: Arc<Mutex<Option<ScandalExecTelemetry>>>,
-    expected_streams: usize,
-    released: bool,
-}
-
-impl UnnestRunTicket {
-    fn release(&mut self, dropped_early: bool) {
-        if self.released {
-            return;
-        }
-        self.released = true;
-        if dropped_early
-            && let Some(state) = self.run.init.get()
-            && let Some(scan) = state.scan.lock().as_ref()
-        {
-            scan.cancel();
-        }
-        let prev_live = self.run.live_streams.fetch_sub(1, Ordering::AcqRel);
-        let is_cancelled = self
-            .run
-            .init
-            .get()
-            .is_some_and(SharedScanState::is_cancelled);
-        if prev_live == 1
-            && (self.run.created_streams.load(Ordering::Acquire) >= self.expected_streams
-                || is_cancelled)
-        {
-            if let Some(state) = self.run.init.get() {
-                let _ = state.announce_scope.lock().take();
-                if let Some(scan) = state.scan.lock().take() {
-                    *state.final_telemetry.lock() = Some(scan.telemetry());
-                }
-                *self.last_telemetry.lock() = Some(ScandalExecTelemetry {
-                    scan: state.telemetry(),
-                    pump: state.io.pump.metrics(),
-                });
-            }
-            self.runs.lock().retain(|r| !Arc::ptr_eq(r, &self.run));
-        }
-    }
-}
-
-impl Drop for UnnestRunTicket {
-    fn drop(&mut self) {
-        self.release(true);
-    }
-}
 
 /// DataFusion 56 [`ExecutionPlan`] executing fused `Emit::Unnest` directly over [`ScandalExec`].
 pub struct ScandalUnnestExec {
@@ -125,10 +57,8 @@ pub struct ScandalUnnestExec {
     scan_projection: Expression,
     post_transform: Option<PostUnnestTransform>,
     output_col_to_parent_table_expr: Vec<Option<PhysicalExprRef>>,
-    runs: Arc<Mutex<Vec<Arc<UnnestExecutionRun>>>>,
-    last_telemetry: Arc<Mutex<Option<ScandalExecTelemetry>>>,
+    streams: ScanStreams,
     metrics: ExecutionPlanMetricsSet,
-    global_counters: Arc<GlobalScanCounters>,
 }
 
 impl ScandalUnnestExec {
@@ -161,7 +91,6 @@ impl ScandalUnnestExec {
                 dynamic_parent_filters.clone(),
             ));
         let metrics = ExecutionPlanMetricsSet::new();
-        let global_counters = Arc::new(GlobalScanCounters::new(&metrics));
         Self {
             schema,
             properties,
@@ -176,10 +105,8 @@ impl ScandalUnnestExec {
             scan_projection,
             post_transform,
             output_col_to_parent_table_expr,
-            runs: Arc::new(Mutex::new(Vec::new())),
-            last_telemetry: Arc::new(Mutex::new(None)),
+            streams: ScanStreams::new(&metrics),
             metrics,
-            global_counters,
         }
     }
 
@@ -210,21 +137,7 @@ impl ScandalUnnestExec {
     /// Live telemetry snapshot (`HostScanTelemetry` + `IoPumpMetrics`).
     #[must_use]
     pub fn telemetry(&self) -> ScandalExecTelemetry {
-        let guard = self.runs.lock();
-        for run in guard.iter().rev() {
-            if let Some(state) = run.init.get() {
-                let scan = state.telemetry();
-                let pump = state.io.pump.metrics();
-                self.global_counters.sync_from(&scan, &pump);
-                return ScandalExecTelemetry { scan, pump };
-            }
-        }
-        drop(guard);
-        if let Some(last) = self.last_telemetry.lock().clone() {
-            self.global_counters.sync_from(&last.scan, &last.pump);
-            return last;
-        }
-        ScandalExecTelemetry::default()
+        self.streams.telemetry()
     }
 
     fn compile_blueprint_for_dtype(
@@ -289,61 +202,7 @@ impl ScandalUnnestExec {
         let scan = opened
             .scan_builder(&self.source, OrderMode::Unordered)?
             .start();
-        Ok(SharedScanState {
-            scan: Mutex::new(Some(Arc::new(scan))),
-            final_telemetry: Mutex::new(None),
-            io: opened.io,
-            announce_scope: Mutex::new(None),
-        })
-    }
-
-    fn attach_run(&self, context: &Arc<TaskContext>, partition: usize) -> UnnestRunTicket {
-        let task_ctx_ptr = Arc::as_ptr(context) as usize;
-        let mut guard = self.runs.lock();
-        for existing in guard.iter() {
-            if existing.task_ctx_ptr == task_ctx_ptr
-                && existing
-                    .task_ctx_weak
-                    .upgrade()
-                    .is_some_and(|t| Arc::ptr_eq(&t, context))
-            {
-                let mut seen = existing.seen_partitions.lock();
-                if seen.insert(partition) {
-                    existing.live_streams.fetch_add(1, Ordering::AcqRel);
-                    existing.created_streams.fetch_add(1, Ordering::AcqRel);
-                    drop(seen);
-                    let run = Arc::clone(existing);
-                    drop(guard);
-                    return UnnestRunTicket {
-                        run,
-                        runs: Arc::clone(&self.runs),
-                        last_telemetry: Arc::clone(&self.last_telemetry),
-                        expected_streams: self.out_partitions,
-                        released: false,
-                    };
-                }
-            }
-        }
-
-        let mut seen = FxHashSet::default();
-        seen.insert(partition);
-        let run = Arc::new(UnnestExecutionRun {
-            task_ctx_ptr,
-            task_ctx_weak: Arc::downgrade(context),
-            seen_partitions: Mutex::new(seen),
-            created_streams: AtomicUsize::new(1),
-            live_streams: AtomicUsize::new(1),
-            init: OnceCell::new(),
-        });
-        guard.push(Arc::clone(&run));
-        drop(guard);
-        UnnestRunTicket {
-            run,
-            runs: Arc::clone(&self.runs),
-            last_telemetry: Arc::clone(&self.last_telemetry),
-            expected_streams: self.out_partitions,
-            released: false,
-        }
+        Ok(SharedScanState::new(Arc::new(scan), opened.io, None))
     }
 
     fn clone_for_stream(&self) -> Self {
@@ -361,10 +220,8 @@ impl ScandalUnnestExec {
             scan_projection: self.scan_projection.clone(),
             post_transform: self.post_transform.clone(),
             output_col_to_parent_table_expr: self.output_col_to_parent_table_expr.clone(),
-            runs: Arc::clone(&self.runs),
-            last_telemetry: Arc::clone(&self.last_telemetry),
+            streams: self.streams.clone(),
             metrics: self.metrics.clone(),
-            global_counters: Arc::clone(&self.global_counters),
         }
     }
 }
@@ -598,150 +455,23 @@ impl ExecutionPlan for ScandalUnnestExec {
     fn execute(
         &self,
         partition: usize,
-        context: Arc<TaskContext>,
+        _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        if partition >= self.out_partitions {
-            return Err(DataFusionError::Internal(format!(
-                "Partition {partition} out of range for ScandalUnnestExec with {} partitions",
-                self.out_partitions
-            )));
-        }
-
-        let ticket = self.attach_run(&context, partition);
-        let exec_clone = self.clone_for_stream();
-        let out_schema = Arc::clone(&self.schema);
-        let baseline = BaselineMetrics::new(&self.metrics, partition);
-        let counters = Arc::clone(&self.global_counters);
-        let last_tel = Arc::clone(&self.last_telemetry);
-
-        let stream_fut = async move {
-            let state = ticket
-                .run
-                .init
-                .get_or_try_init(|| exec_clone.init_shared_state())
-                .await?;
-            let maybe_scan = state.scan.lock().clone();
-            let inner = maybe_scan.map(|scan| {
-                let dtype = vortex_array::dtype::DType::Null; // exec_clone.schema.as_ref());
-                let exec_ctx = vortex_array::ExecutionCtx::new(scan.session().clone());
-                let ps =
-                    scandal_tokio::ScanArrayStream::new(scan, Arc::clone(&state.io.pump), dtype);
-                crate::exec::arrow_stream::ScandalArrowStream::new(
-                    ps,
-                    Arc::clone(&exec_clone.schema),
-                    exec_ctx,
-                )
-            });
-            let done = inner.is_none();
-            Ok::<ScandalUnnestPartitionStream, DataFusionError>(ScandalUnnestPartitionStream {
-                inner,
-                ticket,
-                schema: Arc::clone(&exec_clone.schema),
-                post_transform: exec_clone.post_transform,
-                last_telemetry: last_tel,
-                baseline,
-                counters,
-                done,
-            })
-        };
-
-        let flattened = futures::stream::once(stream_fut).try_flatten();
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            out_schema, flattened,
-        )))
-    }
-}
-
-struct ScandalUnnestPartitionStream {
-    inner: Option<crate::exec::arrow_stream::ScandalArrowStream>,
-    ticket: UnnestRunTicket,
-    schema: SchemaRef,
-    post_transform: Option<PostUnnestTransform>,
-    last_telemetry: Arc<Mutex<Option<ScandalExecTelemetry>>>,
-    baseline: BaselineMetrics,
-    counters: Arc<GlobalScanCounters>,
-    done: bool,
-}
-
-impl ScandalUnnestPartitionStream {
-    fn sync_telemetry(&self) {
-        if let Some(state) = self.ticket.run.init.get() {
-            let scan = state.telemetry();
-            let pump = state.io.pump.metrics();
-            self.counters.sync_from(&scan, &pump);
-            *self.last_telemetry.lock() = Some(ScandalExecTelemetry { scan, pump });
-        }
-    }
-}
-
-impl Stream for ScandalUnnestPartitionStream {
-    type Item = DFResult<RecordBatch>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = &mut *self;
-        if this.done {
-            this.inner = None;
-            return Poll::Ready(None);
-        }
-        loop {
-            let Some(inner) = this.inner.as_mut() else {
-                this.done = true;
-                return Poll::Ready(None);
-            };
-            match Pin::new(&mut *inner).poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => {
-                    this.done = true;
-                    this.inner = None;
-                    this.sync_telemetry();
-                    this.baseline.done();
-                    return Poll::Ready(None);
-                }
-                Poll::Ready(Some(Err(err))) => {
-                    this.done = true;
-                    this.inner = None;
-                    this.sync_telemetry();
-                    return Poll::Ready(Some(Err(err)));
-                }
-                Poll::Ready(Some(Ok(raw_batch))) => {
-                    if raw_batch.num_rows() == 0 {
-                        continue;
-                    }
-                    let converted = finalize_unnest_record_batch(
-                        raw_batch,
-                        &this.schema,
-                        this.post_transform.as_ref(),
-                    );
-                    match converted {
-                        Ok(rb) if rb.num_rows() == 0 => {}
-                        Ok(rb) => {
-                            this.baseline.output_rows().add(rb.num_rows());
-                            return Poll::Ready(Some(Ok(rb)));
-                        }
-                        Err(e) => {
-                            this.done = true;
-                            this.inner = None;
-                            this.sync_telemetry();
-                            return Poll::Ready(Some(Err(e)));
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl RecordBatchStream for ScandalUnnestPartitionStream {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
-}
-
-impl Drop for ScandalUnnestPartitionStream {
-    fn drop(&mut self) {
-        self.inner = None;
-        self.sync_telemetry();
-        self.ticket.release(!self.done);
+        let schema = Arc::clone(&self.schema);
+        let post_transform = self.post_transform.clone();
+        self.streams.execute(
+            partition,
+            self.out_partitions,
+            &self.metrics,
+            Arc::clone(&schema),
+            || {
+                let exec = self.clone_for_stream();
+                async move { exec.init_shared_state().await }
+            },
+            move |batch: RecordBatch| {
+                finalize_unnest_record_batch(batch, &schema, post_transform.as_ref())
+            },
+        )
     }
 }
 

@@ -33,8 +33,6 @@ const YIELD_CHECK_BATCH_STRIDE: u8 = 2;
 /// Default [`ScanArrayStream::with_target_batch_rows`]: coalesce small surviving morsel batches
 /// up to 8,192 rows before emitting downstream.
 const DEFAULT_TARGET_BATCH_ROWS: usize = 8_192;
-/// Minimum buffered rows to flush when a worker blocks on I/O so downstream can pipeline.
-const PENDING_FLUSH_MIN_ROWS: usize = 1_024;
 
 #[derive(Debug)]
 enum StreamState {
@@ -223,7 +221,7 @@ impl Drop for ScanArrayStream {
 
 impl Unpin for ScanArrayStream {}
 
-struct PumpExecutor<'a>(&'a Arc<SharedIoPump>);
+pub(crate) struct PumpExecutor<'a>(pub(crate) &'a Arc<SharedIoPump>);
 
 impl WorkerExecutor for PumpExecutor<'_> {
     #[inline]
@@ -281,16 +279,14 @@ impl Stream for ScanArrayStream {
                 }
                 Ok(DriveStep::Blocked(waiter)) => {
                     this.pump.kick();
-                    if this.pending_rows >= PENDING_FLUSH_MIN_ROWS
-                        && let Some(batch) = this.flush_pending()
-                    {
-                        if !waiter.has_advanced() {
-                            this.parked_registration = waiter.register_scoped(cx.waker().clone());
-                        }
-                        return Poll::Ready(Some(Ok(batch)));
-                    }
                     if waiter.has_advanced() {
                         continue;
+                    }
+                    // Coalesce ready morsels, but never park with rows the
+                    // worker has already committed. A dropped stream cannot
+                    // hand these rows back to another partition.
+                    if let Some(batch) = this.flush_pending() {
+                        return Poll::Ready(Some(Ok(batch)));
                     }
                     let Some(reg) = waiter.register_scoped(cx.waker().clone()) else {
                         continue;

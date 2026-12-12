@@ -10,8 +10,9 @@ use datafusion::physical_expr::expressions::{
     BinaryExpr, DynamicFilterPhysicalExpr, col as physical_col, lit as physical_lit,
 };
 use datafusion::physical_plan::aggregates::AggregateMode;
-use datafusion::physical_plan::collect;
+use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
+use futures::{StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
 use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ArrowWriter;
@@ -77,18 +78,22 @@ async fn static_and_live_filters_share_the_lazy_directory_budget()
         vec![Arc::clone(&dynamic) as Arc<dyn PhysicalExpr>],
     ));
 
-    // No object exists yet. Initialize the actual cells collect() will use so
-    // the live predicate changes after binding but before any footer arrives.
+    // The initial cooperative yield binds the run before any footer GET.
+    let mut streams = Vec::new();
     for source in [exec, live.as_ref()] {
-        let cell = Arc::clone(&source.shared_state.lock());
-        let state = cell.get_or_try_init(|| source.init_shared_state()).await?;
-        let guard = state.scan.lock();
-        let scan = guard.as_ref().ok_or("missing scan")?;
+        let mut first = source.execute(0, ctx.task_ctx())?;
+        assert!(futures::poll!(first.next()).is_pending());
+        let run = source.streams.execution.current().ok_or("missing scan")?;
+        let scan = &run.state.scan;
         assert!(Arc::ptr_eq(scan.plan(), source.table().plan()));
         assert_eq!(source.output_partitions, 2);
         assert_eq!(scan.options().max_scan_lazy_scouts, 1);
         assert_eq!(scan.options().max_concurrent_lazy_scouts, 1);
-        assert!(state.announce_scope.lock().is_none());
+        assert!(run.state.announce_scope.is_none());
+        streams.push(futures::stream::select(
+            first,
+            source.execute(1, ctx.task_ctx())?,
+        ));
     }
     dynamic.update(Arc::new(BinaryExpr::new(
         id,
@@ -98,9 +103,18 @@ async fn static_and_live_filters_share_the_lazy_directory_budget()
     for entry in &entries {
         store.put(entry.path(), bytes.clone().into()).await?;
     }
-    let batches = collect(plan, ctx.task_ctx()).await?;
+    let mut streams = streams.into_iter();
+    let batches = streams
+        .next()
+        .ok_or("missing static scan")?
+        .try_collect::<Vec<_>>()
+        .await?;
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
-    let batches = collect(live, ctx.task_ctx()).await?;
+    let batches = streams
+        .next()
+        .ok_or("missing dynamic scan")?
+        .try_collect::<Vec<_>>()
+        .await?;
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
     for batch in batches {
         assert_eq!(
@@ -339,12 +353,11 @@ async fn coalescing_gap_does_not_replan_the_scan() -> Result<(), Box<dyn std::er
             opened.io.scheduler().object_rtt_ns_hint(),
             ObjectLatencyProfile::object_store().rtt_ns,
         );
-        let cell = Arc::clone(&exec.shared_state.lock());
-        let state = cell.get_or_try_init(|| exec.init_shared_state()).await?;
+        let state = exec.init_shared_state().await?;
         observations.push((
             opened.request.tuning.coarse_morsels,
             opened.parts.len(),
-            state.announce_scope.lock().is_some(),
+            state.announce_scope.is_some(),
         ));
         let batches = collect(plan, ctx.task_ctx()).await?;
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
@@ -400,3 +413,5 @@ async fn late_runtime_binding_outlives_the_provider_and_resets_after_execution()
     assert_eq!(runtimes[1].io_router().registered_count(), 0);
     Ok(())
 }
+
+mod partitions;

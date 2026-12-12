@@ -14,10 +14,10 @@ use scandal::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode, ZoneK
 use scandal_tokio::SharedIoPump;
 use vortex_array::ExecutionCtx;
 
-use super::{ScandalSortedProbeExec, slice_and_rebase_spans};
+use super::{ProbeBuild, slice_and_rebase_spans};
 use crate::provider::{drive_with_pump, vortex_to_df_err};
 
-impl ScandalSortedProbeExec {
+impl ProbeBuild {
     /// Probes over the table `table`, planned by its formats as an ordered scan over the key's
     /// finest zones, in parts in the table's row domain. Each part (a file of a directory, a
     /// data file of an Iceberg table) is sorted on its own, so each is split into at most

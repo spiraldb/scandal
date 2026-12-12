@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use parking_lot::Mutex;
 
 use scandal::io::IoScope;
-use scandal::scan::Scan;
+use scandal::scan::{Scan, ScanAggState};
+use vortex_error::{VortexResult, vortex_err};
 
 use crate::shared_pump::{PartitionLease, SharedIoPump};
 
@@ -228,6 +229,19 @@ impl Clone for StreamLease {
 }
 
 impl StreamLease {
+    /// Drive one worker under the execution's existing pump lease. The
+    /// execution must propagate failures to its other participants and
+    /// cancel the scan if a local partial cannot be delivered.
+    pub async fn drive_partial(&self) -> VortexResult<ScanAggState> {
+        let pump = self
+            .pump()
+            .ok_or_else(|| vortex_err!("Aggregate lease needs a live pump"))?;
+        let scan = self
+            .scan()
+            .ok_or_else(|| vortex_err!("Aggregate lease has been released"))?;
+        pump.drive_partial(scan).await
+    }
+
     /// Returns the shared [`Scan`] if this lease has not been released yet.
     #[must_use]
     pub fn scan(&self) -> Option<&Arc<Scan>> {

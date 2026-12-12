@@ -1,204 +1,272 @@
-//! DataFusion 56 [`ExecutionPlan`] (`ScandalExec`) sharing a single `Arc<Scan>` and
-//! `Arc<SharedIoPump>` across all `P` DataFusion output partitions.
+//! The row, grouped aggregate and UNNEST adapters differ in how they open a
+//! scan and convert a batch. They share worker and execution lifetimes.
 
-use std::fmt;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll, ready};
 
-use crate::provider::TableIo;
-use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder};
+use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
+use datafusion::common::{DataFusionError, Result as DFResult};
+use datafusion::execution::SendableRecordBatchStream;
+use datafusion::physical_plan::metrics::{
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder,
+};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use futures::{Stream, TryStreamExt, stream};
 use parking_lot::Mutex;
 use scandal::host::HostScanTelemetry;
 use scandal::io::IoScope;
-use scandal::scan::Scan;
-use scandal_tokio::IoPumpMetrics;
-use tokio::sync::OnceCell;
+use scandal::scan::{Scan, ScanAdmission};
+use scandal_tokio::{IoPumpMetrics, ScanArrayStream, SharedScanLease, StreamLease};
+use vortex_array::{ExecutionCtx, dtype::DType};
+
+use super::arrow_stream::ScandalArrowStream;
+use super::execution::{Execution, Partition, RunState};
+use crate::provider::TableIo;
 
 #[derive(Clone, Debug, Default)]
 pub struct ScandalExecTelemetry {
     /// Aggregated static/dynamic zone pruning and emitted-row counters across workers.
     pub scan: HostScanTelemetry,
-    /// Shared I/O pump wake-to-dispatch lag, physical GETs, bytes read, and peak concurrency.
+    /// Pump traffic during execution, including concurrent users of a shared
+    /// runtime. Peak lag and concurrency are lifetime gauges of that pump.
     pub pump: IoPumpMetrics,
 }
 
-#[derive(Debug)]
-pub(crate) struct GlobalScanCounters {
-    pub(super) zones_pruned_static: Count,
-    pub(super) prev_zones_pruned_static: AtomicU64,
-    pub(super) zones_pruned_dynamic: Count,
-    pub(super) prev_zones_pruned_dynamic: AtomicU64,
-    pub(super) rows_emitted: Count,
-    pub(super) prev_rows_emitted: AtomicU64,
-    pub(super) cancelled_early: Gauge,
-    pub(super) physical_gets: Count,
-    pub(super) prev_physical_gets: AtomicU64,
-    pub(super) bytes_read: Count,
-    pub(super) prev_bytes_read: AtomicU64,
-    pub(super) io_pump_wake_lag_us: Gauge,
-    pub(super) max_in_flight: Gauge,
+struct Metrics {
+    zones_pruned_static: Count,
+    zones_pruned_dynamic: Count,
+    rows_emitted: Count,
+    cancelled_early: Gauge,
+    physical_gets: Count,
+    bytes_read: Count,
+    io_pump_wake_lag_us: Gauge,
+    max_in_flight: Gauge,
+    last: Mutex<ScandalExecTelemetry>,
 }
 
-impl GlobalScanCounters {
-    pub(crate) fn new(metrics: &ExecutionPlanMetricsSet) -> Self {
+impl Metrics {
+    fn new(metrics: &ExecutionPlanMetricsSet) -> Self {
         Self {
             zones_pruned_static: MetricBuilder::new(metrics).global_counter("zones_pruned_static"),
-            prev_zones_pruned_static: AtomicU64::new(0),
             zones_pruned_dynamic: MetricBuilder::new(metrics)
                 .global_counter("zones_pruned_dynamic"),
-            prev_zones_pruned_dynamic: AtomicU64::new(0),
             rows_emitted: MetricBuilder::new(metrics).global_counter("rows_emitted"),
-            prev_rows_emitted: AtomicU64::new(0),
             cancelled_early: MetricBuilder::new(metrics).gauge("cancelled_early", 0),
             physical_gets: MetricBuilder::new(metrics).global_counter("physical_gets"),
-            prev_physical_gets: AtomicU64::new(0),
             bytes_read: MetricBuilder::new(metrics).global_counter("bytes_read"),
-            prev_bytes_read: AtomicU64::new(0),
             io_pump_wake_lag_us: MetricBuilder::new(metrics).gauge("io_pump_wake_lag_us", 0),
             max_in_flight: MetricBuilder::new(metrics).gauge("max_in_flight", 0),
+            last: Mutex::default(),
         }
     }
 
-    pub(crate) fn sync_from(&self, scan_t: &HostScanTelemetry, pump_m: &IoPumpMetrics) {
-        add_monotonic_delta(
+    fn record(&self, prev: &ScandalExecTelemetry, next: &ScandalExecTelemetry) {
+        let add = |counter: &Count, old: u64, new: u64| {
+            counter.add(usize::try_from(new.saturating_sub(old)).unwrap_or(usize::MAX));
+        };
+        add(
             &self.zones_pruned_static,
-            &self.prev_zones_pruned_static,
-            scan_t.zones_pruned_static,
+            prev.scan.zones_pruned_static,
+            next.scan.zones_pruned_static,
         );
-        add_monotonic_delta(
+        add(
             &self.zones_pruned_dynamic,
-            &self.prev_zones_pruned_dynamic,
-            scan_t.zones_pruned_dynamic,
+            prev.scan.zones_pruned_dynamic,
+            next.scan.zones_pruned_dynamic,
         );
-        add_monotonic_delta(
+        add(
             &self.rows_emitted,
-            &self.prev_rows_emitted,
-            scan_t.rows_emitted,
+            prev.scan.rows_emitted,
+            next.scan.rows_emitted,
         );
-        self.cancelled_early
-            .set(usize::from(scan_t.cancelled_early));
-        add_monotonic_delta(
+        add(
             &self.physical_gets,
-            &self.prev_physical_gets,
-            pump_m.physical_gets,
+            prev.pump.physical_gets,
+            next.pump.physical_gets,
         );
-        add_monotonic_delta(&self.bytes_read, &self.prev_bytes_read, pump_m.bytes_read);
+        add(&self.bytes_read, prev.pump.bytes_read, next.pump.bytes_read);
+        self.cancelled_early
+            .set(usize::from(next.scan.cancelled_early));
         self.io_pump_wake_lag_us
-            .set(usize::try_from(pump_m.max_wake_lag_us()).unwrap_or(usize::MAX));
-        self.max_in_flight.set(pump_m.max_in_flight_reads);
-    }
-}
-
-pub(super) fn add_monotonic_delta(counter: &Count, prev_slot: &AtomicU64, latest: u64) {
-    let mut cur = prev_slot.load(Ordering::Acquire);
-    while latest > cur {
-        match prev_slot.compare_exchange_weak(cur, latest, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                let delta = usize::try_from(latest - cur).unwrap_or(usize::MAX);
-                counter.add(delta);
-                return;
-            }
-            Err(actual) => cur = actual,
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct StreamSlotTracker {
-    pub(crate) created_streams: AtomicUsize,
-    pub(crate) live_streams: AtomicUsize,
-}
-
-pub(crate) struct ExecStreamTicket {
-    pub(crate) slots: Arc<StreamSlotTracker>,
-    pub(crate) shared_state_slot: Arc<Mutex<Arc<OnceCell<SharedScanState>>>>,
-    pub(crate) shared_state: Arc<OnceCell<SharedScanState>>,
-    pub(crate) last_telemetry: Arc<Mutex<Option<ScandalExecTelemetry>>>,
-    pub(crate) expected_streams: usize,
-    pub(crate) released: bool,
-}
-
-impl ExecStreamTicket {
-    pub(crate) fn acquire(
-        slots: Arc<StreamSlotTracker>,
-        shared_state_slot: Arc<Mutex<Arc<OnceCell<SharedScanState>>>>,
-        shared_state: Arc<OnceCell<SharedScanState>>,
-        last_telemetry: Arc<Mutex<Option<ScandalExecTelemetry>>>,
-        expected_streams: usize,
-    ) -> Self {
-        // Increment `live_streams` BEFORE `created_streams` so a finishing sibling stream can
-        // never observe `created_streams >= expected_streams` before this stream is counted live!
-        slots.live_streams.fetch_add(1, Ordering::AcqRel);
-        slots.created_streams.fetch_add(1, Ordering::AcqRel);
-        Self {
-            slots,
-            shared_state_slot,
-            shared_state,
-            last_telemetry,
-            expected_streams,
-            released: false,
-        }
-    }
-
-    pub(crate) fn release(&mut self, dropped_early: bool) {
-        if self.released {
-            return;
-        }
-        self.released = true;
-        if dropped_early
-            && let Some(state) = self.shared_state.get()
-            && let Some(scan) = state.scan.lock().as_ref()
-        {
-            scan.cancel();
-        }
-        let prev_live = self.slots.live_streams.fetch_sub(1, Ordering::AcqRel);
-        if prev_live == 1
-            && let Some(state) = self.shared_state.get()
-            && (self.slots.created_streams.load(Ordering::Acquire) >= self.expected_streams
-                || state.is_cancelled())
-        {
-            let _ = state.announce_scope.lock().take();
-            if let Some(scan) = state.scan.lock().take() {
-                *state.final_telemetry.lock() = Some(scan.telemetry());
-            }
-            *self.last_telemetry.lock() = Some(ScandalExecTelemetry {
-                scan: state.telemetry(),
-                pump: state.io.pump.metrics(),
-            });
-            self.slots.created_streams.store(0, Ordering::Release);
-            *self.shared_state_slot.lock() = Arc::new(OnceCell::new());
-        }
-    }
-}
-
-impl Drop for ExecStreamTicket {
-    fn drop(&mut self) {
-        self.release(true);
+            .set(usize::try_from(next.pump.max_wake_lag_us()).unwrap_or(usize::MAX));
+        self.max_in_flight.set(next.pump.max_in_flight_reads);
     }
 }
 
 pub(crate) struct SharedScanState {
-    pub(crate) scan: Mutex<Option<Arc<Scan>>>,
-    pub(crate) final_telemetry: Mutex<Option<HostScanTelemetry>>,
-    pub(crate) io: TableIo,
-    pub(crate) announce_scope: Mutex<Option<IoScope>>,
+    pub(super) scan: Arc<Scan>,
+    io: TableIo,
+    pub(super) announce_scope: Option<IoScope>,
+    _lease: StreamLease,
 }
 
 impl SharedScanState {
-    pub(crate) fn is_cancelled(&self) -> bool {
-        self.scan.lock().as_ref().is_none_or(|s| s.is_cancelled())
-    }
-
-    pub(crate) fn telemetry(&self) -> HostScanTelemetry {
-        if let Some(scan) = self.scan.lock().as_ref() {
-            return scan.telemetry();
+    pub(crate) fn new(scan: Arc<Scan>, io: TableIo, announce_scope: Option<IoScope>) -> Self {
+        // Keep the pump alive across a gap between the last polled worker
+        // dropping and an already claimed sibling first being polled.
+        let mut lease = SharedScanLease::new(Arc::clone(&scan))
+            .with_pump(Arc::clone(&io.pump))
+            .acquire();
+        lease.mark_completed_cleanly();
+        Self {
+            scan,
+            io,
+            announce_scope,
+            _lease: lease,
         }
-        (*self.final_telemetry.lock()).unwrap_or_default()
     }
 }
 
-impl fmt::Debug for SharedScanState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SharedScanState").finish_non_exhaustive()
+pub(super) struct ActiveScan {
+    pub(super) state: SharedScanState,
+    metrics: Arc<Metrics>,
+    previous: Mutex<ScandalExecTelemetry>,
+}
+
+impl ActiveScan {
+    fn snapshot(&self) -> ScandalExecTelemetry {
+        let mut previous = self.previous.lock();
+        let next = ScandalExecTelemetry {
+            scan: self.state.scan.telemetry(),
+            pump: self.state.io.metrics(),
+        };
+        self.metrics.record(&previous, &next);
+        *previous = next.clone();
+        next
+    }
+}
+
+impl RunState for ActiveScan {
+    fn is_exhausted(&self) -> bool {
+        self.state.scan.is_exhausted()
+    }
+
+    fn cancel(&self) {
+        self.state.scan.cancel();
+    }
+
+    fn finish(&self) {
+        if let Some(scope) = &self.state.announce_scope {
+            scope.clear();
+        }
+        *self.metrics.last.lock() = self.snapshot();
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ScanStreams {
+    pub(super) execution: Execution<ActiveScan>,
+    metrics: Arc<Metrics>,
+}
+
+impl std::fmt::Debug for ScanStreams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScanStreams").finish_non_exhaustive()
+    }
+}
+
+impl ScanStreams {
+    pub(crate) fn new(metrics: &ExecutionPlanMetricsSet) -> Self {
+        Self {
+            execution: Execution::default(),
+            metrics: Arc::new(Metrics::new(metrics)),
+        }
+    }
+
+    pub(super) fn admission(&self) -> Option<ScanAdmission> {
+        Some(self.execution.current()?.state.scan.admission())
+    }
+
+    pub(crate) fn telemetry(&self) -> ScandalExecTelemetry {
+        self.execution
+            .current()
+            .map_or_else(|| self.metrics.last.lock().clone(), |run| run.snapshot())
+    }
+
+    pub(crate) fn execute<F: Future<Output = DFResult<SharedScanState>> + Send + 'static>(
+        &self,
+        partition: usize,
+        partition_count: usize,
+        metrics: &ExecutionPlanMetricsSet,
+        schema: SchemaRef,
+        init: impl FnOnce() -> F,
+        convert: impl FnMut(RecordBatch) -> DFResult<RecordBatch> + Send + Unpin + 'static,
+    ) -> DFResult<SendableRecordBatchStream> {
+        let counters = Arc::clone(&self.metrics);
+        let ticket = self.execution.claim(partition, partition_count, || {
+            let init = init();
+            async move {
+                Ok(ActiveScan {
+                    state: init.await?,
+                    metrics: counters,
+                    previous: Mutex::default(),
+                })
+            }
+        })?;
+        let Some(ticket) = ticket else {
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                stream::empty(),
+            )));
+        };
+        let baseline = BaselineMetrics::new(metrics, partition);
+        let output = Arc::clone(&schema);
+        let open = async move {
+            let run = ticket.start().await?;
+            let scan = Arc::clone(&run.state.scan);
+            let ctx = ExecutionCtx::new(scan.session().clone());
+            let arrays = ScanArrayStream::new(scan, Arc::clone(&run.state.io.pump), DType::Null);
+            let inner = ScandalArrowStream::new(arrays, schema, ctx);
+            Ok::<_, DataFusionError>(Converted {
+                active: Some((inner, ticket)),
+                baseline,
+                convert,
+            })
+        };
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            output,
+            stream::once(open).try_flatten(),
+        )))
+    }
+}
+
+struct Converted<F> {
+    // Return the worker's pending work before releasing its partition claim.
+    active: Option<(ScandalArrowStream, Partition<ActiveScan>)>,
+    baseline: BaselineMetrics,
+    convert: F,
+}
+
+impl<F: FnMut(RecordBatch) -> DFResult<RecordBatch> + Unpin> Stream for Converted<F> {
+    type Item = DFResult<RecordBatch>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let Some((inner, ticket)) = &mut this.active else {
+            return Poll::Ready(None);
+        };
+        let result = loop {
+            if let Err(error) = ticket.check() {
+                break Some(Err(error));
+            }
+            let Some(batch) = ready!(Pin::new(&mut *inner).poll_next(cx)) else {
+                ticket.complete();
+                break ticket.check().err().map(Err);
+            };
+            match batch.and_then(&mut this.convert) {
+                Ok(batch) if batch.num_rows() == 0 => continue,
+                Ok(batch) => {
+                    ticket.delivered_batch();
+                    this.baseline.output_rows().add(batch.num_rows());
+                    return Poll::Ready(Some(Ok(batch)));
+                }
+                Err(error) => break Some(Err(ticket.fail(error))),
+            }
+        };
+        this.active = None;
+        this.baseline.done();
+        Poll::Ready(result)
     }
 }

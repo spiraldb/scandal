@@ -5,27 +5,21 @@
 mod partial;
 
 use std::fmt;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result as DFResult, Statistics};
-use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::execution_plan::ReplaceChildrenOptions;
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::statistics::StatisticsArgs;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
-use futures::{Stream, TryStreamExt};
-use parking_lot::Mutex;
 use scandal::compile::Blueprint;
 use scandal::plan::{Emit, FieldId};
 use scandal::scan::OrderMode;
-use tokio::sync::OnceCell;
 use vortex_array::dtype::DType;
 use vortex_arrow::ArrowSessionExt;
 use vortex_expr::Expression;
@@ -33,8 +27,7 @@ use vortex_expr::Expression;
 use self::partial::convert_raw_group_by_record_batch;
 use crate::agg_exec::ScandalAggExpr;
 use crate::exec::{
-    ExecStreamTicket, GlobalScanCounters, ScandalExec, ScandalExecTelemetry, SharedScanState,
-    StreamSlotTracker, build_plan_properties,
+    ScanStreams, ScandalExec, ScandalExecTelemetry, SharedScanState, build_plan_properties,
 };
 use crate::expr::{OpenTimeDynamicPruning, PushedPredicate};
 use crate::provider::vortex_to_df_err;
@@ -53,15 +46,12 @@ pub struct ScandalGroupByExec {
     key_expr: Expression,
     key_col: Option<FieldId>,
     key_referenced_cols: Arc<[FieldId]>,
-    aggs: Vec<ScandalAggExpr>,
+    aggs: Arc<[ScandalAggExpr]>,
     output_schema: SchemaRef,
     output_partitions: usize,
     cache: Arc<PlanProperties>,
-    shared_state: Arc<Mutex<Arc<OnceCell<SharedScanState>>>>,
-    last_telemetry: Arc<Mutex<Option<ScandalExecTelemetry>>>,
-    stream_slots: Arc<StreamSlotTracker>,
+    streams: ScanStreams,
     metrics: ExecutionPlanMetricsSet,
-    global_counters: Arc<GlobalScanCounters>,
 }
 
 impl ScandalGroupByExec {
@@ -79,21 +69,17 @@ impl ScandalGroupByExec {
         let partitions = output_partitions.max(1);
         let cache = Arc::new(build_plan_properties(&output_schema, partitions));
         let metrics = ExecutionPlanMetricsSet::new();
-        let global_counters = Arc::new(GlobalScanCounters::new(&metrics));
         Self {
             source,
             key_expr,
             key_col,
             key_referenced_cols,
-            aggs,
+            aggs: aggs.into(),
             output_schema,
             output_partitions: partitions,
             cache,
-            shared_state: Arc::new(Mutex::new(Arc::new(OnceCell::new()))),
-            last_telemetry: Arc::new(Mutex::new(None)),
-            stream_slots: Arc::new(StreamSlotTracker::default()),
+            streams: ScanStreams::new(&metrics),
             metrics,
-            global_counters,
         }
     }
 
@@ -118,18 +104,7 @@ impl ScandalGroupByExec {
     /// Live telemetry snapshot (`HostScanTelemetry` + `IoPumpMetrics`).
     #[must_use]
     pub fn telemetry(&self) -> ScandalExecTelemetry {
-        let shared_state = Arc::clone(&self.shared_state.lock());
-        let Some(state) = shared_state.get() else {
-            if let Some(last) = self.last_telemetry.lock().clone() {
-                self.global_counters.sync_from(&last.scan, &last.pump);
-                return last;
-            }
-            return ScandalExecTelemetry::default();
-        };
-        let scan = state.telemetry();
-        let pump = state.io.pump.metrics();
-        self.global_counters.sync_from(&scan, &pump);
-        ScandalExecTelemetry { scan, pump }
+        self.streams.telemetry()
     }
 
     fn fresh_clone(&self) -> Self {
@@ -138,7 +113,7 @@ impl ScandalGroupByExec {
             self.key_expr.clone(),
             self.key_col,
             Arc::clone(&self.key_referenced_cols),
-            self.aggs.clone(),
+            self.aggs.to_vec(),
             Arc::clone(&self.output_schema),
             self.output_partitions,
         )
@@ -157,7 +132,7 @@ impl ScandalGroupByExec {
             .and_then(|b| b.optimize_recursive())
             .map_err(vortex_to_df_err)?;
         let mut requests = Vec::with_capacity(self.aggs.len() * 2);
-        for agg in &self.aggs {
+        for agg in self.aggs.iter() {
             agg.push_agg_requests(dtype, &mut requests)?;
         }
         Ok(Arc::new(Blueprint::compile_emit_with_session(
@@ -201,7 +176,7 @@ impl ScandalGroupByExec {
             && self.source.pushed_predicates().is_empty()
         {
             zone_cols.extend_from_slice(&self.key_referenced_cols);
-            for agg in &self.aggs {
+            for agg in self.aggs.iter() {
                 agg.collect_referenced_cols(&mut zone_cols);
             }
             zone_cols.sort_unstable();
@@ -224,12 +199,22 @@ impl ScandalGroupByExec {
         let scan = opened
             .scan_builder(&self.source, OrderMode::Unordered)?
             .start();
-        Ok(SharedScanState {
-            scan: Mutex::new(Some(Arc::new(scan))),
-            final_telemetry: Mutex::new(None),
-            io: opened.io,
-            announce_scope: Mutex::new(None),
-        })
+        Ok(SharedScanState::new(Arc::new(scan), opened.io, None))
+    }
+
+    fn clone_for_stream(&self) -> Self {
+        Self {
+            source: Arc::clone(&self.source),
+            key_expr: self.key_expr.clone(),
+            key_col: self.key_col,
+            key_referenced_cols: Arc::clone(&self.key_referenced_cols),
+            aggs: Arc::clone(&self.aggs),
+            output_schema: Arc::clone(&self.output_schema),
+            output_partitions: self.output_partitions,
+            cache: Arc::clone(&self.cache),
+            streams: self.streams.clone(),
+            metrics: self.metrics.clone(),
+        }
     }
 }
 
@@ -308,11 +293,7 @@ impl ExecutionPlan for ScandalGroupByExec {
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
-        let shared_state = Arc::clone(&self.shared_state.lock());
-        if let Some(state) = shared_state.get() {
-            self.global_counters
-                .sync_from(&state.telemetry(), &state.io.pump.metrics());
-        }
+        let _ = self.telemetry();
         Some(self.metrics.clone_inner())
     }
 
@@ -321,157 +302,18 @@ impl ExecutionPlan for ScandalGroupByExec {
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        if partition >= self.output_partitions {
-            return Err(DataFusionError::Internal(format!(
-                "Partition {partition} out of range for ScandalGroupByExec with {} partitions",
-                self.output_partitions
-            )));
-        }
-
-        let expected_streams = self.output_partitions.max(1);
-        let shared_state = Arc::clone(&self.shared_state.lock());
-        let ticket = ExecStreamTicket::acquire(
-            Arc::clone(&self.stream_slots),
-            Arc::clone(&self.shared_state),
-            Arc::clone(&shared_state),
-            Arc::clone(&self.last_telemetry),
-            expected_streams,
-        );
-
-        let exec_clone = Self {
-            source: Arc::clone(&self.source),
-            key_expr: self.key_expr.clone(),
-            key_col: self.key_col,
-            key_referenced_cols: Arc::clone(&self.key_referenced_cols),
-            aggs: self.aggs.clone(),
-            output_schema: Arc::clone(&self.output_schema),
-            output_partitions: self.output_partitions,
-            cache: Arc::clone(&self.cache),
-            shared_state: Arc::new(Mutex::new(Arc::clone(&shared_state))),
-            last_telemetry: Arc::clone(&self.last_telemetry),
-            stream_slots: Arc::clone(&self.stream_slots),
-            metrics: self.metrics.clone(),
-            global_counters: Arc::clone(&self.global_counters),
-        };
-
-        let out_schema = Arc::clone(&self.output_schema);
-        let baseline = BaselineMetrics::new(&self.metrics, partition);
-        let counters = Arc::clone(&self.global_counters);
-
-        let stream_fut = async move {
-            let state = shared_state
-                .get_or_try_init(|| exec_clone.init_shared_state())
-                .await?;
-            let maybe_scan = state.scan.lock().clone();
-            let inner = maybe_scan.map(|scan| {
-                let dtype = DType::Null;
-                let exec_ctx = vortex_array::ExecutionCtx::new(scan.session().clone());
-                let ps =
-                    scandal_tokio::ScanArrayStream::new(scan, Arc::clone(&state.io.pump), dtype);
-                // Export the native partials without an Arrow target or permutation.
-                // Only the outer stream converts them to DataFusion's scalar states.
-                crate::exec::arrow_stream::ScandalArrowStream::new(
-                    ps,
-                    Arc::clone(&exec_clone.output_schema),
-                    exec_ctx,
-                )
-            });
-            let done = inner.is_none();
-            Ok::<ScandalGroupByPartitionStream, DataFusionError>(ScandalGroupByPartitionStream {
-                inner,
-                ticket,
-                aggs: Arc::from(exec_clone.aggs),
-                output_schema: Arc::clone(&exec_clone.output_schema),
-                baseline,
-                counters,
-                done,
-            })
-        };
-
-        let flattened = futures::stream::once(stream_fut).try_flatten();
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            out_schema, flattened,
-        )))
-    }
-}
-
-struct ScandalGroupByPartitionStream {
-    inner: Option<crate::exec::arrow_stream::ScandalArrowStream>,
-    ticket: ExecStreamTicket,
-    aggs: Arc<[ScandalAggExpr]>,
-    output_schema: SchemaRef,
-    baseline: BaselineMetrics,
-    counters: Arc<GlobalScanCounters>,
-    done: bool,
-}
-
-impl Stream for ScandalGroupByPartitionStream {
-    type Item = DFResult<RecordBatch>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = &mut *self;
-        if this.done {
-            this.inner = None;
-            this.ticket.release(false);
-            return Poll::Ready(None);
-        }
-        loop {
-            let Some(inner) = this.inner.as_mut() else {
-                this.done = true;
-                this.ticket.release(false);
-                return Poll::Ready(None);
-            };
-            match Pin::new(&mut *inner).poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => {
-                    this.done = true;
-                    this.counters
-                        .sync_from(&inner.telemetry(), &inner.pump_metrics());
-                    this.baseline.done();
-                    this.inner = None;
-                    this.ticket.release(false);
-                    return Poll::Ready(None);
-                }
-                Poll::Ready(Some(Err(err))) => {
-                    this.done = true;
-                    this.counters
-                        .sync_from(&inner.telemetry(), &inner.pump_metrics());
-                    this.inner = None;
-                    this.ticket.release(true);
-                    return Poll::Ready(Some(Err(err)));
-                }
-                Poll::Ready(Some(Ok(raw_batch))) => {
-                    if raw_batch.num_rows() == 0 {
-                        continue;
-                    }
-                    let converted = convert_raw_group_by_record_batch(
-                        &raw_batch,
-                        &this.aggs,
-                        &this.output_schema,
-                    );
-                    if let Ok(ref rb) = converted {
-                        this.baseline.output_rows().add(rb.num_rows());
-                    }
-                    return Poll::Ready(Some(converted));
-                }
-            }
-        }
-    }
-}
-
-impl RecordBatchStream for ScandalGroupByPartitionStream {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.output_schema)
-    }
-}
-
-impl Drop for ScandalGroupByPartitionStream {
-    fn drop(&mut self) {
-        if let Some(inner) = self.inner.take() {
-            self.counters
-                .sync_from(&inner.telemetry(), &inner.pump_metrics());
-            drop(inner);
-        }
-        self.ticket.release(!self.done);
+        let schema = Arc::clone(&self.output_schema);
+        let aggs = Arc::clone(&self.aggs);
+        self.streams.execute(
+            partition,
+            self.output_partitions,
+            &self.metrics,
+            Arc::clone(&schema),
+            || {
+                let exec = self.clone_for_stream();
+                async move { exec.init_shared_state().await }
+            },
+            move |batch: RecordBatch| convert_raw_group_by_record_batch(&batch, &aggs, &schema),
+        )
     }
 }

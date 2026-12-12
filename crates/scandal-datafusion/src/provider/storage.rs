@@ -8,7 +8,7 @@ use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
 use scandal_tokio::runtime::{LocalFileSnapshot, ObjectLease, StoreNamespace};
-use scandal_tokio::{ObjectStoreDriver, ScanRuntime, SharedIoPump};
+use scandal_tokio::{IoPumpMetrics, ObjectStoreDriver, ScanRuntime, SharedIoPump};
 
 use super::{ScandalObjectEntry, ScandalTableConfig};
 
@@ -50,10 +50,26 @@ struct Binding {
 pub(crate) struct TableIo {
     pub(crate) pump: Arc<SharedIoPump>,
     pub(crate) objects: Arc<[ObjectId]>,
+    baseline: IoPumpMetrics,
     _routes: Arc<[ObjectLease]>,
 }
 
 impl TableIo {
+    /// Traffic during this binding, including concurrent users of the same
+    /// runtime. Peak lag and concurrency are lifetime gauges of the pump.
+    pub(crate) fn metrics(&self) -> IoPumpMetrics {
+        let mut metrics = self.pump.metrics();
+        metrics.pump_wakes = metrics.pump_wakes.saturating_sub(self.baseline.pump_wakes);
+        metrics.physical_gets = metrics
+            .physical_gets
+            .saturating_sub(self.baseline.physical_gets);
+        metrics.bytes_read = metrics.bytes_read.saturating_sub(self.baseline.bytes_read);
+        metrics.wake_to_dispatch_ns_sum = metrics
+            .wake_to_dispatch_ns_sum
+            .saturating_sub(self.baseline.wake_to_dispatch_ns_sum);
+        metrics
+    }
+
     pub(crate) fn scheduler(&self) -> &Arc<IoScheduler> {
         self.pump.scheduler()
     }
@@ -186,12 +202,14 @@ impl ScandalStorage {
         if let Some(binding) = &self.binding {
             // A runtime shares one coalescer per object. A point probe that
             // happens to start first must not set the policy for later scans.
-            return binding
+            let mut io = binding
                 .routes
                 .get_or_init(|| {
                     self.register_runtime(&binding.runtime, config.effective_coalesce(self))
                 })
                 .clone();
+            io.baseline = io.pump.metrics();
+            return io;
         }
         let limits = config.io_limits.unwrap_or_else(|| {
             if self.is_local() {
@@ -243,6 +261,7 @@ impl ScandalStorage {
         TableIo {
             pump: SharedIoPump::new(scheduler, driver),
             objects: ids.into(),
+            baseline: IoPumpMetrics::default(),
             _routes: Arc::from([]),
         }
     }
@@ -278,6 +297,7 @@ impl ScandalStorage {
                 .take(self.num_files())
                 .map(ObjectLease::id)
                 .collect(),
+            baseline: IoPumpMetrics::default(),
             _routes: routes,
         }
     }
