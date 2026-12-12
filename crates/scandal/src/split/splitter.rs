@@ -707,7 +707,7 @@ impl Splitter {
                                     .unwrap_or(target_splits);
                             let global = RowSpan::new(seg.global_range);
                             let source = RowSpan::new(seg.source_range);
-                            for (plan, rows) in seg.plan.split_runs(runs, None) {
+                            for (plan, rows) in seg.plan.split_runs(runs, None)? {
                                 if rows.is_empty() {
                                     continue;
                                 }

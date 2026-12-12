@@ -14,7 +14,7 @@ pub(crate) use node_task::NodeTask;
 pub use object::{ObjectId, ObjectIdentity, ObjectSpec};
 pub use read_batch::{BatchSlotId, ReadBatch, ReadBatchBuilder, ReadBatchStep};
 pub use scheduler::{IoAdmission, IoScheduler};
-pub use scope::{IoScope, ScopeId};
+pub use scope::{IoScope, ObjectBinding, ScopeId};
 pub use session::{IoSession, SessionId};
 pub use types::{
     ByteRead, CoalesceConfig, Completion, DeviceId, IoIntent, IoLimits, IoRequest, IoRequestId,

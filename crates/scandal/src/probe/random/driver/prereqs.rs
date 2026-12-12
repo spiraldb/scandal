@@ -169,10 +169,10 @@ impl Probe {
                                         let mask = ZoneMask {
                                             live: vec![true; nzones],
                                         };
-                                        let task = NodeTask::new(
+                                        let task = NodeTask::new_in_scope(
                                             z_src,
                                             (req, mask),
-                                            &self.scheduler,
+                                            Arc::new(self.io_scope.child()),
                                             |z, (rq, mk), io_cx| z.eval_aggregate(rq, mk, io_cx),
                                         );
                                         return Ok(Some(WaveExecState::ResolvingZoneBounds {
@@ -256,10 +256,10 @@ impl Probe {
             }
             let next_del = Arc::clone(d);
             let surv_in_src = shift_row_set_right(&surviving, delta);
-            let task = NodeTask::new(
+            let task = NodeTask::new_in_scope(
                 next_del,
                 surviving_arg_from(surv_in_src),
-                &self.scheduler,
+                Arc::new(self.io_scope.child()),
                 |del_src, surv, io_cx| del_src.fetch_deleted(surv, io_cx),
             );
             return Some(WaveExecState::ResolvingDeletes {

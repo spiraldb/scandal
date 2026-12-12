@@ -324,7 +324,7 @@ pub(crate) fn decode_plan_at_plan_path(
                     .bindings
                     .canonical_slots
                     .get_or_decode_values(*share_id, values, || {
-                        let val_rows = RowSet::from_range(0..values.row_count());
+                        let val_rows = values.dictionary_value_rows()?;
                         decode_plan_at_plan_path(
                             state,
                             runtime,
@@ -339,7 +339,7 @@ pub(crate) fn decode_plan_at_plan_path(
                         )
                     })?
             } else {
-                let val_rows = RowSet::from_range(0..values.row_count());
+                let val_rows = values.dictionary_value_rows()?;
                 decode_plan_at_plan_path(
                     state,
                     runtime,
@@ -372,7 +372,9 @@ pub(crate) fn decode_plan_at_plan_path(
                 )?;
             }
             let mut dict_arr = DictArray::try_new(codes_arr, values_arr)?;
-            if *all_values_referenced && dict_arr.len() as u64 == codes.row_count() {
+            if *all_values_referenced
+                && codes.row_domain().exact_count() == Some(dict_arr.len() as u64)
+            {
                 // SAFETY: `Plan::Dict` guarantees all values are referenced on an unfiltered full read.
                 dict_arr = unsafe { dict_arr.set_all_values_referenced(true) };
             }

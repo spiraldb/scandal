@@ -10,7 +10,7 @@ use vortex_session::VortexSession;
 
 use crate::format::ScanRequest;
 use crate::host::telemetry::SharedScanTelemetry;
-use crate::io::{IoScheduler, IoScope};
+use crate::io::{IoScheduler, IoScope, ObjectBinding};
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
 use crate::scan::frontier::Frontier;
 use crate::scan::steal::StealPool;
@@ -20,6 +20,7 @@ use super::{OutputControl, ScanOptions};
 
 #[derive(Debug, Default)]
 pub(super) struct WorkConfig {
+    pub(super) object_binding: Option<Arc<dyn ObjectBinding>>,
     pub(super) options: ScanOptions,
     pub(super) session: Option<VortexSession>,
     pub(super) canonical_slots: Option<Arc<CanonicalSlots>>,
@@ -69,7 +70,11 @@ impl Work {
         config: WorkConfig,
         binding_error: Option<&'static str>,
     ) -> Self {
-        let io_scope = Arc::new(scheduler.scope());
+        let scope = scheduler.scope();
+        let io_scope = Arc::new(match config.object_binding {
+            Some(binding) => scope.with_object_binding(binding),
+            None => scope,
+        });
         let options = config.options;
         Self {
             binding_error,

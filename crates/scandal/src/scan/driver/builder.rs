@@ -7,7 +7,7 @@ use vortex_session::VortexSession;
 
 use crate::cache::ScanKvCache;
 use crate::format::{IndexProbeCounters, KeepOpened, PrunedZones, ScanRequest, ScanSpec};
-use crate::io::{IoLimits, IoScheduler};
+use crate::io::{IoLimits, IoScheduler, ObjectBinding};
 use crate::kernel::{LateMatCostGate, LateMaterializationMode};
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
 use crate::plan::{Chunking, Plan};
@@ -119,6 +119,13 @@ impl ScanBuilder {
     /// Override the session used by workers and Arrow host streams.
     pub fn with_session(mut self, session: VortexSession) -> Self {
         self.config.session = Some(session);
+        self
+    }
+
+    /// Bind physical objects on demand to the host serving this execution.
+    /// The binding applies to both fresh opens and plans built from cached metadata.
+    pub fn with_object_binding(mut self, binding: Arc<dyn ObjectBinding>) -> Self {
+        self.config.object_binding = Some(binding);
         self
     }
 

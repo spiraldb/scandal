@@ -97,9 +97,10 @@ impl Metrics {
 
 pub(crate) struct SharedScanState {
     pub(super) scan: Arc<Scan>,
-    io: TableIo,
     pub(super) announce_scope: Option<IoScope>,
     _lease: StreamLease,
+    // Release routes only after cancelling interests and dropping the lease.
+    io: TableIo,
 }
 
 impl SharedScanState {

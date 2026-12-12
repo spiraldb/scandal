@@ -36,7 +36,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use vortex_error::VortexResult;
 
-pub use self::directory::{Directory, KeepOpened};
+pub use self::directory::{Directory, FileCatalog, FileSchema, KeepOpened};
 pub use self::file_plan::FilePlan;
 pub use self::index::{IndexProbeCounters, IndexProbeCounts};
 pub use self::layout::Layout;
@@ -62,8 +62,9 @@ pub trait FileFormat: Send + Sync + fmt::Debug + 'static {
     /// File extension without the dot, such as `"parquet"`.
     fn extension(&self) -> &'static str;
 
-    /// Reads the metadata of the file `object`, registering it on `io`'s scheduler, as the
-    /// file's node: what [`LazyNode::expand`] needs to start, leaving the rest for it to read.
+    /// Read only the metadata needed to start [`LazyNode::expand`]. Use
+    /// [`IoCx::bind_object`] before reading bytes. A reusable node retains the
+    /// descriptor and binds it again at expansion on the current host.
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,

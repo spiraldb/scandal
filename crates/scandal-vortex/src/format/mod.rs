@@ -108,7 +108,7 @@ impl VortexFileNode {
     ) -> VortexResult<Self> {
         let spec = object.clone();
         let scheduler = Arc::clone(io.scheduler());
-        let object = scheduler.register(spec.clone());
+        let object = io.bind_object(&spec)?;
         let mut builder = VortexPlanBuilder::new(session.clone(), object);
         if let Some(identity) = scheduler.object_identity(object) {
             builder = builder.with_object_identity(identity);
@@ -271,7 +271,7 @@ impl VortexFileNode {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<FilePlan>> {
         async move {
-            let object = io.scheduler().register(self.object.clone());
+            let object = io.bind_object(&self.object)?;
             let mut params = VortexScanParams::for_request(request, self.dtype());
             // An ordered scan over fine zones gets one morsel per zone of the key's zone map,
             // so each morsel lines up with the zone statistics `zone_aggregates` answers from.

@@ -10,7 +10,6 @@
 use std::any::Any;
 use std::fmt;
 use std::future::poll_fn;
-use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
@@ -50,14 +49,14 @@ use scandal::ScanQuery;
 use scandal::budget::S3FifoCache;
 use scandal::compile::Blueprint;
 use scandal::format::{PlanPart, ScanNeeds, ScanRequest, ScanTuning};
-use scandal::io::{CoalesceConfig, IoRequest, IoScheduler, ReadTarget};
+use scandal::io::{CoalesceConfig, IoRequest, ReadTarget};
 use scandal::plan::{
     ColMask, EvalCx, Field as VxField, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx,
-    LeafNode, PartitionSource, Plan, ReadBuffers, RowSequence, RowSet, SeekGranularity,
+    LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers, RowSequence, RowSet,
+    SeekGranularity,
 };
 use scandal::probe::{PointProbeProgress, Probe, ProbeBatch, ProbeWave, RandomProbe, RowAddress};
 use scandal::scan::OrderMode;
-use scandal_tokio::SharedIoPump;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability, PType, StructFields};
@@ -67,7 +66,7 @@ use vortex_error::{VortexResult, vortex_err};
 
 use crate::exec::{ScandalExec, reconcile_batch};
 use crate::expr::extract_dynamic_field_ids;
-use crate::provider::{drive_with_pump, vortex_to_df_err};
+use crate::provider::{TableIo, drive_with_pump, vortex_to_df_err};
 
 pub(crate) const ROW_ADDR_ROW_IDX_COL: &str = "__scandal_row_idx";
 
@@ -515,15 +514,14 @@ async fn hydrate_deferred_columns_via_random_probe(
         config,
         Some(config.coalesce.unwrap_or_else(CoalesceConfig::point_probe)),
     );
-    let scheduler = io.scheduler();
+    io.bind_custom_plan(probe_source.table())?;
     let pump = &io.pump;
 
     let sess = probe_source.vortex_session().clone();
     let proj_mask =
         ColMask::from_indices(deferred_table_cols.iter().copied().map(FieldId).collect());
     // Keep winner order and duplicates when translating physical rows into probe addresses.
-    let parts =
-        plan_for_row_addresses(probe_source, &rows, proj_mask.clone(), scheduler, pump).await?;
+    let parts = plan_for_row_addresses(probe_source, &rows, proj_mask.clone(), &io).await?;
     let starts: Vec<u64> = parts.iter().map(|part| part.rows.start).collect();
     let addrs = rows
         .into_iter()
@@ -548,7 +546,7 @@ async fn hydrate_deferred_columns_via_random_probe(
         4 * 1024 * 1024,
     ));
     let mut probe: RandomProbe =
-        Probe::open_files_with_cache(file_plans, proj_mask, None, Arc::clone(scheduler), cache)
+        Probe::open_files_in_scope(file_plans, proj_mask, None, io.scope(), cache)
             .with_session(sess.clone());
 
     probe
@@ -988,6 +986,11 @@ pub(crate) fn wrap_plan_with_row_address(
     plan: Arc<Plan>,
     first_row: u64,
 ) -> VortexResult<Arc<Plan>> {
+    if !plan.has_exact_row_count() {
+        return Err(vortex_err!(
+            "row addresses require exact physical positions"
+        ));
+    }
     if plan.row_count() == 0 {
         // Nothing to address, so no piece to carry the extended type.
         return Ok(Arc::new(Plan::Empty {
@@ -1059,20 +1062,19 @@ impl PartitionSource for RowAddressSequence {
         self.inner.region_count()
     }
 
-    fn row_count(&self) -> u64 {
-        self.inner.row_count()
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        self.inner.positions()
     }
 
     fn dtype(&self) -> &DType {
         &self.extended_dtype
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        self.inner.child_row_range(idx)
-    }
-
     fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
-        let r = self.inner.child_row_range(idx);
+        let r = self
+            .positions()
+            .ok_or_else(|| vortex_err!("row addresses require exact physical positions"))?
+            .child_row_range(idx);
         let stripped_query =
             query.map(|q| q.clone().without_virtual_field_mask(ROW_ADDR_ROW_IDX_COL));
         let child = self.inner.materialize(idx, stripped_query.as_ref())?;
@@ -1180,8 +1182,7 @@ async fn plan_for_row_addresses(
     source: &ScandalExec,
     rows: &[u64],
     projection: ColMask,
-    scheduler: &Arc<IoScheduler>,
-    pump: &Arc<SharedIoPump>,
+    host: &TableIo,
 ) -> DFResult<Vec<PlanPart>> {
     let plan = source.table().plan();
     let blueprint = Blueprint::compile(plan.dtype(), None, projection).map_err(vortex_to_df_err)?;
@@ -1194,13 +1195,13 @@ async fn plan_for_row_addresses(
             random_access: true,
             ..ScanTuning::default()
         });
-    let scope = scheduler.scope();
+    let scope = host.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
     let concurrency = source.config().lazy_footer_concurrency;
     drive_with_pump(
         plan.expand_addressed_parts(rows, &request, &mut io, concurrency),
-        pump,
+        &host.pump,
     )
     .await
     .map_err(vortex_to_df_err)

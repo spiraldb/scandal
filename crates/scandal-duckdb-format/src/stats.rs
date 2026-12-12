@@ -14,7 +14,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
 use scandal::compile::ZoneStats;
-use scandal::io::{IoScheduler, ObjectId};
+use scandal::io::{IoScope, ObjectId};
 use scandal::plan::{
     AggRequest, EvidenceCost, EvidenceSource, FieldId, FieldMaskOps, IoCx, ZoneBounds, ZoneMask,
 };
@@ -152,7 +152,7 @@ impl DuckDbRowGroupEvidence {
         &self,
         col: FieldId,
         first_pending: PendingMetaBatch,
-        scheduler: Arc<IoScheduler>,
+        sub_scope: IoScope,
     ) -> VortexResult<Option<ZoneStats>> {
         complete_meta_blocks_batch(first_pending, &self.meta_store).await?;
         let mut need = match self.try_column_zone_stats_sync(col) {
@@ -164,7 +164,6 @@ impl DuckDbRowGroupEvidence {
             .object_id
             .ok_or_else(|| vortex_err!("Missing prefetched DuckDB metadata block {need}"))?;
         let header = self.table.header_copy(&self.meta_store)?;
-        let sub_scope = scheduler.scope();
         let mut sub_sess = sub_scope.session();
         let mut sub_io = IoCx::new(&sub_scope, &mut sub_sess);
         loop {
@@ -244,11 +243,9 @@ impl EvidenceSource for DuckDbRowGroupEvidence {
             }),
             Err(err) => Box::pin(async move { Err(err) }),
             Ok(Err(pending)) => {
-                let scheduler = Arc::clone(io.scheduler());
+                let scope = io.child_scope();
                 Box::pin(async move {
-                    let st = self
-                        .finish_pending_zone_stats(col, pending, scheduler)
-                        .await?;
+                    let st = self.finish_pending_zone_stats(col, pending, scope).await?;
                     if st.is_none() {
                         return Ok(None);
                     }
@@ -290,11 +287,9 @@ impl EvidenceSource for DuckDbRowGroupEvidence {
             Ok(Ok(None)) => Box::pin(async move { Ok(vec![None; n]) }),
             Err(err) => Box::pin(async move { Err(err) }),
             Ok(Err(pending)) => {
-                let scheduler = Arc::clone(io.scheduler());
+                let scope = io.child_scope();
                 Box::pin(async move {
-                    let Some(st) = self
-                        .finish_pending_zone_stats(col, pending, scheduler)
-                        .await?
+                    let Some(st) = self.finish_pending_zone_stats(col, pending, scope).await?
                     else {
                         return Ok(vec![None; n]);
                     };

@@ -43,10 +43,10 @@ use crate::plan::{
     AggRequest, AggregateFnRef, Chunking, ColMask, CompareOperator, DeleteSource,
     DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvalCx,
     EvidenceCost, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable,
-    IndexEvidence, IoCx, LazyNode, LeafNode, PartitionSource, Plan, ReadBuffers, RowSet,
-    ScalarFnExprExt, ScalarFnVTable, ScanQuery, SeekGranularity, ShareId, UnnestNullHandling,
-    UnnestSpec, ZoneBounds, ZoneMask, and, cast, col, dynamic, eq, get_item, gt, gt_eq, is_null,
-    lit, lt, lt_eq, not_eq, or, pack, root,
+    IndexEvidence, IoCx, LazyNode, LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers,
+    RowSet, ScalarFnExprExt, ScalarFnVTable, ScanQuery, SeekGranularity, ShareId,
+    UnnestNullHandling, UnnestSpec, ZoneBounds, ZoneMask, and, cast, col, dynamic, eq, get_item,
+    gt, gt_eq, is_null, lit, lt, lt_eq, not_eq, or, pack, root,
 };
 use crate::scan::{EvidencePolicy, OrderMode, Progress, Scan, ScanOptions, Step};
 
@@ -6479,5 +6479,6 @@ fn file_grant_survives_until_last_descendant_compute_is_published() -> VortexRes
     Ok(())
 }
 
+mod deferred;
 mod partitions;
 mod ranked;

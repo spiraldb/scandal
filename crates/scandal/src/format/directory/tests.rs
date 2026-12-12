@@ -346,3 +346,47 @@ fn splitting_distinguishes_empty_from_unopened_files() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[derive(Debug)]
+struct OneFile(Arc<StubFormat>, AtomicUsize);
+
+impl super::FileCatalog for OneFile {
+    fn file_count(&self) -> usize {
+        1
+    }
+
+    fn file(&self, ordinal: usize) -> VortexResult<(ObjectSpec, Arc<dyn FileFormat>)> {
+        assert_eq!(ordinal, 0);
+        self.1.fetch_add(1, Ordering::Relaxed);
+        Ok((ObjectSpec::nvme("single", None), self.0.clone()))
+    }
+}
+
+#[test]
+fn singleton_catalog_defers_its_descriptor_and_preserves_file_relative_deletes() -> VortexResult<()>
+{
+    let dtype = int(Nullability::NonNullable);
+    let catalog = Arc::new(OneFile(
+        Arc::new(StubFormat {
+            dtype: dtype.clone(),
+            rows: 5,
+            opened: AtomicUsize::new(0),
+        }),
+        AtomicUsize::new(0),
+    ));
+    let layout =
+        super::Layout::from_catalog(dtype.clone(), catalog.clone(), super::FileSchema::Exact);
+    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))).with_deletes(
+        Arc::new(ResolvedDeleteSource::new(RowSet::from_range(1..3))),
+    );
+    let plan = layout.plan(request, OrderMode::Unordered)?;
+    let scan = plan
+        .builder(Arc::new(IoScheduler::new(IoLimits::unlimited(), None)))
+        .start();
+    assert_eq!(catalog.1.load(Ordering::Relaxed), 0);
+    let mut worker = scan.worker();
+    assert!(matches!(worker.step()?, Progress::Done));
+    assert_eq!(catalog.1.load(Ordering::Relaxed), 1);
+    assert_eq!(catalog.0.opened.load(Ordering::Relaxed), 1);
+    Ok(())
+}

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use vortex_array::ArrayContext;
 use vortex_array::dtype::{DType, FieldPath, Nullability, PType};
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_expr::{col, get_item, pack, var};
 use vortex_layout::layouts::chunked::ChunkedLayout;
 use vortex_layout::layouts::flat::FlatLayout;
@@ -96,8 +96,18 @@ fn natural_splits_subdivide_131k_tpch_and_merge_soft_slivers() -> VortexResult<(
     match plan_128k.as_ref() {
         Plan::RowSequence(RowSequence::OnDemand(seq)) => {
             assert_eq!(seq.region_count(), 2);
-            assert_eq!(seq.child_row_range(0), 0..65_536);
-            assert_eq!(seq.child_row_range(1), 65_536..131_072);
+            assert_eq!(
+                seq.positions()
+                    .ok_or_else(|| vortex_err!("expected exact physical positions"))?
+                    .child_row_range(0),
+                0..65_536
+            );
+            assert_eq!(
+                seq.positions()
+                    .ok_or_else(|| vortex_err!("expected exact physical positions"))?
+                    .child_row_range(1),
+                65_536..131_072
+            );
         }
         other => vortex_bail!("expected Plan::RowSequence, got {other:?}"),
     }
@@ -285,8 +295,18 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
     match lowered.as_ref() {
         Plan::RowSequence(RowSequence::OnDemand(seq)) => {
             assert_eq!(seq.region_count(), 2);
-            assert_eq!(seq.child_row_range(0), 0..131_072);
-            assert_eq!(seq.child_row_range(1), 131_072..262_144);
+            assert_eq!(
+                seq.positions()
+                    .ok_or_else(|| vortex_err!("expected exact physical positions"))?
+                    .child_row_range(0),
+                0..131_072
+            );
+            assert_eq!(
+                seq.positions()
+                    .ok_or_else(|| vortex_err!("expected exact physical positions"))?
+                    .child_row_range(1),
+                131_072..262_144
+            );
         }
         other => vortex_bail!("expected 2-window Plan::RowSequence, got {other:?}"),
     }
@@ -362,8 +382,18 @@ fn sub_2m_tables_preserve_natural_chunks_and_narrow_active_columns() -> VortexRe
     match lowered_small.as_ref() {
         Plan::RowSequence(RowSequence::OnDemand(seq)) => {
             assert_eq!(seq.region_count(), 2);
-            assert_eq!(seq.child_row_range(0), 0..65_536);
-            assert_eq!(seq.child_row_range(1), 65_536..100_000);
+            assert_eq!(
+                seq.positions()
+                    .ok_or_else(|| vortex_err!("expected exact physical positions"))?
+                    .child_row_range(0),
+                0..65_536
+            );
+            assert_eq!(
+                seq.positions()
+                    .ok_or_else(|| vortex_err!("expected exact physical positions"))?
+                    .child_row_range(1),
+                65_536..100_000
+            );
         }
         other => vortex_bail!("expected 2-chunk Plan::RowSequence for small table, got {other:?}"),
     }
@@ -431,12 +461,22 @@ fn pruned_struct_reuses_splits_and_clips_only_boundary_chunks() -> VortexResult<
         // Cache, sequence and this local handle all reference the same file index.
         assert_eq!(Arc::strong_count(&index), 3);
         assert_eq!(seq.region_count(), 3);
-        assert_eq!(seq.row_count(), 16_386);
+        assert_eq!(
+            seq.positions()
+                .ok_or_else(|| vortex_err!("expected exact physical positions"))?
+                .row_count(),
+            16_386
+        );
         for (idx, expected) in [0..8187, 8187..16_379, 16_379..16_386]
             .into_iter()
             .enumerate()
         {
-            assert_eq!(seq.child_row_range(idx), expected);
+            assert_eq!(
+                seq.positions()
+                    .ok_or_else(|| vortex_err!("expected exact physical positions"))?
+                    .child_row_range(idx),
+                expected
+            );
             assert_eq!(
                 seq.materialize(idx, None)?.row_count(),
                 expected.end - expected.start

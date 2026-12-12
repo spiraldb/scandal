@@ -16,8 +16,8 @@ use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::format::ScanRequest;
 use scandal::morsel::{CanonicalSlots, ColumnCache};
 use scandal::plan::{
-    ArrayExprExt, BoundExpression, EvalCx, LeafNode, PartitionSource, Plan, ReadBuffers, RowIdLeaf,
-    RowSet, ScanQuery, gt_eq, lit, root,
+    ArrayExprExt, BoundExpression, EvalCx, LeafNode, PartitionIndex, PartitionSource, Plan,
+    ReadBuffers, RowIdLeaf, RowSet, ScanQuery, gt_eq, lit, root,
 };
 use scandal::scan::{OrderMode, Scan, Step, Worker};
 use tokio::runtime::{Builder, Runtime};
@@ -41,22 +41,28 @@ impl PartitionSource for Groups {
         GROUPS
     }
 
-    fn row_count(&self) -> u64 {
-        TOTAL
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
     }
 
     fn dtype(&self) -> &DType {
         &ID
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        let start = idx as u64 * ROWS;
-        start..start + ROWS
-    }
-
     fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
         self.0.fetch_add(1, Ordering::Relaxed);
         Ok(RowIdLeaf::new(self.child_row_range(idx).start, ROWS).into_plan())
+    }
+}
+
+impl PartitionIndex for Groups {
+    fn row_count(&self) -> u64 {
+        TOTAL
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        let start = idx as u64 * ROWS;
+        start..start + ROWS
     }
 }
 

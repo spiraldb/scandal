@@ -18,8 +18,8 @@ use scandal::compile::evidence::ZoneFacts;
 use scandal::format::IndexProbeCounters;
 use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, AggregateFnRef, EvidenceCost, EvidenceSource, IndexEvidence, IoCx, PartitionSource,
-    Plan, RowSequence, RowSet, ScanQuery, ZoneBounds, ZoneMask,
+    AggRequest, AggregateFnRef, EvidenceCost, EvidenceSource, IndexEvidence, IoCx, PartitionIndex,
+    PartitionSource, Plan, RowSequence, RowSet, ScanQuery, ZoneBounds, ZoneMask,
 };
 
 use super::ParquetBloomStore;
@@ -99,7 +99,7 @@ impl ParquetBloomIndex {
             ),
             Plan::RowSequence(RowSequence::OnDemand(inner)) => {
                 let first_row = *next_row;
-                *next_row = next_row.saturating_add(inner.row_count());
+                *next_row = next_row.saturating_add(plan.row_count());
                 Plan::from_partition_source(Arc::new(BloomSequence {
                     inner: Arc::clone(inner),
                     index: Arc::clone(self),
@@ -158,24 +158,23 @@ impl PartitionSource for BloomSequence {
         self.inner.region_count()
     }
 
-    fn row_count(&self) -> u64 {
-        self.inner.row_count()
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        self.inner.positions()
     }
 
     fn dtype(&self) -> &DType {
         self.inner.dtype()
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        self.inner.child_row_range(idx)
-    }
-
     fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
         let child = self.inner.materialize(idx, query)?;
-        let range = self.inner.child_row_range(idx);
+        let Some(positions) = self.positions() else {
+            return Ok(child);
+        };
+        let range = positions.child_row_range(idx);
         if !child.has_exact_row_count()
             || range.end.checked_sub(range.start) != Some(child.row_count())
-            || range.end > self.inner.row_count()
+            || range.end > positions.row_count()
         {
             return Ok(child);
         }
@@ -279,13 +278,12 @@ impl EvidenceSource for BloomEvidence {
         if MembershipClause::extract_all(conjunct).is_empty() {
             return Box::pin(async { Ok(IndexEvidence::Unknown) });
         }
-        let scheduler = Arc::clone(io.scheduler());
+        let scope = io.child_scope();
         let conjunct = conjunct.clone();
         Box::pin(async move {
             let index = &self.index;
             let rg = self.group;
             self.counters.record_probe();
-            let scope = scheduler.scope();
             let mut session = scope.session();
             let mut io = IoCx::new(&scope, &mut session);
             if index

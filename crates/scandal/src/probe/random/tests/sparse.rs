@@ -8,7 +8,7 @@ use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_error::{VortexResult, vortex_bail};
 
-use crate::plan::{PartitionSource, Plan, RowSet, ScanQuery};
+use crate::plan::{PartitionIndex, PartitionSource, Plan, RowSet, ScanQuery};
 use crate::probe::random::{PointProbeProgress, Probe, ProbeWave, RowAddress};
 use crate::scan::worker::WORKER_SESSION;
 use crate::split::ResolvedDeleteSource;
@@ -30,18 +30,12 @@ impl PartitionSource for SparseSource {
         LAST + 1
     }
 
-    fn row_count(&self) -> u64 {
-        self.region_count() as u64 * 4
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
     }
 
     fn dtype(&self) -> &DType {
         &DTYPE
-    }
-
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        assert!(self.lookups.fetch_add(1, Ordering::Relaxed) < 200);
-        let start = idx as u64 * 4;
-        start..start + 4
     }
 
     fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
@@ -72,6 +66,18 @@ impl PartitionSource for SparseSource {
             })),
             _ => vortex_bail!("poison partition {idx}"),
         }
+    }
+}
+
+impl PartitionIndex for SparseSource {
+    fn row_count(&self) -> u64 {
+        self.region_count() as u64 * 4
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        assert!(self.lookups.fetch_add(1, Ordering::Relaxed) < 200);
+        let start = idx as u64 * 4;
+        start..start + 4
     }
 }
 

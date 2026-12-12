@@ -33,7 +33,9 @@ use vortex_uuid::initialize as init_uuid;
 use scandal::ScanQuery;
 use scandal::compile::CompiledConjunct;
 use scandal::io::{ByteRead, IoScheduler, ObjectId, ObjectIdentity, PhysicalRead, ReadResult};
-use scandal::plan::{ColMask, DeleteSource, FieldId, IoCx, PartitionSource, Plan, RowSet};
+use scandal::plan::{
+    ColMask, DeleteSource, FieldId, IoCx, PartitionIndex, PartitionSource, Plan, RowSet,
+};
 
 use crate::bloom::ParquetBloomStore;
 use crate::chunk::{ParquetRowGroupFieldTable, ParquetRowGroupShared, SharedRowGroupDictCache};
@@ -900,19 +902,12 @@ impl PartitionSource for ParquetRowGroupSequence {
         self.rg_indices.len()
     }
 
-    fn row_count(&self) -> u64 {
-        self.total_rows
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
     }
 
     fn dtype(&self) -> &DType {
         self.schema_map.vortex_dtype()
-    }
-
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        let start = self.rg_row_offsets[idx];
-        let rg_rows =
-            u64::try_from(self.metadata.row_group(self.rg_indices[idx]).num_rows()).unwrap_or(0);
-        start..start.saturating_add(rg_rows)
     }
 
     fn materialize(
@@ -1065,6 +1060,19 @@ impl PartitionSource for ParquetRowGroupSequence {
             }));
         }
         Ok(rg_plan)
+    }
+}
+
+impl PartitionIndex for ParquetRowGroupSequence {
+    fn row_count(&self) -> u64 {
+        self.total_rows
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        let start = self.rg_row_offsets[idx];
+        let rg_rows =
+            u64::try_from(self.metadata.row_group(self.rg_indices[idx]).num_rows()).unwrap_or(0);
+        start..start.saturating_add(rg_rows)
     }
 }
 

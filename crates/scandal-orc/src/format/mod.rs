@@ -71,7 +71,7 @@ impl OrcFile {
     /// registering it on `io`'s scheduler, in two round trips.
     pub async fn open(object: &ObjectSpec, io: &mut IoCx<'_>) -> VortexResult<Self> {
         let spec = object.clone();
-        let object = io.scheduler().register(spec.clone());
+        let object = io.bind_object(&spec)?;
         let StripeMetadata {
             row_count,
             columns,
@@ -149,8 +149,9 @@ impl OrcFile {
             return async { vortex_bail!("ORC files cannot apply deletes from outside the file") }
                 .boxed();
         }
-        let object = io.scheduler().register(self.object.clone());
-        let plan = self.plan_request(object, request, io);
-        async move { Ok(plan) }.boxed()
+        let plan = io
+            .bind_object(&self.object)
+            .map(|object| self.plan_request(object, request, io));
+        async move { plan }.boxed()
     }
 }

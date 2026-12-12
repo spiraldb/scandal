@@ -29,8 +29,8 @@ use scandal::io::{
 use scandal::kernel::RowSet;
 use scandal::plan::{
     AggRequest, DeleteSource, DynamicExprUpdates, Emit, EvidenceSource, Field, FieldId, FieldMask,
-    FieldMaskOps, IoCx, LazyNode, PartitionSource, Plan, ScanQuery, ValueBound, ValueBoundOptions,
-    ZoneMask,
+    FieldMaskOps, IoCx, LazyNode, PartitionIndex, PartitionSource, Plan, ScanQuery, ValueBound,
+    ValueBoundOptions, ZoneMask,
 };
 use scandal::scan::PriorityOrder;
 use vortex_array::VortexSessionExecute as _;
@@ -946,16 +946,12 @@ impl PartitionSource for PrunablePartitions {
         self.inner.region_count()
     }
 
-    fn row_count(&self) -> u64 {
-        self.inner.row_count()
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        self.inner.positions()
     }
 
     fn dtype(&self) -> &DType {
         self.inner.dtype()
-    }
-
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        self.inner.child_row_range(idx)
     }
 
     fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
@@ -965,10 +961,6 @@ impl PartitionSource for PrunablePartitions {
             }));
         }
         self.inner.materialize(idx, query)
-    }
-
-    fn child_index_at_row(&self, row: u64) -> Option<usize> {
-        self.inner.child_index_at_row(row)
     }
 }
 
@@ -1499,9 +1491,8 @@ impl VortexLazyTableFile {
         let object_id = self.object_id;
         let known_file_size = self.known_file_size;
         let session = self.session.clone();
-        let scheduler = Arc::clone(io.scheduler());
+        let scope = io.child_scope();
         Box::pin(async move {
-            let scope = scheduler.scope();
             let mut owned_sess = scope.session();
             let mut sub_io = IoCx::new(&scope, &mut owned_sess);
             let (footer, preloaded) =

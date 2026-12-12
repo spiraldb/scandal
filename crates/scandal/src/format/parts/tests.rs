@@ -1,15 +1,19 @@
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::FutureExt as _;
+use futures::channel::oneshot;
 use futures::future::BoxFuture;
+use parking_lot::Mutex;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::VortexResult;
 
 use super::PlanPart;
 use crate::compile::Blueprint;
 use crate::format::ScanRequest;
-use crate::io::{IoLimits, IoScheduler};
-use crate::plan::{IoCx, LazyNode, Plan};
+use crate::io::{IoLimits, IoScheduler, ObjectBinding, ObjectId, ObjectSpec};
+use crate::plan::{IoCx, LazyNode, PartitionIndex, PartitionSource, Plan, ScanQuery};
 
 fn int() -> DType {
     DType::Primitive(PType::I64, Nullability::NonNullable)
@@ -38,7 +42,7 @@ impl LazyNode for Piece {
     fn expand<'a>(
         &'a self,
         _request: &'a ScanRequest,
-        _io: &'a mut IoCx<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let plan = Arc::new(match self.planned {
             0 => Plan::Empty { dtype: int() },
@@ -47,7 +51,11 @@ impl LazyNode for Piece {
                 rows,
             ))),
         });
-        async move { Ok(plan) }.boxed()
+        async move {
+            io.bind_object(&ObjectSpec::nvme("piece", None))?;
+            Ok(plan)
+        }
+        .boxed()
     }
 }
 
@@ -142,7 +150,7 @@ fn parts_place_pruned_and_nested_pieces_in_the_row_domain() -> VortexResult<()> 
 }
 
 #[test]
-fn estimated_children_cannot_assign_addresses_even_when_the_estimate_is_zero() {
+fn estimated_children_cannot_assign_addresses_even_when_the_estimate_is_zero() -> VortexResult<()> {
     let table = concat(vec![
         lazy(Piece {
             rows: 0,
@@ -164,6 +172,17 @@ fn estimated_children_cannot_assign_addresses_even_when_the_estimate_is_zero() {
         },
     );
     assert!(!table.is_proven_empty());
+    let ordinary = ScanRequest::new(Arc::new(Blueprint::project_all(&int(), None)));
+    let plans = table
+        .expand_file_plans(&ordinary, &mut io, 2)
+        .now_or_never()
+        .unwrap_or_else(|| unreachable!())?;
+    assert_eq!(
+        plans.iter().map(|p| p.row_count()).collect::<Vec<_>>(),
+        [3, 5]
+    );
+    let unplaced = table.expand_file_plans(&request, &mut io, 2).now_or_never();
+    assert!(matches!(unplaced, Some(Err(_))));
     let result = table
         .expand_addressed_parts(&[1, 4], &request, &mut io, 2)
         .now_or_never();
@@ -174,6 +193,7 @@ fn estimated_children_cannot_assign_addresses_even_when_the_estimate_is_zero() {
         let expanded = file.expand_files(&request, &mut io, 1).now_or_never();
         assert!(matches!(expanded, Some(Err(_))));
     }
+    Ok(())
 }
 
 #[test]
@@ -202,5 +222,236 @@ fn sparse_addresses_match_flattened_rows_across_empty_boundaries() -> VortexResu
     );
     assert!(Plan::try_from_partitions(int(), vec![leaf(u64::MAX), leaf(1)]).is_err());
     assert!(Plan::try_from_partitions(DType::Null, vec![leaf(1)]).is_err());
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct Registry(AtomicUsize);
+
+impl ObjectBinding for Registry {
+    fn bind(&self, scheduler: &Arc<IoScheduler>, object: &ObjectSpec) -> VortexResult<ObjectId> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(scheduler.register(object.clone()))
+    }
+}
+
+#[test]
+fn addressed_children_retain_host_binding_and_absolute_offsets() -> VortexResult<()> {
+    let table = concat(vec![
+        lazy(Piece {
+            rows: 5,
+            planned: 5,
+        }),
+        lazy(Piece {
+            rows: 2,
+            planned: 2,
+        }),
+    ]);
+    let registry = Arc::new(Registry::default());
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let scope = scheduler.scope().with_object_binding(registry.clone());
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
+    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&int(), None))).with_needs(
+        crate::format::ScanNeeds {
+            row_address: true,
+            ..Default::default()
+        },
+    );
+    let parts = table
+        .expand_addressed_parts(&[6], &request, &mut io, 2)
+        .now_or_never()
+        .unwrap_or_else(|| unreachable!())?;
+    assert_eq!(registry.0.load(Ordering::Relaxed), 1);
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].rows, 5..7);
+    Ok(())
+}
+
+/// The first file finishes after its successor. Every file advertises the
+/// same inaccurate estimate until its footer supplies a physical extent.
+#[derive(Debug)]
+struct DeferredFile(Piece, Mutex<Option<oneshot::Receiver<()>>>);
+
+impl LazyNode for DeferredFile {
+    fn row_count(&self) -> u64 {
+        100
+    }
+
+    fn dtype(&self) -> &DType {
+        self.0.dtype()
+    }
+
+    fn expand<'a>(
+        &'a self,
+        request: &'a ScanRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        async move {
+            let gate = self.1.lock().take();
+            if let Some(gate) = gate {
+                gate.await.unwrap_or_else(|_| unreachable!());
+            }
+            self.0.expand(request, io).await
+        }
+        .boxed()
+    }
+
+    fn expand_parts<'a>(
+        &'a self,
+        request: &'a ScanRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
+        async move {
+            let plan = self.expand(request, io).await?;
+            Ok(vec![PlanPart::whole(plan, self.0.rows)])
+        }
+        .boxed()
+    }
+}
+
+#[derive(Debug, Default)]
+struct Catalog(AtomicUsize, Mutex<Option<oneshot::Receiver<()>>>);
+
+impl PartitionSource for Catalog {
+    fn region_count(&self) -> usize {
+        3
+    }
+
+    fn dtype(&self) -> &DType {
+        const { &DType::Primitive(PType::I64, Nullability::NonNullable) }
+    }
+
+    fn materialize(&self, index: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        assert!(query.is_none());
+        self.0.fetch_add(1, Ordering::Relaxed);
+        let (rows, planned) = [(3, 0), (2, 1), (5, 5)][index];
+        let gate = if index == 0 {
+            self.1.lock().take()
+        } else {
+            None
+        };
+        Ok(lazy(DeferredFile(
+            Piece { rows, planned },
+            Mutex::new(gate),
+        )))
+    }
+}
+
+#[test]
+fn deferred_files_keep_physical_prefixes_across_pruning_and_reordering() -> VortexResult<()> {
+    let registry = Arc::new(Registry::default());
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let scope = scheduler.scope().with_object_binding(registry.clone());
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
+    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&int(), None)));
+    let catalog = Arc::new(Catalog::default());
+    let table = Plan::from_partition_source(catalog.clone());
+    let parts = {
+        let (release, gate) = oneshot::channel();
+        *catalog.1.lock() = Some(gate);
+        let mut pending = Box::pin(table.expand_parts(&request, &mut io, 2));
+        assert!(pending.as_mut().now_or_never().is_none());
+        assert_eq!(catalog.0.load(Ordering::Relaxed), 2);
+        assert_eq!(registry.0.load(Ordering::Relaxed), 1);
+        release.send(()).unwrap_or_else(|_| unreachable!());
+        pending.now_or_never().unwrap_or_else(|| unreachable!())?
+    };
+    assert_eq!(registry.0.load(Ordering::Relaxed), 3);
+    let placed: Vec<_> = parts
+        .iter()
+        .map(|p| (p.rows.clone(), p.plan.row_count()))
+        .collect();
+    assert_eq!(placed, [(0..3, 0), (3..5, 1), (5..10, 5)]);
+    let plan = table
+        .expand_files(&request, &mut io, 2)
+        .now_or_never()
+        .unwrap_or_else(|| unreachable!())?;
+    assert_eq!(registry.0.load(Ordering::Relaxed), 6);
+    assert_eq!(plan.row_count(), 6);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct PlacedFiles {
+    prune_first: bool,
+}
+
+impl PartitionSource for PlacedFiles {
+    fn region_count(&self) -> usize {
+        2
+    }
+
+    fn dtype(&self) -> &DType {
+        const { &DType::Primitive(PType::I64, Nullability::NonNullable) }
+    }
+
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
+    }
+
+    fn materialize(&self, index: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        if index == 0 && self.prune_first {
+            return Ok(Arc::new(Plan::Empty { dtype: int() }));
+        }
+        let range = self.child_row_range(index);
+        let rows = range.end - range.start;
+        Ok(lazy(Piece {
+            rows,
+            planned: rows,
+        }))
+    }
+}
+
+impl PartitionIndex for PlacedFiles {
+    fn row_count(&self) -> u64 {
+        5
+    }
+
+    fn child_row_range(&self, index: usize) -> Range<u64> {
+        [0..2, 2..5][index].clone()
+    }
+}
+
+#[test]
+fn positions_do_not_imply_files_are_already_open() -> VortexResult<()> {
+    let root = Plan::from_partition_source(Arc::new(PlacedFiles { prune_first: false }));
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
+    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&int(), None))).with_needs(
+        crate::format::ScanNeeds {
+            row_address: true,
+            ..Default::default()
+        },
+    );
+    let parts = root
+        .expand_parts(&request, &mut io, 2)
+        .now_or_never()
+        .unwrap_or_else(|| unreachable!())?;
+    assert_eq!(
+        parts.iter().map(|p| p.rows.clone()).collect::<Vec<_>>(),
+        [0..2, 2..5]
+    );
+    assert!(
+        parts
+            .iter()
+            .all(|p| matches!(p.plan.as_ref(), Plan::Leaf(_)))
+    );
+    let pruned = Plan::from_partition_source(Arc::new(PlacedFiles { prune_first: true }));
+    let ordinary = ScanRequest::new(Arc::new(Blueprint::project_all(&int(), None)));
+    let kept = pruned
+        .expand_parts(&ordinary, &mut io, 2)
+        .now_or_never()
+        .unwrap_or_else(|| unreachable!())?;
+    assert_eq!(kept[0].rows, 0..2);
+    assert!(kept[0].plan.is_proven_empty());
+    assert_eq!(kept[1].rows, 2..5);
+    assert!(matches!(
+        pruned.expand_files(&request, &mut io, 2).now_or_never(),
+        Some(Err(_))
+    ));
     Ok(())
 }

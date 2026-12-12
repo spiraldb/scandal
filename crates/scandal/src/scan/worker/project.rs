@@ -185,7 +185,7 @@ impl Worker {
         bufs: &ReadBuffers,
         is_lookahead: bool,
     ) -> VortexResult<()> {
-        let val_rows = RowSet::from_range(0..values_plan.row_count());
+        let val_rows = values_plan.dictionary_value_rows()?;
         let mut reqs = Vec::new();
         state.collect_reads(
             &self.planner.request.blueprint,
@@ -216,7 +216,7 @@ impl Worker {
         key_dtype: DType,
         bufs: &ReadBuffers,
     ) -> VortexResult<()> {
-        let val_rows = RowSet::from_range(0..values_plan.row_count());
+        let val_rows = values_plan.dictionary_value_rows()?;
         let mut uncached_nested = Vec::new();
         state.collect_uncached_nested_nodes(
             &self.planner.request.blueprint,

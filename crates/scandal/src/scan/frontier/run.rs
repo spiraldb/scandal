@@ -11,7 +11,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::{RegionContext, SatisfactionVec, admission};
 use crate::kernel::Cursor;
-use crate::plan::{Plan, RowSequence, RowSet, RowSpan, ScanQuery, SeekGranularity};
+use crate::plan::{Plan, RowDomain, RowSequence, RowSet, RowSpan, ScanQuery, SeekGranularity};
 use crate::scan::PriorityOrder;
 
 #[derive(Debug)]
@@ -59,6 +59,7 @@ pub struct PartitionRun {
     pub owned: AtomicBool,
     pub(crate) satisfaction: SatisfactionVec,
     pub(super) sequence: RowSequence,
+    domain: RowDomain,
     base_offset: u64,
     reverse: bool,
     /// Physical indices in forward visit order. Only priority scans and
@@ -101,6 +102,7 @@ impl PartitionRun {
             owned: AtomicBool::new(false),
             satisfaction: SatisfactionVec::new(),
             sequence: sequence.clone(),
+            domain: sequence.domain(),
             base_offset,
             reverse,
             visits: VisitMap::Direct,
@@ -160,7 +162,7 @@ impl PartitionRun {
 
     fn global_range(&self, mut span: RowSpan) -> Range<u64> {
         if self.reverse {
-            span = span.reversed(self.sequence.row_count());
+            span = span.reversed(self.domain.estimate());
         }
         let rows = span.rows();
         self.base_offset.saturating_add(rows.start)..self.base_offset.saturating_add(rows.end)
@@ -226,8 +228,7 @@ impl PartitionRun {
         has_opaque_deletes: bool,
     ) -> VortexResult<(Self, Range<u64>)> {
         let total = self
-            .sequence
-            .domain()
+            .domain
             .exact_count()
             .ok_or_else(|| vortex_err!("cannot address rows in estimated partitions"))?;
         let bounds = live_rows
@@ -321,11 +322,15 @@ impl PartitionRun {
         self
     }
 
-    /// Output coordinates for a visit ordinal, or `None` if out of bounds.
+    /// Scheduling coordinates for a visit, or `None` if out of bounds.
+    /// An unplaced visit can have an empty range and still produce rows.
     #[must_use]
     pub fn row_range(&self, ordinal: usize) -> Option<Range<u64>> {
         if ordinal >= self.visit_count {
             return None;
+        }
+        if self.domain.exact_count().is_none() {
+            return Some(0..0);
         }
         let range = self.sequence.scheduling_range(self.physical_index(ordinal));
         Some(self.global_range(RowSpan::new(range)))
@@ -355,6 +360,19 @@ impl PartitionRun {
         } else {
             self.sequence.discover(index, query)?
         };
-        Ok(Some((range, child)))
+        Ok(Some((self.domain.visit_range(range, &child), child)))
+    }
+}
+
+impl RowDomain {
+    /// A placed visit retains its span even when pruning removes every row.
+    /// Without parent positions each child starts a fresh coordinate system.
+    /// Lazy children may still have an estimate here, replaced on expansion.
+    pub(in crate::scan) fn visit_range(self, scheduled: Range<u64>, child: &Plan) -> Range<u64> {
+        if self.exact_count().is_some() {
+            scheduled
+        } else {
+            0..child.row_count()
+        }
     }
 }

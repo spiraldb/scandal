@@ -52,8 +52,9 @@ impl Plan {
                     evidence: Arc::clone(evidence),
                 }),
                 Self::Deleted { data, deletes } => {
+                    let count = data.require_row_count("positional deletes")?;
                     let data = data.preload_deletes(io).await?;
-                    let deletes = deletes.preload(data.row_count(), io).await?;
+                    let deletes = deletes.preload(count, io).await?;
                     Arc::new(Self::Deleted { data, deletes })
                 }
                 _ => Arc::clone(self),

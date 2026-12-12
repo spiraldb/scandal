@@ -110,8 +110,9 @@ pub use plan::traits::{
     DynamicExpressionOptions, DynamicExpressionSource, Emit, EvalCx, EvidenceCost, EvidenceSource,
     Expression, Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet,
     FieldTable, IndexEvidence, IoCx, KeySlice, Lambda, LazyNode, LeafNode, LowerBound, NestedNode,
-    NumericalAggregateOpts, PartitionSource, PreloadedDeletes, ReadBuffers, ScalarFnExprExt,
-    SeekGranularity, ShareId, SlotId, StrictComparison, UpperBound, ZoneBounds, ZoneMask,
+    NumericalAggregateOpts, PartitionIndex, PartitionSource, PreloadedDeletes, ReadBuffers,
+    ScalarFnExprExt, SeekGranularity, ShareId, SlotId, StrictComparison, UpperBound, ZoneBounds,
+    ZoneMask,
 };
 pub use plan::{
     Chunking, ConstantEvidenceSource, PinnedArcKey, Plan, RowDomain, RowSpan, ScanQuery,

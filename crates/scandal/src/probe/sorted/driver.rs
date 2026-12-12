@@ -1369,7 +1369,7 @@ impl<K: ProbeKey> SortedProbe<K> {
             Plan::Dict { codes, values, .. } => {
                 let all_cols = ColMask::all();
                 let codes_arr = self.decode_chunk_plan_with_cols(codes, rows, bufs, &all_cols)?;
-                let val_rows = RowSet::from_range(0..values.row_count());
+                let val_rows = values.dictionary_value_rows()?;
                 let vals_arr =
                     self.decode_chunk_plan_with_cols(values, &val_rows, bufs, cols_mask)?;
                 Ok(DictArray::try_new(codes_arr, vals_arr)?.into_array())
@@ -1439,7 +1439,7 @@ fn collect_plan_reads(
         }
         Plan::Dict { codes, values, .. } => {
             collect_plan_reads(codes, rows, cols, include_struct_validity, out)?;
-            let val_rows = RowSet::from_range(0..values.row_count());
+            let val_rows = values.dictionary_value_rows()?;
             collect_plan_reads(values, &val_rows, cols, include_struct_validity, out)?;
         }
         Plan::RowSequence(seq) => {

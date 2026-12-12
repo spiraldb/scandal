@@ -30,6 +30,11 @@ impl Worker {
         mut state: LeaseState,
         is_lookahead: bool,
     ) -> VortexResult<()> {
+        // Even a cached expansion can reach this point without a scout.
+        // COUNT(*) can finish the lease without ever reading the codes.
+        if let Plan::Dict { codes, .. } = state.lease.plan.as_ref() {
+            codes.require_row_count("dictionary codes")?;
+        }
         self.ensure_satisfaction_len(&mut state.satisfaction);
         self.revalidate_satisfaction(&mut state.satisfaction);
         if self.is_past_limit_cutoff(state.lease.row_range.start) {

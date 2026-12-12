@@ -6,17 +6,16 @@ use std::sync::Arc;
 use crate::expr::DynamicValue;
 use arrow_schema::SortOptions;
 use rustc_hash::FxHashSet;
-use scandal::io::{IoIntent, IoRequest, IoScheduler, IoScope};
+use scandal::io::{IoIntent, IoRequest, IoScope};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, ColMask, Field, FieldId, FieldMask,
     FieldMaskOps, IoCx, NumericalAggregateOpts, Plan, RowSequence, RowSet, ZoneMask,
 };
-use scandal_tokio::SharedIoPump;
 use vortex_array::aggregate_fn::fns::{max::Max, min::Min, null_count::NullCount};
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_error::VortexResult;
 
-use crate::provider::drive_with_pump;
+use crate::provider::{TableIo, drive_with_pump};
 
 pub(super) fn flatten_multi_file_morsels(
     file_plans: Vec<Arc<Plan>>,
@@ -262,15 +261,14 @@ pub(super) async fn reorder_plan_zones_for_topk(
     plan: Arc<Plan>,
     sort_col: FieldId,
     opts: SortOptions,
-    scheduler: &Arc<IoScheduler>,
-    pump: &Arc<SharedIoPump>,
+    io: &TableIo,
 ) -> VortexResult<Arc<Plan>> {
     let units = topk_units(&plan)?;
     if units.len() <= 1 {
         return Ok(plan);
     }
 
-    let scope = scheduler.scope();
+    let scope = io.scope();
     let mut sess = scope.session();
     let mut io_cx = IoCx::new(&scope, &mut sess);
 
@@ -320,7 +318,7 @@ pub(super) async fn reorder_plan_zones_for_topk(
                     };
                     let partials_res = match first_poll {
                         std::task::Poll::Ready(res) => res,
-                        std::task::Poll::Pending => drive_with_pump(fut, pump).await,
+                        std::task::Poll::Pending => drive_with_pump(fut, &io.pump).await,
                     };
                     if let Ok(partials) = partials_res {
                         let mut all_zones_known = partials.len() == nzones;
@@ -372,7 +370,7 @@ pub(super) async fn reorder_plan_zones_for_topk(
                         };
                         let cnts_res = match first_poll {
                             std::task::Poll::Ready(res) => res,
-                            std::task::Poll::Pending => drive_with_pump(fut, pump).await,
+                            std::task::Poll::Pending => drive_with_pump(fut, &io.pump).await,
                         };
                         if let Ok(cnts) = cnts_res {
                             for cs in &cnts {

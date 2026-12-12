@@ -46,6 +46,8 @@ use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
+#[path = "io_budget_e2e/bindings.rs"]
+mod bindings;
 #[path = "io_budget_e2e/skew.rs"]
 mod skew;
 

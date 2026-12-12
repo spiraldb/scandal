@@ -6,10 +6,22 @@ use std::sync::Arc;
 use hashbrown::HashSet;
 use parking_lot::Mutex;
 use rustc_hash::FxBuildHasher;
+use vortex_error::VortexResult;
 
-use super::object::ObjectId;
+use super::object::{ObjectId, ObjectSpec};
 use super::scheduler::IoScheduler;
 use super::session::IoSession;
+
+/// Registers an object with the host serving a particular execution.
+///
+/// Implementations must only update in-memory state. Opening the object or
+/// issuing reads belongs to the host's I/O driver. An object can be bound
+/// concurrently and repeatedly, including when reusing cached metadata.
+pub trait ObjectBinding: Send + Sync + fmt::Debug + 'static {
+    /// Return an ID on `scheduler` whose reads the host is ready to serve.
+    /// Return an error if the object cannot be served by this execution.
+    fn bind(&self, scheduler: &Arc<IoScheduler>, object: &ObjectSpec) -> VortexResult<ObjectId>;
+}
 
 /// Compact identifier for an [`IoScope`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -23,6 +35,7 @@ pub struct ScopeId(pub u32);
 pub struct IoScope {
     id: ScopeId,
     scheduler: Arc<IoScheduler>,
+    binding: Option<Arc<dyn ObjectBinding>>,
     touched: Mutex<HashSet<ObjectId, FxBuildHasher>>,
 }
 
@@ -40,7 +53,30 @@ impl IoScope {
         Self {
             id,
             scheduler,
+            binding: None,
             touched: Mutex::new(HashSet::with_hasher(FxBuildHasher)),
+        }
+    }
+
+    /// Use the host's object registry for operations in this scope and its children.
+    #[must_use]
+    pub fn with_object_binding(mut self, binding: Arc<dyn ObjectBinding>) -> Self {
+        self.binding = Some(binding);
+        self
+    }
+
+    /// Create an independent cancellation scope with the same host and scheduler.
+    #[must_use]
+    pub fn child(&self) -> Self {
+        let mut child = self.scheduler.scope();
+        child.binding.clone_from(&self.binding);
+        child
+    }
+
+    pub(crate) fn bind_object(&self, object: &ObjectSpec) -> VortexResult<ObjectId> {
+        match &self.binding {
+            Some(binding) => binding.bind(&self.scheduler, object),
+            None => Ok(self.scheduler.register(object.clone())),
         }
     }
 

@@ -1,13 +1,12 @@
 //! Validate a file schema once, then adapt its expanded regions on demand.
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::plan::{FieldId, PartitionSource, Plan, RowSequence, ScanQuery};
+use crate::plan::{FieldId, PartitionIndex, PartitionSource, Plan, RowSequence, ScanQuery};
 
 use super::{CastLeaf, FieldMapping, RemapFieldTable};
 
@@ -135,9 +134,9 @@ impl FileProjection {
                     .collect::<VortexResult<_>>()?;
                 Plan::try_from_partitions(self.table.clone(), children)
             }
-            Plan::RowSequence(sequence @ RowSequence::OnDemand(_)) => {
+            Plan::RowSequence(RowSequence::OnDemand(sequence)) => {
                 Ok(Plan::from_partition_source(Arc::new(ProjectedPartitions {
-                    source: sequence.clone(),
+                    source: Arc::clone(sequence),
                     projection: Arc::clone(self),
                 })))
             }
@@ -180,7 +179,7 @@ impl FileProjection {
 
 #[derive(Debug)]
 struct ProjectedPartitions {
-    source: RowSequence,
+    source: Arc<dyn PartitionSource>,
     projection: Arc<FileProjection>,
 }
 
@@ -193,20 +192,12 @@ impl PartitionSource for ProjectedPartitions {
         self.source.region_count()
     }
 
-    fn row_count(&self) -> u64 {
-        self.source.row_count()
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        self.source.positions()
     }
 
     fn dtype(&self) -> &DType {
         &self.projection.table
-    }
-
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        self.source.scheduling_range(idx)
-    }
-
-    fn child_index_at_row(&self, row: u64) -> Option<usize> {
-        self.source.child_index_at_row(row)
     }
 
     fn materialize(&self, idx: usize, _query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {

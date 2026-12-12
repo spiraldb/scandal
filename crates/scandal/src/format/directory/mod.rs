@@ -1,6 +1,9 @@
 //! A directory of files as one plan: [`Directory`] concatenates its files' nodes, opening those
 //! no one has opened when the scan reaches them.
 
+mod catalog;
+pub use catalog::FileCatalog;
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -9,7 +12,7 @@ use futures::future::BoxFuture;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail};
 
-use super::{FileFormat, Layout, ScanRequest};
+use super::{FileFormat, Layout, PlanPart, ScanRequest};
 use crate::io::ObjectSpec;
 use crate::plan::{IoCx, LazyNode, Plan, RowSequence};
 
@@ -20,11 +23,13 @@ pub trait KeepOpened: Send + Sync + fmt::Debug {
     fn keep(&self, object: &ObjectSpec, file: &Arc<dyn LazyNode>);
 }
 
+/// How each newly opened file relates to its declared table schema.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FileSchema {
+pub enum FileSchema {
+    /// Every file must expose exactly the table type.
     Exact,
+    /// Resolve fields by name, with checked widening and nullable defaults.
     Resolve,
-    Physical,
 }
 
 /// Files in scan order. A stored descriptor may still need to fetch its
@@ -37,7 +42,7 @@ pub struct Directory {
     dtype: DType,
     files: Vec<Arc<dyn LazyNode>>,
     unopened_rows: u64,
-    schema: FileSchema,
+    schema: Option<FileSchema>,
 }
 
 impl Directory {
@@ -48,7 +53,7 @@ impl Directory {
             dtype,
             files: Vec::new(),
             unopened_rows: 0,
-            schema: FileSchema::Exact,
+            schema: Some(FileSchema::Exact),
         }
     }
 
@@ -57,7 +62,7 @@ impl Directory {
     #[must_use]
     pub fn resolving(dtype: DType) -> Self {
         Self {
-            schema: FileSchema::Resolve,
+            schema: Some(FileSchema::Resolve),
             ..Self::new(dtype)
         }
     }
@@ -66,7 +71,7 @@ impl Directory {
     /// The host must use [`Self::into_plan`] and resolve each file against the table schema.
     #[must_use]
     pub const fn accepting_other_types(mut self) -> Self {
-        self.schema = FileSchema::Physical;
+        self.schema = None;
         self
     }
 
@@ -89,8 +94,7 @@ impl Directory {
     #[must_use]
     pub fn unopened(mut self, object: ObjectSpec, format: Arc<dyn FileFormat>) -> Self {
         let file = Arc::new(UnopenedFile {
-            object,
-            format,
+            source: FileSource::Known(object, format),
             dtype: self.dtype.clone(),
             rows: self.unopened_rows,
             schema: self.schema,
@@ -101,7 +105,7 @@ impl Directory {
 
     /// Freeze a homogeneous snapshot of reusable metadata without opening files.
     pub fn into_layout(self) -> VortexResult<Layout> {
-        if self.schema == FileSchema::Physical {
+        if self.schema.is_none() {
             vortex_bail!("a directory requiring per-file schema resolution needs a direct plan");
         }
         if self.files.iter().any(|file| !file.is_reusable_metadata()) {
@@ -118,7 +122,7 @@ impl Directory {
             .into_iter()
             .map(|file| Arc::new(Plan::Lazy(file)))
             .collect();
-        let root = if self.schema != FileSchema::Physical {
+        let root = if self.schema.is_some() {
             Plan::try_from_partitions(self.dtype, children)?
         } else {
             Plan::try_partitions_for_rebinding(self.dtype, children)?
@@ -135,13 +139,18 @@ impl Directory {
 
 /// A file of a directory no scan has opened.
 #[derive(Debug)]
+enum FileSource {
+    Known(ObjectSpec, Arc<dyn FileFormat>),
+    Catalog(Arc<dyn FileCatalog>, usize),
+}
+
+#[derive(Debug)]
 struct UnopenedFile {
-    object: ObjectSpec,
-    format: Arc<dyn FileFormat>,
+    source: FileSource,
     dtype: DType,
     /// The rows the file is expected to hold, until it is open.
     rows: u64,
-    schema: FileSchema,
+    schema: Option<FileSchema>,
 }
 
 impl UnopenedFile {
@@ -149,12 +158,23 @@ impl UnopenedFile {
         &self,
         request: &ScanRequest,
         io: &mut IoCx<'_>,
-    ) -> VortexResult<Arc<Plan>> {
-        let file = self.format.open(&self.object, io).await?;
-        if self.schema == FileSchema::Exact && file.dtype() != &self.dtype {
+    ) -> VortexResult<(Arc<Plan>, Option<u64>)> {
+        let descriptor;
+        let (object, format) = match &self.source {
+            FileSource::Known(object, format) => (object, format),
+            FileSource::Catalog(catalog, ordinal) => {
+                descriptor = catalog.file(*ordinal)?;
+                (&descriptor.0, &descriptor.1)
+            }
+        };
+        // Make the route available even to custom openers that only know
+        // how to look up an existing identity on the scheduler.
+        io.bind_object(object)?;
+        let file = format.open(object, io).await?;
+        if self.schema == Some(FileSchema::Exact) && file.dtype() != &self.dtype {
             vortex_bail!(
                 "{} has type {}, which does not match the directory's type {}",
-                self.object.identity.location,
+                object.identity.location,
                 file.dtype(),
                 self.dtype,
             );
@@ -162,17 +182,19 @@ impl UnopenedFile {
         if let Some(keep) = &request.keep_opened
             && file.is_reusable_metadata()
         {
-            keep.keep(&self.object, &file);
+            keep.keep(object, &file);
         }
-        if self.schema == FileSchema::Resolve {
-            return request.expand_table_file(&self.dtype, &file, io).await;
-        }
-        if request.folds_from(file.as_ref()) {
-            return Ok(Arc::new(Plan::Lazy(file)));
-        }
-        // Only the format knows which physical rows survived expansion and in
-        // what order. A directory cannot reattach the original file's zones.
-        file.expand(request, io).await
+        // Preserve the original physical extent for consumers collecting
+        // placed parts. Open-time pruning can change the expanded length.
+        let rows = file.has_exact_row_count().then(|| file.row_count());
+        let plan = if self.schema == Some(FileSchema::Resolve) {
+            request.expand_table_file(&self.dtype, &file, io).await?
+        } else if request.folds_from(file.as_ref()) {
+            Arc::new(Plan::Lazy(file))
+        } else {
+            file.expand(request, io).await?
+        };
+        Ok((plan, rows))
     }
 }
 
@@ -194,7 +216,21 @@ impl LazyNode for UnopenedFile {
         request: &'a ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        self.open_and_expand(request, io).boxed()
+        async move { Ok(self.open_and_expand(request, io).await?.0) }.boxed()
+    }
+
+    fn expand_parts<'a>(
+        &'a self,
+        request: &'a ScanRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
+        async move {
+            let (plan, Some(rows)) = self.open_and_expand(request, io).await? else {
+                vortex_bail!("file did not establish its physical extent during open");
+            };
+            Ok(vec![PlanPart::whole(plan, rows)])
+        }
+        .boxed()
     }
 }
 

@@ -8,7 +8,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStore;
 use rustc_hash::FxHashMap;
 use scandal::format::FileFormat;
-use scandal::plan::LazyNode;
+use scandal::plan::{LazyNode, Plan};
 use scandal_iceberg::IcebergTable;
 use vortex_arrow::ArrowSessionExt;
 
@@ -16,7 +16,7 @@ use super::register::exposed_schema;
 use super::table::{LiveRows, join_format_names};
 use super::{
     ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider,
-    extract_file_int_bounds, registered_spec, resolve_entry_size, vortex_to_df_err,
+    extract_file_int_bounds, resolve_entry_size, vortex_to_df_err,
 };
 use crate::IcebergPartitionEntry;
 
@@ -69,7 +69,7 @@ impl ScandalTableProvider {
             .iter()
             .map(|entry| entry.format(&session, &config))
             .collect::<DFResult<Vec<Arc<dyn FileFormat>>>>()?;
-        let (storage, namespace) = ScandalStorage::object_store(
+        let storage = ScandalStorage::object_store(
             store,
             entries
                 .iter()
@@ -84,16 +84,18 @@ impl ScandalTableProvider {
         );
         let storage = storage.bind(config.runtime.as_ref());
 
-        let _rt_guard = config.runtime.as_ref().map(|rt| rt.acquire_io_guard());
-        let io = storage.io(&config, config.effective_coalesce(&storage));
         let dtype = match &config.arrow_schema {
             Some(schema) => session
                 .arrow()
                 .from_arrow_schema(schema)
                 .map_err(vortex_to_df_err)?,
             // The first data file says what the table holds.
-            None => match formats.first().zip(io.objects.first()) {
-                Some((format, &object)) => io.open(format.as_ref(), object).await?.dtype().clone(),
+            None => match formats.first().zip(storage.object_specs().next()) {
+                Some((format, object)) => {
+                    let _rt_guard = config.runtime.as_ref().map(|rt| rt.acquire_io_guard());
+                    let io = storage.io(&config, config.effective_coalesce(&storage));
+                    io.open(format.as_ref(), object).await?.dtype().clone()
+                }
                 None => {
                     return Err(DataFusionError::Plan(
                         "an Iceberg table with no data files needs its schema".to_string(),
@@ -104,19 +106,19 @@ impl ScandalTableProvider {
         let schema = exposed_schema(&config, &dtype)?;
         let has_deletion_vectors = entries.iter().any(|entry| entry.puffin_dv.is_some());
         let format_names = join_format_names(formats.iter().map(|format| format.name()));
-        let files = entries
-            .into_iter()
-            .zip(formats)
-            .zip(io.objects.iter())
-            .map(|((entry, format), &object)| {
-                Ok(Arc::new(entry.into_data_file(
-                    registered_spec(io.scheduler(), object)?,
-                    &namespace,
-                    format,
-                    &dtype,
-                )))
-            })
-            .collect::<DFResult<Vec<_>>>()?;
+        let files = {
+            let mut sidecars = storage.sidecar_specs();
+            entries
+                .into_iter()
+                .zip(formats)
+                .zip(storage.object_specs())
+                .map(|((entry, format), object)| {
+                    entry
+                        .into_data_file(object, &mut sidecars, format, &dtype)
+                        .map(Arc::new)
+                })
+                .collect::<DFResult<Vec<_>>>()?
+        };
         let node: Arc<dyn LazyNode> = Arc::new(IcebergTable::new(dtype, files));
 
         let live = node.live_row_count();
@@ -125,7 +127,7 @@ impl ScandalTableProvider {
         } else {
             Arc::new(FxHashMap::default())
         };
-        let table = ScandalTable::from_node(Arc::clone(&node))
+        let table = ScandalTable::from_metadata(Arc::new(Plan::Lazy(Arc::clone(&node))))
             .with_formats(format_names)
             .with_deletes(
                 config.has_deletes || has_deletion_vectors || live != Some(node.row_count()),

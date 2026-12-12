@@ -50,8 +50,8 @@ use scandal::compile::MembershipClause;
 use scandal::format::IndexProbeCounters;
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, EvidenceCost, EvidenceSource, FieldId, FloatOrder,
-    IndexEvidence, IoCx, PartitionSource, Plan, RowSequence, RowSet, ScalarCompareMode, ZoneBounds,
-    ZoneMask, dynamic_expression, get_item, lit, root,
+    IndexEvidence, IoCx, PartitionIndex, PartitionSource, Plan, RowSequence, RowSet,
+    ScalarCompareMode, ZoneBounds, ZoneMask, dynamic_expression, get_item, lit, root,
 };
 use vortex::functions::dynamic_expression::{DynamicExpressionSource, input_field_name};
 use vortex::functions::expr::in_list_of_with_mode;
@@ -1715,7 +1715,9 @@ pub(crate) fn wrap_vortex_plan_with_bloom_index(
         return plan;
     };
     // A part that planned fewer rows than it covers places its pieces off the table's rows.
-    if plan.row_count() != rows.end - rows.start || !index.has_filters_over(rows.clone()) {
+    if plan.row_domain().exact_count() != Some(rows.end - rows.start)
+        || !index.has_filters_over(rows.clone())
+    {
         return plan;
     }
     let bloom = BloomPieces {
@@ -1812,21 +1814,23 @@ impl PartitionSource for VortexBloomSequence {
         self.inner.region_count()
     }
 
-    fn row_count(&self) -> u64 {
-        self.inner.row_count()
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        self.inner.positions()
     }
 
     fn dtype(&self) -> &DType {
         self.inner.dtype()
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        self.inner.child_row_range(idx)
-    }
-
     fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
-        let rows = self.inner.child_row_range(idx);
         let child = self.inner.materialize(idx, query)?;
+        let Some(positions) = self.positions() else {
+            return Ok(child);
+        };
+        let rows = positions.child_row_range(idx);
+        if child.row_domain().exact_count() != Some(rows.end - rows.start) {
+            return Ok(child);
+        }
         Ok(self.bloom.wrap(&child, self.first_row + rows.start))
     }
 }

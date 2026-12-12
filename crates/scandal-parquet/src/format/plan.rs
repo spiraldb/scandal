@@ -26,7 +26,7 @@ impl ParquetFile {
         request: &ScanRequest,
         io: &mut IoCx<'_>,
     ) -> VortexResult<FilePlan> {
-        let object = io.scheduler().register(self.object.clone());
+        let object = io.bind_object(&self.object)?;
         let builder = self.builder(object, request, io);
         let (mut file_plan, zones) = if !request.allows_open_pruning() {
             // Row addresses span the whole file, so nothing is pruned at open time.

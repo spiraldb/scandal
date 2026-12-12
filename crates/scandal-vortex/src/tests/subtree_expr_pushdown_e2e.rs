@@ -1595,7 +1595,12 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
                     n_chunks,
                     "80-chunk StructLayout lowers to 80-item Plan::RowSequence"
                 );
-                assert_eq!(seq.row_count(), total_rows as u64);
+                assert_eq!(
+                    seq.positions()
+                        .ok_or_else(|| vortex_err!("expected exact physical positions"))?
+                        .row_count(),
+                    total_rows as u64
+                );
             }
             other => {
                 panic!("expected Plan::RowSequence for multi-chunk StructLayout, got {other:?}")

@@ -22,7 +22,7 @@ use scandal::plan::FieldId;
 use scandal_tokio::ScanRuntimeBuilder;
 use vortex_expr::{get_item, root};
 
-use super::ScandalExec;
+use super::{FilePlanner, ScanInput, ScandalExec};
 use crate::{
     ScandalAggExec, ScandalAggExpr, ScandalFormat, ScandalGroupByExec, ScandalObjectEntry,
     ScandalTableConfig, ScandalTableProvider,
@@ -292,14 +292,12 @@ impl scandal::plan::PartitionSource for BrokenSequence {
     fn region_count(&self) -> usize {
         3
     }
-    fn row_count(&self) -> u64 {
-        3
+    fn positions(&self) -> Option<&dyn scandal::plan::PartitionIndex> {
+        Some(self)
     }
+
     fn dtype(&self) -> &vortex_array::dtype::DType {
         const { &vortex_array::dtype::DType::Null }
-    }
-    fn child_row_range(&self, index: usize) -> std::ops::Range<u64> {
-        index as u64..index as u64 + 1
     }
     fn materialize(
         &self,
@@ -310,6 +308,16 @@ impl scandal::plan::PartitionSource for BrokenSequence {
             vortex_error::vortex_bail!("winner unavailable");
         }
         Ok(scandal::plan::ConstantLeaf::null(self.dtype().clone(), 1).into_plan())
+    }
+}
+
+impl scandal::plan::PartitionIndex for BrokenSequence {
+    fn row_count(&self) -> u64 {
+        3
+    }
+
+    fn child_row_range(&self, index: usize) -> std::ops::Range<u64> {
+        index as u64..index as u64 + 1
     }
 }
 
@@ -349,6 +357,14 @@ async fn coalescing_gap_does_not_replan_the_scan() -> Result<(), Box<dyn std::er
             .downcast_ref::<ScandalExec>()
             .ok_or("expected ScandalExec")?;
         let opened = exec.open_plan_with_zone_cols(&[]).await?;
+        if let ScanInput::Directory { root, .. } = &opened.input {
+            // A deferred scan registers no objects until a file is expanded.
+            assert_eq!(opened.io.scheduler().object_rtt_ns_hint(), 0);
+            let parts = FilePlanner::new(Arc::clone(&opened.request), 1)
+                .plan(root, &opened.io)
+                .await?;
+            assert_eq!(parts.len(), 1);
+        }
         assert_eq!(
             opened.io.scheduler().object_rtt_ns_hint(),
             ObjectLatencyProfile::object_store().rtt_ns,

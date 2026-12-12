@@ -9,7 +9,7 @@ use vortex_error::VortexResult;
 
 use crate::plan::{
     ConstantEvidenceSource, ConstantLeaf, FieldId, FieldMask, FieldPath, FieldTable,
-    PartitionSource, Plan, ScanQuery, ShareId,
+    PartitionIndex, PartitionSource, Plan, ScanQuery, ShareId,
 };
 
 use super::FileProjection;
@@ -49,16 +49,12 @@ impl PartitionSource for File {
         2
     }
 
-    fn row_count(&self) -> u64 {
-        8
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
     }
 
     fn dtype(&self) -> &DType {
         &self.dtype
-    }
-
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        if idx == 0 { 0..4 } else { 4..8 }
     }
 
     fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
@@ -69,6 +65,16 @@ impl PartitionSource for File {
             fields: Arc::new(Columns(self.dtype.clone())),
         });
         Ok(ConstantEvidenceSource::wrap(data, []))
+    }
+}
+
+impl PartitionIndex for File {
+    fn row_count(&self) -> u64 {
+        8
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        if idx == 0 { 0..4 } else { 4..8 }
     }
 }
 

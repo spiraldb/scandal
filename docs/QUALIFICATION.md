@@ -62,12 +62,19 @@ The [test](../crates/scandal-datafusion/tests/io_budget_e2e/skew.rs) runs `SELEC
 | [Exact directory, pinned](qualification/skew-resolved.csv) | 10.148 ms | 5 | 838 | 3 |
 | [Nullable table over required fields, pinned](qualification/skew-resolved.csv) | 10.057 ms | 5 | 838 | 3 |
 | [Iceberg manifest, pinned](qualification/skew-resolved.csv) | 10.413 ms | 5 | 838 | 3 |
+| [Demand binding · Directory, sizes only](qualification/skew-demand.csv) | 1.881 ms | 5 | 838 | 3 |
+| [Demand binding · Directory, pinned](qualification/skew-demand.csv) | 1.870 ms | 5 | 838 | 3 |
+| [Demand binding · Exact, pinned](qualification/skew-demand.csv) | 1.836 ms | 5 | 838 | 3 |
+| [Demand binding · Nullable, pinned](qualification/skew-demand.csv) | 1.717 ms | 5 | 838 | 3 |
+| [Demand binding · Iceberg, pinned](qualification/skew-demand.csv) | 1.930 ms | 5 | 838 | 3 |
 
 The size-only default path previously waited for every footer. Now it returns a row with three slow requests still in flight. Every new run issued five GETs. The matching file's footer and data contributed the 838 returned bytes. Strict schema checking and resolving a nullability difference had the same physical work on this query.
 
-Each row reports five trials under the unoptimized `ci` profile. The resolved-directory trials rotated registration modes. The timer includes SQL planning and stops before cancellation and drain. Registration was outside the timer and issued no requests. Pinned entries carry immutable revisions as well as sizes. Iceberg registration still issues a bounded set of concurrent HEAD requests for entries missing a size or revision, even for files that a later query prunes.
+Demand binding reports the median of 15 trials per mode across three development runs. Earlier rows each use five trials. All use the unoptimized `ci` profile. The resolved-directory trials rotated registration modes. The timer includes SQL planning and stops before cancellation and drain. Registration was outside the timer and issued no requests. Pinned entries carry immutable revisions as well as sizes. Iceberg registration still issues a bounded set of concurrent HEAD requests for entries missing a size or revision, even for files that a later query prunes.
 
-These are simulated delays on an in-memory store. They measure the combined change in planning and scheduling. DataFusion still constructs directory descriptors and registers host routes up front, so CPU and memory can grow with the file count even when the first I/O window stays bounded.
+These simulated delays use an in-memory store. At `6020ee1`, opening a scan registered every host route even when it only submitted five reads. Demand binding kept the same five reads in all 75 trials. The [shared runtime tests](../crates/scandal-datafusion/tests/io_budget_e2e/bindings.rs) separately check zero initial routes and at most eight live routes after two selective queries on 256 files, with route reuse and cleanup. These measurements include changes to both descriptor discovery and route registration. They do not isolate either cost.
+
+The DataFusion provider still accepts a resident list of entries. Registration visits those entries, local snapshots hold open handles, and Iceberg constructs file metadata from the manifest. Scans can reuse those structures. Operations that request all file plans still pay for all of them. A shared runtime retains visited routes for the lifetime of its table binding.
 
 ### Discovery and physical ownership
 

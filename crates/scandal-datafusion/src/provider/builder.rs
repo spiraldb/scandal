@@ -13,8 +13,6 @@ use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use rustc_hash::FxHashMap;
 
-use scandal::io::{IoScheduler, ObjectId, ObjectSpec};
-
 use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId,
@@ -74,13 +72,6 @@ where
         }
     })
     .await
-}
-
-/// The spec `object` was registered on `scheduler` with, to open its file by.
-pub(crate) fn registered_spec(scheduler: &IoScheduler, object: ObjectId) -> DFResult<ObjectSpec> {
-    scheduler
-        .object_spec(object)
-        .ok_or_else(|| DataFusionError::Internal(format!("object {object:?} is not registered")))
 }
 
 /// Maps `VortexError` to `DataFusionError::External`.

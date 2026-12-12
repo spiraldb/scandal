@@ -133,8 +133,8 @@ impl SharedProbeCounters {
 #[derive(Debug)]
 struct TypedPreparedProbe<K: ProbeKey> {
     keys: Arc<[K]>,
-    io: TableIo,
     partition_probes: Vec<Mutex<VecDeque<SortedProbe<K>>>>,
+    io: TableIo,
 }
 
 #[derive(Debug)]
@@ -364,8 +364,7 @@ impl ProbeBuild {
         let src_cfg = self.probe_source.config();
         let storage = self.probe_source.storage();
         let io = storage.io(src_cfg, src_cfg.effective_coalesce(storage));
-        let scheduler = io.scheduler();
-        let pump = &io.pump;
+        io.bind_custom_plan(self.probe_source.table())?;
 
         // When final projection is empty (e.g. `SELECT COUNT(*) FROM sorted_fact WHERE k IN (...)`),
         // project `probe_key_col` inside `SortedProbe` so batch row counts are preserved, and
@@ -390,8 +389,7 @@ impl ProbeBuild {
                 &sorted_keys,
                 src_cfg.target_morsel_rows,
                 target_parts,
-                scheduler,
-                pump,
+                &io,
             )
             .await?;
 
@@ -626,9 +624,10 @@ impl ExecutionPlan for ScandalSortedProbeExec {
 
 struct PartitionStreamState<K: ProbeKey> {
     keys: Arc<[K]>,
-    io: TableIo,
     queue: VecDeque<SortedProbe<K>>,
     active: Option<(SortedProbe<K>, bool)>,
+    // Keep the routes alive through cancellation of the probes above.
+    io: TableIo,
     exec_ctx: vortex_array::ExecutionCtx,
     export_opts: ArrowExportOptions,
     out_schema: SchemaRef,
