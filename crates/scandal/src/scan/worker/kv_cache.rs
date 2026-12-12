@@ -88,11 +88,6 @@ impl Worker {
         plan_id: &PlanCacheIdentity,
         plan_opt: Option<&Plan>,
     ) -> u64 {
-        if let Some(p) = plan_id.object.decode_latency_hint()
-            && p.rtt_ns > 0
-        {
-            return p.rtt_ns;
-        }
         if let Some(p) = self.scheduler.latency_profile_by_identity(&plan_id.object)
             && p.rtt_ns > 0
         {

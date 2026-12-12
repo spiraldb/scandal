@@ -133,7 +133,6 @@ async fn lazy_files_open_through_a_shared_runtime() {
 #[tokio::test]
 async fn one_node_spans_the_tables_objects() {
     use scandal::compile::ZoneStats;
-    use scandal::io::ObjectSpec;
     use scandal::plan::FieldId;
     use scandal_datafusion::{ScandalStorage, ScandalTable};
     use scandal_iceberg::{IcebergDataFile, IcebergManifestEntry, IcebergTable};
@@ -151,8 +150,9 @@ async fn one_node_spans_the_tables_objects() {
         .unwrap();
     let format: Arc<dyn scandal::format::FileFormat> =
         Arc::new(ParquetFormat::new(ParquetSession::new()));
-    let files = entries
-        .iter()
+    let storage = ScandalStorage::object_store(store, entries);
+    let files = storage
+        .object_specs()
         .zip([0, ROWS])
         .map(|(entry, start)| {
             let bounds = ZoneStats::from_raw_bounds(
@@ -164,7 +164,7 @@ async fn one_node_spans_the_tables_objects() {
                 &DType::Primitive(PType::I64, Nullability::NonNullable),
             );
             Arc::new(IcebergDataFile::new(
-                ObjectSpec::new(entry.object_identity(), 128, None, entry.size),
+                entry,
                 IcebergManifestEntry::new(ROWS as u64).with_column_bounds(FieldId(0), bounds),
                 dtype.clone(),
                 Arc::clone(&format),
@@ -172,10 +172,10 @@ async fn one_node_spans_the_tables_objects() {
         })
         .collect();
     let table = IcebergTable::new(dtype, files);
-    let total_bytes = entries.iter().filter_map(|entry| entry.size).sum();
+    let total_bytes = storage.total_bytes();
     let provider = ScandalTableProvider::from_table(
         ScandalTable::from_node(Arc::new(table)),
-        ScandalStorage::object_store(store, entries),
+        storage,
         schema(false),
         2 * ROWS as u64,
         total_bytes,

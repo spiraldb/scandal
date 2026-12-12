@@ -96,7 +96,7 @@ impl UnnestRunTicket {
                 }
                 *self.last_telemetry.lock() = Some(ScandalExecTelemetry {
                     scan: state.telemetry(),
-                    pump: state.pump.metrics(),
+                    pump: state.io.pump.metrics(),
                 });
             }
             self.runs.lock().retain(|r| !Arc::ptr_eq(r, &self.run));
@@ -214,7 +214,7 @@ impl ScandalUnnestExec {
         for run in guard.iter().rev() {
             if let Some(state) = run.init.get() {
                 let scan = state.telemetry();
-                let pump = state.pump.metrics();
+                let pump = state.io.pump.metrics();
                 self.global_counters.sync_from(&scan, &pump);
                 return ScandalExecTelemetry { scan, pump };
             }
@@ -292,7 +292,7 @@ impl ScandalUnnestExec {
         Ok(SharedScanState {
             scan: Mutex::new(Some(Arc::new(scan))),
             final_telemetry: Mutex::new(None),
-            pump: opened.pump,
+            io: opened.io,
             announce_scope: Mutex::new(None),
         })
     }
@@ -624,7 +624,8 @@ impl ExecutionPlan for ScandalUnnestExec {
             let inner = maybe_scan.map(|scan| {
                 let dtype = vortex_array::dtype::DType::Null; // exec_clone.schema.as_ref());
                 let exec_ctx = vortex_array::ExecutionCtx::new(scan.session().clone());
-                let ps = scandal_tokio::ScanArrayStream::new(scan, Arc::clone(&state.pump), dtype);
+                let ps =
+                    scandal_tokio::ScanArrayStream::new(scan, Arc::clone(&state.io.pump), dtype);
                 crate::exec::arrow_stream::ScandalArrowStream::new(
                     ps,
                     Arc::clone(&exec_clone.schema),
@@ -666,7 +667,7 @@ impl ScandalUnnestPartitionStream {
     fn sync_telemetry(&self) {
         if let Some(state) = self.ticket.run.init.get() {
             let scan = state.telemetry();
-            let pump = state.pump.metrics();
+            let pump = state.io.pump.metrics();
             self.counters.sync_from(&scan, &pump);
             *self.last_telemetry.lock() = Some(ScandalExecTelemetry { scan, pump });
         }

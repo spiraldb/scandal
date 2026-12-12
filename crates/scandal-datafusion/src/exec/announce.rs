@@ -51,36 +51,26 @@ pub(super) fn flatten_multi_file_morsels(
 pub(super) fn announce_generic_plan_reads(
     plan: &Arc<Plan>,
     cols: &ColMask,
-    scheduler: &IoScheduler,
-    session: &mut scandal::io::IoSession,
     scope: &IoScope,
-) -> VortexResult<usize> {
-    stage_generic_plan_reads(plan, cols, IoIntent::Announce, scheduler, session, scope)
-}
-
-pub(super) fn stage_generic_plan_reads(
-    plan: &Arc<Plan>,
-    cols: &ColMask,
-    intent: IoIntent,
-    scheduler: &IoScheduler,
-    session: &mut scandal::io::IoSession,
-    scope: &IoScope,
+    prefetch: bool,
 ) -> VortexResult<usize> {
     let mut reqs = Vec::new();
     collect_generic_plan_targets(plan, cols, &mut reqs)?;
     if reqs.is_empty() {
         return Ok(0);
     }
+    let mut session = scope.session();
     let mut seen = FxHashSet::default();
-    let mut staged = 0usize;
     for req in reqs {
-        if seen.insert(req.target) {
-            let _ = session.submit(req.target, intent);
-            staged += 1;
+        if seen.insert((req.target, req.placement())) {
+            let _ = session.submit_placed(req.target, IoIntent::Announce, req.placement());
+            if prefetch {
+                let _ = session.submit_placed(req.target, IoIntent::Prefetch, req.placement());
+            }
         }
     }
-    scheduler.flush(session, Some(scope));
-    Ok(staged)
+    scope.flush(&mut session);
+    Ok(seen.len())
 }
 
 pub(super) fn collect_generic_plan_targets(
@@ -278,8 +268,8 @@ pub(super) async fn reorder_plan_zones_for_topk(
     }
 
     let scope = scheduler.scope();
-    let mut sess = scheduler.session(&scope);
-    let mut io_cx = IoCx::new(scheduler, &mut sess, Some(&scope));
+    let mut sess = scope.session();
+    let mut io_cx = IoCx::new(&scope, &mut sess);
 
     let root_dtype = plan.dtype().clone();
     let bound_fn = if opts.descending {

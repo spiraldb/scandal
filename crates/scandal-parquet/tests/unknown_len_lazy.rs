@@ -75,8 +75,8 @@ fn expand_query(
     file: &Bytes,
 ) -> VortexResult<(Arc<Plan>, usize)> {
     let scope = scheduler.scope();
-    let mut session = scheduler.session(&scope);
-    let mut io = IoCx::new(scheduler, &mut session, Some(&scope));
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
     let request = ScanRequest::from_query(node.dtype(), query)?;
     let mut fut = node.expand(&request, &mut io);
     let mut cx = Context::from_waker(Waker::noop());

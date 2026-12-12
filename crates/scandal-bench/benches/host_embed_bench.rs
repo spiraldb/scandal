@@ -447,10 +447,10 @@ async fn bench_host_shape_nvme(
 
         let plan = if is_vortex {
             let scope = scheduler.scope();
-            let mut sess = scheduler.session(&scope);
+            let mut sess = scope.session();
             let format = VortexFormat::new(session.clone());
             let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
+                let mut io_cx = IoCx::new(&scope, &mut sess);
                 open_projected(
                     &format,
                     obj_id,
@@ -464,10 +464,10 @@ async fn bench_host_shape_nvme(
             drive_sync_driver_future(fut.as_mut(), &scheduler, driver.as_ref()).await?
         } else {
             let scope = scheduler.scope();
-            let mut sess = scheduler.session(&scope);
+            let mut sess = scope.session();
             let format = ParquetFormat::new(session.clone());
             let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
+                let mut io_cx = IoCx::new(&scope, &mut sess);
                 open_projected(
                     &format,
                     obj_id,
@@ -483,13 +483,13 @@ async fn bench_host_shape_nvme(
 
         // Stage NVMe `Prefetch` identically across all 3 shapes so I/O schedule is 100% identical!
         let stage_scope = scheduler.scope();
-        let mut stage_sess = scheduler.session(&stage_scope);
+        let mut stage_sess = stage_scope.session();
         let mut reqs = Vec::new();
         collect_leaf_requests(&plan, &proj_mask, &mut reqs)?;
         for r in reqs {
             let _ = stage_sess.submit(r.target, IoIntent::Prefetch);
         }
-        scheduler.flush(&mut stage_sess, Some(&stage_scope));
+        stage_scope.flush(&mut stage_sess);
 
         // Pre-warmed Tokio `spawn_blocking` pump (zero `pthread_create` inside `t0`).
         let stop_pump = Arc::new(AtomicBool::new(false));
@@ -1018,7 +1018,7 @@ async fn bench_dynamic_filter_case(
                 .await?
         } else {
             let scope = scheduler.scope();
-            let mut sess = scheduler.session(&scope);
+            let mut sess = scope.session();
             let format = ParquetFormat::new(session.clone());
             let needs = ScanNeeds {
                 dynamic_zone_cols: if publish_dynamic {
@@ -1029,7 +1029,7 @@ async fn bench_dynamic_filter_case(
                 ..ScanNeeds::default()
             };
             let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
+                let mut io_cx = IoCx::new(&scope, &mut sess);
                 open_projected(
                     &format,
                     obj_id,
@@ -1045,7 +1045,7 @@ async fn bench_dynamic_filter_case(
 
         // On unpruned S3 baseline, announce full plan reads so unpruned full scan gets optimal 1-wave S3 coalescing!
         let stage_scope = scheduler.scope();
-        let mut stage_sess = scheduler.session(&stage_scope);
+        let mut stage_sess = stage_scope.session();
         if is_cloud && !publish_dynamic {
             let mut reqs = Vec::new();
             collect_leaf_requests(&plan, &proj_mask, &mut reqs)?;
@@ -1054,7 +1054,7 @@ async fn bench_dynamic_filter_case(
                 b.add_announce(r.target);
             }
             let _ = stage_sess.submit_batch(b, Priority::Demand);
-            scheduler.flush(&mut stage_sess, Some(&stage_scope));
+            stage_scope.flush(&mut stage_sess);
         }
 
         #[derive(Debug)]
@@ -1209,12 +1209,12 @@ async fn open_vortex_zoned_plan_sans_io(
     is_cloud: bool,
 ) -> BenchResult<Arc<Plan>> {
     let scope = scheduler.scope();
-    let mut sess = scheduler.session(&scope);
+    let mut sess = scope.session();
     let spec = scheduler
         .object_spec(obj_id)
         .ok_or("vortex file is not registered")?;
     let mut open_fut = Box::pin(async {
-        let mut io_cx = IoCx::new(scheduler, &mut sess, Some(&scope));
+        let mut io_cx = IoCx::new(&scope, &mut sess);
         let node = VortexFileNode::open(&spec, session.clone(), &mut io_cx).await?;
         let request = ScanRequest::new(Arc::new(Blueprint::compile(
             node.dtype(),
@@ -1227,15 +1227,13 @@ async fn open_vortex_zoned_plan_sans_io(
     });
     let (footer, raw_plan) = drive_host_driver_future(open_fut.as_mut(), scheduler, driver).await?;
 
-    let mut z_sess = scheduler.session(&scope);
+    let mut z_sess = scope.session();
     let Some(meta_fetch) = VortexSemiJoinZones::start_load(
         &footer,
         FieldId(0),
         obj_id,
         session,
-        scheduler,
-        &mut z_sess,
-        &scope,
+        &mut IoCx::new(&scope, &mut z_sess),
     )?
     else {
         return Ok(raw_plan);
@@ -1437,10 +1435,10 @@ async fn bench_row_limit_case(
 
         let plan = if is_vortex {
             let scope = scheduler.scope();
-            let mut sess = scheduler.session(&scope);
+            let mut sess = scope.session();
             let format = VortexFormat::new(session.clone());
             let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
+                let mut io_cx = IoCx::new(&scope, &mut sess);
                 open_projected(
                     &format,
                     obj_id,
@@ -1454,10 +1452,10 @@ async fn bench_row_limit_case(
             drive_host_driver_future(fut.as_mut(), &scheduler, host_drv.as_ref()).await?
         } else {
             let scope = scheduler.scope();
-            let mut sess = scheduler.session(&scope);
+            let mut sess = scope.session();
             let format = ParquetFormat::new(session.clone());
             let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
+                let mut io_cx = IoCx::new(&scope, &mut sess);
                 open_projected(
                     &format,
                     obj_id,
@@ -1472,7 +1470,7 @@ async fn bench_row_limit_case(
         };
 
         let stage_scope = scheduler.scope();
-        let mut stage_sess = scheduler.session(&stage_scope);
+        let mut stage_sess = stage_scope.session();
         if is_cloud && row_limit.is_none() {
             let mut reqs = Vec::new();
             collect_leaf_requests(&plan, &proj_mask, &mut reqs)?;
@@ -1481,7 +1479,7 @@ async fn bench_row_limit_case(
                 b.add_announce(r.target);
             }
             let _ = stage_sess.submit_batch(b, Priority::Demand);
-            scheduler.flush(&mut stage_sess, Some(&stage_scope));
+            stage_scope.flush(&mut stage_sess);
         }
 
         let order_mode = if row_limit.is_some() {
@@ -1960,14 +1958,14 @@ async fn bench_orc_1rtt_vs_multi_rtt(
         };
 
         let scope = scheduler.scope();
-        let mut sess = scheduler.session(&scope);
+        let mut sess = scope.session();
 
         // 1. Read ORC FileFooter (`4 KiB` suffix).
         {
             let mut b = ReadBatchBuilder::with_capacity(1);
             b.add_fetch(ReadTarget::new(obj_id, ByteRead::Suffix { len: 4_096 }));
             let batch = sess.submit_batch(b, Priority::Pioneer);
-            scheduler.flush(&mut sess, Some(&scope));
+            scope.flush(&mut sess);
             wait_read_batch(&batch, &scheduler, host_drv.as_ref()).await?;
         }
 
@@ -1991,7 +1989,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
                 b.add_fetch(r.target);
             }
             let batch = sess.submit_batch(b, Priority::Pioneer);
-            scheduler.flush(&mut sess, Some(&scope));
+            scope.flush(&mut sess);
             wait_read_batch(&batch, &scheduler, host_drv.as_ref()).await?;
         } else {
             // Uncoalesced Step A: StripeFooter wave
@@ -2003,7 +2001,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
                 ));
             }
             let batch_f = sess.submit_batch(b_foot, Priority::Pioneer);
-            scheduler.flush(&mut sess, Some(&scope));
+            scope.flush(&mut sess);
             wait_read_batch(&batch_f, &scheduler, host_drv.as_ref()).await?;
 
             // Uncoalesced Step B: IndexStreams wave
@@ -2015,7 +2013,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
                 ));
             }
             let batch_i = sess.submit_batch(b_idx, Priority::Pioneer);
-            scheduler.flush(&mut sess, Some(&scope));
+            scope.flush(&mut sess);
             wait_read_batch(&batch_i, &scheduler, host_drv.as_ref()).await?;
         }
 
@@ -2213,10 +2211,10 @@ async fn bench_four_format_unified_stream(
         // Open Vortex + Parquet + Iceberg (+ Puffin DV) + ORC metadata concurrently!
         let (vx_plan, pq_plan, ice_raw, dv_rows) = {
             let scope = scheduler.scope();
-            let mut s1 = scheduler.session(&scope);
-            let mut s2 = scheduler.session(&scope);
-            let mut s3 = scheduler.session(&scope);
-            let mut s4 = scheduler.session(&scope);
+            let mut s1 = scope.session();
+            let mut s2 = scope.session();
+            let mut s3 = scope.session();
+            let mut s4 = scope.session();
 
             let mut dv_b = ReadBatchBuilder::with_capacity(1);
             dv_b.add_fetch(ReadTarget::new(
@@ -2224,14 +2222,14 @@ async fn bench_four_format_unified_stream(
                 ByteRead::range(0, u32::try_from(dv_len).unwrap_or(0)),
             ));
             let dv_batch = s4.submit_batch(dv_b, Priority::Pioneer);
-            scheduler.flush(&mut s4, Some(&scope));
+            scope.flush(&mut s4);
 
             let vx_format = VortexFormat::new(vx_session.clone());
             let pq_format = ParquetFormat::new(pq_session.clone());
             let all_cols = ColMask::all();
 
             let mut f_vx = Box::pin(async {
-                let mut cx = IoCx::new(&scheduler, &mut s1, Some(&scope));
+                let mut cx = IoCx::new(&scope, &mut s1);
                 open_projected(
                     &vx_format,
                     vx_id,
@@ -2243,7 +2241,7 @@ async fn bench_four_format_unified_stream(
                 .await
             });
             let mut f_pq = Box::pin(async {
-                let mut cx = IoCx::new(&scheduler, &mut s2, Some(&scope));
+                let mut cx = IoCx::new(&scope, &mut s2);
                 open_projected(
                     &pq_format,
                     pq_id,
@@ -2255,7 +2253,7 @@ async fn bench_four_format_unified_stream(
                 .await
             });
             let mut f_ice = Box::pin(async {
-                let mut cx = IoCx::new(&scheduler, &mut s3, Some(&scope));
+                let mut cx = IoCx::new(&scope, &mut s3);
                 open_projected(
                     &vx_format,
                     ice_id,
@@ -2338,7 +2336,7 @@ async fn bench_four_format_unified_stream(
         )?;
 
         let stage_scope = scheduler.scope();
-        let mut stage_sess = scheduler.session(&stage_scope);
+        let mut stage_sess = stage_scope.session();
         if is_cloud {
             let mut reqs = Vec::new();
             collect_leaf_requests(&unified_root, &ColMask::all(), &mut reqs)?;
@@ -2347,7 +2345,7 @@ async fn bench_four_format_unified_stream(
                 b.add_announce(r.target);
             }
             let _ = stage_sess.submit_batch(b, Priority::Demand);
-            scheduler.flush(&mut stage_sess, Some(&stage_scope));
+            stage_scope.flush(&mut stage_sess);
         }
 
         let scan = Arc::new(Scan::open_with_scheduler(

@@ -192,9 +192,9 @@ fn open_vortex_uncoalesced(
     let mut open_io = PumpStats::default();
     let (footer, plan) = futures::executor::block_on(async {
         let scope = scheduler.scope();
-        let mut io_sess = scheduler.session(&scope);
+        let mut io_sess = scope.session();
         let mut fut = Box::pin(async {
-            let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+            let mut io_cx = IoCx::new(&scope, &mut io_sess);
             builder.open_sans_io(Some(file_size), &mut io_cx).await
         });
         loop {
@@ -711,12 +711,12 @@ fn semi_join_key_ordered_overlapping_multi_file_runs() -> VortexResult<()> {
 
     let plan_a = futures::executor::block_on(async {
         let scope = scheduler.scope();
-        let mut sess = scheduler.session(&scope);
+        let mut sess = scope.session();
         let builder = VortexPlanBuilder::new(session.clone(), id_a)
             .with_target_morsel_rows(Some(ZONE_ROWS as u64))
             .with_initial_read_size(512);
         let mut fut = Box::pin(async {
-            let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
+            let mut io_cx = IoCx::new(&scope, &mut sess);
             builder
                 .open_sans_io(Some(bytes_a.len() as u64), &mut io_cx)
                 .await
@@ -736,12 +736,12 @@ fn semi_join_key_ordered_overlapping_multi_file_runs() -> VortexResult<()> {
 
     let plan_b = futures::executor::block_on(async {
         let scope = scheduler.scope();
-        let mut sess = scheduler.session(&scope);
+        let mut sess = scope.session();
         let builder = VortexPlanBuilder::new(session.clone(), id_b)
             .with_target_morsel_rows(Some(ZONE_ROWS as u64))
             .with_initial_read_size(512);
         let mut fut = Box::pin(async {
-            let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
+            let mut io_cx = IoCx::new(&scope, &mut sess);
             builder
                 .open_sans_io(Some(bytes_b.len() as u64), &mut io_cx)
                 .await

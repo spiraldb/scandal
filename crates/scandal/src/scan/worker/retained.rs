@@ -43,7 +43,7 @@ impl Worker {
             else {
                 continue;
             };
-            let mut io_cx = IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+            let mut io_cx = IoCx::new(&self.io_scope, &mut self.io_session);
             match EvidenceEvaluator::eval_compiled_proof_now(
                 &proof,
                 source.as_ref(),

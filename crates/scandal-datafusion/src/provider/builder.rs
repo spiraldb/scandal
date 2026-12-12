@@ -12,149 +12,45 @@ use datafusion::common::{
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use rustc_hash::FxHashMap;
-use scandal::host::{HostIoDriver, LocalFileDriver};
-use scandal::io::{CoalesceConfig, IoScheduler, ObjectId, ObjectSpec};
-use scandal::kernel::ObjectLatencyProfile;
+
+use scandal::io::{IoScheduler, ObjectId, ObjectSpec};
+
 use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId,
     NumericalAggregateOpts,
 };
-use scandal_tokio::ScanRuntime;
-use scandal_tokio::{ObjectStoreDriver, SharedIoPump};
+
+use scandal_tokio::SharedIoPump;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::scalar::{PValue, Scalar};
-use vortex_error::{VortexError, VortexResult};
+use vortex_error::VortexError;
 
 use super::*;
-
-pub(crate) fn register_storage_objects(
-    storage: &ScandalStorage,
-    scheduler: &IoScheduler,
-    coalesce: Option<CoalesceConfig>,
-) -> VortexResult<(Arc<dyn HostIoDriver>, Vec<RegisteredObjectSpec>)> {
-    match storage {
-        ScandalStorage::LocalFiles { files } => {
-            let driver = LocalFileDriver::new();
-            let mut specs = Vec::with_capacity(files.len());
-            for entry in files.iter() {
-                let identity = local_file_object_identity(&entry.path);
-                let obj_id = scheduler.register_with_default_latency(
-                    ObjectSpec::new(identity.clone(), 128, coalesce, Some(entry.len)),
-                    ObjectLatencyProfile::nvme(),
-                );
-                driver.insert(obj_id, Arc::clone(&entry.file), entry.len);
-                specs.push((obj_id, Some(entry.len), identity));
-            }
-            let io_driver: Arc<dyn HostIoDriver> = Arc::new(driver);
-            Ok((io_driver, specs))
-        }
-        ScandalStorage::ObjectStore {
-            store,
-            objects,
-            sidecars,
-        } => {
-            let rt_handle = tokio::runtime::Handle::try_current().ok();
-            let driver = ObjectStoreDriver::new(Arc::clone(store), rt_handle);
-            let mut register = |entry: &ScandalObjectEntry| {
-                let identity = entry.object_identity();
-                let obj_id = scheduler.register_with_default_latency(
-                    ObjectSpec::new(identity.clone(), 128, coalesce, entry.size),
-                    ObjectLatencyProfile::object_store(),
-                );
-                driver.register_path(obj_id, entry.path.clone());
-                (obj_id, entry.size, identity)
-            };
-            let specs = objects.iter().map(&mut register).collect();
-            sidecars.iter().for_each(|entry| {
-                register(entry);
-            });
-            let io_driver: Arc<dyn HostIoDriver> = Arc::new(driver);
-            Ok((io_driver, specs))
-        }
-    }
-}
-
-pub(crate) fn register_storage_objects_with_runtime(
-    storage: &ScandalStorage,
-    runtime: &Arc<ScanRuntime>,
-    coalesce: Option<CoalesceConfig>,
-) -> VortexResult<Vec<RegisteredObjectSpec>> {
-    match storage {
-        ScandalStorage::LocalFiles { files } => {
-            let mut specs = Vec::with_capacity(files.len());
-            for entry in files.iter() {
-                let identity = local_file_object_identity(&entry.path);
-                let (obj_id, _) = runtime
-                    .register_local_file(&entry.path, 128, coalesce)
-                    .map_err(VortexError::from)?;
-                specs.push((obj_id, Some(entry.len), identity));
-            }
-            Ok(specs)
-        }
-        ScandalStorage::ObjectStore {
-            store,
-            objects,
-            sidecars,
-        } => {
-            let specs = objects
-                .iter()
-                .map(|entry| {
-                    let identity = entry.object_identity();
-                    let obj_id = if identity.version.is_some() {
-                        runtime.register_object_store_with_spec(
-                            ObjectSpec::new(identity.clone(), 128, coalesce, entry.size),
-                            Arc::clone(store),
-                            entry.path.clone(),
-                        )
-                    } else {
-                        runtime.register_object_store_path(
-                            Arc::clone(store),
-                            entry.path.clone(),
-                            entry.size,
-                            128,
-                            coalesce,
-                        )
-                    };
-                    (obj_id, entry.size, identity)
-                })
-                .collect();
-            // A sidecar keeps the identity its file's plans register it under, so both resolve
-            // to one object.
-            for entry in sidecars.iter() {
-                runtime.register_object_store_with_spec(
-                    ObjectSpec::new(entry.object_identity(), 128, coalesce, entry.size),
-                    Arc::clone(store),
-                    entry.path.clone(),
-                );
-            }
-            Ok(specs)
-        }
-    }
-}
 
 pub(super) async fn resolve_entry_size(
     store: &Arc<dyn ObjectStore>,
     entry: ScandalObjectEntry,
 ) -> DFResult<ScandalObjectEntry> {
-    if entry.size.is_some() && entry.version.is_some() {
+    if entry.size().is_some() && entry.is_versioned() {
         return Ok(entry);
     }
     let meta = store
-        .head(&entry.path)
+        .head(entry.path())
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let mut resolved = ScandalObjectEntry::from_object_meta(&meta);
-    resolved.path = entry.path;
-    if let Some(sz) = entry.size {
-        resolved.size = Some(sz);
+    if let Some(expected) = entry.size()
+        && expected != meta.size
+    {
+        return Err(DataFusionError::Plan(format!(
+            "object size changed for {} (expected {expected}, found {})",
+            entry.path(),
+            meta.size
+        )));
     }
-    if let Some(ver) = entry.version {
-        resolved.version = Some(ver);
-    }
-    Ok(resolved)
+    Ok(entry.with_metadata(&meta))
 }
 
 /// Drives a sans-IO `IoCx` open future via `pump`, running `pread` inline with zero async yield

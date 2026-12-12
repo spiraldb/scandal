@@ -47,7 +47,7 @@ mod tests {
             None,
         ));
         let scope = sched.scope();
-        let mut session = sched.session(&scope);
+        let mut session = scope.session();
 
         let stripe = OrcStripeLayout {
             object: obj,
@@ -63,7 +63,7 @@ mod tests {
             builder.add_fetch(r.target);
         }
         let _batch = session.submit_batch(builder, Priority::Pioneer);
-        sched.flush(&mut session, Some(&scope));
+        scope.flush(&mut session);
 
         let mut phys = Vec::new();
         sched.take_reads(16, &mut phys);
@@ -152,8 +152,8 @@ mod tests {
             .ok_or_else(|| vortex_err!("missing falsify proof"))?;
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
-        let mut io_sess = sched.session(&scope);
-        let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
+        let mut io_sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut io_sess);
         let mut exec_ctx = EvidenceEvaluator::pruning_execution_ctx();
         let mask = EvidenceEvaluator::eval_proof_now(
             &falsify,
@@ -229,8 +229,8 @@ mod tests {
             .ok_or_else(|| vortex_err!("missing falsify proof"))?;
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
-        let mut io_sess = sched.session(&scope);
-        let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
+        let mut io_sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut io_sess);
         let mut exec_ctx = EvidenceEvaluator::pruning_execution_ctx();
         let mask = EvidenceEvaluator::eval_proof_now(
             &falsify,

@@ -956,12 +956,12 @@ async fn run_direct_segment_budget_suite(
                 for fpath in files {
                     let abs = std::fs::canonicalize(fpath)?;
                     let flen = std::fs::metadata(&abs)?.len();
-                    let oid = scheduler.register(ObjectSpec {
-                        identity: ObjectIdentity::named(abs.to_string_lossy().into_owned()),
-                        len: Some(flen),
-                        concurrency: 16,
-                        coalesce: Some(CoalesceConfig::nvme()),
-                    });
+                    let oid = scheduler.register(ObjectSpec::new(
+                        ObjectIdentity::named(abs.to_string_lossy().into_owned()),
+                        16,
+                        Some(CoalesceConfig::nvme()),
+                        Some(flen),
+                    ));
                     driver.register_file(oid, abs)?;
                     obj_ids.push(oid);
                 }
@@ -1016,8 +1016,8 @@ async fn run_direct_segment_budget_suite(
                         .object_spec(oid)
                         .ok_or("lineitem file is not registered")?;
                     let scope = scheduler.scope();
-                    let mut sess_io = scheduler.session(&scope);
-                    let mut io_cx = IoCx::new(&scheduler, &mut sess_io, Some(&scope));
+                    let mut sess_io = scope.session();
+                    let mut io_cx = IoCx::new(&scope, &mut sess_io);
                     let (_node, p) = drive_with_io_pump(
                         open_planned(format.as_ref(), &spec, |_| Ok(request.clone()), &mut io_cx),
                         &pump,

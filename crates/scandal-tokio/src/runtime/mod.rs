@@ -3,12 +3,13 @@
 
 mod block_cache;
 mod builder;
+mod local;
+mod namespace;
 mod router;
 #[cfg(test)]
 mod tests;
 
 use std::fmt;
-use std::fs;
 use std::io;
 use std::ops::Deref;
 use std::path::Path;
@@ -21,6 +22,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
 use crate::SharedIoPump;
+use crate::object_store_driver::ObjectRevision;
 use crate::shared_pump::PartitionLease;
 use scandal::budget::{S3FifoStats, SegmentBudget};
 use scandal::cache::{CacheWriterGuard, ScanKvCache};
@@ -33,7 +35,9 @@ use scandal::plan::Plan;
 use scandal::scan::{OrderMode, Scan, ScanBuilder};
 
 pub use self::builder::ScanRuntimeBuilder;
-pub use self::router::{RuntimeBlockCache, RuntimeIoRouter};
+pub use self::local::LocalFileSnapshot;
+pub use self::namespace::StoreNamespace;
+pub use self::router::{RuntimeBlockCache, RuntimeBlockKey, RuntimeIoRouter};
 
 /// Default process-wide `SegmentBudget` capacity when none is specified (`256 MiB`).
 pub const DEFAULT_RUNTIME_BUDGET_BYTES: usize = 256 * 1024 * 1024;
@@ -179,7 +183,7 @@ pub struct ScanRuntime {
     block_cache: Option<Arc<RuntimeBlockCache>>,
     block_size_bytes: Option<usize>,
     kv_cache: Option<Arc<ScanKvCache>>,
-    kv_writer_guard: Arc<Mutex<Option<CacheWriterGuard>>>,
+    kv_writer_guard: Option<CacheWriterGuard>,
     io_router: Arc<RuntimeIoRouter>,
     pump: Arc<SharedIoPump>,
     sentinel_scan: Arc<Scan>,
@@ -189,7 +193,7 @@ pub struct ScanRuntime {
 
 impl Drop for ScanRuntime {
     fn drop(&mut self) {
-        let _ = self.kv_writer_guard.lock().take();
+        let _ = self.kv_writer_guard.take();
         let _ = self.clear_caches();
     }
 }
@@ -303,7 +307,6 @@ impl ScanRuntime {
     /// metadata/footer discovery even when sibling scan streams finish concurrently.
     #[must_use]
     pub fn acquire_io_guard(&self) -> RuntimeIoGuard {
-        self.io_router.ensure_kv_writer_started();
         let mut lease = self.pump.acquire_lease(Arc::clone(&self.sentinel_scan));
         lease.mark_completed_cleanly();
         RuntimeIoGuard { _lease: lease }
@@ -328,7 +331,6 @@ impl ScanRuntime {
         blueprint: Arc<Blueprint>,
         order_mode: OrderMode,
     ) -> ScanBuilder {
-        self.io_router.ensure_kv_writer_started();
         let mut builder = Scan::builder_with_scheduler(
             plan,
             ScanRequest::new(blueprint),
@@ -353,29 +355,10 @@ impl ScanRuntime {
         Ok((lease.into_raw(), len))
     }
 
-    fn local_file_identity(path_ref: &Path) -> io::Result<(ObjectIdentity, u64)> {
-        let meta = fs::metadata(path_ref)?;
-        let len = meta.len();
-        let loc = format!("file://{}", path_ref.to_string_lossy());
-        let identity = match meta.modified() {
-            Ok(mtime) => {
-                let token = match mtime.duration_since(std::time::UNIX_EPOCH) {
-                    Ok(d) => format!("mtime:{}:{}:len:{len}", d.as_secs(), d.subsec_nanos()),
-                    Err(pre) => {
-                        let d = pre.duration();
-                        format!("mtime:-{}:{}:len:{len}", d.as_secs(), d.subsec_nanos())
-                    }
-                };
-                ObjectIdentity::versioned(loc, token)
-            }
-            Err(_) => ObjectIdentity::named(loc),
-        };
-        Ok((identity, len))
-    }
-
     /// Registers an `ObjectStore` path onto the shared [`IoScheduler`] and [`RuntimeIoRouter`],
     /// scoping `ObjectIdentity` to the `ObjectStore` instance so distinct stores never collide
     /// while repeated registrations on the same store deduplicate cleanly.
+    /// Keep the object immutable for the lifetime of all such registrations.
     pub fn register_object_store_path(
         &self,
         store: Arc<dyn ObjectStore>,
@@ -395,16 +378,14 @@ impl ScanRuntime {
         store: &Arc<dyn ObjectStore>,
         path: &ObjectPath,
     ) -> ObjectIdentity {
-        ObjectIdentity::named(format!(
-            "objstore@{:x}://{}",
-            Arc::as_ptr(store).addr(),
-            path.as_ref()
-        ))
+        StoreNamespace::for_store(store).scope(ObjectIdentity::named(path.as_ref()))
     }
 
-    /// Registers an `ObjectStore` path with an explicit caller-supplied [`ObjectSpec`] (e.g.
-    /// carrying a versioned `ObjectIdentity` ETag / generation token for cross-runtime Tier-0
-    /// [`ScanKvCache`] block reuse!).
+    /// Registers a caller-supplied identity. Equal identities must refer to the
+    /// same immutable bytes across every runtime using the cache. Apply
+    /// [`StoreNamespace::scope`] to separate stores with overlapping paths.
+    /// The version is a cache token. Use [`Self::register_object_store_revision_leased`]
+    /// to enforce a backend precondition on reads.
     pub fn register_object_store_with_spec(
         &self,
         spec: ObjectSpec,
@@ -498,11 +479,9 @@ impl ScanRuntime {
         concurrency: usize,
         coalesce: Option<CoalesceConfig>,
     ) -> io::Result<(ObjectLease, u64)> {
-        let (identity, len) = Self::local_file_identity(path)?;
-        let spec = ObjectSpec::new(identity, concurrency, coalesce, Some(len));
-        let lease = self.register_leased(spec, Some(len), ObjectLatencyProfile::nvme());
-        self.io_router.register_local_file(lease.id, path)?;
-        Ok((lease, len))
+        let file = LocalFileSnapshot::open(path)?;
+        let lease = self.register_open_file_leased(&file, concurrency, coalesce);
+        Ok((lease, file.byte_len()))
     }
 
     /// Registers a store path for the lifetime of its [`ObjectLease`] and any other owners.
@@ -519,17 +498,30 @@ impl ScanRuntime {
         self.register_object_store_with_spec_leased(spec, store, path)
     }
 
-    /// Registers an `ObjectStore` path with an explicit [`ObjectSpec`] and returns an RAII [`ObjectLease`].
+    /// Leased form of [`Self::register_object_store_with_spec`] with the same identity contract.
     pub fn register_object_store_with_spec_leased(
         &self,
         spec: ObjectSpec,
         store: Arc<dyn ObjectStore>,
         path: ObjectPath,
     ) -> ObjectLease {
+        self.register_object_store_revision_leased(spec, store, path, None)
+    }
+
+    /// Bind a store route to the backend revision represented by the spec's identity.
+    /// As with [`Self::register_object_store_with_spec`], the caller supplies the
+    /// complete identity and must distinguish revisions even on cache hits.
+    pub fn register_object_store_revision_leased(
+        &self,
+        spec: ObjectSpec,
+        store: Arc<dyn ObjectStore>,
+        path: ObjectPath,
+        revision: Option<Arc<ObjectRevision>>,
+    ) -> ObjectLease {
         let size = spec.len;
         let lease = self.register_leased(spec, size, ObjectLatencyProfile::object_store());
         self.io_router
-            .register_object_store_path_with_size(lease.id, store, path, size);
+            .register_store_revision(lease.id, store, path, size, revision);
         lease
     }
 

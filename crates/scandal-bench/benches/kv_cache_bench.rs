@@ -207,8 +207,8 @@ fn open_file_plan(
     let obj_id = sched.register(spec.clone());
     driver.register_file(obj_id, path)?;
     let scope = sched.scope();
-    let mut io_session = sched.session(&scope);
-    let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&scope));
+    let mut io_session = scope.session();
+    let mut io_cx = IoCx::new(&scope, &mut io_session);
     let mut fut = format.open(&spec, &mut io_cx);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     let node = loop {

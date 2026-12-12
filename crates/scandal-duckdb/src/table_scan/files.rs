@@ -62,8 +62,8 @@ impl TableFiles {
                 let _object = io.register_object(file_spec(&first_path));
                 let scheduler = Arc::clone(io.scheduler());
                 let scope = scheduler.scope();
-                let mut session = scheduler.session(&scope);
-                let mut cx = IoCx::new(&scheduler, &mut session, Some(&scope));
+                let mut session = scope.session();
+                let mut cx = IoCx::new(&scope, &mut session);
                 let metadata = io.block_on(format.open(&file_spec(&first_path), &mut cx))?;
                 opened.insert(&first_path, version, &metadata);
                 metadata

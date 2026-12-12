@@ -46,8 +46,8 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
     );
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
-    let mut session = scheduler.session(&scope);
-    let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
     let (file, _, _) = run_sans_io(
         &scheduler,
         &bytes,

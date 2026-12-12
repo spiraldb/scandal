@@ -473,7 +473,7 @@ async fn fetch_targets(
         builder.add_fetch(t);
     }
     let batch = session.submit_batch(builder, Priority::Demand);
-    scheduler.flush(session, Some(scope));
+    scope.flush(session);
 
     if driver.is_synchronous() {
         loop {
@@ -675,7 +675,7 @@ async fn run_single_iteration(
 
         futs.push(tokio::spawn(async move {
             let scope = sched.scope();
-            let mut session = sched.session(&scope);
+            let mut session = scope.session();
             let mut worker_digest = OutputDigest::default();
             let mut local_cpu_ns = 0_u64;
             let finder = memmem::Finder::new(COMMENT_NEEDLE);

@@ -340,8 +340,8 @@ fn run_direct_scandal_vs_duckdb(
     let open_drv = LocalFileDriver::new();
     open_drv.insert(obj_id, Arc::clone(&file), file_len);
     let scope = open_sched.scope();
-    let mut io_sess = open_sched.session(&scope);
-    let mut io_cx = IoCx::new(&open_sched, &mut io_sess, Some(&scope));
+    let mut io_sess = scope.session();
+    let mut io_cx = IoCx::new(&scope, &mut io_sess);
 
     let db = {
         let mut pinned = Box::pin(DuckDbDatabase::open(obj_id, &mut io_cx));

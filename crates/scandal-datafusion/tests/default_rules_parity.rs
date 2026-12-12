@@ -979,9 +979,7 @@ async fn default_rules_empty_tables_and_all_null_columns_parity_vortex_parquet()
                     .from_arrow_schema(&schema)
                     .map_err(|e| datafusion::error::DataFusionError::External(e.into()))?,
             })),
-            ScandalStorage::LocalFiles {
-                files: Arc::from([]),
-            },
+            ScandalStorage::local_files(Vec::new()),
             Arc::clone(&schema),
             0,
             0,

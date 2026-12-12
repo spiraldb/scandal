@@ -35,8 +35,8 @@ pub(super) type Row = [Option<i64>; 3];
 macro_rules! with_io {
     ($fixture:expr, $io:ident, $body:expr) => {{
         let scope = $fixture.scheduler.scope();
-        let mut session = $fixture.scheduler.session(&scope);
-        let mut $io = IoCx::new(&$fixture.scheduler, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut $io = IoCx::new(&scope, &mut session);
         $body
     }};
 }

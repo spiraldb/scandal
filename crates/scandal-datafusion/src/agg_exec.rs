@@ -8,6 +8,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use crate::provider::TableIo;
 use arrow_array::{ArrayRef as ArrowArrayRef, Int64Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use datafusion::common::stats::Precision;
@@ -32,7 +33,6 @@ use scandal::plan::{
     TotalOrderFloatExtremum, TotalOrderFloatOpts,
 };
 use scandal::scan::Scan;
-use scandal_tokio::SharedIoPump;
 use tokio::sync::OnceCell;
 use vortex_array::aggregate_fn::fns::{count::Count as VxCount, max::Max, min::Min, sum_v2::SumV2};
 use vortex_array::dtype::DType;
@@ -415,7 +415,7 @@ impl SharedAggCounters {
 }
 
 struct SharedAggScanState {
-    pump: Arc<SharedIoPump>,
+    io: TableIo,
     scans: Vec<Arc<Scan>>,
     remaining_partitions: AtomicUsize,
 }
@@ -626,7 +626,7 @@ impl ScandalAggExec {
             )
             .await?;
 
-        let pump = Arc::clone(&opened.pump);
+        let io = opened.io.clone();
         let scans = opened
             .aggregate_builders(&self.source, |dtype, preds| {
                 self.compile_blueprint_for_dtype(dtype, preds)
@@ -635,7 +635,7 @@ impl ScandalAggExec {
             .map(|builder| Arc::new(builder.start()))
             .collect();
         Ok(SharedAggScanState {
-            pump,
+            io,
             scans,
             remaining_partitions: AtomicUsize::new(self.output_partitions),
         })
@@ -657,6 +657,7 @@ impl ScandalAggExec {
         let mut group_outputs = Vec::with_capacity(shared.scans.len());
         for scan in &shared.scans {
             let mut state = shared
+                .io
                 .pump
                 .drive_aggregate(Arc::clone(scan))
                 .await
@@ -665,7 +666,7 @@ impl ScandalAggExec {
         }
 
         if shared.remaining_partitions.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let pm = shared.pump.metrics();
+            let pm = shared.io.pump.metrics();
             let mut folded_zones = 0_u64;
             let mut fallback_zones = 0_u64;
             for scan in &shared.scans {

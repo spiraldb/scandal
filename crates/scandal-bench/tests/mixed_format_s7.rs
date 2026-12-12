@@ -136,39 +136,39 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
 
     // 1. Real Vortex file: [10, 20, 30]
     let vx_bytes = make_vortex_bytes(&[10, 20, 30]);
-    let vx_id = scheduler.register(ObjectSpec {
-        len: Some(u64::try_from(vx_bytes.len()).unwrap_or(0)),
-        concurrency: 4,
-        coalesce: Some(CoalesceConfig::in_memory()),
-        identity: ObjectIdentity::named("s7-vortex"),
-    });
+    let vx_id = scheduler.register(ObjectSpec::new(
+        ObjectIdentity::named("s7-vortex"),
+        4,
+        Some(CoalesceConfig::in_memory()),
+        Some(u64::try_from(vx_bytes.len()).unwrap_or(0)),
+    ));
 
     // 2. Real Parquet file: [40, 50, 60]
     let pq_bytes = make_parquet_bytes(&[40, 50, 60]);
-    let pq_id = scheduler.register(ObjectSpec {
-        len: Some(u64::try_from(pq_bytes.len()).unwrap_or(0)),
-        concurrency: 4,
-        coalesce: Some(CoalesceConfig::in_memory()),
-        identity: ObjectIdentity::named("s7-parquet"),
-    });
+    let pq_id = scheduler.register(ObjectSpec::new(
+        ObjectIdentity::named("s7-parquet"),
+        4,
+        Some(CoalesceConfig::in_memory()),
+        Some(u64::try_from(pq_bytes.len()).unwrap_or(0)),
+    ));
 
     // 3. Iceberg Plan::Deleted child over Vortex [70, 80, 90] deleting row 1 (80) -> [70, 90]
     let ice_bytes = make_vortex_bytes(&[70, 80, 90]);
-    let ice_id = scheduler.register(ObjectSpec {
-        len: Some(u64::try_from(ice_bytes.len()).unwrap_or(0)),
-        concurrency: 4,
-        coalesce: Some(CoalesceConfig::in_memory()),
-        identity: ObjectIdentity::named("s7-iceberg"),
-    });
+    let ice_id = scheduler.register(ObjectSpec::new(
+        ObjectIdentity::named("s7-iceberg"),
+        4,
+        Some(CoalesceConfig::in_memory()),
+        Some(u64::try_from(ice_bytes.len()).unwrap_or(0)),
+    ));
 
     // 4. ORC OrcGroup child: [100, 110]
     let orc_bytes = make_orc_stripe_bytes(&[100, 110]);
-    let orc_id = scheduler.register(ObjectSpec {
-        len: Some(u64::try_from(orc_bytes.len()).unwrap_or(0)),
-        concurrency: 4,
-        coalesce: Some(CoalesceConfig::in_memory()),
-        identity: ObjectIdentity::named("s7-orc"),
-    });
+    let orc_id = scheduler.register(ObjectSpec::new(
+        ObjectIdentity::named("s7-orc"),
+        4,
+        Some(CoalesceConfig::in_memory()),
+        Some(u64::try_from(orc_bytes.len()).unwrap_or(0)),
+    ));
 
     let objects = vec![
         (vx_id, vx_bytes.clone()),
@@ -178,11 +178,11 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
     ];
 
     let io_scope = scheduler.scope();
-    let mut io_session = scheduler.session(&io_scope);
+    let mut io_session = io_scope.session();
 
     // Lower Vortex child through VortexFormat
     let (_, vx_plan) = {
-        let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_session, Some(&io_scope));
+        let mut io_cx = scandal::plan::IoCx::new(&io_scope, &mut io_session);
         let format = VortexFormat::new(session.clone());
         let spec = scheduler.object_spec(vx_id).expect("registered");
         let mut fut = Box::pin(open_full(&format, &spec, ScanTuning::default(), &mut io_cx));
@@ -198,7 +198,7 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
 
     // Lower Parquet child
     let pq_plan = {
-        let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_session, Some(&io_scope));
+        let mut io_cx = scandal::plan::IoCx::new(&io_scope, &mut io_session);
         let format = ParquetFormat::new(session.clone());
         let spec = scheduler.object_spec(pq_id).expect("registered");
         let mut fut = Box::pin(open_full(&format, &spec, ScanTuning::default(), &mut io_cx));
@@ -214,7 +214,7 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
 
     // Lower Iceberg Plan::Deleted child
     let (_, ice_inner) = {
-        let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_session, Some(&io_scope));
+        let mut io_cx = scandal::plan::IoCx::new(&io_scope, &mut io_session);
         let format = VortexFormat::new(session.clone());
         let spec = scheduler.object_spec(ice_id).expect("registered");
         let mut fut = Box::pin(open_full(&format, &spec, ScanTuning::default(), &mut io_cx));
@@ -385,18 +385,18 @@ fn s3_nullable_vortex_struct_validity_propagation() {
     let vx_bytes = Bytes::from(out);
 
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    let vx_id = scheduler.register(ObjectSpec {
-        len: Some(u64::try_from(vx_bytes.len()).unwrap_or(0)),
-        concurrency: 4,
-        coalesce: Some(CoalesceConfig::in_memory()),
-        identity: ObjectIdentity::named("s3-nullable-struct"),
-    });
+    let vx_id = scheduler.register(ObjectSpec::new(
+        ObjectIdentity::named("s3-nullable-struct"),
+        4,
+        Some(CoalesceConfig::in_memory()),
+        Some(u64::try_from(vx_bytes.len()).unwrap_or(0)),
+    ));
     let objects = vec![(vx_id, vx_bytes.clone())];
     let io_scope = scheduler.scope();
-    let mut io_session = scheduler.session(&io_scope);
+    let mut io_session = io_scope.session();
 
     let (_, vx_plan) = {
-        let mut io_cx = scandal::plan::IoCx::new(&scheduler, &mut io_session, Some(&io_scope));
+        let mut io_cx = scandal::plan::IoCx::new(&io_scope, &mut io_session);
         let format = VortexFormat::new(session.clone());
         let spec = scheduler.object_spec(vx_id).expect("registered");
         let mut fut = Box::pin(open_full(&format, &spec, ScanTuning::default(), &mut io_cx));

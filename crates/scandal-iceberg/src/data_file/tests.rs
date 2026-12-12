@@ -1,6 +1,6 @@
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 
 use arrow_array::{Int64Array, RecordBatch};
@@ -79,8 +79,8 @@ impl Store {
     ) -> VortexResult<Arc<dyn LazyNode>> {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
-        let mut session = scheduler.session(&scope);
-        let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
         drive(&scheduler, &mut self.objects, format.open(object, &mut io))?
     }
 
@@ -88,8 +88,8 @@ impl Store {
     fn plan(&mut self, file: &dyn LazyNode, request: &ScanRequest) -> VortexResult<FilePlan> {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
-        let mut session = scheduler.session(&scope);
-        let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
         drive(
             &scheduler,
             &mut self.objects,
@@ -105,8 +105,8 @@ impl Store {
     ) -> VortexResult<Vec<(Range<u64>, u64)>> {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
-        let mut session = scheduler.session(&scope);
-        let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
         let parts = drive(
             &scheduler,
             &mut self.objects,
@@ -570,8 +570,8 @@ fn table_expands_only_addressed_files() -> VortexResult<()> {
         });
     let scheduler = Arc::clone(&store.scheduler);
     let scope = scheduler.scope();
-    let mut session = scheduler.session(&scope);
-    let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
     let last = 9995 * n;
     let winners = [
         last,
@@ -742,4 +742,37 @@ fn streaming_table_limit_opens_only_the_admitted_file() -> VortexResult<()> {
     assert!(store.gets(first) > 0);
     assert_eq!(scan.admission().peak_file_count, 1);
     Ok(())
+}
+
+#[test]
+fn cancelling_a_puffin_read_releases_its_only_slot_on_acknowledgement() {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::new(64, 1), None));
+    let source = IcebergDeletes::PuffinDv(PuffinDvLocation {
+        object: ObjectSpec::nvme("deletes.puffin", Some(64)),
+        offset: 0,
+        length: 64,
+    })
+    .source(&Arc::new(OnceLock::new()));
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut reads = Vec::new();
+    {
+        let mut io = IoCx::new(&scope, &mut session);
+        let rows = scandal::plan::RowSet::Range(0..100);
+        let mut future = source.fetch_deleted(&rows, &mut io);
+        assert!(
+            future
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+        assert!(!scheduler.retire_if_unused(reads[0].id));
+    }
+    drop(scope);
+    let id = reads[0].id;
+    assert!(scheduler.retire_if_unused(id));
+    assert_eq!(scheduler.in_flight_reads(), 1);
+    scheduler.complete(id, Err(Arc::new(vortex_err!("cancelled"))));
+    assert_eq!(scheduler.in_flight_reads(), 0);
 }

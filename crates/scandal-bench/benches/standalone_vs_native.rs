@@ -687,9 +687,9 @@ async fn measure_scandal_vortex_median(
 
         let (dtype, plan) = {
             let scope = scheduler.scope();
-            let mut io_sess = scheduler.session(&scope);
+            let mut io_sess = scope.session();
             let mut open_fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+                let mut io_cx = IoCx::new(&scope, &mut io_sess);
                 open_full(&format, &spec, tuning, &mut io_cx).await
             });
             let (node, plan) = loop {
@@ -1631,9 +1631,9 @@ async fn bench_scandal_vortex_filtered_or_agg(
 
         let (dtype, plan) = {
             let scope = scheduler.scope();
-            let mut io_sess = scheduler.session(&scope);
+            let mut io_sess = scope.session();
             let mut open_fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+                let mut io_cx = IoCx::new(&scope, &mut io_sess);
                 open_planned(
                     &format,
                     &spec,

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use vortex_array::buffer::BufferHandle;
-use vortex_error::{SharedVortexResult, VortexError};
+use vortex_error::{SharedVortexResult, VortexError, VortexResult, vortex_err};
 
 use crate::sync::{WaitQueue, Waiter};
 
@@ -306,6 +306,17 @@ impl ReadBatch {
                     *self.inner.first_error.lock() = Some(err);
                     let _ = self.inner.queue.notify_all();
                 }
+            }
+        }
+    }
+
+    /// Await all fetches in slot order. The waiter returned by poll observes
+    /// completions racing the transition to sleep.
+    pub async fn wait(self) -> VortexResult<Vec<BufferHandle>> {
+        loop {
+            match self.poll() {
+                ReadBatchStep::Ready(result) => return result.map_err(|e| vortex_err!("{e}")),
+                ReadBatchStep::Blocked(waiter) => waiter.wait().await,
             }
         }
     }

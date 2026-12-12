@@ -531,7 +531,7 @@ impl Worker {
         let session = work.session.clone();
         let worker_idx = work.active_workers.fetch_add(1, Ordering::AcqRel);
         let deque = work.steal_pool.register();
-        let io_session = work.scheduler.session(work.io_scope.as_ref());
+        let io_session = work.io_scope.session();
         let wake_queue = WaitQueue::new();
         let wake_bridge = Arc::new(WorkerWakeBridge {
             queue: wake_queue.clone(),
@@ -760,8 +760,7 @@ impl Worker {
     fn flush_io_if_dirty(&mut self) -> bool {
         if self.io_dirty {
             self.io_dirty = false;
-            self.scheduler
-                .flush(&mut self.io_session, Some(self.io_scope.as_ref()));
+            self.io_scope.flush(&mut self.io_session);
             true
         } else {
             false
@@ -2826,7 +2825,6 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.active_workers.fetch_sub(1, Ordering::AcqRel);
         self.flush_telemetry();
         let preserve_work = !self.cancelled.load(Ordering::Acquire) && !self.output.is_done();
         // An ordered span is committed before chunking. LIMIT may already
@@ -2879,5 +2877,13 @@ impl Drop for Worker {
         }
         self.release_all_slots();
         self.steal_pool.unregister(&self.deque);
+        // A surviving Scan handle can outlive every worker. Release its
+        // announcements only after staging and handoff are complete and no
+        // replacement worker can still need those in-flight reads.
+        if self.active_workers.fetch_sub(1, Ordering::AcqRel) == 1
+            && self.frontier.is_drained(&self.active_workers)
+        {
+            self.io_scope.clear();
+        }
     }
 }

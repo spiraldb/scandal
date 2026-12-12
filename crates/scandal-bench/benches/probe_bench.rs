@@ -426,11 +426,11 @@ async fn open_vortex_probe_plan(
     obj_id: ObjectId,
 ) -> VortexResult<Arc<Plan>> {
     let scope = scheduler.scope();
-    let mut io_sess = scheduler.session(&scope);
+    let mut io_sess = scope.session();
     let spec = registered_spec(scheduler, obj_id)?;
     let format = VortexFormat::new(session.clone());
     let fut = async {
-        let mut io_cx = IoCx::new(scheduler, &mut io_sess, Some(&scope));
+        let mut io_cx = IoCx::new(&scope, &mut io_sess);
         let tuning = ScanTuning {
             target_morsel_rows: Some(BLOCK_ROWS),
             ..ScanTuning::default()
@@ -456,11 +456,11 @@ async fn open_parquet_probe_plan(
     proj_mask: &ColMask,
 ) -> VortexResult<Arc<Plan>> {
     let scope = scheduler.scope();
-    let mut io_sess = scheduler.session(&scope);
+    let mut io_sess = scope.session();
     let spec = registered_spec(scheduler, obj_id)?;
     let format = ParquetFormat::new(session.clone());
     let fut = async {
-        let mut io_cx = IoCx::new(scheduler, &mut io_sess, Some(&scope));
+        let mut io_cx = IoCx::new(&scope, &mut io_sess);
         let (_, plan) = open_planned(
             &format,
             &spec,
@@ -714,11 +714,11 @@ async fn bench_full_scan_single_pass(
     let t0 = Instant::now();
     let keep_scope = scheduler.scope();
     let plan = if is_vortex {
-        let mut io_sess = scheduler.session(&keep_scope);
+        let mut io_sess = keep_scope.session();
         let spec = registered_spec(&scheduler, obj_id)?;
         let format = VortexFormat::new(session.clone());
         let fut = async {
-            let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&keep_scope));
+            let mut io_cx = IoCx::new(&keep_scope, &mut io_sess);
             let tuning = ScanTuning {
                 target_morsel_rows: if is_cloud { None } else { Some(16_384) },
                 ..ScanTuning::default()
@@ -728,11 +728,11 @@ async fn bench_full_scan_single_pass(
         };
         drive_io_future(fut, &scheduler, driver.as_ref()).await?
     } else {
-        let mut io_sess = scheduler.session(&keep_scope);
+        let mut io_sess = keep_scope.session();
         let spec = registered_spec(&scheduler, obj_id)?;
         let format = ParquetFormat::new(session.clone());
         let fut = async {
-            let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&keep_scope));
+            let mut io_cx = IoCx::new(&keep_scope, &mut io_sess);
             let (_, plan) = open_planned(
                 &format,
                 &spec,
@@ -1171,11 +1171,11 @@ async fn bench_sorted_probe_mode(
 
         let (plan, spans): (Arc<Plan>, ZoneSpanList) = if is_vortex {
             let scope = scheduler.scope();
-            let mut io_sess = scheduler.session(&scope);
+            let mut io_sess = scope.session();
             let spec = registered_spec(&scheduler, obj_id)?;
             let (footer, plan) = drive_io_future(
                 async {
-                    let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+                    let mut io_cx = IoCx::new(&scope, &mut io_sess);
                     let node = VortexFileNode::open(&spec, session.clone(), &mut io_cx).await?;
                     let request = full_request(node.dtype())?.with_tuning(ScanTuning {
                         target_morsel_rows: Some(BLOCK_ROWS),
@@ -1189,15 +1189,13 @@ async fn bench_sorted_probe_mode(
             )
             .await?;
 
-            let mut z_sess = scheduler.session(&scope);
+            let mut z_sess = scope.session();
             let spans = if let Some(meta_fetch) = VortexSemiJoinZones::start_load(
                 &footer,
                 FieldId(0),
                 obj_id,
                 session,
-                &scheduler,
-                &mut z_sess,
-                &scope,
+                &mut IoCx::new(&scope, &mut z_sess),
             )? {
                 let handle = loop {
                     match meta_fetch.batch.poll() {
@@ -1218,11 +1216,11 @@ async fn bench_sorted_probe_mode(
             (plan, spans)
         } else {
             let scope = scheduler.scope();
-            let mut io_sess = scheduler.session(&scope);
+            let mut io_sess = scope.session();
             let spec = registered_spec(&scheduler, obj_id)?;
             drive_io_future(
                 async {
-                    let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+                    let mut io_cx = IoCx::new(&scope, &mut io_sess);
                     let file = ParquetFile::open(&spec, session.clone(), &mut io_cx).await?;
                     let spans =
                         ParquetStatsExtractor::extract_semi_join_spans_for_row_groups::<i64>(

@@ -23,7 +23,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_session::VortexSession;
 
-use crate::io::ObjectIdentity;
+use crate::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use crate::kernel::{ObjectLatencyProfile, RowSet};
 use crate::plan::{
     AggRequest, CompareOperator, ConstantEvidenceSource, DeleteSource, DynamicExpressionSource,
@@ -66,6 +66,50 @@ impl DynamicExpressionSource for DummyDynamicSource {
 }
 
 #[test]
+fn opaque_scope_survives_latency_overrides_and_isolates_caches() {
+    let scheduler = IoScheduler::new(IoLimits::default(), None);
+    let plain = ObjectIdentity::versioned("file", "v1");
+    let scoped = ObjectIdentity {
+        // This is exactly the shape formerly reserved for a latency override.
+        scope: Arc::from(&b"0123456789abcdefSCLAT001"[..]),
+        ..plain.clone()
+    };
+    let plain_id = scheduler.register(ObjectSpec::new(plain.clone(), 1, None, None));
+    let spec = ObjectSpec::new(scoped.clone(), 1, None, None);
+    let backend = ObjectLatencyProfile::nvme();
+    let id = scheduler.register_with_default_latency(spec.clone(), backend);
+    assert_ne!(id, plain_id);
+    assert_eq!(
+        scheduler.latency_profile_by_identity(&scoped),
+        Some(backend)
+    );
+
+    let custom = ObjectLatencyProfile::object_store();
+    assert_eq!(scheduler.register(spec.with_latency_profile(custom)), id);
+    let registered = scheduler.registration(id).expect("registered object");
+    assert_eq!(registered.identity, scoped);
+    assert_eq!(registered.latency_profile(), custom);
+    assert_eq!(scheduler.latency_profile_by_identity(&scoped), Some(custom));
+
+    let cache = scheduler.metadata_cache();
+    assert!(cache.insert(scoped.clone(), Arc::new(42_u32)).is_none());
+    assert!(cache.get::<u32>(&plain).is_none());
+    assert_eq!(cache.get::<u32>(&registered.identity).as_deref(), Some(&42));
+    assert_ne!(
+        CanonicalFingerprint::metadata_key(&plain, "footer"),
+        CanonicalFingerprint::metadata_key(&scoped, "footer")
+    );
+    assert_ne!(
+        CanonicalFingerprint::block_key(&plain, 0, 4096),
+        CanonicalFingerprint::block_key(&scoped, 0, 4096)
+    );
+    assert_ne!(
+        PlanCacheIdentity::new("vortex", plain, 0..10).fingerprint_bytes(),
+        PlanCacheIdentity::new("vortex", scoped, 0..10).fingerprint_bytes()
+    );
+}
+
+#[test]
 fn canonical_fingerprinting_commutativity_types_versions_and_dynamic_rejection() -> VortexResult<()>
 {
     let root_dt = DType::Struct(
@@ -81,24 +125,11 @@ fn canonical_fingerprinting_commutativity_types_versions_and_dynamic_rejection()
     );
 
     let obj_v1 = ObjectIdentity::versioned("s3://bucket/table/part-0.vortex", "etag-v1");
-    let obj_v1_with_hint = obj_v1
-        .clone()
-        .with_latency_hint(ObjectLatencyProfile::new(50_000_000, 100_000_000));
     let obj_v2 = ObjectIdentity::versioned("s3://bucket/table/part-0.vortex", "etag-v2");
 
-    let plan_v1 = PlanCacheIdentity::new("vortex", obj_v1.clone(), 0..10_000);
-    let plan_v1_hinted = PlanCacheIdentity::new("vortex", obj_v1_with_hint.clone(), 0..10_000);
+    let plan_v1 = PlanCacheIdentity::new("vortex", obj_v1, 0..10_000);
     let plan_v2 = PlanCacheIdentity::new("vortex", obj_v2, 0..10_000);
     assert!(plan_v1.has_version_token());
-    assert_eq!(
-        plan_v1.fingerprint_bytes(),
-        plan_v1_hinted.fingerprint_bytes(),
-        "latency hints must be stripped from PlanCacheIdentity"
-    );
-    assert_eq!(
-        CanonicalFingerprint::metadata_key(&obj_v1, "footer"),
-        CanonicalFingerprint::metadata_key(&obj_v1_with_hint, "footer")
-    );
     assert_ne!(plan_v1.fingerprint_bytes(), plan_v2.fingerprint_bytes());
 
     // 1. Commutativity of `a AND b == b AND a` both as slice order and nested `Boolean::And`.

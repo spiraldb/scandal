@@ -98,16 +98,6 @@ impl ScandalRuntime {
             let size = cb.file_size(id)?;
             Ok((lease, size))
         } else {
-            let size = std::fs::metadata(path)
-                .map_err(|e| {
-                    let status = if e.kind() == std::io::ErrorKind::NotFound {
-                        ScandalStatus::NotFound
-                    } else {
-                        ScandalStatus::Io
-                    };
-                    (status, format!("failed to stat '{path}': {e}"))
-                })?
-                .len();
             let lease = self
                 .inner
                 .register_local_file_leased(
@@ -123,6 +113,9 @@ impl ScandalRuntime {
                     };
                     (status, format!("failed to register '{path}': {e}"))
                 })?;
+            let size = lease
+                .byte_len()
+                .ok_or_else(|| (ScandalStatus::Io, format!("missing file size for '{path}'")))?;
             Ok((lease, size))
         }
     }

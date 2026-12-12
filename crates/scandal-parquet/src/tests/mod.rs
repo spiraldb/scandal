@@ -112,7 +112,7 @@ fn two_phase_metadata_prunes_row_groups_and_skips_unneeded_page_indexes() -> Vor
         Some(file_len),
     ));
     let scope = scheduler.scope();
-    let mut io_sess = scheduler.session(&scope);
+    let mut io_sess = scope.session();
     let session = ParquetSession::new();
 
     // Filter: k >= 950 && k <= 1200 -> ONLY RowGroup 1 survives! Project ONLY col 1 (`v`).
@@ -132,7 +132,7 @@ fn two_phase_metadata_prunes_row_groups_and_skips_unneeded_page_indexes() -> Vor
     let bp = Blueprint::compile(&root_dt, Some(pred), proj_cols.clone())?;
 
     let loader = ParquetMetadataLoader::new(obj_id, file_len).with_tail_prefetch(0);
-    let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+    let mut io_cx = IoCx::new(&scope, &mut io_sess);
     let ((meta, _map, surviving), _gets, _bytes) = run_sans_io(
         &scheduler,
         &file_bytes,
@@ -431,7 +431,7 @@ fn bloom_filter_1rtt_and_2rtt_arrow_sbbf_and_signed_zero_pruning() -> VortexResu
         Some(u64::try_from(file_bytes.len()).unwrap_or(0)),
     ));
     let scope = scheduler.scope();
-    let mut io_sess = scheduler.session(&scope);
+    let mut io_sess = scope.session();
     let bloom_store = Arc::new(ParquetBloomStore::new(obj_id, Arc::clone(&meta_2rtt)));
     let root_dt = schema_map.vortex_dtype().clone();
     let zone_src =
@@ -440,7 +440,7 @@ fn bloom_filter_1rtt_and_2rtt_arrow_sbbf_and_signed_zero_pruning() -> VortexResu
     // `tiny == 25` sits INSIDE min..max `[10, 30]`, so min/max CANNOT prune it — ONLY 2-RTT `ArrowSbbf` prunes it!
     let eq_absent = bound::eq(bound::col("tiny", root_dt.clone()), bound::lit(25_i8));
     let bp_absent = Blueprint::compile(&root_dt, Some(eq_absent), ColMask::all())?;
-    let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+    let mut io_cx = IoCx::new(&scope, &mut io_sess);
     let ((falsified, _), gets, _) = run_sans_io(
         &scheduler,
         &file_bytes,
@@ -464,7 +464,7 @@ fn bloom_filter_1rtt_and_2rtt_arrow_sbbf_and_signed_zero_pruning() -> VortexResu
         bound::lit(0.0_f64),
     );
     let bp_zero = Blueprint::compile(&root_dt, Some(eq_pos_zero), ColMask::all())?;
-    let mut io_cx2 = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+    let mut io_cx2 = IoCx::new(&scope, &mut io_sess);
     let ((falsified_zero, _), _, _) = run_sans_io(
         &scheduler,
         &file_bytes,
@@ -889,8 +889,8 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     )
     .with_relevant_leaves(Some(Arc::clone(&relevant)));
     let scope = scheduler.scope();
-    let mut session_io = scheduler.session(&scope);
-    let mut io = IoCx::new(&scheduler, &mut session_io, Some(&scope));
+    let mut session_io = scope.session();
+    let mut io = IoCx::new(&scope, &mut session_io);
     let one = ZoneMask { live: vec![true] };
     let (full, _, _) = run_sans_io(
         &scheduler,

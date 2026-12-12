@@ -1500,8 +1500,8 @@ impl VortexLazyTableFile {
         let scheduler = Arc::clone(io.scheduler());
         Box::pin(async move {
             let scope = scheduler.scope();
-            let mut owned_sess = scheduler.session(&scope);
-            let mut sub_io = IoCx::new(&scheduler, &mut owned_sess, Some(&scope));
+            let mut owned_sess = scope.session();
+            let mut sub_io = IoCx::new(&scope, &mut owned_sess);
             let (footer, preloaded) =
                 open_footer_sans_io(object_id, known_file_size, None, &session, &mut sub_io)
                     .await?;

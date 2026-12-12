@@ -249,8 +249,8 @@ async fn expand_child(
     let parts = match child.as_ref() {
         Plan::Lazy(node) => {
             let scope = scheduler.scope();
-            let mut session = scheduler.session(&scope);
-            let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+            let mut session = scope.session();
+            let mut io = IoCx::new(&scope, &mut session);
             node.expand_parts(&request, &mut io).await?
         }
         _ => vec![PlanPart::whole(Arc::clone(&child), child.row_count())],

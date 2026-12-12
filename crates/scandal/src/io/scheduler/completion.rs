@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
@@ -17,11 +18,57 @@ use crate::io::types::{
 };
 
 use super::demand::{
-    BatchDeliveries, CoalescedSlab, Demand, DemandKey, EntryState, SessionDeliveries,
+    BatchDeliveries, CoalescedSlab, Demand, DemandKey, EntryState, FetchWaiter, SessionDeliveries,
 };
 use super::{IoScheduler, ObjectShard};
 
 impl IoScheduler {
+    /// Changes when a scope or object release may have left an issued read
+    /// without consumers. Drivers can skip cancellation checks while unchanged.
+    #[must_use]
+    pub fn orphan_epoch(&self) -> u64 {
+        self.orphan_epoch.0.load(Ordering::Acquire)
+    }
+
+    pub(super) fn notify_orphaned(&self) {
+        self.orphan_epoch.0.fetch_add(1, Ordering::Release);
+        self.notify_driver();
+    }
+
+    /// Atomically close an unused physical read to new subscribers. If true,
+    /// the host may cancel the read and must still acknowledge it via
+    /// [`Self::complete`]. Its physical reservation lasts until that call.
+    /// A late subscriber gets a new read, never the cancellation.
+    #[must_use]
+    pub fn retire_if_unused(&self, id: PhysicalReadId) -> bool {
+        let Some(shard) = self.shard(id.object()) else {
+            return true;
+        };
+        let seq = id.read_seq();
+        let index = (seq as usize) & (super::NUM_SUB_SHARDS - 1);
+        let mut demand = shard.sub_shards[index].demand.lock();
+        let Demand {
+            entries,
+            in_flight,
+            retired,
+            ..
+        } = &mut *demand;
+        let Some(group) = in_flight.get_mut(&seq) else {
+            return *retired;
+        };
+        if group
+            .members
+            .iter()
+            .any(|key| entries.get(key).is_some_and(|entry| entry.has_consumers()))
+        {
+            return false;
+        }
+        for key in group.members.drain(..) {
+            entries.remove(&key);
+        }
+        true
+    }
+
     // Removal is the exactly-once boundary, including a duplicate completion
     // after a cancellation acknowledgement. Never wake a driver under this lock.
     fn complete_retired(&self, id: PhysicalReadId) {
@@ -116,7 +163,6 @@ impl IoScheduler {
             if let Ok(read_ok) = &result
                 && let Some(discovered_len) = read_ok.object_len
             {
-                demand.object_len = Some(discovered_len);
                 shard.set_object_len(discovered_len);
             }
 
@@ -304,7 +350,7 @@ impl IoScheduler {
                     ByteRead::Range { offset, .. } => offset
                         .checked_add(read_ok.bytes.len() as u64)
                         .map(|end| (offset, end)),
-                    ByteRead::Suffix { .. } => demand.object_len.map(|obj_len| {
+                    ByteRead::Suffix { .. } => shard.object_len().map(|obj_len| {
                         let offset = obj_len.saturating_sub(read_ok.bytes.len() as u64);
                         (offset, obj_len)
                     }),
@@ -436,7 +482,9 @@ impl IoScheduler {
     }
 
     pub(crate) fn drop_scope(&self, scope_id: ScopeId, objects: &[ObjectId]) {
-        let mut released_held = false;
+        let mut withdrawn = Vec::new();
+        let mut released = false;
+        let mut orphaned = false;
         {
             for &obj_id in objects {
                 let Some(shard) = self.shard(obj_id) else {
@@ -447,9 +495,14 @@ impl IoScheduler {
                     let keys: Vec<DemandKey> = demand.entries.keys().copied().collect();
                     let mut dropped_held_bytes = 0usize;
                     for key in keys {
-                        let (removed_held, freed_host) =
-                            Self::release_scope_on_entry(&mut demand, key, scope_id);
-                        released_held |= removed_held;
+                        let (changed, freed_host, lost_consumers) = Self::release_scope_on_entry(
+                            &mut demand,
+                            key,
+                            scope_id,
+                            &mut withdrawn,
+                        );
+                        orphaned |= lost_consumers;
+                        released |= changed;
                         if freed_host > 0 {
                             dropped_held_bytes = dropped_held_bytes.saturating_add(freed_host);
                         }
@@ -473,54 +526,94 @@ impl IoScheduler {
                         self.gap_slab_bytes
                             .0
                             .fetch_sub(dropped_slab_bytes, Ordering::Relaxed);
-                        released_held = true;
+                        released = true;
                     }
                 }
             }
         }
-        if released_held && self.may_have_waiting_demand(0) {
+        if orphaned {
+            self.notify_orphaned();
+        } else if released && self.may_have_waiting_demand(0) {
             let _ = self.driver_queue.notify_all();
+        }
+        Self::cancel_withdrawn(scope_id, withdrawn);
+    }
+
+    /// The demand lock transfers each sink to exactly one of completion,
+    /// object retirement or withdrawal. Wakers may reenter the scheduler.
+    pub(super) fn cancel_withdrawn(scope_id: ScopeId, withdrawn: Vec<FetchWaiter>) {
+        if withdrawn.is_empty() {
+            return;
+        }
+        let mut inboxes = FxHashMap::default();
+        let error = Err(Arc::new(vortex_err!("I/O fetch cancelled by {scope_id:?}")));
+        for fetch in withdrawn {
+            match fetch.sink {
+                CompletionSink::Batch { batch, slot } => batch.complete_slot(slot, error.clone()),
+                CompletionSink::Inbox(inbox) => {
+                    let (_, completions) = inboxes
+                        .entry(fetch.session_id)
+                        .or_insert_with(|| (inbox, Vec::new()));
+                    completions.push(Completion {
+                        request_id: fetch.request_id,
+                        result: error.clone(),
+                    });
+                }
+            }
+        }
+        for (inbox, mut completions) in inboxes.into_values() {
+            inbox.deliver_batch(&mut completions);
         }
     }
 
-    /// Releases `scope_id` from `key`, returning `(removed_held, freed_host_held_bytes)`.
+    /// Releases `scope_id` from `key`, returning `(changed, freed_host_held_bytes, orphaned_read)`.
     pub(super) fn release_scope_on_entry(
         demand: &mut Demand,
         key: DemandKey,
         scope_id: ScopeId,
-    ) -> (bool, usize) {
-        let mut removed_held = false;
+        withdrawn: &mut Vec<FetchWaiter>,
+    ) -> (bool, usize, bool) {
+        let mut orphaned = false;
+        let mut changed = false;
         let mut freed_host_held = 0usize;
         let should_remove = if let Some(entry) = demand.entries.get_mut(&key) {
+            let was_used = entry.has_consumers();
             entry.retainers.retain(|s| *s != scope_id);
             entry.shared_scopes.retain(|s| *s != scope_id);
-            entry.fetches.retain(|fw| fw.scope_id != scope_id);
+            let mut index = 0;
+            while index < entry.fetches.len() {
+                if entry.fetches[index].scope_id == scope_id {
+                    withdrawn.push(entry.fetches.swap_remove(index));
+                } else {
+                    index += 1;
+                }
+            }
 
+            let unused = !entry.has_consumers();
             match &mut entry.state {
                 EntryState::Held { buffer, .. } => {
-                    let remove = entry.retainers.is_empty()
-                        && entry.shared_scopes.is_empty()
-                        && entry.fetches.is_empty();
-                    if remove {
-                        removed_held = true;
+                    if unused {
+                        changed = true;
                         if key.1 == MemoryPlacement::Host {
                             freed_host_held = buffer.len();
                         }
                     }
-                    remove
+                    unused
                 }
                 EntryState::Wanted { seed_key } => {
-                    if entry.retainers.is_empty()
-                        && entry.shared_scopes.is_empty()
-                        && entry.fetches.is_empty()
-                    {
-                        let _ = seed_key.take();
+                    if unused {
+                        // Wake a driver parked behind admission so it drains the
+                        // stale seed and can retire even if no new work arrives.
+                        changed = seed_key.take().is_some();
                         true
                     } else {
                         false
                     }
                 }
-                EntryState::InFlight { .. } => false,
+                EntryState::InFlight { .. } => {
+                    orphaned = was_used && unused;
+                    false
+                }
             }
         } else {
             false
@@ -539,7 +632,7 @@ impl IoScheduler {
             }
             let _ = demand.entries.remove(&key);
         }
-        (removed_held, freed_host_held)
+        (changed, freed_host_held, orphaned)
     }
 
     pub(super) fn aligned_handle(

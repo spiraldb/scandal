@@ -1,13 +1,11 @@
 //! Reading zone maps: prefetching every zoned column's stats segment at open, and decoding one
 //! column's per-zone statistics on first use.
 
-use std::future::poll_fn;
 use std::sync::Arc;
-use std::task::Poll;
 
 use futures::future::try_join_all;
 use rustc_hash::FxHashMap;
-use scandal::io::{ByteRead, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget};
+use scandal::io::{ByteRead, ObjectId, Priority, ReadTarget};
 use scandal::plan::{FieldId, IoCx};
 use vortex_array::arrays::StructArray;
 use vortex_array::buffer::BufferHandle;
@@ -55,14 +53,12 @@ impl VortexFileNode {
                 let handle = match self.zone_segments.get(&map.segment) {
                     Some(handle) => handle.clone(),
                     None => {
-                        fetch_one(
-                            io,
-                            ReadTarget {
-                                object,
-                                read: map.read,
-                            },
-                        )
-                        .await?
+                        let target = ReadTarget::new(object, map.read);
+                        io.submit_fetch([target], Priority::Pioneer)
+                            .wait()
+                            .await?
+                            .pop()
+                            .ok_or_else(|| vortex_err!("zone-map read returned no buffer"))?
                     }
                 };
                 Some((map.zone_len, self.decode_zone_map(&map, handle)?))
@@ -249,7 +245,8 @@ impl VortexFileNode {
         if wanted.is_empty() {
             return Ok(FxHashMap::default());
         }
-        let handles = fetch_batch(io, wanted.iter().map(|&(_, target)| target), true).await?;
+        let targets = wanted.iter().map(|&(_, target)| target);
+        let handles = io.submit_fetch(targets, Priority::Pioneer).wait().await?;
         Ok(wanted.into_iter().map(|(id, _)| id).zip(handles).collect())
     }
 
@@ -287,42 +284,4 @@ impl VortexFileNode {
         }
         Ok(ids)
     }
-}
-
-/// Fetches one zone-map segment without retaining it in `io`'s scope.
-async fn fetch_one(io: &mut IoCx<'_>, target: ReadTarget) -> VortexResult<BufferHandle> {
-    fetch_batch(io, [target], false)
-        .await?
-        .pop()
-        .ok_or_else(|| vortex_err!("empty ReadBatch result"))
-}
-
-/// Fetches `targets` as one `Pioneer` batch, flushing under `io`'s scope when `in_scope`.
-async fn fetch_batch(
-    io: &mut IoCx<'_>,
-    targets: impl IntoIterator<Item = ReadTarget>,
-    in_scope: bool,
-) -> VortexResult<Vec<BufferHandle>> {
-    let targets: Vec<ReadTarget> = targets.into_iter().collect();
-    let mut builder = ReadBatchBuilder::with_capacity(targets.len());
-    for target in targets {
-        let _ = builder.add_fetch(target);
-    }
-    let batch = io.session_mut().submit_batch(builder, Priority::Pioneer);
-    if in_scope {
-        io.flush();
-    } else {
-        let scheduler = Arc::clone(io.scheduler());
-        scheduler.flush(io.session_mut(), None);
-    }
-    poll_fn(|cx| match batch.poll() {
-        ReadBatchStep::Ready(res) => Poll::Ready(res.map_err(|e| vortex_err!("{e}"))),
-        ReadBatchStep::Blocked(waiter) => {
-            if waiter.register(cx.waker().clone()) {
-                cx.waker().wake_by_ref();
-            }
-            Poll::Pending
-        }
-    })
-    .await
 }

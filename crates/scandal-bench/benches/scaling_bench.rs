@@ -459,8 +459,8 @@ fn open_sync(
     driver: &dyn HostIoDriver,
 ) -> Arc<dyn LazyNode> {
     let scope = sched.scope();
-    let mut io_session = sched.session(&scope);
-    let mut io_cx = IoCx::new(sched, &mut io_session, Some(&scope));
+    let mut io_session = scope.session();
+    let mut io_cx = IoCx::new(&scope, &mut io_session);
     let mut fut = format.open(spec, &mut io_cx);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     loop {
@@ -746,7 +746,7 @@ fn run_contention_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
             ));
             let scope = Arc::new(sched.scope());
             bench_threads(t, |tid, stop| {
-                let mut sess = sched.session(&scope);
+                let mut sess = scope.session();
                 let mut ops = 0_u64;
                 let base = (tid as u64) * (stride as u64);
                 let mut off = 0_u64;
@@ -764,7 +764,7 @@ fn run_contention_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
                         ),
                         IoIntent::Fetch(Priority::Demand),
                     );
-                    let _ = sched.flush(&mut sess, Some(&scope));
+                    let _ = scope.flush(&mut sess);
                     sched.take_reads(1, &mut reads);
                     for r in reads.drain(..) {
                         sched.complete(
@@ -963,11 +963,10 @@ fn run_cloud_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
             let t0 = Instant::now();
             let mut handles = Vec::with_capacity(t);
             for tid in 0..t {
-                let s = Arc::clone(&sched);
                 let sc = Arc::clone(&scope);
                 let p = Arc::clone(&pump);
                 handles.push(tokio::spawn(async move {
-                    let mut sess = s.session(&sc);
+                    let mut sess = sc.session();
                     let mut out = Vec::new();
                     for i in 0..ops_per_task {
                         let off = ((tid * ops_per_task + i) * chunk_size) as u64;
@@ -982,7 +981,7 @@ fn run_cloud_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
                             ),
                             IoIntent::Fetch(Priority::Demand),
                         );
-                        let _ = s.flush(&mut sess, Some(&sc));
+                        let _ = sc.flush(&mut sess);
                         p.kick();
                         loop {
                             sess.poll_completions(&mut out);

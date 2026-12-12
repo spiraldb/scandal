@@ -92,8 +92,8 @@ mod tests {
         };
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
-        let mut sess = sched.session(&scope);
-        let mut io_cx = IoCx::new(&sched, &mut sess, Some(&scope));
+        let mut sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut sess);
         let mut exec_ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
         let bounds = ev.zone_bounds();
         EvidenceEvaluator::eval_proof_now(proof, &ev, &bounds, &mut io_cx, &mut exec_ctx)

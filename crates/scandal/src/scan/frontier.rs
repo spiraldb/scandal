@@ -10,7 +10,7 @@ pub(crate) use prefix::PrefixWork;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use smallvec::SmallVec;
@@ -395,6 +395,18 @@ struct FrontierState {
     cancelled: bool,
 }
 
+impl FrontierState {
+    fn is_exhausted(&self) -> bool {
+        (self.closed || self.active_scouts == 0)
+            && self.output.is_empty()
+            && self.returned.is_empty()
+            && self.prefix.unclaimed == 0
+            && self.discovery.unclaimed() == 0
+            && self.queue.is_empty()
+            && self.runs.iter().all(|r| r.cursor.remaining() == 0)
+    }
+}
+
 /// Coarse lock-amortized `Frontier` (`Lease`s at front, `Scout`s at back, `ConcatRun`s for bisect-on-steal).
 ///
 /// `queue`, `runs`, and `active_scouts` live inside a single coarse [`Mutex`] (touched once per
@@ -745,14 +757,15 @@ impl Frontier {
     /// Returns `true` if the frontier is empty and no scouts are actively expanding.
     #[must_use]
     pub fn is_exhausted(&self) -> bool {
+        self.state.lock().is_exhausted()
+    }
+
+    /// A replacement worker may already have claimed a retiring worker's
+    /// pending I/O. Check the worker count under the same lock as the handoff
+    /// queue so that an empty queue alone never revokes those reads.
+    pub(super) fn is_drained(&self, active_workers: &AtomicUsize) -> bool {
         let state = self.state.lock();
-        (state.closed || state.active_scouts == 0)
-            && state.output.is_empty()
-            && state.returned.is_empty()
-            && state.prefix.unclaimed == 0
-            && state.discovery.unclaimed() == 0
-            && state.queue.is_empty()
-            && state.runs.iter().all(|r| r.cursor.remaining() == 0)
+        active_workers.load(Ordering::Acquire) == 0 && state.is_exhausted()
     }
 }
 

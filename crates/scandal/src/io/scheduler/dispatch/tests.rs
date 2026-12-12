@@ -13,6 +13,47 @@ use crate::io::types::{
 use super::IoScheduler;
 
 #[test]
+fn small_completion_returns_full_capacity_to_another_driver() {
+    const CAPACITY: usize = 64 * 1024 * 1024;
+    let budget = SegmentBudget::new(CAPACITY);
+    let sched = Arc::new(IoScheduler::new(
+        IoLimits::unlimited(),
+        Some(budget.clone()),
+    ));
+    let object = sched.register(ObjectSpec::nvme("cross-thread", None));
+    let scope = sched.scope();
+    let mut session = scope.session();
+    let mut reads = Vec::new();
+    let intent = IoIntent::Fetch(Priority::Demand);
+    let _ = session.submit(ReadTarget::new(object, ByteRead::range(0, 64)), intent);
+    scope.flush(&mut session);
+    assert_eq!(sched.take_reads(1, &mut reads), 1);
+    let id = reads[0].id;
+
+    // The completing thread stays alive while a different driver dispatches.
+    sched.complete(
+        id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::full(0, 64)),
+            None,
+        )),
+    );
+    let full = ByteRead::range(64, CAPACITY as u32);
+    let _ = session.submit(ReadTarget::new(object, full), intent);
+    scope.flush(&mut session);
+    thread::scope(|threads| {
+        threads.spawn(|| assert_eq!(sched.take_reads(1, &mut reads), 1));
+    });
+    assert_eq!(reads[1].read, full);
+    assert_eq!(budget.in_use_bytes(), CAPACITY);
+    sched.complete(
+        reads[1].id,
+        Err(Arc::new(vortex_error::vortex_err!("cancelled"))),
+    );
+    assert_eq!(budget.in_use_bytes(), 0);
+}
+
+#[test]
 fn concurrent_sub_shards_share_slots_and_refund_losing_reservations() {
     const N: usize = 8;
     // Saturate one dimension at a time. No completion can race the initial drains.
@@ -30,7 +71,7 @@ fn concurrent_sub_shards_share_slots_and_refund_losing_reservations() {
             None,
         ));
         let scope = sched.scope();
-        let mut session = sched.session(&scope);
+        let mut session = scope.session();
         for i in 0..N {
             let read = ByteRead::range((i as u64) << 22, 4096);
             let _ = session.submit(
@@ -38,7 +79,7 @@ fn concurrent_sub_shards_share_slots_and_refund_losing_reservations() {
                 IoIntent::Fetch(Priority::Demand),
             );
         }
-        sched.flush(&mut session, Some(&scope));
+        scope.flush(&mut session);
 
         let start = Barrier::new(N);
         let mut outputs = [const { Vec::new() }; N];
@@ -86,24 +127,24 @@ fn coalescing_charges_gaps_and_only_pioneers_bypass_a_full_window() {
         None,
     ));
     let scope = sched.scope();
-    let mut session = sched.session(&scope);
+    let mut session = scope.session();
     let mut reads = Vec::new();
     let target = |offset| ReadTarget::new(object, ByteRead::range(offset, 4));
     let _ = session.submit(target(128), IoIntent::Fetch(Priority::Demand));
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
     assert_eq!(sched.take_reads(1, &mut reads), 1);
 
     // The ranges fit separately. A coalesced span would exceed the remaining eight bytes.
     for offset in [0, 8] {
         let _ = session.submit(target(offset), IoIntent::Fetch(Priority::Demand));
     }
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
     assert_eq!(sched.take_reads_for_session(session.id(), 8, &mut reads), 2);
     assert_eq!(reads[1].read.len(), 4);
     assert_eq!(reads[2].read.len(), 4);
 
     let _ = session.submit(target(256), IoIntent::Fetch(Priority::Pioneer));
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
     assert_eq!(sched.take_reads(1, &mut reads), 1);
     assert_eq!(reads[3].priority, Priority::Pioneer);
     assert_eq!(sched.in_flight_bytes(), 16);
@@ -119,21 +160,21 @@ fn replacement_waits_for_retired_object_credit_across_generations() {
     let identity = ObjectIdentity::versioned("file", "snapshot");
     let spec = |limit| ObjectSpec::new(identity.clone(), limit, None, None);
     let scope = sched.scope();
-    let mut session = sched.session(&scope);
+    let mut session = scope.session();
     let mut reads = Vec::new();
     let first = sched.register(spec(2));
     let intent = IoIntent::Fetch(Priority::Demand);
     for offset in [0, 1 << 23] {
         let _ = session.submit(ReadTarget::new(first, ByteRead::range(offset, 64)), intent);
     }
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
     assert_eq!(sched.take_reads(2, &mut reads), 2);
     assert!(sched.unregister(first));
     let intermediate = sched.register(spec(1));
     assert!(sched.unregister(intermediate));
     let current = sched.register(spec(1));
     let _ = session.submit(ReadTarget::new(current, ByteRead::range(0, 64)), intent);
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
     assert_eq!(sched.take_reads(2, &mut reads), 0);
     assert!(!sched.has_formable_io());
 
@@ -165,12 +206,12 @@ fn completion_before_retirement_drain_wakes_replacement() {
     let spec = ObjectSpec::new(ObjectIdentity::named("replacement"), 1, None, None);
     let first = sched.register(spec.clone());
     let scope = sched.scope();
-    let mut session = sched.session(&scope);
+    let mut session = scope.session();
     let mut reads = Vec::new();
     let intent = IoIntent::Fetch(Priority::Demand);
     let target = |id| ReadTarget::new(id, ByteRead::range(0, 64));
     let _ = session.submit(target(first), intent);
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
     assert_eq!(sched.take_reads(1, &mut reads), 1);
 
     // Pin retirement exactly between clearing the active ID and draining
@@ -183,7 +224,7 @@ fn completion_before_retirement_drain_wakes_replacement() {
         barrier.wait();
         let current = sched.register(spec);
         let _ = session.submit(target(current), intent);
-        sched.flush(&mut session, Some(&scope));
+        scope.flush(&mut session);
         let blocked = sched.take_reads(1, &mut reads);
         let waiter = sched.driver_waiter();
         cancel(reads[0].id);

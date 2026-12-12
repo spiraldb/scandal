@@ -188,8 +188,8 @@ mod tests {
         let needed_all = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
         let plan1 = {
             let scope = sched1.scope();
-            let mut open_sess = sched1.session(&scope);
-            let mut io_cx = IoCx::new(&sched1, &mut open_sess, Some(&scope));
+            let mut open_sess = scope.session();
+            let mut io_cx = IoCx::new(&scope, &mut open_sess);
             // Build conjunct over `{ filter_col: i64, payload_col: i64 }`:
             let probe_dt = vortex_array::dtype::DType::Struct(
                 vortex_array::dtype::StructFields::new(
@@ -317,8 +317,8 @@ mod tests {
 
         let plan2 = {
             let scope = sched2.scope();
-            let mut open_sess = sched2.session(&scope);
-            let mut io_cx = IoCx::new(&sched2, &mut open_sess, Some(&scope));
+            let mut open_sess = scope.session();
+            let mut io_cx = IoCx::new(&scope, &mut open_sess);
             let builder = ParquetPlanBuilder::new(pq_session2, obj2)
                 .with_tail_prefetch(512)
                 .with_target_morsel_rows(Some(TOTAL_ROWS as u64));

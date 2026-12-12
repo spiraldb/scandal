@@ -173,8 +173,8 @@ impl V3FileScan {
         } else {
             let scheduler = Arc::clone(io.scheduler());
             let scope = scheduler.scope();
-            let mut session = scheduler.session(&scope);
-            let mut cx = IoCx::new(&scheduler, &mut session, Some(&scope));
+            let mut session = scope.session();
+            let mut cx = IoCx::new(&scope, &mut session);
             let expanded = io.block_on(metadata.expand(&request, &mut cx))?;
             (
                 expanded,

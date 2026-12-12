@@ -649,12 +649,12 @@ mod tests {
             crate::io::IoLimits::default(),
             None,
         ));
-        let obj_id = scheduler.register(crate::io::ObjectSpec {
-            len: Some(80_000),
-            concurrency: 8,
-            coalesce: Some(crate::io::CoalesceConfig::in_memory()),
-            identity: crate::io::ObjectIdentity::named("concat-test"),
-        });
+        let obj_id = scheduler.register(crate::io::ObjectSpec::new(
+            crate::io::ObjectIdentity::named("concat-test"),
+            8,
+            Some(crate::io::CoalesceConfig::in_memory()),
+            Some(80_000),
+        ));
         let children: Vec<Arc<Plan>> = (0..20)
             .map(|i| {
                 Arc::new(Plan::Leaf(Arc::new(IoLeaf {
@@ -793,12 +793,12 @@ mod tests {
             crate::io::IoLimits::default(),
             None,
         ));
-        let obj_id = scheduler.register(crate::io::ObjectSpec {
-            len: Some(4_000),
-            concurrency: 4,
-            coalesce: Some(crate::io::CoalesceConfig::in_memory()),
-            identity: crate::io::ObjectIdentity::named("agg-exact"),
-        });
+        let obj_id = scheduler.register(crate::io::ObjectSpec::new(
+            crate::io::ObjectIdentity::named("agg-exact"),
+            4,
+            Some(crate::io::CoalesceConfig::in_memory()),
+            Some(4_000),
+        ));
         let plan = Arc::new(Plan::Indexed {
             data: Arc::new(Plan::Leaf(Arc::new(IoLeaf {
                 object: obj_id,
@@ -838,12 +838,12 @@ mod tests {
             crate::io::IoLimits::default(),
             None,
         ));
-        let obj_b = scheduler_b.register(crate::io::ObjectSpec {
-            len: Some(4_000),
-            concurrency: 4,
-            coalesce: Some(crate::io::CoalesceConfig::in_memory()),
-            identity: crate::io::ObjectIdentity::named("agg-mixed"),
-        });
+        let obj_b = scheduler_b.register(crate::io::ObjectSpec::new(
+            crate::io::ObjectIdentity::named("agg-mixed"),
+            4,
+            Some(crate::io::CoalesceConfig::in_memory()),
+            Some(4_000),
+        ));
         let plan_b = Arc::new(Plan::Indexed {
             data: Arc::new(Plan::Leaf(Arc::new(IoLeaf {
                 object: obj_b,
@@ -931,12 +931,12 @@ mod tests {
             crate::io::IoLimits::default(),
             None,
         ));
-        let obj = scheduler.register(crate::io::ObjectSpec {
-            len: Some(400),
-            concurrency: 4,
-            coalesce: Some(crate::io::CoalesceConfig::in_memory()),
-            identity: crate::io::ObjectIdentity::named("zoned-concat-proj"),
-        });
+        let obj = scheduler.register(crate::io::ObjectSpec::new(
+            crate::io::ObjectIdentity::named("zoned-concat-proj"),
+            4,
+            Some(crate::io::CoalesceConfig::in_memory()),
+            Some(400),
+        ));
         let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
         let full_dtype = DType::struct_(
             [

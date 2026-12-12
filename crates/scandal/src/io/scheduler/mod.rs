@@ -46,24 +46,6 @@ pub(super) fn stripe_shift_for_coalesce(max_size: u64) -> u32 {
         .clamp(22, 24)
 }
 
-#[inline]
-pub(super) fn sub_shard_for_read_with_shift(
-    read: ByteRead,
-    object_len: Option<u64>,
-    stripe_shift: u32,
-) -> usize {
-    match (read, object_len) {
-        (ByteRead::Range { offset, .. }, _) => {
-            ((offset >> stripe_shift) as usize) & (NUM_SUB_SHARDS - 1)
-        }
-        (ByteRead::Suffix { len }, Some(file_len)) => {
-            let offset = file_len.saturating_sub(u64::from(len));
-            ((offset >> stripe_shift) as usize) & (NUM_SUB_SHARDS - 1)
-        }
-        (ByteRead::Suffix { .. }, None) => 0,
-    }
-}
-
 #[repr(align(128))]
 struct SubShard {
     queued_in_formable: AtomicBool,
@@ -71,10 +53,10 @@ struct SubShard {
 }
 
 impl SubShard {
-    fn new(spec_len: Option<u64>) -> Self {
+    fn new() -> Self {
         Self {
             queued_in_formable: AtomicBool::new(false),
-            demand: Mutex::new(Demand::new(spec_len)),
+            demand: Mutex::new(Demand::new()),
         }
     }
 }
@@ -106,7 +88,12 @@ struct ObjectShard {
 impl ObjectShard {
     #[inline]
     fn sub_shard_for_read(&self, read: ByteRead) -> usize {
-        sub_shard_for_read_with_shift(read, self.object_len(), self.stripe_shift)
+        match read {
+            ByteRead::Range { offset, .. } => {
+                ((offset >> self.stripe_shift) as usize) & (NUM_SUB_SHARDS - 1)
+            }
+            ByteRead::Suffix { .. } => 0,
+        }
     }
 
     #[inline]
@@ -199,6 +186,7 @@ pub struct IoScheduler {
     next_scope_id: AtomicU32,
     active_sessions: Arc<AtomicUsize>,
     driver_queue: WaitQueue,
+    orphan_epoch: PaddedU64,
     metadata_cache: Arc<crate::io::MetadataCache>,
 }
 
@@ -251,6 +239,7 @@ impl IoScheduler {
             next_scope_id: AtomicU32::new(1),
             active_sessions: Arc::new(AtomicUsize::new(0)),
             driver_queue: WaitQueue::new(),
+            orphan_epoch: PaddedU64(AtomicU64::new(0)),
             metadata_cache: Arc::new(crate::io::MetadataCache::new()),
         }
     }
@@ -297,9 +286,8 @@ impl IoScheduler {
         mut spec: ObjectSpec,
         default: ObjectLatencyProfile,
     ) -> ObjectId {
-        let explicit_profile = spec.identity.decode_latency_hint();
+        let explicit_profile = spec.latency_override.take();
         let profile = explicit_profile.unwrap_or(default);
-        spec.identity = spec.identity.without_latency_hint();
         if let Some(id) = self
             .registry
             .read()
@@ -321,7 +309,7 @@ impl IoScheduler {
         slots.activate(id);
         let shard = Arc::new(ObjectShard {
             id,
-            sub_shards: std::array::from_fn(|_| SubShard::new(spec.len)),
+            sub_shards: std::array::from_fn(|_| SubShard::new()),
             latency_rtt_ns: CachePadded(AtomicU64::new(profile.rtt_ns)),
             latency_bw_bps: CachePadded(AtomicU64::new(profile.bandwidth_bytes_per_sec)),
             slots: Arc::clone(slots),
@@ -366,16 +354,14 @@ impl IoScheduler {
         ))
     }
 
-    /// Looks up the live sans-IO [`ObjectLatencyProfile`] by [`ObjectIdentity`] (ignoring any
-    /// attached latency hint suffix on `identity`).
+    /// Looks up the live sans-IO [`ObjectLatencyProfile`] by [`ObjectIdentity`].
     #[must_use]
     pub fn latency_profile_by_identity(
         &self,
         identity: &ObjectIdentity,
     ) -> Option<ObjectLatencyProfile> {
-        let clean = identity.without_latency_hint();
         let reg = self.registry.read();
-        let id = reg.by_identity.get(&clean)?.current()?;
+        let id = reg.by_identity.get(identity)?.current()?;
         let shard = reg.by_id.get(&id)?;
         Some(ObjectLatencyProfile::new(
             shard.latency_rtt_ns.load(Ordering::Relaxed),
@@ -513,11 +499,14 @@ impl IoScheduler {
         // Keep the old slot reachable by completions until every demand lock
         // has transferred its charges. Object IDs are never reused. A caller
         // that pinned the slot sees either the live group or a retired demand.
+        let mut orphaned = false;
+        let mut removed_seeds = false;
         let mut drained_slab_bytes = 0usize;
         let mut drained_held_bytes = 0usize;
         for (sub_idx, sub) in shard.sub_shards.iter().enumerate() {
             let mut demand = sub.demand.lock();
             demand.retired = true;
+            removed_seeds |= demand.has_seeds();
             let slabs = std::mem::take(&mut demand.gap_slabs);
             let entries = std::mem::take(&mut demand.entries);
             demand.wanted_ranges.clear();
@@ -526,6 +515,7 @@ impl IoScheduler {
             }
 
             if !demand.in_flight.is_empty() {
+                orphaned = true;
                 let mut retired = self.retired_reads.lock();
                 for (seq, group) in demand.in_flight.drain() {
                     retired.insert(PhysicalReadId::pack(id, seq), group.reservation);
@@ -539,10 +529,10 @@ impl IoScheduler {
             // them only after the ID handoff and outside every demand lock.
             let slabs: usize = slabs.into_iter().map(|s| s.buffer.len()).sum();
             let mut held = 0usize;
-            for (k, mut entry) in entries {
+            for (k, entry) in entries {
                 if !entry.fetches.is_empty() {
                     Self::queue_rejected_fetches(
-                        &mut entry,
+                        entry.fetches,
                         &unreg_err,
                         &mut rejected_inboxes,
                         &mut rejected_batches,
@@ -569,7 +559,12 @@ impl IoScheduler {
                 .0
                 .fetch_sub(drained_held_bytes, Ordering::Relaxed);
         }
-        if (drained_slab_bytes > 0 || drained_held_bytes > 0) && self.may_have_waiting_demand(0) {
+        if orphaned {
+            self.notify_orphaned();
+        } else if removed_seeds
+            || ((drained_slab_bytes > 0 || drained_held_bytes > 0)
+                && self.may_have_waiting_demand(0))
+        {
             self.notify_driver();
         }
         for (_, batch, mut slots) in rejected_batches {
@@ -590,7 +585,7 @@ impl IoScheduler {
 
     /// Creates a new worker [`IoSession`] associated with `scope`.
     #[must_use]
-    pub fn session(&self, scope: &IoScope) -> IoSession {
+    pub(super) fn session(&self, scope: &IoScope) -> IoSession {
         let id = SessionId(self.next_session_id.fetch_add(1, Ordering::Relaxed));
         IoSession::new(id, scope.id(), Arc::clone(&self.active_sessions))
     }
@@ -661,6 +656,13 @@ impl IoScheduler {
     #[must_use]
     pub fn has_formable_io(&self) -> bool {
         self.formable_len.0.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether a seed is queued or another drain could still requeue it.
+    /// A driver parking after a drain needs budget wakeups only in these cases.
+    #[must_use]
+    pub fn has_waiting_demand(&self) -> bool {
+        self.may_have_waiting_demand(0)
     }
 
     // A global drain temporarily removes a seed from formable before it

@@ -137,8 +137,8 @@ fn measure_full_parquet_scan_io(
     let (scheduler, obj_id) = make_uncoalesced_scheduler(file_bytes);
 
     let scope = scheduler.scope();
-    let mut open_sess = scheduler.session(&scope);
-    let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&scope));
+    let mut open_sess = scope.session();
+    let mut io_cx = IoCx::new(&scope, &mut open_sess);
     let spec = scheduler
         .object_spec(obj_id)
         .ok_or_else(|| vortex_err!("the object is not registered"))?;
@@ -190,8 +190,8 @@ fn open_parquet_semi_join_uncoalesced<K: ProbeKey>(
     let (scheduler, obj_id) = make_uncoalesced_scheduler(file_bytes);
 
     let scope = scheduler.scope();
-    let mut open_sess = scheduler.session(&scope);
-    let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&scope));
+    let mut open_sess = scope.session();
+    let mut io_cx = IoCx::new(&scope, &mut open_sess);
     let spec = scheduler
         .object_spec(obj_id)
         .ok_or_else(|| vortex_err!("the object is not registered"))?;

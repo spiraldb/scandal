@@ -211,9 +211,9 @@ impl Worker {
                     // A host may re-poll before it dispatches the probe.
                     // Queue behind demand at prefetch priority in either order.
                     let scope = Arc::new(self.scheduler.scope());
-                    let mut session = self.scheduler.session(&scope);
+                    let mut session = scope.session();
                     let _ = session.submit(read.target, IoIntent::Prefetch);
-                    self.scheduler.flush(&mut session, Some(&scope));
+                    scope.flush(&mut session);
                     retained_evidence.speculative = Some(scope);
                     self.stats.evidence_prefetch_bytes = self
                         .stats

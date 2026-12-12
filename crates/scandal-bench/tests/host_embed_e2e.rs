@@ -85,8 +85,8 @@ fn open_plan_sync(
         .object_spec(obj_id)
         .ok_or_else(|| vortex_error::vortex_err!("object {obj_id:?} is not registered"))?;
     let scope = scheduler.scope();
-    let mut io_session = scheduler.session(&scope);
-    let mut io_cx = scandal::plan::IoCx::new(scheduler, &mut io_session, Some(&scope));
+    let mut io_session = scope.session();
+    let mut io_cx = scandal::plan::IoCx::new(&scope, &mut io_session);
     let mut fut = Box::pin(open_planned(
         format,
         &spec,
@@ -117,8 +117,8 @@ async fn open_plan_async(
         .object_spec(obj_id)
         .ok_or_else(|| vortex_error::vortex_err!("object {obj_id:?} is not registered"))?;
     let scope = scheduler.scope();
-    let mut io_session = scheduler.session(&scope);
-    let mut io_cx = scandal::plan::IoCx::new(scheduler, &mut io_session, Some(&scope));
+    let mut io_session = scope.session();
+    let mut io_cx = scandal::plan::IoCx::new(&scope, &mut io_session);
     let mut fut = Box::pin(open_full(format, &spec, tuning, &mut io_cx));
     loop {
         let polled = {
@@ -418,12 +418,12 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         // --- Baseline full scan GET counts (without DynamicFilter) ---
         let full_vx_gets = {
             let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
-            let obj = sched.register(ObjectSpec {
-                len: Some(vx_bytes.len() as u64),
-                concurrency: 4,
-                coalesce: None,
-                identity: ObjectIdentity::named("full_vx"),
-            });
+            let obj = sched.register(ObjectSpec::new(
+                ObjectIdentity::named("full_vx"),
+                4,
+                None,
+                Some(vx_bytes.len() as u64),
+            ));
             let drv = Arc::new(MemoryObjectDriver::new());
             drv.insert(obj, vx_bytes.clone());
             let plan = open_vortex_plan_sync(&session, &sched, &drv, obj)?;
@@ -440,12 +440,12 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         };
         let full_pq_gets = {
             let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
-            let obj = sched.register(ObjectSpec {
-                len: Some(pq_bytes.len() as u64),
-                concurrency: 4,
-                coalesce: None,
-                identity: ObjectIdentity::named("full_pq"),
-            });
+            let obj = sched.register(ObjectSpec::new(
+                ObjectIdentity::named("full_pq"),
+                4,
+                None,
+                Some(pq_bytes.len() as u64),
+            ));
             let drv = Arc::new(MemoryObjectDriver::new());
             drv.insert(obj, pq_bytes.clone());
             let plan = open_parquet_plan_sync(&session, &sched, &drv, obj)?;
@@ -463,12 +463,12 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
 
         // --- 1A. Mid-Scan `DynamicFilter` on Vortex via async `RecordBatchStream` ---
         let vx_sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let vx_obj = vx_sched.register(ObjectSpec {
-            len: Some(vx_bytes.len() as u64),
-            concurrency: 4,
-            coalesce: None,
-            identity: ObjectIdentity::named("dyn_vx"),
-        });
+        let vx_obj = vx_sched.register(ObjectSpec::new(
+            ObjectIdentity::named("dyn_vx"),
+            4,
+            None,
+            Some(vx_bytes.len() as u64),
+        ));
         let vx_drv = Arc::new(MemoryObjectDriver::new());
         vx_drv.insert(vx_obj, vx_bytes.clone());
         let vx_plan = open_vortex_plan_sync(&session, &vx_sched, &vx_drv, vx_obj)?;
@@ -538,12 +538,12 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
 
         // --- 1B. Mid-Scan `DynamicFilter` (`InSet` + bounds) on Parquet via `SyncPullScanner` ---
         let pq_sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let pq_obj = pq_sched.register(ObjectSpec {
-            len: Some(pq_bytes.len() as u64),
-            concurrency: 4,
-            coalesce: None,
-            identity: ObjectIdentity::named("dyn_pq"),
-        });
+        let pq_obj = pq_sched.register(ObjectSpec::new(
+            ObjectIdentity::named("dyn_pq"),
+            4,
+            None,
+            Some(pq_bytes.len() as u64),
+        ));
         let pq_drv = Arc::new(MemoryObjectDriver::new());
         pq_drv.insert(pq_obj, pq_bytes.clone());
         let pq_plan = open_parquet_plan_sync(&session, &pq_sched, &pq_drv, pq_obj)?;
@@ -648,12 +648,12 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
 
         let budget = SegmentBudget::new(2 * 1024 * 1024);
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), Some(budget.clone())));
-        let obj = sched.register(ObjectSpec {
-            len: Some(pq_bytes.len() as u64),
-            concurrency: 4,
-            coalesce: None,
-            identity: ObjectIdentity::named("limit_100_pq"),
-        });
+        let obj = sched.register(ObjectSpec::new(
+            ObjectIdentity::named("limit_100_pq"),
+            4,
+            None,
+            Some(pq_bytes.len() as u64),
+        ));
         let drv = Arc::new(MemoryObjectDriver::new());
         drv.insert(obj, pq_bytes.clone());
         let plan = open_parquet_plan_sync(&session, &sched, &drv, obj)?;
@@ -717,12 +717,12 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
             IoLimits::default(),
             Some(drop_budget.clone()),
         ));
-        let drop_obj = drop_sched.register(ObjectSpec {
-            len: Some(pq_bytes.len() as u64),
-            concurrency: 4,
-            coalesce: None,
-            identity: ObjectIdentity::named("drop_stream_pq"),
-        });
+        let drop_obj = drop_sched.register(ObjectSpec::new(
+            ObjectIdentity::named("drop_stream_pq"),
+            4,
+            None,
+            Some(pq_bytes.len() as u64),
+        ));
         let drop_drv = Arc::new(MemoryObjectDriver::new());
         drop_drv.insert(drop_obj, pq_bytes.clone());
         let drop_plan = open_parquet_plan_sync(&session, &drop_sched, &drop_drv, drop_obj)?;
@@ -793,18 +793,18 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
             .map_err(|e| vortex_error::vortex_err!("{e}"))?;
 
         let async_sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let async_vx_id = async_sched.register(ObjectSpec {
-            len: Some(vx_bytes.len() as u64),
-            concurrency: 4,
-            coalesce: Some(CoalesceConfig::in_memory()),
-            identity: ObjectIdentity::named("hetero_async_vx"),
-        });
-        let async_pq_id = async_sched.register(ObjectSpec {
-            len: Some(pq_bytes.len() as u64),
-            concurrency: 4,
-            coalesce: Some(CoalesceConfig::in_memory()),
-            identity: ObjectIdentity::named("hetero_async_pq"),
-        });
+        let async_vx_id = async_sched.register(ObjectSpec::new(
+            ObjectIdentity::named("hetero_async_vx"),
+            4,
+            Some(CoalesceConfig::in_memory()),
+            Some(vx_bytes.len() as u64),
+        ));
+        let async_pq_id = async_sched.register(ObjectSpec::new(
+            ObjectIdentity::named("hetero_async_pq"),
+            4,
+            Some(CoalesceConfig::in_memory()),
+            Some(pq_bytes.len() as u64),
+        ));
         let obj_driver = Arc::new(ObjectStoreDriver::new(Arc::clone(&mem_store), None));
         obj_driver.register_path(async_vx_id, vx_path);
         obj_driver.register_path(async_pq_id, pq_path);
@@ -836,18 +836,18 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
 
         // --- Path B: Sync `SyncPullScanner` backed by `MemoryObjectDriver` ---
         let sync_sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let sync_vx_id = sync_sched.register(ObjectSpec {
-            len: Some(vx_bytes.len() as u64),
-            concurrency: 4,
-            coalesce: Some(CoalesceConfig::in_memory()),
-            identity: ObjectIdentity::named("hetero_sync_vx"),
-        });
-        let sync_pq_id = sync_sched.register(ObjectSpec {
-            len: Some(pq_bytes.len() as u64),
-            concurrency: 4,
-            coalesce: Some(CoalesceConfig::in_memory()),
-            identity: ObjectIdentity::named("hetero_sync_pq"),
-        });
+        let sync_vx_id = sync_sched.register(ObjectSpec::new(
+            ObjectIdentity::named("hetero_sync_vx"),
+            4,
+            Some(CoalesceConfig::in_memory()),
+            Some(vx_bytes.len() as u64),
+        ));
+        let sync_pq_id = sync_sched.register(ObjectSpec::new(
+            ObjectIdentity::named("hetero_sync_pq"),
+            4,
+            Some(CoalesceConfig::in_memory()),
+            Some(pq_bytes.len() as u64),
+        ));
         let mem_driver = Arc::new(MemoryObjectDriver::new());
         mem_driver.insert(sync_vx_id, vx_bytes.clone());
         mem_driver.insert(sync_pq_id, pq_bytes.clone());
@@ -930,12 +930,12 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
 
     {
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let obj = sched.register(ObjectSpec {
-            len: Some(const_pq.len() as u64),
-            concurrency: 2,
-            coalesce: None,
-            identity: ObjectIdentity::named("const_rg_pq"),
-        });
+        let obj = sched.register(ObjectSpec::new(
+            ObjectIdentity::named("const_rg_pq"),
+            2,
+            None,
+            Some(const_pq.len() as u64),
+        ));
         let drv = Arc::new(MemoryObjectDriver::new());
         drv.insert(obj, const_pq);
         let plan = open_parquet_plan_sync(&session, &sched, &drv, obj)?;

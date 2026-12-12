@@ -8,18 +8,18 @@ use datafusion::common::{DataFusionError, Result as DFResult};
 use futures::future::try_join_all;
 use rustc_hash::FxHashMap;
 use scandal::format::{Directory, FileFormat};
-use scandal::io::{IoScheduler, ObjectId};
+use scandal::io::ObjectId;
 use scandal::plan::IoCx;
 use scandal::plan::LazyNode;
-use scandal_tokio::SharedIoPump;
+
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_arrow::ArrowSessionExt;
 
 use super::table::{LiveRows, join_format_names};
 use super::{
-    ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider, drive_with_pump,
-    extract_file_int_bounds, normalize_exposed_schema, register_storage_objects,
-    register_storage_objects_with_runtime, registered_spec, vortex_to_df_err,
+    ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider, TableIo,
+    drive_with_pump, extract_file_int_bounds, normalize_exposed_schema, registered_spec,
+    vortex_to_df_err,
 };
 
 /// A file about to be registered: its format, and what else the table knows of it.
@@ -40,48 +40,17 @@ impl PendingFile {
     }
 }
 
-/// One query's worth of I/O over a table's objects.
-pub(super) struct RegistrationIo {
-    pub(super) scheduler: Arc<IoScheduler>,
-    pump: Arc<SharedIoPump>,
-    pub(super) objects: Vec<ObjectId>,
-}
-
-impl RegistrationIo {
-    pub(super) fn new(storage: &ScandalStorage, config: &ScandalTableConfig) -> DFResult<Self> {
-        let coalesce = config.effective_coalesce(storage);
-        if let Some(rt) = &config.runtime {
-            let specs = register_storage_objects_with_runtime(storage, rt, coalesce)
-                .map_err(vortex_to_df_err)?;
-            return Ok(Self {
-                scheduler: Arc::clone(rt.scheduler()),
-                pump: Arc::clone(rt.pump()),
-                objects: specs.into_iter().map(|(id, ..)| id).collect(),
-            });
-        }
-        let scheduler = Arc::new(IoScheduler::new(
-            config.io_limits.unwrap_or_default(),
-            config.build_budget(),
-        ));
-        let (driver, specs) =
-            register_storage_objects(storage, &scheduler, coalesce).map_err(vortex_to_df_err)?;
-        Ok(Self {
-            pump: SharedIoPump::new(Arc::clone(&scheduler), driver),
-            scheduler,
-            objects: specs.into_iter().map(|(id, ..)| id).collect(),
-        })
-    }
-
+impl TableIo {
     /// Opens `object` through `format`.
     pub(super) async fn open(
         &self,
         format: &dyn FileFormat,
         object: ObjectId,
     ) -> DFResult<Arc<dyn LazyNode>> {
-        let scope = self.scheduler.scope();
-        let mut session = self.scheduler.session(&scope);
-        let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));
-        let spec = registered_spec(&self.scheduler, object)?;
+        let scope = self.scheduler().scope();
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
+        let spec = registered_spec(self.scheduler(), object)?;
         drive_with_pump(format.open(&spec, &mut io), &self.pump)
             .await
             .map_err(vortex_to_df_err)
@@ -98,7 +67,8 @@ impl ScandalTableProvider {
     ) -> DFResult<Self> {
         let session = config.session();
         let _rt_guard = config.runtime.as_ref().map(|rt| rt.acquire_io_guard());
-        let io = RegistrationIo::new(&storage, &config)?;
+        let storage = storage.bind(config.runtime.as_ref());
+        let io = storage.io(&config, config.effective_coalesce(&storage));
         if io.objects.len() != files.len() {
             return Err(DataFusionError::Internal(format!(
                 "{} files registered over {} objects",
@@ -109,7 +79,7 @@ impl ScandalTableProvider {
         let opened = try_join_all(
             files
                 .iter()
-                .zip(&io.objects)
+                .zip(io.objects.iter())
                 .map(|(file, &object)| io.open(file.format.as_ref(), object)),
         )
         .await?;
@@ -134,7 +104,7 @@ impl ScandalTableProvider {
         let count = files.len();
         // The exec rebinds each file's plan to the file's own type.
         let mut directory = Directory::new(dtype).accepting_other_types();
-        for ((file, metadata), &object) in files.into_iter().zip(opened).zip(&io.objects) {
+        for ((file, metadata), &object) in files.into_iter().zip(opened).zip(io.objects.iter()) {
             let live = metadata.live_row_count();
             rows_exact &= live.is_some();
             total_rows = total_rows.saturating_add(live.unwrap_or_else(|| metadata.row_count()));
@@ -145,7 +115,7 @@ impl ScandalTableProvider {
                 kept.push(Arc::clone(&metadata));
                 directory.opened(metadata)
             } else {
-                directory.unopened(registered_spec(&io.scheduler, object)?, file.format)
+                directory.unopened(registered_spec(io.scheduler(), object)?, file.format)
             };
         }
         let file_int_bounds = if config.cache_metadata && kept.len() == count {

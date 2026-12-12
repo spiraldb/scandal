@@ -1311,8 +1311,8 @@ mod tests {
         let evidence = ConstantZone(dtype.clone());
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let scope = scheduler.scope();
-        let mut session = scheduler.session(&scope);
-        let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         let falsify = query.falsify_proof(0, None).expect("initial falsify proof");
         let satisfy = query.satisfy_proof(0, None).expect("initial satisfy proof");

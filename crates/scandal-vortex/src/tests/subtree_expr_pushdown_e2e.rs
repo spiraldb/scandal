@@ -244,8 +244,8 @@ fn eval_zone_proof(proof: &BoundExpression, col_dtype: &DType, zs: ZoneSummary, 
     };
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = sched.scope();
-    let mut sess = sched.session(&scope);
-    let mut io_cx = IoCx::new(&sched, &mut sess, Some(&scope));
+    let mut sess = scope.session();
+    let mut io_cx = IoCx::new(&scope, &mut sess);
     let mut exec_ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
     let bounds = ev.zone_bounds();
     EvidenceEvaluator::eval_proof_now(proof, &ev, &bounds, &mut io_cx, &mut exec_ctx)
@@ -1739,8 +1739,8 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
         )
         .with_known_file_size(Some(file_bytes.len() as u64));
         let scope = scheduler.scope();
-        let mut sess = scheduler.session(&scope);
-        let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
+        let mut sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut sess);
         let empty_q = ScanQuery::default();
         let expanded = scandal::plan::LazyNode::expand(
             &lazy_file,

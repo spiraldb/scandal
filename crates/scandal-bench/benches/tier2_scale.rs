@@ -1448,9 +1448,9 @@ async fn run_single_scandal_parquet(
     let local_fd: Option<(Arc<File>, u64)> = None;
 
     let open_scope = scheduler.scope();
-    let mut open_sess = scheduler.session(&open_scope);
+    let mut open_sess = open_scope.session();
     let plan = {
-        let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&open_scope));
+        let mut io_cx = IoCx::new(&open_scope, &mut open_sess);
         let morsel_target = if is_agg {
             None
         } else if matches!(mode, QueryMode::VectorTagLt { .. }) {
@@ -1531,7 +1531,7 @@ async fn run_single_scandal_parquet(
     let workers_n = num_workers.max(1).min(morsel_cap);
 
     let retain_scope = scheduler.scope();
-    let mut retain_sess = scheduler.session(&retain_scope);
+    let mut retain_sess = retain_scope.session();
     let is_heavy_filtered = matches!(
         mode,
         QueryMode::VectorTagLt { .. } | QueryMode::VariantTenantFilter { .. }
@@ -1554,7 +1554,7 @@ async fn run_single_scandal_parquet(
                 builder.add_announce(r.target);
             }
             let _ = retain_sess.submit_batch(builder, Priority::Demand);
-            scheduler.flush(&mut retain_sess, Some(&retain_scope));
+            retain_scope.flush(&mut retain_sess);
         }
     } else {
         let unioned_flt: ColMask;
@@ -1570,7 +1570,7 @@ async fn run_single_scandal_parquet(
         for r in reqs {
             let _ = retain_sess.submit(r.target, IoIntent::Prefetch);
         }
-        scheduler.flush(&mut retain_sess, Some(&retain_scope));
+        retain_scope.flush(&mut retain_sess);
     }
 
     let scan = Arc::new(Scan::open_with_scheduler(
@@ -2060,9 +2060,9 @@ async fn run_single_scandal_vortex(
 
     let (dtype, plan) = {
         let scope = scheduler.scope();
-        let mut io_sess = scheduler.session(&scope);
+        let mut io_sess = scope.session();
         let mut open_fut = Box::pin(async {
-            let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+            let mut io_cx = IoCx::new(&scope, &mut io_sess);
             let node = VortexFileNode::open(&spec, session.clone(), &mut io_cx).await?;
             let blueprint = match &pre_blueprint {
                 Some(bp) => Arc::clone(bp),

@@ -114,8 +114,8 @@ mod tests {
 
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let scope = scheduler.scope();
-        let mut session = scheduler.session(&scope);
-        let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
         let plan = plan
             .preload_deletes(&mut io)
             .now_or_never()

@@ -1,10 +1,8 @@
 //! `ListLowerer` and `ListViewLowerer` lowering Vortex `List` (`vortex.list`) and
 //! `ListView` (`vortex.listview`) layouts into `scandal::Plan`.
 
-use std::future::poll_fn;
 use std::ops::Range;
 use std::sync::Arc;
-use std::task::Poll;
 
 use futures::future::BoxFuture;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -20,9 +18,7 @@ use vortex_layout::{LayoutId, LayoutRef};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
-use scandal::io::{
-    IoRequest, MemoryPlacement, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
-};
+use scandal::io::{IoRequest, MemoryPlacement, Priority, ReadBatchBuilder, ReadTarget};
 use scandal::kernel::{ObjectLatencyProfile, RowSet};
 use scandal::morsel::{CanonicalSlots, ColumnCache};
 use scandal::plan::{EvalCx, Field, FieldMask, FieldMaskOps, IoCx, NestedNode, Plan, ReadBuffers};
@@ -272,8 +268,8 @@ impl NestedNode for VortexListViewNestedNode {
             }
 
             let scope = scheduler.scope();
-            let mut owned_sess = scheduler.session(&scope);
-            let mut sub_io = IoCx::new(&scheduler, &mut owned_sess, Some(&scope));
+            let mut owned_sess = scope.session();
+            let mut sub_io = IoCx::new(&scope, &mut owned_sess);
             sub_io.set_late_mat_gate(late_mat_gate);
 
             let all_masks = [FieldMask::All];
@@ -667,23 +663,7 @@ async fn fetch_leaf_buffers(reqs: &[IoRequest], io: &mut IoCx<'_>) -> VortexResu
     }
     let batch = builder.submit_into(io.session_mut(), Priority::Demand);
     io.flush();
-    let handles = poll_fn(|cx| {
-        loop {
-            match batch.poll() {
-                ReadBatchStep::Ready(Ok(bufs)) => return Poll::Ready(Ok(bufs)),
-                ReadBatchStep::Ready(Err(err)) => {
-                    return Poll::Ready(Err(vortex_err!("{err}")));
-                }
-                ReadBatchStep::Blocked(waiter) => {
-                    if waiter.register(cx.waker().clone()) {
-                        continue;
-                    }
-                    return Poll::Pending;
-                }
-            }
-        }
-    })
-    .await?;
+    let handles = batch.wait().await?;
     vortex_ensure!(
         handles.len() == unique.len(),
         "ReadBatch returned {} buffers for {} unique targets",
@@ -1435,8 +1415,8 @@ mod tests {
         //    only `x` is projected).
         let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let scope = sched.scope();
-        let mut io_sess = sched.session(&scope);
-        let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
+        let mut io_sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut io_sess);
         let mask_x = FieldMask::Exact(
             FieldPath::root()
                 .push(Field::ElementType)

@@ -57,10 +57,10 @@ impl<Out: Send + 'static> NodeTask<Out> {
             + Send
             + 'static,
     {
-        let mut session = scope.scheduler().session(&scope);
+        let mut session = scope.session();
         let flushed_fetches = session.flushed_fetches_counter();
         let future = Box::pin(async move {
-            let mut io = IoCx::new(scope.scheduler(), &mut session, Some(&scope));
+            let mut io = IoCx::new(&scope, &mut session);
             start(&owner, &arg, &mut io).await
         });
         Self {

@@ -9,6 +9,7 @@ use rustc_hash::FxBuildHasher;
 
 use super::object::ObjectId;
 use super::scheduler::IoScheduler;
+use super::session::IoSession;
 
 /// Compact identifier for an [`IoScope`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -57,13 +58,29 @@ impl IoScope {
         &self.scheduler
     }
 
+    /// Create a session for this scope. Its requests are withdrawn when the
+    /// scope is cleared, even if the session or its completion handles survive.
+    #[must_use]
+    pub fn session(&self) -> IoSession {
+        self.scheduler.session(self)
+    }
+
+    /// Publish staged requests and releases. Tracking cancellation is mandatory.
+    /// Retention of fetched bytes is a separate, per-request choice.
+    ///
+    /// # Panics
+    /// Panics if the session belongs to a different scope.
+    pub fn flush(&self, session: &mut IoSession) {
+        self.scheduler.flush(session, self);
+    }
+
     /// Records that `object` had interests registered under this scope.
-    pub fn record_touched(&self, object: ObjectId) {
+    pub(super) fn record_touched(&self, object: ObjectId) {
         self.touched.lock().insert(object);
     }
 
     /// Synchronously purges all `Announce`, `Prefetch`, `EntryState::Held`, and gap-slab interests
-    /// recorded under this scope without waiting for all `Arc<IoScope>` clones to drop.
+    /// recorded under this scope and fails outstanding published fetches.
     pub fn clear(&self) {
         let objects: Vec<ObjectId> = self.touched.lock().drain().collect();
         if !objects.is_empty() {

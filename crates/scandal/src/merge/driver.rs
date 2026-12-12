@@ -100,7 +100,6 @@ pub struct Merge<K = i64> {
     combine_mode: CombineMode,
     state: MergeState,
     wave: MergeWave<K>,
-    scheduler: Arc<IoScheduler>,
     io_scope: IoScope,
     io_session: IoSession,
     canonical_slots: CanonicalSlots,
@@ -165,7 +164,7 @@ impl<K: MergeKey> Merge<K> {
         scheduler: Arc<IoScheduler>,
     ) -> Self {
         let io_scope = scheduler.scope();
-        let io_session = scheduler.session(&io_scope);
+        let io_session = io_scope.session();
         let run_states = runs
             .into_iter()
             .map(|(plan, opt_spans)| {
@@ -200,7 +199,6 @@ impl<K: MergeKey> Merge<K> {
                 MergeState::Done
             },
             wave: MergeWave::Idle,
-            scheduler,
             io_scope,
             io_session,
             canonical_slots: CanonicalSlots::new(),
@@ -225,8 +223,7 @@ impl<K: MergeKey> Merge<K> {
         }
         self.stats.zone_meta_io_requests += fetches.len();
         let batch = self.io_session.submit_batch(builder, Priority::Pioneer);
-        self.scheduler
-            .flush(&mut self.io_session, Some(&self.io_scope));
+        self.io_scope.flush(&mut self.io_session);
         self.state = MergeState::LoadingZones;
         self.wave = MergeWave::LazyZoneMeta(LazyZoneMetaWave {
             batch,
@@ -397,8 +394,7 @@ impl<K: MergeKey> Merge<K> {
             targets.push(req.target);
         }
         let batch = self.io_session.submit_batch(builder, Priority::Demand);
-        self.scheduler
-            .flush(&mut self.io_session, Some(&self.io_scope));
+        self.io_scope.flush(&mut self.io_session);
         self.state = MergeState::FetchingKeys;
         self.wave = MergeWave::Keys(PendingKeyWave {
             window_rows,
@@ -639,8 +635,7 @@ impl<K: MergeKey> Merge<K> {
             targets.push(req.target);
         }
         let batch = self.io_session.submit_batch(builder, Priority::Demand);
-        self.scheduler
-            .flush(&mut self.io_session, Some(&self.io_scope));
+        self.io_scope.flush(&mut self.io_session);
         self.state = MergeState::FetchingPayloads;
         self.wave = MergeWave::Payloads(PendingPayloadWave {
             abs_winning_rows,

@@ -12,7 +12,7 @@ use scandal::plan::LazyNode;
 use scandal_iceberg::IcebergTable;
 use vortex_arrow::ArrowSessionExt;
 
-use super::register::{RegistrationIo, exposed_schema};
+use super::register::exposed_schema;
 use super::table::{LiveRows, join_format_names};
 use super::{
     ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider,
@@ -44,20 +44,23 @@ impl ScandalTableProvider {
             .iter()
             .map(|entry| entry.format(&session, &config))
             .collect::<DFResult<Vec<Arc<dyn FileFormat>>>>()?;
-        let storage = ScandalStorage::ObjectStore {
+        let (storage, namespace) = ScandalStorage::object_store(
             store,
-            objects: entries
+            entries
                 .iter()
                 .map(|entry| entry.data_file.clone())
-                .collect(),
-            sidecars: entries
+                .collect::<Vec<_>>(),
+        )
+        .with_sidecars(
+            entries
                 .iter()
                 .filter_map(IcebergPartitionEntry::deletes_object)
                 .collect(),
-        };
+        );
+        let storage = storage.bind(config.runtime.as_ref());
 
         let _rt_guard = config.runtime.as_ref().map(|rt| rt.acquire_io_guard());
-        let io = RegistrationIo::new(&storage, &config)?;
+        let io = storage.io(&config, config.effective_coalesce(&storage));
         let dtype = match &config.arrow_schema {
             Some(schema) => session
                 .arrow()
@@ -79,10 +82,11 @@ impl ScandalTableProvider {
         let files = entries
             .into_iter()
             .zip(formats)
-            .zip(&io.objects)
+            .zip(io.objects.iter())
             .map(|((entry, format), &object)| {
                 Ok(Arc::new(entry.into_data_file(
-                    registered_spec(&io.scheduler, object)?,
+                    registered_spec(io.scheduler(), object)?,
+                    &namespace,
                     format,
                     &dtype,
                 )))

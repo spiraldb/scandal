@@ -1,39 +1,67 @@
 //! Multi-driver [`RuntimeIoRouter`] multiplexing `ObjectId`s across local, memory, and cloud stores.
 
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use tokio::runtime::Handle as TokioHandle;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{SharedVortexResult, vortex_err};
 
 use crate::ObjectStoreDriver;
+use crate::object_store_driver::ObjectRevision;
 use scandal::budget::S3FifoCache;
-use scandal::cache::{CacheWriterGuard, ScanKvCache};
+use scandal::cache::{CacheKey, ScanKvCache};
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{IoScheduler, MemoryPlacement, ObjectId, PhysicalRead, ReadResult};
 use scandal::kernel::ObjectLatencyProfile;
 
-/// Block-aligned [`S3FifoCache`] keyed by `(ObjectId, block_idx)` storing detached [`ByteBuffer`] blocks.
-pub type RuntimeBlockCache = S3FifoCache<(ObjectId, u64), ByteBuffer>;
+/// Versioned blocks outlive the route that filled them. Other blocks are private
+/// to one registration, even when routers share a cache and reuse an ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum RuntimeBlockKey {
+    Versioned(CacheKey),
+    Route {
+        generation: u64,
+        block_index: u64,
+        block_size: u64,
+    },
+}
 
-type RegisteredRoute = (Arc<dyn HostIoDriver>, bool);
-type RouteTable = FxHashMap<ObjectId, RegisteredRoute>;
+/// Block-aligned [`S3FifoCache`] storing detached [`ByteBuffer`] blocks.
+pub type RuntimeBlockCache = S3FifoCache<RuntimeBlockKey, ByteBuffer>;
+
+static NEXT_ROUTE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+struct RegisteredRoute {
+    driver: Arc<dyn HostIoDriver>,
+    is_async: bool,
+    meta: RegisteredObjectMeta,
+}
+#[derive(Default)]
+struct RouteTable {
+    active: FxHashMap<ObjectId, RegisteredRoute>,
+    // A rebind can replace a shared driver that still owns an ID mapping.
+    // Remember it until retirement without prolonging its lifetime.
+    displaced: FxHashMap<ObjectId, Vec<Weak<dyn HostIoDriver>>>,
+}
 type StoreDriverTable = FxHashMap<usize, Weak<ObjectStoreDriver>>;
 type BlockCacheSlot = (Arc<RuntimeBlockCache>, u64);
 type KvCacheSlot = (Arc<ScanKvCache>, u64);
 
 #[derive(Copy, Clone, Debug)]
 pub(super) struct RegisteredObjectMeta {
+    pub(super) generation: u64,
     pub(super) known_size: Option<u64>,
     pub(super) cacheable: bool,
 }
@@ -49,11 +77,9 @@ pub struct RuntimeIoRouter {
     memory_driver: Arc<MemoryObjectDriver>,
     store_drivers: RwLock<StoreDriverTable>,
     routes: RwLock<RouteTable>,
-    object_meta: RwLock<FxHashMap<ObjectId, RegisteredObjectMeta>>,
     pub(super) block_cache: Option<BlockCacheSlot>,
     pub(super) kv_cache: Option<KvCacheSlot>,
     scheduler: Weak<IoScheduler>,
-    writer_guard: Option<Arc<Mutex<Option<CacheWriterGuard>>>>,
     async_route_count: AtomicUsize,
 }
 
@@ -66,7 +92,7 @@ impl Default for RuntimeIoRouter {
 impl fmt::Debug for RuntimeIoRouter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RuntimeIoRouter")
-            .field("registered_objects", &self.routes.read().len())
+            .field("registered_objects", &self.routes.read().active.len())
             .field("has_block_cache", &self.block_cache.is_some())
             .field("has_kv_cache", &self.kv_cache.is_some())
             .field("is_synchronous", &self.is_synchronous())
@@ -84,14 +110,13 @@ impl RuntimeIoRouter {
     /// Creates a `RuntimeIoRouter` with an optional `(block_cache, block_size_bytes)`.
     #[must_use]
     pub fn with_block_cache(block_cache: Option<(Arc<RuntimeBlockCache>, usize)>) -> Self {
-        Self::with_caches(block_cache, None, Weak::new(), None)
+        Self::with_caches(block_cache, None, Weak::new())
     }
 
     pub(super) fn with_caches(
         block_cache: Option<(Arc<RuntimeBlockCache>, usize)>,
         kv_cache: Option<(Arc<ScanKvCache>, usize)>,
         scheduler: Weak<IoScheduler>,
-        writer_guard: Option<Arc<Mutex<Option<CacheWriterGuard>>>>,
     ) -> Self {
         let normalized_bc = block_cache.and_then(|(cache, blk)| {
             if cache.is_disabled() {
@@ -111,40 +136,15 @@ impl RuntimeIoRouter {
             local_driver: Arc::new(LocalFileDriver::new()),
             memory_driver: Arc::new(MemoryObjectDriver::new()),
             store_drivers: RwLock::new(FxHashMap::default()),
-            routes: RwLock::new(FxHashMap::default()),
-            object_meta: RwLock::new(FxHashMap::default()),
+            routes: RwLock::new(RouteTable::default()),
             block_cache: normalized_bc,
             kv_cache: normalized_kv,
             scheduler,
-            writer_guard,
             async_route_count: AtomicUsize::new(0),
         }
     }
 
-    pub(super) fn ensure_kv_writer_started(&self) {
-        let Some((kv, _)) = &self.kv_cache else {
-            return;
-        };
-        let Some(guard_slot) = &self.writer_guard else {
-            return;
-        };
-        if guard_slot.lock().is_some() {
-            return;
-        }
-        if let Ok(handle) = TokioHandle::try_current() {
-            let mut lock = guard_slot.lock();
-            if lock.is_none() {
-                *lock = Some(kv.spawn_scoped_background_writer(&handle));
-            }
-        }
-    }
-
     pub(super) fn resolve_object_rtt_ns(&self, pr: &PhysicalRead, drv_is_sync: bool) -> u64 {
-        if let Some(p) = pr.identity.decode_latency_hint()
-            && p.rtt_ns > 0
-        {
-            return p.rtt_ns;
-        }
         if let Some(sched) = self.scheduler.upgrade()
             && let Some(p) = sched.latency_profile(pr.object)
             && p.rtt_ns > 0
@@ -161,7 +161,7 @@ impl RuntimeIoRouter {
     /// Number of currently routed [`ObjectId`]s.
     #[must_use]
     pub fn registered_count(&self) -> usize {
-        self.routes.read().len()
+        self.routes.read().active.len()
     }
 
     /// Number of live [`ObjectStoreDriver`] instances currently retained via active routes.
@@ -190,18 +190,35 @@ impl RuntimeIoRouter {
         &self,
         id: ObjectId,
         driver: Arc<dyn HostIoDriver>,
-        meta: RegisteredObjectMeta,
+        known_size: Option<u64>,
+        cacheable: bool,
     ) {
         let is_async = !driver.is_synchronous();
-        self.object_meta.write().insert(id, meta);
+        let route = RegisteredRoute {
+            driver,
+            is_async,
+            meta: RegisteredObjectMeta {
+                generation: NEXT_ROUTE_GENERATION.fetch_add(1, Ordering::Relaxed),
+                known_size,
+                cacheable,
+            },
+        };
         let replaced = {
             let mut routes = self.routes.write();
-            let prev = routes.insert(id, (driver, is_async));
-            match (&prev, is_async) {
-                (Some((_, true)), false) => {
+            let prev = routes.active.insert(id, route);
+            if let Some(old) = &prev
+                && !Arc::ptr_eq(&old.driver, &routes.active[&id].driver)
+            {
+                let previous = routes.displaced.entry(id).or_default();
+                let weak = Arc::downgrade(&old.driver);
+                previous.retain(|driver| driver.strong_count() > 0 && !driver.ptr_eq(&weak));
+                previous.push(weak);
+            }
+            match (prev.as_ref().is_some_and(|old| old.is_async), is_async) {
+                (true, false) => {
                     self.async_route_count.fetch_sub(1, Ordering::AcqRel);
                 }
-                (None | Some((_, false)), true) => {
+                (false, true) => {
                     self.async_route_count.fetch_add(1, Ordering::AcqRel);
                 }
                 _ => {}
@@ -214,16 +231,27 @@ impl RuntimeIoRouter {
     /// Unregisters `id` from this router and its backing driver (closing open local file descriptors,
     /// releasing memory buffers, or pruning `ObjectStore` path mappings and expired [`Weak`] store drivers).
     pub fn unregister(&self, id: ObjectId) -> bool {
-        let _ = self.object_meta.write().remove(&id);
-        let removed = self.routes.write().remove(&id);
-        let Some((drv, was_async)) = removed else {
+        let (removed, displaced) = {
+            let mut routes = self.routes.write();
+            (routes.active.remove(&id), routes.displaced.remove(&id))
+        };
+        let Some(route) = removed else {
             return false;
         };
-        if was_async {
+        if route.is_async {
             self.async_route_count.fetch_sub(1, Ordering::AcqRel);
         }
-        drv.unregister_object(id);
-        drop(drv);
+        for old in displaced
+            .into_iter()
+            .flatten()
+            .filter_map(|weak| weak.upgrade())
+        {
+            if !Arc::ptr_eq(&old, &route.driver) {
+                old.unregister_object(id);
+            }
+        }
+        route.driver.unregister_object(id);
+        drop(route);
         if !self.store_drivers.read().is_empty() {
             self.store_drivers
                 .write()
@@ -244,29 +272,22 @@ impl RuntimeIoRouter {
         driver: Arc<dyn HostIoDriver>,
         known_size: Option<u64>,
     ) {
-        self.insert_route(
-            id,
-            driver,
-            RegisteredObjectMeta {
-                known_size,
-                cacheable: true,
-            },
-        );
+        self.insert_route(id, driver, known_size, true);
     }
 
     /// Opens a local file on the shared `pread` [`LocalFileDriver`] and binds it to `id`.
     pub fn register_local_file(&self, id: ObjectId, path: impl AsRef<Path>) -> io::Result<u64> {
-        let len = self.local_driver.register_file(id, path)?;
-        let drv: Arc<dyn HostIoDriver> = Arc::clone(&self.local_driver) as Arc<dyn HostIoDriver>;
-        self.insert_route(
-            id,
-            drv,
-            RegisteredObjectMeta {
-                known_size: Some(len),
-                cacheable: false,
-            },
-        );
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        self.register_open_file(id, Arc::new(file), len);
         Ok(len)
+    }
+
+    /// Binds an open file and its known length without reopening the path.
+    pub fn register_open_file(&self, id: ObjectId, file: Arc<File>, len: u64) {
+        self.local_driver.insert(id, file, len);
+        let drv: Arc<dyn HostIoDriver> = Arc::clone(&self.local_driver) as Arc<dyn HostIoDriver>;
+        self.insert_route(id, drv, Some(len), false);
     }
 
     /// Binds an in-memory `Bytes` object to `id`.
@@ -274,14 +295,7 @@ impl RuntimeIoRouter {
         let len = u64::try_from(data.len()).unwrap_or(0);
         self.memory_driver.insert(id, data);
         let drv: Arc<dyn HostIoDriver> = Arc::clone(&self.memory_driver) as Arc<dyn HostIoDriver>;
-        self.insert_route(
-            id,
-            drv,
-            RegisteredObjectMeta {
-                known_size: Some(len),
-                cacheable: false,
-            },
-        );
+        self.insert_route(id, drv, Some(len), false);
     }
 
     /// Binds `(store, path)` to `id`, reusing one [`ObjectStoreDriver`] per live `ObjectStore` instance.
@@ -302,6 +316,17 @@ impl RuntimeIoRouter {
         path: ObjectPath,
         size: Option<u64>,
     ) {
+        self.register_store_revision(id, store, path, size, None);
+    }
+
+    pub(super) fn register_store_revision(
+        &self,
+        id: ObjectId,
+        store: Arc<dyn ObjectStore>,
+        path: ObjectPath,
+        size: Option<u64>,
+        revision: Option<Arc<ObjectRevision>>,
+    ) {
         let store_key = Arc::as_ptr(&store).addr();
         let store_drv = {
             let fast = self
@@ -319,38 +344,27 @@ impl RuntimeIoRouter {
                     } else {
                         let rt_handle = TokioHandle::try_current().ok();
                         let created =
-                            Arc::new(ObjectStoreDriver::new(Arc::clone(&store), rt_handle));
+                            Arc::new(ObjectStoreDriver::routed(Arc::clone(&store), rt_handle));
                         map.insert(store_key, Arc::downgrade(&created));
                         created
                     }
                 }
             }
         };
-        store_drv.register_path(id, path);
-        let drv: Arc<dyn HostIoDriver> = store_drv;
-        self.insert_route(
-            id,
-            drv,
-            RegisteredObjectMeta {
-                known_size: size,
-                cacheable: true,
-            },
-        );
+        store_drv.register_path_with_revision(id, path, revision);
+        self.insert_route(id, store_drv, size, true);
     }
 
-    pub(super) fn lookup_driver(&self, id: ObjectId) -> Option<Arc<dyn HostIoDriver>> {
-        self.routes.read().get(&id).map(|(drv, _)| Arc::clone(drv))
+    fn lookup_route(&self, id: ObjectId) -> Option<RegisteredRoute> {
+        self.routes.read().active.get(&id).cloned()
     }
 
-    pub(super) fn lookup_meta(&self, id: ObjectId) -> Option<RegisteredObjectMeta> {
-        self.object_meta.read().get(&id).copied()
-    }
-
-    pub(super) fn record_known_size(&self, id: ObjectId, total_size: u64) {
-        if let Some(entry) = self.object_meta.write().get_mut(&id)
-            && entry.known_size.is_none()
+    pub(super) fn record_known_size(&self, id: ObjectId, generation: u64, total_size: u64) {
+        if let Some(route) = self.routes.write().active.get_mut(&id)
+            && route.meta.generation == generation
+            && route.meta.known_size.is_none()
         {
-            entry.known_size = Some(total_size);
+            route.meta.known_size = Some(total_size);
         }
     }
 }
@@ -366,17 +380,17 @@ impl HostIoDriver for RuntimeIoRouter {
 
     fn execute_read_sync(&self, pr: PhysicalRead) -> Option<SharedVortexResult<ReadResult>> {
         let obj = pr.object;
-        let Some(drv) = self.lookup_driver(obj) else {
+        let Some(RegisteredRoute {
+            driver: drv, meta, ..
+        }) = self.lookup_route(obj)
+        else {
             return Some(Err(Arc::new(vortex_err!(
                 "RuntimeIoRouter missing driver for {:?}",
                 obj
             ))));
         };
         let drv_is_sync = drv.is_synchronous();
-        if pr.placement == MemoryPlacement::Host
-            && let Some(meta) = self.lookup_meta(obj)
-            && meta.cacheable
-        {
+        if pr.placement == MemoryPlacement::Host && meta.cacheable {
             if let Some((cache, block_size)) = &self.block_cache {
                 return self.execute_cached_sync(&drv, drv_is_sync, cache, *block_size, meta, pr);
             }
@@ -403,9 +417,11 @@ impl HostIoDriver for RuntimeIoRouter {
         pr: PhysicalRead,
         scheduler: Option<&'a IoScheduler>,
     ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
-        self.ensure_kv_writer_started();
         let obj = pr.object;
-        let Some(drv) = self.lookup_driver(obj) else {
+        let Some(RegisteredRoute {
+            driver: drv, meta, ..
+        }) = self.lookup_route(obj)
+        else {
             return Box::pin(async move {
                 Err(Arc::new(vortex_err!(
                     "RuntimeIoRouter missing driver for {:?}",
@@ -415,7 +431,6 @@ impl HostIoDriver for RuntimeIoRouter {
         };
         if pr.placement == MemoryPlacement::Host
             && (self.block_cache.is_some() || self.kv_cache.is_some())
-            && let Some(meta) = self.lookup_meta(obj)
             && meta.cacheable
         {
             let l1_cache = self.block_cache.as_ref().map(|(c, _)| Arc::clone(c));

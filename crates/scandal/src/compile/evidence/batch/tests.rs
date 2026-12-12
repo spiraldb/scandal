@@ -87,8 +87,8 @@ impl EvidenceSource for Source {
 fn mixed_hits_preserve_slot_order_unknown_zones_and_dynamic_rebinding() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
-    let mut session = scheduler.session(&scope);
-    let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let source = Source::default();
     let bounds = source.zone_bounds();
@@ -143,8 +143,8 @@ fn mixed_hits_preserve_slot_order_unknown_zones_and_dynamic_rebinding() -> Vorte
 fn wrong_window_cache_hits_cannot_discard_a_zone() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
-    let mut session = scheduler.session(&scope);
-    let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let root = BoundExpression::new_root(DType::Primitive(PType::I32, Nullability::Nullable));
     let proof = CompiledProof::compile(lt(

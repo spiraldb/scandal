@@ -69,16 +69,7 @@ impl ChunkIndexes<'_> {
         let mut fetched = if missing.is_empty() {
             Vec::new()
         } else {
-            let scheduler = Arc::clone(io.scheduler());
-            ParquetRangeSlicer::fetch_ranges(
-                object,
-                &missing,
-                Priority::Pioneer,
-                &scheduler,
-                io.session_mut(),
-                None,
-            )
-            .await?
+            ParquetRangeSlicer::fetch_ranges(object, &missing, Priority::Pioneer, io).await?
         }
         .into_iter();
 

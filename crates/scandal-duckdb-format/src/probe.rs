@@ -31,9 +31,7 @@ use crate::codec::DuckDbColumnDecoder;
 use crate::deser::{MetaBlockPointer, MetaReadError, MetadataBlockStore};
 use crate::header::{BLOCK_START, DuckDbChecksum, DuckDbFileHeader};
 use crate::lazy::DuckDbOpenOptions;
-use crate::plan::{
-    DuckDbColumnLeaf, DuckDbDatabase, DuckDbPlanBuilder, await_read_batch, submit_targets_sync,
-};
+use crate::plan::{DuckDbColumnLeaf, DuckDbDatabase, DuckDbPlanBuilder};
 use crate::types::{DuckDbCompression, DuckDbStatValue, DuckDbStats};
 
 const DEFAULT_DUCKDB_DATA_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -293,8 +291,8 @@ impl DuckDbDatabase {
             );
             Bytes::from_owner(host.slice(0..hdr_usize))
         } else {
-            let batch = submit_targets_sync(&[hdr_target], Priority::Pioneer, io);
-            let handles = await_read_batch(batch).await?;
+            let batch = io.submit_fetch([hdr_target], Priority::Pioneer);
+            let handles = batch.wait().await?;
             let host = handles[0]
                 .as_host_opt()
                 .ok_or_else(|| vortex_err!("Expected host BufferHandle for header read"))?;
@@ -578,8 +576,8 @@ async fn fetch_or_pin_meta_blocks(
     order_idx.sort_unstable_by_key(|&i| uncached_ids[i]);
     let sorted_targets: Vec<ReadTarget> = order_idx.iter().map(|&i| uncached_targets[i]).collect();
 
-    let batch = submit_targets_sync(&sorted_targets, Priority::Pioneer, io);
-    let handles = await_read_batch(batch).await?;
+    let batch = io.submit_fetch(sorted_targets.iter().copied(), Priority::Pioneer);
+    let handles = batch.wait().await?;
 
     for (&orig_i, handle) in order_idx.iter().zip(handles.iter()) {
         let bid = uncached_ids[orig_i];

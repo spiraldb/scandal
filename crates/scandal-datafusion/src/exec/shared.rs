@@ -5,12 +5,13 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use crate::provider::TableIo;
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder};
 use parking_lot::Mutex;
 use scandal::host::HostScanTelemetry;
 use scandal::io::IoScope;
 use scandal::scan::Scan;
-use scandal_tokio::{IoPumpMetrics, SharedIoPump};
+use scandal_tokio::IoPumpMetrics;
 use tokio::sync::OnceCell;
 
 #[derive(Clone, Debug, Default)]
@@ -162,7 +163,7 @@ impl ExecStreamTicket {
             }
             *self.last_telemetry.lock() = Some(ScandalExecTelemetry {
                 scan: state.telemetry(),
-                pump: state.pump.metrics(),
+                pump: state.io.pump.metrics(),
             });
             self.slots.created_streams.store(0, Ordering::Release);
             *self.shared_state_slot.lock() = Arc::new(OnceCell::new());
@@ -179,7 +180,7 @@ impl Drop for ExecStreamTicket {
 pub(crate) struct SharedScanState {
     pub(crate) scan: Mutex<Option<Arc<Scan>>>,
     pub(crate) final_telemetry: Mutex<Option<HostScanTelemetry>>,
-    pub(crate) pump: Arc<SharedIoPump>,
+    pub(crate) io: TableIo,
     pub(crate) announce_scope: Mutex<Option<IoScope>>,
 }
 

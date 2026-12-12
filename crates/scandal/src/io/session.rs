@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use vortex_array::buffer::BufferHandle;
-use vortex_error::SharedVortexResult;
+use vortex_error::{SharedVortexResult, vortex_err};
 
 use crate::sync::{WaitQueue, Waiter};
 
@@ -63,7 +63,7 @@ pub struct SessionId(pub u32);
 /// Worker-local swap-buffer I/O session (`DESIGN.md` §4.1, `PR #12594`).
 ///
 /// Stages `submits` and `releases` locally with zero atomic/mutex overhead per request, then
-/// swaps them into `flushing` / `releasing` inside `IoScheduler::flush(&mut session)` so vector
+/// swaps them into `flushing` / `releasing` inside `IoScope::flush(&mut session)` so vector
 /// capacities are recycled across morsels (~0 steady-state allocations!).
 pub struct IoSession {
     id: SessionId,
@@ -77,12 +77,22 @@ pub struct IoSession {
     pub(crate) local_ready: Vec<Completion>,
     bytes_held: Arc<AtomicUsize>,
     pub(crate) flushed_fetches: Arc<AtomicUsize>,
-    active_sessions: Arc<AtomicUsize>,
+    pub(super) active_sessions: Arc<AtomicUsize>,
 }
 
 impl Drop for IoSession {
     fn drop(&mut self) {
         self.active_sessions.fetch_sub(1, Ordering::AcqRel);
+        // Published slots belong to the scope. Only this session can settle
+        // batches that never made it to a flush.
+        let mut cancelled = None;
+        for (_, sink) in self.submits.drain(..) {
+            if let Some((batch, slot)) = sink {
+                let error = cancelled
+                    .get_or_insert_with(|| Arc::new(vortex_err!("unpublished batch cancelled")));
+                batch.complete_slot(slot, Err(Arc::clone(error)));
+            }
+        }
     }
 }
 
@@ -173,13 +183,15 @@ impl IoSession {
         builder.submit_into(self, priority)
     }
 
-    /// Stages withdrawal / release of `Announce` or `Held` interest on `target` (zero locks).
+    /// Withdraw published interest in this host target for the whole scope on
+    /// the next flush. Outstanding fetches receive a cancellation error.
+    /// Releases are processed before new submissions in the same flush.
     #[inline]
     pub fn release(&mut self, target: ReadTarget) {
         self.release_placed(target, MemoryPlacement::Host);
     }
 
-    /// Stages withdrawal / release of `Announce` or `Held` interest on `(target, placement)` (zero locks).
+    /// Like [`Self::release`] for the specified placement.
     #[inline]
     pub fn release_placed(&mut self, target: ReadTarget, placement: MemoryPlacement) {
         self.releases.push((target, placement));

@@ -125,8 +125,8 @@ fn parts_place_pruned_and_nested_pieces_in_the_row_domain() -> VortexResult<()> 
     ]);
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
-    let mut session = scheduler.session(&scope);
-    let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
     let request = ScanRequest::new(Arc::new(Blueprint::project_all(&int(), None)));
     let parts = table
         .expand_parts(&request, &mut io, 2)
@@ -155,8 +155,8 @@ fn estimated_children_cannot_assign_addresses_even_when_the_estimate_is_zero() {
     ]);
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
-    let mut session = scheduler.session(&scope);
-    let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
     let request = ScanRequest::new(Arc::new(Blueprint::project_all(&int(), None))).with_needs(
         crate::format::ScanNeeds {
             row_address: true,

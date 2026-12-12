@@ -4059,6 +4059,7 @@ dependencies = [
  "rustc-hash",
  "scandal",
  "tokio",
+ "uuid",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",

@@ -19,6 +19,8 @@ use crate::io::types::{
 
 use super::IoScheduler;
 
+mod cancellation;
+
 struct CountWaker;
 
 impl CountWaker {
@@ -65,7 +67,7 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
     ));
 
     let scope = sched.scope();
-    let mut session = sched.session(&scope);
+    let mut session = scope.session();
 
     // 1. Submit low-priority Prefetch first at offset 32 MiB, then sibling Announce at 4 KiB,
     //    then Pioneer Fetch at 0..4 KiB + distant Fetch at 16 MiB - 4 KiB (coalescing 16 MiB span!).
@@ -91,7 +93,7 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
         );
     }
 
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
 
     let queued = sched.admission();
     assert_eq!((queued.queued_reads, queued.queued_bytes), (2, 8192));
@@ -133,7 +135,7 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
     // Now Fetch the previously `Announce`d 4 KiB slice -> MUST hit `EntryState::Held` in 0 I/O
     // AND its pointer MUST be detached outside `giant_addr_range` (`S9`!).
     let hit_req = session.submit(announced_target, IoIntent::Fetch(Priority::Demand));
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
 
     let mut hit_out = Vec::new();
     assert_eq!(session.poll_completions(&mut hit_out), 1);
@@ -170,7 +172,7 @@ fn s2_read_batch_5000_columns_wakes_exactly_once() {
     ));
 
     let scope = sched.scope();
-    let mut session = sched.session(&scope);
+    let mut session = scope.session();
 
     let mut builder = ReadBatchBuilder::with_capacity(COLS as usize);
     for c in 0..COLS {
@@ -178,7 +180,7 @@ fn s2_read_batch_5000_columns_wakes_exactly_once() {
     }
 
     let batch = session.submit_batch(builder, Priority::Demand);
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
 
     let wakes = Arc::new(AtomicUsize::new(0));
     match batch.poll() {
@@ -228,7 +230,7 @@ fn object_store_overlapping_skipped_right_never_truncates_physical_read() {
     ));
 
     let scope = sched.scope();
-    let mut session = sched.session(&scope);
+    let mut session = scope.session();
 
     // Case 1: `seed = 0..100_000`, `cand1 = 300_000..380_000` (skipped: 380k > 2 * 180k),
     // `cand2 = 310_000..350_000` (fully contained inside `cand1`, so total useful stays 180k
@@ -245,7 +247,7 @@ fn object_store_overlapping_skipped_right_never_truncates_physical_read() {
         ReadTarget::new(obj, ByteRead::range(310_000, 40_000)),
         IoIntent::Fetch(Priority::Demand),
     );
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
 
     let mut phys = Vec::new();
     assert_eq!(sched.take_reads(4, &mut phys), 2);
@@ -281,7 +283,7 @@ fn object_store_overlapping_skipped_right_never_truncates_physical_read() {
         ReadTarget::new(obj, ByteRead::range(380_000, 120_000)),
         IoIntent::Fetch(Priority::Demand),
     );
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
 
     assert_eq!(sched.take_reads(4, &mut phys), 1);
     assert_eq!(phys[0].read, ByteRead::range(0, 500_000));
@@ -306,7 +308,7 @@ fn stronger_fetch_after_announcement_realigns_cached_ranges_and_suffixes() {
             let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
             let obj = sched.register(ObjectSpec::nvme("alignment.bin", Some(16)));
             let scope = sched.scope();
-            let mut session = sched.session(&scope);
+            let mut session = scope.session();
             let weak = ReadTarget::new(obj, ByteRead::range(8, 8));
             // Shared host reads use gap slabs. Prefetch exercises Held directly.
             let batch = if retained {
@@ -317,7 +319,7 @@ fn stronger_fetch_after_announcement_realigns_cached_ranges_and_suffixes() {
                 let _ = session.submit(weak, IoIntent::Prefetch);
                 None
             };
-            sched.flush(&mut session, Some(&scope));
+            scope.flush(&mut session);
             let mut phys = Vec::new();
             assert_eq!(sched.take_reads(1, &mut phys), 1);
             let bytes = ByteBuffer::copy_from_aligned([42; 9], alignment);
@@ -329,10 +331,10 @@ fn stronger_fetch_after_announcement_realigns_cached_ranges_and_suffixes() {
             let strong = ReadTarget::new(obj, read);
             if !retained {
                 let _ = session.submit(strong, IoIntent::Announce);
-                sched.flush(&mut session, Some(&scope));
+                scope.flush(&mut session);
             }
             let _ = session.submit(strong, IoIntent::Fetch(Priority::Demand));
-            sched.flush(&mut session, Some(&scope));
+            scope.flush(&mut session);
             let mut done = Vec::new();
             assert_eq!(session.poll_completions(&mut done), 1);
             let handle = done[0].result.as_ref().unwrap_or_else(|_| unreachable!());
@@ -351,15 +353,15 @@ fn shared_scope_retains_multi_morsel_segment_across_sibling_sessions_in_zero_ext
     let sched = Arc::new(IoScheduler::new(IoLimits::nvme(), Some(budget.clone())));
     let obj = sched.register(ObjectSpec::nvme("shared-seg.vortex", Some(1 << 20)));
     let scope = sched.scope();
-    let mut s1 = sched.session(&scope);
-    let mut s2 = sched.session(&scope);
-    let mut s3 = sched.session(&scope);
+    let mut s1 = scope.session();
+    let mut s2 = scope.session();
+    let mut s3 = scope.session();
 
     let target = ReadTarget::new(obj, ByteRead::range(4096, 65_536));
     let mut b1 = ReadBatchBuilder::with_capacity(1);
     b1.add_fetch_retained(target, true);
     let batch1 = b1.submit_into(&mut s1, Priority::Demand);
-    sched.flush(&mut s1, Some(&scope));
+    scope.flush(&mut s1);
 
     let mut phys = Vec::new();
     assert_eq!(sched.take_reads(4, &mut phys), 1);
@@ -377,7 +379,7 @@ fn shared_scope_retains_multi_morsel_segment_across_sibling_sessions_in_zero_ext
     let mut b2 = ReadBatchBuilder::with_capacity(1);
     b2.add_fetch_retained(target, true);
     let batch2 = b2.submit_into(&mut s2, Priority::Demand);
-    sched.flush(&mut s2, Some(&scope));
+    scope.flush(&mut s2);
     assert!(batch2.is_ready());
     phys.clear();
     assert_eq!(sched.take_reads(4, &mut phys), 0);
@@ -385,7 +387,7 @@ fn shared_scope_retains_multi_morsel_segment_across_sibling_sessions_in_zero_ext
     let mut b3 = ReadBatchBuilder::with_capacity(1);
     b3.add_fetch_retained(target, true);
     let batch3 = b3.submit_into(&mut s3, Priority::Demand);
-    sched.flush(&mut s3, Some(&scope));
+    scope.flush(&mut s3);
     assert!(batch3.is_ready());
     assert_eq!(sched.take_reads(4, &mut phys), 0);
 
@@ -407,7 +409,7 @@ fn device_coalescing_falls_back_to_uncoalesced_seed_under_tight_vram_without_ove
     ));
 
     let scope = sched.scope();
-    let mut session = sched.session(&scope);
+    let mut session = scope.session();
 
     // Hold 8 KiB of the 16 KiB Device(0) VRAM pool in use so only 8 KiB headroom remains.
     let held_permit = match budget.try_acquire_for(
@@ -430,7 +432,7 @@ fn device_coalescing_falls_back_to_uncoalesced_seed_under_tight_vram_without_ove
         IoIntent::Fetch(Priority::Demand),
         MemoryPlacement::Device(dev),
     );
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
 
     let mut phys = Vec::new();
     assert_eq!(sched.take_reads(4, &mut phys), 1);
@@ -482,8 +484,8 @@ fn take_reads_for_session_isolates_workers_and_coalesces_adjacent_ranges() {
     ));
 
     let scope = sched.scope();
-    let mut session_a = sched.session(&scope);
-    let mut session_b = sched.session(&scope);
+    let mut session_a = scope.session();
+    let mut session_b = scope.session();
     let sid_a = session_a.id();
     let sid_b = session_b.id();
 
@@ -491,11 +493,11 @@ fn take_reads_for_session_isolates_workers_and_coalesces_adjacent_ranges() {
 
     // Worker B submits first on obj_b, then Worker A submits two adjacent ranges on obj_a.
     let _ = session_b.submit(ReadTarget::new(obj_b, ByteRead::range(0, 4096)), intent);
-    sched.flush(&mut session_b, Some(&scope));
+    scope.flush(&mut session_b);
 
     let _ = session_a.submit(ReadTarget::new(obj_a, ByteRead::range(0, 4096)), intent);
     let _ = session_a.submit(ReadTarget::new(obj_a, ByteRead::range(4096, 4096)), intent);
-    sched.flush(&mut session_a, Some(&scope));
+    scope.flush(&mut session_a);
 
     // Worker A only pulls its own reads on obj_a, coalesced into a single 8 KiB read.
     let mut phys_a = Vec::new();
@@ -521,17 +523,17 @@ fn take_reads_for_session_does_not_coalesce_across_sessions_on_same_object() {
     ));
 
     let scope = sched.scope();
-    let mut session_a = sched.session(&scope);
-    let mut session_b = sched.session(&scope);
+    let mut session_a = scope.session();
+    let mut session_b = scope.session();
     let sid_a = session_a.id();
     let sid_b = session_b.id();
 
     let intent = IoIntent::Fetch(Priority::Demand);
     let _ = session_a.submit(ReadTarget::new(obj, ByteRead::range(0, 4096)), intent);
-    sched.flush(&mut session_a, Some(&scope));
+    scope.flush(&mut session_a);
 
     let _ = session_b.submit(ReadTarget::new(obj, ByteRead::range(4096, 4096)), intent);
-    sched.flush(&mut session_b, Some(&scope));
+    scope.flush(&mut session_b);
 
     // Session A must NOT swallow Session B's adjacent range on the same object.
     let mut phys_a = Vec::new();
@@ -560,14 +562,14 @@ fn bounded_lookahead_admits_smaller_read_behind_oversized_head() {
         Some(1024 * 1024),
     ));
     let scope = sched.scope();
-    let mut session = sched.session(&scope);
+    let mut session = scope.session();
     let intent = IoIntent::Fetch(Priority::Demand);
 
     // 4096-byte read + 6144-byte oversized head + 2048-byte small read.
     let _ = session.submit(ReadTarget::new(obj, ByteRead::range(0, 4096)), intent);
     let _ = session.submit(ReadTarget::new(obj, ByteRead::range(10_000, 6144)), intent);
     let _ = session.submit(ReadTarget::new(obj, ByteRead::range(30_000, 2048)), intent);
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
 
     let mut phys = Vec::new();
     let n = sched.take_reads(8, &mut phys);
@@ -595,7 +597,7 @@ fn large_head_read_is_not_starved_under_continuous_small_reads() {
         Some(1024 * 1024),
     ));
     let scope = sched.scope();
-    let mut session = sched.session(&scope);
+    let mut session = scope.session();
     let intent = IoIntent::Fetch(Priority::Demand);
 
     // Initial 4096-byte read leaves 4096 bytes of credit, then a 6144-byte head read,
@@ -608,7 +610,7 @@ fn large_head_read_is_not_starved_under_continuous_small_reads() {
             intent,
         );
     }
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
 
     let mut phys = Vec::new();
     let n = sched.take_reads(32, &mut phys);
@@ -684,7 +686,7 @@ fn release_wakes_a_drain_while_its_only_seed_is_off_queue() {
         Some(budget.clone()),
     ));
     let scope = sched.scope();
-    let mut session = sched.session(&scope);
+    let mut session = scope.session();
     let mut reads = Vec::new();
     for name in ["first", "waiting"] {
         let id = sched.register(ObjectSpec::nvme(name, Some(64)));
@@ -692,7 +694,7 @@ fn release_wakes_a_drain_while_its_only_seed_is_off_queue() {
             ReadTarget::new(id, ByteRead::range(0, 64)),
             IoIntent::Fetch(Priority::Demand),
         );
-        sched.flush(&mut session, Some(&scope));
+        scope.flush(&mut session);
         if reads.is_empty() {
             assert_eq!(sched.take_reads(1, &mut reads), 1);
         }
@@ -731,15 +733,15 @@ fn retirement_retains_physical_credit_until_host_completion() {
     let a = sched.register(ObjectSpec::nvme("a", Some(64)));
     let b = sched.register(ObjectSpec::nvme("b", Some(64)));
     let scope = sched.scope();
-    let mut session = sched.session(&scope);
+    let mut session = scope.session();
     let intent = IoIntent::Fetch(Priority::Demand);
     let read = ByteRead::range(0, 64);
     let first = session.submit(ReadTarget::new(a, read), intent);
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
     let mut physical = Vec::new();
     assert_eq!(sched.take_reads(1, &mut physical), 1);
     let second = session.submit(ReadTarget::new(b, read), intent);
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
 
     let waiter = sched.driver_waiter();
     assert_eq!(sched.take_reads(1, &mut physical), 0);
@@ -793,7 +795,7 @@ fn retirement_and_host_cancellation_release_each_stripe_once() {
     ));
     let spec = ObjectSpec::nvme("striped", Some(32 << 20));
     let scope = sched.scope();
-    let mut session = sched.session(&scope);
+    let mut session = scope.session();
     for _ in 0..16 {
         let id = sched.register(spec.clone());
         for stripe in 0..3 {
@@ -802,7 +804,7 @@ fn retirement_and_host_cancellation_release_each_stripe_once() {
                 IoIntent::Fetch(Priority::Demand),
             );
         }
-        sched.flush(&mut session, Some(&scope));
+        scope.flush(&mut session);
         let mut reads = Vec::new();
         assert_eq!(sched.take_reads(4, &mut reads), 3);
         let cancel =
@@ -833,7 +835,7 @@ fn flush_with_a_pinned_retired_shard_rejects_inbox_and_batch_fetches() {
     let sched = Arc::new(IoScheduler::default());
     let id = sched.register(ObjectSpec::nvme("retiring", Some(64)));
     let scope = sched.scope();
-    let mut session = sched.session(&scope);
+    let mut session = scope.session();
     let target = ReadTarget::new(id, ByteRead::range(0, 64));
     let request = session.submit(target, IoIntent::Fetch(Priority::Demand));
     let mut builder = ReadBatchBuilder::with_capacity(1);
@@ -846,7 +848,7 @@ fn flush_with_a_pinned_retired_shard_rejects_inbox_and_batch_fetches() {
     assert!(pinned.is_some());
     assert!(sched.unregister(id));
     sched.shards.publish(id, pinned);
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
     sched.shards.publish(id, None);
 
     let mut done = Vec::new();
@@ -855,4 +857,51 @@ fn flush_with_a_pinned_retired_shard_rejects_inbox_and_batch_fetches() {
     assert!(done[0].result.is_err());
     assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
     assert!(!sched.has_pending_io());
+}
+
+#[test]
+fn orphan_retirement_detaches_only_unused_reads_until_acknowledged() {
+    let sched = Arc::new(IoScheduler::new(IoLimits::new(64, 1), None));
+    let object = sched.register(ObjectSpec::nvme("cancel", Some(64)));
+    let target = ReadTarget::new(object, ByteRead::range(0, 64));
+    let intent = IoIntent::Fetch(Priority::Demand);
+    let first = sched.scope();
+    let mut a = first.session();
+    let _ = a.submit(target, intent);
+    first.flush(&mut a);
+    let mut issued = Vec::new();
+    assert_eq!(sched.take_reads(1, &mut issued), 1);
+    let old = issued[0].id;
+    first.clear();
+    let second = sched.scope();
+    let mut b = second.session();
+    let _ = b.submit(target, intent);
+    second.flush(&mut b);
+    assert!(!sched.retire_if_unused(old));
+    let epoch = sched.orphan_epoch();
+    second.clear();
+    assert_ne!(epoch, sched.orphan_epoch());
+    assert!(sched.retire_if_unused(old));
+    assert_eq!(sched.in_flight_bytes(), 64);
+
+    let third = sched.scope();
+    let mut c = third.session();
+    let next = c.submit(target, intent);
+    third.flush(&mut c);
+    issued.clear();
+    assert_eq!(sched.take_reads(1, &mut issued), 0);
+    sched.complete(
+        old,
+        Err(Arc::new(vortex_error::vortex_err!(
+            "old generation cancelled"
+        ))),
+    );
+    assert_eq!(sched.take_reads(1, &mut issued), 1);
+    let bytes = BufferHandle::new_host(ByteBuffer::from(vec![9; 64]));
+    sched.complete(issued[0].id, Ok(ReadResult::new(bytes, None)));
+    let mut done = Vec::new();
+    assert_eq!(c.poll_completions(&mut done), 1);
+    assert_eq!(done[0].request_id, next);
+    assert!(done[0].result.is_ok());
+    assert_eq!(sched.in_flight_bytes(), 0);
 }

@@ -67,6 +67,12 @@ pub(super) struct DemandEntry {
     pub(super) shared_scopes: SmallVec<[ScopeId; 2]>,
 }
 
+impl DemandEntry {
+    pub(super) fn has_consumers(&self) -> bool {
+        !self.fetches.is_empty() || !self.retainers.is_empty() || !self.shared_scopes.is_empty()
+    }
+}
+
 pub(super) struct InFlightGroup {
     pub(super) physical_read: ByteRead,
     pub(super) placement: MemoryPlacement,
@@ -87,7 +93,6 @@ pub(super) struct CoalescedSlab {
 pub(super) struct Demand {
     /// Set under the demand lock before draining, including for flushes that pinned the old shard.
     pub(super) retired: bool,
-    pub(super) object_len: Option<u64>,
     pub(super) in_flight_count: usize,
     pub(super) next_read_seq: u32,
     pub(super) entries: HashMap<DemandKey, DemandEntry, FxBuildHasher>,
@@ -109,10 +114,9 @@ pub(super) struct Demand {
 }
 
 impl Demand {
-    pub(super) fn new(object_len: Option<u64>) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             retired: false,
-            object_len,
             in_flight_count: 0,
             next_read_seq: 1,
             entries: HashMap::with_hasher(FxBuildHasher),
@@ -277,21 +281,6 @@ impl Demand {
                 }
             });
             self.wanted_sorted = true;
-        }
-    }
-
-    pub(super) fn normalize_read(&self, read: ByteRead) -> ByteRead {
-        match (read, self.object_len) {
-            (ByteRead::Suffix { len }, Some(total_len)) => {
-                let actual = u64::from(len).min(total_len);
-                let offset = total_len - actual;
-                ByteRead::Range {
-                    offset,
-                    len: u32::try_from(actual).unwrap_or(u32::MAX),
-                    alignment: Alignment::new(8),
-                }
-            }
-            (other, _) => other,
         }
     }
 

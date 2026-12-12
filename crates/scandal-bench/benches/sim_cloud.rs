@@ -307,7 +307,7 @@ async fn verify_and_bench_announce_piggyback() -> BenchResult {
     let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let obj = sched.register(ObjectSpec::object_storage("announce.bin", Some(256 * 1024)));
     let scope = sched.scope();
-    let mut session = sched.session(&scope);
+    let mut session = scope.session();
 
     // Stage 1: Fetch filter column at [0..8192) + Announce 8 projection columns across [16K..144K).
     let _ = session.submit(
@@ -320,7 +320,7 @@ async fn verify_and_bench_announce_piggyback() -> BenchResult {
             IoIntent::Announce,
         );
     }
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
 
     let mut phys = Vec::new();
     sched.take_reads(16, &mut phys);
@@ -348,7 +348,7 @@ async fn verify_and_bench_announce_piggyback() -> BenchResult {
             IoIntent::Fetch(Priority::Demand),
         );
     }
-    sched.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
 
     let mut extra_phys = Vec::new();
     sched.take_reads(16, &mut extra_phys);
@@ -1055,9 +1055,9 @@ async fn run_scandal_parquet_once(
     let pre_blueprint = build_pre_open_scandal_blueprint(spec, &proj_mask)?;
 
     let open_scope = scheduler.scope();
-    let mut open_sess = scheduler.session(&open_scope);
+    let mut open_sess = open_scope.session();
     let plan = {
-        let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&open_scope));
+        let mut io_cx = IoCx::new(&open_scope, &mut open_sess);
         let format = ParquetFormat::new(session.clone());
         let open_fut = async {
             let (_, plan) = open_planned(
@@ -1086,7 +1086,7 @@ async fn run_scandal_parquet_once(
     };
 
     let retain_scope = scheduler.scope();
-    let mut retain_sess = scheduler.session(&retain_scope);
+    let mut retain_sess = retain_scope.session();
     let mut announce_reqs = Vec::new();
     collect_announce_reads(&plan, &blueprint.masks().total_cols, &mut announce_reqs)?;
     if !announce_reqs.is_empty() {
@@ -1095,7 +1095,7 @@ async fn run_scandal_parquet_once(
             batch.add_announce(r.target);
         }
         let _ = retain_sess.submit_batch(batch, Priority::Demand);
-        scheduler.flush(&mut retain_sess, Some(&retain_scope));
+        retain_scope.flush(&mut retain_sess);
     }
 
     let morsels = count_plan_morsels(&plan).max(1);
@@ -1123,9 +1123,9 @@ async fn run_scandal_vortex_once(
     let pre_blueprint = build_pre_open_scandal_blueprint(spec, &proj_mask)?;
 
     let open_scope = scheduler.scope();
-    let mut open_sess = scheduler.session(&open_scope);
+    let mut open_sess = open_scope.session();
     let (footer, blueprint, plan) = {
-        let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&open_scope));
+        let mut io_cx = IoCx::new(&open_scope, &mut open_sess);
         let open_fut = async {
             let node = VortexFileNode::open(&obj_spec, session.clone(), &mut io_cx).await?;
             let blueprint = match pre_blueprint {

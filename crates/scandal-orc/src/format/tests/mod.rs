@@ -170,8 +170,8 @@ impl Fixture {
     /// Runs `f` with a fresh `IoCx` on this fixture's scheduler.
     fn with_io<R>(&self, f: impl FnOnce(&mut IoCx<'_>) -> R) -> R {
         let scope = self.scheduler.scope();
-        let mut session = self.scheduler.session(&scope);
-        let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
         f(&mut io)
     }
 

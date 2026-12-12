@@ -94,6 +94,39 @@ options. A running scan can accept dynamic filter updates and cancellation.
 Configure shared metadata caches when constructing the scheduler. A host resolving different physical file schemas
 can use `Directory::accepting_other_types` with the fallible `into_plan` path.
 
+**Storage snapshots.** In DataFusion, build a `ScandalStorage` with
+`local_files`, `object_store` or `in_namespace`. Build custom layouts from
+`storage.object_specs()` so lazy discovery and physical reads refer to the
+same objects. Local snapshots hold open handles. A rename cannot redirect a
+read, but writers must still avoid in-place mutation. Clones bound to the same
+`ScanRuntime` share registrations. A stream retains the routes it needs even
+if the provider goes away.
+
+Use `ScandalObjectEntry::from_object_meta` for a listed revision. Each GET
+uses the supplied version or ETag and checks the returned metadata. A custom
+`with_version` token is a caller guarantee of immutable contents. Unversioned
+entries must stay stable during use. Their registrations belong to one table
+snapshot and their blocks cannot enter the persistent cache. By default,
+versioned entries can share cache keys across clones of one store. To reuse
+them across processes, supply a stable `StoreNamespace::named` that uniquely
+identifies the store, including the bucket and any path prefix. The v2
+fingerprint deliberately misses entries written with the previous scope rules.
+
+**I/O scopes.** Create a scope with `scheduler.scope()`, a session with
+`scope.session()` and a format context with `IoCx::new(&scope, &mut session)`.
+`io.submit_fetch(targets, priority)` publishes immediately. Await `batch.wait()`
+when the buffers are needed. Use `scope.flush(&mut session)` for lower-level
+requests. Every flush records the affected objects for cancellation, even
+when no completed buffers need to be retained.
+
+**Tokio ownership.** A scan can share reads with another scan. Releasing the
+last subscriber detaches unused demand before aborting a read. The scheduler
+keeps its credit until completion or cancellation is acknowledged. Async
+reads and cache writes use a process-wide Tokio I/O pool by default. Supply
+a long-lived multithreaded executor with `ScanRuntimeBuilder::with_tokio_handle`
+to control that pool's placement and concurrency. Inline local reads need no
+background runtime.
+
 **Query views.** The compiled blueprint assigns a slot to each predicate.
 For an expansion, the planner captures the current dynamic inputs and selects
 the remaining slots after applying ancestor proofs. The view offered to
