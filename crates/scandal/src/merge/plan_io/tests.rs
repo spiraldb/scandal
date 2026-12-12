@@ -6,6 +6,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure};
 
 use crate::morsel::{CanonicalSlots, ColumnCache};
+use crate::plan::ListMapping;
 use crate::plan::combinators::ConstantLeaf;
 use crate::plan::{ColMask, EvalCx, IoRequest, LeafNode, Plan, ReadBuffers, RowSet};
 
@@ -62,7 +63,7 @@ fn sparse_winners_fetch_every_offset_and_validity_row_used_by_list_decode() -> V
     let list = Plan::List {
         row_count: 5,
         dtype: DType::List(Arc::new(elements.dtype().clone()), Nullability::Nullable),
-        offsets: RequestedRows::plan(Scalar::from(0_u32), 6),
+        mapping: ListMapping::Offsets(RequestedRows::plan(Scalar::from(0_u32), 6)),
         elements,
         validity: Some(RequestedRows::plan(Scalar::from(true), 5)),
     };

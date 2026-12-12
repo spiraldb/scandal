@@ -18,9 +18,7 @@ use vortex_array::arrays::{
     BoolArray, ConstantArray, DictArray, Filter, PrimitiveArray, RunEnd, Slice, StructArray,
 };
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::{
-    DType, Field, FieldMask, FieldName, FieldNames, FieldPath, Nullability, PType,
-};
+use vortex_array::dtype::{DType, Field, FieldMask, FieldNames, FieldPath, Nullability, PType};
 use vortex_array::matcher::Matcher;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
@@ -45,23 +43,19 @@ use super::compute::{
     subset_positional_mask,
 };
 
-/// Resolved `Plan::List` target at `UnnestSpec::list_path` inside a lease's root `Plan`.
-#[derive(Clone, Debug)]
-pub(crate) struct UnnestListTarget {
-    pub(crate) list_row_count: u64,
-    pub(crate) list_dtype: DType,
-    pub(crate) offsets: Arc<Plan>,
-    pub(crate) elements: Arc<Plan>,
-    pub(crate) validity: Option<Arc<Plan>>,
-    /// Validity plans of any nullable enclosing `Plan::Struct`s traversed along `list_path`.
-    pub(crate) ancestor_validities: Vec<Arc<Plan>>,
-}
+mod offsets;
+
+pub(crate) use offsets::{
+    UnnestListTarget, collect_unnest_offsets_reads, resolve_unnest_offsets,
+    try_resolve_unnest_list_target,
+};
 
 /// Per-surviving-parent list classification before element filtering.
 #[derive(Clone, Debug)]
-pub(crate) enum ParentListEntry {
+enum ParentListEntry {
     Drop,
-    SynthNull,
+    /// Distance to the first null ancestor, or zero for a null/empty list.
+    SynthNull(usize),
     Span(Range<u64>),
 }
 
@@ -70,13 +64,13 @@ pub(crate) enum ParentListEntry {
 /// Supports bounded cursor pagination (`consumed_entries < entries.len()`) so high-fanout lists
 /// (e.g. `1 -> 10,000,000` elements) process Wave-U2/U3 in `O(chunking.max_rows())` sub-pages
 /// rather than materializing the entire morsel's unnested Cartesian output at once (`P1-1`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct UnnestOffsetsPlan {
-    pub(crate) parent_rows: RowSet,
-    pub(crate) parent_ordinals: Arc<[u64]>,
-    pub(crate) entries: Vec<ParentListEntry>,
+    parent_rows: RowSet,
+    parent_ordinals: Arc<[u64]>,
+    entries: Vec<ParentListEntry>,
     pub(crate) raw_elem_rows: RowSet,
-    pub(crate) is_monotonic_disjoint: bool,
+    is_monotonic_disjoint: bool,
     pub(crate) has_any_synth_null: bool,
     /// Complete entries consumed from the traversal end of the parent list.
     consumed_entries: usize,
@@ -140,7 +134,7 @@ impl UnnestOffsetsPlan {
     }
 
     /// Consume a bounded page in traversal order. Decoding always requires
-    /// ascending physical parent ordinals and spans, even on a reverse scan.
+    /// ascending parent ordinals. Each view retains its own element order.
     pub(crate) fn take_next_page(&mut self, max_rows: usize, reverse: bool) -> Option<Self> {
         if self.is_exhausted() {
             return None;
@@ -168,9 +162,9 @@ impl UnnestOffsetsPlan {
             let idx = self.next_index(reverse);
             let entry = match &self.entries[idx] {
                 ParentListEntry::Drop => ParentListEntry::Drop,
-                ParentListEntry::SynthNull => {
+                ParentListEntry::SynthNull(distance) => {
                     remaining -= 1;
-                    ParentListEntry::SynthNull
+                    ParentListEntry::SynthNull(*distance)
                 }
                 ParentListEntry::Span(span) => {
                     let (slice, partial) = if reverse {
@@ -199,14 +193,32 @@ impl UnnestOffsetsPlan {
         }
 
         let mut page_parent_runs = Vec::new();
+        for &parent in &page_ords {
+            push_coalesced_row(&mut page_parent_runs, parent);
+        }
+        let mut page = Self::from_entries(
+            RowSet::from_sorted_disjoint_runs(page_parent_runs),
+            page_ords,
+            page_entries,
+        );
+        page.consumed_entries = page.entries.len();
+        Some(page)
+    }
+
+    /// Preserve the logical span sequence separately from its physical union.
+    /// Recheck ordering on each page so a locally contiguous page avoids gathering.
+    fn from_entries(
+        parent_rows: RowSet,
+        parent_ordinals: Vec<u64>,
+        entries: Vec<ParentListEntry>,
+    ) -> Self {
         let mut raw_runs: Vec<Range<u64>> = Vec::new();
         let mut is_monotonic_disjoint = true;
         let mut has_any_synth_null = false;
-        for (&parent, entry) in page_ords.iter().zip(&page_entries) {
-            push_coalesced_row(&mut page_parent_runs, parent);
+        for entry in &entries {
             match entry {
                 ParentListEntry::Drop => {}
-                ParentListEntry::SynthNull => has_any_synth_null = true,
+                ParentListEntry::SynthNull(_) => has_any_synth_null = true,
                 ParentListEntry::Span(span) => {
                     if let Some(last) = raw_runs.last_mut() {
                         if last.end == span.start {
@@ -219,24 +231,16 @@ impl UnnestOffsetsPlan {
                 }
             }
         }
-        let raw_elem_rows = if raw_runs.is_empty() {
-            RowSet::empty()
-        } else if is_monotonic_disjoint {
-            RowSet::from_ranges(raw_runs)
-        } else {
-            normalize_non_monotonic_ranges(raw_runs)
-        };
-        let n_entries = page_entries.len();
-        Some(Self {
-            parent_rows: RowSet::from_ranges(page_parent_runs),
-            parent_ordinals: Arc::from(page_ords),
-            entries: page_entries,
-            raw_elem_rows,
+        Self {
+            parent_rows,
+            parent_ordinals: parent_ordinals.into(),
+            entries,
+            raw_elem_rows: RowSet::from_ranges(raw_runs),
             is_monotonic_disjoint,
             has_any_synth_null,
-            consumed_entries: n_entries,
+            consumed_entries: 0,
             partial_span_offset: None,
-        })
+        }
     }
 }
 
@@ -247,6 +251,8 @@ pub(crate) struct UnnestFinalPlan {
     pub(crate) surviving_parent_rows: RowSet,
     pub(crate) final_elem_rows: RowSet,
     pub(crate) ends_arr: ArrayRef,
+    /// (Distance from list, surviving parent run) for null enclosing structs.
+    ancestor_nulls: Vec<(usize, usize)>,
     pub(crate) total_unnested_rows: usize,
     /// Present when synthesized NULL rows or non-monotonic element spans require `take` on the
     /// `K`-element decoded array (`None` means `final_elem_rows` already matches `0..N` 1-to-1!).
@@ -257,336 +263,6 @@ pub(crate) struct UnnestFinalPlan {
     /// Remaining unconsumed pages of the parent [`UnnestOffsetsPlan`] when `chunking.max_rows()`
     /// paginated a high-fanout morsel (`None` when this is the sole or final page).
     pub(crate) remaining_offsets: Option<Box<UnnestOffsetsPlan>>,
-}
-
-/// Attempts to resolve `list_path` inside `plan` to a direct [`Plan::List`] node (traversing
-/// `Plan::Struct` hops and peeling `Plan::Indexed` / `Plan::Deleted` wrappers).
-///
-/// Returns `Ok(None)` when `list_path` resolves to `Plan::Leaf`, `Plan::RowSequence`,
-/// or `Plan::Nested`, which cleanly take the array-level fallback path.
-pub(crate) fn try_resolve_unnest_list_target(
-    plan: &Arc<Plan>,
-    list_path: &FieldPath,
-) -> VortexResult<Option<UnnestListTarget>> {
-    let mut ancestor_validities = Vec::new();
-    let mut cur = Arc::clone(plan);
-    for part in list_path.parts() {
-        let Field::Name(fname) = part else {
-            return Ok(None);
-        };
-        cur = peel_wrappers(cur);
-        let Plan::Struct { fields, .. } = cur.as_ref() else {
-            return Ok(None);
-        };
-        if let Some(val_plan) = fields.validity()? {
-            ancestor_validities.push(val_plan);
-        }
-        let step_mask = [FieldMask::Exact(FieldPath::from_name(fname.clone()))];
-        let mut resolved = fields.fields(&step_mask)?;
-        if resolved.len() != 1 {
-            return Ok(None);
-        }
-        cur = resolved.remove(0).1;
-    }
-    cur = peel_wrappers(cur);
-    match cur.as_ref() {
-        Plan::List {
-            row_count,
-            dtype,
-            offsets,
-            elements,
-            validity,
-        } => {
-            if plan_contains_deleted(offsets)
-                || plan_contains_deleted(elements)
-                || validity.as_deref().is_some_and(plan_contains_deleted)
-                || ancestor_validities.iter().any(|p| plan_contains_deleted(p))
-            {
-                return Ok(None);
-            }
-            Ok(Some(UnnestListTarget {
-                list_row_count: *row_count,
-                list_dtype: dtype.clone(),
-                offsets: Arc::clone(offsets),
-                elements: Arc::clone(elements),
-                validity: validity.clone(),
-                ancestor_validities,
-            }))
-        }
-        _ => Ok(None),
-    }
-}
-
-fn peel_wrappers(mut plan: Arc<Plan>) -> Arc<Plan> {
-    while let Plan::Indexed { data, .. } = plan.as_ref() {
-        plan = Arc::clone(data);
-    }
-    plan
-}
-
-fn plan_contains_deleted(plan: &Plan) -> bool {
-    match plan {
-        Plan::Deleted { .. } => true,
-        Plan::Indexed { data, .. } => plan_contains_deleted(data),
-        Plan::Dict { codes, values, .. } => {
-            plan_contains_deleted(codes) || plan_contains_deleted(values)
-        }
-        Plan::RowSequence(crate::plan::RowSequence::Stored(children)) => {
-            children.iter().any(|c| plan_contains_deleted(c))
-        }
-        Plan::List {
-            offsets,
-            elements,
-            validity,
-            ..
-        } => {
-            plan_contains_deleted(offsets)
-                || plan_contains_deleted(elements)
-                || validity.as_deref().is_some_and(plan_contains_deleted)
-        }
-        _ => false,
-    }
-}
-
-/// Collects Wave-U1 I/O requests for `offsets` (`lo..(hi + 1)`), `validity` (`lo..hi`), and any
-/// nullable `ancestor_validities` (`lo..hi`) covering `parent_rows`.
-pub(crate) fn collect_unnest_offsets_reads(
-    state: &LeaseState,
-    blueprint: &Blueprint,
-    target: &UnnestListTarget,
-    parent_rows: &RowSet,
-    out: &mut Vec<IoRequest>,
-) -> VortexResult<()> {
-    let Some(bounds) = parent_rows.bounds() else {
-        return Ok(());
-    };
-    let lo = bounds.start.min(target.list_row_count);
-    let hi = bounds.end.min(target.list_row_count);
-    if lo >= hi {
-        return Ok(());
-    }
-    let offsets_rows = RowSet::from_range(lo..(hi + 1));
-    state.collect_reads_with_masks(
-        blueprint,
-        &target.offsets,
-        &offsets_rows,
-        &[FieldMask::All],
-        false,
-        out,
-    )?;
-    let val_rows = RowSet::from_range(lo..hi);
-    if let Some(val_plan) = &target.validity {
-        state.collect_reads_with_masks(
-            blueprint,
-            val_plan,
-            &val_rows,
-            &[FieldMask::All],
-            false,
-            out,
-        )?;
-    }
-    for anc_val in &target.ancestor_validities {
-        state.collect_reads_with_masks(
-            blueprint,
-            anc_val,
-            &val_rows,
-            &[FieldMask::All],
-            false,
-            out,
-        )?;
-    }
-    Ok(())
-}
-
-/// Executes Wave-U1 pure-CPU list offset & validity resolution for `parent_rows`.
-pub(crate) fn resolve_unnest_offsets(
-    state: &mut LeaseState,
-    runtime: &LeaseRuntime,
-    target: &UnnestListTarget,
-    spec: &UnnestSpec,
-    bufs: &ReadBuffers,
-    exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<UnnestOffsetsPlan> {
-    let parent_rows = state.lease.live_rows.clone();
-    let Some(bounds) = parent_rows.bounds() else {
-        return Ok(UnnestOffsetsPlan {
-            parent_rows,
-            parent_ordinals: Arc::from([]),
-            entries: Vec::new(),
-            raw_elem_rows: RowSet::empty(),
-            is_monotonic_disjoint: true,
-            has_any_synth_null: false,
-            consumed_entries: 0,
-            partial_span_offset: None,
-        });
-    };
-    let lo = bounds.start.min(target.list_row_count);
-    let hi = bounds.end.min(target.list_row_count);
-    if lo >= hi {
-        return Ok(UnnestOffsetsPlan {
-            parent_rows: RowSet::empty(),
-            parent_ordinals: Arc::from([]),
-            entries: Vec::new(),
-            raw_elem_rows: RowSet::empty(),
-            is_monotonic_disjoint: true,
-            has_any_synth_null: false,
-            consumed_entries: 0,
-            partial_span_offset: None,
-        });
-    }
-
-    let offsets_rows = RowSet::from_range(lo..(hi + 1));
-    let offsets_raw = decode_plan_with_masks(
-        state,
-        runtime,
-        &target.offsets,
-        &offsets_rows,
-        bufs,
-        &[FieldMask::All],
-        false,
-        false,
-        exec_ctx,
-    )?;
-    let offsets_u64 = offsets_raw
-        .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
-        .execute::<PrimitiveArray>(exec_ctx)?;
-    let offsets_slice = offsets_u64.as_slice::<u64>();
-
-    let val_rows = RowSet::from_range(lo..hi);
-    let mut combined_valid: Option<BitBuffer> = None;
-    if let Some(val_plan) = &target.validity {
-        let v_arr = decode_plan_with_masks(
-            state,
-            runtime,
-            val_plan,
-            &val_rows,
-            bufs,
-            &[FieldMask::All],
-            false,
-            false,
-            exec_ctx,
-        )?
-        .execute::<BoolArray>(exec_ctx)?;
-        combined_valid = Some(v_arr.to_bit_buffer());
-    }
-    for anc_val in &target.ancestor_validities {
-        let v_arr = decode_plan_with_masks(
-            state,
-            runtime,
-            anc_val,
-            &val_rows,
-            bufs,
-            &[FieldMask::All],
-            false,
-            false,
-            exec_ctx,
-        )?
-        .execute::<BoolArray>(exec_ctx)?;
-        let bits = v_arr.to_bit_buffer();
-        combined_valid = Some(match combined_valid {
-            Some(prev) => &prev & &bits,
-            None => bits,
-        });
-    }
-
-    let m_cap = usize::try_from(parent_rows.len()).unwrap_or(0);
-    let mut parent_ords = Vec::with_capacity(m_cap);
-    let mut entries = Vec::with_capacity(m_cap);
-    let mut raw_runs: Vec<Range<u64>> = Vec::new();
-    let mut is_monotonic_disjoint = true;
-    let mut has_any_synth_null = false;
-    let null_handling = spec.null_handling;
-
-    for run in parent_rows.to_runs_vec() {
-        let r_lo = run.start.max(lo);
-        let r_hi = run.end.min(hi);
-        for r in r_lo..r_hi {
-            parent_ords.push(r);
-            let rel = usize::try_from(r - lo).unwrap_or(0);
-            let is_valid = combined_valid.as_ref().is_none_or(|b| b.value(rel));
-            if !is_valid {
-                if null_handling.preserves_nulls() {
-                    has_any_synth_null = true;
-                    entries.push(ParentListEntry::SynthNull);
-                } else {
-                    entries.push(ParentListEntry::Drop);
-                }
-                continue;
-            }
-            let e_start = offsets_slice[rel];
-            let e_end = offsets_slice[rel + 1];
-            if e_start >= e_end {
-                if null_handling.expands_empty() {
-                    has_any_synth_null = true;
-                    entries.push(ParentListEntry::SynthNull);
-                } else {
-                    entries.push(ParentListEntry::Drop);
-                }
-            } else {
-                if let Some(last) = raw_runs.last_mut() {
-                    if last.end == e_start {
-                        last.end = e_end;
-                    } else if last.end < e_start {
-                        raw_runs.push(e_start..e_end);
-                    } else {
-                        is_monotonic_disjoint = false;
-                        raw_runs.push(e_start..e_end);
-                    }
-                } else {
-                    raw_runs.push(e_start..e_end);
-                }
-                entries.push(ParentListEntry::Span(e_start..e_end));
-            }
-        }
-    }
-
-    let raw_elem_rows = if raw_runs.is_empty() {
-        RowSet::empty()
-    } else if is_monotonic_disjoint {
-        RowSet::from_ranges(raw_runs)
-    } else {
-        normalize_non_monotonic_ranges(raw_runs)
-    };
-
-    // Dynamic revalidation can discard the split parent. Its element boundary
-    // and any pages still buffered for it must never transfer to its successor.
-    let partial_span_offset = state.unnest_resume.and_then(|resume| {
-        if parent_rows.contains(resume.parent) {
-            resume.partial_span_offset
-        } else {
-            state.pending_unnest_subpages.clear();
-            None
-        }
-    });
-    Ok(UnnestOffsetsPlan {
-        parent_rows,
-        parent_ordinals: Arc::from(parent_ords),
-        entries,
-        raw_elem_rows,
-        is_monotonic_disjoint,
-        has_any_synth_null,
-        consumed_entries: 0,
-        partial_span_offset,
-    })
-}
-
-fn normalize_non_monotonic_ranges(mut runs: Vec<Range<u64>>) -> RowSet {
-    runs.retain(|r| r.start < r.end);
-    if runs.is_empty() {
-        return RowSet::empty();
-    }
-    runs.sort_unstable_by_key(|r| (r.start, r.end));
-    let mut merged: Vec<Range<u64>> = Vec::with_capacity(runs.len());
-    for r in runs {
-        if let Some(last) = merged.last_mut()
-            && r.start <= last.end
-        {
-            last.end = last.end.max(r.end);
-        } else {
-            merged.push(r);
-        }
-    }
-    RowSet::from_ranges(merged)
 }
 
 /// Reconstructing survivors from zones is safe only for a complete partition
@@ -936,7 +612,7 @@ pub(crate) fn eval_unnest_elem_filter(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<UnnestFinalPlan>> {
     let mut cur_elem_rows = elem_rows;
-    let mut elem_arr = if cu.masks.elem_filter_masks.is_empty() {
+    let mut elem_arr = if cur_elem_rows.is_empty() || cu.masks.elem_filter_masks.is_empty() {
         StructArray::try_new(
             FieldNames::default(),
             Vec::new(),
@@ -1007,8 +683,9 @@ pub(crate) fn eval_unnest_elem_filter(
     )
 }
 
-/// Builds [`UnnestFinalPlan`] in a single $O(M + R)$ forward scan over `offsets_plan` and
-/// `final_elem_rows` (`None` when `total_unnested_rows == 0`).
+/// Intersect ordered disjoint spans with surviving runs in a linear pass.
+/// Reordered or overlapping views gather survivors by their rank in the
+/// deduplicated physical page, preserving each logical occurrence.
 pub(crate) fn build_unnest_final_plan(
     offsets_plan: &UnnestOffsetsPlan,
     final_elem_rows: RowSet,
@@ -1025,7 +702,6 @@ pub(crate) fn build_unnest_final_plan(
     }
 
     let effective_synth_null = offsets_plan.has_any_synth_null && keep_synth_nulls;
-    let elem_runs = final_elem_rows.to_runs_vec();
     let need_gather = !offsets_plan.is_monotonic_disjoint
         || (effective_synth_null && !final_elem_rows.is_empty());
 
@@ -1036,15 +712,19 @@ pub(crate) fn build_unnest_final_plan(
     let mut gather_indices: BufferMut<u64> = BufferMut::empty();
     let mut gather_valid: BitBufferMut = BitBufferMut::empty();
 
-    if offsets_plan.is_monotonic_disjoint && !need_gather {
-        // Fast path (`99.9%` of queries: monotonic `Plan::List`, either `Drop` or `PreserveNulls`
-        // with zero surviving synthesized NULLs, OR all-NULL with 0 real elements):
-        // Single two-pointer cursor across `elem_runs` in strictly O(M + |elem_runs|)!
+    let mut ancestor_nulls = Vec::new();
+    if !need_gather {
+        let elem_runs = final_elem_rows.to_runs_vec();
         let mut run_idx = 0usize;
         for (&p_ord, entry) in parent_ordinals.iter().zip(&offsets_plan.entries) {
             let k: u64 = match entry {
                 ParentListEntry::Drop => 0,
-                ParentListEntry::SynthNull => u64::from(keep_synth_nulls),
+                ParentListEntry::SynthNull(distance) => {
+                    if keep_synth_nulls && *distance != 0 {
+                        ancestor_nulls.push((*distance, ends_u64.len()));
+                    }
+                    u64::from(keep_synth_nulls)
+                }
                 ParentListEntry::Span(span) => {
                     while run_idx < elem_runs.len() && elem_runs[run_idx].end <= span.start {
                         run_idx += 1;
@@ -1070,26 +750,27 @@ pub(crate) fn build_unnest_final_plan(
             }
         }
     } else {
-        // General path (`need_gather == true`): build `0..K` positional lookup over `final_elem_rows`
-        // so both synthesized NULL interleaving and non-monotonic spans map to exact `0..K` offsets.
-        let elem_ordinals: Vec<u64> = elem_runs.into_iter().flatten().collect();
+        let ranks = final_elem_rows.ranks();
         for (&p_ord, entry) in parent_ordinals.iter().zip(&offsets_plan.entries) {
             let mut k = 0_u64;
             match entry {
                 ParentListEntry::Drop => {}
-                ParentListEntry::SynthNull => {
+                ParentListEntry::SynthNull(distance) => {
                     if keep_synth_nulls {
+                        if *distance != 0 {
+                            ancestor_nulls.push((*distance, ends_u64.len()));
+                        }
                         k = 1;
                         gather_indices.push(0);
                         gather_valid.append(false);
                     }
                 }
                 ParentListEntry::Span(span) => {
-                    let lo_pos = elem_ordinals.partition_point(|&e| e < span.start);
-                    let hi_pos = elem_ordinals.partition_point(|&e| e < span.end);
+                    let lo_pos = ranks.before(span.start);
+                    let hi_pos = ranks.before(span.end);
                     for pos in lo_pos..hi_pos {
                         k += 1;
-                        gather_indices.push(pos as u64);
+                        gather_indices.push(pos);
                         gather_valid.append(true);
                     }
                 }
@@ -1124,6 +805,7 @@ pub(crate) fn build_unnest_final_plan(
         surviving_parent_rows: RowSet::from_ranges(surv_parent_runs),
         final_elem_rows,
         ends_arr,
+        ancestor_nulls,
         total_unnested_rows,
         elem_gather_indices,
         cached_filtered_elem,
@@ -1361,12 +1043,16 @@ pub(crate) fn execute_unnest_decode(
     };
 
     // 3. Assemble the virtual-row `StructArray` of length `N` (with `RunEnd` on every sibling parent column!).
-    let virtual_row = assemble_virtual_row_struct(
+    let virtual_row = VirtualRows {
+        ends: &final_plan.ends_arr,
+        len: n,
+        ancestor_nulls: &final_plan.ancestor_nulls,
+    }
+    .assemble(
         parent_struct_opt,
         elem_col_opt,
+        cu.masks.virtual_input.as_ref(),
         spec.list_path.parts(),
-        &final_plan.ends_arr,
-        n,
         exec_ctx,
     )?;
 
@@ -1564,99 +1250,103 @@ fn decode_parent_plan_with_orig_cache(
     )
 }
 
-fn assemble_virtual_row_struct(
-    parent_struct_opt: Option<ArrayRef>,
-    elem_col_opt: Option<ArrayRef>,
-    list_parts: &[Field],
-    ends_arr: &ArrayRef,
-    total_len: usize,
-    exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
-    if list_parts.is_empty() {
-        return match elem_col_opt {
-            Some(ec) => Ok(ec),
-            None => Ok(StructArray::try_new(
-                FieldNames::empty(),
-                Vec::new(),
-                total_len,
-                Validity::NonNullable,
-            )?
-            .into_array()),
-        };
-    }
+struct VirtualRows<'a> {
+    ends: &'a ArrayRef,
+    len: usize,
+    ancestor_nulls: &'a [(usize, usize)],
+}
 
-    let Some(Field::Name(target_name)) = list_parts.first() else {
-        vortex_bail!("UnnestSpec list_path must consist of Field::Name steps");
-    };
-    let rest_parts = &list_parts[1..];
-
-    let mut out_names: Vec<FieldName> = Vec::new();
-    let mut out_cols: Vec<ArrayRef> = Vec::new();
-    let mut out_validity = Validity::NonNullable;
-    let mut inserted_target = false;
-
-    if let Some(parent_arr) = parent_struct_opt {
-        let p_st = parent_arr.execute::<StructArray>(exec_ctx)?;
-        out_validity = expand_struct_validity_with_run_end(
-            p_st.struct_validity(),
-            ends_arr,
-            total_len,
-            exec_ctx,
-        )?;
-        for (fname, f_arr) in p_st.names().iter().zip(p_st.iter_unmasked_fields()) {
-            if fname == target_name {
-                inserted_target = true;
-                if rest_parts.is_empty() {
-                    if let Some(ec) = elem_col_opt.clone() {
-                        out_names.push(fname.clone());
-                        out_cols.push(ec);
-                    }
-                } else {
-                    let nested = assemble_virtual_row_struct(
-                        Some(f_arr.clone()),
-                        elem_col_opt.clone(),
-                        rest_parts,
-                        ends_arr,
-                        total_len,
-                        exec_ctx,
-                    )?;
-                    out_names.push(fname.clone());
-                    out_cols.push(nested);
-                }
-            } else {
-                out_names.push(fname.clone());
-                out_cols.push(wrap_in_run_end(ends_arr.clone(), f_arr.clone(), total_len));
-            }
+impl VirtualRows<'_> {
+    /// Walk the requested virtual schema in order. Parent decoding may omit the list
+    /// entirely (direct path) or retain it alongside extra fields (decoded fallback).
+    fn assemble(
+        &self,
+        parent: Option<ArrayRef>,
+        element: Option<ArrayRef>,
+        virtual_input: Option<&DType>,
+        list_parts: &[Field],
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let ends_arr = self.ends;
+        let total_len = self.len;
+        if list_parts.is_empty() || virtual_input.is_none() {
+            return match element {
+                Some(ec) => Ok(ec),
+                None => Ok(StructArray::try_new(
+                    FieldNames::empty(),
+                    Vec::new(),
+                    total_len,
+                    Validity::NonNullable,
+                )?
+                .into_array()),
+            };
         }
-    }
 
-    if !inserted_target {
-        if rest_parts.is_empty() {
-            if let Some(ec) = elem_col_opt {
-                out_names.push(target_name.clone());
-                out_cols.push(ec);
-            }
-        } else {
-            let nested = assemble_virtual_row_struct(
-                None,
-                elem_col_opt,
-                rest_parts,
+        let Some((Field::Name(target_name), rest)) = list_parts.split_first() else {
+            vortex_bail!("UnnestSpec list_path must consist of Field::Name steps");
+        };
+        let Some(DType::Struct(fields, nullability)) = virtual_input else {
+            vortex_bail!("Expected a virtual struct containing '{target_name}'");
+        };
+        let parent = parent
+            .map(|arr| arr.execute::<StructArray>(exec_ctx))
+            .transpose()?;
+        let validity = match &parent {
+            Some(st) => expand_struct_validity_with_run_end(
+                st.struct_validity(),
                 ends_arr,
                 total_len,
                 exec_ctx,
-            )?;
-            out_names.push(target_name.clone());
-            out_cols.push(nested);
+            )?,
+            None if *nullability == Nullability::Nullable => {
+                // Without sibling reads the offset phase is the only owner of
+                // ancestor validity. Each synthesized row occupies one run.
+                let mut valid = None;
+                for &(distance, run) in self.ancestor_nulls {
+                    if distance == list_parts.len() {
+                        valid
+                            .get_or_insert_with(|| BitBufferMut::new_set(ends_arr.len()))
+                            .unset(run);
+                    }
+                }
+                match valid {
+                    Some(bits) => expand_struct_validity_with_run_end(
+                        Validity::from(bits.freeze()),
+                        ends_arr,
+                        total_len,
+                        exec_ctx,
+                    )?,
+                    None => Validity::AllValid,
+                }
+            }
+            None => Validity::NonNullable,
+        };
+        let mut columns = Vec::with_capacity(fields.nfields());
+        for (idx, name) in fields.names().iter().enumerate() {
+            let sibling = parent.as_ref().and_then(|st| {
+                st.struct_fields()
+                    .find(name)
+                    .map(|i| st.unmasked_field(i).clone())
+            });
+            if name == target_name {
+                columns.push(self.assemble(
+                    sibling,
+                    element.clone(),
+                    fields.field_by_index(idx).as_ref(),
+                    rest,
+                    exec_ctx,
+                )?);
+            } else {
+                let values =
+                    sibling.ok_or_else(|| vortex_err!("Missing UNNEST parent field '{name}'"))?;
+                columns.push(wrap_in_run_end(ends_arr.clone(), values, total_len));
+            }
         }
+        Ok(
+            StructArray::try_new(fields.names().clone(), columns, total_len, validity)?
+                .into_array(),
+        )
     }
-
-    Ok(StructArray::try_new(
-        FieldNames::from(out_names),
-        out_cols,
-        total_len,
-        out_validity,
-    )?
-    .into_array())
 }
 
 #[inline]
@@ -2261,7 +1951,11 @@ pub(crate) fn execute_unnest_on_decoded_batch(
         Some(assembled)
     };
 
-    let parent_struct_opt = if cu.masks.parent_masks.is_empty() {
+    // With no projected siblings the decoded path still owns the validity
+    // of nullable structs along the list path.
+    let need_ancestors =
+        has_any_synth_null && ancestor_valid_bits.is_some() && cu.masks.virtual_input.is_some();
+    let parent_struct_opt = if cu.masks.parent_masks.is_empty() && !need_ancestors {
         None
     } else {
         let filtered_parent = if parent_keep_mask.all_true() {
@@ -2269,19 +1963,19 @@ pub(crate) fn execute_unnest_on_decoded_batch(
         } else {
             materialize_filter_preserving_encodings(decoded.filter(parent_keep_mask)?, exec_ctx)?
         };
-        Some(strip_list_leaf_from_parent_struct(
-            filtered_parent,
-            spec.list_path.parts(),
-            exec_ctx,
-        )?)
+        Some(filtered_parent)
     };
 
-    let virtual_row = assemble_virtual_row_struct(
+    let virtual_row = VirtualRows {
+        ends: &ends_arr,
+        len: total_len,
+        ancestor_nulls: &[],
+    }
+    .assemble(
         parent_struct_opt,
         elem_col_opt,
+        cu.masks.virtual_input.as_ref(),
         spec.list_path.parts(),
-        &ends_arr,
-        total_len,
         exec_ctx,
     )?;
 
@@ -2323,72 +2017,8 @@ fn extract_list_array_and_ancestor_validity(
     Ok((cur, valid_bits))
 }
 
-fn strip_list_leaf_from_parent_struct(
-    arr: ArrayRef,
-    parts: &[Field],
-    exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
-    let Some((Field::Name(target_name), rest)) = parts.split_first() else {
-        return Ok(arr);
-    };
-    let st = arr.execute::<StructArray>(exec_ctx)?;
-    let len = st.len();
-    let validity = st.struct_validity();
-    let mut names = Vec::new();
-    let mut cols = Vec::new();
-    for (fname, f_arr) in st.names().iter().zip(st.iter_unmasked_fields()) {
-        if fname == target_name {
-            if !rest.is_empty() {
-                let sub = strip_list_leaf_from_parent_struct(f_arr.clone(), rest, exec_ctx)?;
-                names.push(fname.clone());
-                cols.push(sub);
-            }
-        } else {
-            names.push(fname.clone());
-            cols.push(f_arr.clone());
-        }
-    }
-    Ok(StructArray::try_new(FieldNames::from(names), cols, len, validity)?.into_array())
-}
-
 // Unused ColMask helper suppression guard: keep module self-contained.
 const _: Option<fn() -> ColMask> = None;
 
 #[cfg(test)]
-mod tests {
-    use super::{ElementZones, Mask, RowSet, Scalar, ZoneBounds};
-    use crate::plan::ConstantLeaf;
-
-    #[test]
-    fn element_zones_require_full_coverage_even_for_sparse_selections() {
-        let data = ConstantLeaf::new(Scalar::from(0_i64), 6).into_plan();
-        let rows = RowSet::from_ranges([0..1, 3..4, 5..6]);
-        let gap = ZoneBounds::Ragged([0..2, 4..6].into());
-        let short = ZoneBounds::Fixed {
-            zone_len: 2,
-            row_count: 4,
-        };
-        for enclosing in [None, Some(6)] {
-            assert!(ElementZones::new(&data, enclosing, gap.clone(), &rows).is_none());
-            assert!(ElementZones::new(&data, enclosing, short.clone(), &rows).is_none());
-        }
-        // Complete statistics for a shorter field still omit the final element.
-        let field = ConstantLeaf::new(Scalar::from(0_i64), 4).into_plan();
-        assert!(ElementZones::new(&field, Some(6), short, &rows).is_none());
-    }
-
-    #[test]
-    fn element_proofs_only_remove_selected_rows_in_matching_zones() {
-        let data = ConstantLeaf::new(Scalar::from(0_i64), 8).into_plan();
-        let rows = RowSet::from_ranges([1..3, 6..7]);
-        let bounds = ZoneBounds::Fixed {
-            zone_len: 2,
-            row_count: 8,
-        };
-        let mut zones = ElementZones::new(&data, Some(8), bounds, &rows).unwrap();
-        zones.falsify(&Mask::from_iter([true, true]));
-        zones.falsify(&Mask::from_iter([true, false, true, false]));
-        zones.falsify(&Mask::from_iter([true, false, false, true]));
-        assert_eq!(zones.finish(rows), (RowSet::from_range(2..3), 2));
-    }
-}
+mod tests;

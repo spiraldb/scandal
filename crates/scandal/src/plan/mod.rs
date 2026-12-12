@@ -9,6 +9,7 @@ pub mod unnest;
 mod chunk_deletes;
 mod domain;
 mod is_sorted_desc;
+mod list;
 mod node_task;
 #[cfg(feature = "merge")]
 pub(crate) mod ordered;
@@ -34,6 +35,8 @@ pub use combinators::{
 };
 pub use domain::{RowDomain, RowSpan};
 pub use is_sorted_desc::IsSortedDescending;
+pub use list::ListMapping;
+pub(crate) use list::ListSelection;
 pub(crate) use node_task::NodeTask;
 pub use partitions::PartitionList;
 pub use query::ScanQuery;
@@ -190,11 +193,11 @@ pub enum Plan {
         data: Arc<Plan>,
         deletes: Arc<dyn DeleteSource>,
     },
-    /// Built-in two-phase list assembly (`offsets` + `validity` wave -> `elements` wave -> `ListArray`).
+    /// Parent metadata selects positions in a separate element domain.
     List {
         row_count: u64,
         dtype: DType,
-        offsets: Arc<Plan>,
+        mapping: ListMapping,
         elements: Arc<Plan>,
         validity: Option<Arc<Plan>>,
     },

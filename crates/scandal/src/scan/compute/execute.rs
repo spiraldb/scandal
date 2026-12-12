@@ -686,7 +686,7 @@ impl ComputeWork {
                         bufs,
                     }
                 } else if let Some(next_offsets) = rem_offsets {
-                    state.nested_cache.clear();
+                    state.finish_unnest_page();
                     drop(bufs);
                     ComputeOutcome::UnnestPageContinue {
                         state,
@@ -765,7 +765,7 @@ impl ComputeWork {
                         runtime.bindings.reverse_row_count.is_some(),
                         state.lease.row_range.end - state.lease.row_range.start,
                     );
-                    state.nested_cache.clear();
+                    state.finish_unnest_page();
                     drop(bufs);
                     ComputeOutcome::UnnestPageDecoded {
                         state,

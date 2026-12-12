@@ -245,19 +245,15 @@ impl Worker {
                     }
                     if tasks.is_empty() {
                         let PendingNode::LeaseNested {
-                            mut state,
+                            state,
                             carried_bufs,
-                            continuation,
+                            phase,
                             ..
                         } = pending
                         else {
                             vortex_bail!("PendingNode variant mismatch");
                         };
-                        if self.revalidate_satisfaction(&mut state.satisfaction) {
-                            self.rerun_invalidated_dynamic_filter(state, &carried_bufs)?;
-                            return Ok(true);
-                        }
-                        self.queue_decode(state, carried_bufs, continuation);
+                        self.resume_phase(state, phase, carried_bufs)?;
                         return Ok(true);
                     }
                     if any_ready {

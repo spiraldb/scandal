@@ -10,6 +10,7 @@ use vortex_buffer::{BitBuffer, BitBufferMut, BufferMut};
 use vortex_mask::{AllOr, Mask};
 
 mod bitmap;
+mod rank;
 mod segments;
 mod shift;
 

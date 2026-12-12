@@ -37,7 +37,7 @@ impl Worker {
         );
         match projection {
             Projection::RowsOnly => {
-                self.queue_decode(state, bufs.clone(), LeaseNestedContinuation::DecodeLease);
+                self.queue_decode(state, bufs.clone(), ComputeKind::DecodeLease);
                 return Ok(());
             }
             Projection::FoldAggregates => {
@@ -163,12 +163,11 @@ impl Worker {
             true,
             &mut uncached_nested,
         )?;
-        self.decode_after_nested(
-            state,
-            bufs,
-            uncached_nested,
-            LeaseNestedContinuation::DecodeLease,
-        )
+        if !uncached_nested.is_empty() {
+            return self.submit_nested(state, bufs, uncached_nested, LeasePhase::Project);
+        }
+        self.queue_decode(state, bufs.clone(), ComputeKind::DecodeLease);
+        Ok(())
     }
 
     fn start_distinct_dict_values_phase(
@@ -218,14 +217,25 @@ impl Worker {
             false,
             &mut uncached_nested,
         )?;
-        self.decode_after_nested(
+        if !uncached_nested.is_empty() {
+            return self.submit_nested(
+                state,
+                bufs,
+                uncached_nested,
+                LeasePhase::DistinctDictValues {
+                    values_plan,
+                    key_dtype,
+                },
+            );
+        }
+        self.queue_decode(
             state,
-            bufs,
-            uncached_nested,
-            LeaseNestedContinuation::DistinctDictValues {
+            bufs.clone(),
+            ComputeKind::DecodeDistinctDictValues {
                 values_plan,
                 key_dtype,
             },
-        )
+        );
+        Ok(())
     }
 }
