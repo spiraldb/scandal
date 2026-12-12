@@ -80,45 +80,12 @@ impl Worker {
                             } else {
                                 row_range
                             };
-                            if let Plan::Sequence(seq) = expanded.as_ref()
-                                && seq.len() > 1
+                            if let Some(run) = self.partition_run(effective_range.start, &expanded)
                             {
-                                let eff_seq: Arc<dyn crate::plan::PlanSequence> =
-                                    if self.output.is_reverse_rows() {
-                                        Arc::new(crate::scan::driver::ReversedPlanSequence::new(
-                                            Arc::clone(seq),
-                                        ))
-                                    } else {
-                                        Arc::clone(seq)
-                                    };
-                                let run = Arc::new(
-                                    ConcatRun::from_sequence(
-                                        effective_range.start,
-                                        eff_seq,
-                                        SeekGranularity::Row,
-                                    )
-                                    .with_satisfaction(satisfaction)
-                                    .with_retained_evidence(retained_evidence),
-                                );
-                                self.adopt_concat_run(run);
-                            } else if let Plan::Concat(children) = expanded.as_ref()
-                                && children.len() > 1
-                            {
-                                let eff_children = if self.output.is_reverse_rows() {
-                                    children.iter().rev().cloned().collect()
-                                } else {
-                                    children.to_vec()
-                                };
-                                let run = Arc::new(
-                                    ConcatRun::new(
-                                        effective_range.start,
-                                        eff_children,
-                                        SeekGranularity::Row,
-                                    )
-                                    .with_satisfaction(satisfaction)
-                                    .with_retained_evidence(retained_evidence),
-                                );
-                                self.adopt_concat_run(run);
+                                self.adopt_concat_run(Arc::new(
+                                    run.with_satisfaction(satisfaction)
+                                        .with_retained_evidence(retained_evidence),
+                                ));
                             } else if let Some(rc) = lazy_cache_meta
                                 && expanded.cache_identity().is_none()
                                 && matches!(

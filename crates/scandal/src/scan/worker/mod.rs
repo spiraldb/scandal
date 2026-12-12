@@ -1713,11 +1713,15 @@ impl Worker {
                         }
                         Ok(None)
                     }
-                    DecodedOutput::AggregateBatch(agg_arr) => {
+                    DecodedOutput::AggregateBatch(agg_arr, inputs) => {
                         let bp = Arc::clone(&self.planner.request.blueprint);
                         let reqs = bp.aggregates();
-                        self.agg_state
-                            .fold_batch(&agg_arr, reqs, &mut self.exec_ctx)?;
+                        self.agg_state.fold_inputs(
+                            &agg_arr,
+                            reqs,
+                            inputs.as_deref(),
+                            &mut self.exec_ctx,
+                        )?;
                         self.after_unnest_offsets_resolved(
                             state,
                             target,
@@ -1768,20 +1772,29 @@ impl Worker {
                     }
                     Ok(None)
                 }
-                DecodedOutput::AggregateBatch(agg_arr) => {
+                DecodedOutput::AggregateBatch(agg_arr, inputs) => {
                     let bp = Arc::clone(&self.planner.request.blueprint);
                     let reqs = bp.aggregates();
                     if let Some(rc) = result_cache {
                         let mut lease_agg = ScanAggState::try_new(reqs)?;
-                        lease_agg.fold_batch(&agg_arr, reqs, &mut self.exec_ctx)?;
+                        lease_agg.fold_inputs(
+                            &agg_arr,
+                            reqs,
+                            inputs.as_deref(),
+                            &mut self.exec_ctx,
+                        )?;
                         let rows_out = u64::try_from(agg_arr.len()).unwrap_or(u64::MAX);
                         if let Ok(partials) = lease_agg.export_partials() {
                             self.maybe_enqueue_agg_partials_cache(rc, partials, rows_out);
                         }
                         self.agg_state.merge_from(&mut lease_agg)?;
                     } else {
-                        self.agg_state
-                            .fold_batch(&agg_arr, reqs, &mut self.exec_ctx)?;
+                        self.agg_state.fold_inputs(
+                            &agg_arr,
+                            reqs,
+                            inputs.as_deref(),
+                            &mut self.exec_ctx,
+                        )?;
                     }
                     if let Some(guard) = span_guard {
                         drop(guard);
@@ -2619,7 +2632,7 @@ impl Worker {
                     break;
                 };
                 let (claimed, end) = top_run.cursor.snapshot();
-                let rem = u64::from(end.saturating_sub(claimed));
+                let rem = end.saturating_sub(claimed);
                 if rem == 0 {
                     continue;
                 }
@@ -2629,7 +2642,7 @@ impl Worker {
                     let outer_has_files = self.frontier.has_discovery();
                     if !outer_has_files && !discovering {
                         let peers_u64 = peer_floor as u64;
-                        let mut max_wave_claims = u64::from(top_run.initial_len)
+                        let mut max_wave_claims = (top_run.initial_len as u64)
                             .div_ceil(peers_u64)
                             .saturating_sub(1);
                         if self.last_object_rtt_ns > 0
@@ -2644,8 +2657,7 @@ impl Worker {
                         }
                     }
                 }
-                let next_i = usize::try_from(claimed).unwrap_or(usize::MAX);
-                let Some(range) = top_run.row_range(next_i) else {
+                let Some(range) = top_run.row_range(claimed) else {
                     break;
                 };
                 if self.is_past_limit_cutoff(range.start) {
@@ -2665,7 +2677,7 @@ impl Worker {
                 }
 
                 let prev_pending = pending_count;
-                if !self.claim_from_run(&top_run, true)? {
+                if !self.claim_from_run(&top_run, claimed, true)? {
                     break;
                 }
                 admitted_any = true;
@@ -2698,38 +2710,37 @@ impl Worker {
             // Demand admission (`self.slots.is_empty()`):
             // 1. Pop pruned `Lease` or `Scout` from `Frontier` first (DFS priority), gating
             //    non-Pioneer spans behind `OrderBuffer::reorder_ceiling_bytes`.
-            if let Some(front_rs) = self.frontier.peek_front_row_start() {
-                if self
-                    .output
-                    .order_buffer()
-                    .is_some_and(|ob| ob.try_admit(front_rs).is_err())
-                {
-                    self.order_buffer_backpressured = true;
-                } else if let Some((work, satisfaction, retained_evidence)) =
-                    self.frontier.pop_with_context()
-                {
-                    admitted_any = true;
-                    match work {
-                        FrontierWork::Lease(mut lease) => {
-                            if lease.lease_evidence.is_empty() && !retained_evidence.is_empty() {
-                                lease.lease_evidence = retained_evidence;
-                            }
-                            self.start_lease(LeaseState::new(lease, satisfaction), false)?;
+            let mut blocked = false;
+            if let Some((work, satisfaction, retained_evidence)) =
+                self.frontier.pop_front_if(|start, _| {
+                    blocked = self
+                        .output
+                        .order_buffer()
+                        .is_some_and(|ob| !ob.can_admit(start));
+                    !blocked
+                })
+            {
+                admitted_any = true;
+                match work {
+                    FrontierWork::Lease(mut lease) => {
+                        if lease.lease_evidence.is_empty() && !retained_evidence.is_empty() {
+                            lease.lease_evidence = retained_evidence;
                         }
-                        FrontierWork::Scout(scout) => {
-                            self.expand_scout(scout, satisfaction, retained_evidence, false)?;
-                        }
+                        self.start_lease(LeaseState::new(lease, satisfaction), false)?;
                     }
-                    continue;
+                    FrontierWork::Scout(scout) => {
+                        self.expand_scout(scout, satisfaction, retained_evidence, false)?;
+                    }
                 }
+                continue;
             }
+            self.order_buffer_backpressured |= blocked;
 
             // 2. Claim next chunk from the top of `self.local_runs` if admitted by `OrderBuffer`.
             if let Some(top_run) = self.local_runs.last().cloned() {
                 let (claimed, end) = top_run.cursor.snapshot();
-                let next_i = usize::try_from(claimed).unwrap_or(usize::MAX);
                 let blocked_by_ob = claimed < end
-                    && top_run.row_range(next_i).is_some_and(|r| {
+                    && top_run.row_range(claimed).is_some_and(|r| {
                         self.output
                             .order_buffer()
                             .is_some_and(|ob| ob.try_admit(r.start).is_err())
@@ -2738,12 +2749,15 @@ impl Worker {
                     self.order_buffer_backpressured = true;
                     break;
                 }
-                if self.claim_from_run(&top_run, false)? {
+                if self.claim_from_run(&top_run, claimed, false)? {
                     admitted_any = true;
                     continue;
                 }
-                // `top_run` was concurrently drained by a peer; pop it and fall through to steal!
-                self.local_runs.pop();
+                // A peer may have claimed just the admitted head. Recheck the
+                // next range against the order buffer before claiming again.
+                if top_run.cursor.remaining() == 0 {
+                    self.local_runs.pop();
+                }
                 continue;
             }
 
@@ -2789,15 +2803,15 @@ impl Worker {
         // existing unexhausted run on top of `local_runs` has an earlier unclaimed `row_range.start`,
         // insert `run` beneath it so the earliest row range always stays on top!
         run.owned.store(true, Ordering::Release);
+        let new_start = run.row_range(run.cursor.snapshot().0).map(|r| r.start);
         self.frontier.push_concat_run(Arc::clone(&run));
-        let new_start = run.row_range(0).map(|r| r.start);
         let mut insert_at = self.local_runs.len();
         if let Some(ns) = new_start {
             while insert_at > 0 {
                 let existing = &self.local_runs[insert_at - 1];
                 let (claimed, end) = existing.cursor.snapshot();
                 if claimed < end
-                    && let Some(ex_range) = existing.row_range(claimed as usize)
+                    && let Some(ex_range) = existing.row_range(claimed)
                     && ex_range.start < ns
                 {
                     insert_at -= 1;

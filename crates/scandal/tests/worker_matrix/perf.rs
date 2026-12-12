@@ -37,7 +37,7 @@ const TOTAL: u64 = GROUPS as u64 * ROWS;
 struct Groups(AtomicUsize);
 
 impl PlanSequence for Groups {
-    fn len(&self) -> usize {
+    fn region_count(&self) -> usize {
         GROUPS
     }
 

@@ -6406,7 +6406,7 @@ struct VirtualManifest {
 }
 
 impl PlanSequence for VirtualManifest {
-    fn len(&self) -> usize {
+    fn region_count(&self) -> usize {
         1_000_000
     }
     fn row_count(&self) -> u64 {
@@ -6475,5 +6475,96 @@ fn discovery_opens_a_file_before_enumerating_sibling_directories() -> VortexResu
             None,
         )),
     );
+    Ok(())
+}
+
+#[cfg(target_pointer_width = "64")]
+#[derive(Debug)]
+struct SparseTail {
+    dtype: DType,
+    probes: AtomicUsize,
+    files: bool,
+}
+
+#[cfg(target_pointer_width = "64")]
+impl PlanSequence for SparseTail {
+    fn may_open_files(&self) -> bool {
+        self.files
+    }
+
+    fn region_count(&self) -> usize {
+        (1_usize << 32) + 1
+    }
+
+    fn row_count(&self) -> u64 {
+        self.region_count() as u64
+    }
+
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn child_row_range(&self, index: usize) -> Range<u64> {
+        assert!(
+            self.probes.fetch_add(1, Ordering::Relaxed) < 100,
+            "walked skipped children"
+        );
+        index as u64..index as u64 + 1
+    }
+
+    fn materialize(&self, index: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        let (value, _, _, _) = TrackingLeaf::new(
+            PrimitiveArray::from_iter([i64::try_from(index).unwrap()]).into_array(),
+        );
+        Ok(Arc::new(Plan::Struct {
+            row_count: 1,
+            fields: Arc::new(VecFieldTable {
+                dtype: self.dtype.clone(),
+                cols: vec![value],
+            }),
+        }))
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn singleton_survivor_seeks_directly_to_virtual_tail() -> VortexResult<()> {
+    let last = 1_u64 << 32;
+    for (order, files, survivor) in [
+        (OrderMode::Unordered, false, last),
+        (OrderMode::Unordered, true, last),
+        (OrderMode::RowOrdered, true, last),
+        (OrderMode::Reverse, true, 0),
+        (OrderMode::Reverse, false, last),
+    ] {
+        let dtype = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["x"]),
+                vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+            ),
+            Nullability::NonNullable,
+        );
+        let data = Arc::new(Plan::Sequence(Arc::new(SparseTail {
+            dtype: dtype.clone(),
+            probes: AtomicUsize::new(0),
+            files,
+        })));
+        let deleted = RowSet::from_ranges([0..survivor, survivor + 1..last + 1]);
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let scan = Scan::open_with_scheduler(
+            Arc::new(Plan::Deleted {
+                data,
+                deletes: Arc::new(StaticDeleteSource(deleted)),
+            }),
+            ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
+            Arc::clone(&scheduler),
+            order,
+        )
+        .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1));
+        assert_eq!(
+            drain_scan_i64(&scan, &scheduler)?,
+            vec![i64::try_from(survivor).unwrap()]
+        );
+    }
     Ok(())
 }

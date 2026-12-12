@@ -8,6 +8,7 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
 use super::{Plan, PlanSequence, RowSpan, ScanQuery};
+use crate::kernel::partitions::balanced_groups;
 
 /// One run of a split plan: the plan of its rows and their range in the original plan.
 pub type PlanRun = (Arc<Plan>, Range<u64>);
@@ -20,10 +21,12 @@ impl Plan {
                 dtype: inner.dtype().clone(),
             });
         }
-        let start = inner.child_index_at_row(rows.start).unwrap_or(inner.len());
+        let start = inner
+            .child_index_at_row(rows.start)
+            .unwrap_or(inner.region_count());
         let end = inner
             .child_index_at_row(rows.end - 1)
-            .map_or(inner.len(), |i| i + 1);
+            .map_or(inner.region_count(), |i| i + 1);
         Arc::new(Self::Sequence(Arc::new(SequenceSlice {
             inner: Arc::clone(inner),
             children: start..end,
@@ -32,7 +35,9 @@ impl Plan {
     }
 
     /// Splits the plan into at most `parts` runs over consecutive rows, cut at the boundaries of
-    /// its top-level children and balanced by `weight`, the cost of a child's row range.
+    /// its top-level children. Balance by the number of rows in the supplied
+    /// sorted disjoint candidate ranges, or by all rows if no ranges are known.
+    /// Candidates affect scheduling only. Runs always partition the full input.
     ///
     /// A `Concat`'s children are grouped, a `Sequence` is sliced without materializing any child,
     /// and an `Indexed` root is split through its data: its evidence describes the whole plan, so
@@ -40,7 +45,7 @@ impl Plan {
     pub fn split_runs(
         self: &Arc<Self>,
         parts: usize,
-        weight: impl Fn(Range<u64>) -> u64,
+        candidates: Option<&[Range<u64>]>,
     ) -> Vec<PlanRun> {
         let whole = || vec![(Arc::clone(self), 0..self.row_count())];
         let data = match self.as_ref() {
@@ -49,32 +54,24 @@ impl Plan {
         };
         let children = match data.as_ref() {
             Self::Concat(children) => children.len(),
-            Self::Sequence(seq) => seq.len(),
+            Self::Sequence(seq) => seq.region_count(),
             _ => return whole(),
         };
         if parts <= 1 || children <= 1 {
             return whole();
         }
-        let child_rows: Vec<Range<u64>> = match data.as_ref() {
-            Self::Concat(children) => children
-                .iter()
-                .scan(0_u64, |start, child| {
-                    let range = *start..*start + child.row_count();
-                    *start = range.end;
-                    Some(range)
-                })
-                .collect(),
-            Self::Sequence(seq) => (0..children).map(|idx| seq.child_row_range(idx)).collect(),
-            _ => return whole(),
+        let ranges = |i| match data.as_ref() {
+            Self::Concat(children) => children.scheduling_range(i),
+            Self::Sequence(seq) => seq.child_row_range(i),
+            _ => 0..0,
         };
-        let groups = balanced_groups(
-            child_rows.iter().map(|rows| weight(rows.clone())).collect(),
-            parts,
-        );
+        let groups = balanced_groups(children, parts, data.row_count(), candidates, |i| {
+            ranges(i).end
+        });
         groups
             .into_iter()
             .map(|group| {
-                let rows = child_rows[group.start].start..child_rows[group.end - 1].end;
+                let rows = ranges(group.start).start..ranges(group.end - 1).end;
                 let run = match data.as_ref() {
                     Self::Concat(children) => match &children[group.clone()] {
                         [only] => Arc::clone(only),
@@ -93,30 +90,6 @@ impl Plan {
     }
 }
 
-/// Consecutive index ranges over `weights`, at most `parts` of them and none empty, each closing
-/// once its cumulative weight reaches its even share of the total.
-fn balanced_groups(weights: Vec<u64>, parts: usize) -> Vec<Range<usize>> {
-    let total: u128 = weights.iter().map(|&w| u128::from(w)).sum();
-    let parts = parts.min(weights.len()).max(1);
-    let mut groups = Vec::with_capacity(parts);
-    let (mut start, mut seen) = (0_usize, 0_u128);
-    for (idx, &w) in weights.iter().enumerate() {
-        seen += u128::from(w);
-        let remaining_children = weights.len() - idx - 1;
-        let remaining_parts = parts - groups.len() - 1;
-        let share = total * (groups.len() as u128 + 1) / parts as u128;
-        let must_close = remaining_children == remaining_parts;
-        if remaining_parts > 0 && (seen >= share || must_close) {
-            groups.push(start..idx + 1);
-            start = idx + 1;
-        }
-    }
-    if start < weights.len() {
-        groups.push(start..weights.len());
-    }
-    groups
-}
-
 /// A contiguous range of another sequence's children, rebased to start at row 0.
 #[derive(Debug)]
 struct SequenceSlice {
@@ -130,7 +103,7 @@ impl PlanSequence for SequenceSlice {
         self.inner.may_open_files()
     }
 
-    fn len(&self) -> usize {
+    fn region_count(&self) -> usize {
         self.children.len()
     }
 

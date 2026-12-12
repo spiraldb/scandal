@@ -32,7 +32,7 @@ impl Worker {
         is_lookahead: bool,
     ) -> VortexResult<()> {
         let FieldDemand {
-            columns: needed_cols,
+            columns: mut needed_cols,
             projection,
         } = FieldDemand::choose(
             &self.planner.request.blueprint,
@@ -47,6 +47,9 @@ impl Worker {
                 if self.try_fold_struct_indexed_aggregates(&mut state)? {
                     let _ = state.span_guard.take();
                     return Ok(());
+                }
+                if let Some(inputs) = &state.aggregate_inputs {
+                    needed_cols = inputs.columns.clone();
                 }
             }
             Projection::FoldGroups => {
@@ -91,11 +94,16 @@ impl Worker {
         check_missing_reads: bool,
         is_lookahead: bool,
     ) -> VortexResult<()> {
-        let needed_cols = FieldDemand::choose(
-            &self.planner.request.blueprint,
-            self.planner.residuals(&state.satisfaction),
-        )
-        .columns;
+        let needed_cols = match &state.aggregate_inputs {
+            Some(inputs) => inputs.columns.clone(),
+            None => {
+                FieldDemand::choose(
+                    &self.planner.request.blueprint,
+                    self.planner.residuals(&state.satisfaction),
+                )
+                .columns
+            }
+        };
         self.project_columns(state, needed_cols, bufs, check_missing_reads, is_lookahead)
     }
 

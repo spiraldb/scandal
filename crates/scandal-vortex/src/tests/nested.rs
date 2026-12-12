@@ -875,7 +875,7 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
         let Plan::Sequence(seq) = plan.as_ref() else {
             vortex_bail!("expected 4-morsel Plan::Sequence, got {plan:?}");
         };
-        assert_eq!(seq.len(), 4);
+        assert_eq!(seq.region_count(), 4);
         let morsel0 = seq.materialize(0, None)?;
         let Plan::Struct { fields, .. } = morsel0.as_ref() else {
             vortex_bail!("expected morsel Plan::Struct");
@@ -1004,7 +1004,7 @@ fn collect_plan_targets(
             collect_plan_targets(data, masks, reqs)?;
         }
         Plan::Sequence(seq) => {
-            for i in 0..seq.len() {
+            for i in 0..seq.region_count() {
                 let child = seq.materialize(i, None)?;
                 collect_plan_targets(&child, masks, reqs)?;
             }

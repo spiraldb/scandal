@@ -42,12 +42,12 @@ struct MillionChildren {
 }
 
 impl PlanSequence for MillionChildren {
-    fn len(&self) -> usize {
+    fn region_count(&self) -> usize {
         1_000_000
     }
 
     fn row_count(&self) -> u64 {
-        self.len() as u64 * CHILD_ROWS
+        self.region_count() as u64 * CHILD_ROWS
     }
 
     fn dtype(&self) -> &DType {

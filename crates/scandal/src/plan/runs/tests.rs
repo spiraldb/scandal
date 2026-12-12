@@ -6,7 +6,6 @@ use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::{VortexResult, vortex_bail};
 
-use super::balanced_groups;
 use crate::io::IoRequest;
 use crate::plan::{EvalCx, LeafNode, Plan, PlanSequence, ReadBuffers, RowSet, ScanQuery};
 use crate::scan::driver::ReversedPlanSequence;
@@ -18,7 +17,7 @@ struct UnevenSequence {
 }
 
 impl PlanSequence for UnevenSequence {
-    fn len(&self) -> usize {
+    fn region_count(&self) -> usize {
         1_000_000
     }
 
@@ -96,7 +95,7 @@ impl CountingSequence {
 }
 
 impl PlanSequence for CountingSequence {
-    fn len(&self) -> usize {
+    fn region_count(&self) -> usize {
         self.rows.len()
     }
     fn row_count(&self) -> u64 {
@@ -143,11 +142,11 @@ fn concat_splits_into_balanced_child_groups() {
             .collect(),
     );
     for parts in 0..=8 {
-        let runs = plan.split_runs(parts, rows);
+        let runs = plan.split_runs(parts, None);
         assert_partition(&runs, 1000, parts.max(1));
         assert_eq!(runs.len(), parts.clamp(1, CHILD_ROWS.len()));
     }
-    assert!(Arc::ptr_eq(&plan.split_runs(1, rows)[0].0, &plan));
+    assert!(Arc::ptr_eq(&plan.split_runs(1, None)[0].0, &plan));
 }
 
 #[test]
@@ -157,7 +156,7 @@ fn sequence_slices_without_materializing_children() {
         materialized: AtomicUsize::new(0),
     });
     let plan = Arc::new(Plan::Sequence(Arc::clone(&seq) as Arc<dyn PlanSequence>));
-    let runs = plan.split_runs(3, rows);
+    let runs = plan.split_runs(3, None);
     assert_partition(&runs, 1000, 3);
     assert_eq!(seq.materialized.load(Ordering::Relaxed), 0);
     // Each slice is rebased to row 0 and materializes the right child of the original.
@@ -166,7 +165,7 @@ fn sequence_slices_without_materializing_children() {
             panic!("a sequence splits into sequences");
         };
         let mut next = 0;
-        for idx in 0..slice.len() {
+        for idx in 0..slice.region_count() {
             let child = slice.child_row_range(idx);
             assert_eq!(child.start, next);
             let original =
@@ -186,21 +185,19 @@ fn sequence_slices_without_materializing_children() {
 /// whichever run the row count would have put them in.
 #[test]
 fn weights_spread_costly_children_across_runs() {
-    // Children 4 and 5 hold all the cost.
-    let weights = vec![0, 0, 0, 0, 1, 1];
-    let groups = balanced_groups(weights, 2);
-    assert_eq!(groups, vec![0..5, 5..6]);
-    // Uniform weights cut evenly; never more groups than children, none empty.
-    assert_eq!(balanced_groups(vec![1; 4], 2), vec![0..2, 2..4]);
-    assert_eq!(balanced_groups(vec![1; 3], 8), vec![0..1, 1..2, 2..3]);
-    assert_eq!(balanced_groups(vec![0; 3], 2).len(), 2);
+    let seq = Arc::new(UnevenSequence::default());
+    let plan = Arc::new(Plan::Sequence(Arc::<UnevenSequence>::clone(&seq)));
+    let runs = plan.split_runs(2, Some(&[80..83, 160..163]));
+    assert_partition(&runs, 2_000_000, 2);
+    assert_eq!(runs[0].1, 0..83);
+    assert!(seq.probes.load(Ordering::Relaxed) < 32);
 }
 
 #[derive(Debug)]
 struct BrokenSequence;
 
 impl PlanSequence for BrokenSequence {
-    fn len(&self) -> usize {
+    fn region_count(&self) -> usize {
         2
     }
 

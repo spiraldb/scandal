@@ -1,0 +1,700 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+use crate::scan::agg::ScanAggState;
+use std::sync::Arc;
+use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
+use vortex_array::dtype::Nullability;
+
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt, NumericalAggregateOpts};
+use vortex_array::arrays::{BoolArray, DictArray, VarBinViewArray};
+use vortex_expr::{get_item, root};
+use vortex_session::VortexSession;
+
+use crate::compile::{Blueprint, ZoneStats};
+use crate::format::ScanRequest;
+use crate::io::IoRequest;
+use crate::plan::{
+    Emit, EvalCx, EvidenceSource, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan,
+    ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneMask,
+};
+use crate::scan::{OrderMode, Progress, Scan};
+
+use super::*;
+
+/// Merge through the same typed partial contract used by downstream consumers.
+fn finish_sum(input: DType, partial: Scalar) -> VortexResult<Scalar> {
+    let req = AggRequest::root(input, SumV2.bind(NumericalAggregateOpts::default()));
+    assert_eq!(Some(partial.dtype()), req.partial_dtype().as_ref());
+    let mut state = ScanAggState::try_new(&[req])?;
+    state.fold_partial(0, &partial)?;
+    Ok(state.finish()?.remove(0))
+}
+
+#[derive(Debug)]
+struct PanicLeaf {
+    rows: u64,
+    dtype: DType,
+}
+
+impl LeafNode for PanicLeaf {
+    fn row_count(&self) -> u64 {
+        self.rows
+    }
+
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {
+        panic!("PanicLeaf::reads must never be called on 0-I/O fast path");
+    }
+
+    fn decode(
+        &self,
+        _rows: &RowSet,
+        _bufs: &ReadBuffers,
+        _cx: &mut EvalCx<'_>,
+    ) -> VortexResult<ArrayRef> {
+        panic!("PanicLeaf::decode must never be called on 0-I/O fast path");
+    }
+}
+
+#[derive(Debug)]
+struct InMemLeaf {
+    arr: ArrayRef,
+}
+
+impl LeafNode for InMemLeaf {
+    fn row_count(&self) -> u64 {
+        u64::try_from(self.arr.len()).unwrap_or(0)
+    }
+
+    fn dtype(&self) -> &DType {
+        self.arr.dtype()
+    }
+
+    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+
+    fn decode(
+        &self,
+        rows: &RowSet,
+        _bufs: &ReadBuffers,
+        _cx: &mut EvalCx<'_>,
+    ) -> VortexResult<ArrayRef> {
+        if rows.len() == self.row_count() {
+            return Ok(self.arr.clone());
+        }
+        let idx: Vec<u32> = rows
+            .to_runs_vec()
+            .into_iter()
+            .flat_map(|r| r.map(|v| u32::try_from(v).unwrap()))
+            .collect();
+        self.arr.take(PrimitiveArray::from_iter(idx).into_array())
+    }
+}
+
+#[derive(Debug)]
+struct ColZoneEvidence {
+    bounds: ZoneBounds,
+    col_dtype: DType,
+    zones: Vec<ZoneStats>,
+}
+
+impl EvidenceSource for ColZoneEvidence {
+    fn zone_bounds(&self) -> ZoneBounds {
+        self.bounds.clone()
+    }
+
+    fn bind_zone_stat(
+        &self,
+        _input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        let opts: Vec<Option<ZoneStats>> = self.zones.iter().cloned().map(Some).collect();
+        let res = ZoneStats::bind_stat_array(&opts, &self.bounds, &self.col_dtype, agg, stat_dtype);
+        async move { res }.boxed()
+    }
+
+    fn eval_aggregate(
+        &self,
+        req: &AggRequest,
+        live_zones: &ZoneMask,
+        _io: &mut IoCx<'_>,
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+        let mut out = Vec::with_capacity(self.bounds.len());
+        for z in 0..self.bounds.len() {
+            if !live_zones.live.get(z).copied().unwrap_or(false) {
+                out.push(None);
+                continue;
+            }
+            let zr = self.bounds.range(z).unwrap();
+            out.push(req.try_satisfy_from_zone_stats(
+                self.zones.get(z),
+                zr.end - zr.start,
+                Some(&self.col_dtype),
+            ));
+        }
+        async move { Ok(out) }.boxed()
+    }
+}
+
+#[derive(Debug)]
+struct TwoColStruct {
+    dtype: DType,
+    c0: Arc<Plan>,
+    c1: Arc<Plan>,
+}
+
+impl FieldTable for TwoColStruct {
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        let mut out = Vec::new();
+        for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+            match idx {
+                0 => out.push((0, Arc::clone(&self.c0))),
+                1 => out.push((1, Arc::clone(&self.c1))),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[test]
+fn dict_group_by_and_distinct_match_exact_results() -> VortexResult<()> {
+    let session = VortexSession::empty();
+    let mut ctx = ExecutionCtx::new(session);
+
+    // Dictionary: ["alpha", "beta", "gamma"] with codes [0, 2, 0, NULL, 2]
+    let values = VarBinViewArray::from_iter_str(["alpha", "beta", "gamma"]).into_array();
+    let codes = PrimitiveArray::from_option_iter([Some(0u16), Some(2), Some(0), None, Some(2)])
+        .into_array();
+    let dict_col = DictArray::try_new(codes, values)?.into_array();
+    let vals_col = PrimitiveArray::from_iter([10i16, 20, 30, 5, 40]).into_array();
+    let batch = StructArray::try_new(
+        FieldNames::from(["k", "v"]),
+        vec![dict_col, vals_col],
+        5,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let dt = batch.dtype().clone();
+    let k_expr = get_item("k", root()).bind(&dt)?;
+    let v_expr = get_item("v", root()).bind(&dt)?;
+
+    // 1. DISTINCT (aggs = []) -> ["alpha", "gamma", NULL] (3 rows, skips unused "beta")
+    let distinct_out = eval_group_by_chunk(&batch, std::slice::from_ref(&k_expr), &[], &mut ctx)?;
+    assert_eq!(distinct_out.len(), 3);
+
+    // 2. GROUP BY k: COUNT(*), SUM(v)
+    let aggs = vec![
+        AggRequest::row_count(),
+        AggRequest::expr(v_expr, SumV2.bind(NumericalAggregateOpts::default())),
+    ];
+    let gb_out = eval_group_by_chunk(&batch, &[k_expr], &aggs, &mut ctx)?;
+    assert_eq!(gb_out.len(), 3);
+    let st = gb_out.execute::<StructArray>(&mut ctx)?;
+    let counts = st
+        .unmasked_field(1)
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    let sums = st.unmasked_field(2);
+    // Hit order: code 0 ("alpha"): count=2, sum=40; code 2 ("gamma"): count=2, sum=60; NULL: count=1, sum=5.
+    assert_eq!(counts.as_slice::<u64>(), &[2, 2, 1]);
+    for (row, expected) in [40i64, 60, 5].into_iter().enumerate() {
+        let value = finish_sum(
+            DType::Primitive(PType::I16, Nullability::NonNullable),
+            sums.execute_scalar(row, &mut ctx)?,
+        )?;
+        assert_eq!(value, Scalar::primitive(expected, Nullability::Nullable));
+    }
+    Ok(())
+}
+
+#[test]
+fn constant_zone_group_by_folds_with_zero_leaf_io() -> VortexResult<()> {
+    let k_dt = DType::Utf8(Nullability::Nullable);
+    let v_dt = DType::Primitive(PType::I32, Nullability::Nullable);
+    let struct_dt = DType::struct_(
+        [("k", k_dt.clone()), ("v", v_dt.clone())],
+        Nullability::NonNullable,
+    );
+
+    let bounds = ZoneBounds::Fixed {
+        zone_len: 100,
+        row_count: 200,
+    };
+    let k_zones = vec![
+        ZoneStats {
+            min: Some(Scalar::utf8("const_a", Nullability::Nullable)),
+            max: Some(Scalar::utf8("const_a", Nullability::Nullable)),
+            null_count: Some(0),
+            nan_count: Some(0),
+            is_exact: true,
+        },
+        ZoneStats {
+            min: None,
+            max: None,
+            null_count: Some(100),
+            nan_count: Some(0),
+            is_exact: true,
+        },
+    ];
+    let v_zones = vec![
+        ZoneStats {
+            min: Some(Scalar::primitive(7i32, Nullability::Nullable)),
+            max: Some(Scalar::primitive(7i32, Nullability::Nullable)),
+            null_count: Some(0),
+            nan_count: Some(0),
+            is_exact: true,
+        },
+        ZoneStats {
+            min: None,
+            max: None,
+            null_count: Some(100),
+            nan_count: Some(0),
+            is_exact: true,
+        },
+    ];
+
+    let k_plan = Arc::new(Plan::Indexed {
+        data: Arc::new(Plan::Leaf(Arc::new(PanicLeaf {
+            rows: 200,
+            dtype: k_dt.clone(),
+        }))),
+        evidence: Arc::new(ColZoneEvidence {
+            bounds: bounds.clone(),
+            col_dtype: k_dt,
+            zones: k_zones,
+        }),
+    });
+    let v_plan = Arc::new(Plan::Indexed {
+        data: Arc::new(Plan::Leaf(Arc::new(PanicLeaf {
+            rows: 200,
+            dtype: v_dt.clone(),
+        }))),
+        evidence: Arc::new(ColZoneEvidence {
+            bounds,
+            col_dtype: v_dt.clone(),
+            zones: v_zones,
+        }),
+    });
+    let root_plan = Arc::new(Plan::Struct {
+        row_count: 200,
+        fields: Arc::new(TwoColStruct {
+            dtype: struct_dt.clone(),
+            c0: k_plan,
+            c1: v_plan,
+        }),
+    });
+
+    let k_expr = get_item("k", root()).bind(&struct_dt)?;
+    let v_expr = get_item("v", root()).bind(&struct_dt)?;
+    let bp = Arc::new(Blueprint::compile_emit(
+        None,
+        Emit::GroupBy {
+            keys: vec![k_expr],
+            aggs: vec![
+                AggRequest::row_count(),
+                AggRequest::expr(v_expr, SumV2.bind(NumericalAggregateOpts::default())),
+            ],
+        },
+    ));
+
+    let scan = Scan::open(root_plan, ScanRequest::new(bp), OrderMode::Unordered);
+    let mut worker = scan.worker();
+    let mut batches = Vec::new();
+    loop {
+        match worker.step()? {
+            Progress::Batch(b) => batches.push(b),
+            Progress::Yield => {}
+            Progress::Blocked(_) => panic!("unexpected I/O block on 0-I/O constant zone fold"),
+            Progress::Done => break,
+        }
+    }
+    assert_eq!(batches.len(), 1);
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let st = batches[0].clone().execute::<StructArray>(&mut ctx)?;
+    assert_eq!(st.len(), 2);
+    let k_col = st.unmasked_field(0).clone();
+    assert_eq!(
+        k_col.execute_scalar(0, &mut ctx)?,
+        Scalar::utf8("const_a", Nullability::Nullable)
+    );
+    assert!(k_col.execute_scalar(1, &mut ctx)?.is_null());
+    let cnt_col = st
+        .unmasked_field(1)
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(cnt_col.as_slice::<u64>(), &[100, 100]);
+    let sum_col = st.unmasked_field(2).clone();
+    assert_eq!(
+        finish_sum(v_dt.clone(), sum_col.execute_scalar(0, &mut ctx)?)?,
+        Scalar::primitive(700i64, Nullability::Nullable)
+    );
+    assert!(finish_sum(v_dt, sum_col.execute_scalar(1, &mut ctx)?)?.is_null());
+    Ok(())
+}
+
+#[test]
+fn dict_all_values_referenced_distinct_skips_codes_io() -> VortexResult<()> {
+    let codes_dt = DType::Primitive(PType::U16, Nullability::NonNullable);
+    let vals_arr = VarBinViewArray::from_iter_str(["north", "south", "west"]).into_array();
+    let vals_dt = vals_arr.dtype().clone();
+    let struct_dt = DType::struct_([("region", vals_dt)], Nullability::NonNullable);
+
+    let dict_plan = Arc::new(Plan::dict(
+        Arc::new(Plan::Leaf(Arc::new(PanicLeaf {
+            rows: 1_000,
+            dtype: codes_dt,
+        }))),
+        Arc::new(Plan::Leaf(Arc::new(InMemLeaf { arr: vals_arr }))),
+        true,
+        ShareId(1),
+    ));
+    let dummy_v = Arc::new(Plan::Leaf(Arc::new(PanicLeaf {
+        rows: 1_000,
+        dtype: DType::Primitive(PType::I32, Nullability::NonNullable),
+    })));
+    let root_plan = Arc::new(Plan::Struct {
+        row_count: 1_000,
+        fields: Arc::new(TwoColStruct {
+            dtype: struct_dt.clone(),
+            c0: dict_plan,
+            c1: dummy_v,
+        }),
+    });
+
+    let k_expr = get_item("region", root()).bind(&struct_dt)?;
+    let bp = Arc::new(Blueprint::compile_emit(
+        None,
+        Emit::GroupBy {
+            keys: vec![k_expr],
+            aggs: Vec::new(),
+        },
+    ));
+
+    let scan = Scan::open(root_plan, ScanRequest::new(bp), OrderMode::Unordered);
+    let mut worker = scan.worker();
+    let mut batches = Vec::new();
+    loop {
+        match worker.step()? {
+            Progress::Batch(b) => batches.push(b),
+            Progress::Yield => {}
+            Progress::Blocked(_) => panic!("unexpected I/O block on 0-codes Dict DISTINCT"),
+            Progress::Done => break,
+        }
+    }
+    assert_eq!(batches.len(), 1);
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let st = batches[0].clone().execute::<StructArray>(&mut ctx)?;
+    assert_eq!(st.len(), 3);
+    let k_col = st.unmasked_field(0).clone();
+    assert_eq!(
+        k_col.execute_scalar(0, &mut ctx)?,
+        Scalar::utf8("north", Nullability::NonNullable)
+    );
+    assert_eq!(
+        k_col.execute_scalar(1, &mut ctx)?,
+        Scalar::utf8("south", Nullability::NonNullable)
+    );
+    assert_eq!(
+        k_col.execute_scalar(2, &mut ctx)?,
+        Scalar::utf8("west", Nullability::NonNullable)
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct NullableTwoColStruct {
+    dtype: DType,
+    c0: Arc<Plan>,
+    c1: Arc<Plan>,
+    val: Arc<Plan>,
+}
+
+impl FieldTable for NullableTwoColStruct {
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        let mut out = Vec::new();
+        for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+            match idx {
+                0 => out.push((0, Arc::clone(&self.c0))),
+                1 => out.push((1, Arc::clone(&self.c1))),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
+        Ok(Some(Arc::clone(&self.val)))
+    }
+}
+
+#[test]
+fn sum_i64_and_u64_overflow_returns_err() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+
+    // 1. Signed i64 overflow on Dict group key
+    {
+        let values = VarBinViewArray::from_iter_str(["g0"]).into_array();
+        let codes = PrimitiveArray::from_iter([0u16, 0]).into_array();
+        let dict_col = DictArray::try_new(codes, values)?.into_array();
+        let vals_col = PrimitiveArray::from_iter([i64::MAX, 1i64]).into_array();
+        let batch = StructArray::try_new(
+            FieldNames::from(["k", "v"]),
+            vec![dict_col, vals_col],
+            2,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let dt = batch.dtype().clone();
+        let k_expr = get_item("k", root()).bind(&dt)?;
+        let v_expr = get_item("v", root()).bind(&dt)?;
+        let aggs = vec![AggRequest::expr(
+            v_expr,
+            SumV2.bind(NumericalAggregateOpts::default()),
+        )];
+        let groups = eval_group_by_chunk(&batch, &[k_expr], &aggs, &mut ctx)?
+            .execute::<StructArray>(&mut ctx)?;
+        let state = groups.unmasked_field(1).execute_scalar(0, &mut ctx)?;
+        let err = finish_sum(aggs[0].input_dtype(), state).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Arithmetic overflow in SUM aggregate"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // 2. Unsigned u64 overflow on Primitive group key
+    {
+        let keys_col = PrimitiveArray::from_iter([7u32, 7]).into_array();
+        let vals_col = PrimitiveArray::from_iter([u64::MAX, 1u64]).into_array();
+        let batch = StructArray::try_new(
+            FieldNames::from(["k", "v"]),
+            vec![keys_col, vals_col],
+            2,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let dt = batch.dtype().clone();
+        let k_expr = get_item("k", root()).bind(&dt)?;
+        let v_expr = get_item("v", root()).bind(&dt)?;
+        let aggs = vec![AggRequest::expr(
+            v_expr,
+            SumV2.bind(NumericalAggregateOpts::default()),
+        )];
+        let groups = eval_group_by_chunk(&batch, &[k_expr], &aggs, &mut ctx)?
+            .execute::<StructArray>(&mut ctx)?;
+        let state = groups.unmasked_field(1).execute_scalar(0, &mut ctx)?;
+        let err = finish_sum(aggs[0].input_dtype(), state).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Arithmetic overflow in SUM aggregate"),
+            "unexpected error: {err}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn nullable_struct_does_not_fold_from_unmasked_child_zone_stats() -> VortexResult<()> {
+    let k_dt = DType::Utf8(Nullability::NonNullable);
+    let v_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let struct_dt = DType::struct_(
+        [("k", k_dt.clone()), ("v", v_dt.clone())],
+        Nullability::Nullable,
+    );
+    let bounds = ZoneBounds::Fixed {
+        zone_len: 4,
+        row_count: 4,
+    };
+    let k_zones = vec![ZoneStats {
+        min: Some(Scalar::utf8("const_a", Nullability::NonNullable)),
+        max: Some(Scalar::utf8("const_a", Nullability::NonNullable)),
+        null_count: Some(0),
+        nan_count: Some(0),
+        is_exact: true,
+    }];
+    let v_zones = vec![ZoneStats {
+        min: Some(Scalar::primitive(10i32, Nullability::NonNullable)),
+        max: Some(Scalar::primitive(10i32, Nullability::NonNullable)),
+        null_count: Some(0),
+        nan_count: Some(0),
+        is_exact: true,
+    }];
+    let k_arr = VarBinViewArray::from_iter_str(["const_a"; 4]).into_array();
+    let v_arr = PrimitiveArray::from_iter([10i32; 4]).into_array();
+    let val_arr = BoolArray::from_iter([true, false, true, false]).into_array();
+
+    let k_plan = Arc::new(Plan::Indexed {
+        data: Arc::new(Plan::Leaf(Arc::new(InMemLeaf { arr: k_arr }))),
+        evidence: Arc::new(ColZoneEvidence {
+            bounds: bounds.clone(),
+            col_dtype: k_dt,
+            zones: k_zones,
+        }),
+    });
+    let v_plan = Arc::new(Plan::Indexed {
+        data: Arc::new(Plan::Leaf(Arc::new(InMemLeaf { arr: v_arr }))),
+        evidence: Arc::new(ColZoneEvidence {
+            bounds,
+            col_dtype: v_dt.clone(),
+            zones: v_zones,
+        }),
+    });
+    let val_plan = Arc::new(Plan::Leaf(Arc::new(InMemLeaf { arr: val_arr })));
+    let root_plan = Arc::new(Plan::Struct {
+        row_count: 4,
+        fields: Arc::new(NullableTwoColStruct {
+            dtype: struct_dt.clone(),
+            c0: k_plan,
+            c1: v_plan,
+            val: val_plan,
+        }),
+    });
+
+    let k_expr = get_item("k", root()).bind(&struct_dt)?;
+    let v_expr = get_item("v", root()).bind(&struct_dt)?;
+    let bp = Arc::new(Blueprint::compile_emit(
+        None,
+        Emit::GroupBy {
+            keys: vec![k_expr],
+            aggs: vec![
+                AggRequest::row_count(),
+                AggRequest::expr(v_expr, SumV2.bind(NumericalAggregateOpts::default())),
+            ],
+        },
+    ));
+
+    let scan = Scan::open(root_plan, ScanRequest::new(bp), OrderMode::Unordered);
+    let mut worker = scan.worker();
+    let mut batches = Vec::new();
+    loop {
+        match worker.step()? {
+            Progress::Batch(b) => batches.push(b),
+            Progress::Yield => {}
+            Progress::Blocked(_) => panic!("unexpected I/O block"),
+            Progress::Done => break,
+        }
+    }
+    assert_eq!(batches.len(), 1);
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let st = batches[0].clone().execute::<StructArray>(&mut ctx)?;
+    // Must NOT fold into 1 group of ("const_a", count=4, sum=40)!
+    let mut non_null_sum = 0i64;
+    let mut null_key_rows = 0u64;
+    let k_col = st.unmasked_field(0).clone();
+    let cnt_col = st
+        .unmasked_field(1)
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    let sum_col = st.unmasked_field(2).clone();
+    for i in 0..st.len() {
+        let k_sc = k_col.execute_scalar(i, &mut ctx)?;
+        let cnt = cnt_col.as_slice::<u64>()[i];
+        let s_sc = finish_sum(v_dt.as_nullable(), sum_col.execute_scalar(i, &mut ctx)?)?;
+        if k_sc.is_null() {
+            null_key_rows += cnt;
+            assert!(s_sc.is_null());
+        } else {
+            non_null_sum += s_sc.as_primitive().typed_value::<i64>().unwrap();
+        }
+    }
+    assert_eq!(non_null_sum, 20);
+    assert_eq!(null_key_rows, 2);
+    Ok(())
+}
+
+#[test]
+fn float_min_max_sum_nan_and_skip_nans_are_order_independent() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+
+    for vals in [[1.0f64, f64::NAN], [f64::NAN, 1.0f64]] {
+        let keys_col = PrimitiveArray::from_iter([1i32, 1]).into_array();
+        let vals_col = PrimitiveArray::from_iter(vals).into_array();
+        let batch = StructArray::try_new(
+            FieldNames::from(["k", "v"]),
+            vec![keys_col, vals_col],
+            2,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let dt = batch.dtype().clone();
+        let k_expr = get_item("k", root()).bind(&dt)?;
+        let v_expr = get_item("v", root()).bind(&dt)?;
+
+        // 1. skip_nans = false -> NaN propagates deterministically regardless of row order.
+        let aggs_nan = vec![
+            AggRequest::expr(
+                v_expr.clone(),
+                Min.bind(NumericalAggregateOpts { skip_nans: false }),
+            ),
+            AggRequest::expr(
+                v_expr.clone(),
+                Max.bind(NumericalAggregateOpts { skip_nans: false }),
+            ),
+            AggRequest::expr(
+                v_expr.clone(),
+                SumV2.bind(NumericalAggregateOpts { skip_nans: false }),
+            ),
+        ];
+        let out_nan =
+            eval_group_by_chunk(&batch, std::slice::from_ref(&k_expr), &aggs_nan, &mut ctx)?
+                .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(out_nan.len(), 1);
+        for col_idx in [1usize, 2, 3] {
+            let sc = out_nan
+                .unmasked_field(col_idx)
+                .execute_scalar(0, &mut ctx)?;
+            let mut state = ScanAggState::try_new(&aggs_nan[col_idx - 1..col_idx])?;
+            state.fold_partial(0, &sc)?;
+            let sc = state.finish()?.remove(0);
+            assert!(
+                sc.as_primitive().typed_value::<f64>().unwrap().is_nan(),
+                "expected NaN at col {col_idx} for order {vals:?}, got {sc}"
+            );
+        }
+
+        // 2. skip_nans = true -> ignores NaN and returns 1.0 in both orders.
+        let aggs_skip = vec![
+            AggRequest::expr(
+                v_expr.clone(),
+                Min.bind(NumericalAggregateOpts { skip_nans: true }),
+            ),
+            AggRequest::expr(
+                v_expr.clone(),
+                Max.bind(NumericalAggregateOpts { skip_nans: true }),
+            ),
+            AggRequest::expr(
+                v_expr,
+                SumV2.bind(NumericalAggregateOpts { skip_nans: true }),
+            ),
+        ];
+        let out_skip = eval_group_by_chunk(&batch, &[k_expr], &aggs_skip, &mut ctx)?
+            .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(out_skip.len(), 1);
+        for col_idx in [1usize, 2, 3] {
+            let sc = out_skip
+                .unmasked_field(col_idx)
+                .execute_scalar(0, &mut ctx)?;
+            let mut state = ScanAggState::try_new(&aggs_skip[col_idx - 1..col_idx])?;
+            state.fold_partial(0, &sc)?;
+            let sc = state.finish()?.remove(0);
+            assert_eq!(sc.as_primitive().typed_value::<f64>(), Some(1.0));
+        }
+    }
+    Ok(())
+}

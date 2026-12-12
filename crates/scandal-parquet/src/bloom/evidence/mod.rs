@@ -154,8 +154,8 @@ impl PlanSequence for BloomSequence {
         self.inner.may_open_files()
     }
 
-    fn len(&self) -> usize {
-        self.inner.len()
+    fn region_count(&self) -> usize {
+        self.inner.region_count()
     }
 
     fn row_count(&self) -> u64 {

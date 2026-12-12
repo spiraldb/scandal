@@ -58,7 +58,7 @@ struct VortexStructSequence {
 impl fmt::Debug for VortexStructSequence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VortexStructSequence")
-            .field("windows", &self.len())
+            .field("windows", &self.region_count())
             .field("row_count", &self.row_count())
             .finish_non_exhaustive()
     }
@@ -69,7 +69,7 @@ impl PlanSequence for VortexStructSequence {
         false
     }
 
-    fn len(&self) -> usize {
+    fn region_count(&self) -> usize {
         self.indices.len()
     }
 
@@ -94,7 +94,7 @@ impl PlanSequence for VortexStructSequence {
         let Some(win) = self.windows[self.indices.clone()].get(idx) else {
             vortex_bail!(
                 "VortexStructSequence index {idx} out of bounds (len={})",
-                self.len()
+                self.region_count()
             );
         };
         if runtime_query.is_some_and(ScanQuery::is_empty) {

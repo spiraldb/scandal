@@ -809,7 +809,7 @@ fn collect_subplan_leaf_reads(
             Ok(())
         }
         Plan::Sequence(seq) => {
-            for idx in 0..seq.len() {
+            for idx in 0..seq.region_count() {
                 let range = seq.child_row_range(idx);
                 let sub_rows = shift_row_set(&clipped, range.start, range.end);
                 if !sub_rows.is_empty() {
@@ -923,7 +923,7 @@ fn is_single_segment_subplan(plan: &Plan, rows: &RowSet, masks: &[FieldMask]) ->
         }
         Plan::Sequence(seq) => {
             seq.is_empty()
-                || (seq.len() == 1
+                || (seq.region_count() == 1
                     && seq
                         .materialize(0, None)
                         .is_ok_and(|c| is_single_segment_subplan(&c, rows, masks)))
@@ -1069,7 +1069,7 @@ fn execute_subplan_with_bufs<'a>(
             }
             Plan::Sequence(seq) => {
                 let mut chunks = Vec::new();
-                for idx in 0..seq.len() {
+                for idx in 0..seq.region_count() {
                     let range = seq.child_row_range(idx);
                     let sub_rows = shift_row_set(&clipped, range.start, range.end);
                     if !sub_rows.is_empty() {

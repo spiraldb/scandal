@@ -205,7 +205,7 @@ impl Worker {
 fn plan_has_multi_child_split(plan: &Plan) -> bool {
     match plan {
         Plan::Concat(children) => children.len() > 1,
-        Plan::Sequence(seq) => seq.len() > 1,
+        Plan::Sequence(seq) => seq.region_count() > 1,
         Plan::Lazy(_) => true,
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => plan_has_multi_child_split(data),
         _ => false,

@@ -248,8 +248,10 @@ pub(crate) fn decode_plan_at_plan_path(
                 return Canonical::try_empty(&out_dtype).map(IntoArray::into_array);
             };
             let mut chunks = Vec::new();
-            let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
-            for i in start_idx..seq.len() {
+            let start_idx = seq
+                .child_index_at_row(bounds.start)
+                .unwrap_or(seq.region_count());
+            for i in start_idx..seq.region_count() {
                 let cr = seq.child_row_range(i);
                 if cr.start >= bounds.end {
                     break;
@@ -260,8 +262,7 @@ pub(crate) fn decode_plan_at_plan_path(
                         state.col_cache.clear();
                     }
                     let child = seq.materialize(i, None)?;
-                    let child_plan_path =
-                        plan_path.push(PlanStep::Child(u32::try_from(i).unwrap_or(u32::MAX)));
+                    let child_plan_path = plan_path.push(PlanStep::Child(i));
                     chunks.push(decode_plan_at_plan_path(
                         state,
                         runtime,
@@ -326,8 +327,7 @@ pub(crate) fn decode_plan_at_plan_path(
                     if is_root {
                         state.col_cache.clear();
                     }
-                    let child_plan_path =
-                        plan_path.push(PlanStep::Child(u32::try_from(i).unwrap_or(u32::MAX)));
+                    let child_plan_path = plan_path.push(PlanStep::Child(i));
                     chunks.push(decode_plan_at_plan_path(
                         state,
                         runtime,

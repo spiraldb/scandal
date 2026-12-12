@@ -599,7 +599,7 @@ impl Blueprint {
                     fields.push(k.dtype().clone());
                 }
                 for req in aggs {
-                    fields.push(req.return_dtype()?);
+                    fields.push(req.partial_dtype()?);
                 }
                 Some(DType::Struct(
                     vortex_array::dtype::StructFields::new(names, fields),

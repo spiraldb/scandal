@@ -462,7 +462,8 @@ fn hash_emit(h: &mut Hasher, emit: &Emit) -> bool {
             hash_bound_expr(h, proj)
         }
         Emit::Aggregate(reqs) => {
-            h.update(&[2u8]);
+            // Tag 2 could cache literal expressions as empty row-count states.
+            h.update(&[6u8]);
             hash_usize(h, reqs.len());
             for req in reqs {
                 if !hash_agg_request(h, req) {
@@ -472,7 +473,9 @@ fn hash_emit(h: &mut Hasher, emit: &Emit) -> bool {
             true
         }
         Emit::GroupBy { keys, aggs } => {
-            h.update(&[3u8]);
+            // Tag 3 cached finalized values, including invalid singleton states
+            // that cannot be distinguished by their output type alone.
+            h.update(&[5u8]);
             hash_usize(h, keys.len());
             for k in keys {
                 if !hash_bound_expr(h, k) {

@@ -5,6 +5,43 @@ use super::*;
 use crate::scan::planner::expansion::ZoneDemand;
 
 impl Worker {
+    /// Direct and asynchronously opened partitions have identical ordering
+    /// and scheduling semantics once their physical children are known.
+    pub(super) fn partition_run(&self, start: u64, plan: &Plan) -> Option<ConcatRun> {
+        let reverse = self.output.is_reverse_rows();
+        match plan {
+            Plan::Concat(children) if children.len() > 1 => {
+                let priority = if self.output.order_buffer().is_none() {
+                    self.priority_order.as_ref()
+                } else {
+                    None
+                };
+                Some(ConcatRun::from_concat(
+                    start,
+                    children,
+                    reverse,
+                    priority,
+                    SeekGranularity::Row,
+                ))
+            }
+            Plan::Sequence(seq) if seq.region_count() > 1 => {
+                let sequence: Arc<dyn crate::plan::PlanSequence> = if reverse {
+                    Arc::new(crate::scan::driver::ReversedPlanSequence::new(Arc::clone(
+                        seq,
+                    )))
+                } else {
+                    Arc::clone(seq)
+                };
+                Some(ConcatRun::from_sequence(
+                    start,
+                    sequence,
+                    SeekGranularity::Row,
+                ))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn expand_scout(
         &mut self,
         scout: Scout,
@@ -34,6 +71,15 @@ impl Worker {
             return Ok(());
         }
 
+        if let Some(run) = self.partition_run(scout.row_range.start, &scout.plan) {
+            self.adopt_concat_run(Arc::new(
+                run.with_satisfaction(satisfaction)
+                    .with_retained_evidence(retained_evidence),
+            ));
+            self.frontier.finish_scout();
+            return Ok(());
+        }
+
         match scout.plan.as_ref() {
             Plan::Empty { .. } => {
                 self.output.mark_pruned(scout.row_range);
@@ -44,29 +90,6 @@ impl Worker {
                 if children.is_empty() {
                     // Materialization can prune an entire declared sequence range.
                     self.output.mark_pruned(scout.row_range);
-                } else if children.len() > 1 {
-                    let run = if self.output.order_buffer().is_none()
-                        && let Some(ordered) = self.priority_order.as_ref().and_then(|po| {
-                            po.order_concat_children(scout.row_range.start, children)
-                        }) {
-                        ConcatRun::from_ordered_children(ordered, SeekGranularity::Row)
-                    } else if self.output.is_reverse_rows() {
-                        ConcatRun::new(
-                            scout.row_range.start,
-                            children.iter().rev().cloned().collect(),
-                            SeekGranularity::Row,
-                        )
-                    } else {
-                        ConcatRun::new(
-                            scout.row_range.start,
-                            children.to_vec(),
-                            SeekGranularity::Row,
-                        )
-                    };
-                    self.adopt_concat_run(Arc::new(
-                        run.with_satisfaction(satisfaction)
-                            .with_retained_evidence(retained_evidence),
-                    ));
                 } else {
                     let mut offset = scout.row_range.start;
                     for child in children {
@@ -89,24 +112,6 @@ impl Worker {
             Plan::Sequence(seq) => {
                 if seq.is_empty() {
                     self.output.mark_pruned(scout.row_range);
-                } else if seq.len() > 1 {
-                    let eff_seq: Arc<dyn crate::plan::PlanSequence> =
-                        if self.output.is_reverse_rows() {
-                            Arc::new(crate::scan::driver::ReversedPlanSequence::new(Arc::clone(
-                                seq,
-                            )))
-                        } else {
-                            Arc::clone(seq)
-                        };
-                    let run = ConcatRun::from_sequence(
-                        scout.row_range.start,
-                        eff_seq,
-                        SeekGranularity::Row,
-                    );
-                    self.adopt_concat_run(Arc::new(
-                        run.with_satisfaction(satisfaction)
-                            .with_retained_evidence(retained_evidence),
-                    ));
                 } else {
                     let runtime_query = self.planner.sequence_query(
                         seq.dtype(),

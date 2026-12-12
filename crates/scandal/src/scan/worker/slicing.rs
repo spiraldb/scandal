@@ -31,8 +31,12 @@ impl Worker {
         has_opaque_deletes: bool,
     ) -> VortexResult<()> {
         if let Plan::Sequence(seq) = plan.as_ref() {
+            if live_rows.is_empty() {
+                self.output.mark_pruned(row_range);
+                return Ok(());
+            }
             if let RowSet::Indices(idxs) = &live_rows
-                && seq.len() > 16
+                && seq.region_count() > 16
                 && (!seq.may_open_files() || retained_evidence.grant.is_some())
                 && self.output.order_buffer().is_none()
             {
@@ -89,8 +93,16 @@ impl Worker {
             } else {
                 Arc::clone(seq)
             };
-            let run = ConcatRun::from_sequence(row_range.start, sequence, SeekGranularity::Row)
-                .with_selection(live_rows, has_opaque_deletes)
+            let (run, covered) =
+                ConcatRun::from_sequence(row_range.start, sequence, SeekGranularity::Row)
+                    .with_selection(live_rows, has_opaque_deletes, self.output.is_reverse_rows())?;
+            if row_range.start < covered.start {
+                self.output.mark_pruned(row_range.start..covered.start);
+            }
+            if covered.end < row_range.end {
+                self.output.mark_pruned(covered.end..row_range.end);
+            }
+            let run = run
                 .with_satisfaction(satisfaction.iter().cloned().collect())
                 .with_retained_evidence(retained_evidence.clone());
             self.adopt_concat_run(Arc::new(run));

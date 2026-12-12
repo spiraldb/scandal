@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+use vortex_array::aggregate_fn::fns::all_null::AllNull;
+use vortex_array::aggregate_fn::fns::first::First;
+use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
+use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions, NumericalAggregateOpts};
+use vortex_array::arrays::{DictArray, VarBinViewArray};
+use vortex_expr::{get_item, root};
+use vortex_session::VortexSession;
+
+use super::*;
+use crate::plan::TotalOrderFloatOpts;
+
+/// Compare the typed partial itself with an independent accumulator over the
+/// original rows, so loss of state during premature finalization is visible.
+fn check_groups(key: ArrayRef, values: ArrayRef, rows: &[&[u32]]) -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let len = values.len();
+    let batch = StructArray::try_new(
+        FieldNames::from(["k", "v"]),
+        vec![key.clone(), values.clone()],
+        len,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let k = get_item("k", root()).bind(batch.dtype())?;
+    let v = get_item("v", root()).bind(batch.dtype())?;
+    let skip = NumericalAggregateOpts { skip_nans: true };
+    let aggs = [
+        AggRequest::expr(v.clone(), NullCount.bind(EmptyOptions)),
+        AggRequest::expr(v.clone(), Count.bind(skip)),
+        AggRequest::expr(v.clone(), AllNull.bind(EmptyOptions)),
+        AggRequest::expr(v.clone(), First.bind(EmptyOptions)),
+        AggRequest::expr(v, SumV2.bind(skip)),
+    ];
+    let groups =
+        eval_group_by_chunk(&batch, &[k], &aggs, &mut ctx)?.execute::<StructArray>(&mut ctx)?;
+    assert_eq!(groups.len(), rows.len());
+    for (slot, req) in aggs.iter().enumerate() {
+        let column = groups.unmasked_field(slot + 1);
+        assert_eq!(Some(column.dtype()), req.partial_dtype().as_ref());
+        for (group, &indices) in rows.iter().enumerate() {
+            assert_eq!(
+                groups.unmasked_field(0).execute_scalar(group, &mut ctx)?,
+                key.execute_scalar(indices[0] as usize, &mut ctx)?
+            );
+            let mut acc = req.func.accumulator(values.dtype())?;
+            for &i in indices {
+                let row = i as usize;
+                acc.accumulate(&values.slice(row..row + 1)?, &mut ctx)?;
+            }
+            assert_eq!(
+                column.execute_scalar(group, &mut ctx)?,
+                acc.flush()?,
+                "group {group}, {req:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn typed_partials_across_key_encodings() -> VortexResult<()> {
+    let values =
+        PrimitiveArray::from_option_iter([Some(7u64), None, Some(11), None, Some(5)]).into_array();
+    let codes = PrimitiveArray::from_option_iter([Some(2u16), Some(0), Some(2), None, Some(0)])
+        .into_array();
+    let dictionary = VarBinViewArray::from_iter_str(["a", "unused", "b"]).into_array();
+    let dict = DictArray::try_new(codes.clone(), dictionary)?.into_array();
+    check_groups(dict, values.clone(), &[&[1, 4], &[0, 2], &[3]])?;
+    check_groups(codes, values.clone(), &[&[0, 2], &[1, 4], &[3]])?;
+    check_groups(
+        ConstantArray::new(Scalar::from(1u32), 5).into_array(),
+        values,
+        &[&[0, 1, 2, 3, 4]],
+    )?;
+    // Returning the input itself for a singleton NullCount would return seven.
+    check_groups(
+        VarBinViewArray::from_iter_str(["x"]).into_array(),
+        PrimitiveArray::from_iter([7u64]).into_array(),
+        &[&[0]],
+    )
+}
+
+#[test]
+fn skipped_nan_is_a_valid_input_but_not_a_counted_value() -> VortexResult<()> {
+    let values =
+        PrimitiveArray::from_option_iter([Some(f64::NAN), None, Some(3.0), Some(f64::NAN)])
+            .into_array();
+    check_groups(
+        PrimitiveArray::from_iter([0u32, 1, 2, 2]).into_array(),
+        values.clone(),
+        &[&[0], &[1], &[2, 3]],
+    )?;
+    check_groups(
+        VarBinViewArray::from_iter_str(["a", "b", "c", "c"]).into_array(),
+        values,
+        &[&[0], &[1], &[2], &[3]],
+    )
+}
+
+#[test]
+fn first_preserves_order_when_dictionary_codes_alias() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    for (codes, values) in [
+        (
+            PrimitiveArray::from_option_iter([None, Some(0u8)]).into_array(),
+            VarBinViewArray::from_iter_nullable_str([None::<&str>]).into_array(),
+        ),
+        (
+            PrimitiveArray::from_iter([1u8, 0]).into_array(),
+            VarBinViewArray::from_iter_str(["same", "same"]).into_array(),
+        ),
+    ] {
+        let key = DictArray::try_new(codes, values)?.into_array();
+        let batch = StructArray::try_new(
+            FieldNames::from(["k", "v"]),
+            vec![key, PrimitiveArray::from_iter([11u64, 22]).into_array()],
+            2,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let k = get_item("k", root()).bind(batch.dtype())?;
+        let v = get_item("v", root()).bind(batch.dtype())?;
+        let req = AggRequest::expr(v, First.bind(EmptyOptions));
+        let groups = eval_group_by_chunk(&batch, &[k], std::slice::from_ref(&req), &mut ctx)?
+            .execute::<StructArray>(&mut ctx)?;
+        let mut acc = req.func.accumulator(&req.input_dtype())?;
+        for row in 0..groups.len() {
+            acc.combine_partials(&groups.unmasked_field(1).execute_scalar(row, &mut ctx)?)?;
+        }
+        assert_eq!(acc.finish()?, Scalar::from(11u64));
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_dictionary_codes_fail_distinct_and_aggregation() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    for codes in [
+        PrimitiveArray::from_iter([-1i32]).into_array(),
+        PrimitiveArray::from_option_iter([Some(1u64), None]).into_array(),
+    ] {
+        let dict =
+            DictArray::try_new(codes, VarBinViewArray::from_iter_str(["only"]).into_array())?
+                .into_array();
+        let k = root().bind(dict.dtype())?;
+        for aggs in [vec![], vec![AggRequest::row_count()]] {
+            let err =
+                eval_group_by_chunk(&dict, std::slice::from_ref(&k), &aggs, &mut ctx).unwrap_err();
+            assert!(err.to_string().contains("dictionary code"), "{err}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn total_order_keeps_signaling_nan_payloads() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let signaling = f32::from_bits(0x7f80_0002);
+    let quiet = f32::from_bits(0x7fc0_0001);
+    let batch = StructArray::try_new(
+        FieldNames::from(["k", "v"]),
+        vec![
+            PrimitiveArray::from_iter([1u32, 1]).into_array(),
+            PrimitiveArray::from_iter([quiet, signaling]).into_array(),
+        ],
+        2,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let k = get_item("k", root()).bind(batch.dtype())?;
+    let v = get_item("v", root()).bind(batch.dtype())?;
+    let aggs = [false, true].map(|is_max| {
+        AggRequest::expr(
+            v.clone(),
+            TotalOrderFloatExtremum.bind(TotalOrderFloatOpts {
+                is_f32: true,
+                is_max,
+            }),
+        )
+    });
+    let groups =
+        eval_group_by_chunk(&batch, &[k], &aggs, &mut ctx)?.execute::<StructArray>(&mut ctx)?;
+    assert_eq!(groups.len(), 1);
+    for (slot, expected) in [signaling, quiet].into_iter().enumerate() {
+        let value = groups
+            .unmasked_field(slot + 1)
+            .execute_scalar(0, &mut ctx)?;
+        assert_eq!(
+            value.as_primitive().typed_value::<f32>().unwrap().to_bits(),
+            expected.to_bits()
+        );
+    }
+    Ok(())
+}

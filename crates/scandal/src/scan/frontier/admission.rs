@@ -8,7 +8,6 @@ use parking_lot::Mutex;
 use smallvec::SmallVec;
 
 use super::{ConcatRun, Frontier, FrontierWork, RetainedEvidence, RunSource};
-use crate::plan::Plan;
 use crate::sync::WaitQueue;
 
 #[derive(Debug)]
@@ -63,7 +62,7 @@ impl RegionContext {
 /// their last claim, so the final child takes the run's reference.
 #[derive(Debug)]
 pub(super) struct RunGrant {
-    remaining: u32,
+    remaining: usize,
     grant: Option<LazyScoutPermit>,
 }
 
@@ -103,9 +102,9 @@ impl ConcatRun {
     pub(super) fn needs_grant(&self, idx: usize) -> bool {
         self.grant.is_none()
             && match &self.source {
-                RunSource::Eager { children, .. } => {
-                    children.get(idx).is_some_and(|child| is_file(child))
-                }
+                RunSource::Eager {
+                    children, order, ..
+                } => children[order.index(children.len(), idx)].is_unopened_file(),
                 // A sequence may reveal a file only after materialization. Reserve
                 // before advancing its cursor to bound discovery on virtual tables.
                 RunSource::Sequence { .. } => self.is_lazy_parent,
@@ -113,19 +112,11 @@ impl ConcatRun {
     }
 }
 
-pub(in crate::scan) fn is_file(plan: &Plan) -> bool {
-    match plan {
-        Plan::Lazy(node) => node.file_layout().is_none(),
-        Plan::Deleted { data, .. } | Plan::Indexed { data, .. } => is_file(data),
-        _ => false,
-    }
-}
-
 impl FrontierWork {
     pub(super) fn needs_grant(&self, context: &RegionContext) -> bool {
         match self {
-            Self::Lease(l) => l.lease_evidence.grant.is_none() && is_file(&l.plan),
-            Self::Scout(s) => context.grant.is_none() && is_file(&s.plan),
+            Self::Lease(l) => l.lease_evidence.grant.is_none() && l.plan.is_unopened_file(),
+            Self::Scout(s) => context.grant.is_none() && s.plan.is_unopened_file(),
         }
     }
 

@@ -1,4 +1,4 @@
-//! Field metadata must commit a complete aggregate tuple or leave every slot for decode.
+//! Field evidence and decoded expressions compose in their original slot order.
 
 #![allow(clippy::tests_outside_test_module)]
 
@@ -20,7 +20,7 @@ use scandal::io::IoRequest;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, EvalCx, EvidenceSource, FieldId, FieldMask, FieldMaskOps,
     FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
-    ZoneMask,
+    ZoneMask, lit,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -53,9 +53,12 @@ impl LeafNode for Column {
         self.values.dtype()
     }
 
-    fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {}
+    fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {
+        assert!(self.min.is_none(), "covered column requested for I/O");
+    }
 
     fn decode(&self, rows: &RowSet, _: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+        assert!(self.min.is_none(), "covered column decoded");
         self.decoded
             .lock()
             .extend(rows.to_runs_vec().into_iter().flatten());
@@ -119,8 +122,8 @@ impl FieldTable for Fields {
 }
 
 #[test]
-fn interleaved_field_batches_fold_atomically_in_query_order() -> VortexResult<()> {
-    for max_b in [Some(90), None] {
+fn missing_or_unindexed_sibling_does_not_force_a_covered_column_read() -> VortexResult<()> {
+    for (indexed, max_b) in [(true, Some(90)), (true, None), (false, None)] {
         let a = Arc::new(Column {
             values: PrimitiveArray::from_iter([7_i64, 2, 5]).into_array(),
             min: Some(2),
@@ -138,7 +141,7 @@ fn interleaved_field_batches_fold_atomically_in_query_order() -> VortexResult<()
         let names = ["a", "b"].into_iter().collect::<FieldNames>();
         let types = vec![a.dtype().clone(), b.dtype().clone()];
         let dtype = DType::Struct(StructFields::new(names, types), Nullability::NonNullable);
-        let requests = vec![
+        let mut requests = vec![
             AggRequest::top_field(
                 &dtype,
                 FieldId(0),
@@ -156,11 +159,24 @@ fn interleaved_field_batches_fold_atomically_in_query_order() -> VortexResult<()
                 Max.bind(NumericalAggregateOpts::default()),
             )?,
         ];
+        // An empty physical mask is not necessarily a row count. If both
+        // fields fold, the literal is the sole residual expression.
+        requests.push(AggRequest {
+            input: Some(lit(37_i64).bind(&dtype)?),
+            func: Max.bind(NumericalAggregateOpts::default()),
+        });
         let plan = Plan::Struct {
             row_count: 3,
             fields: Arc::new(Fields {
                 dtype,
-                columns: [a.indexed(), b.indexed()],
+                columns: [
+                    a.indexed(),
+                    if indexed {
+                        b.indexed()
+                    } else {
+                        Arc::new(Plan::Leaf(Arc::<Column>::clone(&b)))
+                    },
+                ],
             }),
         };
         let query = Blueprint::compile_aggregates(None, requests);
@@ -185,15 +201,15 @@ fn interleaved_field_batches_fold_atomically_in_query_order() -> VortexResult<()
                 Scalar::from(3_u64),
                 Scalar::primitive(90_i64, Nullability::Nullable),
                 Scalar::primitive(7_i64, Nullability::Nullable),
+                Scalar::primitive(37_i64, Nullability::Nullable),
             ]
         );
         let expected: &[u64] = if max_b.is_some() { &[] } else { &[0, 1, 2] };
-        for column in [a, b] {
-            assert_eq!(column.batches.load(Ordering::Relaxed), 1);
-            let mut decoded = column.decoded.lock();
-            decoded.sort_unstable();
-            assert_eq!(decoded.as_slice(), expected);
-        }
+        assert_eq!(a.batches.load(Ordering::Relaxed), 1);
+        assert_eq!(b.batches.load(Ordering::Relaxed), usize::from(indexed));
+        let mut decoded = b.decoded.lock();
+        decoded.sort_unstable();
+        assert_eq!(decoded.as_slice(), expected);
     }
     Ok(())
 }

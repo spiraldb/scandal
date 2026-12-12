@@ -221,7 +221,7 @@ fn flatten_sorted_chunks<K>(
             inherited_deletes.pop();
         }
         Plan::Sequence(seq) => {
-            for i in 0..seq.len() {
+            for i in 0..seq.region_count() {
                 if let Ok(child) = seq.materialize(i, None) {
                     flatten_sorted_chunks(&child, offset, inherited_deletes, out);
                 }

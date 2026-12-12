@@ -28,7 +28,7 @@ static DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
 struct Groups;
 
 impl PlanSequence for Groups {
-    fn len(&self) -> usize {
+    fn region_count(&self) -> usize {
         2
     }
     fn row_count(&self) -> u64 {

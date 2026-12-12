@@ -1269,7 +1269,7 @@ impl<K: ProbeKey> SortedProbe<K> {
             }
             Plan::Sequence(seq) => {
                 let mut combined = RowSet::empty();
-                for i in 0..seq.len() {
+                for i in 0..seq.region_count() {
                     let cr = seq.child_row_range(i);
                     let child = seq.materialize(i, None)?;
                     let sub = self.probe_chunk_plan(&child, keys, bufs)?;
@@ -1384,8 +1384,10 @@ impl<K: ProbeKey> SortedProbe<K> {
             Plan::Sequence(seq) => {
                 let mut chunks = Vec::new();
                 if let Some(bounds) = rows.bounds() {
-                    let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
-                    for i in start_idx..seq.len() {
+                    let start_idx = seq
+                        .child_index_at_row(bounds.start)
+                        .unwrap_or(seq.region_count());
+                    for i in start_idx..seq.region_count() {
                         let cr = seq.child_row_range(i);
                         if cr.start >= bounds.end {
                             break;
@@ -1506,8 +1508,10 @@ fn collect_plan_reads(
         }
         Plan::Sequence(seq) => {
             if let Some(bounds) = rows.bounds() {
-                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
-                for i in start_idx..seq.len() {
+                let start_idx = seq
+                    .child_index_at_row(bounds.start)
+                    .unwrap_or(seq.region_count());
+                for i in start_idx..seq.region_count() {
                     let cr = seq.child_row_range(i);
                     if cr.start >= bounds.end {
                         break;

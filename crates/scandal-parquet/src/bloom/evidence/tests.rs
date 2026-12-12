@@ -153,7 +153,7 @@ fn indexed_zones(plan: &Arc<Plan>) -> VortexResult<Vec<Zone>> {
                 }
             }
             Plan::Sequence(seq) => {
-                for idx in 0..seq.len() {
+                for idx in 0..seq.region_count() {
                     walk(&seq.materialize(idx, None)?, next_row, out)?;
                 }
             }

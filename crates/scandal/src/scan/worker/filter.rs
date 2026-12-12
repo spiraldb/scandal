@@ -1096,7 +1096,7 @@ impl Worker {
             return cap;
         }
         for run in &self.local_runs {
-            total = total.saturating_add(u64::from(run.cursor.remaining()));
+            total = total.saturating_add(run.cursor.remaining() as u64);
             if total >= cap {
                 return cap;
             }

@@ -53,6 +53,11 @@ impl Emit {
 impl ScanRequest {
     /// Establish the same positional contract for reusable and direct roots.
     pub(super) fn bind_root(&mut self, root: &Plan, order: OrderMode) -> Result<(), &'static str> {
+        if let Some((_, aggs)) = self.blueprint.group_by()
+            && aggs.iter().any(|req| req.partial_dtype().is_none())
+        {
+            return Err("grouped aggregates require a mergeable Vortex state type");
+        }
         if self.deletes.is_some() && !matches!(root, Plan::Lazy(_)) {
             return Err("file-relative deletes require an unexpanded file root");
         }
@@ -166,20 +171,10 @@ impl ScanShape {
                 frontier.push_concat_run(run);
             }
         };
-        if let Some(order) = &self.priority_order
-            && let Plan::Concat(children) = plan.as_ref()
-            && let Some(ordered) = order.order_concat_children(0, children)
-        {
-            publish(Arc::new(ConcatRun::from_ordered_children(
-                ordered,
-                SeekGranularity::Row,
-            )));
-            return frontier;
-        }
         let rows = plan.row_count();
         if !plan.is_proven_empty() {
             if let Plan::Sequence(seq) = plan.as_ref()
-                && seq.len() > 1
+                && seq.region_count() > 1
             {
                 let eff_seq: Arc<dyn PlanSequence> = if reverse_rows {
                     Arc::new(ReversedPlanSequence::new(Arc::clone(seq)))
@@ -194,14 +189,11 @@ impl ScanShape {
             } else if let Plan::Concat(children) = plan.as_ref()
                 && children.len() > 1
             {
-                let eff_children = if reverse_rows {
-                    children.iter().rev().cloned().collect()
-                } else {
-                    children.to_vec()
-                };
-                publish(Arc::new(ConcatRun::new(
+                publish(Arc::new(ConcatRun::from_concat(
                     0,
-                    eff_children,
+                    children,
+                    reverse_rows,
+                    self.priority_order.as_ref(),
                     SeekGranularity::Row,
                 )));
             } else {

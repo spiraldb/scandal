@@ -1,165 +1,166 @@
-//! Cache-line-padded single-`AtomicU64` Bisect-on-Steal `Cursor` (`R15`, `S0`).
-//!
-//! Packs `(claimed_idx: u32, end_idx: u32)` into a single `AtomicU64` so sequential claims and
-//! cross-worker midpoint steals execute linearizably without double-claim or lost tail races.
+//! Linearizable sequential claims and midpoint steals over native-width ordinals.
+//! Ordinary runs fit in one atomic word. Very large virtual directories use
+//! one short critical section per update, never spanning a format callback.
 
 #[cfg(all(loom, feature = "loom"))]
+use loom::sync::Mutex;
+#[cfg(all(loom, feature = "loom"))]
 use loom::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(all(loom, feature = "loom")))]
+use parking_lot::Mutex;
 #[cfg(not(all(loom, feature = "loom")))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::plan::traits::SeekGranularity;
 
-/// Cache-line-isolated work-stealing index cursor over `[start_idx .. end_idx)`.
-///
-/// Bit layout of `state`:
-/// - High 32 bits: `claimed_idx: u32` (next unclaimed item index).
-/// - Low 32 bits: `end_idx: u32` (exclusive upper bound).
+#[derive(Debug)]
+enum State {
+    Packed(AtomicU64),
+    Wide(Mutex<(usize, usize)>),
+}
+
+/// Cache-line-isolated work-stealing index cursor over a half-open range.
 #[repr(align(64))]
 #[derive(Debug)]
 pub struct Cursor {
-    state: AtomicU64,
+    state: State,
     granularity: SeekGranularity,
 }
 
 impl Cursor {
-    /// Creates a new `Cursor` over `[start_idx .. end_idx)` with `granularity`.
+    /// Creates a cursor over `[start_idx .. end_idx)`.
     #[must_use]
-    pub fn new(start_idx: u32, end_idx: u32, granularity: SeekGranularity) -> Self {
-        let clamped_start = start_idx.min(end_idx);
-        Self {
-            state: AtomicU64::new(Self::pack(clamped_start, end_idx)),
-            granularity,
-        }
+    pub fn new(start_idx: usize, end_idx: usize, granularity: SeekGranularity) -> Self {
+        let range = (start_idx.min(end_idx), end_idx);
+        let state = if u32::try_from(end_idx).is_ok() {
+            State::Packed(AtomicU64::new(Self::pack(range)))
+        } else {
+            State::Wide(Mutex::new(range))
+        };
+        Self { state, granularity }
     }
 
-    /// Returns the seek granularity governing whether `try_split()` is permitted.
     #[must_use]
     #[inline]
     pub const fn granularity(&self) -> SeekGranularity {
         self.granularity
     }
 
-    /// Snapshot of `(claimed_idx, end_idx)` for telemetry / tests.
+    /// Snapshot of the next unclaimed ordinal and exclusive end.
     #[must_use]
     #[inline]
-    pub fn snapshot(&self) -> (u32, u32) {
-        Self::unpack(self.state.load(Ordering::Acquire))
+    pub fn snapshot(&self) -> (usize, usize) {
+        match &self.state {
+            State::Packed(word) => Self::unpack(word.load(Ordering::Acquire)),
+            State::Wide(bounds) => *Self::lock(bounds),
+        }
     }
 
-    /// Returns the approximate remaining unclaimed items in this cursor.
     #[must_use]
     #[inline]
-    pub fn remaining(&self) -> u32 {
+    pub fn remaining(&self) -> usize {
         let (claimed, end) = self.snapshot();
-        end.saturating_sub(claimed)
+        end - claimed
     }
 
     /// Claims only the ordinal whose row range was admitted. A peer advancing
     /// the head invalidates that admission, so the caller must recheck demand.
     #[inline]
-    pub(crate) fn claim_at(&self, claimed: u32) -> Option<u32> {
-        let (head, end) = self.snapshot();
-        if head != claimed || head >= end {
-            return None;
-        }
-        self.state
-            .compare_exchange(
-                Self::pack(head, end),
-                Self::pack(head + 1, end),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .ok()
-            .map(|_| head)
-    }
-
-    /// Atomically claims the next sequential index `claimed_idx`, returning `None` when exhausted.
-    #[inline]
-    pub fn claim_next(&self) -> Option<u32> {
-        let mut cur = self.state.load(Ordering::Acquire);
-        loop {
-            let (claimed, end) = Self::unpack(cur);
-            if claimed >= end {
+    pub(crate) fn claim_at(&self, claimed: usize) -> Option<usize> {
+        self.update(|head, end| {
+            if head != claimed || head == end {
                 return None;
             }
-            let next = Self::pack(claimed + 1, end);
-            match self
-                .state
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return Some(claimed),
-                Err(actual) => cur = actual,
-            }
-        }
+            Some(((head + 1, end), head))
+        })
     }
 
-    /// Atomically claims up to `batch` contiguous indices `(start, end)` from the front.
+    /// Claims the next sequential index, returning `None` when exhausted.
     #[inline]
-    pub fn claim_batch(&self, batch: u32) -> Option<(u32, u32)> {
-        if batch == 0 {
-            return None;
-        }
-        let mut cur = self.state.load(Ordering::Acquire);
-        loop {
-            let (claimed, end) = Self::unpack(cur);
-            if claimed >= end {
-                return None;
-            }
-            let take = (end - claimed).min(batch);
-            let new_claimed = claimed + take;
-            let next = Self::pack(new_claimed, end);
-            match self
-                .state
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return Some((claimed, new_claimed)),
-                Err(actual) => cur = actual,
-            }
-        }
+    pub fn claim_next(&self) -> Option<usize> {
+        self.claim_batch(1).map(|(start, _)| start)
     }
 
-    /// Bisect-on-Steal: atomically steals the upper half `[mid .. end)` into a new `Cursor`
-    /// while shrinking `self` to `[claimed .. mid)` in a single `compare_exchange`.
-    ///
-    /// Returns `None` when locked to `SeekGranularity::RowGroup` (e.g., Parquet lacking `OffsetIndex`)
-    /// or when fewer than 2 unclaimed items remain.
+    /// Claims up to `batch` contiguous indices from the front.
+    #[inline]
+    pub fn claim_batch(&self, batch: usize) -> Option<(usize, usize)> {
+        self.update(|head, end| {
+            let take = batch.min(end - head);
+            (take > 0).then_some(((head + take, end), (head, head + take)))
+        })
+    }
+
+    /// Steals the upper half unless locked to a row group or fewer than two
+    /// items remain. The split and shrink are a single state transition.
     pub fn try_split(&self) -> Option<Self> {
         if self.granularity == SeekGranularity::RowGroup {
             return None;
         }
+        let (mid, end) = self.update(|head, end| {
+            let half = (end - head) / 2;
+            (half > 0).then_some(((head, head + half), (head + half, end)))
+        })?;
+        Some(Self::new(mid, end, self.granularity))
+    }
 
-        let mut cur = self.state.load(Ordering::Acquire);
-        loop {
-            let (claimed, end) = Self::unpack(cur);
-            let rem = end.saturating_sub(claimed);
-            if rem < 2 {
-                return None;
+    /// Both representations apply the same pure transition. Every transition
+    /// shrinks the range, so packed endpoints always stay representable.
+    #[inline]
+    fn update<T>(
+        &self,
+        transition: impl Fn(usize, usize) -> Option<((usize, usize), T)>,
+    ) -> Option<T> {
+        match &self.state {
+            State::Packed(word) => {
+                let mut current = word.load(Ordering::Acquire);
+                loop {
+                    let (head, end) = Self::unpack(current);
+                    let (next, result) = transition(head, end)?;
+                    match word.compare_exchange_weak(
+                        current,
+                        Self::pack(next),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return Some(result),
+                        Err(actual) => current = actual,
+                    }
+                }
             }
-            let mid = claimed + (rem / 2);
-            let shrunk = Self::pack(claimed, mid);
-            match self
-                .state
-                .compare_exchange_weak(cur, shrunk, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return Some(Self::new(mid, end, self.granularity)),
-                Err(actual) => cur = actual,
+            State::Wide(bounds) => {
+                let mut bounds = Self::lock(bounds);
+                let (next, result) = transition(bounds.0, bounds.1)?;
+                *bounds = next;
+                Some(result)
             }
         }
     }
 
+    fn lock(
+        bounds: &Mutex<(usize, usize)>,
+    ) -> impl std::ops::DerefMut<Target = (usize, usize)> + '_ {
+        #[cfg(all(loom, feature = "loom"))]
+        {
+            bounds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+        #[cfg(not(all(loom, feature = "loom")))]
+        bounds.lock()
+    }
+
     #[inline]
-    const fn pack(claimed: u32, end: u32) -> u64 {
-        ((claimed as u64) << 32) | (end as u64)
+    const fn pack((head, end): (usize, usize)) -> u64 {
+        ((head as u64) << 32) | end as u64
     }
 
     #[inline]
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "packed u64 intentionally holds two u32s"
+        reason = "each endpoint occupies 32 bits"
     )]
-    const fn unpack(word: u64) -> (u32, u32) {
-        ((word >> 32) as u32, word as u32)
+    const fn unpack(word: u64) -> (usize, usize) {
+        ((word >> 32) as usize, word as u32 as usize)
     }
 }
 
@@ -182,7 +183,7 @@ mod tests {
 
     #[test]
     fn concurrent_claim_and_bisect_exact_partition() {
-        let total = 2_048u32;
+        let total = 2_048usize;
         let root = Arc::new(Cursor::new(0, total, SeekGranularity::Row));
         let mut handles = Vec::new();
 
@@ -224,9 +225,9 @@ mod tests {
                 all.extend(part);
             }
         }
-        assert_eq!(all.len(), total as usize);
-        let unique: BTreeSet<u32> = all.into_iter().collect();
-        assert_eq!(unique.len(), total as usize);
+        assert_eq!(all.len(), total);
+        let unique: BTreeSet<usize> = all.into_iter().collect();
+        assert_eq!(unique.len(), total);
         assert_eq!(unique.first(), Some(&0));
         assert_eq!(unique.last(), Some(&(total - 1)));
     }
@@ -255,8 +256,18 @@ mod loom_tests {
 
     #[test]
     fn loom_cursor_claim_and_split_linearizable() {
-        loom::model(|| {
-            let root = Arc::new(Cursor::new(0, 5, SeekGranularity::Row));
+        check_partition(0);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn loom_wide_cursor_claim_and_split_linearizable() {
+        check_partition(usize::MAX - 5);
+    }
+
+    fn check_partition(start: usize) {
+        loom::model(move || {
+            let root = Arc::new(Cursor::new(start, start + 5, SeekGranularity::Row));
             let r1 = Arc::clone(&root);
             let r2 = Arc::clone(&root);
 
@@ -284,7 +295,7 @@ mod loom_tests {
             let mut all = t1.join().unwrap_or_default();
             all.extend(t2.join().unwrap_or_default());
             all.sort_unstable();
-            assert_eq!(all, vec![0, 1, 2, 3, 4]);
+            assert_eq!(all, (start..start + 5).collect::<Vec<_>>());
         });
     }
 }

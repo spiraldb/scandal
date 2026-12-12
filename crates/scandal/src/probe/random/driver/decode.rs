@@ -234,8 +234,10 @@ impl Probe {
             Plan::Sequence(seq) => {
                 let mut chunks = Vec::new();
                 if let Some(bounds) = rows.bounds() {
-                    let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
-                    for i in start_idx..seq.len() {
+                    let start_idx = seq
+                        .child_index_at_row(bounds.start)
+                        .unwrap_or(seq.region_count());
+                    for i in start_idx..seq.region_count() {
                         let cr = seq.child_row_range(i);
                         if cr.start >= bounds.end {
                             break;
@@ -330,8 +332,10 @@ impl Probe {
             Plan::Sequence(seq) => {
                 let mut per_col: Vec<Vec<ArrayRef>> = vec![Vec::new(); ordered_cols.len()];
                 if let Some(bounds) = rows.bounds() {
-                    let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
-                    for i in start_idx..seq.len() {
+                    let start_idx = seq
+                        .child_index_at_row(bounds.start)
+                        .unwrap_or(seq.region_count());
+                    for i in start_idx..seq.region_count() {
                         let cr = seq.child_row_range(i);
                         if cr.start >= bounds.end {
                             break;
@@ -456,7 +460,7 @@ pub(super) fn flatten_plan_chunks(
             inherited_deletes.pop();
         }
         Plan::Sequence(seq) => {
-            for i in 0..seq.len() {
+            for i in 0..seq.region_count() {
                 let child = seq.materialize(i, None)?;
                 let cr = seq.child_row_range(i);
                 flatten_plan_chunks(
@@ -546,8 +550,10 @@ pub(super) fn collect_tiered_reads(
         }
         Plan::Sequence(seq) => {
             if let Some(bounds) = rows.bounds() {
-                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
-                for i in start_idx..seq.len() {
+                let start_idx = seq
+                    .child_index_at_row(bounds.start)
+                    .unwrap_or(seq.region_count());
+                for i in start_idx..seq.region_count() {
                     let cr = seq.child_row_range(i);
                     if cr.start >= bounds.end {
                         break;

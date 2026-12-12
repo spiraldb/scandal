@@ -73,8 +73,7 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
                         continue;
                     }
                 }
-                let next_plan_path =
-                    plan_path.push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
+                let next_plan_path = plan_path.push(PlanStep::Field(idx));
                 if resolve_ready_lists_at_plan_path(
                     state,
                     runtime,
@@ -96,8 +95,10 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
                 return Ok(false);
             };
             let mut resolved_any = false;
-            let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
-            for i in start_idx..seq.len() {
+            let start_idx = seq
+                .child_index_at_row(bounds.start)
+                .unwrap_or(seq.region_count());
+            for i in start_idx..seq.region_count() {
                 let cr = seq.child_row_range(i);
                 if cr.start >= bounds.end {
                     break;
@@ -105,8 +106,7 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
                 let shifted = slice_and_shift_rows(rows, &bounds, cr.start, cr.end);
                 if !shifted.is_empty() {
                     let child = seq.materialize(i, None)?;
-                    let child_plan_path =
-                        plan_path.push(PlanStep::Child(u32::try_from(i).unwrap_or(u32::MAX)));
+                    let child_plan_path = plan_path.push(PlanStep::Child(i));
                     if resolve_ready_lists_at_plan_path(
                         state,
                         runtime,
@@ -156,8 +156,7 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
                 }
                 let shifted = slice_and_shift_rows(rows, &bounds, offset, end);
                 if !shifted.is_empty() {
-                    let child_plan_path =
-                        plan_path.push(PlanStep::Child(u32::try_from(i).unwrap_or(u32::MAX)));
+                    let child_plan_path = plan_path.push(PlanStep::Child(i));
                     if resolve_ready_lists_at_plan_path(
                         state,
                         runtime,

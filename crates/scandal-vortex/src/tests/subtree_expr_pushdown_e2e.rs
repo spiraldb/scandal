@@ -1587,7 +1587,7 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
         match plan.as_ref() {
             Plan::Sequence(seq) => {
                 assert_eq!(
-                    seq.len(),
+                    seq.region_count(),
                     n_chunks,
                     "80-chunk StructLayout lowers to 80-item Plan::Sequence"
                 );

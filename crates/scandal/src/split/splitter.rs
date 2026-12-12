@@ -666,7 +666,7 @@ impl Splitter {
                                 || seg.estimated_rows > ideal_split_rows)
                         {
                             changed = true;
-                            for i in 0..seq.len() {
+                            for i in 0..seq.region_count() {
                                 let child = seq.materialize(i, None)?;
                                 let count = Self::require_extent(&child)?;
                                 // A pruned child still occupies its declared physical range.
@@ -795,7 +795,7 @@ impl Splitter {
             if seq.is_empty() {
                 return false;
             }
-            if seq.len() == 1 {
+            if seq.region_count() == 1 {
                 return seq.materialize(0, None).ok().is_some_and(|c| {
                     Self::should_descend_concat(
                         &c,

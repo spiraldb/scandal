@@ -16,7 +16,7 @@ type Ready = (FrontierWork, SatisfactionVec, RegionContext);
 #[derive(Debug)]
 pub(crate) enum PrefixWork {
     Ready(Box<Ready>),
-    Run(Arc<ConcatRun>, u32),
+    Run(Arc<ConcatRun>, usize),
 }
 
 #[derive(Debug)]
@@ -51,7 +51,7 @@ pub(super) struct PrefixQueue {
     heads: BinaryHeap<Head>,
     pioneer: Option<(u64, Weak<super::admission::RegionGrant>)>,
     serial: u64,
-    pub(super) unclaimed: usize,
+    pub(super) unclaimed: u128,
 }
 
 impl PrefixQueue {
@@ -78,18 +78,24 @@ impl FrontierState {
             self.prefix.push(start, PrefixWork::Ready(Box::new(item)));
         }
         for run in self.runs.drain(..) {
-            let count = run.cursor.remaining();
+            let (first, end) = run.cursor.snapshot();
+            let count = end - first;
             if count == 0 {
                 continue;
             }
-            // Runs are registered once, before the first claim. Sequence ranges
-            // partition their entire parent and therefore begin at base_offset.
+            // Selection may skip a prefix. Its start is known without
+            // invoking a format callback while holding the frontier lock.
             let start = match &run.source {
-                RunSource::Eager { row_ranges, .. } => row_ranges[0].start,
-                RunSource::Sequence { base_offset, .. } => *base_offset,
+                RunSource::Sequence {
+                    selection: Some(selection),
+                    ..
+                } => selection.first_start,
+                RunSource::Eager { base_offset, .. } | RunSource::Sequence { base_offset, .. } => {
+                    *base_offset
+                }
             };
-            self.prefix.unclaimed += count as usize;
-            self.prefix.push(start, PrefixWork::Run(run, 0));
+            self.prefix.unclaimed += count as u128;
+            self.prefix.push(start, PrefixWork::Run(run, first));
         }
     }
 }
@@ -109,7 +115,7 @@ impl Frontier {
             let next = state.prefix.heads.peek()?;
             let needs = match &next.work {
                 PrefixWork::Ready(item) => item.0.needs_grant(&item.2),
-                PrefixWork::Run(run, index) => run.needs_grant(*index as usize),
+                PrefixWork::Run(run, index) => run.needs_grant(*index),
             };
             // Reserve space for undiscovered work at the ordered head.
             // Once that file is active, all remaining slots can overlap it.
@@ -144,7 +150,7 @@ impl Frontier {
             debug_assert_eq!(claimed, Some(*index));
             if run.cursor.remaining() > 0 {
                 let next = *index + 1;
-                if let Some(range) = run.row_range(next as usize) {
+                if let Some(range) = run.row_range(next) {
                     let mut state = self.state.lock();
                     if !state.closed {
                         state
@@ -157,5 +163,97 @@ impl Frontier {
             }
         }
         Some((work, permit))
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64", not(all(loom, feature = "loom"))))]
+mod tests {
+    use std::ops::Range;
+    use std::sync::Arc;
+
+    use vortex_array::dtype::DType;
+    use vortex_array::scalar::Scalar;
+    use vortex_error::VortexResult;
+
+    use super::{ConcatRun, Frontier, PrefixWork};
+    use crate::plan::{ConstantLeaf, Plan, PlanSequence, RowSet, ScanQuery, SeekGranularity};
+
+    #[derive(Debug)]
+    struct VirtualChunks;
+
+    impl PlanSequence for VirtualChunks {
+        fn may_open_files(&self) -> bool {
+            false
+        }
+
+        fn region_count(&self) -> usize {
+            (1usize << 32) + 2
+        }
+
+        fn row_count(&self) -> u64 {
+            self.region_count() as u64
+        }
+
+        fn dtype(&self) -> &DType {
+            &DType::Null
+        }
+
+        fn child_row_range(&self, index: usize) -> Range<u64> {
+            index as u64..index as u64 + 1
+        }
+
+        fn materialize(&self, index: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+            assert!(index < self.region_count());
+            Ok(ConstantLeaf::new(Scalar::null(DType::Null), 1).into_plan())
+        }
+    }
+
+    #[test]
+    fn bisect_and_ordered_prefix_reach_the_last_virtual_chunks() {
+        let first = u32::MAX as usize;
+        let end = VirtualChunks.region_count();
+        let run = || {
+            Arc::new(ConcatRun::from_sequence(
+                0,
+                Arc::new(VirtualChunks),
+                SeekGranularity::Row,
+            ))
+        };
+        let frontier = Frontier::new();
+        frontier.push_concat_run(run());
+        let (owner, _) = frontier.steal_run().unwrap();
+        assert_eq!(owner.cursor.claim_batch(first), Some((0, first)));
+        let (tail, stolen) = frontier.steal_run().unwrap();
+        assert!(stolen);
+        assert_eq!(owner.cursor.claim_next(), Some(first));
+        for index in first + 1..end {
+            assert_eq!(tail.cursor.claim_next(), Some(index));
+            assert_eq!(
+                tail.materialize_child(index, None).unwrap().unwrap().0,
+                VirtualChunks.child_row_range(index)
+            );
+        }
+        assert!(frontier.is_exhausted());
+
+        // Restrict the real ordered run to the final three children. The
+        // successor publication must carry the head across the 32-bit boundary.
+        let frontier = Frontier::new();
+        let (ordered, _) =
+            ConcatRun::from_sequence(0, Arc::new(VirtualChunks), SeekGranularity::Row)
+                .with_selection(RowSet::from_range(first as u64..end as u64), false, false)
+                .unwrap();
+        frontier.push_concat_run(Arc::new(ordered));
+        assert_eq!(frontier.unclaimed_work(), 3);
+        for index in first..end {
+            let Some((PrefixWork::Run(run, ordinal), _)) =
+                frontier.take_prefix(index as u64, |start| start == index as u64)
+            else {
+                panic!("missing ordered child {index}")
+            };
+            assert_eq!(ordinal, index);
+            assert_eq!(run.cursor.snapshot(), (index + 1, end));
+            frontier.finish_scout();
+        }
+        assert!(frontier.is_exhausted());
     }
 }
