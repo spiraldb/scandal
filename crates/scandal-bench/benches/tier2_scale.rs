@@ -2159,26 +2159,6 @@ async fn run_single_scandal_vortex(
         });
     }
 
-    let stage_scope = scheduler.scope();
-    let mut stage_sess = scheduler.session(&stage_scope);
-    if is_cloud && mode == QueryMode::Project {
-        let _ = VortexPlanBuilder::announce_plan_reads(
-            &plan,
-            &blueprint.masks.total_cols,
-            &scheduler,
-            &mut stage_sess,
-            &stage_scope,
-        )?;
-    } else {
-        let _ = VortexPlanBuilder::prefetch_plan_reads(
-            &plan,
-            &blueprint.masks.total_cols,
-            &scheduler,
-            &mut stage_sess,
-            &stage_scope,
-        )?;
-    }
-
     let arrow_target_field = build_arrow_target_field_fast(session, &dtype, cols)?;
     let effective_workers = num_workers.max(1).min(count_plan_morsels(&plan).max(1));
     let scan = Arc::new(Scan::open_with_scheduler(
@@ -2211,7 +2191,6 @@ async fn run_single_scandal_vortex(
         )
         .await?
     };
-    drop(stage_scope);
 
     if usize::try_from(run_metrics.rows).unwrap_or(0) != expected_rows {
         return Err(format!(

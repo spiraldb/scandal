@@ -719,7 +719,6 @@ async fn bench_full_scan_single_pass(
 
     let t0 = Instant::now();
     let keep_scope = scheduler.scope();
-    let mut keep_ann_sess = scheduler.session(&keep_scope);
     let plan = if is_vortex {
         let mut io_sess = scheduler.session(&keep_scope);
         let builder = VortexPlanBuilder::new(session.clone(), obj_id)
@@ -730,15 +729,6 @@ async fn bench_full_scan_single_pass(
             builder.open_sans_io(Some(file_size), &mut io_cx).await
         };
         let (_f, p) = drive_io_future(fut, &scheduler, driver.as_ref()).await?;
-        if is_cloud {
-            let _ = VortexPlanBuilder::announce_plan_reads(
-                &p,
-                &proj_mask,
-                &scheduler,
-                &mut keep_ann_sess,
-                &keep_scope,
-            );
-        }
         p
     } else {
         let mut io_sess = scheduler.session(&keep_scope);
@@ -751,15 +741,6 @@ async fn bench_full_scan_single_pass(
                 .await
         };
         let p = drive_io_future(fut, &scheduler, driver.as_ref()).await?;
-        if is_cloud {
-            let _ = VortexPlanBuilder::announce_plan_reads(
-                &p,
-                &proj_mask,
-                &scheduler,
-                &mut keep_ann_sess,
-                &keep_scope,
-            );
-        }
         p
     };
 

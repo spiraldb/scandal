@@ -1063,26 +1063,6 @@ async fn bench_full_scan_vortex(
             (footer.layout().dtype().clone(), plan)
         };
 
-        let stage_scope = scheduler.scope();
-        let mut stage_sess = scheduler.session(&stage_scope);
-        if is_cloud {
-            let _ = VortexPlanBuilder::announce_plan_reads(
-                &plan,
-                &proj_mask,
-                &scheduler,
-                &mut stage_sess,
-                &stage_scope,
-            )?;
-        } else {
-            let _ = VortexPlanBuilder::prefetch_plan_reads(
-                &plan,
-                &proj_mask,
-                &scheduler,
-                &mut stage_sess,
-                &stage_scope,
-            )?;
-        }
-
         let field = build_arrow_target_field_fast(session, &dtype, cols)?;
         let bp = Arc::new(Blueprint::compile(&dtype, None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
@@ -1104,7 +1084,6 @@ async fn bench_full_scan_vortex(
             is_cloud,
         )
         .await?;
-        drop(stage_scope);
         if got_rows != 6_000_000 {
             return Err(format!("expected 6,000,000 rows, got {got_rows}").into());
         }
@@ -2166,16 +2145,6 @@ async fn bench_puffin_dv_vortex_nvme(
         // (and 100%-deleted morsels are skipped in 0 data I/O!).
         let deleted_plan = attach_dv_per_morsel(&raw_plan, &dv_rowset, &dtype);
 
-        let stage_scope = scheduler.scope();
-        let mut stage_sess = scheduler.session(&stage_scope);
-        let _ = VortexPlanBuilder::prefetch_plan_reads(
-            &deleted_plan,
-            &proj_mask,
-            &scheduler,
-            &mut stage_sess,
-            &stage_scope,
-        )?;
-
         let field = build_arrow_target_field_fast(session, &dtype, cols)?;
         let bp = Arc::new(Blueprint::compile(&dtype, None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
@@ -2197,7 +2166,6 @@ async fn bench_puffin_dv_vortex_nvme(
             false,
         )
         .await?;
-        drop(stage_scope);
         if got_rows != expected_live {
             return Err(format!("expected {expected_live} live rows, got {got_rows}").into());
         }
@@ -2402,15 +2370,6 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
             dtype: dt.clone(),
             children: split_plans,
         });
-        let stage_scope = scheduler.scope();
-        let mut stage_sess = scheduler.session(&stage_scope);
-        let _ = VortexPlanBuilder::announce_plan_reads(
-            &surv_root,
-            &ColMask::all(),
-            &scheduler,
-            &mut stage_sess,
-            &stage_scope,
-        )?;
         let field = build_arrow_target_field_fast(vx_session, &dt, &[0, 1, 2])?;
         let scan = Arc::new(Scan::open_with_scheduler(
             surv_root,
@@ -2422,7 +2381,6 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
         let live_rows =
             run_multi_obj_cloud_scan(scan, &scheduler, &store, &by_id_path, vx_session, field, 4)
                 .await?;
-        drop(stage_scope);
 
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         if iter > 0 {

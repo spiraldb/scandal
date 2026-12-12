@@ -761,7 +761,7 @@ async fn bench_rung2_native_vs_http_range() -> BenchResult {
             spec.expected_rows,
         );
 
-        // 4. scandal-vortex (`VortexPlanBuilder::open_pruned_sans_io` 1-RTT `Suffix` + `announce_plan_reads`)
+        // 4. scandal-vortex (`VortexPlanBuilder::open_pruned_sans_io` 1-RTT `Suffix`)
         let (ms, cm, sum_ret) = measure_rung2_3x(&http_store, spec.expected_rows, || {
             let st = Arc::clone(&http_store) as Arc<dyn ObjectStore>;
             let p = vx_rel.clone();
@@ -1129,16 +1129,6 @@ async fn run_scandal_vortex_once(
         None => Arc::new(Blueprint::compile(footer.dtype(), None, proj_mask)?),
     };
 
-    let retain_scope = scheduler.scope();
-    let mut retain_sess = scheduler.session(&retain_scope);
-    let _ = VortexPlanBuilder::announce_plan_reads(
-        &plan,
-        &blueprint.masks.total_cols,
-        &scheduler,
-        &mut retain_sess,
-        &retain_scope,
-    )?;
-
     let sf = footer
         .dtype()
         .as_struct_fields_opt()
@@ -1178,7 +1168,6 @@ async fn run_scandal_vortex_once(
         64,
     )
     .await?;
-    drop(retain_scope);
     Ok(rows)
 }
 

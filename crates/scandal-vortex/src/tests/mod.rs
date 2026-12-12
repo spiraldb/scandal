@@ -492,20 +492,6 @@ fn open_sans_io_preloads_tail_and_announces_coalesced_reads() -> VortexResult<()
         );
 
         let proj = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
-        let scan_scope = scheduler.scope();
-        let mut scan_sess = scheduler.session(&scan_scope);
-        let announced = VortexPlanBuilder::announce_plan_reads(
-            &plan,
-            &proj,
-            &scheduler,
-            &mut scan_sess,
-            &scan_scope,
-        )?;
-        assert_eq!(
-            announced, 0,
-            "all segments were already covered by tail Suffix GET"
-        );
-
         let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj)?);
         let scan = Scan::open_with_scheduler(
             plan,
@@ -531,7 +517,6 @@ fn open_sans_io_preloads_tail_and_announces_coalesced_reads() -> VortexResult<()
             scan_gets, 0,
             "tail-preloaded scan must issue 0 additional GETs"
         );
-        drop(scan_scope);
         Ok(())
     })
 }

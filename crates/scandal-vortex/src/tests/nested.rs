@@ -20,14 +20,14 @@ use vortex_layout::layouts::list::writer::ListLayoutStrategy;
 use vortex_layout::layouts::table::TableStrategy;
 
 use scandal::compile::Blueprint;
-use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::RowSet;
 use scandal::plan::{
-    Emit, FieldMask, Lambda, Plan, SlotId, UnnestNullHandling, UnnestSpec, list_transform,
+    Emit, Field, FieldMask, FieldMaskOps, Lambda, Plan, SlotId, UnnestNullHandling, UnnestSpec,
+    list_transform,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
-use crate::builder::collect_plan_targets;
 use crate::{VortexPlanBuilder, VortexQueryPlan, VortexSharedState};
 
 use super::{ObjectStoreIoPump, make_vortex_session, slice_in_memory_read};
@@ -973,4 +973,66 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
         );
         Ok(())
     })
+}
+
+/// Every read `plan` would make of the `masks` columns, for every row.
+fn collect_plan_targets(
+    plan: &Plan,
+    masks: &[FieldMask],
+    reqs: &mut Vec<IoRequest>,
+) -> VortexResult<()> {
+    match plan {
+        Plan::Leaf(leaf) => {
+            let all = RowSet::from_range(0..leaf.row_count());
+            leaf.reads(&all, reqs);
+        }
+        Plan::Struct { fields, .. } => {
+            let sf_opt = fields.dtype().as_struct_fields_opt();
+            for (idx, child) in fields.fields(masks)? {
+                let sub_masks = if let Some(sf) = sf_opt
+                    && let Some(fname) = sf.field_name(idx)
+                {
+                    let step_field = Field::Name(fname.clone());
+                    FieldMaskOps::step(masks, &step_field)
+                } else {
+                    vec![FieldMask::All]
+                };
+                collect_plan_targets(&child, &sub_masks, reqs)?;
+            }
+        }
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+            collect_plan_targets(data, masks, reqs)?;
+        }
+        Plan::Sequence(seq) => {
+            for i in 0..seq.len() {
+                let child = seq.materialize(i, None)?;
+                collect_plan_targets(&child, masks, reqs)?;
+            }
+        }
+        Plan::Concat { children, .. } => {
+            for child in children {
+                collect_plan_targets(child, masks, reqs)?;
+            }
+        }
+        Plan::Dict { codes, values, .. } => {
+            let all_masks = [FieldMask::All];
+            collect_plan_targets(codes, &all_masks, reqs)?;
+            collect_plan_targets(values, &all_masks, reqs)?;
+        }
+        Plan::List {
+            offsets,
+            elements,
+            validity,
+            ..
+        } => {
+            let all_masks = [FieldMask::All];
+            collect_plan_targets(offsets, &all_masks, reqs)?;
+            collect_plan_targets(elements, &all_masks, reqs)?;
+            if let Some(val_plan) = validity {
+                collect_plan_targets(val_plan, &all_masks, reqs)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }

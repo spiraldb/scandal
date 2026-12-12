@@ -730,26 +730,6 @@ async fn measure_scandal_vortex_median(
         };
 
         let proj_mask = ColMask::from_indices(cols.iter().map(|&c| FieldId(c)).collect());
-        let stage_scope = scheduler.scope();
-        let mut stage_sess = scheduler.session(&stage_scope);
-        if is_cloud {
-            let _ = VortexPlanBuilder::announce_plan_reads(
-                &plan,
-                &proj_mask,
-                &scheduler,
-                &mut stage_sess,
-                &stage_scope,
-            )?;
-        } else {
-            let _ = VortexPlanBuilder::prefetch_plan_reads(
-                &plan,
-                &proj_mask,
-                &scheduler,
-                &mut stage_sess,
-                &stage_scope,
-            )?;
-        }
-
         let effective_workers = if clamp_to_morsels {
             num_workers.min(plan_parallelism(&plan)).max(1)
         } else {
@@ -789,7 +769,6 @@ async fn measure_scandal_vortex_median(
             )
             .await?
         };
-        drop(stage_scope);
 
         // Include full open + footer + scan + Arrow RecordBatch materialization in `wall_ms`!
         let total_elapsed = t0.elapsed();
@@ -1749,37 +1728,8 @@ async fn bench_scandal_vortex_filtered_or_agg(
             continue;
         }
 
-        let stage_scope = scheduler.scope();
-        let mut stage_sess = scheduler.session(&stage_scope);
         let max_workers = if is_cloud { 8 } else { 16 };
         let effective_workers = max_workers.min(plan_parallelism(&plan)).max(1);
-        if is_cloud {
-            if matches!(qkind, FilteredQueryKind::ClickbenchLike) {
-                let _ = VortexPlanBuilder::prefetch_plan_reads(
-                    &plan,
-                    &blueprint.masks.total_cols,
-                    &scheduler,
-                    &mut stage_sess,
-                    &stage_scope,
-                )?;
-            } else {
-                let _ = VortexPlanBuilder::announce_plan_reads(
-                    &plan,
-                    &blueprint.masks.total_cols,
-                    &scheduler,
-                    &mut stage_sess,
-                    &stage_scope,
-                )?;
-            }
-        } else {
-            let _ = VortexPlanBuilder::prefetch_plan_reads(
-                &plan,
-                &blueprint.masks.total_cols,
-                &scheduler,
-                &mut stage_sess,
-                &stage_scope,
-            )?;
-        }
 
         let arrow_target_field = build_arrow_target_field(session, &dtype, proj_cols)?;
         let scan = Arc::new(Scan::open_with_scheduler(
@@ -1812,7 +1762,6 @@ async fn bench_scandal_vortex_filtered_or_agg(
             )
             .await?
         };
-        drop(stage_scope);
 
         let got_rows = usize::try_from(run_metrics.rows).unwrap_or(0);
         if got_rows != expected_rows {

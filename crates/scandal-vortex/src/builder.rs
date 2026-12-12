@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, Canonical, IntoArray};
@@ -18,8 +18,7 @@ use scandal::ScanQuery;
 use scandal::budget::DetachPolicy;
 use scandal::compile::{Blueprint, CompiledConjunct};
 use scandal::io::{
-    ByteRead, IoIntent, IoRequest, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity,
-    Priority, ReadTarget,
+    ByteRead, IoRequest, ObjectId, ObjectIdentity, Priority, ReadTarget,
 };
 use scandal::kernel::RowSet;
 use scandal::plan::{
@@ -344,64 +343,6 @@ impl VortexPlanBuilder {
         )
     }
 
-    /// Announces non-preloaded segment [`ReadTarget`]s of `cols` in `plan` via `IoIntent::Announce`
-    /// onto `session` (retained by `scope`).
-    ///
-    /// Zero physical I/O is initiated by `Announce` (`seed_priority == None`), so pruned zones or
-    /// early `LIMIT` termination never fetch unreached regions. When the first worker fetches a
-    /// live chunk on a cloud object store, `IoScheduler` coalesces adjacent announced chunks
-    /// within `CoalesceConfig::distance` into a single `PhysicalRead` wave and caches detached
-    /// slices in `EntryState::Held` (`R4`, `S9`) for synchronous 0-RTT hits across morsels!
-    pub fn announce_plan_reads(
-        plan: &Plan,
-        cols: &ColMask,
-        scheduler: &IoScheduler,
-        session: &mut IoSession,
-        scope: &IoScope,
-    ) -> VortexResult<usize> {
-        Self::stage_plan_reads(plan, cols, IoIntent::Announce, scheduler, session, scope)
-    }
-
-    /// Prefetches non-preloaded segment [`ReadTarget`]s of `cols` in `plan` via `IoIntent::Prefetch`
-    /// (`Priority::Prefetch` — strictly below `Pioneer` and `Demand`, governed by `SegmentBudget`)
-    /// so an NVMe I/O pump overlaps `pread` ahead of compute workers (`~0%` worker `io_wait_pct`)!
-    pub fn prefetch_plan_reads(
-        plan: &Plan,
-        cols: &ColMask,
-        scheduler: &IoScheduler,
-        session: &mut IoSession,
-        scope: &IoScope,
-    ) -> VortexResult<usize> {
-        Self::stage_plan_reads(plan, cols, IoIntent::Prefetch, scheduler, session, scope)
-    }
-
-    fn stage_plan_reads(
-        plan: &Plan,
-        cols: &ColMask,
-        intent: IoIntent,
-        scheduler: &IoScheduler,
-        session: &mut IoSession,
-        scope: &IoScope,
-    ) -> VortexResult<usize> {
-        let mut reqs = Vec::new();
-        let masks = root_plan_dtype(plan)
-            .map_or_else(|| vec![FieldMask::All], |dt| cols.to_field_masks(dt));
-        collect_plan_targets(plan, &masks, &mut reqs)?;
-        if reqs.is_empty() {
-            return Ok(0);
-        }
-        let mut seen = FxHashSet::default();
-        let mut staged = 0usize;
-        for req in reqs {
-            if seen.insert(req.target) {
-                let _ = session.submit(req.target, intent);
-                staged += 1;
-            }
-        }
-        scheduler.flush(session, Some(scope));
-        Ok(staged)
-    }
-
     /// Sans-IO Vortex footer opener through `IoCx` / `IoScheduler`:
     ///
     /// 1. Issues a single `Suffix` read (`64 KiB` on NVMe or `1 MiB` on cloud object storage,
@@ -718,82 +659,6 @@ fn extract_covered_segments(
         out.insert(seg_id, BufferHandle::new_host(sliced));
     }
     Ok(out)
-}
-
-fn root_plan_dtype(plan: &Plan) -> Option<&DType> {
-    match plan {
-        Plan::Leaf(leaf) => Some(leaf.dtype()),
-        Plan::Struct { fields, .. } => Some(fields.dtype()),
-        Plan::Nested(nested) => Some(nested.dtype()),
-        Plan::Lazy(lazy) => Some(lazy.dtype()),
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => root_plan_dtype(data),
-        Plan::Concat { dtype, .. } | Plan::List { dtype, .. } | Plan::Empty { dtype } => {
-            Some(dtype)
-        }
-        Plan::Sequence(seq) => Some(seq.dtype()),
-        Plan::Dict { values, .. } => root_plan_dtype(values),
-    }
-}
-
-pub(crate) fn collect_plan_targets(
-    plan: &Plan,
-    masks: &[FieldMask],
-    reqs: &mut Vec<IoRequest>,
-) -> VortexResult<()> {
-    match plan {
-        Plan::Leaf(leaf) => {
-            let all = RowSet::from_range(0..leaf.row_count());
-            leaf.reads(&all, reqs);
-        }
-        Plan::Struct { fields, .. } => {
-            let sf_opt = fields.dtype().as_struct_fields_opt();
-            for (idx, child) in fields.fields(masks)? {
-                let sub_masks = if let Some(sf) = sf_opt
-                    && let Some(fname) = sf.field_name(idx)
-                {
-                    let step_field = Field::Name(fname.clone());
-                    FieldMaskOps::step(masks, &step_field)
-                } else {
-                    vec![FieldMask::All]
-                };
-                collect_plan_targets(&child, &sub_masks, reqs)?;
-            }
-        }
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
-            collect_plan_targets(data, masks, reqs)?;
-        }
-        Plan::Sequence(seq) => {
-            for i in 0..seq.len() {
-                let child = seq.materialize(i, None)?;
-                collect_plan_targets(&child, masks, reqs)?;
-            }
-        }
-        Plan::Concat { children, .. } => {
-            for child in children {
-                collect_plan_targets(child, masks, reqs)?;
-            }
-        }
-        Plan::Dict { codes, values, .. } => {
-            let all_masks = [FieldMask::All];
-            collect_plan_targets(codes, &all_masks, reqs)?;
-            collect_plan_targets(values, &all_masks, reqs)?;
-        }
-        Plan::List {
-            offsets,
-            elements,
-            validity,
-            ..
-        } => {
-            let all_masks = [FieldMask::All];
-            collect_plan_targets(offsets, &all_masks, reqs)?;
-            collect_plan_targets(elements, &all_masks, reqs)?;
-            if let Some(val_plan) = validity {
-                collect_plan_targets(val_plan, &all_masks, reqs)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 pub(crate) struct UnreachableSegmentSource;

@@ -1046,18 +1046,6 @@ async fn run_direct_segment_budget_suite(
                     children: child_plans,
                 });
 
-                let announce_scope = {
-                    let scope = scheduler.scope();
-                    let mut announce_sess = scheduler.session(&scope);
-                    let _ = VortexPlanBuilder::announce_plan_reads(
-                        &root_plan,
-                        &open_cols,
-                        &scheduler,
-                        &mut announce_sess,
-                        &scope,
-                    );
-                    scope
-                };
 
                 let scan = Arc::new(
                     Scan::open_with_scheduler(
@@ -1099,7 +1087,6 @@ async fn run_direct_segment_budget_suite(
                 let wall_sec = t0.elapsed().as_secs_f64();
                 let wall_ms = wall_sec * 1_000.0;
                 drop(scan);
-                drop(announce_scope);
                 drop(pump);
                 let leaked_inf = scheduler.in_flight_bytes();
                 drop(scheduler);

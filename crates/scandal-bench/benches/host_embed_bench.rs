@@ -435,22 +435,12 @@ async fn bench_host_shape_nvme(
         // Stage NVMe `Prefetch` identically across all 3 shapes so I/O schedule is 100% identical!
         let stage_scope = scheduler.scope();
         let mut stage_sess = scheduler.session(&stage_scope);
-        if is_vortex {
-            let _ = VortexPlanBuilder::prefetch_plan_reads(
-                &plan,
-                &proj_mask,
-                &scheduler,
-                &mut stage_sess,
-                &stage_scope,
-            )?;
-        } else {
-            let mut reqs = Vec::new();
-            collect_leaf_requests(&plan, &proj_mask, &mut reqs)?;
-            for r in reqs {
-                let _ = stage_sess.submit(r.target, IoIntent::Prefetch);
-            }
-            scheduler.flush(&mut stage_sess, Some(&stage_scope));
+        let mut reqs = Vec::new();
+        collect_leaf_requests(&plan, &proj_mask, &mut reqs)?;
+        for r in reqs {
+            let _ = stage_sess.submit(r.target, IoIntent::Prefetch);
         }
+        scheduler.flush(&mut stage_sess, Some(&stage_scope));
 
         // Pre-warmed Tokio `spawn_blocking` pump (zero `pthread_create` inside `t0`).
         let stop_pump = Arc::new(AtomicBool::new(false));
@@ -1006,24 +996,14 @@ async fn bench_dynamic_filter_case(
         let stage_scope = scheduler.scope();
         let mut stage_sess = scheduler.session(&stage_scope);
         if is_cloud && !publish_dynamic {
-            if is_vortex {
-                let _ = VortexPlanBuilder::announce_plan_reads(
-                    &plan,
-                    &proj_mask,
-                    &scheduler,
-                    &mut stage_sess,
-                    &stage_scope,
-                )?;
-            } else {
-                let mut reqs = Vec::new();
-                collect_leaf_requests(&plan, &proj_mask, &mut reqs)?;
-                let mut b = ReadBatchBuilder::with_capacity(0);
-                for r in reqs {
-                    b.add_announce(r.target);
-                }
-                let _ = stage_sess.submit_batch(b, Priority::Demand);
-                scheduler.flush(&mut stage_sess, Some(&stage_scope));
+            let mut reqs = Vec::new();
+            collect_leaf_requests(&plan, &proj_mask, &mut reqs)?;
+            let mut b = ReadBatchBuilder::with_capacity(0);
+            for r in reqs {
+                b.add_announce(r.target);
             }
+            let _ = stage_sess.submit_batch(b, Priority::Demand);
+            scheduler.flush(&mut stage_sess, Some(&stage_scope));
         }
 
         #[derive(Debug)]
@@ -1436,24 +1416,14 @@ async fn bench_row_limit_case(
         let stage_scope = scheduler.scope();
         let mut stage_sess = scheduler.session(&stage_scope);
         if is_cloud && row_limit.is_none() {
-            if is_vortex {
-                let _ = VortexPlanBuilder::announce_plan_reads(
-                    &plan,
-                    &proj_mask,
-                    &scheduler,
-                    &mut stage_sess,
-                    &stage_scope,
-                )?;
-            } else {
-                let mut reqs = Vec::new();
-                collect_leaf_requests(&plan, &proj_mask, &mut reqs)?;
-                let mut b = ReadBatchBuilder::with_capacity(0);
-                for r in reqs {
-                    b.add_announce(r.target);
-                }
-                let _ = stage_sess.submit_batch(b, Priority::Demand);
-                scheduler.flush(&mut stage_sess, Some(&stage_scope));
+            let mut reqs = Vec::new();
+            collect_leaf_requests(&plan, &proj_mask, &mut reqs)?;
+            let mut b = ReadBatchBuilder::with_capacity(0);
+            for r in reqs {
+                b.add_announce(r.target);
             }
+            let _ = stage_sess.submit_batch(b, Priority::Demand);
+            scheduler.flush(&mut stage_sess, Some(&stage_scope));
         }
 
         let order_mode = if row_limit.is_some() {
