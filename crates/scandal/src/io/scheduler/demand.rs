@@ -26,6 +26,26 @@ pub(super) type WantedRangeItem = (MemoryPlacement, u64, u32, Alignment);
 pub(super) type SessionDeliveries = SmallVec<[(SessionId, Arc<SessionInbox>, Vec<Completion>); 2]>;
 pub(super) type BatchSlotCompletion = (BatchSlotId, SharedVortexResult<BufferHandle>);
 pub(super) type BatchDeliveries = SmallVec<[(usize, ReadBatch, Vec<BatchSlotCompletion>); 2]>;
+
+/// Buffer owners and budget wakers can reenter the scheduler. Keep both
+/// alive until the demand guard protecting their removal has been dropped.
+#[derive(Default)]
+pub(super) struct DeferredCacheDrops(SmallVec<[(BufferHandle, Option<CachedPermit>); 2]>);
+
+impl DeferredCacheDrops {
+    pub(super) fn entry(&mut self, removed: Option<DemandEntry>) {
+        if let Some(entry) = removed
+            && let EntryState::Held { buffer, _permit } = entry.state
+        {
+            self.0.push((buffer, _permit));
+        }
+    }
+
+    pub(super) fn slab(&mut self, slab: CoalescedSlab) {
+        self.0.push((slab.buffer, slab._permit));
+    }
+}
+
 pub(super) type ImmediateHit = (
     IoRequestId,
     Option<(ReadBatch, BatchSlotId)>,
@@ -97,18 +117,18 @@ impl CoalescedSlab {
     pub(super) fn lookup(
         slabs: &VecDeque<Self>,
         (read, placement): DemandKey,
-    ) -> Option<(&BufferHandle, Range<usize>)> {
+    ) -> Option<(usize, Range<usize>)> {
         let ByteRead::Range { offset, len, .. } = read else {
             return None;
         };
         let end = offset.checked_add(u64::from(len))?;
-        let slab = slabs
+        let index = slabs
             .iter()
-            .rev()
-            .find(|s| s.placement == placement && s.offset <= offset && end <= s.end)?;
+            .rposition(|s| s.placement == placement && s.offset <= offset && end <= s.end)?;
+        let slab = &slabs[index];
         let start = usize::try_from(offset - slab.offset).ok()?;
         let stop = start.checked_add(len as usize)?;
-        (stop <= slab.buffer.len()).then_some((&slab.buffer, start..stop))
+        (stop <= slab.buffer.len()).then_some((index, start..stop))
     }
 }
 

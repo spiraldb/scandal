@@ -9,6 +9,8 @@ pub mod unnest;
 mod chunk_deletes;
 mod domain;
 mod is_sorted_desc;
+#[cfg(feature = "merge")]
+pub(crate) mod ordered;
 mod partitions;
 mod pieces;
 mod preload_deletes;
@@ -208,13 +210,10 @@ impl Plan {
     /// children can introduce deletes, so let them expand before folding a zone.
     pub(crate) fn preserves_physical_rows(&self) -> bool {
         match self {
-            Self::Deleted { .. } | Self::Lazy(_) | Self::RowSequence(RowSequence::OnDemand(_)) => {
-                false
-            }
+            Self::Deleted { .. } | Self::Lazy(_) => false,
+            Self::RowSequence(RowSequence::OnDemand(source)) => source.preserves_physical_rows(),
             Self::Indexed { data, .. } => data.preserves_physical_rows(),
-            Self::RowSequence(RowSequence::Stored(children)) => {
-                children.iter().all(|child| child.preserves_physical_rows())
-            }
+            Self::RowSequence(RowSequence::Stored(children)) => children.preserves_physical_rows(),
             Self::Struct { .. }
             | Self::Dict { .. }
             | Self::List { .. }

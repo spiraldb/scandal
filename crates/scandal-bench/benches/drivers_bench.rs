@@ -1728,6 +1728,10 @@ async fn bench_scandal_merge(
         .with_combine_mode(CombineMode::SumNumeric);
 
         let mut exec_ctx = session.create_execution_ctx();
+        if let Some(rows) = parse_arg_val("--merge-window-rows") {
+            merge = merge.with_window_rows(rows.parse()?);
+        }
+        let mut first_batch_ms = None;
         let mut passthrough_rows = 0usize;
         let mut batch_rows = 0usize;
         loop {
@@ -1739,6 +1743,7 @@ async fn bench_scandal_merge(
                 MergeProgress::Batch(arr) => {
                     let arrow = arr.execute_arrow(Some(arrow_field.as_ref()), &mut exec_ctx)?;
                     let rb = RecordBatch::from(arrow.as_struct().clone());
+                    first_batch_ms.get_or_insert_with(|| t0.elapsed().as_secs_f64() * 1000.0);
                     batch_rows += rb.num_rows();
                 }
                 MergeProgress::Yield => {}
@@ -1762,6 +1767,10 @@ async fn bench_scandal_merge(
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let tm = throttled.map(|t| t.metrics());
         if iter > 0 {
+            eprintln!(
+                "merge sample {iter} {policy:?} simulated={is_cloud} first_batch_ms={first_batch_ms:?} key_pages={} peak_buffered_rows={} windows={}",
+                st.key_pages, st.peak_buffered_rows, st.merged_windows
+            );
             samples.push((
                 ms,
                 passthrough_rows + batch_rows,

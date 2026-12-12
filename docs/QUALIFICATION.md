@@ -103,6 +103,21 @@ One run of `cargo +ohm bench --profile ci --locked -p scandal-bench --bench driv
 
 Scandal returned 87 of 128 zones as passthrough references in each case. The driver counts those rows without copying them into a destination file. This measures input work only. It excludes the cost of moving passthrough data, encoding output and writing a compacted file. The unoptimized run checks row counts and request accounting. Use the writer round-trip tests for value comparisons.
 
+### Ordered page size and time to the first materialized batch
+
+The eight-run workload above has 335,872 rows in its overlapping region. I ran the same command with `--iters 3`, then repeated it with `--merge-window-rows 8192`. Each run discards one warmup. Times are medians in milliseconds on the unoptimized CI profile. The first batch includes setup, key reads, winner selection and conversion to Arrow. Passthrough references can arrive earlier. Peak rows count visible keys held in resident pages, including consumed prefixes whose backing arrays are still live. They do not measure bytes or process memory.
+
+| Policy | Page cap per run | Peak key rows | Output batches | Local first / total ms | Simulated 50 ms first / total ms | Simulated GETs | Simulated bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Keep all | 65,536 | 335,872 | 1 | 237 / 237 | 480 / 480 | 48 | 15,013,656 |
+| Keep all | 8,192 | 65,536 | 34 | 58 / 394 | 277 / 4,070 | 253 | 23,729,704 |
+| Last write wins | 65,536 | 335,872 | 1 | 46 / 46 | 284 / 284 | 27 | 3,090,736 |
+| Last write wins | 8,192 | 65,536 | 10 | 13 / 63 | 224 / 1,016 | 75 | 3,143,972 |
+| Combine | 65,536 | 335,872 | 1 | 209 / 209 | 458 / 458 | 48 | 15,013,656 |
+| Combine | 8,192 | 65,536 | 10 | 49 / 316 | 262 / 1,503 | 187 | 15,337,176 |
+
+All six cases preserved 87 passthrough zones and the expected row counts. The smaller pages delivered a first batch earlier at the cost of more dependent reads. Keep-all must preserve source order across equal keys. A page ending in a tie can force a cut before later sources contribute. Reads shared across consecutive pages can hit retained buffers, but a source that sits out a wave can pay for the same bytes again. The default of 65,536 rows per participating source keeps the previous request counts on this workload. Real object storage, writer throughput and larger overlapping runs need separate measurements.
+
 ## Correctness and rollout criteria
 
 - The core, format and Tokio suites passed 465 tests. The production worker tests cover fixed threads and Tokio, a flat plan and a million-child virtual table, early and late evidence, and both always-wait and always-read controls. The late matching case took one dependency round instead of two. A late negative result could waste one 4 KiB read and still avoid decode. The structured case resolves a filter by physical name and checks that a negative probe never lowers the projected payload.

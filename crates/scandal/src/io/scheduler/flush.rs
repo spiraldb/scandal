@@ -15,7 +15,8 @@ use crate::io::types::{ByteRead, IoIntent, MemoryPlacement, Priority};
 
 use super::IoScheduler;
 use super::demand::{
-    CoalescedSlab, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter, ImmediateHit,
+    CoalescedSlab, DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter,
+    ImmediateHit,
 };
 
 impl IoScheduler {
@@ -56,6 +57,7 @@ impl IoScheduler {
                     && let Some(shard) = slot.load().as_ref()
                 {
                     let mut released_held_bytes = 0usize;
+                    let mut deferred = DeferredCacheDrops::default();
                     let mut any_released = false;
                     for &(target, placement) in &session.releasing[run_start..r_idx] {
                         // Discovery may have resolved an earlier suffix to a
@@ -71,6 +73,7 @@ impl IoScheduler {
                                     (read, placement),
                                     scope_id,
                                     &mut withdrawn,
+                                    &mut deferred,
                                 );
                             orphaned |= lost_consumers;
                             any_released |= released;
@@ -127,6 +130,7 @@ impl IoScheduler {
                 }
                 let run_end = idx;
 
+                let mut deferred = DeferredCacheDrops::default();
                 // The slot guard can outlive unregistration. Either the drain will see
                 // our fetches under this lock, or we must reject them here.
                 let Some((shard, live_demand)) = shard_opt.and_then(|shard| {
@@ -213,7 +217,7 @@ impl IoScheduler {
                                                     .0
                                                     .fetch_sub(buf_clone.len(), Ordering::Relaxed);
                                             }
-                                            let _ = entries.remove(&d_key);
+                                            deferred.entry(entries.remove(&d_key));
                                         } else {
                                             entry.retainers.retain(|s| *s != scope_id);
                                         }
@@ -290,7 +294,14 @@ impl IoScheduler {
                         } else {
                             // Recheck under the lock even for hints. A slab may have arrived
                             // since admission, and a new entry would shadow it on a later fetch.
-                            if let Some((buffer, range)) = CoalescedSlab::lookup(gap_slabs, d_key) {
+                            if let Some((index, range)) = CoalescedSlab::lookup(gap_slabs, d_key) {
+                                let slab = &mut gap_slabs[index];
+                                // A retaining consumer can outlive the scope that fetched
+                                // the bytes. Register hits just like exact held entries.
+                                if req.scope_retain() && !slab.scopes.contains(&scope_id) {
+                                    slab.scopes.push(scope_id);
+                                }
+                                let buffer = &slab.buffer;
                                 if req.intent.delivers_completion() {
                                     let detach =
                                         DetachPolicy::should_detach(range.len(), buffer.len());

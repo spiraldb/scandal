@@ -1,16 +1,96 @@
 //! Admission and speculative submits must agree with demand cache hits.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Wake, Waker};
 
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
 
+use crate::budget::SegmentBudget;
 use crate::io::object::ObjectSpec;
-use crate::io::scheduler::IoScheduler;
+use crate::io::scheduler::{IoScheduler, ObjectShard};
 use crate::io::types::{
-    ByteRead, DeviceId, IoIntent, IoRequest, IoRequestId, MemoryPlacement, Priority, ReadResult,
-    ReadTarget,
+    ByteRead, DeviceId, IoIntent, IoLimits, IoRequest, IoRequestId, MemoryPlacement, Priority,
+    ReadResult, ReadTarget,
 };
+
+struct BudgetWake {
+    shard: Arc<ObjectShard>,
+    woke: AtomicBool,
+}
+
+impl Wake for BudgetWake {
+    fn wake(self: Arc<Self>) {
+        // A synchronous callback must be able to reenter without deadlocking.
+        for stripe in &self.shard.sub_shards {
+            assert!(stripe.demand.try_lock().is_some());
+        }
+        self.woke.store(true, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn budget_wakes_after_unlocking_withdrawn_and_consumed_cache_entries() {
+    enum Action {
+        Clear,
+        Release,
+        Fetch,
+        DropSlab,
+    }
+    for action in [
+        Action::Clear,
+        Action::Release,
+        Action::Fetch,
+        Action::DropSlab,
+    ] {
+        let budget = SegmentBudget::new(4096);
+        let scheduler = Arc::new(IoScheduler::new(
+            IoLimits::unlimited(),
+            Some(budget.clone()),
+        ));
+        let object = scheduler.register(ObjectSpec::object_storage("cache", Some(64)));
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let target = ReadTarget::new(object, ByteRead::range(0, 8));
+        let fetch = IoIntent::Fetch(Priority::Demand);
+        let len = if matches!(action, Action::DropSlab) {
+            let _ = session.submit(target, fetch);
+            let _ = session.submit(ReadTarget::new(object, ByteRead::range(56, 8)), fetch);
+            64
+        } else {
+            let _ = session.submit(target, IoIntent::Prefetch);
+            8
+        };
+        scope.flush(&mut session);
+        let mut reads = Vec::new();
+        assert_eq!(scheduler.take_reads(2, &mut reads), 1);
+        let bytes = BufferHandle::new_host(ByteBuffer::full(1, len));
+        scheduler.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
+        assert_eq!(budget.external_cached_bytes(), len);
+
+        let wake = Arc::new(BudgetWake {
+            shard: scheduler.shard(object).unwrap_or_else(|| unreachable!()),
+            woke: AtomicBool::new(false),
+        });
+        assert!(!budget.waiter().register(Waker::from(Arc::clone(&wake))));
+        match action {
+            Action::Clear => scope.clear(),
+            Action::DropSlab => drop(scope),
+            Action::Release => {
+                session.release(target);
+                scope.flush(&mut session);
+            }
+            Action::Fetch => {
+                let _ = session.submit(target, fetch);
+                scope.flush(&mut session);
+                assert_eq!(session.poll_completions(&mut Vec::new()), 1);
+            }
+        }
+        assert!(wake.woke.load(Ordering::Relaxed));
+        assert_eq!(budget.external_cached_bytes(), 0);
+    }
+}
 
 #[test]
 fn slab_arriving_before_prefetch_flush_avoids_a_second_read() {

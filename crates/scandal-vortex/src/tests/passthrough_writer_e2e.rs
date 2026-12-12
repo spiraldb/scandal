@@ -34,6 +34,7 @@
 
 use std::collections::BTreeMap;
 use std::future::poll_fn;
+use std::io;
 use std::sync::Arc;
 use std::task::Poll;
 
@@ -60,6 +61,7 @@ use vortex_file::{
 };
 use vortex_io::runtime::single::block_on as vx_block_on;
 use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
+use vortex_io::{IoBuf, VortexWrite};
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::zoned::Zoned;
@@ -77,6 +79,41 @@ use scandal::plan::{ColMask, FieldId, IoCx, bound};
 use scandal::scan::{OrderMode, Progress, Scan};
 
 const ZONE_ROWS: usize = 512;
+
+#[derive(Default)]
+struct RecordingSink {
+    bytes: ByteBufferMut,
+    ends: Vec<u64>,
+    fail_first: bool,
+    fail_shutdown: bool,
+    flushed: bool,
+    finalized: bool,
+}
+
+impl VortexWrite for RecordingSink {
+    async fn write_all<B: IoBuf>(&mut self, buffer: B) -> io::Result<B> {
+        self.bytes.extend_from_slice(buffer.as_slice());
+        self.ends.push(self.bytes.len() as u64);
+        if self.fail_first && self.ends.len() == 1 {
+            return Err(io::Error::other("injected first write failure"));
+        }
+        Ok(buffer)
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        self.flushed = true;
+        Ok(())
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        assert!(self.flushed && !self.finalized);
+        if self.fail_shutdown {
+            return Err(io::Error::other("injected upload commit failure"));
+        }
+        self.finalized = true;
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct CompactRow {
@@ -506,6 +543,10 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             Arc::clone(&scheduler),
         )?
         .with_combine_mode(CombineMode::SumNumeric);
+        // Deliberately split overlap groups across unaligned physical pages.
+        if policy == MergePolicy::Combine {
+            merge = merge.with_window_rows(193);
+        }
 
         if policy == MergePolicy::KeepAll {
             // A single disjoint run would otherwise splice all four columns
@@ -562,6 +603,61 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             assert!(result.is_err());
             assert!(sink.is_empty());
             assert_eq!(mem_driver.total_gets(), gets_before);
+
+            // A failed first write stops the merge before the second disjoint
+            // zone. Resuming that merge would silently drop the first zone.
+            let mut interrupted = Merge::<i64>::open_vortex_runs(
+                merge_runs.clone(),
+                FieldId(0),
+                ColMask::all(),
+                sort_order,
+                policy,
+                Arc::clone(&scheduler),
+            )?;
+            let make_writer = || {
+                VortexPassthroughWriter::try_with_zone_block_rows(
+                    session.clone(),
+                    merge_runs.clone(),
+                    file_dtype.clone(),
+                    ZONE_ROWS,
+                )
+            };
+            let mut failing = RecordingSink {
+                fail_first: true,
+                ..RecordingSink::default()
+            };
+            let failed = make_writer()?
+                .compact(&mut interrupted, &mem_driver, &mut failing)
+                .await;
+            assert!(matches!(failed, Err(e) if e.to_string().contains("injected first write")));
+            assert_eq!(interrupted.stats().passthrough_zones, 1);
+            assert_eq!(failing.ends.len(), 1);
+            assert!(!failing.finalized);
+            let retry = make_writer()?
+                .compact(&mut interrupted, &mem_driver, &mut sink)
+                .await;
+            assert!(matches!(retry, Err(e) if e.to_string().contains("fresh merge")));
+            assert!(sink.is_empty());
+
+            let mut commit_failure = RecordingSink {
+                fail_shutdown: true,
+                ..RecordingSink::default()
+            };
+            let mut fresh = Merge::<i64>::open_vortex_runs(
+                merge_runs.clone(),
+                FieldId(0),
+                ColMask::all(),
+                sort_order,
+                policy,
+                Arc::clone(&scheduler),
+            )?;
+            let result = make_writer()?
+                .compact(&mut fresh, &mem_driver, &mut commit_failure)
+                .await;
+            assert!(
+                matches!(result,Err(e) if e.to_string().contains("injected upload commit failure"))
+            );
+            assert!(commit_failure.flushed && !commit_failure.finalized);
         }
 
         let writer = VortexPassthroughWriter::try_with_zone_block_rows(
@@ -572,11 +668,24 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
         )?;
 
         let out_path = temp_dir.path().join(format!("compacted_{label}.vortex"));
-        let mut out_bytes = ByteBufferMut::empty();
+        let mut out_bytes = RecordingSink::default();
         let res = writer
             .compact(&mut merge, &mem_driver, &mut out_bytes)
             .await?;
-        let compacted_blob = out_bytes.freeze();
+        assert!(out_bytes.finalized);
+        let specs = res.footer.segment_map();
+        let mut segment_ends = Vec::new();
+        for spec in specs.iter() {
+            assert!(spec.offset.is_multiple_of(spec.alignment.as_usize() as u64));
+            segment_ends.push(spec.offset + u64::from(spec.length));
+        }
+        let body_end = *segment_ends.last().expect("compacted file has segments");
+        let body_writes = out_bytes.ends.partition_point(|&end| end <= body_end);
+        assert!(body_writes >= 3, "expected multiple drains before footer");
+        for end in &out_bytes.ends[..body_writes] {
+            assert!(segment_ends.contains(end), "drain split a segment");
+        }
+        let compacted_blob = out_bytes.bytes.freeze();
         std::fs::write(&out_path, compacted_blob.as_slice())
             .map_err(|e| vortex_err!("write compacted file: {e}"))?;
 
@@ -598,8 +707,13 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             res.write_stats.passthrough_bytes_copied
         );
         vortex_ensure!(
-            res.write_stats.recompressed_batches == 2,
-            "[{label}] expected 2 overlapping merged windows ([10k..11k) and [20k..21k)), got {}",
+            if policy == MergePolicy::Combine {
+                res.write_stats.recompressed_batches > 2
+                    && merge.stats().peak_buffered_rows <= 4 * 193
+            } else {
+                res.write_stats.recompressed_batches == 2
+            },
+            "[{label}] unexpected overlap batch count {}",
             res.write_stats.recompressed_batches
         );
         vortex_ensure!(
