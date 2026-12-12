@@ -434,7 +434,7 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
                 .with_known_row_count(600)
                 .with_known_file_size(Some(vx_0.len() as u64)),
         ))),
-        Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
+        Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
             ParquetMetadataLoader::new(id_1, pq_1.len() as u64),
             2_400,
             dt.clone(),
@@ -446,7 +446,7 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
                 .with_known_row_count(1_500)
                 .with_known_file_size(Some(vx_2.len() as u64)),
         ))),
-        Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
+        Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
             ParquetMetadataLoader::new(id_3, pq_3.len() as u64),
             3_500,
             dt.clone(),
@@ -574,7 +574,7 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
                     .with_known_row_count(1_000)
                     .with_known_file_size(Some(f0_vx.len() as u64)),
             ))),
-            Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
+            Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
                 ParquetMetadataLoader::new(id1, f1_pq.len() as u64),
                 1_000,
                 dt.clone(),
@@ -586,7 +586,7 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
                     .with_known_row_count(1_000)
                     .with_known_file_size(Some(f2_vx.len() as u64)),
             ))),
-            Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
+            Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
                 ParquetMetadataLoader::new(id3, f3_pq.len() as u64),
                 1_000,
                 dt.clone(),
@@ -598,7 +598,7 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
                     .with_known_row_count(1_000)
                     .with_known_file_size(Some(f4_vx.len() as u64)),
             ))),
-            Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
+            Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
                 ParquetMetadataLoader::new(id5, f5_pq.len() as u64),
                 1_000,
                 dt,
@@ -762,7 +762,7 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
             }),
             // File 1 (`1000..2000`): 100% deleted -> dropped from `Vec<Split>`!
             Arc::new(Plan::Deleted {
-                data: Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
+                data: Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
                     ParquetMetadataLoader::new(id1, f1_all_deleted.len() as u64),
                     1_000,
                     dt.clone(),
@@ -788,7 +788,7 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
             }),
             // File 3 (`3000..4000`): 250 deleted -> 750 live!
             Arc::new(Plan::Deleted {
-                data: Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
+                data: Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
                     ParquetMetadataLoader::new(id3, f3_pq.len() as u64),
                     1_000,
                     dt,
@@ -854,6 +854,10 @@ struct CountingManifestNode {
 }
 
 impl LazyNode for CountingManifestNode {
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+
     fn row_count(&self) -> u64 {
         self.row_count
     }
@@ -1066,7 +1070,7 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
     let rg_sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let mut rg_store = InMemStore::default();
     let rg_id = rg_store.register_object(&rg_sched, "legacy_v1.parquet", pq_v1_bytes.clone(), None);
-    let rg_lazy = Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new(
+    let rg_lazy = Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
         ParquetMetadataLoader::new(rg_id, pq_v1_bytes.len() as u64),
         1_000,
         table_dtype(),
@@ -1151,6 +1155,10 @@ struct TwoRttLazyNode {
 }
 
 impl LazyNode for TwoRttLazyNode {
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+
     fn row_count(&self) -> u64 {
         self.resolved_plan.row_count()
     }

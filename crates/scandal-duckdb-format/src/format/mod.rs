@@ -224,6 +224,10 @@ fn falsifies(
 }
 
 impl LazyNode for DuckDbFile {
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+
     fn dtype(&self) -> &DType {
         &self.table.struct_dtype
     }

@@ -238,7 +238,27 @@ impl Plan {
         }
     }
 
-    /// Returns the total logical row count of this plan node.
+    /// Whether the physical row counts used to assign ordinal ranges are exact.
+    /// A concatenation needs every boundary, even when its total is zero.
+    #[must_use]
+    pub fn has_exact_row_count(&self) -> bool {
+        match self {
+            Self::Lazy(node) => node.has_exact_row_count(),
+            Self::Concat { children, .. } => {
+                children.iter().all(|child| child.has_exact_row_count())
+            }
+            Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.has_exact_row_count(),
+            Self::Dict { codes, .. } => codes.has_exact_row_count(),
+            Self::Sequence(_)
+            | Self::Struct { .. }
+            | Self::List { .. }
+            | Self::Nested(_)
+            | Self::Leaf(_)
+            | Self::Empty { .. } => true,
+        }
+    }
+
+    /// Physical rows before deletes, possibly estimated for lazy plans.
     #[must_use]
     pub fn row_count(&self) -> u64 {
         match self {

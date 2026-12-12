@@ -453,6 +453,10 @@ impl IcebergSnapshotNode {
 }
 
 impl LazyNode for IcebergSnapshotNode {
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+
     fn row_count(&self) -> u64 {
         self.row_count
     }

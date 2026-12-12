@@ -9,6 +9,52 @@ use vortex_error::{VortexResult, vortex_bail};
 use super::balanced_groups;
 use crate::io::IoRequest;
 use crate::plan::{EvalCx, LeafNode, Plan, PlanSequence, ReadBuffers, RowSet, ScanQuery};
+use crate::scan::driver::ReversedPlanSequence;
+use crate::split::{Splitter, WindowedPlan};
+
+#[derive(Debug, Default)]
+struct UnevenSequence {
+    probes: AtomicUsize,
+}
+
+impl PlanSequence for UnevenSequence {
+    fn len(&self) -> usize {
+        1_000_000
+    }
+
+    fn row_count(&self) -> u64 {
+        2_000_000
+    }
+
+    fn dtype(&self) -> &DType {
+        &DTYPE
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        self.probes.fetch_add(1, Ordering::Relaxed);
+        let base = (idx / 4) as u64 * 8;
+        let offsets = [0, 1, 3, 3, 8];
+        base + offsets[idx % 4]..base + offsets[idx % 4 + 1]
+    }
+
+    fn materialize(&self, _: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        vortex_bail!("range lookup must never materialize a child")
+    }
+}
+
+#[test]
+fn reverse_lookup_probes_only_requested_ranges() {
+    let source = Arc::new(UnevenSequence::default());
+    let reversed = ReversedPlanSequence::new(Arc::<UnevenSequence>::clone(&source));
+    assert_eq!(source.probes.load(Ordering::Relaxed), 0);
+    assert_eq!(reversed.child_row_range(0), 0..5);
+    assert_eq!(reversed.child_row_range(1), 5..5);
+    assert_eq!(reversed.child_row_range(2), 5..7);
+    assert_eq!(reversed.child_row_range(999_999), 1_999_999..2_000_000);
+    assert_eq!(source.probes.load(Ordering::Relaxed), 4);
+    assert_eq!(reversed.child_index_at_row(1_000_005), Some(500_002));
+    assert!(source.probes.load(Ordering::Relaxed) <= 25);
+}
 
 /// A leaf that only reports its shape: splitting never reads rows.
 #[derive(Debug)]
@@ -149,4 +195,52 @@ fn weights_spread_costly_children_across_runs() {
     assert_eq!(balanced_groups(vec![1; 4], 2), vec![0..2, 2..4]);
     assert_eq!(balanced_groups(vec![1; 3], 8), vec![0..1, 1..2, 2..3]);
     assert_eq!(balanced_groups(vec![0; 3], 2).len(), 2);
+}
+
+#[derive(Debug)]
+struct BrokenSequence;
+
+impl PlanSequence for BrokenSequence {
+    fn len(&self) -> usize {
+        2
+    }
+
+    fn row_count(&self) -> u64 {
+        10
+    }
+
+    fn dtype(&self) -> &DType {
+        &DTYPE
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        let start = idx as u64 * 5;
+        start..start + 5
+    }
+
+    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        if idx == 1 {
+            vortex_bail!("failed second child");
+        }
+        Ok(Arc::new(Plan::Leaf(Arc::new(ShapeLeaf(5)))))
+    }
+}
+
+#[test]
+fn sequence_errors_survive_splitting_and_windowing() -> VortexResult<()> {
+    let plan = Arc::new(Plan::Sequence(Arc::new(BrokenSequence)));
+    assert!(
+        matches!(Splitter::new(Arc::clone(&plan), 2).step(), Err(error) if error.to_string().contains("failed second child"))
+    );
+
+    let window = WindowedPlan::slice(&plan, 2..8);
+    let Plan::Sequence(seq) = window.as_ref() else {
+        vortex_bail!("expected a sequence window");
+    };
+    assert_eq!(seq.materialize(0, None)?.row_count(), 3);
+    assert_eq!(seq.child_row_range(1), 3..6);
+    assert!(
+        matches!(seq.materialize(1, None), Err(error) if error.to_string().contains("failed second child"))
+    );
+    Ok(())
 }

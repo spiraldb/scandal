@@ -1043,6 +1043,7 @@ pub struct ParquetLazyFileNode {
     preloaded_footer: Option<Arc<ParquetMetaData>>,
     object_identity: Option<ObjectIdentity>,
     row_count: u64,
+    exact_rows: bool,
     dtype: DType,
     conjuncts: Arc<[CompiledConjunct]>,
     session: VortexSession,
@@ -1050,7 +1051,21 @@ pub struct ParquetLazyFileNode {
 }
 
 impl ParquetLazyFileNode {
-    /// Creates a new `ParquetLazyFileNode`.
+    /// Like [`Self::new`], with an exact physical row count from the caller's metadata.
+    #[must_use]
+    pub fn new_exact(
+        loader: ParquetMetadataLoader,
+        row_count: u64,
+        dtype: DType,
+        conjuncts: Arc<[CompiledConjunct]>,
+        session: VortexSession,
+    ) -> Self {
+        let mut node = Self::new(loader, row_count, dtype, conjuncts, session);
+        node.exact_rows = true;
+        node
+    }
+
+    /// Creates a lazy file with a row estimate. Use [`Self::new_exact`] for splitting.
     #[must_use]
     pub fn new(
         loader: ParquetMetadataLoader,
@@ -1065,6 +1080,7 @@ impl ParquetLazyFileNode {
             preloaded_footer: None,
             object_identity: None,
             row_count,
+            exact_rows: false,
             dtype,
             conjuncts,
             session,
@@ -1088,6 +1104,7 @@ impl ParquetLazyFileNode {
         Self {
             object_id,
             loader: Some(ParquetMetadataLoader::new(object_id, file_len)),
+            exact_rows: u64::try_from(metadata.file_metadata().num_rows()) == Ok(row_count),
             preloaded_footer: Some(metadata),
             object_identity: None,
             row_count,
@@ -1114,6 +1131,7 @@ impl ParquetLazyFileNode {
             preloaded_footer: None,
             object_identity: None,
             row_count: 0,
+            exact_rows: false,
             dtype,
             conjuncts,
             session,
@@ -1148,6 +1166,10 @@ impl ParquetLazyFileNode {
 }
 
 impl LazyNode for ParquetLazyFileNode {
+    fn has_exact_row_count(&self) -> bool {
+        self.exact_rows
+    }
+
     fn row_count(&self) -> u64 {
         self.row_count
     }

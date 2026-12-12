@@ -1803,6 +1803,12 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// without reading (an unopened file) answers an estimate and no `count` from
     /// [`Self::summarize`].
     fn row_count(&self) -> u64;
+    /// Whether [`Self::row_count`] is the exact physical extent before deletes.
+    /// Splitters need this guarantee to assign ordinal ranges. A live count from
+    /// [`Self::summarize`] alone cannot establish it.
+    fn has_exact_row_count(&self) -> bool {
+        false
+    }
     /// The node's rows, a struct.
     fn dtype(&self) -> &DType;
     /// Answers an aggregate over the node's live rows (`min`, `max`, `null_count`, `count`, ...)

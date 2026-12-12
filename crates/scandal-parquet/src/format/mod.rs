@@ -152,6 +152,10 @@ impl ParquetFile {
 }
 
 impl LazyNode for ParquetFile {
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+
     fn dtype(&self) -> &DType {
         self.schema_map.vortex_dtype()
     }

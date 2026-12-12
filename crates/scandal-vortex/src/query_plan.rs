@@ -1440,6 +1440,10 @@ impl VortexLazyTableFile {
 }
 
 impl LazyNode for VortexLazyTableFile {
+    fn has_exact_row_count(&self) -> bool {
+        self.known_row_count.is_some()
+    }
+
     fn row_count(&self) -> u64 {
         let Some(file_rows) = self.known_row_count else {
             return 0;
