@@ -6,18 +6,30 @@
 #![cfg(feature = "probe")]
 #![allow(clippy::tests_outside_test_module)]
 
+use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{DataFusionError, Result as DFResult};
+use datafusion::config::ConfigOptions;
 use datafusion::datasource::MemTable;
-use datafusion::execution::SessionStateBuilder;
-use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
+use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder, TaskContext};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::execution_plan::{
+    ChildrenPropertiesMode, ReplaceChildrenOptions, reset_plan_states,
+};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, collect, displayable,
+};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
@@ -282,8 +294,10 @@ async fn check_sorted_probe(
             "{name}/{fmt:?}/cached={cached}: expected one ScandalSortedProbeExec:\n{}",
             displayable(plan.as_ref()).indent(true)
         );
+        let context = ctx.task_ctx();
+        let before = context.memory_pool().reserved();
         let actual = canonical_rows(
-            &collect(Arc::clone(&plan), ctx.task_ctx())
+            &collect(Arc::clone(&plan), Arc::clone(&context))
                 .await
                 .map_err(|e| vortex_err!("{e}"))?,
         )?;
@@ -300,6 +314,15 @@ async fn check_sorted_probe(
             vortex_ensure!(
                 busy > 1,
                 "{name}/{fmt:?}/cached={cached}: expected matches from several runs, got {busy} busy partitions"
+            );
+        }
+        // Keep the physical plan alive for telemetry. In the NaN fallback its
+        // shared hash table must already have released the build reservation.
+        if native_sql.is_some() {
+            let reserved = context.memory_pool().reserved();
+            vortex_ensure!(
+                reserved == before,
+                "{name}/{fmt:?}/cached={cached}: retained plan changed reserved bytes from {before} to {reserved}"
             );
         }
         let tel = probes[0].telemetry();
@@ -442,5 +465,145 @@ async fn sorted_probe_keys_float_nan_tail_keeps_parity() -> VortexResult<()> {
             check_sorted_probe("f64_nan", &fact, &dim, partitions, BOTH, Some(sql), &[]).await?;
         }
     }
+    Ok(())
+}
+
+/// A single-partition build that yields before failing. Each attempt reports a
+/// different error so a retry cannot masquerade as propagation to a sibling.
+#[derive(Debug)]
+struct FailingBuild {
+    properties: Arc<PlanProperties>,
+    attempts: AtomicUsize,
+    resets: AtomicUsize,
+    stream_guard: Arc<()>,
+}
+
+impl DisplayAs for FailingBuild {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FailingBuild")
+    }
+}
+
+impl ExecutionPlan for FailingBuild {
+    fn name(&self) -> &'static str {
+        "FailingBuild"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        Vec::new()
+    }
+
+    fn apply_expressions(
+        &self,
+        _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
+    ) -> DFResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        assert!(children.is_empty());
+        Ok(self)
+    }
+
+    fn reset_state(self: Arc<Self>) -> DFResult<Arc<dyn ExecutionPlan>> {
+        self.resets.fetch_add(1, Ordering::Relaxed);
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        _: Arc<TaskContext>,
+    ) -> DFResult<SendableRecordBatchStream> {
+        assert_eq!(partition, 0);
+        let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
+        let guard = Arc::clone(&self.stream_guard);
+        let stream = futures::stream::once(async move {
+            tokio::task::yield_now().await;
+            drop(guard);
+            Err(DataFusionError::Execution(format!(
+                "build attempt {attempt}"
+            )))
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            stream,
+        )))
+    }
+}
+
+#[tokio::test]
+async fn sorted_probe_build_outlives_first_poller_and_latches_failures()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let path = tmp.path().join("fact.parquet");
+    std::fs::write(&path, write_parquet(&fact_batch(long_string_keys())?)?)?;
+    let ctx = scandal_ctx(4);
+    let provider = ScandalTableProvider::try_from_local_path(
+        ScandalFormat::Parquet,
+        path,
+        ScandalTableConfig::new().with_sort_order("k", SortOrder::ascending_sql()),
+    )
+    .await?;
+    ctx.register_table("sorted_fact", Arc::new(provider))?;
+    ctx.register_table("probe_dim", mem_table(&dim_batch(long_string_probe())?)?)?;
+    let plan = ctx.sql(SEMI_SQL).await?.create_physical_plan().await?;
+    let probe = sorted_probe_nodes(&plan)
+        .pop()
+        .ok_or("missing sorted probe")?;
+    let child = Arc::new(FailingBuild {
+        properties: Arc::clone(EmptyExec::new(probe.children()[0].schema()).properties()),
+        attempts: AtomicUsize::new(0),
+        resets: AtomicUsize::new(0),
+        stream_guard: Arc::new(()),
+    });
+    let probe = probe.replace_children(
+        vec![Arc::clone(&child) as Arc<dyn ExecutionPlan>],
+        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+    )?;
+    let probe = probe
+        .repartitioned(3, &ConfigOptions::default())?
+        .unwrap_or(probe);
+    let mut first = probe.execute(1, ctx.task_ctx())?;
+    let mut sibling = probe.execute(0, ctx.task_ctx())?;
+    assert!(futures::poll!(first.next()).is_pending());
+    // Keep the first poller alive but backpressured. Its sibling must make progress.
+    assert_eq!(Arc::strong_count(&child.stream_guard), 2);
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), sibling.try_next())
+        .await?
+        .err()
+        .ok_or("missing build error")?;
+    assert!(error.to_string().contains("build attempt 0"));
+    drop(first);
+    drop(sibling);
+    let error = probe
+        .execute(2, ctx.task_ctx())?
+        .try_next()
+        .await
+        .err()
+        .ok_or("late partition lost build error")?;
+    assert!(error.to_string().contains("build attempt 0"));
+    assert_eq!(child.attempts.load(Ordering::Relaxed), 1);
+    let duplicate = probe
+        .execute(0, ctx.task_ctx())
+        .err()
+        .ok_or("accepted replay")?;
+    assert!(duplicate.to_string().contains("reset_plan_states"));
+
+    let reset = reset_plan_states(probe)?;
+    assert_eq!(child.resets.load(Ordering::Relaxed), 1);
+    let mut only = reset.execute(0, ctx.task_ctx())?;
+    assert!(futures::poll!(only.next()).is_pending());
+    drop(only);
+    assert_eq!(Arc::strong_count(&child.stream_guard), 1);
+    assert!(reset.execute(1, ctx.task_ctx()).is_err());
+    assert_eq!(child.attempts.load(Ordering::Relaxed), 2);
     Ok(())
 }

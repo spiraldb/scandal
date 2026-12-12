@@ -16,18 +16,20 @@ use datafusion_datasource::memory::MemorySourceConfig;
 use futures::TryStreamExt;
 use scandal::probe::sorted::{MatchMode, SortedProbeStats};
 
-use super::{PreparedProbe, ScandalSortedProbeExec};
+use super::{PreparedProbe, ProbeBuild, ScandalSortedProbeExec};
 
 impl ScandalSortedProbeExec {
     pub(super) fn sync_native_reads(&self) {
-        if let Some(PreparedProbe::Native { probe, .. }) = self.shared_state.get() {
-            self.counters.record_partition(
+        if let Some(probe) = self.build.native_probe.get() {
+            self.build.counters.record_partition(
                 SortedProbeStats::default(),
                 probe.telemetry().pump.physical_gets,
             );
         }
     }
+}
 
+impl ProbeBuild {
     pub(super) fn nan_probe(&self, keys: Vec<f64>) -> DFResult<PreparedProbe> {
         // DataFusion merges both inputs' schema metadata even for semi/anti joins.
         let schema = Arc::new(Schema::new_with_metadata(
@@ -70,9 +72,10 @@ impl ScandalSortedProbeExec {
         .with_partition_mode(PartitionMode::CollectLeft)
         .with_projection(Some((0..self.final_table_projection.len()).collect()))
         .build()?;
+        // Keep the scan telemetry accessible without retaining the join hash table.
+        self.native_probe.get_or_init(|| probe);
         Ok(PreparedProbe::Native {
             join: Arc::new(join),
-            probe,
         })
     }
 
@@ -87,12 +90,19 @@ impl ScandalSortedProbeExec {
         let count = join.properties().output_partitioning().partition_count();
         let streams = (partition..count)
             .step_by(self.output_partitions)
-            .map(|p| execute_input_stream(Arc::clone(join), self.schema(), p, Arc::clone(&context)))
+            .map(|p| {
+                execute_input_stream(
+                    Arc::clone(join),
+                    Arc::clone(&self.output_schema),
+                    p,
+                    Arc::clone(&context),
+                )
+            })
             .collect::<DFResult<Vec<_>>>()?;
         let stream = futures::stream::select_all(streams)
             .inspect_ok(move |batch| baseline.record_output(batch.num_rows()));
         Ok(Box::pin(RecordBatchStreamAdapter::new(
-            self.schema(),
+            Arc::clone(&self.output_schema),
             stream,
         )))
     }

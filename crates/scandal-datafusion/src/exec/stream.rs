@@ -1,9 +1,6 @@
-//! DataFusion 56 [`ExecutionPlan`] (`ScandalExec`) sharing a single `Arc<Scan>` and
-//! `Arc<SharedIoPump>` across all `P` DataFusion output partitions.
+//! Reconcile physical columns with the requested DataFusion output.
 
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use arrow_array::{
     Array as _, ArrayRef as ArrowArrayRef, RecordBatch, RecordBatchOptions,
@@ -11,98 +8,9 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field as ArrowField, SchemaRef};
 use datafusion::common::{DataFusionError, Result as DFResult};
-use datafusion::execution::RecordBatchStream;
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, Partitioning};
 use datafusion::physical_plan::PlanProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::metrics::BaselineMetrics;
-use futures::Stream;
-
-// Combined `scandal` worker telemetry and `SharedIoPump` I/O wake-lag diagnostics for a [`ScandalExec`].
-
-use super::*;
-
-pub(super) struct ScandalDfPartitionStream {
-    pub(super) inner: Option<crate::exec::arrow_stream::ScandalArrowStream>,
-    pub(super) ticket: ExecStreamTicket,
-    pub(super) projected_schema: SchemaRef,
-    pub(super) col_perm: Arc<[usize]>,
-    pub(super) is_identity_perm: bool,
-    pub(super) intra_zone_sort: Option<LexOrdering>,
-    pub(super) baseline: BaselineMetrics,
-    pub(super) counters: Arc<GlobalScanCounters>,
-    pub(super) done: bool,
-}
-
-impl Stream for ScandalDfPartitionStream {
-    type Item = DFResult<RecordBatch>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = &mut *self;
-        if this.done {
-            this.inner = None;
-            this.ticket.release(false);
-            return Poll::Ready(None);
-        }
-        let Some(inner) = this.inner.as_mut() else {
-            this.done = true;
-            this.ticket.release(false);
-            return Poll::Ready(None);
-        };
-        match Pin::new(&mut *inner).poll_next(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => {
-                this.done = true;
-                this.counters
-                    .sync_from(&inner.telemetry(), &inner.pump_metrics());
-                this.baseline.done();
-                this.inner = None;
-                this.ticket.release(false);
-                Poll::Ready(None)
-            }
-            Poll::Ready(Some(Err(err))) => {
-                this.done = true;
-                this.counters
-                    .sync_from(&inner.telemetry(), &inner.pump_metrics());
-                this.inner = None;
-                this.ticket.release(true);
-                Poll::Ready(Some(Err(err)))
-            }
-            Poll::Ready(Some(Ok(batch))) => {
-                let mut reconciled = reconcile_batch(
-                    batch,
-                    &this.projected_schema,
-                    &this.col_perm,
-                    this.is_identity_perm,
-                );
-                if let (Ok(rb), Some(ordering)) = (&reconciled, this.intra_zone_sort.as_ref()) {
-                    reconciled = crate::rules::sort_elim::ensure_batch_sorted(rb.clone(), ordering);
-                }
-                if let Ok(ref rb) = reconciled {
-                    this.baseline.output_rows().add(rb.num_rows());
-                }
-                Poll::Ready(Some(reconciled))
-            }
-        }
-    }
-}
-
-impl RecordBatchStream for ScandalDfPartitionStream {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.projected_schema)
-    }
-}
-
-impl Drop for ScandalDfPartitionStream {
-    fn drop(&mut self) {
-        if let Some(inner) = self.inner.take() {
-            self.counters
-                .sync_from(&inner.telemetry(), &inner.pump_metrics());
-            drop(inner);
-        }
-        self.ticket.release(!self.done);
-    }
-}
 
 pub(crate) fn reconcile_batch(
     batch: RecordBatch,

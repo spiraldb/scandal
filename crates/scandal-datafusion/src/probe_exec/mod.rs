@@ -4,11 +4,9 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::future::poll_fn;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::Poll;
+use std::sync::{Arc, OnceLock};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Date32Type, Float64Type, Int32Type, Int64Type, UInt64Type};
@@ -38,14 +36,15 @@ use scandal::kernel::{ProbeKey, SortDirection, SortOrder, ZoneKeySpan};
 use scandal::plan::{ColMask, FieldId};
 use scandal::probe::sorted::{MatchMode, SortedProbe, SortedProbeProgress, SortedProbeStats};
 
-use tokio::sync::OnceCell;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, ExecuteArrowExt};
 use vortex_session::VortexSession;
 
+mod build;
 mod cached;
 mod nan;
 
+use self::build::ProbeExecution;
 use crate::exec::{ScandalExec, reconcile_batch};
 use crate::provider::{TableIo, vortex_to_df_err};
 
@@ -135,7 +134,6 @@ impl SharedProbeCounters {
 struct TypedPreparedProbe<K: ProbeKey> {
     keys: Arc<[K]>,
     io: TableIo,
-    initial_gets: u64,
     partition_probes: Vec<Mutex<VecDeque<SortedProbe<K>>>>,
 }
 
@@ -146,19 +144,28 @@ enum PreparedProbe {
     I32(TypedPreparedProbe<i32>),
     U64(TypedPreparedProbe<u64>),
     F64(TypedPreparedProbe<f64>),
-    Native {
-        join: Arc<dyn ExecutionPlan>,
-        probe: Arc<ScandalExec>,
-    },
+    Native { join: Arc<dyn ExecutionPlan> },
     Bytes(TypedPreparedProbe<Vec<u8>>),
 }
 
 /// DataFusion 56 [`ExecutionPlan`] executing semi/anti-joins over a sorted [`ScandalExec`] via [`SortedProbe`].
+///
+/// Each partition can execute once. Use DataFusion's `reset_plan_states` to run the plan again,
+/// so its build child also gets a fresh execution.
 #[derive(Debug)]
 pub struct ScandalSortedProbeExec {
+    build: Arc<ProbeBuild>,
+    cache: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
+    execution: Arc<ProbeExecution>,
+}
+
+#[derive(Debug)]
+struct ProbeBuild {
     key_input: Arc<dyn ExecutionPlan>,
     key_expr: Arc<dyn PhysicalExpr>,
     probe_source: Arc<ScandalExec>,
+    native_probe: OnceLock<Arc<ScandalExec>>,
     probe_key_col: FieldId,
     sort_order: SortOrder,
     match_mode: MatchMode,
@@ -168,10 +175,7 @@ pub struct ScandalSortedProbeExec {
     is_identity_perm: bool,
     output_schema: SchemaRef,
     output_partitions: usize,
-    cache: Arc<PlanProperties>,
-    metrics: ExecutionPlanMetricsSet,
     counters: Arc<SharedProbeCounters>,
-    shared_state: Arc<OnceCell<PreparedProbe>>,
 }
 
 impl ScandalSortedProbeExec {
@@ -209,22 +213,25 @@ impl ScandalSortedProbeExec {
         let metrics = ExecutionPlanMetricsSet::new();
         let counters = Arc::new(SharedProbeCounters::new(&metrics));
         Ok(Self {
-            key_input,
-            key_expr,
-            probe_source,
-            probe_key_col,
-            sort_order,
-            match_mode,
-            null_aware,
-            final_table_projection,
-            col_perm: Arc::from(perm_vec),
-            is_identity_perm,
-            output_schema,
-            output_partitions: partitions,
+            build: Arc::new(ProbeBuild {
+                key_input,
+                key_expr,
+                probe_source,
+                native_probe: OnceLock::new(),
+                probe_key_col,
+                sort_order,
+                match_mode,
+                null_aware,
+                final_table_projection,
+                col_perm: Arc::from(perm_vec),
+                is_identity_perm,
+                output_schema,
+                output_partitions: partitions,
+                counters,
+            }),
             cache,
             metrics,
-            counters,
-            shared_state: Arc::new(OnceCell::new()),
+            execution: Arc::new(ProbeExecution::new(partitions)),
         })
     }
 
@@ -245,17 +252,19 @@ impl ScandalSortedProbeExec {
 
     /// Configured [`MatchMode`] (`Include` semi-join vs `Exclude` anti-join).
     #[must_use]
-    pub const fn match_mode(&self) -> MatchMode {
-        self.match_mode
+    pub fn match_mode(&self) -> MatchMode {
+        self.build.match_mode
     }
 
     /// Live [`ScandalSortedProbeTelemetry`] snapshot.
     #[must_use]
     pub fn telemetry(&self) -> ScandalSortedProbeTelemetry {
         self.sync_native_reads();
-        self.counters.snapshot()
+        self.build.counters.snapshot()
     }
+}
 
+impl ProbeBuild {
     async fn init_shared_probe(&self, context: Arc<TaskContext>) -> DFResult<PreparedProbe> {
         let key_batches = collect_all_partitions(&self.key_input, &context).await?;
         let key_dt = self
@@ -357,7 +366,6 @@ impl ScandalSortedProbeExec {
         let io = storage.io(src_cfg, src_cfg.effective_coalesce(storage));
         let scheduler = io.scheduler();
         let pump = &io.pump;
-        let initial_gets = pump.metrics().physical_gets;
 
         // When final projection is empty (e.g. `SELECT COUNT(*) FROM sorted_fact WHERE k IN (...)`),
         // project `probe_key_col` inside `SortedProbe` so batch row counts are preserved, and
@@ -399,15 +407,12 @@ impl ScandalSortedProbeExec {
             queues[p.min(target_parts - 1)].push_back(probe);
         }
 
-        self.counters.record_partition(
-            SortedProbeStats::default(),
-            pump.metrics().physical_gets.saturating_sub(initial_gets),
-        );
+        self.counters
+            .record_partition(SortedProbeStats::default(), io.metrics().physical_gets);
 
         Ok(Some(TypedPreparedProbe {
             keys: Arc::from(sorted_keys),
             io,
-            initial_gets,
             partition_probes: queues.into_iter().map(Mutex::new).collect(),
         }))
     }
@@ -416,17 +421,18 @@ impl ScandalSortedProbeExec {
 impl DisplayAs for ScandalSortedProbeExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let key_name = self
+            .build
             .probe_source
             .table_schema()
             .fields()
-            .get(self.probe_key_col.0)
+            .get(self.build.probe_key_col.0)
             .map_or("?", |fl| fl.name().as_str());
         write!(
             f,
             "ScandalSortedProbeExec: format={}, mode={:?}, key={key_name}({:?})",
-            self.probe_source.format_names(),
-            self.match_mode,
-            self.sort_order.direction
+            self.build.probe_source.format_names(),
+            self.build.match_mode,
+            self.build.sort_order.direction
         )
     }
 }
@@ -441,14 +447,14 @@ impl ExecutionPlan for ScandalSortedProbeExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![&self.key_input]
+        vec![&self.build.key_input]
     }
 
     fn apply_expressions(
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
     ) -> DFResult<TreeNodeRecursion> {
-        f(&self.key_expr)
+        f(&self.build.key_expr)
     }
 
     fn replace_children(
@@ -465,15 +471,15 @@ impl ExecutionPlan for ScandalSortedProbeExec {
         let next_key_input = children.remove(0);
         Ok(Arc::new(Self::try_new(
             next_key_input,
-            Arc::clone(&self.key_expr),
-            Arc::clone(&self.probe_source),
-            self.probe_key_col,
-            self.sort_order,
-            self.match_mode,
-            self.null_aware,
-            self.final_table_projection.clone(),
-            Arc::clone(&self.output_schema),
-            self.output_partitions,
+            Arc::clone(&self.build.key_expr),
+            Arc::clone(&self.build.probe_source),
+            self.build.probe_key_col,
+            self.build.sort_order,
+            self.build.match_mode,
+            self.build.null_aware,
+            self.build.final_table_projection.clone(),
+            Arc::clone(&self.build.output_schema),
+            self.build.output_partitions,
         )?))
     }
 
@@ -487,41 +493,25 @@ impl ExecutionPlan for ScandalSortedProbeExec {
         )
     }
 
-    fn reset_state(self: Arc<Self>) -> DFResult<Arc<dyn ExecutionPlan>> {
-        let reset_child = Arc::clone(&self.key_input).reset_state()?;
-        Ok(Arc::new(Self::try_new(
-            reset_child,
-            Arc::clone(&self.key_expr),
-            Arc::clone(&self.probe_source),
-            self.probe_key_col,
-            self.sort_order,
-            self.match_mode,
-            self.null_aware,
-            self.final_table_projection.clone(),
-            Arc::clone(&self.output_schema),
-            self.output_partitions,
-        )?))
-    }
-
     fn repartitioned(
         &self,
         target_partitions: usize,
         _config: &ConfigOptions,
     ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
         let next_p = target_partitions.max(1);
-        if next_p == self.output_partitions {
+        if next_p == self.build.output_partitions {
             return Ok(None);
         }
         Ok(Some(Arc::new(Self::try_new(
-            Arc::clone(&self.key_input),
-            Arc::clone(&self.key_expr),
-            Arc::clone(&self.probe_source),
-            self.probe_key_col,
-            self.sort_order,
-            self.match_mode,
-            self.null_aware,
-            self.final_table_projection.clone(),
-            Arc::clone(&self.output_schema),
+            Arc::clone(&self.build.key_input),
+            Arc::clone(&self.build.key_expr),
+            Arc::clone(&self.build.probe_source),
+            self.build.probe_key_col,
+            self.build.sort_order,
+            self.build.match_mode,
+            self.build.null_aware,
+            self.build.final_table_projection.clone(),
+            Arc::clone(&self.build.output_schema),
             next_p,
         )?)))
     }
@@ -531,7 +521,7 @@ impl ExecutionPlan for ScandalSortedProbeExec {
         _input_stats: &[Arc<Statistics>],
         _args: &StatisticsArgs,
     ) -> DFResult<Arc<Statistics>> {
-        Ok(Arc::new(Statistics::new_unknown(&self.output_schema)))
+        Ok(Arc::new(Statistics::new_unknown(&self.build.output_schema)))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -544,44 +534,26 @@ impl ExecutionPlan for ScandalSortedProbeExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        if partition >= self.output_partitions {
+        if partition >= self.build.output_partitions {
             return Err(DataFusionError::Internal(format!(
                 "Partition {partition} out of range for ScandalSortedProbeExec with {} partitions",
-                self.output_partitions
+                self.build.output_partitions
             )));
         }
-        let out_schema = Arc::clone(&self.output_schema);
-        let exec_clone = Self {
-            key_input: Arc::clone(&self.key_input),
-            key_expr: Arc::clone(&self.key_expr),
-            probe_source: Arc::clone(&self.probe_source),
-            probe_key_col: self.probe_key_col,
-            sort_order: self.sort_order,
-            match_mode: self.match_mode,
-            null_aware: self.null_aware,
-            final_table_projection: self.final_table_projection.clone(),
-            col_perm: Arc::clone(&self.col_perm),
-            is_identity_perm: self.is_identity_perm,
-            output_schema: Arc::clone(&self.output_schema),
-            output_partitions: self.output_partitions,
-            cache: Arc::clone(&self.cache),
-            metrics: self.metrics.clone(),
-            counters: Arc::clone(&self.counters),
-            shared_state: Arc::clone(&self.shared_state),
-        };
+        let out_schema = Arc::clone(&self.build.output_schema);
+        let spec = Arc::clone(&self.build);
+        let execution = Arc::clone(&self.execution);
+        let build = execution.claim(partition, &spec, &context)?;
         let baseline = BaselineMetrics::new(&self.metrics, partition);
         let stream_fut = async move {
-            let prepared = exec_clone
-                .shared_state
-                .get_or_try_init(|| exec_clone.init_shared_probe(Arc::clone(&context)))
-                .await?;
-            let session = exec_clone.probe_source.vortex_session().clone();
-            let out_schema_inner = Arc::clone(&exec_clone.output_schema);
-            let col_perm = Arc::clone(&exec_clone.col_perm);
-            let is_id = exec_clone.is_identity_perm;
-            let counters = Arc::clone(&exec_clone.counters);
+            let prepared = execution.start(build).await?;
+            let session = spec.probe_source.vortex_session().clone();
+            let out_schema_inner = Arc::clone(&spec.output_schema);
+            let col_perm = Arc::clone(&spec.col_perm);
+            let is_id = spec.is_identity_perm;
+            let counters = Arc::clone(&spec.counters);
 
-            let s: SendableRecordBatchStream = match prepared {
+            let s: SendableRecordBatchStream = match prepared.as_ref() {
                 PreparedProbe::Empty => {
                     baseline.done();
                     Box::pin(RecordBatchStreamAdapter::new(
@@ -589,8 +561,8 @@ impl ExecutionPlan for ScandalSortedProbeExec {
                         futures::stream::empty(),
                     ))
                 }
-                PreparedProbe::Native { join, .. } => {
-                    exec_clone.native_partition(join, partition, context, baseline)?
+                PreparedProbe::Native { join } => {
+                    spec.native_partition(join, partition, context, baseline)?
                 }
                 PreparedProbe::I64(tp) => build_partition_probe_stream(
                     tp,
@@ -655,7 +627,6 @@ impl ExecutionPlan for ScandalSortedProbeExec {
 struct PartitionStreamState<K: ProbeKey> {
     keys: Arc<[K]>,
     io: TableIo,
-    initial_gets: u64,
     queue: VecDeque<SortedProbe<K>>,
     active: Option<(SortedProbe<K>, bool)>,
     exec_ctx: vortex_array::ExecutionCtx,
@@ -666,6 +637,28 @@ struct PartitionStreamState<K: ProbeKey> {
     counters: Arc<SharedProbeCounters>,
     baseline: BaselineMetrics,
     agg_stats: SortedProbeStats,
+}
+
+impl<K: ProbeKey> PartitionStreamState<K> {
+    fn finish_probe(&mut self) {
+        if let Some((probe, _)) = self.active.take() {
+            let stats = probe.stats();
+            self.agg_stats.zones_skipped += stats.zones_skipped;
+            self.agg_stats.zones_probed += stats.zones_probed;
+            self.agg_stats.key_io_requests += stats.key_io_requests;
+            self.agg_stats.payload_io_requests += stats.payload_io_requests;
+            self.agg_stats.rows_matched += stats.rows_matched;
+        }
+    }
+}
+
+impl<K: ProbeKey> Drop for PartitionStreamState<K> {
+    fn drop(&mut self) {
+        self.finish_probe();
+        self.counters
+            .record_partition(self.agg_stats, self.io.metrics().physical_gets);
+        self.baseline.done();
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -693,7 +686,6 @@ fn build_partition_probe_stream<K: ProbeKey + Send + Sync + 'static>(
     let state = PartitionStreamState {
         keys: Arc::clone(&tp.keys),
         io: tp.io.clone(),
-        initial_gets: tp.initial_gets,
         queue,
         active: None,
         exec_ctx: session.create_execution_ctx(),
@@ -711,15 +703,6 @@ fn build_partition_probe_stream<K: ProbeKey + Send + Sync + 'static>(
                 if let Some(next_probe) = st.queue.pop_front() {
                     st.active = Some((next_probe, false));
                 } else {
-                    st.counters.record_partition(
-                        st.agg_stats,
-                        st.io
-                            .pump
-                            .metrics()
-                            .physical_gets
-                            .saturating_sub(st.initial_gets),
-                    );
-                    st.baseline.done();
                     return Ok(None);
                 }
             }
@@ -727,49 +710,21 @@ fn build_partition_probe_stream<K: ProbeKey + Send + Sync + 'static>(
             let Some((ref mut probe, ref mut pushed)) = st.active else {
                 continue;
             };
-            let pmp = &st.io.pump;
-            let step = poll_fn(|cx| match probe.step() {
-                Ok(SortedProbeProgress::Blocked(waiter)) => {
-                    pmp.kick();
-                    if waiter.register(cx.waker().clone()) {
-                        cx.waker().wake_by_ref();
-                    }
-                    Poll::Pending
+            match probe.step().map_err(vortex_to_df_err)? {
+                SortedProbeProgress::Blocked(waiter) => {
+                    st.io.pump.kick();
+                    waiter.wait().await;
                 }
-                other => Poll::Ready(other),
-            })
-            .await
-            .map_err(vortex_to_df_err)?;
-
-            match step {
-                SortedProbeProgress::NeedKeys { .. } => {
-                    if !*pushed {
-                        if !st.keys.is_empty() {
-                            probe.push_keys(&st.keys).map_err(vortex_to_df_err)?;
-                        }
-                        probe.finish_keys();
-                        *pushed = true;
-                    } else {
-                        if let Some((done_p, _)) = st.active.take() {
-                            let s = done_p.stats();
-                            st.agg_stats.zones_skipped += s.zones_skipped;
-                            st.agg_stats.zones_probed += s.zones_probed;
-                            st.agg_stats.key_io_requests += s.key_io_requests;
-                            st.agg_stats.payload_io_requests += s.payload_io_requests;
-                            st.agg_stats.rows_matched += s.rows_matched;
-                        }
+                SortedProbeProgress::NeedKeys { .. } if !*pushed => {
+                    if !st.keys.is_empty() {
+                        probe.push_keys(&st.keys).map_err(vortex_to_df_err)?;
                     }
+                    probe.finish_keys();
+                    *pushed = true;
                 }
-                SortedProbeProgress::Yield | SortedProbeProgress::Blocked(_) => {}
-                SortedProbeProgress::Done => {
-                    if let Some((done_p, _)) = st.active.take() {
-                        let s = done_p.stats();
-                        st.agg_stats.zones_skipped += s.zones_skipped;
-                        st.agg_stats.zones_probed += s.zones_probed;
-                        st.agg_stats.key_io_requests += s.key_io_requests;
-                        st.agg_stats.payload_io_requests += s.payload_io_requests;
-                        st.agg_stats.rows_matched += s.rows_matched;
-                    }
+                SortedProbeProgress::Yield => {}
+                SortedProbeProgress::NeedKeys { .. } | SortedProbeProgress::Done => {
+                    st.finish_probe()
                 }
                 SortedProbeProgress::Batch(arr) => {
                     if arr.is_empty() {

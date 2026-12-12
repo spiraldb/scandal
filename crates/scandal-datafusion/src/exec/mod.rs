@@ -18,12 +18,9 @@ use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
     PushedDown,
 };
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::statistics::StatisticsArgs;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
-use futures::TryStreamExt;
-use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use scandal::ScanKvCache;
 use scandal::compile::Blueprint;
@@ -33,7 +30,6 @@ use scandal::format::{
 use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan};
 use scandal::scan::{OrderMode, ScanAdmission};
 
-use tokio::sync::OnceCell;
 use vortex_array::dtype::DType;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
@@ -51,6 +47,7 @@ use crate::provider::{
 
 mod announce;
 pub mod arrow_stream;
+pub(crate) mod execution;
 mod open_file;
 mod opened_plan;
 mod shared;
@@ -62,7 +59,7 @@ use announce::*;
 use open_file::FilePlanner;
 use opened_plan::{OpenedPlan, ScanInput};
 pub use shared::ScandalExecTelemetry;
-pub(crate) use shared::{ExecStreamTicket, GlobalScanCounters, SharedScanState, StreamSlotTracker};
+pub(crate) use shared::{ScanStreams, SharedScanState};
 pub(crate) use stream::reconcile_batch;
 use stream::*;
 pub(crate) use stream::{
@@ -94,7 +91,6 @@ pub struct ScandalExec {
     storage: ScandalStorage,
     table_schema: SchemaRef,
     projected_schema: SchemaRef,
-    sorted_projected_schema: SchemaRef,
     projection: Vec<usize>,
     col_perm: Arc<[usize]>,
     is_identity_perm: bool,
@@ -118,13 +114,10 @@ pub struct ScandalExec {
     config: ScandalTableConfig,
     vortex_session: VortexSession,
     cache: Arc<PlanProperties>,
-    shared_state: Arc<Mutex<Arc<OnceCell<SharedScanState>>>>,
+    streams: ScanStreams,
     init_exec: Arc<std::sync::OnceLock<Arc<Self>>>,
     cached_static_blueprint: Arc<std::sync::OnceLock<Arc<Blueprint>>>,
-    last_telemetry: Arc<Mutex<Option<ScandalExecTelemetry>>>,
-    stream_slots: Arc<StreamSlotTracker>,
     metrics: ExecutionPlanMetricsSet,
-    global_counters: Arc<GlobalScanCounters>,
 }
 
 impl ScandalExec {
@@ -170,24 +163,10 @@ impl ScandalExec {
             proj_fields,
             table_schema.metadata().clone(),
         ));
-        let sorted_projected_schema = if is_identity_perm {
-            Arc::clone(&projected_schema)
-        } else {
-            let mut sorted_fields = Vec::with_capacity(sorted_unique.len());
-            for &idx in &sorted_unique {
-                if let Some(field) = table_schema.fields().get(idx) {
-                    sorted_fields.push(Arc::clone(field));
-                }
-            }
-            Arc::new(Schema::new_with_metadata(
-                sorted_fields,
-                table_schema.metadata().clone(),
-            ))
-        };
         let partitions = output_partitions.max(1);
         let cache = Arc::new(build_plan_properties(&projected_schema, partitions));
         let metrics = ExecutionPlanMetricsSet::new();
-        let global_counters = Arc::new(GlobalScanCounters::new(&metrics));
+        let streams = ScanStreams::new(&metrics);
 
         let kv_cache = config
             .kv_cache
@@ -200,7 +179,6 @@ impl ScandalExec {
             storage: storage.bind(config.runtime.as_ref()),
             table_schema,
             projected_schema,
-            sorted_projected_schema,
             projection,
             col_perm,
             is_identity_perm,
@@ -224,13 +202,10 @@ impl ScandalExec {
             config,
             vortex_session,
             cache,
-            shared_state: Arc::new(Mutex::new(Arc::new(OnceCell::new()))),
+            streams,
             init_exec: Arc::new(std::sync::OnceLock::new()),
             cached_static_blueprint: Arc::new(std::sync::OnceLock::new()),
-            last_telemetry: Arc::new(Mutex::new(None)),
-            stream_slots: Arc::new(StreamSlotTracker::default()),
             metrics,
-            global_counters,
         })
     }
 
@@ -344,27 +319,14 @@ impl ScandalExec {
     /// Samples active work and shared scheduler demand while this execution is live.
     #[must_use]
     pub fn admission(&self) -> Option<ScanAdmission> {
-        let shared = Arc::clone(&self.shared_state.lock());
-        let scan = shared.get()?.scan.lock().clone()?;
-        Some(scan.admission())
+        self.streams.admission()
     }
 
     /// Returns a live [`ScandalExecTelemetry`] snapshot (`HostScanTelemetry` + `IoPumpMetrics`),
     /// or `Default` if execution has not yet started.
     #[must_use]
     pub fn telemetry(&self) -> ScandalExecTelemetry {
-        let shared_state = Arc::clone(&self.shared_state.lock());
-        let Some(state) = shared_state.get() else {
-            if let Some(last) = self.last_telemetry.lock().clone() {
-                self.global_counters.sync_from(&last.scan, &last.pump);
-                return last;
-            }
-            return ScandalExecTelemetry::default();
-        };
-        let scan = state.telemetry();
-        let pump = state.io.pump.metrics();
-        self.global_counters.sync_from(&scan, &pump);
-        ScandalExecTelemetry { scan, pump }
+        self.streams.telemetry()
     }
 
     /// The scanned table, whose files are the objects of [`Self::storage`] in order.
@@ -530,32 +492,10 @@ impl ScandalExec {
             proj_fields,
             self.table_schema.metadata().clone(),
         ));
-        let sorted_projected_schema = if is_identity_perm {
-            Arc::clone(&projected_schema)
-        } else {
-            let mut sorted_fields = Vec::with_capacity(sorted_unique.len() + extra);
-            for &idx in &sorted_unique {
-                if let Some(field) = self.table_schema.fields().get(idx) {
-                    sorted_fields.push(Arc::clone(field));
-                }
-            }
-            if with_row_address {
-                sorted_fields.push(Arc::new(ArrowField::new(
-                    crate::rules::topk_probe::ROW_ADDR_ROW_IDX_COL,
-                    DataType::UInt64,
-                    false,
-                )));
-            }
-            Arc::new(Schema::new_with_metadata(
-                sorted_fields,
-                self.table_schema.metadata().clone(),
-            ))
-        };
 
         let mut next = self.fresh_clone();
         next.projection = projection;
         next.projected_schema = projected_schema;
-        next.sorted_projected_schema = sorted_projected_schema;
         next.col_perm = Arc::from(perm_vec);
         next.is_identity_perm = is_identity_perm;
         next.with_row_address = with_row_address;
@@ -644,7 +584,6 @@ impl ScandalExec {
         let col_perm: Arc<[usize]> = Arc::from(identity.as_slice());
         let mut next = self.fresh_clone();
         next.projected_schema = Arc::clone(&self.table_schema);
-        next.sorted_projected_schema = Arc::clone(&self.table_schema);
         next.projection = identity;
         next.col_perm = col_perm;
         next.is_identity_perm = true;
@@ -658,13 +597,12 @@ impl ScandalExec {
 
     fn fresh_clone(&self) -> Self {
         let metrics = ExecutionPlanMetricsSet::new();
-        let global_counters = Arc::new(GlobalScanCounters::new(&metrics));
+        let streams = ScanStreams::new(&metrics);
         Self {
             table: self.table.clone(),
             storage: self.storage.clone(),
             table_schema: Arc::clone(&self.table_schema),
             projected_schema: Arc::clone(&self.projected_schema),
-            sorted_projected_schema: Arc::clone(&self.sorted_projected_schema),
             projection: self.projection.clone(),
             col_perm: Arc::clone(&self.col_perm),
             is_identity_perm: self.is_identity_perm,
@@ -688,13 +626,10 @@ impl ScandalExec {
             config: self.config.clone(),
             vortex_session: self.vortex_session.clone(),
             cache: Arc::clone(&self.cache),
-            shared_state: Arc::new(Mutex::new(Arc::new(OnceCell::new()))),
+            streams,
             init_exec: Arc::new(std::sync::OnceLock::new()),
             cached_static_blueprint: Arc::new(std::sync::OnceLock::new()),
-            last_telemetry: Arc::new(Mutex::new(None)),
-            stream_slots: Arc::new(StreamSlotTracker::default()),
             metrics,
-            global_counters,
         }
     }
 
@@ -1100,12 +1035,7 @@ impl ScandalExec {
         }
         let scan = Arc::new(builder.start());
 
-        Ok(SharedScanState {
-            scan: Mutex::new(Some(scan)),
-            final_telemetry: Mutex::new(None),
-            io: opened.io,
-            announce_scope: Mutex::new(announce_scope),
-        })
+        Ok(SharedScanState::new(scan, opened.io, announce_scope))
     }
 }
 
@@ -1387,11 +1317,7 @@ impl ExecutionPlan for ScandalExec {
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
-        let shared_state = Arc::clone(&self.shared_state.lock());
-        if let Some(state) = shared_state.get() {
-            self.global_counters
-                .sync_from(&state.telemetry(), &state.io.pump.metrics());
-        }
+        let _ = self.telemetry();
         Some(self.metrics.clone_inner())
     }
 
@@ -1400,35 +1326,7 @@ impl ExecutionPlan for ScandalExec {
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        if partition >= self.output_partitions {
-            return Err(DataFusionError::Internal(format!(
-                "Partition {partition} out of range for ScandalExec with {} partitions",
-                self.output_partitions
-            )));
-        }
-
-        let expected_streams = self.output_partitions.max(1);
-        let shared_state = Arc::clone(&self.shared_state.lock());
-        let ticket = ExecStreamTicket::acquire(
-            Arc::clone(&self.stream_slots),
-            Arc::clone(&self.shared_state),
-            Arc::clone(&shared_state),
-            Arc::clone(&self.last_telemetry),
-            expected_streams,
-        );
-
-        let exec_for_init = if shared_state.get().is_some() {
-            None
-        } else {
-            Some(Arc::clone(
-                self.init_exec.get_or_init(|| Arc::new(self.fresh_clone())),
-            ))
-        };
-
-        let out_schema = Arc::clone(&self.projected_schema);
         let projected_schema = Arc::clone(&self.projected_schema);
-        let sorted_projected_schema = Arc::clone(&self.sorted_projected_schema);
-        let _has_nested_field_masks = self.nested_field_masks.is_some();
         let col_perm = Arc::clone(&self.col_perm);
         let is_identity_perm = self.is_identity_perm;
         let intra_zone_sort = self
@@ -1436,49 +1334,23 @@ impl ExecutionPlan for ScandalExec {
             .as_ref()
             .filter(|s| s.verify_intra_zone)
             .map(|s| s.output_ordering.clone());
-        let baseline = BaselineMetrics::new(&self.metrics, partition);
-        let counters = Arc::clone(&self.global_counters);
-
-        let stream_fut = async move {
-            let state = shared_state
-                .get_or_try_init(|| async move {
-                    match exec_for_init {
-                        Some(exec) => exec.init_shared_state().await,
-                        None => Err(DataFusionError::Internal(
-                            "ScandalExec shared_state uninitialized without exec_for_init".into(),
-                        )),
-                    }
-                })
-                .await?;
-            let maybe_scan = state.scan.lock().clone();
-            let inner = maybe_scan.map(|scan| {
-                let dtype = vortex_array::dtype::DType::Null; // sorted_projected_schema.as_ref());
-                let exec_ctx = vortex_array::ExecutionCtx::new(scan.session().clone());
-                let ps =
-                    scandal_tokio::ScanArrayStream::new(scan, Arc::clone(&state.io.pump), dtype);
-                crate::exec::arrow_stream::ScandalArrowStream::new(
-                    ps,
-                    Arc::clone(&sorted_projected_schema),
-                    exec_ctx,
-                )
-            });
-            let done = inner.is_none();
-            Ok::<ScandalDfPartitionStream, DataFusionError>(ScandalDfPartitionStream {
-                inner,
-                ticket,
-                projected_schema,
-                col_perm,
-                is_identity_perm,
-                intra_zone_sort,
-                baseline,
-                counters,
-                done,
-            })
-        };
-
-        let flattened = futures::stream::once(stream_fut).try_flatten();
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            out_schema, flattened,
-        )))
+        self.streams.execute(
+            partition,
+            self.output_partitions,
+            &self.metrics,
+            Arc::clone(&projected_schema),
+            || {
+                let exec = Arc::clone(self.init_exec.get_or_init(|| Arc::new(self.fresh_clone())));
+                async move { exec.init_shared_state().await }
+            },
+            move |batch| {
+                let batch = reconcile_batch(batch, &projected_schema, &col_perm, is_identity_perm)?;
+                if let Some(ordering) = &intra_zone_sort {
+                    crate::rules::sort_elim::ensure_batch_sorted(batch, ordering)
+                } else {
+                    Ok(batch)
+                }
+            },
+        )
     }
 }

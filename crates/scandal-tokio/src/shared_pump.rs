@@ -4,11 +4,9 @@
 
 use std::collections::hash_map::Entry;
 use std::fmt;
-use std::future::poll_fn;
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use std::task::Poll;
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
@@ -19,10 +17,12 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::AbortHandle;
 use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 
+use crate::stream::PumpExecutor;
 use scandal::budget::SegmentBudget;
 use scandal::io::{IoScheduler, PhysicalRead, PhysicalReadId, ReadResult};
-use scandal::scan::{Progress, Scan, ScanAggState};
+use scandal::scan::{DriveStep, Scan, ScanAggState};
 use scandal::sync::Waiter;
+use vortex_array::ExecutionCtx;
 
 use scandal::host::HostIoDriver;
 
@@ -145,8 +145,7 @@ impl SharedPumpTelemetry {
     }
 
     #[inline]
-    fn on_complete_one(&self, nbytes: usize) {
-        self.cur_in_flight.fetch_sub(1, Ordering::AcqRel);
+    fn record_bytes(&self, nbytes: usize) {
         if nbytes > 0 {
             self.bytes_read
                 .fetch_add(u64::try_from(nbytes).unwrap_or(0), Ordering::Relaxed);
@@ -315,38 +314,36 @@ impl SharedIoPump {
     /// returning its accumulated [`ScanAggState`] with zero Arrow `RecordBatch` materialization.
     pub async fn drive_aggregate(self: &Arc<Self>, scan: Arc<Scan>) -> VortexResult<ScanAggState> {
         let mut lease = self.acquire_lease(Arc::clone(&scan));
-        let mut worker = Some(scan.worker());
-        poll_fn(|cx| {
-            loop {
-                let Some(ref mut w) = worker else {
-                    return Poll::Ready(Ok(ScanAggState::default()));
-                };
-                match w.step() {
-                    Ok(Progress::Batch(_) | Progress::Yield) => continue,
-                    Ok(Progress::Blocked(waiter)) => {
-                        self.kick();
-                        if waiter.register(cx.waker().clone()) {
-                            continue;
-                        }
-                        return Poll::Pending;
-                    }
-                    Ok(Progress::Done) => {
-                        let out = w.take_agg_state();
-                        worker = None;
-                        lease.mark_completed_cleanly();
-                        lease.release();
-                        return Poll::Ready(Ok(out));
-                    }
-                    Err(e) => {
-                        worker = None;
-                        scan.cancel();
-                        lease.release();
-                        return Poll::Ready(Err(e));
-                    }
+        let result = self.drive_partial(&scan).await;
+        if result.is_ok() {
+            lease.mark_completed_cleanly();
+        } else {
+            scan.cancel();
+        }
+        result
+    }
+
+    /// The caller holds the pump lease and owns failure propagation. Publish
+    /// the original error before cancelling siblings waiting on this scan.
+    pub(crate) async fn drive_partial(self: &Arc<Self>, scan: &Scan) -> VortexResult<ScanAggState> {
+        let mut worker = scan.worker();
+        let mut ctx = ExecutionCtx::new(scan.session().clone());
+        let mut executor = PumpExecutor(self);
+        loop {
+            match worker.drive(&mut ctx, &mut executor)? {
+                DriveStep::Batch(_) => {
+                    return Err(vortex_err!("Expected an aggregate scan, got a row batch"));
                 }
+                DriveStep::Blocked(waiter) => {
+                    self.kick();
+                    waiter.wait().await;
+                }
+                DriveStep::Done if scan.is_cancelled() => {
+                    return Err(vortex_err!("Aggregate scan cancelled before completion"));
+                }
+                DriveStep::Done => return Ok(worker.take_agg_state()),
             }
-        })
-        .await
+        }
     }
 
     /// Notifies the pump that new formable demand is queued in `IoScheduler`. With a synchronous
@@ -658,12 +655,14 @@ impl InFlightReadGuard {
     fn complete(mut self, res: SharedVortexResult<ReadResult>) {
         self.completed = true;
         let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
+        // A woken consumer may immediately publish its final snapshot.
+        self.telem.record_bytes(nbytes);
         self.sched.complete(self.id, res);
-        self.finish(nbytes);
+        self.finish();
     }
 
-    fn finish(&self, nbytes: usize) {
-        self.telem.on_complete_one(nbytes);
+    fn finish(&self) {
+        self.telem.cur_in_flight.fetch_sub(1, Ordering::AcqRel);
         if self.telem.cur_in_flight.load(Ordering::Acquire) == 0 {
             self.sched.notify_driver();
         }
@@ -679,7 +678,7 @@ impl Drop for InFlightReadGuard {
                     "I/O pump stopped while read was in flight"
                 ))),
             );
-            self.finish(0);
+            self.finish();
         }
     }
 }
@@ -767,7 +766,8 @@ async fn run_pump_loop(
                 let id = pr.id;
                 if sync_driver && let Some(res) = driver.execute_read_sync(pr.clone()) {
                     let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
-                    telem.on_complete_one(nbytes);
+                    telem.record_bytes(nbytes);
+                    telem.cur_in_flight.fetch_sub(1, Ordering::AcqRel);
                     sched.complete(id, res);
                 } else {
                     let guard = InFlightReadGuard::new(&sched, &telem, id);
