@@ -19,6 +19,7 @@ use scandal::scan::{OrderMode, Scan};
 
 use super::router::RuntimeIoRouter;
 use super::{DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES, DEFAULT_RUNTIME_BUDGET_BYTES, ScanRuntime};
+use scandal::format::ScanRequest;
 
 #[derive(Clone, Debug)]
 struct BlockCacheConfig {
@@ -268,7 +269,7 @@ impl ScanRuntimeBuilder {
         let empty_bp = Arc::new(Blueprint::project_all(&DType::Null, None));
         let sentinel_scan = Arc::new(Scan::open_with_scheduler(
             empty_plan,
-            empty_bp,
+            ScanRequest::new(empty_bp),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));

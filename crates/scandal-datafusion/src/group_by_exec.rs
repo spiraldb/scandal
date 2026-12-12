@@ -33,8 +33,8 @@ use vortex_expr::Expression;
 
 use crate::agg_exec::ScandalAggExpr;
 use crate::exec::{
-    ExecStreamTicket, GlobalScanCounters, ScandalExec, ScandalExecTelemetry, SharedScanState,
-    StreamSlotTracker, build_plan_properties, reconcile_column_array,
+    ExecStreamTicket, GlobalScanCounters, OpenedPlan, ScandalExec, ScandalExecTelemetry,
+    SharedScanState, StreamSlotTracker, build_plan_properties, reconcile_column_array,
 };
 use crate::expr::{OpenTimeDynamicPruning, PushedPredicate};
 use crate::provider::vortex_to_df_err;
@@ -210,7 +210,13 @@ impl ScandalGroupByExec {
 
         let extra_dict_cols: Vec<FieldId> = self.key_col.into_iter().collect();
 
-        let (root_plan, blueprint, _open_cols, scheduler, pump, _cloud, _) = self
+        let OpenedPlan {
+            root,
+            request,
+            scheduler,
+            pump,
+            ..
+        } = self
             .source
             .open_plan_for_custom_blueprint(
                 &zone_cols,
@@ -226,7 +232,7 @@ impl ScandalGroupByExec {
             scan_options = scan_options.with_kv_cache(Arc::clone(kv));
         }
         let scan = Arc::new(
-            Scan::open_with_scheduler(root_plan, blueprint, scheduler, OrderMode::Unordered)
+            Scan::open_with_scheduler(root, request, scheduler, OrderMode::Unordered)
                 .with_options(scan_options)
                 .with_session(self.source.vortex_session().clone()),
         );

@@ -17,6 +17,7 @@ use vortex_session::VortexSession;
 
 use crate::cache::ScanKvCache;
 use crate::compile::Blueprint;
+use crate::format::{PrunedZones, ScanRequest};
 use crate::host::HostScanTelemetry;
 use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{IoIntent, IoLimits, IoRequest, IoScheduler, IoScope};
@@ -468,6 +469,7 @@ pub struct Scan {
     late_mat_gate: LateMatCostGate,
     kv_cache: Option<Arc<ScanKvCache>>,
     max_concurrent_lazy_scouts: usize,
+    request: Arc<ScanRequest>,
 }
 
 impl fmt::Debug for Scan {
@@ -485,25 +487,42 @@ impl fmt::Debug for Scan {
 impl Scan {
     /// Default emitted batch chunking (`Aligned { max_rows: 65_536 }`).
     pub const DEFAULT_CHUNKING: Chunking = Chunking::Aligned { max_rows: 65_536 };
-    /// Opens a `Scan` over `plan` and `blueprint` with a default `IoScheduler`.
+    /// Opens a `Scan` of `plan` for `request` with a default `IoScheduler`.
     #[must_use]
-    pub fn open(plan: Arc<Plan>, blueprint: Arc<Blueprint>, order_mode: OrderMode) -> Self {
+    pub fn open(
+        plan: Arc<Plan>,
+        request: impl Into<Arc<ScanRequest>>,
+        order_mode: OrderMode,
+    ) -> Self {
         Self::open_with_scheduler(
             plan,
-            blueprint,
+            request,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
             order_mode,
         )
     }
 
-    /// Opens a `Scan` over `plan` and `blueprint` using an existing `IoScheduler`.
+    /// Opens a `Scan` of `plan` for `request` using an existing `IoScheduler`.
+    ///
+    /// The scan runs `request`'s blueprint, and every lazy node it expands, however late, is
+    /// expanded for `request`: the plan's root node gets it whole, every node below it without
+    /// its deletes, each with the query narrowed to the node. The zones the request's nodes
+    /// prune, while the host planned them or while the scan expands them, count in
+    /// [`Self::telemetry`].
     #[must_use]
     pub fn open_with_scheduler(
         plan: Arc<Plan>,
-        blueprint: Arc<Blueprint>,
+        request: impl Into<Arc<ScanRequest>>,
         scheduler: Arc<IoScheduler>,
         order_mode: OrderMode,
     ) -> Self {
+        let mut request: Arc<ScanRequest> = request.into();
+        if request.pruned.is_none() {
+            let mut counted = (*request).clone();
+            counted.pruned = Some(Arc::new(PrunedZones::default()));
+            request = Arc::new(counted);
+        }
+        let blueprint = Arc::clone(&request.blueprint);
         let reverse_rows = order_mode == OrderMode::Reverse && !blueprint.is_reduction();
         let frontier = Arc::new(Frontier::new());
         let rows = plan.row_count();
@@ -580,6 +599,7 @@ impl Scan {
             late_mat_gate: LateMatCostGate::new(),
             kv_cache: None,
             max_concurrent_lazy_scouts: 1,
+            request,
         }
     }
 
@@ -876,6 +896,13 @@ impl Scan {
             self.kv_cache.clone(),
             self.max_concurrent_lazy_scouts,
         )
+        .expanding(
+            Arc::clone(&self.request),
+            match self.plan.as_ref() {
+                Plan::Lazy(root) => Some(Arc::clone(root)),
+                _ => None,
+            },
+        )
     }
 
     /// Announces prospective [`IoRequest`] targets on this scan's shared [`IoScope`] via
@@ -952,18 +979,12 @@ impl Scan {
     /// Returns a live [`HostScanTelemetry`] snapshot aggregated across all workers.
     #[must_use]
     pub fn telemetry(&self) -> HostScanTelemetry {
-        self.telemetry.snapshot()
-    }
-
-    /// Credits `count` zones that static conjuncts pruned while the files were planned, before
-    /// the scan saw them.
-    pub fn record_static_zones_pruned(&self, count: u64) {
-        self.telemetry.add_zones_pruned_static(count);
-    }
-
-    /// Credits `count` runtime-dynamic-filter pruned zones discovered during lazy plan initialization.
-    pub fn record_dynamic_zones_pruned(&self, count: u64) {
-        self.telemetry.add_zones_pruned_dynamic(count);
+        let mut telemetry = self.telemetry.snapshot();
+        if let Some(pruned) = &self.request.pruned {
+            telemetry.zones_pruned_static += pruned.static_zones();
+            telemetry.zones_pruned_dynamic += pruned.dynamic_zones();
+        }
+        telemetry
     }
 
     /// Returns the shared `IoScheduler`.

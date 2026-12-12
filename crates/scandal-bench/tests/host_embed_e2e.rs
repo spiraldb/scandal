@@ -53,6 +53,7 @@ use vortex_session::VortexSession;
 
 use scandal::budget::SegmentBudget;
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
@@ -365,7 +366,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             let open_gets = drv.object_gets(obj);
             let scan = Arc::new(Scan::open_with_scheduler(
                 plan,
-                Arc::clone(&bp),
+                ScanRequest::new(Arc::clone(&bp)),
                 sched,
                 OrderMode::RowOrdered,
             ));
@@ -387,7 +388,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             let open_gets = drv.object_gets(obj);
             let scan = Arc::new(Scan::open_with_scheduler(
                 plan,
-                Arc::clone(&bp),
+                ScanRequest::new(Arc::clone(&bp)),
                 sched,
                 OrderMode::RowOrdered,
             ));
@@ -420,7 +421,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         );
         let vx_scan = Arc::new(Scan::open_with_scheduler(
             vx_plan,
-            vx_bp,
+            ScanRequest::new(vx_bp),
             vx_sched,
             OrderMode::RowOrdered,
         ));
@@ -497,7 +498,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         );
         let pq_scan = Arc::new(Scan::open_with_scheduler(
             pq_plan,
-            pq_bp,
+            ScanRequest::new(pq_bp),
             pq_sched,
             OrderMode::RowOrdered,
         ));
@@ -606,7 +607,7 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
         let scan_lim = Arc::new(
             Scan::open_with_scheduler(
                 Arc::clone(&plan),
-                Arc::clone(&bp),
+                ScanRequest::new(Arc::clone(&bp)),
                 Arc::clone(&sched),
                 OrderMode::RowOrdered,
             )
@@ -670,7 +671,7 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
         )?;
         let drop_scan = Arc::new(Scan::open_with_scheduler(
             drop_plan,
-            bp,
+            ScanRequest::new(bp),
             drop_sched,
             OrderMode::RowOrdered,
         ));
@@ -806,7 +807,7 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
         });
         let async_scan = Arc::new(Scan::open_with_scheduler(
             async_concat,
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             async_sched,
             OrderMode::RowOrdered,
         ));
@@ -859,7 +860,7 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
         });
         let sync_scan = Arc::new(Scan::open_with_scheduler(
             sync_concat,
-            bp,
+            ScanRequest::new(bp),
             sync_sched,
             OrderMode::RowOrdered,
         ));
@@ -963,7 +964,7 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
 
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            bp,
+            ScanRequest::new(bp),
             sched,
             OrderMode::RowOrdered,
         ));
@@ -1019,7 +1020,11 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
         )
         .with_skip_unselective_dynamic(false),
     );
-    let leaf_scan = Arc::new(Scan::open(leaf_plan, leaf_bp, OrderMode::RowOrdered));
+    let leaf_scan = Arc::new(Scan::open(
+        leaf_plan,
+        ScanRequest::new(leaf_bp),
+        OrderMode::RowOrdered,
+    ));
     let mut leaf_scanner = SyncPullScanner::new(leaf_scan, 1, Arc::new(MemoryObjectDriver::new()));
     let rb = leaf_scanner
         .next_batch()?
@@ -1099,7 +1104,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         );
         let scan = Arc::new(Scan::open_with_scheduler(
             zoned_vx,
-            bp,
+            ScanRequest::new(bp),
             Arc::clone(&sched),
             OrderMode::Unordered,
         ));
@@ -1193,7 +1198,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         )?);
         let scan = Arc::new(Scan::open_with_scheduler(
             pq_plan,
-            bp,
+            ScanRequest::new(bp),
             Arc::clone(&sched),
             OrderMode::Unordered,
         ));
@@ -1255,7 +1260,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
 
         let scan0 = Arc::new(Scan::open_with_scheduler(
             vx_plan1,
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             Arc::clone(&sched),
             OrderMode::RowOrdered,
         ));
@@ -1271,7 +1276,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         // Now create & drain `p1` AFTER `p0` finished and dropped (`active_partitions` was 0!):
         let scan1 = Arc::new(Scan::open_with_scheduler(
             vx_plan2,
-            bp,
+            ScanRequest::new(bp),
             Arc::clone(&sched),
             OrderMode::RowOrdered,
         ));

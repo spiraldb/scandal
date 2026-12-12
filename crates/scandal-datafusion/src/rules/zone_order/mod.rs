@@ -7,11 +7,11 @@ mod bounds;
 mod tests;
 
 use std::cmp::Ordering;
-use std::sync::Arc;
 
 use arrow_schema::SortOptions;
 use scandal::compile::EvidenceEvaluator;
-use scandal::format::{FileMetadata, ZoneAnswers, ZoneGrain};
+use scandal::format::{ZoneAnswers, ZoneGrain};
+use scandal::plan::Plan;
 use scandal::plan::{AggRequest, FieldId, IsSortedDescending};
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -76,26 +76,25 @@ struct FileZones {
 }
 
 impl TableZones {
-    /// Every cached file's zones of column `col` at `grain`. `None` unless every zone of every
-    /// file is fully described: a proven null count (or a non-nullable column), a proven-zero
-    /// `NaN` count for floats, and exact comparable bounds wherever it holds a value.
+    /// The table plan `table`'s zones of column `col` at `grain`, as its nodes answer them in
+    /// row order. `None` unless every zone is fully described: a proven null count (or a
+    /// non-nullable column), a proven-zero `NaN` count for floats, and exact comparable bounds
+    /// wherever it holds a value.
     pub(crate) fn read(
-        cached_files: &[Arc<dyn FileMetadata>],
+        table: &Plan,
         col: FieldId,
         grain: ZoneGrain,
         is_nullable: bool,
         is_float: bool,
     ) -> Option<Self> {
         let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
-        let mut files = Vec::with_capacity(cached_files.len());
-        let mut fine = true;
-        for file in cached_files {
-            let requests = ZoneQuestions::requests(file.dtype(), col)?;
-            let answers = file.zone_aggregates(&requests, grain)?;
-            fine &= answers.fine;
-            files.push(FileZones::read(&answers, is_nullable, is_float, &mut ctx).ok()??);
-        }
-        Some(Self { files, fine })
+        let requests = ZoneQuestions::requests(table.dtype(), col)?;
+        let answers = table.zone_aggregates(&requests, grain)?;
+        let zones = FileZones::read(&answers, is_nullable, is_float, &mut ctx).ok()??;
+        Some(Self {
+            files: vec![zones],
+            fine: answers.fine,
+        })
     }
 
     /// Every file's zones are finer than its format's default scan unit.

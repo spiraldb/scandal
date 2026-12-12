@@ -26,10 +26,10 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersi
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
 use vortex_array::{ExecutionCtx, VortexSessionExecute};
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::format::{FileFormat, FileOpenOptions, FileScanRequest, OrderedScanHint, ScanHints};
+use scandal::format::{FileFormat, OrderedScanHint, ScanHints, ScanRequest};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{NullsOrder, SortDirection, SortOrder, ZoneKeySpan};
 use scandal::plan::{ColMask, FieldId, IoCx};
@@ -141,23 +141,23 @@ fn measure_full_parquet_scan_io(
     let scope = scheduler.scope();
     let mut open_sess = scheduler.session(&scope);
     let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&scope));
+    let spec = scheduler
+        .object_spec(obj_id)
+        .ok_or_else(|| vortex_err!("the object is not registered"))?;
     let (file, mut total_io) =
-        drive_sans_io(&scheduler, file_bytes, format.open(obj_id, &mut io_cx))?;
+        drive_sans_io(&scheduler, file_bytes, format.open(&spec, &mut io_cx))?;
     let bp = Arc::new(Blueprint::compile(file.dtype(), None, proj)?);
-    let request = FileScanRequest::new(Arc::clone(&bp)).with_hints(ScanHints {
+    let request = ScanRequest::new(Arc::clone(&bp)).with_hints(ScanHints {
         target_morsel_rows: Some(PAGE_ROWS as u64),
         ..ScanHints::default()
     });
-    let (planned, plan_io) = drive_sans_io(
-        &scheduler,
-        file_bytes,
-        file.plan(obj_id, &request, &mut io_cx),
-    )?;
+    let (planned, plan_io) =
+        drive_sans_io(&scheduler, file_bytes, file.expand(&request, &mut io_cx))?;
     total_io.add(plan_io.gets, plan_io.bytes);
 
     let scan = Scan::open_with_scheduler(
-        planned.plan,
-        bp,
+        planned,
+        ScanRequest::new(bp),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     );
@@ -178,9 +178,9 @@ fn measure_full_parquet_scan_io(
     Ok((rows, total_io))
 }
 
-/// Opens `file_bytes` through [`ParquetFormat`] with the key's page indexes, plans it as an
-/// ordered scan over the key's pages carrying the key and `proj_cols`, and probes it with the
-/// key spans the file's zone answers give, as a host's sorted probe does.
+/// Opens `file_bytes` through [`ParquetFormat`], plans it as an ordered scan over the key's pages
+/// carrying the key and `proj_cols`, asking for the key's finest zones, and probes it with the
+/// key spans the plan's zone answers give, as a host's sorted probe does.
 fn open_parquet_semi_join_uncoalesced<K: ProbeKey>(
     file_bytes: &Bytes,
     key_col: FieldId,
@@ -194,38 +194,37 @@ fn open_parquet_semi_join_uncoalesced<K: ProbeKey>(
     let scope = scheduler.scope();
     let mut open_sess = scheduler.session(&scope);
     let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&scope));
-    let options = FileOpenOptions {
-        finest_zones: vec![key_col],
-        ..FileOpenOptions::default()
-    };
-    let (file, open_io) = drive_sans_io(
-        &scheduler,
-        file_bytes,
-        format.open_with(obj_id, options, &mut io_cx),
-    )?;
+    let spec = scheduler
+        .object_spec(obj_id)
+        .ok_or_else(|| vortex_err!("the object is not registered"))?;
+    let (file, open_io) = drive_sans_io(&scheduler, file_bytes, format.open(&spec, &mut io_cx))?;
     let read_cols = match proj_cols.indices() {
         Some(cols) => ColMask::from_indices(cols.iter().copied().chain([key_col]).collect()),
         None => ColMask::all(),
     };
     let blueprint = Blueprint::compile(file.dtype(), None, read_cols)?;
-    let request = FileScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
+    let request = ScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
         ordered: Some(OrderedScanHint {
             column: key_col,
             descending: order.direction == SortDirection::Descending,
             verify_within_zones: false,
             fine_zones: true,
         }),
+        finest_zones: vec![key_col],
         ..ScanHints::default()
     });
-    let (planned, plan_io) = drive_sans_io(
+    let (planned, plan_io) =
+        drive_sans_io(&scheduler, file_bytes, file.expand(&request, &mut io_cx))?;
+    let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+    let spans = ZoneKeySpan::<K>::for_plan(&planned, key_col, order, &mut ctx);
+    // The plan answers the key's zones; expanding it again reads nothing.
+    let (plan, _) = drive_sans_io(
         &scheduler,
         file_bytes,
-        file.plan(obj_id, &request, &mut io_cx),
+        planned.expand_files(&request, &mut io_cx, 1),
     )?;
-    let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
-    let spans = ZoneKeySpan::<K>::for_file(file.as_ref(), key_col, order, &mut ctx);
     let sj = SemiJoin::open(
-        planned.plan,
+        plan,
         key_col,
         proj_cols,
         order,

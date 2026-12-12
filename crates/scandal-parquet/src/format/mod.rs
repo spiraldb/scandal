@@ -16,11 +16,10 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
 use scandal::format::{
-    FileFormat, FileMetadata, FileOpenOptions, FilePlan, FileScanRequest, ZoneAnswerCache,
-    ZoneAnswers, ZoneGrain,
+    FileFormat, FileOpenOptions, ScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain,
 };
-use scandal::io::ObjectId;
-use scandal::plan::{AggRequest, ColMask, FieldId, IoCx};
+use scandal::io::{ObjectId, ObjectSpec};
+use scandal::plan::{AggRequest, ColMask, FieldId, IoCx, LazyNode, Plan};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
@@ -54,36 +53,29 @@ impl FileFormat for ParquetFormat {
 
     fn open<'a>(
         &'a self,
-        object: ObjectId,
+        object: &'a ObjectSpec,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn FileMetadata>>> {
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         async move {
-            let file = ParquetFileMetadata::open(object, self.session.clone(), io).await?;
-            Ok(Arc::new(file) as Arc<dyn FileMetadata>)
+            let file = ParquetFile::open(object, self.session.clone(), io).await?;
+            Ok(Arc::new(file) as Arc<dyn LazyNode>)
         }
         .boxed()
     }
 
     fn open_with<'a>(
         &'a self,
-        object: ObjectId,
+        object: &'a ObjectSpec,
         options: FileOpenOptions,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn FileMetadata>>> {
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+        if !options.all_finest_zones {
+            return self.open(object, io);
+        }
         async move {
-            let session = self.session.clone();
-            if options.all_finest_zones {
-                let file = ParquetFileMetadata::open_with_page_indexes(object, session, io).await?;
-                return Ok(Arc::new(file) as Arc<dyn FileMetadata>);
-            }
-            let file = ParquetFileMetadata::open_with_column_page_indexes(
-                object,
-                &options.finest_zones,
-                session,
-                io,
-            )
-            .await?;
-            Ok(Arc::new(file) as Arc<dyn FileMetadata>)
+            let file =
+                ParquetFile::open_with_page_indexes(object, self.session.clone(), io).await?;
+            Ok(Arc::new(file) as Arc<dyn LazyNode>)
         }
         .boxed()
     }
@@ -92,12 +84,15 @@ impl FileFormat for ParquetFormat {
 /// A Parquet file's footer, its column mapping, and its page indexes when they are resident.
 ///
 /// Opened with [`Self::open`], only the footer is in memory: zone answers come from row-group
-/// statistics, and each [`FileMetadata::plan`] reads the page indexes of the row groups and
-/// columns it keeps, without keeping them here. [`Self::open_with_column_page_indexes`] also
+/// statistics, and each [`LazyNode::expand`] reads the page indexes of the row groups and
+/// columns it keeps (and of the columns its request asks finest zones of, returning a plan that
+/// answers their zones), without keeping them here. [`Self::open_with_column_page_indexes`] also
 /// keeps the named columns' page indexes, so their zone answers come from pages; and
 /// [`Self::open_with_page_indexes`] keeps every page index, so planning reads no metadata.
 #[derive(Clone, Debug)]
-pub struct ParquetFileMetadata {
+pub struct ParquetFile {
+    /// The file, registered on each plan's scheduler.
+    object: ObjectSpec,
     metadata: Arc<ParquetMetaData>,
     schema_map: ParquetSchemaMap,
     file_len: u64,
@@ -108,8 +103,9 @@ pub struct ParquetFileMetadata {
     zone_answers: Arc<ZoneAnswerCache>,
 }
 
-impl ParquetFileMetadata {
+impl ParquetFile {
     fn new(
+        object: ObjectSpec,
         metadata: Arc<ParquetMetaData>,
         file_len: u64,
         session: VortexSession,
@@ -124,6 +120,7 @@ impl ParquetFileMetadata {
             .map(|rg| u64::try_from(metadata.row_group(rg).num_rows()).unwrap_or(0))
             .sum();
         Ok(Self {
+            object,
             metadata,
             schema_map,
             file_len,
@@ -153,7 +150,7 @@ impl ParquetFileMetadata {
     }
 }
 
-impl FileMetadata for ParquetFileMetadata {
+impl LazyNode for ParquetFile {
     fn dtype(&self) -> &DType {
         self.schema_map.vortex_dtype()
     }
@@ -172,13 +169,12 @@ impl FileMetadata for ParquetFileMetadata {
             .get_or_answer(requests, grain, || self.answer_zones(col, requests, grain))
     }
 
-    fn plan<'a>(
+    fn expand<'a>(
         &'a self,
-        object: ObjectId,
-        request: &'a FileScanRequest,
+        request: &'a ScanRequest,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<FilePlan>> {
-        self.plan_file(object, request, io).boxed()
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        async move { Ok(self.plan_file(request, io).await?.into_plan(request)) }.boxed()
     }
 
     fn has_membership_index(&self, column: FieldId) -> bool {
@@ -194,7 +190,7 @@ impl FileMetadata for ParquetFileMetadata {
     }
 }
 
-impl ParquetFileMetadata {
+impl ParquetFile {
     /// The file's bloom filters, each read on its first probe.
     #[must_use]
     pub fn bloom_index(&self, object: ObjectId) -> ParquetBloomIndex {

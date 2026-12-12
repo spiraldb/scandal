@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::SystemTime;
 
-use scandal::format::FileMetadata;
+use scandal::plan::LazyNode;
 use vortex_utils::aliases::dash_map::DashMap;
 
 use crate::scan_v3::is_remote_path;
@@ -30,7 +30,7 @@ static LOCAL_FILES: LazyLock<DashMap<LocalFileKey, CachedFile>> = LazyLock::new(
 #[derive(Clone)]
 struct CachedFile {
     stamp: FileStamp,
-    metadata: Arc<dyn FileMetadata>,
+    metadata: Arc<dyn LazyNode>,
 }
 
 /// What identifies one version of a local file.
@@ -56,7 +56,7 @@ pub(super) struct MetadataCache {
     /// What reads the files: the format and its arguments.
     reader: Arc<str>,
     /// Metadata of the table's remote files.
-    remote: DashMap<Arc<str>, Arc<dyn FileMetadata>>,
+    remote: DashMap<Arc<str>, Arc<dyn LazyNode>>,
 }
 
 impl MetadataCache {
@@ -70,7 +70,7 @@ impl MetadataCache {
 
     /// The metadata of the file at `path`, if a scan opened it and, for a local file, it has not
     /// changed since.
-    pub(super) fn get(&self, path: &Arc<str>) -> Option<Arc<dyn FileMetadata>> {
+    pub(super) fn get(&self, path: &Arc<str>) -> Option<Arc<dyn LazyNode>> {
         if is_remote_path(path) {
             return self.remote.get(path).map(|entry| Arc::clone(entry.value()));
         }
@@ -99,7 +99,7 @@ impl MetadataCache {
         &self,
         path: &Arc<str>,
         version: Option<FileStamp>,
-        metadata: &Arc<dyn FileMetadata>,
+        metadata: &Arc<dyn LazyNode>,
     ) {
         if is_remote_path(path) {
             self.remote.insert(Arc::clone(path), Arc::clone(metadata));

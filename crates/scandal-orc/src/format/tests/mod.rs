@@ -11,17 +11,19 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::format::{FileFormat, FileMetadata, FilePlan, FileScanRequest};
+use scandal::format::FilePlan;
+use scandal::format::{FileFormat, ScanRequest};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::plan::IoCx;
+use scandal::plan::LazyNode;
 use scandal::scan::{OrderMode, Progress, Scan};
 use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use super::{OrcFileMetadata, OrcFormat};
+use super::{OrcFile, OrcFormat};
 use crate::OrcColumnKind;
 use crate::writer::{OrcValues, OrcWriteColumn, encode_orc_stripe};
 
@@ -186,23 +188,31 @@ impl Fixture {
         vortex_bail!("ORC future did not resolve")
     }
 
-    fn open(&self) -> VortexResult<Arc<dyn FileMetadata>> {
-        self.with_io(|io| self.block_on(OrcFormat.open(self.object, io)))
+    fn spec(&self) -> VortexResult<ObjectSpec> {
+        self.scheduler
+            .object_spec(self.object)
+            .ok_or_else(|| vortex_err!("the object is not registered"))
     }
 
-    fn open_concrete(&self) -> VortexResult<OrcFileMetadata> {
-        self.with_io(|io| self.block_on(OrcFileMetadata::open(self.object, io)))
+    fn open(&self) -> VortexResult<Arc<dyn LazyNode>> {
+        let spec = self.spec()?;
+        self.with_io(|io| self.block_on(OrcFormat.open(&spec, io)))
     }
 
-    fn plan(&self, file: &dyn FileMetadata, request: &FileScanRequest) -> VortexResult<FilePlan> {
-        self.with_io(|io| self.block_on(file.plan(self.object, request, io)))
+    fn open_concrete(&self) -> VortexResult<OrcFile> {
+        let spec = self.spec()?;
+        self.with_io(|io| self.block_on(OrcFile::open(&spec, io)))
+    }
+
+    fn plan(&self, file: &dyn LazyNode, request: &ScanRequest) -> VortexResult<FilePlan> {
+        self.with_io(|io| self.block_on(FilePlan::expand(file, request, io)))
     }
 
     /// Scans `plan` with `blueprint`, in row order.
     fn scan(&self, plan: &FilePlan, blueprint: &Arc<Blueprint>) -> VortexResult<Vec<ArrayRef>> {
         let scan = Scan::open_with_scheduler(
             Arc::clone(&plan.plan),
-            Arc::clone(blueprint),
+            ScanRequest::new(Arc::clone(blueprint)),
             Arc::clone(&self.scheduler),
             OrderMode::RowOrdered,
         );

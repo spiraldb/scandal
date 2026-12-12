@@ -13,7 +13,7 @@ use vortex_error::VortexResult;
 use vortex_layout::segments::SegmentSource;
 
 use super::zone_stats::VortexWindowZoneStats;
-use super::{VortexFileMetadata, VortexScanParams, VortexZoneStatEntry};
+use super::{VortexFileNode, VortexScanParams, VortexZoneStatEntry};
 use crate::builder::EmptyVortexLeaf;
 use crate::stats::{VortexFileZoneSource, VortexZonePruner};
 use crate::{
@@ -44,7 +44,7 @@ struct Pruned {
     dynamic_zones_pruned: u64,
 }
 
-impl VortexFileMetadata {
+impl VortexFileNode {
     /// Plans a scan laid out by `params`, returning the plan and the zones dynamic conjuncts
     /// pruned.
     pub async fn plan_scan(

@@ -569,7 +569,7 @@ mod tests {
 
         fn expand<'a>(
             &'a self,
-            _query: &'a crate::plan::ScanQuery,
+            _request: &'a crate::format::ScanRequest,
             _io: &'a mut IoCx<'_>,
         ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             let dt = self.dtype.clone();

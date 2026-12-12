@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use scandal::compile::CompiledConjunct;
-use scandal::format::{FileScanRequest, ScanHints, ZoneGrain};
+use scandal::format::{ScanHints, ScanRequest, ZoneGrain};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldPath,
     NumericalAggregateOpts, ValueBound, ValueBoundOptions, bound,
@@ -50,7 +50,7 @@ fn plans_return_the_bridge_rows_filtered_and_unfiltered() -> VortexResult<()> {
     for table in ["plain", "deleted"] {
         for (filter, keep) in &filters {
             let bp = blueprint(&dt, filter.clone())?;
-            let (plan, _) = fixture.plan(table, &FileScanRequest::new(Arc::clone(&bp)))?;
+            let (plan, _) = fixture.plan(table, &ScanRequest::new(Arc::clone(&bp)))?;
             let got = fixture.scan(plan, Arc::clone(&bp))?;
             let bridge = fixture.scan(fixture.bridge_plan(table)?, bp)?;
             assert_eq!(got, bridge, "{table} with {filter:?}");
@@ -82,7 +82,7 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
         &dt,
         Some(bound::gt_eq(col(&dt, "id"), bound::lit(250_000_i64))),
     )?;
-    let request = FileScanRequest::new(Arc::clone(&bp));
+    let request = ScanRequest::new(Arc::clone(&bp));
     let (plan, dynamic) = fixture.plan("deleted", &request)?;
     assert_eq!(
         plan.row_count(),
@@ -94,7 +94,7 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
     // The same conjunct arriving as a dynamic filter counts every zone it prunes.
     let conjuncts: Arc<[CompiledConjunct]> = Arc::from(bp.conjuncts.as_slice());
     let dynamic_request =
-        FileScanRequest::new(Arc::clone(&bp)).with_pruning(Arc::from(Vec::new()), conjuncts, true);
+        ScanRequest::new(Arc::clone(&bp)).with_pruning(Arc::from(Vec::new()), conjuncts, true);
     let (plan, dynamic) = fixture.plan("deleted", &dynamic_request)?;
     assert_eq!(plan.row_count(), last_zone_rows);
     assert_eq!(dynamic, u64::try_from(zones.zone_count() - 1).unwrap_or(0));

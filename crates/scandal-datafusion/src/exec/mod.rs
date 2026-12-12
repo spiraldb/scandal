@@ -22,14 +22,12 @@ use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSe
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
-use futures::future::try_join_all;
-use futures::stream::FuturesUnordered;
-use futures::{StreamExt, TryStreamExt};
+use futures::TryStreamExt;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use scandal::compile::Blueprint;
-use scandal::format::{FileScanRequest, OrderedScanHint, ScanHints, ZoneOrderHint};
-use scandal::io::{IoIntent, IoLimits, IoScheduler, ObjectSpec};
+use scandal::format::{OrderedScanHint, PrunedZones, ScanHints, ScanRequest, ZoneOrderHint};
+use scandal::io::{IoIntent, IoLimits, IoScheduler};
 use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan, ScanQuery};
 use scandal::scan::{OrderMode, Scan};
 use scandal::{ScanKvCache, ScanOptions};
@@ -45,7 +43,7 @@ use crate::expr::{
     extract_open_time_dynamic_pruning_opts, remap_physical_expr_to_table, translate_physical_expr,
 };
 use crate::provider::{
-    ScandalFile, ScandalStorage, ScandalTableConfig, build_schema_statistics, format_names,
+    ScandalStorage, ScandalTable, ScandalTableConfig, build_schema_statistics,
     register_storage_objects, register_storage_objects_with_runtime, vortex_to_df_err,
 };
 
@@ -60,7 +58,6 @@ mod stream;
 pub(crate) use announce::infer_plan_dtype;
 use announce::*;
 use open_file::FilePlanner;
-pub(crate) use open_file::PlanningPruned;
 pub use shared::ScandalExecTelemetry;
 pub(crate) use shared::{ExecStreamTicket, GlobalScanCounters, SharedScanState, StreamSlotTracker};
 pub(crate) use stream::reconcile_batch;
@@ -84,9 +81,31 @@ impl OrderedScanSpec {
     }
 }
 
+/// Compiles a scan's blueprint for rows of a type, filtered by pushed predicates.
+type CompileBlueprint<'a> =
+    dyn Fn(&DType, &[PushedPredicate]) -> DFResult<Arc<Blueprint>> + Send + Sync + 'a;
+
+/// The table planned for one scan: the plans of its parts in its row domain, the plan the scan
+/// runs over them, and the request both were planned for.
+pub(crate) struct OpenedPlan {
+    /// The plan the scan runs.
+    pub(crate) root: Arc<Plan>,
+    /// The plans of the table's parts that kept rows, in row order.
+    pub(crate) parts: Vec<Arc<Plan>>,
+    /// The request the parts were planned for, which the scan runs: its blueprint, hints and
+    /// pruned-zone counter.
+    pub(crate) request: Arc<ScanRequest>,
+    /// The columns the plan opened.
+    pub(crate) open_cols: ColMask,
+    pub(crate) scheduler: Arc<IoScheduler>,
+    pub(crate) pump: Arc<SharedIoPump>,
+    /// Whether reads coalesce over cloud-sized gaps.
+    pub(crate) is_cloud_coalesced: bool,
+}
+
 #[derive(Debug)]
 pub struct ScandalExec {
-    files: Arc<[ScandalFile]>,
+    table: ScandalTable,
     storage: ScandalStorage,
     table_schema: SchemaRef,
     projected_schema: SchemaRef,
@@ -124,11 +143,11 @@ pub struct ScandalExec {
 }
 
 impl ScandalExec {
-    /// Constructs a [`ScandalExec`] over `files`, one per object of `storage`, with initial
-    /// projection, filters, and limit.
+    /// Constructs a [`ScandalExec`] over `table`, whose files are the objects of `storage` in
+    /// order, with initial projection, filters, and limit.
     #[expect(clippy::too_many_arguments)]
     pub fn try_new(
-        files: Arc<[ScandalFile]>,
+        table: ScandalTable,
         storage: ScandalStorage,
         table_schema: SchemaRef,
         projection: Vec<usize>,
@@ -192,7 +211,7 @@ impl ScandalExec {
             .map(Arc::clone);
 
         Ok(Self {
-            files,
+            table,
             storage,
             table_schema,
             projected_schema,
@@ -343,24 +362,16 @@ impl ScandalExec {
         ScandalExecTelemetry { scan, pump }
     }
 
-    /// The scanned files, one per object of [`Self::storage`].
+    /// The scanned table, whose files are the objects of [`Self::storage`] in order.
     #[must_use]
-    pub const fn files(&self) -> &Arc<[ScandalFile]> {
-        &self.files
+    pub const fn table(&self) -> &ScandalTable {
+        &self.table
     }
 
     /// The scanned files' format names, distinct, in file order (`"parquet+vortex"`).
     #[must_use]
-    pub fn format_names(&self) -> String {
-        format_names(&self.files)
-    }
-
-    /// Every file's metadata, when registration kept all of it.
-    pub(crate) fn all_file_metadata(&self) -> Option<Vec<Arc<dyn scandal::format::FileMetadata>>> {
-        self.files
-            .iter()
-            .map(|file| file.metadata().map(Arc::clone))
-            .collect()
+    pub fn format_names(&self) -> &str {
+        self.table.format_names()
     }
 
     /// Backing storage specification.
@@ -466,20 +477,22 @@ impl ScandalExec {
         next
     }
 
-    /// Returns `true` if virtual `(__scandal_file_id, __scandal_row_idx)` columns are appended.
+    /// Returns `true` if the virtual `__scandal_row_idx` column, each row's table row number, is
+    /// appended.
     #[must_use]
     pub const fn has_row_address(&self) -> bool {
         self.with_row_address
     }
 
-    /// Clones this `ScandalExec` with a narrowed `projection` and optional trailing virtual
-    /// `(__scandal_file_id: UInt32, __scandal_row_idx: UInt64)` columns (`TopKLateMaterializeProbeRule`).
+    /// Clones this `ScandalExec` with a narrowed `projection` and an optional trailing virtual
+    /// `__scandal_row_idx: UInt64` column, each row's table row number
+    /// (`TopKLateMaterializeProbeRule`).
     pub fn clone_with_projection_and_row_address(
         &self,
         projection: Vec<usize>,
         with_row_address: bool,
     ) -> DFResult<Self> {
-        let extra = usize::from(with_row_address) * 2;
+        let extra = usize::from(with_row_address);
         let mut proj_fields = Vec::with_capacity(projection.len() + extra);
         for &idx in &projection {
             let field = self.table_schema.fields().get(idx).ok_or_else(|| {
@@ -499,19 +512,12 @@ impl ScandalExec {
             perm_vec.push(pos);
         }
         if with_row_address {
-            let base = sorted_unique.len();
-            proj_fields.push(Arc::new(ArrowField::new(
-                crate::rules::topk_probe::ROW_ADDR_FILE_ID_COL,
-                DataType::UInt32,
-                false,
-            )));
             proj_fields.push(Arc::new(ArrowField::new(
                 crate::rules::topk_probe::ROW_ADDR_ROW_IDX_COL,
                 DataType::UInt64,
                 false,
             )));
-            perm_vec.push(base);
-            perm_vec.push(base + 1);
+            perm_vec.push(sorted_unique.len());
         }
         let is_identity_perm = (projection.len() + extra) == (sorted_unique.len() + extra)
             && perm_vec.iter().enumerate().all(|(i, &p)| i == p);
@@ -529,11 +535,6 @@ impl ScandalExec {
                 }
             }
             if with_row_address {
-                sorted_fields.push(Arc::new(ArrowField::new(
-                    crate::rules::topk_probe::ROW_ADDR_FILE_ID_COL,
-                    DataType::UInt32,
-                    false,
-                )));
                 sorted_fields.push(Arc::new(ArrowField::new(
                     crate::rules::topk_probe::ROW_ADDR_ROW_IDX_COL,
                     DataType::UInt64,
@@ -610,7 +611,7 @@ impl ScandalExec {
     /// zone statistics) may describe rows a scan never returns.
     #[must_use]
     pub fn has_deletes(&self) -> bool {
-        self.config.has_deletes || self.files.iter().any(ScandalFile::may_have_deletes)
+        self.config.has_deletes || self.table.may_have_deletes()
     }
 
     /// Static predicates pushed down into this scan.
@@ -660,7 +661,7 @@ impl ScandalExec {
         let metrics = ExecutionPlanMetricsSet::new();
         let global_counters = Arc::new(GlobalScanCounters::new(&metrics));
         Self {
-            files: Arc::clone(&self.files),
+            table: self.table.clone(),
             storage: self.storage.clone(),
             table_schema: Arc::clone(&self.table_schema),
             projected_schema: Arc::clone(&self.projected_schema),
@@ -698,43 +699,26 @@ impl ScandalExec {
         }
     }
 
-    /// Lowers all backing files/partitions into a root [`Plan`] + [`IoScheduler`] + [`SharedIoPump`],
-    /// attaching per-zone statistics for `extra_zone_cols` and optionally using 1-zone morsels.
+    /// Plans the table for one scan, attaching per-zone statistics for `extra_zone_cols` and
+    /// optionally using 1-zone morsels.
     pub(crate) async fn open_plan_with_zone_cols(
         &self,
         extra_zone_cols: &[FieldId],
         one_zone_per_morsel: bool,
-    ) -> DFResult<(
-        Arc<Plan>,
-        Arc<Blueprint>,
-        ColMask,
-        Arc<IoScheduler>,
-        Arc<SharedIoPump>,
-        bool,
-    )> {
-        let (root_plan, blueprint, open_cols, scheduler, pump, is_cloud_coalesced, _) = self
-            .open_plan_with_zone_cols_and_dyn_pruning(
-                extra_zone_cols,
-                &[],
-                one_zone_per_morsel,
-                &OpenTimeDynamicPruning::default(),
-                None,
-            )
-            .await?;
-        Ok((
-            root_plan,
-            blueprint,
-            open_cols,
-            scheduler,
-            pump,
-            is_cloud_coalesced,
-        ))
+    ) -> DFResult<OpenedPlan> {
+        self.open_plan_with_zone_cols_and_dyn_pruning(
+            extra_zone_cols,
+            &[],
+            one_zone_per_morsel,
+            &OpenTimeDynamicPruning::default(),
+            None,
+        )
+        .await
     }
 
-    /// Lowers all backing files/partitions into a root [`Plan`] + [`Blueprint`] + [`IoScheduler`] +
-    /// [`SharedIoPump`] using a custom `compile_bp` closure (e.g. `Emit::GroupBy` or `Emit::Unnest`),
-    /// forwarding `ScanQuery` into Vortex layout lowerers and `extra_dict_cols` into Parquet dict
-    /// pushdown.
+    /// Plans the table for one scan of a blueprint `compile_bp` compiles (e.g. `Emit::GroupBy`
+    /// or `Emit::Unnest`), forwarding `ScanQuery` into Vortex layout lowerers and
+    /// `extra_dict_cols` into Parquet dict pushdown.
     pub(crate) async fn open_plan_for_custom_blueprint<F>(
         &self,
         extra_zone_cols: &[FieldId],
@@ -742,15 +726,7 @@ impl ScandalExec {
         one_zone_per_morsel: bool,
         open_dyn: &OpenTimeDynamicPruning,
         compile_bp: F,
-    ) -> DFResult<(
-        Arc<Plan>,
-        Arc<Blueprint>,
-        ColMask,
-        Arc<IoScheduler>,
-        Arc<SharedIoPump>,
-        bool,
-        Arc<PlanningPruned>,
-    )>
+    ) -> DFResult<OpenedPlan>
     where
         F: Fn(&DType, &[PushedPredicate]) -> DFResult<Arc<Blueprint>> + Send + Sync,
     {
@@ -764,25 +740,14 @@ impl ScandalExec {
         .await
     }
 
-    #[expect(clippy::type_complexity)]
     async fn open_plan_with_zone_cols_and_dyn_pruning(
         &self,
         extra_zone_cols: &[FieldId],
         extra_dict_cols: &[FieldId],
         one_zone_per_morsel: bool,
         open_dyn: &OpenTimeDynamicPruning,
-        custom_compile_bp: Option<
-            &(dyn Fn(&DType, &[PushedPredicate]) -> DFResult<Arc<Blueprint>> + Send + Sync),
-        >,
-    ) -> DFResult<(
-        Arc<Plan>,
-        Arc<Blueprint>,
-        ColMask,
-        Arc<IoScheduler>,
-        Arc<SharedIoPump>,
-        bool,
-        Arc<PlanningPruned>,
-    )> {
+        custom_compile_bp: Option<&CompileBlueprint<'_>>,
+    ) -> DFResult<OpenedPlan> {
         let mut zone_cols = extra_zone_cols.to_vec();
         if let Some((sort_col, _)) = self.zone_sort_order
             && !zone_cols.contains(&sort_col)
@@ -846,7 +811,6 @@ impl ScandalExec {
         if with_row_addr {
             let n_tbl = self.table_schema.fields().len();
             proj_ids.push(FieldId(n_tbl));
-            proj_ids.push(FieldId(n_tbl + 1));
         }
         let proj_mask = ColMask::from_indices(proj_ids);
         let is_static_unmasked = custom_compile_bp.is_none()
@@ -956,7 +920,7 @@ impl ScandalExec {
             &schema_fallback_dtype,
         ));
         let has_open_dyn_preds = !open_dyn.predicates.is_empty();
-        let pruned = Arc::new(PlanningPruned::default());
+        let pruned = Arc::new(PrunedZones::default());
 
         let mut open_cols = blueprint.masks.total_cols.clone();
         if !zone_cols.is_empty() {
@@ -1027,18 +991,20 @@ impl ScandalExec {
             } else {
                 self.total_rows.div_ceil(8192).max(1)
             };
-            return Ok((
-                empty_plan,
-                blueprint,
+            pruned.record(0, pruned_est);
+            return Ok(OpenedPlan {
+                root: empty_plan,
+                parts: Vec::new(),
+                request: Arc::new(ScanRequest::new(blueprint).with_pruned(pruned)),
                 open_cols,
                 scheduler,
                 pump,
                 is_cloud_coalesced,
-                Arc::new(PlanningPruned::dynamic(pruned_est)),
-            ));
+            });
         }
 
-        let mut file_request = FileScanRequest::new(Arc::clone(&blueprint))
+        let mut file_request = ScanRequest::new(Arc::clone(&blueprint))
+            .with_pruned(Arc::clone(&pruned))
             .with_pruning(
                 Arc::from(static_bp.conjuncts.as_slice()),
                 Arc::from(open_pruning_bp.conjuncts.as_slice()),
@@ -1051,6 +1017,7 @@ impl ScandalExec {
                 coarse_morsels: is_cloud_coalesced,
                 zone_aggregation: one_zone_per_morsel,
                 dynamic_zone_cols: zone_cols.clone(),
+                finest_zones: Vec::new(),
                 dict_cols: extra_dict_cols.to_vec(),
                 ordered: self.ordered_sort_spec.as_ref().map(|spec| OrderedScanHint {
                     column: spec.lead_col,
@@ -1069,45 +1036,42 @@ impl ScandalExec {
         if has_runtime_bloom {
             file_request = file_request.with_index_probes(index_probes);
         }
+        let file_request = Arc::new(file_request);
         let planner = Arc::new(
-            FilePlanner::new(Arc::new(file_request), Arc::clone(&pruned))
-                .with_blooms(runtime_bloom_opt, vx_bloom_idx_opt),
+            FilePlanner::new(
+                Arc::clone(&file_request),
+                // Files opened at registration all expand at once; unopened ones a bounded
+                // number at a time, since each reads its footer first.
+                if self.lazy_files {
+                    self.config.lazy_footer_concurrency.max(1)
+                } else {
+                    usize::MAX
+                },
+            )
+            .with_blooms(runtime_bloom_opt, vx_bloom_idx_opt),
         );
 
-        let (pump, all_file_plans) = if self.lazy_files {
-            self.expand_lazy_files_bounded(&scheduler, coalesce, &planner)
-                .await?
+        // Every object is registered before any file opens, so a file opened by the scan finds
+        // its object's spec; the table plan is planned whole, in parts in its row domain.
+        let (pump, _) = if let Some(ref rt) = rt_opt {
+            let specs = register_storage_objects_with_runtime(&self.storage, rt, coalesce)
+                .map_err(vortex_to_df_err)?;
+            (Arc::clone(rt.pump()), specs)
         } else {
-            let (pump, obj_specs) = if let Some(ref rt) = rt_opt {
-                let specs = register_storage_objects_with_runtime(&self.storage, rt, coalesce)
+            let (io_driver, obj_specs) =
+                register_storage_objects(&self.storage, &scheduler, coalesce)
                     .map_err(vortex_to_df_err)?;
-                (Arc::clone(rt.pump()), specs)
-            } else {
-                let (io_driver, obj_specs) =
-                    register_storage_objects(&self.storage, &scheduler, coalesce)
-                        .map_err(vortex_to_df_err)?;
-                (
-                    SharedIoPump::new(Arc::clone(&scheduler), io_driver),
-                    obj_specs,
-                )
-            };
-            let open_futs = obj_specs.iter().zip(self.files.iter()).enumerate().map(
-                |(file_idx, (&(obj_id, ..), file))| {
-                    let sched = Arc::clone(&scheduler);
-                    let pmp = Arc::clone(&pump);
-                    let planner = Arc::clone(&planner);
-                    async move {
-                        let io_scope = sched.scope();
-                        let mut io_session = sched.session(&io_scope);
-                        let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&io_scope));
-                        planner.plan(file_idx, obj_id, file, &mut io_cx, &pmp).await
-                    }
-                },
-            );
-            let plans = try_join_all(open_futs).await?;
-            (pump, plans)
+            (
+                SharedIoPump::new(Arc::clone(&scheduler), io_driver),
+                obj_specs,
+            )
         };
-
+        let all_file_plans = {
+            let io_scope = scheduler.scope();
+            let mut io_session = scheduler.session(&io_scope);
+            let mut io_cx = IoCx::new(&scheduler, &mut io_session, Some(&io_scope));
+            planner.plan(self.table.plan(), &mut io_cx, &pump).await?
+        };
         let fallback_dtype = all_file_plans
             .first()
             .and_then(|p| infer_plan_dtype(p).ok())
@@ -1116,6 +1080,7 @@ impl ScandalExec {
             .into_iter()
             .filter(|p| p.row_count() > 0)
             .collect();
+        let parts = live_file_plans.clone();
         let mut root_plan = if live_file_plans.is_empty() {
             Arc::new(Plan::Leaf(Arc::new(EmptyVortexLeaf {
                 dtype: fallback_dtype,
@@ -1177,154 +1142,23 @@ impl ScandalExec {
                     .await;
         }
 
-        Ok((
-            root_plan,
-            blueprint,
+        // The scan runs the request the parts were planned for, recompiled when the plan's
+        // type turned out to differ, so a node it expands late sees the same hints and counts
+        // its pruned zones in the same place.
+        let request = if Arc::ptr_eq(&blueprint, &file_request.blueprint) {
+            file_request
+        } else {
+            Arc::new((*file_request).clone().with_blueprint(blueprint))
+        };
+        Ok(OpenedPlan {
+            root: root_plan,
+            parts,
+            request,
             open_cols,
             scheduler,
             pump,
             is_cloud_coalesced,
-            pruned,
-        ))
-    }
-
-    /// Registers and plans files listed but not opened at registration, at most
-    /// `lazy_footer_concurrency` at a time.
-    async fn expand_lazy_files_bounded(
-        &self,
-        scheduler: &Arc<IoScheduler>,
-        coalesce: Option<scandal::io::CoalesceConfig>,
-        planner: &Arc<FilePlanner>,
-    ) -> DFResult<(Arc<SharedIoPump>, Vec<Arc<Plan>>)> {
-        let max_conc = self.config.lazy_footer_concurrency.max(1);
-        let rt_opt = self.config.runtime.clone();
-        match &self.storage {
-            ScandalStorage::ObjectStore { store, objects, .. } => {
-                let (pump, standalone_drv) = if let Some(ref rt) = rt_opt {
-                    (Arc::clone(rt.pump()), None)
-                } else {
-                    let rt_handle = tokio::runtime::Handle::try_current().ok();
-                    let driver = Arc::new(scandal_tokio::ObjectStoreDriver::new(
-                        Arc::clone(store),
-                        rt_handle,
-                    ));
-                    let io_driver: Arc<dyn scandal::host::HostIoDriver> =
-                        Arc::clone(&driver) as Arc<dyn scandal::host::HostIoDriver>;
-                    let pump = SharedIoPump::new(Arc::clone(scheduler), io_driver);
-                    (pump, Some(driver))
-                };
-
-                let total = objects.len();
-                let mut ordered: Vec<Option<Arc<Plan>>> = vec![None; total];
-                let mut futs = FuturesUnordered::new();
-                let mut next_idx = 0usize;
-
-                while next_idx < total || !futs.is_empty() {
-                    while next_idx < total && futs.len() < max_conc {
-                        let idx = next_idx;
-                        next_idx += 1;
-                        let entry = objects[idx].clone();
-                        let st = Arc::clone(store);
-                        let drv_opt = standalone_drv.as_ref().map(Arc::clone);
-                        let rt_inner = rt_opt.as_ref().map(Arc::clone);
-                        let sched = Arc::clone(scheduler);
-                        let pmp = Arc::clone(&pump);
-                        let planner = Arc::clone(planner);
-                        let file = self.files[idx].clone();
-                        futs.push(async move {
-                            // A format reads an unknown length off its first (suffix) read.
-                            let (resolved_len, obj_ident) = (entry.size, entry.object_identity());
-                            let obj_id = if let Some(rt) = rt_inner {
-                                if obj_ident.version.is_some() {
-                                    rt.register_object_store_with_spec(
-                                        ObjectSpec::new(
-                                            obj_ident.clone(),
-                                            128,
-                                            coalesce,
-                                            resolved_len,
-                                        ),
-                                        st,
-                                        entry.path,
-                                    )
-                                } else {
-                                    rt.register_object_store_path(
-                                        st,
-                                        entry.path,
-                                        resolved_len,
-                                        128,
-                                        coalesce,
-                                    )
-                                }
-                            } else {
-                                let id = sched.register(ObjectSpec::new(
-                                    obj_ident.clone(),
-                                    128,
-                                    coalesce,
-                                    resolved_len,
-                                ));
-                                if let Some(drv) = drv_opt {
-                                    drv.register_path(id, entry.path);
-                                }
-                                id
-                            };
-                            let scope = sched.scope();
-                            let mut session = sched.session(&scope);
-                            let mut io = IoCx::new(&sched, &mut session, Some(&scope));
-                            let plan = planner.plan(idx, obj_id, &file, &mut io, &pmp).await?;
-                            Ok::<(usize, Arc<Plan>), DataFusionError>((idx, plan))
-                        });
-                    }
-                    if let Some(res) = futs.next().await {
-                        let (idx, plan) = res?;
-                        ordered[idx] = Some(plan);
-                    }
-                }
-                let plans = ordered.into_iter().flatten().collect();
-                Ok((pump, plans))
-            }
-            ScandalStorage::LocalFiles { files } => {
-                let (pump, obj_specs) = if let Some(ref rt) = rt_opt {
-                    let specs = register_storage_objects_with_runtime(&self.storage, rt, coalesce)
-                        .map_err(vortex_to_df_err)?;
-                    (Arc::clone(rt.pump()), specs)
-                } else {
-                    let (io_driver, obj_specs) =
-                        register_storage_objects(&self.storage, scheduler, coalesce)
-                            .map_err(vortex_to_df_err)?;
-                    let pump = SharedIoPump::new(Arc::clone(scheduler), io_driver);
-                    (pump, obj_specs)
-                };
-                let total = obj_specs.len().min(files.len());
-                let mut ordered: Vec<Option<Arc<Plan>>> = vec![None; total];
-                let mut futs = FuturesUnordered::new();
-                let mut next_idx = 0usize;
-
-                while next_idx < total || !futs.is_empty() {
-                    while next_idx < total && futs.len() < max_conc {
-                        let idx = next_idx;
-                        next_idx += 1;
-                        let obj_id = obj_specs[idx].0;
-                        let sched = Arc::clone(scheduler);
-                        let pmp = Arc::clone(&pump);
-                        let planner = Arc::clone(planner);
-                        let file = self.files[idx].clone();
-                        futs.push(async move {
-                            let scope = sched.scope();
-                            let mut session = sched.session(&scope);
-                            let mut io = IoCx::new(&sched, &mut session, Some(&scope));
-                            let plan = planner.plan(idx, obj_id, &file, &mut io, &pmp).await?;
-                            Ok::<(usize, Arc<Plan>), DataFusionError>((idx, plan))
-                        });
-                    }
-                    if let Some(res) = futs.next().await {
-                        let (idx, plan) = res?;
-                        ordered[idx] = Some(plan);
-                    }
-                }
-                let plans = ordered.into_iter().flatten().collect();
-                Ok((pump, plans))
-            }
-        }
+        })
     }
 
     async fn init_shared_state(&self) -> DFResult<SharedScanState> {
@@ -1355,14 +1189,16 @@ impl ScandalExec {
         } else {
             raw_open_dyn
         };
-        let (root_plan, blueprint, open_cols, scheduler, pump, is_cloud_coalesced, planning_pruned) =
-            self.open_plan_with_zone_cols_and_dyn_pruning(
-                &dyn_field_ids,
-                &[],
-                false,
-                &open_dyn,
-                None,
-            )
+        let OpenedPlan {
+            root: root_plan,
+            request,
+            open_cols,
+            scheduler,
+            pump,
+            is_cloud_coalesced,
+            ..
+        } = self
+            .open_plan_with_zone_cols_and_dyn_pruning(&dyn_field_ids, &[], false, &open_dyn, None)
             .await?;
 
         let should_announce = is_cloud_coalesced
@@ -1374,7 +1210,7 @@ impl ScandalExec {
         let should_cloud_prefetch_all = should_announce
             && is_cloud_coalesced
             && !open_dyn.has_unresolved
-            && blueprint.conjuncts.is_empty()
+            && request.blueprint.conjuncts.is_empty()
             && self.config.runtime.is_none()
             && self.config.segment_budget_bytes.is_none();
         let announce_scope = if should_announce {
@@ -1411,15 +1247,11 @@ impl ScandalExec {
         if let Some(kv) = self.kv_cache.as_ref() {
             scan_options = scan_options.with_kv_cache(Arc::clone(kv));
         }
-        let mut scan = Scan::open_with_scheduler(
-            root_plan,
-            blueprint,
-            Arc::clone(&scheduler),
-            self.order_mode,
-        )
-        .with_options(scan_options)
-        .with_session(self.vortex_session.clone())
-        .with_expected_workers(expected_workers);
+        let mut scan =
+            Scan::open_with_scheduler(root_plan, request, Arc::clone(&scheduler), self.order_mode)
+                .with_options(scan_options)
+                .with_session(self.vortex_session.clone())
+                .with_expected_workers(expected_workers);
         if self
             .ordered_sort_spec
             .as_ref()
@@ -1432,7 +1264,6 @@ impl ScandalExec {
         if let Some(lim) = self.limit {
             scan = scan.with_row_limit(u64::try_from(lim).unwrap_or(u64::MAX));
         }
-        planning_pruned.credit(&scan);
         let scan = Arc::new(scan);
 
         Ok(SharedScanState {

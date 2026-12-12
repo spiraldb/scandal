@@ -2,10 +2,9 @@
 //! materialization over wide [`ScandalExec`] tables powered by ScanDAL's [`RandomProbe`] (`Probe`).
 //!
 //! - **Phase 1**: Narrows [`ScandalExec`] to project strictly the sort-key column(s), any required
-//!   filter columns, and zero-I/O virtual `(__scandal_file_id, __scandal_row_idx)` coordinates,
+//!   filter columns, and each row's zero-I/O virtual `__scandal_row_idx`, its table row number,
 //!   feeding `SortExec(fetch=k)` (plus best-first `zone_sort_order` pruning when applicable).
-//! - **Phase 2**: [`ScandalProbeHydrateExec`] collects the `<= k` winning `(file_id, row_idx)`
-//!   addresses and hydrates all deferred wide payload columns via [`RandomProbe`] (`ProbeWave::RowIds`),
+//! - **Phase 2**: [`ScandalProbeHydrateExec`] collects the `<= k` winning row numbers and hydrates all deferred wide payload columns via [`RandomProbe`] (`ProbeWave::RowIds`),
 //!   skipping physical I/O and decompression on 99.9%+ of non-winning payload rows.
 
 use std::any::Any;
@@ -17,8 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 
 use arrow_array::{
-    ArrayRef as ArrowArrayRef, RecordBatch, StructArray as ArrowStructArray, UInt32Array,
-    UInt64Array,
+    ArrayRef as ArrowArrayRef, RecordBatch, StructArray as ArrowStructArray, UInt64Array,
 };
 use arrow_schema::{DataType, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
@@ -47,13 +45,12 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::TryStreamExt;
-use futures::future::try_join_all;
 use rustc_hash::FxHashMap;
 use scandal::ScanQuery;
 use scandal::budget::S3FifoCache;
 use scandal::compile::Blueprint;
-use scandal::format::{FileMetadata, FileScanRequest, ScanHints};
-use scandal::io::{CoalesceConfig, IoLimits, IoRequest, IoScheduler, ObjectId, ReadTarget};
+use scandal::format::{PlanPart, ScanHints, ScanRequest};
+use scandal::io::{CoalesceConfig, IoLimits, IoRequest, IoScheduler, ReadTarget};
 use scandal::plan::{
     ColMask, EvalCx, Field as VxField, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx,
     LeafNode, Plan, PlanSequence, ReadBuffers, RowSet, SeekGranularity,
@@ -61,10 +58,9 @@ use scandal::plan::{
 use scandal::probe::{PointProbeProgress, Probe, ProbeBatch, ProbeWave, RandomProbe, RowAddress};
 use scandal::scan::OrderMode;
 use scandal_tokio::SharedIoPump;
-use vortex_array::arrays::{ConstantArray, PrimitiveArray};
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability, PType, StructFields};
-use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, Canonical, IntoArray, VortexSessionExecute};
 use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
 use vortex_error::{VortexResult, vortex_err};
@@ -73,7 +69,6 @@ use crate::exec::{ScandalExec, reconcile_batch};
 use crate::expr::extract_dynamic_field_ids;
 use crate::provider::{drive_with_pump, register_storage_objects, vortex_to_df_err};
 
-pub(crate) const ROW_ADDR_FILE_ID_COL: &str = "__scandal_file_id";
 pub(crate) const ROW_ADDR_ROW_IDX_COL: &str = "__scandal_row_idx";
 
 /// Default maximum `LIMIT k` eligible for two-phase [`TopKLateMaterializeProbeRule`] rewriting.
@@ -83,7 +78,7 @@ pub const DEFAULT_TOPK_PROBE_MAX_FETCH: usize = 1_024;
 pub const DEFAULT_TOPK_PROBE_MIN_PAYLOAD_COLS: usize = 4;
 
 /// Physical optimizer rule rewriting wide-table `SortExec(fetch=k)` over [`ScandalExec`] into a
-/// narrow sort-key + `(file_id, row_idx)` scan followed by [`ScandalProbeHydrateExec`] (`Probe::Random`).
+/// narrow sort-key + row number scan followed by [`ScandalProbeHydrateExec`] (`Probe::Random`).
 #[derive(Debug, Clone)]
 pub struct TopKLateMaterializeProbeRule {
     max_fetch: usize,
@@ -214,7 +209,7 @@ impl HydrateMetrics {
 }
 
 /// Phase-2 DataFusion [`ExecutionPlan`] hydrating deferred wide payload columns for the `<= k`
-/// winning `(file_id, row_idx)` rows via ScanDAL's [`RandomProbe`] (`Probe::Random`).
+/// winning rows, by table row number, via ScanDAL's [`RandomProbe`] (`Probe::Random`).
 #[derive(Debug)]
 pub struct ScandalProbeHydrateExec {
     input: Arc<dyn ExecutionPlan>,
@@ -222,7 +217,6 @@ pub struct ScandalProbeHydrateExec {
     orig_table_projection: Vec<usize>,
     kept_table_cols: Vec<usize>,
     deferred_table_cols: Vec<usize>,
-    file_id_col_idx: usize,
     row_idx_col_idx: usize,
     output_schema: SchemaRef,
     output_ordering: LexOrdering,
@@ -241,7 +235,6 @@ impl ScandalProbeHydrateExec {
         orig_table_projection: Vec<usize>,
         kept_table_cols: Vec<usize>,
         mut deferred_table_cols: Vec<usize>,
-        file_id_col_idx: usize,
         row_idx_col_idx: usize,
         output_schema: SchemaRef,
         output_ordering: LexOrdering,
@@ -266,7 +259,6 @@ impl ScandalProbeHydrateExec {
             orig_table_projection,
             kept_table_cols,
             deferred_table_cols,
-            file_id_col_idx,
             row_idx_col_idx,
             output_schema,
             output_ordering,
@@ -346,7 +338,6 @@ impl ExecutionPlan for ScandalProbeHydrateExec {
             self.orig_table_projection.clone(),
             self.kept_table_cols.clone(),
             self.deferred_table_cols.clone(),
-            self.file_id_col_idx,
             self.row_idx_col_idx,
             Arc::clone(&self.output_schema),
             self.output_ordering.clone(),
@@ -370,7 +361,6 @@ impl ExecutionPlan for ScandalProbeHydrateExec {
             self.orig_table_projection.clone(),
             self.kept_table_cols.clone(),
             self.deferred_table_cols.clone(),
-            self.file_id_col_idx,
             self.row_idx_col_idx,
             Arc::clone(&self.output_schema),
             self.output_ordering.clone(),
@@ -396,7 +386,6 @@ impl ExecutionPlan for ScandalProbeHydrateExec {
         let orig_table_projection = self.orig_table_projection.clone();
         let kept_table_cols = self.kept_table_cols.clone();
         let deferred_table_cols = self.deferred_table_cols.clone();
-        let file_id_col_idx = self.file_id_col_idx;
         let row_idx_col_idx = self.row_idx_col_idx;
         let out_schema = Arc::clone(&self.output_schema);
         let counters = Arc::clone(&self.counters);
@@ -426,15 +415,6 @@ impl ExecutionPlan for ScandalProbeHydrateExec {
                 return Ok(None);
             }
 
-            let file_ids = narrow
-                .column(file_id_col_idx)
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "Expected UInt32 __scandal_file_id column in Phase 1 output".to_string(),
-                    )
-                })?;
             let row_idxs = narrow
                 .column(row_idx_col_idx)
                 .as_any()
@@ -445,15 +425,12 @@ impl ExecutionPlan for ScandalProbeHydrateExec {
                     )
                 })?;
 
-            let mut addrs = Vec::with_capacity(num_rows);
-            for r in 0..num_rows {
-                addrs.push(RowAddress::new(file_ids.value(r), row_idxs.value(r)));
-            }
+            let rows: Vec<u64> = row_idxs.values().to_vec();
 
             let hydrated = hydrate_deferred_columns_via_random_probe(
                 &probe_source,
                 &deferred_table_cols,
-                addrs,
+                rows,
                 &counters,
             )
             .await?;
@@ -513,10 +490,10 @@ impl ExecutionPlan for ScandalProbeHydrateExec {
 async fn hydrate_deferred_columns_via_random_probe(
     probe_source: &ScandalExec,
     deferred_table_cols: &[usize],
-    addrs: Vec<RowAddress>,
+    rows: Vec<u64>,
     counters: &HydrateMetrics,
 ) -> DFResult<RecordBatch> {
-    let num_requests = addrs.len();
+    let num_requests = rows.len();
     let mut deferred_fields = Vec::with_capacity(deferred_table_cols.len());
     for &tbl_idx in deferred_table_cols {
         let f = probe_source
@@ -540,35 +517,33 @@ async fn hydrate_deferred_columns_via_random_probe(
         .coalesce
         .unwrap_or_else(CoalesceConfig::point_probe);
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-    let (io_driver, obj_specs) =
+    let (io_driver, _) =
         register_storage_objects(probe_source.storage(), &scheduler, Some(coalesce))
             .map_err(vortex_to_df_err)?;
     let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
 
     let sess = probe_source.vortex_session().clone();
-    let open_futs = obj_specs
+    // The table is planned whole and unpruned, unopened files opening now, in parts in its row
+    // domain; each address, a table row number, is read from the part holding it.
+    let parts = plan_for_row_addresses(probe_source.table().plan(), &scheduler, &pump).await?;
+    let starts: Vec<u64> = parts.iter().map(|part| part.rows.start).collect();
+    let addrs = rows
         .into_iter()
-        .zip(probe_source.files().iter().cloned())
-        .map(|((obj_id, _, _), file)| {
-            let sched = Arc::clone(&scheduler);
-            let pmp = Arc::clone(&pump);
-            async move {
-                let metadata = match file.metadata() {
-                    Some(metadata) => Arc::clone(metadata),
-                    None => {
-                        let scope = sched.scope();
-                        let mut io_sess = sched.session(&scope);
-                        let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
-                        drive_with_pump(file.format().open(obj_id, &mut io_cx), &pmp)
-                            .await
-                            .map_err(vortex_to_df_err)?
-                    }
-                };
-                plan_for_row_addresses(metadata.as_ref(), obj_id, &sched, &pmp).await
-            }
-        });
-    let file_plans = try_join_all(open_futs).await?;
-
+        .map(|row| {
+            let part = starts.partition_point(|&start| start <= row).checked_sub(1);
+            part.filter(|&part| parts[part].rows.contains(&row))
+                .and_then(|part| {
+                    Some(RowAddress::new(
+                        u32::try_from(part).ok()?,
+                        row - starts[part],
+                    ))
+                })
+                .ok_or_else(|| {
+                    DataFusionError::Internal(format!("row address {row} is outside the table"))
+                })
+        })
+        .collect::<DFResult<Vec<_>>>()?;
+    let file_plans = parts.into_iter().map(|part| part.plan).collect();
     let pre_open_metrics = pump.metrics();
     let proj_mask =
         ColMask::from_indices(deferred_table_cols.iter().copied().map(FieldId).collect());
@@ -723,7 +698,6 @@ fn try_rewrite_topk_probe(
     if scandal.has_row_address()
         || scandal.order_mode() != OrderMode::Unordered
         || scandal.is_lazy_files()
-        || scandal.has_deletes()
         || scandal.nested_field_masks().is_some()
         || scandal.limit().is_some()
         || scandal.storage().num_files() == 0
@@ -885,8 +859,7 @@ fn try_rewrite_topk_probe(
             .with_preserve_partitioning(false),
     );
 
-    let file_id_col_idx = kept_table_cols.len();
-    let row_idx_col_idx = kept_table_cols.len() + 1;
+    let row_idx_col_idx = kept_table_cols.len();
     let clean_probe_source = Arc::new(scandal.clone_clean_for_probe());
 
     let mut result: Arc<dyn ExecutionPlan> = Arc::new(ScandalProbeHydrateExec::new(
@@ -895,7 +868,6 @@ fn try_rewrite_topk_probe(
         orig_proj,
         kept_table_cols,
         deferred_table_cols,
-        file_id_col_idx,
         row_idx_col_idx,
         scandal.schema(),
         sort_exec.expr().clone(),
@@ -998,7 +970,7 @@ const fn supports_zone_order_type(dt: &DataType) -> bool {
     )
 }
 
-// --- Zero-I/O virtual `(file_id, row_idx)` `Plan` wrappers for Phase-1 scans ---
+// --- Zero-I/O virtual row number `Plan` wrappers for Phase-1 scans ---
 
 pub(crate) fn extend_dtype_with_row_address(dtype: &DType) -> DType {
     let DType::Struct(sf, nullability) = dtype else {
@@ -1006,8 +978,6 @@ pub(crate) fn extend_dtype_with_row_address(dtype: &DType) -> DType {
     };
     let mut names: Vec<FieldName> = sf.names().iter().cloned().collect();
     let mut types: Vec<DType> = sf.fields().collect();
-    names.push(FieldName::from(ROW_ADDR_FILE_ID_COL));
-    types.push(DType::Primitive(PType::U32, Nullability::NonNullable));
     names.push(FieldName::from(ROW_ADDR_ROW_IDX_COL));
     types.push(DType::Primitive(PType::U64, Nullability::NonNullable));
     DType::Struct(
@@ -1016,48 +986,36 @@ pub(crate) fn extend_dtype_with_row_address(dtype: &DType) -> DType {
     )
 }
 
-pub(crate) fn wrap_file_plan_with_row_address(
+/// Wraps `plan`, the table's rows from `first_row` on, with each row's table row number.
+pub(crate) fn wrap_plan_with_row_address(
     plan: Arc<Plan>,
-    file_id: u32,
+    first_row: u64,
 ) -> VortexResult<Arc<Plan>> {
-    wrap_plan_at_offset(plan, file_id, 0)
+    if plan.row_count() == 0 {
+        // Nothing to address, so no piece to carry the extended type.
+        return Ok(Arc::new(Plan::Leaf(Arc::new(EmptyExtendedLeaf {
+            dtype: extend_dtype_with_row_address(plan.dtype()),
+        }))));
+    }
+    plan.map_pieces(|piece, at| wrap_piece_with_row_address(piece, first_row + at))
 }
 
-fn wrap_plan_at_offset(plan: Arc<Plan>, file_id: u32, base_row: u64) -> VortexResult<Arc<Plan>> {
-    match plan.as_ref() {
-        Plan::Concat {
-            row_count,
-            dtype,
-            children,
-        } => {
-            let mut cursor = base_row;
-            let mut wrapped = Vec::with_capacity(children.len());
-            for child in children {
-                let c_rows = child.row_count();
-                wrapped.push(wrap_plan_at_offset(Arc::clone(child), file_id, cursor)?);
-                cursor = cursor.saturating_add(c_rows);
-            }
-            Ok(Arc::new(Plan::Concat {
-                row_count: *row_count,
-                dtype: extend_dtype_with_row_address(dtype),
-                children: wrapped,
-            }))
-        }
+fn wrap_piece_with_row_address(piece: Arc<Plan>, base_row: u64) -> VortexResult<Arc<Plan>> {
+    match piece.as_ref() {
         Plan::Sequence(seq) => {
             let ext_dtype = extend_dtype_with_row_address(seq.dtype());
             Ok(Arc::new(Plan::Sequence(Arc::new(RowAddressSequence {
                 inner: Arc::clone(seq),
                 extended_dtype: ext_dtype,
-                file_id,
                 base_row,
             }))))
         }
         Plan::Indexed { data, evidence } => Ok(Arc::new(Plan::Indexed {
-            data: wrap_plan_at_offset(Arc::clone(data), file_id, base_row)?,
+            data: wrap_plan_with_row_address(Arc::clone(data), base_row)?,
             evidence: Arc::clone(evidence),
         })),
         Plan::Deleted { data, deletes } => Ok(Arc::new(Plan::Deleted {
-            data: wrap_plan_at_offset(Arc::clone(data), file_id, base_row)?,
+            data: wrap_plan_with_row_address(Arc::clone(data), base_row)?,
             deletes: Arc::clone(deletes),
         })),
         Plan::Struct { row_count, fields } => {
@@ -1072,7 +1030,6 @@ fn wrap_plan_at_offset(plan: Arc<Plan>, file_id: u32, base_row: u64) -> VortexRe
                     inner: Arc::clone(fields),
                     extended_dtype: ext_dtype,
                     base_nfields,
-                    file_id,
                     base_row,
                     row_count: *row_count,
                 }),
@@ -1094,7 +1051,6 @@ fn wrap_plan_at_offset(plan: Arc<Plan>, file_id: u32, base_row: u64) -> VortexRe
 struct RowAddressSequence {
     inner: Arc<dyn PlanSequence>,
     extended_dtype: DType,
-    file_id: u32,
     base_row: u64,
 }
 
@@ -1129,7 +1085,7 @@ impl PlanSequence for RowAddressSequence {
             copy
         });
         let child = self.inner.materialize(idx, stripped_query.as_ref())?;
-        wrap_plan_at_offset(child, self.file_id, self.base_row.saturating_add(r.start))
+        wrap_plan_with_row_address(child, self.base_row + r.start)
     }
 }
 
@@ -1138,7 +1094,6 @@ struct RowAddressFieldTable {
     inner: Arc<dyn FieldTable>,
     extended_dtype: DType,
     base_nfields: usize,
-    file_id: u32,
     base_row: u64,
     row_count: u64,
 }
@@ -1164,18 +1119,7 @@ impl FieldTable for RowAddressFieldTable {
         } else {
             self.inner.fields(&inner_masks)?
         };
-        let file_id_idx = self.base_nfields;
-        let row_idx_idx = self.base_nfields + 1;
-        if selected.contains(&file_id_idx) {
-            out.push((
-                file_id_idx,
-                Arc::new(Plan::Leaf(Arc::new(ConstantU32Leaf {
-                    value: self.file_id,
-                    row_count: self.row_count,
-                    dtype: DType::Primitive(PType::U32, Nullability::NonNullable),
-                }))),
-            ));
-        }
+        let row_idx_idx = self.base_nfields;
         if selected.contains(&row_idx_idx) {
             out.push((
                 row_idx_idx,
@@ -1197,41 +1141,8 @@ fn mask_targets_virtual_row_addr(mask: &FieldMask) -> bool {
     matches!(
         fp.parts().first(),
         Some(VxField::Name(n))
-            if n.as_ref() == ROW_ADDR_FILE_ID_COL || n.as_ref() == ROW_ADDR_ROW_IDX_COL
+            if n.as_ref() == ROW_ADDR_ROW_IDX_COL
     )
-}
-
-#[derive(Debug)]
-struct ConstantU32Leaf {
-    value: u32,
-    row_count: u64,
-    dtype: DType,
-}
-
-impl LeafNode for ConstantU32Leaf {
-    fn row_count(&self) -> u64 {
-        self.row_count
-    }
-
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn seekable_granularity(&self) -> SeekGranularity {
-        SeekGranularity::Row
-    }
-
-    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
-
-    fn decode(
-        &self,
-        rows: &RowSet,
-        _bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
-    ) -> VortexResult<ArrayRef> {
-        let len = usize::try_from(rows.len()).unwrap_or(0);
-        Ok(ConstantArray::new(Scalar::from(self.value), len).into_array())
-    }
 }
 
 #[derive(Debug)]
@@ -1303,16 +1214,16 @@ impl LeafNode for EmptyExtendedLeaf {
     }
 }
 
-/// Plans all of cached `file`, unpruned, for reading rows by address.
+/// Plans all of the table `plan`, unpruned, for reading rows by address, in parts in its row
+/// domain, each planning all its rows.
 async fn plan_for_row_addresses(
-    file: &dyn FileMetadata,
-    object: ObjectId,
+    plan: &Arc<Plan>,
     scheduler: &Arc<IoScheduler>,
     pump: &Arc<SharedIoPump>,
-) -> DFResult<Arc<Plan>> {
+) -> DFResult<Vec<PlanPart>> {
     let blueprint =
-        Blueprint::compile(file.dtype(), None, ColMask::all()).map_err(vortex_to_df_err)?;
-    let request = FileScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
+        Blueprint::compile(plan.dtype(), None, ColMask::all()).map_err(vortex_to_df_err)?;
+    let request = ScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
         row_address: true,
         random_access: true,
         ..ScanHints::default()
@@ -1320,8 +1231,8 @@ async fn plan_for_row_addresses(
     let scope = scheduler.scope();
     let mut session = scheduler.session(&scope);
     let mut io = IoCx::new(scheduler, &mut session, Some(&scope));
-    Ok(drive_with_pump(file.plan(object, &request, &mut io), pump)
+    let parts = drive_with_pump(plan.expand_parts(&request, &mut io, usize::MAX), pump)
         .await
-        .map_err(vortex_to_df_err)?
-        .plan)
+        .map_err(vortex_to_df_err)?;
+    Ok(parts)
 }

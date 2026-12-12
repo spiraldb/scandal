@@ -20,10 +20,12 @@ use rustc_hash::FxHashMap;
 use scandal::ScanKvCache;
 use scandal::budget::SegmentBudget;
 use scandal::compile::EvidenceEvaluator;
-use scandal::io::{CoalesceConfig, IoLimits, ObjectId, ObjectIdentity};
+use scandal::format::Directory;
+use scandal::io::{CoalesceConfig, IoLimits, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::{FieldId, SortOrder};
 use scandal_tokio::ScanRuntime;
 use vortex::VortexSessionDefault;
+use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
 use crate::exec::ScandalExec;
@@ -33,16 +35,18 @@ use crate::formats::ScandalFormat;
 use crate::formats::{PartitionFile, ScandalPartition, TableFormat};
 
 mod builder;
-mod file;
+#[cfg(feature = "iceberg")]
+mod iceberg;
 mod register;
+mod table;
 use builder::*;
 use register::PendingFile;
 
 pub(crate) use builder::{
     build_schema_statistics, drive_with_pump, register_storage_objects,
-    register_storage_objects_with_runtime, vortex_to_df_err,
+    register_storage_objects_with_runtime, registered_spec, vortex_to_df_err,
 };
-pub use file::ScandalFile;
+pub use table::ScandalTable;
 
 /// Builds a full `VortexSession` pre-registered with all Vortex BtrBlocks/FastLanes/Zstd/FSST/ALP
 /// file encodings AND Parquet `Variant` / `UUID` / `Temporal` extensions.
@@ -258,6 +262,15 @@ impl ScandalStorage {
         }
     }
 
+    /// The bytes of the table's objects, as far as their sizes are known.
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        match self {
+            Self::LocalFiles { files } => files.iter().map(|f| f.len).sum(),
+            Self::ObjectStore { objects, .. } => objects.iter().filter_map(|o| o.size).sum(),
+        }
+    }
+
     /// Number of backing files / objects in this table.
     #[must_use]
     pub fn num_files(&self) -> usize {
@@ -271,6 +284,31 @@ impl ScandalStorage {
     #[must_use]
     pub const fn is_local(&self) -> bool {
         matches!(self, Self::LocalFiles { .. })
+    }
+
+    /// The table files' objects, in order, as a format opens them, under the identities a scan
+    /// through `runtime` (if any) registers them with. A scan registers each with its own
+    /// coalescing before any opens, and registration keeps the first spec of an identity.
+    pub(crate) fn object_specs(&self, runtime: Option<&Arc<ScanRuntime>>) -> Vec<ObjectSpec> {
+        match self {
+            Self::LocalFiles { files } => files
+                .iter()
+                .map(|entry| {
+                    let identity = local_file_object_identity(&entry.path);
+                    ObjectSpec::new(identity, 128, None, Some(entry.len))
+                })
+                .collect(),
+            Self::ObjectStore { store, objects, .. } => objects
+                .iter()
+                .map(|entry| {
+                    let identity = match entry.object_identity() {
+                        identity if identity.version.is_some() || runtime.is_none() => identity,
+                        _ => ScanRuntime::object_store_path_identity(store, &entry.path),
+                    };
+                    ObjectSpec::new(identity, 128, None, entry.size)
+                })
+                .collect(),
+        }
     }
 }
 
@@ -292,7 +330,7 @@ pub struct ScandalTableConfig {
     /// Optional custom `VortexSession` (defaults to [`default_scandal_session()`]).
     pub vortex_session: Option<VortexSession>,
     /// Whether to reuse parsed file footers & zone indexes cached at table registration (`true`
-    /// by default, matching DataFusion's `FileMetadataCache` and `CachedVortexMetadata`).
+    /// by default, matching DataFusion's file metadata cache and `CachedVortexMetadata`).
     pub cache_metadata: bool,
     /// Declared physical sort order `(column_name, SortOrder)` for sorted tables (enables
     /// `SortedProbeJoinRule` semi/anti-join pushdown).
@@ -478,11 +516,11 @@ impl ScandalTableConfig {
     }
 }
 
-/// DataFusion 56 [`TableProvider`] backed by `scandal` over files in any [`FileFormat`], each
-/// file in its own.
+/// DataFusion 56 [`TableProvider`] backed by `scandal` over one table plan, usually a
+/// directory of files in any [`FileFormat`], each file in its own.
 #[derive(Clone, Debug)]
 pub struct ScandalTableProvider {
-    files: Arc<[ScandalFile]>,
+    table: ScandalTable,
     storage: ScandalStorage,
     schema: SchemaRef,
     total_rows: u64,
@@ -495,11 +533,18 @@ pub struct ScandalTableProvider {
 }
 
 impl ScandalTableProvider {
-    /// Constructs a [`ScandalTableProvider`] over `files`, one per object of `storage`, with
-    /// pre-resolved schema, row count, and byte size.
+    /// Constructs a [`ScandalTableProvider`] over the table plan `table`, whose files are the
+    /// objects of `storage` in order, with pre-resolved schema, row count, and byte size. The
+    /// plan may be any [`scandal::plan::Plan`] (see [`ScandalTable::new`]) or a single
+    /// [`scandal::plan::LazyNode`] (see [`ScandalTable::from_node`]).
+    ///
+    /// Every feature that addresses the table's rows (late-materialized top-k, sorted probes,
+    /// bloom sidecars) works in the plan's row domain, whatever its nodes: a
+    /// [`scandal::format::Directory`] of files or one node over many objects, such as an
+    /// Iceberg table.
     #[must_use]
-    pub fn new_with_metadata(
-        files: Arc<[ScandalFile]>,
+    pub fn from_table(
+        table: ScandalTable,
         storage: ScandalStorage,
         schema: SchemaRef,
         total_rows: u64,
@@ -512,7 +557,7 @@ impl ScandalTableProvider {
             .map_or_else(|| schema, Arc::clone);
         let session = config.session();
         Self {
-            files,
+            table,
             storage,
             schema: final_schema,
             total_rows,
@@ -585,13 +630,30 @@ impl ScandalTableProvider {
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
         let session = config.session();
-        let file = ScandalFile::new(format.file_format(&session, &config, !storage.is_local())?);
+        let format = format.file_format(&session, &config, !storage.is_local())?;
+        let dtype = session
+            .arrow()
+            .from_arrow_schema(config.arrow_schema.as_ref().unwrap_or(&schema))
+            .map_err(vortex_to_df_err)?;
+        // No file is opened: each opens when a scan reaches it. The exec rebinds each file's
+        // plan to the file's own type, so a file need not have the schema's.
+        let plan = storage
+            .object_specs(config.runtime.as_ref())
+            .into_iter()
+            .fold(
+                Directory::new(dtype).accepting_other_types(),
+                |directory, object| directory.unopened(object, Arc::clone(&format)),
+            )
+            .into_plan();
+        let table = ScandalTable::new(plan)
+            .with_formats(format.name())
+            .with_deletes(config.has_deletes);
         let final_schema = config
             .arrow_schema
             .as_ref()
             .map_or_else(|| normalize_exposed_schema(&schema), Arc::clone);
         Ok(Self {
-            files: vec![file; storage.num_files()].into(),
+            table,
             storage,
             schema: final_schema,
             total_rows: 0,
@@ -604,11 +666,10 @@ impl ScandalTableProvider {
         })
     }
 
-    /// The table's files, in scan order: each one's format and, when registration kept it,
-    /// its metadata.
+    /// The table's plan.
     #[must_use]
-    pub const fn files(&self) -> &Arc<[ScandalFile]> {
-        &self.files
+    pub const fn table(&self) -> &ScandalTable {
+        &self.table
     }
 
     /// Opens a single local file via `LocalFileDriver` (`pread` fast path), reading its metadata
@@ -724,22 +785,6 @@ impl ScandalTableProvider {
         Self::try_from_object_store(format, store, entries, config).await
     }
 
-    /// Opens an Apache Iceberg v3 table from its manifest entries: files the manifest prunes are
-    /// never read, and deletion vectors are read only by scans that keep their file.
-    #[cfg(feature = "iceberg")]
-    pub async fn try_from_iceberg_partitions(
-        store: Arc<dyn ObjectStore>,
-        entries: impl IntoIterator<Item = crate::IcebergPartitionEntry>,
-        config: ScandalTableConfig,
-    ) -> DFResult<Self> {
-        Self::try_from_mixed(
-            store,
-            entries.into_iter().map(ScandalPartition::Iceberg),
-            config,
-        )
-        .await
-    }
-
     /// Opens an Apache ORC table of single-stripe objects on `store`.
     #[cfg(feature = "orc")]
     pub async fn try_from_orc_object_store(
@@ -790,8 +835,8 @@ impl ScandalTableProvider {
         .await
     }
 
-    /// Opens a table whose files on `store` each have their own format (Vortex, Parquet,
-    /// Iceberg, ORC, DuckDB, or a caller's), served through one [`ScandalExec`].
+    /// Opens a table whose files on `store` each have their own format (Vortex, Parquet, ORC,
+    /// DuckDB, or a caller's), served through one [`ScandalExec`].
     pub async fn try_from_mixed(
         store: Arc<dyn ObjectStore>,
         partitions: impl IntoIterator<Item = ScandalPartition>,
@@ -824,29 +869,22 @@ impl ScandalTableProvider {
         }))
         .await?;
         let mut objects = Vec::with_capacity(resolved.len());
-        let mut sidecars = Vec::new();
         let mut pending = Vec::with_capacity(resolved.len());
         for file in resolved {
             objects.push(file.object);
-            sidecars.extend(file.sidecars);
             pending.push(PendingFile {
                 format: file.format,
-                describe: file.describe,
                 has_deletes: file.has_deletes,
             });
         }
-        let storage = ScandalStorage::ObjectStore {
-            store,
-            objects: objects.into(),
-            sidecars: sidecars.into(),
-        };
+        let storage = ScandalStorage::object_store(store, objects);
         Self::register(storage, pending, config).await
     }
 
     /// The table's files' format names, distinct, in file order (`"parquet+vortex"`).
     #[must_use]
-    pub fn format_names(&self) -> String {
-        format_names(&self.files)
+    pub fn format_names(&self) -> &str {
+        self.table.format_names()
     }
 
     /// Backing storage specification.
@@ -892,18 +930,6 @@ impl ScandalTableProvider {
     pub const fn runtime(&self) -> Option<&Arc<ScanRuntime>> {
         self.config.runtime()
     }
-}
-
-/// The distinct format names of `files`, in file order, joined by `+`.
-pub(crate) fn format_names(files: &[ScandalFile]) -> String {
-    let mut names: Vec<&str> = Vec::new();
-    for file in files {
-        let name = file.format().name();
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names.join("+")
 }
 
 #[async_trait]
@@ -996,7 +1022,7 @@ impl TableProvider for ScandalTableProvider {
             target_partitions
         };
         let exec = ScandalExec::try_new(
-            Arc::clone(&self.files),
+            self.table.clone(),
             self.storage.clone(),
             Arc::clone(&self.schema),
             proj_vec,
@@ -1036,7 +1062,6 @@ mod tests {
     use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutPayload};
     use parquet::arrow::ArrowWriter;
     use scandal::cache::{MemoryKvCache, PlanCacheIdentity, ScanKvCache};
-    use scandal::plan::Plan;
     use tempfile::NamedTempFile;
 
     use super::{
@@ -1045,18 +1070,6 @@ mod tests {
     };
     use crate::exec::ScandalExec;
     use crate::formats::ScandalFormat;
-
-    fn collect_cache_identities(plan: &Arc<Plan>, out: &mut Vec<PlanCacheIdentity>) {
-        if let Some(id) = plan.cache_identity() {
-            out.push(id);
-            return;
-        }
-        if let Plan::Concat { children, .. } = plan.as_ref() {
-            for child in children {
-                collect_cache_identities(child, out);
-            }
-        }
-    }
 
     #[test]
     fn object_identity_from_meta_and_local_metadata_carry_version_tokens()
@@ -1173,10 +1186,12 @@ mod tests {
             .ok_or("expected attached kv_cache")?;
         assert!(Arc::ptr_eq(attached_kv, &kv));
 
-        let (lowered_plan, _, _, _, _, _) =
-            scandal_exec.open_plan_with_zone_cols(&[], false).await?;
-        let mut ids = Vec::new();
-        collect_cache_identities(&lowered_plan, &mut ids);
+        let opened = scandal_exec.open_plan_with_zone_cols(&[], false).await?;
+        let ids: Vec<PlanCacheIdentity> = opened
+            .parts
+            .iter()
+            .filter_map(|part| part.cache_identity())
+            .collect();
         assert!(
             !ids.is_empty(),
             "lowered Parquet plan from ScandalExec must carry PlanCacheIdentity"

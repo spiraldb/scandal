@@ -57,6 +57,7 @@ use scandal::compile::{
     Blueprint, DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason,
     ZoneStats,
 };
+use scandal::format::ScanRequest;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
     ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
@@ -875,8 +876,12 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
         Some(pred_div),
         ColMask::from_indices(vec![FieldId(1)]),
     )?);
-    let scan =
-        Scan::open_with_scheduler(root_plan, Arc::clone(&bp), scheduler, OrderMode::RowOrdered);
+    let scan = Scan::open_with_scheduler(
+        root_plan,
+        ScanRequest::new(Arc::clone(&bp)),
+        scheduler,
+        OrderMode::RowOrdered,
+    );
     let (batches, _, _) = drive_scan_sans_io(&scan)?;
     assert_eq!(batches.len(), 1);
     let mut ctx = make_exec_ctx();
@@ -909,7 +914,12 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
             c1: payload_plan2,
         }),
     });
-    let bad_scan = Scan::open_with_scheduler(bad_root, bp, bad_sched, OrderMode::RowOrdered);
+    let bad_scan = Scan::open_with_scheduler(
+        bad_root,
+        ScanRequest::new(bp),
+        bad_sched,
+        OrderMode::RowOrdered,
+    );
     let err = drive_scan_sans_io(&bad_scan).expect_err("live denom == 0 must fail");
     assert!(
         err.to_string().contains("Division by zero"),
@@ -994,8 +1004,12 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project(
         }),
     });
 
-    let scan_miss =
-        Scan::open_with_scheduler(root_miss, bp_miss, sched_miss, OrderMode::RowOrdered);
+    let scan_miss = Scan::open_with_scheduler(
+        root_miss,
+        ScanRequest::new(bp_miss),
+        sched_miss,
+        OrderMode::RowOrdered,
+    );
     let (miss_batches, miss_phys_reads, _) = drive_scan_sans_io(&scan_miss)?;
     assert!(
         miss_batches.is_empty(),
@@ -1057,7 +1071,12 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project(
             c1: payload_plan2,
         }),
     });
-    let scan_hit = Scan::open_with_scheduler(root_hit, bp_hit, sched_hit, OrderMode::RowOrdered);
+    let scan_hit = Scan::open_with_scheduler(
+        root_hit,
+        ScanRequest::new(bp_hit),
+        sched_hit,
+        OrderMode::RowOrdered,
+    );
     let (hit_batches, _, _) = drive_scan_sans_io(&scan_hit)?;
     assert_eq!(codes_reads2.load(Ordering::Relaxed), 1);
     assert_eq!(ch_hit_calls.load(Ordering::Relaxed), 1);
@@ -1198,7 +1217,7 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
     let bp_agg = Arc::new(Blueprint::compile_aggregates(None, vec![req_max.clone()]));
     let scan_clean = Scan::open_with_scheduler(
         zoned_clean_plan,
-        Arc::clone(&bp_agg),
+        ScanRequest::new(Arc::clone(&bp_agg)),
         sched_clean,
         OrderMode::RowOrdered,
     );
@@ -1286,8 +1305,12 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         }),
     });
 
-    let scan_mixed =
-        Scan::open_with_scheduler(zoned_mixed_plan, bp_agg, sched_mixed, OrderMode::RowOrdered);
+    let scan_mixed = Scan::open_with_scheduler(
+        zoned_mixed_plan,
+        ScanRequest::new(bp_agg),
+        sched_mixed,
+        OrderMode::RowOrdered,
+    );
     let (_, mixed_phys_reads, mixed_aggs) = drive_scan_sans_io(&scan_mixed)?;
     assert_eq!(
         h0_reads.load(Ordering::Relaxed),

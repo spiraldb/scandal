@@ -30,7 +30,7 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
 use self::floats::sanitize_floats;
-use super::super::ParquetFileMetadata;
+use super::super::ParquetFile;
 use crate::ParquetStatsExtractor;
 
 /// One column's zones as columns. Bounds are sanitized: `NaN` bounds dropped, float zeros
@@ -77,7 +77,7 @@ struct Leaf<'a> {
     order_sound: bool,
 }
 
-impl ParquetFileMetadata {
+impl ParquetFile {
     /// Column `col`'s zone table at the grain [`column_zones`](Self::column_zones) picks, or
     /// `None` when the column needs the scalar path (no row groups, nested, unconvertible).
     /// With `bounds_suffice` (see [`ZoneTable::bounds_suffice`]) pages qualify though their

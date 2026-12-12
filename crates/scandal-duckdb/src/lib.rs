@@ -53,7 +53,6 @@ mod convert;
 pub mod duckdb;
 mod exporter;
 mod ffi;
-mod file_plan;
 mod file_reader;
 mod formats;
 mod native_io;

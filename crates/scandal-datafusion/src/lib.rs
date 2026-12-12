@@ -56,7 +56,7 @@ pub use optimizer::{
 #[cfg(feature = "probe")]
 pub use probe_exec::{ScandalSortedProbeExec, ScandalSortedProbeTelemetry};
 pub use provider::{
-    ScandalFile, ScandalObjectEntry, ScandalStorage, ScandalTableConfig, ScandalTableProvider,
+    ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider,
     default_scandal_session,
 };
 pub use rules::{

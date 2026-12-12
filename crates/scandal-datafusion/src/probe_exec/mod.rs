@@ -33,10 +33,9 @@ use datafusion::physical_plan::{
 use futures::TryStreamExt;
 use futures::future::try_join_all;
 use parking_lot::Mutex;
-use scandal::format::FileOpenOptions;
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::kernel::{ProbeKey, SortDirection, SortOrder, ZoneKeySpan};
-use scandal::plan::{ColMask, FieldId, IoCx};
+use scandal::plan::{ColMask, FieldId};
 use scandal::probe::sorted::{MatchMode, SortedProbe, SortedProbeProgress, SortedProbeStats};
 use scandal_tokio::SharedIoPump;
 use tokio::sync::OnceCell;
@@ -47,7 +46,7 @@ use vortex_session::VortexSession;
 mod cached;
 
 use crate::exec::{ScandalExec, reconcile_batch};
-use crate::provider::{drive_with_pump, register_storage_objects, vortex_to_df_err};
+use crate::provider::{register_storage_objects, vortex_to_df_err};
 
 /// Telemetry snapshot recorded by [`ScandalSortedProbeExec`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -355,7 +354,7 @@ impl ScandalSortedProbeExec {
         };
         let scheduler = Arc::new(IoScheduler::new(effective_limits, src_cfg.build_budget()));
         let coalesce = src_cfg.effective_coalesce(storage);
-        let (io_driver, obj_specs) =
+        let (io_driver, _) =
             register_storage_objects(storage, &scheduler, coalesce).map_err(vortex_to_df_err)?;
         let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
 
@@ -373,46 +372,19 @@ impl ScandalSortedProbeExec {
         };
         let proj_mask = ColMask::from_indices(proj_ids);
         let target_parts = self.output_partitions.max(1);
-        let splits_per_file = target_parts.div_ceil(obj_specs.len().max(1)).max(1);
-
-        let mut all_probes: Vec<SortedProbe<K>> = Vec::with_capacity(target_parts);
-
-        for (&(obj_id, _, _), source_file) in obj_specs.iter().zip(self.probe_source.files().iter())
-        {
-            let file = match source_file.metadata() {
-                Some(file) => Arc::clone(file),
-                None => {
-                    // A probe skips by the key's finest zones, so read what answers them now,
-                    // for the key alone: planning reads the projection's page locations.
-                    let scope = scheduler.scope();
-                    let mut io_session = scheduler.session(&scope);
-                    let mut io = IoCx::new(&scheduler, &mut io_session, Some(&scope));
-                    let options = FileOpenOptions {
-                        finest_zones: vec![self.probe_key_col],
-                        ..FileOpenOptions::default()
-                    };
-                    drive_with_pump(
-                        source_file.format().open_with(obj_id, options, &mut io),
-                        &pump,
-                    )
-                    .await
-                    .map_err(vortex_to_df_err)?
-                }
-            };
-            let probes = self
-                .plan_cached_probes::<K>(
-                    file.as_ref(),
-                    obj_id,
-                    &proj_mask,
-                    &sorted_keys,
-                    src_cfg.target_morsel_rows,
-                    splits_per_file,
-                    &scheduler,
-                    &pump,
-                )
-                .await?;
-            all_probes.extend(probes);
-        }
+        // An unopened file opens as the probe plans it, reading the footer alone: planning reads
+        // the key's finest zones, which the probe asks for in its request.
+        let all_probes = self
+            .plan_table_probes::<K>(
+                self.probe_source.table().plan(),
+                &proj_mask,
+                &sorted_keys,
+                src_cfg.target_morsel_rows,
+                target_parts,
+                &scheduler,
+                &pump,
+            )
+            .await?;
 
         let mut queues: Vec<VecDeque<SortedProbe<K>>> =
             (0..target_parts).map(|_| VecDeque::new()).collect();

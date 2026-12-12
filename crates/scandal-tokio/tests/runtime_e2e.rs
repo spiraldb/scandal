@@ -25,6 +25,7 @@
 )]
 
 mod runtime_suite {
+    use scandal::format::ScanRequest;
     use std::future::poll_fn;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1111,7 +1112,12 @@ mod runtime_suite {
         )?);
 
         let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let scan = Scan::open_with_scheduler(root_plan, bp, sched, OrderMode::RowOrdered);
+        let scan = Scan::open_with_scheduler(
+            root_plan,
+            ScanRequest::new(bp),
+            sched,
+            OrderMode::RowOrdered,
+        );
         let mut worker = scan.worker();
         let mut exec_ctx = scan.session().create_execution_ctx();
         let mut out_vals = Vec::new();

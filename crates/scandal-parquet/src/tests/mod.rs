@@ -39,6 +39,7 @@ use crate::{
     ParquetPlanBuilder, ParquetSchemaMap, ParquetSession, ParquetStatsExtractor, ParquetZoneSource,
     is_all_dictionary_encoded,
 };
+use scandal::format::ScanRequest;
 
 /// Drives an async sans-IO future to completion against an in-memory `Bytes` buffer via `ParquetIoPump`.
 pub(super) fn run_sans_io<T, F: Future<Output = VortexResult<T>>>(
@@ -610,7 +611,12 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
 
     // Run full 4-worker `Scan` over all 6 columns and verify all 128 rows emit cleanly!
     let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
-    let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
+    let scan = Scan::open_with_scheduler(
+        plan,
+        ScanRequest::new(bp),
+        Arc::clone(&scheduler),
+        OrderMode::RowOrdered,
+    );
     let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
     let mut emitted_rows = 0usize;
     loop {
@@ -677,7 +683,12 @@ fn eager_int96_timestamp_decode() -> VortexResult<()> {
     ));
     let plan = ParquetPlanBuilder::with_default_session(obj_id).build(meta)?;
     let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
-    let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered);
+    let scan = Scan::open_with_scheduler(
+        plan,
+        ScanRequest::new(bp),
+        Arc::clone(&scheduler),
+        OrderMode::Unordered,
+    );
     let mut worker = scan.worker();
     let mut total = 0usize;
     for _ in 0..16 {

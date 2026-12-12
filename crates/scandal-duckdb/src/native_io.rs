@@ -331,6 +331,7 @@ pub struct RegisteredObject {
 }
 
 impl RegisteredObject {
+    #[cfg(test)]
     pub(crate) fn id(&self) -> ObjectId {
         self.object_id
     }

@@ -14,11 +14,12 @@ use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_error::{VortexResult, vortex_err};
 
 use scandal::compile::Blueprint;
-use scandal::format::{FileMetadata, FileScanRequest, ScanHints, ZoneGrain};
+use scandal::format::{ScanHints, ScanRequest, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
+use scandal::plan::LazyNode;
 use scandal::plan::{AggRequest, ColMask, FieldId, IoCx, Plan, bound};
 
-use super::ParquetFileMetadata;
+use super::ParquetFile;
 use crate::ParquetSession;
 use crate::metadata::pq_err;
 use crate::tests::run_sans_io;
@@ -96,16 +97,20 @@ impl File {
         })
     }
 
-    fn open(&self, how: Open) -> VortexResult<(ParquetFileMetadata, usize)> {
+    fn open(&self, how: Open) -> VortexResult<(ParquetFile, usize)> {
         let scope = self.scheduler.scope();
         let mut session = self.scheduler.session(&scope);
         let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));
-        let (object, session) = (self.object, ParquetSession::new());
+        let object = &self
+            .scheduler
+            .object_spec(self.object)
+            .ok_or_else(|| vortex_err!("the object is not registered"))?;
+        let session = ParquetSession::new();
         let open = async {
             match how {
-                Open::FooterOnly => ParquetFileMetadata::open(object, session, &mut io).await,
+                Open::FooterOnly => ParquetFile::open(object, session, &mut io).await,
                 Open::Key => {
-                    ParquetFileMetadata::open_with_column_page_indexes(
+                    ParquetFile::open_with_column_page_indexes(
                         object,
                         &[FieldId(0)],
                         session,
@@ -113,9 +118,7 @@ impl File {
                     )
                     .await
                 }
-                Open::All => {
-                    ParquetFileMetadata::open_with_page_indexes(object, session, &mut io).await
-                }
+                Open::All => ParquetFile::open_with_page_indexes(object, session, &mut io).await,
             }
         };
         let (file, gets, _) = run_sans_io(&self.scheduler, &self.bytes, open)?;
@@ -123,7 +126,7 @@ impl File {
     }
 
     /// Plans `k BETWEEN lo AND hi`, projecting `v`.
-    fn plan(&self, file: &ParquetFileMetadata, lo: i64, hi: i64) -> VortexResult<Planned> {
+    fn plan(&self, file: &ParquetFile, lo: i64, hi: i64) -> VortexResult<Planned> {
         let dtype = file.dtype().clone();
         let k = || bound::col("k", dtype.clone());
         let filter = bound::and(
@@ -135,7 +138,7 @@ impl File {
             Some(filter),
             ColMask::from_indices(vec![FieldId(1)]),
         )?;
-        let request = FileScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
+        let request = ScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
             expected_workers: 4,
             ..ScanHints::default()
         });
@@ -145,16 +148,16 @@ impl File {
         let (file_plan, gets, bytes) = run_sans_io(
             &self.scheduler,
             &self.bytes,
-            file.plan(self.object, &request, &mut io),
+            file.plan_file(&request, &mut io),
         )?;
         Ok((file_plan.plan.row_count(), gets, bytes))
     }
 
     /// Plans every row by row address, as top-k hydration does, returning the plan's morsel
     /// count and the reads planning took.
-    fn plan_row_addresses(&self, file: &ParquetFileMetadata) -> VortexResult<(usize, usize)> {
+    fn plan_row_addresses(&self, file: &ParquetFile) -> VortexResult<(usize, usize)> {
         let blueprint = Blueprint::compile(file.dtype(), None, ColMask::all())?;
-        let request = FileScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
+        let request = ScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
             row_address: true,
             random_access: true,
             ..ScanHints::default()
@@ -165,7 +168,7 @@ impl File {
         let (file_plan, gets, _) = run_sans_io(
             &self.scheduler,
             &self.bytes,
-            file.plan(self.object, &request, &mut io),
+            file.plan_file(&request, &mut io),
         )?;
         Ok((morsels(&file_plan.plan)?, gets))
     }
@@ -183,7 +186,7 @@ fn morsels(plan: &Arc<Plan>) -> VortexResult<usize> {
     }
 }
 
-fn min_max(file: &ParquetFileMetadata, col: FieldId) -> VortexResult<Vec<AggRequest>> {
+fn min_max(file: &ParquetFile, col: FieldId) -> VortexResult<Vec<AggRequest>> {
     [
         Min.bind(NumericalAggregateOpts::default()),
         Max.bind(NumericalAggregateOpts::default()),
@@ -286,7 +289,7 @@ fn key_only_open_answers_the_key_by_page_and_plans_like_resident() -> VortexResu
         "the key's page indexes must come from the footer tail"
     );
     // Asks min and max, or max alone so an answer is not memoized, of column `col`.
-    let finest = |file: &ParquetFileMetadata, col: FieldId, max_only: bool| {
+    let finest = |file: &ParquetFile, col: FieldId, max_only: bool| {
         let requests = min_max(file, col)?;
         let requests = if max_only {
             &requests[1..]

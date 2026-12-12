@@ -29,6 +29,7 @@ use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::host::HostScanTelemetry;
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult};
 use scandal::kernel::{LateMaterializationMode, ObjectLatencyProfile};
@@ -103,8 +104,13 @@ fn run_vortex_s3_scan(
     options: ScanOptions,
     profile: ObjectLatencyProfile,
 ) -> VortexResult<(Vec<i64>, VortexSimStats, HostScanTelemetry)> {
-    let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered)
-        .with_options(options);
+    let scan = Scan::open_with_scheduler(
+        plan,
+        ScanRequest::new(bp),
+        Arc::clone(&scheduler),
+        OrderMode::RowOrdered,
+    )
+    .with_options(options);
     let mut worker = scan.worker();
     let mut exec_ctx = session.create_execution_ctx();
     let mut out_prices = Vec::new();

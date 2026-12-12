@@ -373,7 +373,7 @@ mod tests {
         }
         fn expand(
             &self,
-            _query: &ScanQuery,
+            _request: &crate::format::ScanRequest,
             _io: &mut IoCx<'_>,
         ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
             panic!("expand must not be called when prune() returns Prune");

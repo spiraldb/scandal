@@ -11,9 +11,9 @@ use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 
-use super::DuckDbFileMetadata;
+use super::DuckDbFile;
 
-impl DuckDbFileMetadata {
+impl DuckDbFile {
     /// Answers `request` from statistics, or `None` when any zone cannot.
     pub(super) fn summarize_from_statistics(&self, request: &AggRequest) -> Option<Scalar> {
         if request.is_row_count() {

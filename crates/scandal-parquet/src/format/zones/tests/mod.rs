@@ -18,7 +18,8 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader, SortingColumn};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::format::{FileMetadata, ZoneAnswers, ZoneGrain};
+use scandal::format::{ZoneAnswers, ZoneGrain};
+use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IsSortedDescending,
     NumericalAggregateOpts,
@@ -32,7 +33,7 @@ use vortex_array::scalar::Scalar;
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_err};
 
-use super::super::{PageIndexes, ParquetFileMetadata};
+use super::super::{PageIndexes, ParquetFile};
 use crate::metadata::pq_err;
 use crate::{ParquetSchemaMap, ParquetSession};
 
@@ -46,7 +47,7 @@ const ASCENDING: usize = 3;
 const DESCENDING: usize = 4;
 
 /// The file, its row groups' row ranges and its pages' row ranges.
-type Written = (ParquetFileMetadata, Vec<Range<usize>>, Vec<Range<usize>>);
+type Written = (ParquetFile, Vec<Range<usize>>, Vec<Range<usize>>);
 
 /// How a test file is written and read back.
 struct Spec {
@@ -147,7 +148,8 @@ fn read_back(bytes: Bytes, n: usize, page_index: bool) -> VortexResult<Written> 
     let session = ParquetSession::new();
     let mut schema_map = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?;
     let _ = schema_map.refresh_metadata(&metadata);
-    let file = ParquetFileMetadata {
+    let file = ParquetFile {
+        object: scandal::io::ObjectSpec::nvme("test.parquet", None),
         metadata,
         schema_map,
         file_len: u64::try_from(bytes.len()).unwrap_or(0),
@@ -160,7 +162,7 @@ fn read_back(bytes: Bytes, n: usize, page_index: bool) -> VortexResult<Written> 
 }
 
 /// The requests sort elimination asks, all over column `col`.
-fn requests(file: &ParquetFileMetadata, col: usize) -> VortexResult<Vec<AggRequest>> {
+fn requests(file: &ParquetFile, col: usize) -> VortexResult<Vec<AggRequest>> {
     let sorted = IsSortedOptions { strict: false };
     [
         Min.bind(NumericalAggregateOpts::default()),
@@ -174,7 +176,7 @@ fn requests(file: &ParquetFileMetadata, col: usize) -> VortexResult<Vec<AggReque
     .collect()
 }
 
-fn ask(file: &ParquetFileMetadata, grain: ZoneGrain) -> VortexResult<ZoneAnswers> {
+fn ask(file: &ParquetFile, grain: ZoneGrain) -> VortexResult<ZoneAnswers> {
     file.zone_aggregates(&requests(file, 0)?, grain)
         .ok_or_else(|| vortex_err!("no zone answers at {grain:?}"))
 }
@@ -484,7 +486,7 @@ fn write_column(
 
 /// The brute-force min and max of each zone of `k`, as nullable scalars of `k`'s file dtype.
 fn expected_extrema(
-    file: &ParquetFileMetadata,
+    file: &ParquetFile,
     k: &ArrowArrayRef,
     zones: &[Range<usize>],
 ) -> VortexResult<Vec<(Scalar, Scalar)>> {

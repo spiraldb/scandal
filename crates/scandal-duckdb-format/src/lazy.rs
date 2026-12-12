@@ -216,9 +216,10 @@ impl LazyNode for DuckDbLazyRowGroup {
 
     fn expand<'a>(
         &'a self,
-        query: &'a scandal::plan::ScanQuery,
+        request: &'a scandal::format::ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        let query = &*request.query_for(self.dtype());
         let col_indices =
             FieldMaskOps::resolve_struct_indices(&self.table.struct_dtype, &query.field_masks);
         let header = match self.table.header_copy(&self.meta_store) {
@@ -346,7 +347,7 @@ impl LazyNode for DuckDbLazyTable {
 
     fn expand<'a>(
         &'a self,
-        _query: &'a scandal::plan::ScanQuery,
+        _request: &'a scandal::format::ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         if let Some(existing) = self.cached_plan.read().as_ref() {

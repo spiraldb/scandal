@@ -18,10 +18,10 @@ use vortex_error::VortexResult;
 use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::zoned::Zoned;
 
-use super::VortexFileMetadata;
+use super::VortexFileNode;
 use super::zone_stats::{proven_sorted, scalar_to_u64};
 
-impl VortexFileMetadata {
+impl VortexFileNode {
     /// Answers `requests` over their shared column zone-table-wise: straight from the column's
     /// zone map where it has one, request by request falling back to scalar zone statistics for
     /// questions the table doesn't answer column-wise. `None` when the requests share no column

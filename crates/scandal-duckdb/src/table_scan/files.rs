@@ -3,31 +3,26 @@
 
 //! [`TableFiles`]: a table-scan function's files, read through one [`FileFormat`].
 //!
-//! Binding opens only the first file, whose type becomes the table's. Each query then plans every
-//! file as a lazy node of one `Plan::Concat`: a file whose metadata a scan already opened plans
-//! from it; any other opens when a worker reaches it, and must have the table's type.
+//! Binding opens only the first file, whose type becomes the table's. Each query then scans the
+//! table as one core [`Directory`] plan: a file a scan already opened is its format's node; any
+//! other opens when a worker reaches it, and must have the table's type.
 
 use std::fmt;
 use std::sync::Arc;
 
-use futures::FutureExt as _;
-use futures::future::BoxFuture;
+use scandal::format::Directory;
 use scandal::format::FileFormat;
 use scandal::format::FileOpenOptions;
-use scandal::format::FileScanRequest;
-use scandal::io::ObjectId;
+use scandal::format::KeepOpened;
 use scandal::io::ObjectSpec;
 use scandal::plan::AggRequest;
 use scandal::plan::IoCx;
 use scandal::plan::LazyNode;
 use scandal::plan::Plan;
-use scandal::plan::ScanQuery;
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
-use vortex::error::vortex_bail;
 
 use super::cache::MetadataCache;
-use crate::file_plan::OpenedFile;
 use crate::native_io::DuckDbIo;
 use crate::scan_v3::is_remote_path;
 
@@ -64,13 +59,17 @@ impl TableFiles {
             Some(metadata) => metadata,
             None => {
                 let version = MetadataCache::version(&first_path);
-                let object = io.register_object(file_spec(&first_path));
+                // Registered for as long as the open reads: the handle maps the object to the file.
+                let _object = io.register_object(file_spec(&first_path));
                 let scheduler = Arc::clone(io.scheduler());
                 let scope = scheduler.scope();
                 let mut session = scheduler.session(&scope);
                 let mut cx = IoCx::new(&scheduler, &mut session, Some(&scope));
-                let metadata =
-                    io.block_on(format.open_with(object.id(), open_options(), &mut cx))?;
+                let metadata = io.block_on(format.open_with(
+                    &file_spec(&first_path),
+                    open_options(),
+                    &mut cx,
+                ))?;
                 opened.insert(&first_path, version, &metadata);
                 metadata
             }
@@ -97,80 +96,32 @@ impl TableFiles {
         self.first_file_rows
     }
 
-    /// The file at `path`, whose reads go to `object` on the query's scheduler, as the scan's
-    /// lazy plan of it for `request`. Opens nothing.
-    pub(crate) fn lazy_file(
-        self: &Arc<Self>,
-        path: &Arc<str>,
-        object: ObjectId,
-        request: &Arc<FileScanRequest>,
-    ) -> Arc<Plan> {
-        let node: Arc<dyn LazyNode> = match self
-            .opened
-            .get(path)
-            .filter(|metadata| metadata.dtype() == &self.dtype)
-        {
-            Some(metadata) => Arc::new(OpenedFile::new(metadata, object, Arc::clone(request))),
-            None => Arc::new(UnopenedFile {
-                table: Arc::clone(self),
-                path: Arc::clone(path),
-                object,
-                request: Arc::clone(request),
-            }),
-        };
-        Arc::new(Plan::Lazy(node))
-    }
-}
-
-/// A table file no scan has opened yet: opened, checked against the table's type and kept when
-/// a worker reaches it.
-#[derive(Debug)]
-struct UnopenedFile {
-    table: Arc<TableFiles>,
-    path: Arc<str>,
-    object: ObjectId,
-    request: Arc<FileScanRequest>,
-}
-
-impl UnopenedFile {
-    async fn open(&self, query: &ScanQuery, io: &mut IoCx<'_>) -> VortexResult<Arc<Plan>> {
-        let table = &self.table;
-        let version = MetadataCache::version(&self.path);
-        let metadata = table
-            .format
-            .open_with(self.object, open_options(), io)
-            .await?;
-        if metadata.dtype() != &table.dtype {
-            vortex_bail!(
-                "{} has type {}, which does not match the table's type {} (from its first file)",
-                self.path,
-                metadata.dtype(),
-                table.dtype
-            );
+    /// The table as one plan: its files at `paths`, in table order, each the node a scan
+    /// already opened (when it has the table's type) or one that opens when a worker reaches it.
+    /// Opens nothing; files opened while scanning are kept for later scans.
+    pub(crate) fn plan(self: &Arc<Self>, paths: &[Arc<str>]) -> Arc<Plan> {
+        let mut directory = Directory::new(self.dtype.clone())
+            .with_unopened_rows(self.first_file_rows)
+            .keeping_opened(Arc::clone(self) as Arc<dyn KeepOpened>);
+        for path in paths {
+            directory = match self
+                .opened
+                .get(path)
+                .filter(|file| file.dtype() == &self.dtype)
+            {
+                Some(file) => directory.opened(file),
+                None => directory.unopened(file_spec(path), Arc::clone(&self.format)),
+            };
         }
-        table.opened.insert(&self.path, version, &metadata);
-        OpenedFile::new(metadata, self.object, Arc::clone(&self.request))
-            .into_plan(Some(Arc::new(query.clone())), io)
-            .await
+        directory.into_plan()
     }
 }
 
-impl LazyNode for UnopenedFile {
-    /// The first file's rows, as an estimate.
-    fn row_count(&self) -> u64 {
-        self.table.first_file_rows
-    }
-
-    fn dtype(&self) -> &DType {
-        &self.table.dtype
-    }
-
-    fn expand<'a>(
-        &'a self,
-        query: &'a ScanQuery,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        self.open(query, io).boxed()
+impl KeepOpened for TableFiles {
+    fn keep(&self, object: &ObjectSpec, file: &Arc<dyn LazyNode>) {
+        let path: Arc<str> = Arc::clone(&object.identity.location);
+        self.opened
+            .insert(&path, MetadataCache::version(&path), file);
     }
 }
 

@@ -31,6 +31,7 @@ use scandal::cache::{
     SecondHitPolicy,
 };
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::plan::{AggRequest, BoundExpression, Emit, NumericalAggregateOpts, col, lit, lt};
 use scandal::{
     CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Scan,
@@ -248,7 +249,7 @@ async fn run_scan_once(
 
     let mut scan = Scan::open_with_scheduler(
         Arc::clone(plan),
-        Arc::clone(bp),
+        ScanRequest::new(Arc::clone(bp)),
         Arc::clone(&sched),
         OrderMode::Unordered,
     )

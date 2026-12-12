@@ -42,6 +42,7 @@ use roaring::RoaringTreemap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::budget::SegmentBudget;
 use scandal::compile::{Blueprint, ZoneStats};
+use scandal::format::ScanRequest;
 use scandal::host::HostIoDriver;
 use scandal::io::{PhysicalRead, ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::plan::{
@@ -473,7 +474,7 @@ async fn bench_host_shape_nvme(
         let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            bp,
+            ScanRequest::new(bp),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));
@@ -1077,7 +1078,7 @@ async fn bench_dynamic_filter_case(
         )?);
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            bp,
+            ScanRequest::new(bp),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));
@@ -1461,7 +1462,12 @@ async fn bench_row_limit_case(
             OrderMode::Unordered
         };
         let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
-        let mut scan_raw = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), order_mode);
+        let mut scan_raw = Scan::open_with_scheduler(
+            plan,
+            ScanRequest::new(bp),
+            Arc::clone(&scheduler),
+            order_mode,
+        );
         if let Some(lim) = row_limit {
             scan_raw = scan_raw.with_row_limit(lim);
         }
@@ -2041,7 +2047,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
         });
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));
@@ -2315,7 +2321,7 @@ async fn bench_four_format_unified_stream(
 
         let scan = Arc::new(Scan::open_with_scheduler(
             unified_root,
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));

@@ -38,6 +38,7 @@ use parquet::basic::Compression;
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::host::HostIoDriver;
 use scandal::io::ReadBatchBuilder;
 use scandal::plan::{
@@ -1493,7 +1494,7 @@ async fn run_single_scandal_parquet(
     if let QueryMode::LineitemZeroIoAgg { expected_count } = mode {
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            blueprint,
+            ScanRequest::new(blueprint),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));
@@ -1574,7 +1575,7 @@ async fn run_single_scandal_parquet(
 
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
-        blueprint,
+        ScanRequest::new(blueprint),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     ));
@@ -2125,7 +2126,7 @@ async fn run_single_scandal_vortex(
     if let QueryMode::LineitemZeroIoAgg { expected_count } = mode {
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            blueprint,
+            ScanRequest::new(blueprint),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));
@@ -2182,7 +2183,7 @@ async fn run_single_scandal_vortex(
     let effective_workers = num_workers.max(1).min(count_plan_morsels(&plan).max(1));
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
-        blueprint,
+        ScanRequest::new(blueprint),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     ));

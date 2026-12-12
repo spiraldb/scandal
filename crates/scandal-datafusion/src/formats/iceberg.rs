@@ -1,18 +1,19 @@
-//! Iceberg manifest entries as table files: each becomes a [`scandal_iceberg::IcebergDataFile`],
-//! answered from the manifest and planned through its data file's own format.
+//! Iceberg manifest entries as the data files of one [`scandal_iceberg::IcebergTable`], each
+//! answered from its manifest entry and planned through its data file's own format.
 
 use std::sync::Arc;
 
 use object_store::path::Path as ObjectPath;
 use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
-use scandal::format::FileMetadata;
+use scandal::format::FileFormat;
 use scandal::io::ObjectSpec;
 use scandal::plan::FieldId;
 use scandal_iceberg::{IcebergDataFile, IcebergDeletes, IcebergManifestEntry, PuffinDvLocation};
+use vortex_array::dtype::DType;
 use vortex_session::VortexSession;
 
-use super::{PartitionFile, ScandalFormat};
+use super::ScandalFormat;
 use crate::provider::{ScandalObjectEntry, ScandalTableConfig};
 
 /// The format an Iceberg data file is stored in.
@@ -126,38 +127,40 @@ impl IcebergPartitionEntry {
         self
     }
 
-    /// The entry as a table file: never opened at registration, described by its manifest.
-    pub(super) fn into_file(
-        self,
+    /// The format the data file is stored in.
+    pub(crate) fn format(
+        &self,
         session: &VortexSession,
         config: &ScandalTableConfig,
-    ) -> datafusion::common::Result<PartitionFile> {
-        let format = ScandalFormat::from(self.data_format).file_format(session, config, true)?;
+    ) -> datafusion::common::Result<Arc<dyn FileFormat>> {
+        ScandalFormat::from(self.data_format).file_format(session, config, true)
+    }
+
+    /// The object of the file's deletion vector, if it has one.
+    pub(crate) fn deletes_object(&self) -> Option<ScandalObjectEntry> {
+        self.puffin_dv.as_ref().map(IcebergPuffinLocation::object)
+    }
+
+    /// The entry as a data file of a table of type `dtype`, described by its manifest entry
+    /// alone, never opened: its data at `data`, stored in `format`.
+    pub(crate) fn into_data_file(
+        self,
+        data: ObjectSpec,
+        format: Arc<dyn FileFormat>,
+        dtype: &DType,
+    ) -> IcebergDataFile {
         let mut manifest = IcebergManifestEntry::new(self.row_count);
         for (column, stats) in self.bounds {
             manifest = manifest.with_column_bounds(column, stats);
         }
-        let sidecar = self.puffin_dv.as_ref().map(IcebergPuffinLocation::object);
-        if let (Some(dv), Some(object)) = (&self.puffin_dv, &sidecar) {
+        if let Some(dv) = &self.puffin_dv {
+            let object = dv.object();
             manifest = manifest.with_deletes(IcebergDeletes::PuffinDv(PuffinDvLocation {
                 object: ObjectSpec::new(object.object_identity(), 128, None, object.size),
                 offset: dv.offset,
                 length: dv.length,
             }));
         }
-        let data_format = Arc::clone(&format);
-        Ok(PartitionFile {
-            object: self.data_file,
-            format,
-            describe: Some(Arc::new(move |dtype| {
-                Arc::new(IcebergDataFile::new(
-                    manifest.clone(),
-                    dtype.clone(),
-                    Arc::clone(&data_format),
-                )) as Arc<dyn FileMetadata>
-            })),
-            has_deletes: sidecar.is_some(),
-            sidecars: sidecar.into_iter().collect(),
-        })
+        IcebergDataFile::new(data, manifest, dtype.clone(), format)
     }
 }

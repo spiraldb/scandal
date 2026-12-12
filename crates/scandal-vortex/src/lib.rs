@@ -104,7 +104,7 @@ pub use builder::{VortexPlanBuilder, open_footer_sans_io};
 pub use data_source::{VortexV3DataSource, VortexV3FileEntry};
 pub use dict::DictLowerer;
 pub use field_table::VortexFieldTable;
-pub use format::{VortexFileMetadata, VortexFormat, VortexScanParams, VortexZoneStatEntry};
+pub use format::{VortexFileNode, VortexFormat, VortexScanParams, VortexZoneStatEntry};
 pub use leaf::{FlatLowerer, VortexFlatLeaf};
 pub use list_pack::{ListLowerer, ListViewLowerer};
 pub use lowerer::{ChunkedLowerer, IndexedLowerer, StructLowerer};

@@ -69,7 +69,7 @@ Instead, ScanDAL separates **one shared columnar execution core** from a **finit
 - **`KeyStream`** is **control-flow-defining**: the driver must emit `NeedKeys { seek_hint }` when probe keys drain, hold back trailing duplicate key runs across batch boundaries, and advance persistent `FileCursor`s in key space. Separating `Probe::Sorted` keeps `Scan` dead simple while sharing almost every line of execution, caching, and I/O code through `MorselRunner`.
 
 ### `open()` Work-Stealing vs. `Scan::splitter(n)` Distributed Partitions
-- **`Scan::open(plan, blueprint, order_mode)`**: Returns a `Scan` whose `Scan::worker()` hands out $W$ `Send` `Worker`s stealing from one `Frontier` (ideal for standalone multi-core scans, DuckDB, DataFusion $N$-worker streams, ClickHouse).
+- **`Scan::open(plan, request, order_mode)`**: Returns a `Scan` of `plan` for a `ScanRequest` (its blueprint, hints and pruning sink, which every lazy expansion sees) whose `Scan::worker()` hands out $W$ `Send` `Worker`s stealing from one `Frontier` (ideal for standalone multi-core scans, DuckDB, DataFusion $N$-worker streams, ClickHouse).
 - **`Scan::splitter(plan, n)`** (`split/`): Returns an explicit `Splitter` state machine (`SplitProgress::{Blocked(Waiter), Done(Vec<Split>)}`) that expands only the minimal metadata hierarchy (manifests → files → row-group boundaries) required to balance $n$ serializable `Split`s for distributed executors (Spark / Trino / Ray), embedding pre-fetched metadata slices inside each `Split`.
 
 ---

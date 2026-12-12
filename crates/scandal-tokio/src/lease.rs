@@ -336,7 +336,7 @@ mod tests {
         let bp = Arc::new(Blueprint::project_all(&DType::Null, None));
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            bp,
+            scandal::format::ScanRequest::new(bp),
             Arc::clone(&sched),
             OrderMode::Unordered,
         ));

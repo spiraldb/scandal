@@ -12,7 +12,7 @@ pub mod writer;
 
 pub use block_cache::{OrcBlockCache, OrcBlockKey};
 pub use footer::OrcStripeLayout;
-pub use format::{OrcColumn, OrcColumnKind, OrcFileMetadata, OrcFormat};
+pub use format::{OrcColumn, OrcColumnKind, OrcFile, OrcFormat};
 pub use orc_group::OrcGroup;
 pub use stats::{ORC_ROW_INDEX_STRIDE, OrcRowIndexZoneSource};
 

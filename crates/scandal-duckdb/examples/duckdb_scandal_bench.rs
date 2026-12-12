@@ -30,6 +30,7 @@ use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
+use scandal::format::ScanRequest;
 
 struct QuerySpec {
     name: &'static str,
@@ -406,10 +407,9 @@ fn run_direct_scandal_vs_duckdb(
         drv.insert(oid, Arc::clone(&file), file_len);
         let scan = Scan::open_with_scheduler(
             Arc::clone(&li_plan),
-            Arc::clone(&bp_range),
+            ScanRequest::new(Arc::clone(&bp_range)),
             Arc::clone(&sched),
-            OrderMode::Unordered,
-        )
+            OrderMode::Unordered)
         .with_session(session.clone());
         let mut w = scan.worker();
         let mut total = 0_i64;
@@ -462,10 +462,9 @@ fn run_direct_scandal_vs_duckdb(
         drv.insert(oid, Arc::clone(&file), file_len);
         let scan = Scan::open_with_scheduler(
             Arc::clone(&li_plan),
-            Arc::clone(&bp_wide),
+            ScanRequest::new(Arc::clone(&bp_wide)),
             Arc::clone(&sched),
-            OrderMode::Unordered,
-        )
+            OrderMode::Unordered)
         .with_session(session.clone());
         let mut w = scan.worker();
         let mut exec_ctx = ExecutionCtx::new(session.clone());

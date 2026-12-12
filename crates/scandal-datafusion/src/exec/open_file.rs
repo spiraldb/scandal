@@ -1,68 +1,36 @@
-//! Planning one file of a scan through the declarative format API, whether registration kept
-//! its metadata or the scan opens it now.
+//! Planning a scan's table: expanding the table plan for the scan's request into parts placed in
+//! the table's row domain, whether each file's format opened it at registration or opens it now.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use datafusion::common::{DataFusionError, Result as DFResult};
-use scandal::format::{FilePlan, FileScanRequest};
-use scandal::io::ObjectId;
+use scandal::format::{PlanPart, ScanRequest};
 use scandal::plan::{IoCx, Plan};
-use scandal::scan::Scan;
 use scandal_tokio::SharedIoPump;
 
-use crate::provider::{ScandalFile, drive_with_pump, vortex_to_df_err};
+use crate::provider::{drive_with_pump, vortex_to_df_err};
 use crate::rules::runtime_bloom::wrap_vortex_plan_with_bloom_index;
-use crate::rules::topk_probe::wrap_file_plan_with_row_address;
+use crate::rules::topk_probe::wrap_plan_with_row_address;
 use crate::rules::{RuntimeBloomAttachment, VortexZoneBloomIndex};
 
-/// Plans each file of one scan from one [`FileScanRequest`]: from the file's metadata when
-/// registration kept it, otherwise from metadata its format opens now. Either way the file's
-/// format decides the plan; this adds only what the engine layers on top of every file's plan.
+/// Plans one scan's table from one [`ScanRequest`]: the table's nodes decide its plan,
+/// crediting what they pruned to the request's [`PrunedZones`]; this adds only what the engine
+/// layers on top of each part's plan, by the part's rows.
 pub(super) struct FilePlanner {
-    request: Arc<FileScanRequest>,
+    request: Arc<ScanRequest>,
+    /// How many of the table's files expand at once.
+    concurrency: usize,
     runtime_bloom: Option<Arc<RuntimeBloomAttachment>>,
     bloom_index: Option<Arc<VortexZoneBloomIndex>>,
-    pruned: Arc<PlanningPruned>,
-}
-
-/// Zones the files' formats pruned while planning, before the scan saw them.
-#[derive(Debug, Default)]
-pub(crate) struct PlanningPruned {
-    static_zones: AtomicU64,
-    dynamic_zones: AtomicU64,
-}
-
-impl PlanningPruned {
-    /// `zones` pruned by dynamic conjuncts before any file was planned.
-    pub(super) fn dynamic(zones: u64) -> Self {
-        Self {
-            static_zones: AtomicU64::new(0),
-            dynamic_zones: AtomicU64::new(zones),
-        }
-    }
-
-    fn record(&self, plan: &FilePlan) {
-        self.static_zones
-            .fetch_add(plan.static_zones_pruned, Ordering::Relaxed);
-        self.dynamic_zones
-            .fetch_add(plan.dynamic_zones_pruned, Ordering::Relaxed);
-    }
-
-    /// Credits the zones pruned so far to `scan`'s telemetry.
-    pub(crate) fn credit(&self, scan: &Scan) {
-        scan.record_static_zones_pruned(self.static_zones.load(Ordering::Acquire));
-        scan.record_dynamic_zones_pruned(self.dynamic_zones.load(Ordering::Acquire));
-    }
 }
 
 impl FilePlanner {
-    pub(super) const fn new(request: Arc<FileScanRequest>, pruned: Arc<PlanningPruned>) -> Self {
+    pub(super) const fn new(request: Arc<ScanRequest>, concurrency: usize) -> Self {
         Self {
             request,
+            concurrency,
             runtime_bloom: None,
             bloom_index: None,
-            pruned,
         }
     }
 
@@ -78,36 +46,41 @@ impl FilePlanner {
         self
     }
 
-    /// Plans `file`, file `file_idx` of the scan, registered as `object` on `io`'s scheduler.
+    /// Plans `table`, whose objects the scan registered on `io`'s scheduler, as its parts in
+    /// the table's row domain, each with what the engine layers on top: the zone bloom filters
+    /// the host keeps for the part's rows, and the rows' table row numbers as addresses.
     pub(super) async fn plan(
         &self,
-        file_idx: usize,
-        object: ObjectId,
-        file: &ScandalFile,
+        table: &Arc<Plan>,
         io: &mut IoCx<'_>,
         pump: &Arc<SharedIoPump>,
-    ) -> DFResult<Arc<Plan>> {
-        let metadata = match file.metadata() {
-            Some(metadata) => Arc::clone(metadata),
-            None => drive_with_pump(file.format().open(object, io), pump)
-                .await
-                .map_err(vortex_to_df_err)?,
-        };
-        let file_plan = drive_with_pump(metadata.plan(object, &self.request, io), pump)
-            .await
-            .map_err(vortex_to_df_err)?;
-        self.pruned.record(&file_plan);
-        let mut plan = wrap_vortex_plan_with_bloom_index(
-            file_plan.plan,
-            file_idx,
+    ) -> DFResult<Vec<Arc<Plan>>> {
+        let parts = drive_with_pump(
+            table.expand_parts(&self.request, io, self.concurrency),
+            pump,
+        )
+        .await
+        .map_err(vortex_to_df_err)?;
+        parts.into_iter().map(|part| self.finish(part)).collect()
+    }
+
+    fn finish(&self, part: PlanPart) -> DFResult<Arc<Plan>> {
+        let plan = wrap_vortex_plan_with_bloom_index(
+            part.plan,
+            &part.rows,
             self.bloom_index.as_ref(),
             self.runtime_bloom.as_deref(),
         );
-        if self.request.hints.row_address {
-            let file_id = u32::try_from(file_idx)
-                .map_err(|_| DataFusionError::Execution("file_idx exceeds u32".to_string()))?;
-            plan = wrap_file_plan_with_row_address(plan, file_id).map_err(vortex_to_df_err)?;
+        if !self.request.hints.row_address {
+            return Ok(plan);
         }
-        Ok(plan)
+        if plan.row_count() != part.rows.end - part.rows.start {
+            return Err(DataFusionError::Internal(format!(
+                "a part of rows {:?} planned {} rows for row addresses",
+                part.rows,
+                plan.row_count()
+            )));
+        }
+        wrap_plan_with_row_address(plan, part.rows.start).map_err(vortex_to_df_err)
     }
 }

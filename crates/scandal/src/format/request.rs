@@ -1,19 +1,28 @@
-//! [`FileScanRequest`]: what an engine asks of one file's scan.
+//! [`ScanRequest`]: what an engine asks of one query's scan of a plan node.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use vortex_array::dtype::DType;
+use vortex_error::VortexResult;
 
 use super::IndexProbeCounters;
 use crate::compile::{Blueprint, CompiledConjunct};
-use crate::plan::{DeleteSource, FieldId, ScanQuery};
+use crate::plan::{ColMask, DeleteSource, FieldId, LazyNode, ScanQuery};
 
-/// One query's request to scan a file: the compiled query plus the engine's [`ScanHints`].
+/// One query's request to expand a plan node (a file, a directory, a table): the compiled query
+/// plus the engine's [`ScanHints`], what to delete and what to count.
+///
+/// The scan hands each [`crate::plan::LazyNode`] it expands the query's request with
+/// [`Self::scan_query`] narrowed to that node; a node that expands its own children (a table
+/// with per-file deletes) hands each the request it needs.
 ///
 /// The [`Blueprint`] carries the projection, the filter the scan evaluates (including dynamic
 /// conjuncts that tighten while it runs), and the emitted shape. A format prunes at open time with
 /// [`Self::open_conjuncts`]. A format must return the same rows for a
 /// request whatever its hints say; hints only change how the plan is laid out.
 #[derive(Clone, Debug)]
-pub struct FileScanRequest {
+pub struct ScanRequest {
     /// The compiled projection, filter and emit.
     pub blueprint: Arc<Blueprint>,
     /// The query's static conjuncts, known before the scan started.
@@ -34,18 +43,20 @@ pub struct FileScanRequest {
     /// How the engine will consume the plan.
     pub hints: ScanHints,
     /// Rows deleted from the file by something outside it (an Iceberg deletion vector, say), as
-    /// file row ordinals: row `n` is the `n`th row of [`FileMetadata::row_count`].
+    /// node row ordinals: row `n` is the `n`th row of [`LazyNode::row_count`].
     ///
     /// A format applies them to whatever part of the file it plans, wrapping each chunk it keeps
     /// in a [`crate::plan::Plan::Deleted`] over [`ChunkDeletes`] so pruning still works. A format
     /// that cannot place its chunks in file rows must fail the plan rather than ignore them.
     ///
-    /// [`FileMetadata::row_count`]: super::FileMetadata::row_count
+    /// [`LazyNode::row_count`]: crate::plan::LazyNode::row_count
     /// [`ChunkDeletes`]: crate::plan::ChunkDeletes
     pub deletes: Option<Arc<dyn DeleteSource>>,
+    /// Where nodes count the zones they prune while expanding, for scan telemetry.
+    pub pruned: Option<Arc<PrunedZones>>,
 }
 
-impl FileScanRequest {
+impl ScanRequest {
     /// A request for `blueprint` with default hints that prunes with all its conjuncts.
     #[must_use]
     pub fn new(blueprint: Arc<Blueprint>) -> Self {
@@ -59,6 +70,78 @@ impl FileScanRequest {
             index_probes: None,
             hints: ScanHints::default(),
             deletes: None,
+            pruned: None,
+        }
+    }
+
+    /// A request for `query` alone over rows of type `dtype`, for expanding a node directly
+    /// rather than through a scan: an unfiltered blueprint reading every column.
+    pub fn from_query(dtype: &DType, query: ScanQuery) -> VortexResult<Self> {
+        let blueprint = Blueprint::compile(dtype, None, ColMask::all())?;
+        Ok(Self::new(Arc::new(blueprint)).with_scan_query(Arc::new(query)))
+    }
+
+    /// [`Self::scan_query`], or the blueprint resolved against `dtype` when the engine gave none.
+    #[must_use]
+    pub fn query_for(&self, dtype: &DType) -> Arc<ScanQuery> {
+        self.scan_query
+            .clone()
+            .unwrap_or_else(|| Arc::new(ScanQuery::from_blueprint(&self.blueprint, dtype)))
+    }
+
+    /// The request for a node below the one this request was made for, that the scan needs only
+    /// `query` of: the same hints and counters, without deletes, which address the rows of the
+    /// node the request was made for.
+    #[must_use]
+    pub fn below(&self, query: Arc<ScanQuery>) -> Self {
+        Self {
+            scan_query: Some(query),
+            deletes: None,
+            ..self.clone()
+        }
+    }
+
+    /// Whether the scan answers this request of `node` from its metadata alone: an aggregate
+    /// over every row, each of whose aggregates the node knows exactly. A node expanding a child
+    /// it just opened leaves such a child lazy, so the scan folds it without reading.
+    #[must_use]
+    pub fn folds_from(&self, node: &dyn LazyNode) -> bool {
+        self.blueprint.is_aggregate()
+            && self.blueprint.conjuncts.is_empty()
+            && self.deletes.is_none()
+            && self
+                .blueprint
+                .aggregates()
+                .iter()
+                .all(|request| node.summarize(request).is_some())
+    }
+
+    /// The request for `blueprint` instead, pruning with all its conjuncts and resolving its
+    /// query against each node's type, while keeping the hints, deletes, index probes and
+    /// pruned-zone counter: for a host that recompiles its blueprint once the plan's type is known.
+    #[must_use]
+    pub fn with_blueprint(self, blueprint: Arc<Blueprint>) -> Self {
+        Self {
+            index_probes: self.index_probes,
+            hints: self.hints,
+            deletes: self.deletes,
+            pruned: self.pruned,
+            ..Self::new(blueprint)
+        }
+    }
+
+    /// Counts the zones nodes prune while expanding in `pruned`.
+    #[must_use]
+    pub fn with_pruned(mut self, pruned: Arc<PrunedZones>) -> Self {
+        self.pruned = Some(pruned);
+        self
+    }
+
+    /// Credits `static_zones` pruned by static conjuncts and `dynamic_zones` pruned beyond them
+    /// by dynamic ones to [`Self::pruned`].
+    pub fn record_pruned(&self, static_zones: u64, dynamic_zones: u64) {
+        if let Some(pruned) = &self.pruned {
+            pruned.record(static_zones, dynamic_zones);
         }
     }
 
@@ -107,6 +190,34 @@ impl FileScanRequest {
     }
 }
 
+/// Zones nodes pruned while expanding, before the scan saw them.
+#[derive(Debug, Default)]
+pub struct PrunedZones {
+    static_zones: AtomicU64,
+    dynamic_zones: AtomicU64,
+}
+
+impl PrunedZones {
+    /// Credits `static_zones` and `dynamic_zones` pruned zones.
+    pub fn record(&self, static_zones: u64, dynamic_zones: u64) {
+        self.static_zones.fetch_add(static_zones, Ordering::Relaxed);
+        self.dynamic_zones
+            .fetch_add(dynamic_zones, Ordering::Relaxed);
+    }
+
+    /// Zones static conjuncts pruned so far.
+    #[must_use]
+    pub fn static_zones(&self) -> u64 {
+        self.static_zones.load(Ordering::Acquire)
+    }
+
+    /// Zones dynamic conjuncts pruned so far, beyond what static ones pruned.
+    #[must_use]
+    pub fn dynamic_zones(&self) -> u64 {
+        self.dynamic_zones.load(Ordering::Acquire)
+    }
+}
+
 /// What the engine knows about how it will consume a plan, which the format cannot derive from
 /// the [`Blueprint`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -127,6 +238,14 @@ pub struct ScanHints {
     /// Columns whose dynamic filters (join keys, top-k thresholds) tighten during the scan; the
     /// plan must keep per-zone evidence for them even when the open-time conjuncts need none.
     pub dynamic_zone_cols: Vec<FieldId>,
+    /// Columns the engine will ask [`Plan::zone_aggregates`] of at
+    /// [`ZoneGrain::Finest`](super::ZoneGrain::Finest) about the expanded plan, wanting the
+    /// finest zones the file keeps (Parquet pages, say) rather than whatever it answers from what
+    /// it holds. A file opened without them reads them while expanding and returns a plan that
+    /// answers them, for every row the plan keeps.
+    ///
+    /// [`Plan::zone_aggregates`]: crate::plan::Plan::zone_aggregates
+    pub finest_zones: Vec<FieldId>,
     /// Extra columns to keep dictionary-encoded, such as a group-by key.
     pub dict_cols: Vec<FieldId>,
     /// The engine reads rows in this order, so zones must come out in it.

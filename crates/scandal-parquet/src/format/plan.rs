@@ -6,32 +6,40 @@ use std::sync::Arc;
 
 use parquet::file::metadata::ParquetMetaDataBuilder;
 use rustc_hash::FxHashSet;
-use scandal::format::{FilePlan, FileScanRequest};
+use scandal::format::FilePlan;
+use scandal::format::ScanRequest;
 use scandal::io::ObjectId;
+use scandal::plan::LazyNode;
 use scandal::plan::{ColMask, FieldMask, FieldPath, IoCx};
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
-use super::{ParquetFileMetadata, dict_pushdown_cols};
+use super::page_indexes::PageIndexed;
+use super::{ParquetFile, dict_pushdown_cols};
 use crate::{ParquetBloomStore, ParquetPlanBuilder, ParquetStatsExtractor};
 
 /// Rows per page-index zone assumed when a planning prunes pages rather than whole row groups.
 const ROWS_PER_PRUNED_ZONE: u64 = 65_536;
 
-impl ParquetFileMetadata {
-    /// Plans this query's scan of the file, whose reads go to `object`.
-    pub(super) async fn plan_file(
+impl ParquetFile {
+    /// Plans this query's scan of the file, registering it on `io`'s scheduler.
+    pub(crate) async fn plan_file(
         &self,
-        object: ObjectId,
-        request: &FileScanRequest,
+        request: &ScanRequest,
         io: &mut IoCx<'_>,
     ) -> VortexResult<FilePlan> {
+        let object = io.scheduler().register(self.object.clone());
         let builder = self.builder(object, request, io);
         let mut file_plan = if request.hints.row_address {
             // Row addresses span the whole file, so nothing is pruned at open time.
             let all: Vec<usize> = (0..self.metadata.num_row_groups()).collect();
-            let (metadata, schema_map) = self.page_indexed(object, request, &[], &all, io).await?;
-            FilePlan::new(builder.build_with_schema_map(metadata, schema_map)?)
+            let indexed = self.page_indexed(object, request, &[], &all, io).await?;
+            let plan = builder
+                .build_with_schema_map(Arc::clone(&indexed.metadata), indexed.schema_map.clone())?;
+            FilePlan {
+                zones: self.planned_zones(indexed),
+                ..FilePlan::new(plan)
+            }
         } else {
             self.plan_pruned(builder, object, request, io).await?
         };
@@ -45,7 +53,7 @@ impl ParquetFileMetadata {
     fn builder(
         &self,
         object: ObjectId,
-        request: &FileScanRequest,
+        request: &ScanRequest,
         io: &IoCx<'_>,
     ) -> ParquetPlanBuilder {
         let hints = &request.hints;
@@ -88,7 +96,7 @@ impl ParquetFileMetadata {
     }
 
     /// The projected columns plus every column the hints need zone evidence on.
-    pub(super) fn open_cols(&self, request: &FileScanRequest) -> ColMask {
+    pub(super) fn open_cols(&self, request: &ScanRequest) -> ColMask {
         let total = &request.blueprint.masks.total_cols;
         let zone_cols = &request.hints.dynamic_zone_cols;
         if zone_cols.is_empty() {
@@ -118,7 +126,7 @@ impl ParquetFileMetadata {
         &self,
         builder: ParquetPlanBuilder,
         object: ObjectId,
-        request: &FileScanRequest,
+        request: &ScanRequest,
         io: &mut IoCx<'_>,
     ) -> VortexResult<FilePlan> {
         let has_open_dyn = request.has_open_dynamic_conjuncts;
@@ -148,6 +156,7 @@ impl ParquetFileMetadata {
                 plan,
                 static_zones_pruned: self.zones_outside(&static_survivors),
                 dynamic_zones_pruned: self.zone_count(&static_survivors),
+                zones: None,
             });
         }
         // The plan probes the same bloom filters again per page zone: share what this pass reads.
@@ -176,6 +185,8 @@ impl ParquetFileMetadata {
         let hints = &request.hints;
         let fold_zones =
             hints.zone_aggregation && hints.ordered.is_none() && request.index_probes.is_none();
+        let all_kept = surviving.len() == metadata.num_row_groups();
+        let mut zones = None;
         let plan = if fold_zones {
             if metadata.num_row_groups() > 1 {
                 // Without page indexes, each row group is one zone the aggregate folds whole.
@@ -188,19 +199,30 @@ impl ParquetFileMetadata {
                 schema_map.refresh_metadata(&row_group_meta)?;
                 builder.build_with_schema_map(row_group_meta, schema_map)?
             } else {
-                let (metadata, schema_map) = self
+                let indexed = self
                     .page_indexed(object, request, &request.open_conjuncts, &surviving, io)
                     .await?;
-                builder.build_with_schema_map(metadata, schema_map)?
+                let plan = builder.build_with_schema_map(
+                    Arc::clone(&indexed.metadata),
+                    indexed.schema_map.clone(),
+                )?;
+                zones = all_kept.then(|| self.planned_zones(indexed)).flatten();
+                plan
             }
         } else {
-            let (metadata, schema_map) = self
+            let indexed = self
                 .page_indexed(object, request, &request.open_conjuncts, &surviving, io)
                 .await?;
-            builder
+            let plan = builder
                 .with_conjuncts(request.open_conjuncts.to_vec())
-                .build_pruned_with_schema_map(metadata, schema_map, io)
-                .await?
+                .build_pruned_with_schema_map(
+                    Arc::clone(&indexed.metadata),
+                    indexed.schema_map.clone(),
+                    io,
+                )
+                .await?;
+            zones = all_kept.then(|| self.planned_zones(indexed)).flatten();
+            plan
         };
         if has_open_dyn && request.static_conjuncts.is_empty() && surviving_rows > plan.row_count()
         {
@@ -212,7 +234,15 @@ impl ParquetFileMetadata {
             plan,
             static_zones_pruned,
             dynamic_zones_pruned,
+            zones,
         })
+    }
+
+    /// The file as a plan that read `indexed` for every row group saw it, when that adds the
+    /// finest zones the request asked for.
+    fn planned_zones(&self, indexed: PageIndexed) -> Option<Arc<dyn LazyNode>> {
+        self.with_planned_zones(indexed)
+            .map(|planned| Arc::new(planned) as Arc<dyn LazyNode>)
     }
 
     /// Zones in the row groups `row_groups` leaves out.

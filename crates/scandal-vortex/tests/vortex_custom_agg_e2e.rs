@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::plan::{
@@ -336,8 +337,13 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
     };
 
     let open_gets = drv.object_gets(obj);
-    let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered)
-        .with_session(session);
+    let scan = Scan::open_with_scheduler(
+        plan,
+        ScanRequest::new(bp),
+        Arc::clone(&scheduler),
+        OrderMode::Unordered,
+    )
+    .with_session(session);
     let mut worker = scan.worker();
     loop {
         match worker.step()? {

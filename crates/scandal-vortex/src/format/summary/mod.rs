@@ -12,10 +12,10 @@ use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::scalar::Scalar;
 use vortex_array::stats::{Precision, Stat};
 
-use super::VortexFileMetadata;
+use super::VortexFileNode;
 use super::zone_stats::scalar_to_u64;
 
-impl VortexFileMetadata {
+impl VortexFileNode {
     /// Answers `request` exactly from the footer, or `None` when its statistics cannot.
     pub(super) fn summarize_from_footer(&self, request: &AggRequest) -> Option<Scalar> {
         if request.is_row_count() {

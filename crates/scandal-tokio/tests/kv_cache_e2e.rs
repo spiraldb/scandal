@@ -29,6 +29,7 @@
 
 #[cfg(test)]
 mod kv_cache_e2e_suite {
+    use scandal::format::ScanRequest;
     use std::fmt;
     use std::future::poll_fn;
     use std::ops::Range;
@@ -69,7 +70,7 @@ mod kv_cache_e2e_suite {
     use scandal::plan::{
         AggRequest, BoundExpression, ColMask, DeleteSource, DynamicExpressionSource, Emit, EvalCx,
         FieldMask, FieldMaskOps, FieldPath, FieldTable, IoCx, LazyNode, LeafNode,
-        NumericalAggregateOpts, Plan, PreloadedDeletes, ReadBuffers, RowSet, ScanQuery, and, col,
+        NumericalAggregateOpts, Plan, PreloadedDeletes, ReadBuffers, RowSet, and, col,
         dynamic_expression, get_item, lit, lt, root,
     };
     use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
@@ -539,7 +540,7 @@ mod kv_cache_e2e_suite {
         let t0 = Instant::now();
         let cold_scan = Scan::open_with_scheduler(
             Arc::clone(&fixture.plan),
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             Arc::clone(&fixture.scheduler),
             OrderMode::RowOrdered,
         )
@@ -574,7 +575,7 @@ mod kv_cache_e2e_suite {
         fixture.reset_counters();
         let warm_scan = Scan::open_with_scheduler(
             Arc::clone(&fixture.plan),
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             Arc::clone(&fixture.scheduler),
             OrderMode::RowOrdered,
         )
@@ -617,7 +618,7 @@ mod kv_cache_e2e_suite {
         )?);
         let scan_a = Scan::open_with_scheduler(
             Arc::clone(&fixture.plan),
-            bp_a,
+            ScanRequest::new(bp_a),
             Arc::clone(&fixture.scheduler),
             OrderMode::RowOrdered,
         )
@@ -639,7 +640,7 @@ mod kv_cache_e2e_suite {
         )?);
         let scan_b = Scan::open_with_scheduler(
             Arc::clone(&fixture.plan),
-            bp_b,
+            ScanRequest::new(bp_b),
             Arc::clone(&fixture.scheduler),
             OrderMode::RowOrdered,
         )
@@ -693,7 +694,7 @@ mod kv_cache_e2e_suite {
         )?);
         let scan_a = Scan::open_with_scheduler(
             Arc::clone(&fixture.plan),
-            bp_a,
+            ScanRequest::new(bp_a),
             Arc::clone(&fixture.scheduler),
             OrderMode::RowOrdered,
         )
@@ -719,7 +720,7 @@ mod kv_cache_e2e_suite {
         )?);
         let scan_b = Scan::open_with_scheduler(
             Arc::clone(&fixture.plan),
-            bp_b,
+            ScanRequest::new(bp_b),
             Arc::clone(&fixture.scheduler),
             OrderMode::RowOrdered,
         )
@@ -756,7 +757,7 @@ mod kv_cache_e2e_suite {
         )?);
         let scan_c = Scan::open_with_scheduler(
             Arc::clone(&fixture.plan),
-            bp_c,
+            ScanRequest::new(bp_c),
             Arc::clone(&fixture.scheduler),
             OrderMode::RowOrdered,
         )
@@ -789,7 +790,7 @@ mod kv_cache_e2e_suite {
 
         fn expand<'a>(
             &'a self,
-            _query: &'a ScanQuery,
+            _request: &'a scandal::format::ScanRequest,
             _io: &'a mut IoCx<'_>,
         ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             self.expand_calls.fetch_add(1, Ordering::AcqRel);
@@ -845,7 +846,7 @@ mod kv_cache_e2e_suite {
         // Cold run: expands LazyNode and reads filter `x` + agg payload `c`.
         let cold_scan = Scan::open_with_scheduler(
             Arc::clone(&lazy_plan),
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             Arc::clone(&fixture.scheduler),
             OrderMode::Unordered,
         )
@@ -895,7 +896,7 @@ mod kv_cache_e2e_suite {
         fixture.reset_counters();
         let warm_scan = Scan::open_with_scheduler(
             Arc::clone(&lazy_plan),
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             Arc::clone(&fixture.scheduler),
             OrderMode::Unordered,
         )
@@ -993,7 +994,7 @@ mod kv_cache_e2e_suite {
 
         let scan_v1 = Scan::open_with_scheduler(
             Arc::clone(&fix_v1.plan),
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             Arc::clone(&fix_v1.scheduler),
             OrderMode::RowOrdered,
         )
@@ -1003,7 +1004,7 @@ mod kv_cache_e2e_suite {
 
         let scan_v2 = Scan::open_with_scheduler(
             Arc::clone(&fix_v2.plan),
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             Arc::clone(&fix_v2.scheduler),
             OrderMode::RowOrdered,
         )
@@ -1040,7 +1041,7 @@ mod kv_cache_e2e_suite {
         let mut exec_ctx = EvidenceEvaluator::default_session().create_execution_ctx();
         let scan_d1 = Scan::open_with_scheduler(
             Arc::clone(&plan_del_1),
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             Arc::clone(&fix_v1.scheduler),
             OrderMode::RowOrdered,
         )
@@ -1056,7 +1057,7 @@ mod kv_cache_e2e_suite {
         fix_v1.reset_counters();
         let scan_d1_warm = Scan::open_with_scheduler(
             plan_del_1,
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             Arc::clone(&fix_v1.scheduler),
             OrderMode::RowOrdered,
         )
@@ -1072,7 +1073,7 @@ mod kv_cache_e2e_suite {
         // Changed delete mask `plan_del_2`: must NOT return stale `d1_cols`!
         let scan_d2 = Scan::open_with_scheduler(
             plan_del_2,
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             Arc::clone(&fix_v1.scheduler),
             OrderMode::RowOrdered,
         )
@@ -1104,7 +1105,7 @@ mod kv_cache_e2e_suite {
             .with_kv_cache(Arc::clone(&opaque_kv));
         let scan_opaque = Scan::open_with_scheduler(
             Arc::clone(&plan_opaque_fresh),
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             Arc::clone(&fix_opaque.scheduler),
             OrderMode::RowOrdered,
         )
@@ -1121,7 +1122,7 @@ mod kv_cache_e2e_suite {
         fix_opaque.reset_counters();
         let scan_opaque_2 = Scan::open_with_scheduler(
             plan_opaque_fresh,
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             Arc::clone(&fix_opaque.scheduler),
             OrderMode::RowOrdered,
         )
@@ -1155,7 +1156,7 @@ mod kv_cache_e2e_suite {
         let puts_before_dyn = slow_backend.put_count();
         let scan_dyn1 = Scan::open_with_scheduler(
             Arc::clone(&fix_v1.plan),
-            Arc::clone(&bp_dyn),
+            ScanRequest::new(Arc::clone(&bp_dyn)),
             Arc::clone(&fix_v1.scheduler),
             OrderMode::RowOrdered,
         )
@@ -1171,7 +1172,7 @@ mod kv_cache_e2e_suite {
         dyn_src.epoch.fetch_add(1, Ordering::AcqRel);
         let scan_dyn2 = Scan::open_with_scheduler(
             Arc::clone(&fix_v1.plan),
-            bp_dyn,
+            ScanRequest::new(bp_dyn),
             Arc::clone(&fix_v1.scheduler),
             OrderMode::RowOrdered,
         )
@@ -1215,7 +1216,7 @@ mod kv_cache_e2e_suite {
 
         let scan_corrupt = Scan::open_with_scheduler(
             Arc::clone(&fix_corrupt.plan),
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             Arc::clone(&fix_corrupt.scheduler),
             OrderMode::RowOrdered,
         )
@@ -1243,7 +1244,7 @@ mod kv_cache_e2e_suite {
         // 1st run: policy observes keys for the first time -> skips storing.
         let sh_scan1 = Scan::open_with_scheduler(
             Arc::clone(&fix_sh.plan),
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             Arc::clone(&fix_sh.scheduler),
             OrderMode::RowOrdered,
         )
@@ -1260,7 +1261,7 @@ mod kv_cache_e2e_suite {
         fix_sh.reset_counters();
         let sh_scan2 = Scan::open_with_scheduler(
             Arc::clone(&fix_sh.plan),
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             Arc::clone(&fix_sh.scheduler),
             OrderMode::RowOrdered,
         )
@@ -1279,7 +1280,7 @@ mod kv_cache_e2e_suite {
         fix_sh.reset_counters();
         let sh_scan3 = Scan::open_with_scheduler(
             Arc::clone(&fix_sh.plan),
-            bp,
+            ScanRequest::new(bp),
             Arc::clone(&fix_sh.scheduler),
             OrderMode::RowOrdered,
         )

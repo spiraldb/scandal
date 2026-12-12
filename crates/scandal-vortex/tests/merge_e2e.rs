@@ -63,6 +63,7 @@ use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::host::MemoryObjectDriver;
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
@@ -345,7 +346,12 @@ fn materialize_passthrough_for_oracle(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Vec<LsmRow>> {
     let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
-    let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(scheduler), OrderMode::RowOrdered);
+    let scan = Scan::open_with_scheduler(
+        plan,
+        ScanRequest::new(bp),
+        Arc::clone(scheduler),
+        OrderMode::RowOrdered,
+    );
     let mut w = scan.worker();
     let mut all_rows = Vec::new();
     loop {
@@ -426,8 +432,12 @@ fn measure_full_3file_scan_io(
     let mut total = PumpMetrics::default();
     for vr in runs {
         let bp = Arc::new(Blueprint::project_all(vr.plan.dtype(), None));
-        let scan =
-            Scan::open_with_scheduler(vr.plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
+        let scan = Scan::open_with_scheduler(
+            vr.plan,
+            ScanRequest::new(bp),
+            Arc::clone(&scheduler),
+            OrderMode::RowOrdered,
+        );
         let mut w = scan.worker();
         loop {
             match w.step()? {

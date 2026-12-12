@@ -3,17 +3,20 @@
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
+use scandal::format::ZoneAnswers;
 use scandal::plan::{
     AggRequest, EvidenceSource, FieldId, FieldMaskOps, IoCx, ValueBound, ZoneBounds,
 };
-use vortex_array::ArrayRef;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::{DType, Field};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
+use vortex_array::{ArrayRef, IntoArray};
+use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
 
 /// A data file's manifest column statistics (`lower_bounds`, `upper_bounds`,
@@ -66,6 +69,27 @@ impl ManifestBounds {
     }
 
     /// A bound on `request`'s column from the manifest's (possibly truncated) min or max.
+    /// The answers to `requests` as one zone covering the file, null where the manifest cannot
+    /// answer; `None` when a request has no result type.
+    pub(super) fn zone(&self, requests: &[AggRequest], has_deletes: bool) -> Option<ZoneAnswers> {
+        let columns = requests
+            .iter()
+            .map(|request| {
+                let dtype = request.return_dtype()?.as_nullable();
+                let scalar = self
+                    .summarize(request, has_deletes)
+                    .and_then(|answer| answer.cast(&dtype).ok())
+                    .unwrap_or_else(|| Scalar::null(dtype));
+                Some(ConstantArray::new(scalar, 1).into_array())
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(ZoneAnswers {
+            rows: Buffer::from_iter([self.row_count]),
+            columns,
+            fine: false,
+        })
+    }
+
     fn value_bound(&self, request: &AggRequest, upper: bool) -> Option<Scalar> {
         let (stats, dtype) = self.column(request)?;
         let return_dtype = dtype.as_nullable();

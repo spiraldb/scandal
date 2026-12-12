@@ -239,7 +239,7 @@ impl VortexV3DataSource {
             let plan = VortexQueryPlan::build_table_plan(lazy_files, self.dtype.clone());
             let mut scan = Scan::open_with_scheduler(
                 plan,
-                Arc::clone(query_plan.blueprint()),
+                scandal::format::ScanRequest::new(Arc::clone(query_plan.blueprint())),
                 scheduler,
                 OrderMode::Unordered,
             )
@@ -485,7 +485,7 @@ impl Partition for VortexV3OrderedFilePartition {
         };
         let mut scan = Scan::open_with_scheduler(
             plan,
-            Arc::clone(self.query_plan.blueprint()),
+            scandal::format::ScanRequest::new(Arc::clone(self.query_plan.blueprint())),
             scheduler,
             order_mode,
         )

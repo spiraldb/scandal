@@ -1,4 +1,4 @@
-//! [`IcebergDataFile`]: one Iceberg data file as a [`FileMetadata`].
+//! [`IcebergDataFile`]: one Iceberg data file as a [`LazyNode`].
 //!
 //! Iceberg is a table of data files, not a file format. Each data file is stored in some
 //! [`FileFormat`] (Parquet, Vortex) that the host passes in, and its manifest entry carries the
@@ -16,10 +16,9 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
-use scandal::format::{
-    FileFormat, FileMetadata, FilePlan, FileScanRequest, ZoneAnswers, ZoneGrain,
-};
-use scandal::io::ObjectId;
+use scandal::format::{FileFormat, ScanRequest, ZoneAnswers, ZoneGrain};
+use scandal::io::ObjectSpec;
+use scandal::plan::LazyNode;
 use scandal::plan::{AggRequest, FieldId, IoCx, Plan, RowSet};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -65,24 +64,29 @@ impl IcebergManifestEntry {
 /// One Iceberg data file: answers from its manifest entry, and plans through its inner format.
 #[derive(Debug)]
 pub struct IcebergDataFile {
+    /// The data file.
+    object: ObjectSpec,
     bounds: ManifestBounds,
     deletes: Option<IcebergDeletes>,
     format: Arc<dyn FileFormat>,
-    /// The inner file's metadata, opened by the first plan that survives manifest pruning.
-    inner: OnceLock<Arc<dyn FileMetadata>>,
+    /// The inner file's node, opened by the first expansion that survives manifest pruning.
+    inner: OnceLock<Arc<dyn LazyNode>>,
     /// The parsed Puffin deletion vector, read by the first scan that needs it.
     deletion_vector: Arc<OnceLock<RowSet>>,
 }
 
 impl IcebergDataFile {
-    /// The data file `entry` describes, stored in `format`, of table type `table_dtype`.
+    /// The data file `object` that `entry` describes, stored in `format`, of table type
+    /// `table_dtype`.
     #[must_use]
     pub fn new(
+        object: ObjectSpec,
         entry: IcebergManifestEntry,
         table_dtype: DType,
         format: Arc<dyn FileFormat>,
     ) -> Self {
         Self {
+            object,
             bounds: ManifestBounds {
                 row_count: entry.row_count,
                 dtype: table_dtype,
@@ -95,16 +99,12 @@ impl IcebergDataFile {
         }
     }
 
-    /// The inner file's metadata, opening it through `io` on first use.
-    async fn inner(
-        &self,
-        object: ObjectId,
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<&Arc<dyn FileMetadata>> {
+    /// The inner file's node, opening it through `io` on first use.
+    async fn inner(&self, io: &mut IoCx<'_>) -> VortexResult<&Arc<dyn LazyNode>> {
         if let Some(inner) = self.inner.get() {
             return Ok(inner);
         }
-        let opened = self.format.open(object, io).await?;
+        let opened = self.format.open(&self.object, io).await?;
         if opened.row_count() != self.bounds.row_count {
             vortex_bail!(
                 "Iceberg manifest lists {} rows but the {} data file holds {}",
@@ -116,24 +116,40 @@ impl IcebergDataFile {
         Ok(self.inner.get_or_init(|| opened))
     }
 
-    /// Plans the surviving file through its inner format, which applies the file's deletes to
-    /// each chunk it keeps, so the inner format's pruning still applies.
-    async fn plan_with_deletes(
+    /// Expands the surviving file through its inner format, which applies the file's deletes
+    /// to each chunk it keeps, so the inner format's pruning still applies.
+    async fn expand_with_deletes(
         &self,
         deletes: &IcebergDeletes,
-        object: ObjectId,
-        request: &FileScanRequest,
+        request: &ScanRequest,
         io: &mut IoCx<'_>,
-    ) -> VortexResult<FilePlan> {
-        let inner = Arc::clone(self.inner(object, io).await?);
+    ) -> VortexResult<Arc<Plan>> {
+        let inner = Arc::clone(self.inner(io).await?);
         let request = request
             .clone()
             .with_deletes(deletes.source(&self.deletion_vector));
-        inner.plan(object, &request, io).await
+        inner.expand(&request, io).await
+    }
+
+    /// Whether the manifest's bounds prove the request's open-time conjuncts false for every
+    /// row: then the file costs no reads, neither its footer nor its deletes.
+    pub(crate) fn pruned_by_manifest(&self, request: &ScanRequest, io: &mut IoCx<'_>) -> bool {
+        if request.hints.row_address || !self.bounds.prunes(&request.open_conjuncts, io) {
+            return false;
+        }
+        let dynamic = request.has_open_dynamic_conjuncts
+            && !self.bounds.prunes(&request.static_conjuncts, io);
+        request.record_pruned(u64::from(!dynamic), u64::from(dynamic));
+        true
+    }
+
+    /// The manifest's answers to `requests` as one zone covering the file.
+    pub(crate) fn manifest_zone(&self, requests: &[AggRequest]) -> Option<ZoneAnswers> {
+        self.bounds.zone(requests, self.deletes.is_some())
     }
 }
 
-impl FileMetadata for IcebergDataFile {
+impl LazyNode for IcebergDataFile {
     fn dtype(&self) -> &DType {
         &self.bounds.dtype
     }
@@ -161,29 +177,22 @@ impl FileMetadata for IcebergDataFile {
         self.inner.get()?.zone_aggregates(requests, grain)
     }
 
-    fn plan<'a>(
+    fn expand<'a>(
         &'a self,
-        object: ObjectId,
-        request: &'a FileScanRequest,
+        request: &'a ScanRequest,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<FilePlan>> {
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         async move {
-            if !request.hints.row_address && self.bounds.prunes(&request.open_conjuncts, io) {
-                let dynamic = request.has_open_dynamic_conjuncts
-                    && !self.bounds.prunes(&request.static_conjuncts, io);
-                return Ok(FilePlan {
-                    plan: Arc::new(Plan::Empty {
-                        dtype: self.bounds.dtype.clone(),
-                    }),
-                    static_zones_pruned: u64::from(!dynamic),
-                    dynamic_zones_pruned: u64::from(dynamic),
-                });
+            if self.pruned_by_manifest(request, io) {
+                return Ok(Arc::new(Plan::Empty {
+                    dtype: self.bounds.dtype.clone(),
+                }));
             }
             match &self.deletes {
-                Some(deletes) => self.plan_with_deletes(deletes, object, request, io).await,
+                Some(deletes) => self.expand_with_deletes(deletes, request, io).await,
                 None => {
-                    let inner = Arc::clone(self.inner(object, io).await?);
-                    inner.plan(object, request, io).await
+                    let inner = Arc::clone(self.inner(io).await?);
+                    inner.expand(request, io).await
                 }
             }
         }

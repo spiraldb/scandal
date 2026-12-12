@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
-use scandal::format::{FilePlan, FileScanRequest};
+use scandal::format::FilePlan;
+use scandal::format::ScanRequest;
 use scandal::io::{IoRequest, ObjectId};
 use scandal::plan::{
     AggRequest, EvalCx, EvidenceSource, FieldMaskOps, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
@@ -18,16 +19,16 @@ use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_bail};
 
-use super::OrcFileMetadata;
+use super::OrcFile;
 use super::stream::StrideTable;
 use crate::OrcBlockCache;
 
-impl OrcFileMetadata {
+impl OrcFile {
     /// Plans `request` over the file registered as `object`.
     pub(super) fn plan_request(
         &self,
         object: ObjectId,
-        request: &FileScanRequest,
+        request: &ScanRequest,
         io: &mut IoCx<'_>,
     ) -> FilePlan {
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
@@ -79,9 +80,9 @@ impl OrcFileMetadata {
             }),
         };
         FilePlan {
-            plan,
             static_zones_pruned,
             dynamic_zones_pruned,
+            ..FilePlan::new(plan)
         }
     }
 

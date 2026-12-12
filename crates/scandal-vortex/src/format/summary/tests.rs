@@ -1,5 +1,5 @@
 use rustc_hash::FxHashMap;
-use scandal::format::FileMetadata;
+use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId,
     NumericalAggregateOpts,
@@ -17,12 +17,12 @@ use vortex_file::{OpenOptionsSessionExt, WriteOptionsSessionExt};
 use vortex_io::runtime::single::block_on;
 use vortex_io::session::RuntimeSessionExt;
 
-use super::VortexFileMetadata;
+use super::VortexFileNode;
 use crate::tests::make_vortex_session;
 
 /// `a` (non-null i64) `[5, 1, 9, 3]` and `b` (nullable i32) `[4, null, -3, null]`; with
 /// `file_stats` false the footer carries no whole-file statistics.
-fn write_file(file_stats: bool) -> VortexResult<VortexFileMetadata> {
+fn write_file(file_stats: bool) -> VortexResult<VortexFileNode> {
     block_on(|handle| async move {
         let session = make_vortex_session().with_handle(handle);
         let a = PrimitiveArray::from_iter([5_i64, 1, 9, 3]).into_array();
@@ -36,7 +36,8 @@ fn write_file(file_stats: bool) -> VortexResult<VortexFileMetadata> {
         options.write(&mut out, table.to_array_stream()).await?;
         let file = session.open_options().open_buffer(out.freeze())?;
         // Summaries read only the footer, so no zone-map segment is prefetched.
-        Ok(VortexFileMetadata::new(
+        Ok(VortexFileNode::new(
+            scandal::io::ObjectSpec::nvme("test.vortex", None),
             file.footer().clone(),
             FxHashMap::default(),
             session.clone(),
@@ -44,7 +45,7 @@ fn write_file(file_stats: bool) -> VortexResult<VortexFileMetadata> {
     })
 }
 
-fn ask(file: &VortexFileMetadata, col: usize, func: AggregateFnRef) -> Option<Scalar> {
+fn ask(file: &VortexFileNode, col: usize, func: AggregateFnRef) -> Option<Scalar> {
     let request = AggRequest::top_field(file.dtype(), FieldId(col), func).ok()?;
     file.summarize(&request)
 }

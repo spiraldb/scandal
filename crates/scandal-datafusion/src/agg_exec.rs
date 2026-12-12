@@ -43,9 +43,10 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexError;
 use vortex_expr::Expression;
 
-use crate::exec::ScandalExec;
+use crate::exec::{OpenedPlan, ScandalExec};
 use crate::expr::{DynamicValue, PushedPredicate};
 use crate::provider::vortex_to_df_err;
+use scandal::format::ScanRequest;
 
 /// Supported pushdown aggregate descriptor lowered onto [`ScandalAggExec`] and [`ScandalGroupByExec`](crate::ScandalGroupByExec).
 #[derive(Clone, Debug)]
@@ -641,21 +642,21 @@ impl ScandalAggExec {
             zone_cols.dedup();
         }
 
-        let (root_plan, _bp, _open_cols, scheduler, pump, _cloud) = self
+        let OpenedPlan {
+            parts,
+            request,
+            scheduler,
+            pump,
+            ..
+        } = self
             .source
             .open_plan_with_zone_cols(&zone_cols, false)
             .await?;
 
-        // Partition top-level file/plan children by schema `DType` without eagerly flattening
-        // `Plan::Sequence` so core `scandal::Scan` (`Emit::Aggregate`) executes zone pruning,
-        // 0-I/O zone folding, and fallback scanning in parallel across all workers.
-        let top_units: Vec<Arc<Plan>> = match root_plan.as_ref() {
-            Plan::Concat { children, .. } => children.clone(),
-            _ => vec![Arc::clone(&root_plan)],
-        };
-
+        // Group the table's parts by type, so core `scandal::Scan` (`Emit::Aggregate`) executes
+        // zone pruning, 0-I/O zone folding, and fallback scanning in parallel across all workers.
         let mut groups: Vec<DTypeAggGroup> = Vec::new();
-        for unit in top_units {
+        for unit in parts {
             if unit.row_count() == 0 {
                 continue;
             }
@@ -674,6 +675,7 @@ impl ScandalAggExec {
                     &group.dtype,
                     group.combined_filter.clone(),
                     group.requests.clone(),
+                    &request,
                     &scheduler,
                     self.source.vortex_session(),
                     self.source.kv_cache(),
@@ -1006,6 +1008,7 @@ fn open_aggregate_scan(
     dtype: &DType,
     filter: Option<BoundExpression>,
     requests: Vec<AggRequest>,
+    request: &ScanRequest,
     scheduler: &Arc<IoScheduler>,
     session: &vortex_session::VortexSession,
     kv_cache: Option<&Arc<scandal::ScanKvCache>>,
@@ -1030,9 +1033,14 @@ fn open_aggregate_scan(
         scan_options = scan_options.with_kv_cache(Arc::clone(kv));
     }
     Some(Arc::new(
-        Scan::open_with_scheduler(root, bp, Arc::clone(scheduler), OrderMode::Unordered)
-            .with_options(scan_options)
-            .with_session(session.clone()),
+        Scan::open_with_scheduler(
+            root,
+            request.clone().with_blueprint(bp),
+            Arc::clone(scheduler),
+            OrderMode::Unordered,
+        )
+        .with_options(scan_options)
+        .with_session(session.clone()),
     ))
 }
 

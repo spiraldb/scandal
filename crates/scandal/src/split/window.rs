@@ -839,7 +839,11 @@ mod tests {
     fn drain_scan_u64(plan: Arc<Plan>) -> Vec<u64> {
         let u64_dt = DType::Primitive(PType::U64, Nullability::NonNullable);
         let bp = Arc::new(Blueprint::project_all(&u64_dt, None));
-        let scan = Scan::open(plan, bp, OrderMode::RowOrdered);
+        let scan = Scan::open(
+            plan,
+            crate::format::ScanRequest::new(bp),
+            OrderMode::RowOrdered,
+        );
         let mut worker = scan.worker();
         let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
         let mut out = Vec::new();

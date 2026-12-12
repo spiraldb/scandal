@@ -13,6 +13,7 @@ use vortex_error::{vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
 use super::*;
+use crate::format::ScanRequest;
 use crate::plan::{Emit, ScanQuery};
 use crate::scan::compute::dtype_contains_list;
 use crate::scan::group_by::{
@@ -30,14 +31,35 @@ impl Worker {
         })
     }
 
+    /// Sets the request lazy nodes expand for, when the scan has one, and the plan's `root`
+    /// node, the one that gets its deletes.
+    pub(in crate::scan) fn expanding(
+        mut self,
+        request: Arc<ScanRequest>,
+        root: Option<Arc<dyn LazyNode>>,
+    ) -> Self {
+        self.request = request;
+        self.root = root;
+        self
+    }
+
     pub(super) fn spawn_lazy_task(
         &self,
         lazy: Arc<dyn LazyNode>,
         query: Arc<ScanQuery>,
-    ) -> PinnedNodeFuture<dyn LazyNode, Arc<ScanQuery>, VortexResult<Arc<Plan>>> {
+    ) -> PinnedNodeFuture<dyn LazyNode, Arc<ScanRequest>, VortexResult<Arc<Plan>>> {
+        let is_root = self
+            .root
+            .as_ref()
+            .is_some_and(|root| std::ptr::addr_eq(Arc::as_ptr(root), Arc::as_ptr(&lazy)));
+        let request = if is_root {
+            (*self.request).clone().with_scan_query(query)
+        } else {
+            self.request.below(query)
+        };
         PinnedNodeFuture::new_in_scope(
             lazy,
-            query,
+            Arc::new(request),
             &self.scheduler,
             Arc::clone(&self.io_scope),
             |node, q, io_cx| node.expand(q, io_cx),

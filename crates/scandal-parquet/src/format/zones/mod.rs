@@ -7,14 +7,14 @@ use scandal::plan::{AggRequest, FieldId};
 use vortex_array::dtype::DType;
 
 use self::table::ZoneTable;
-use super::ParquetFileMetadata;
+use super::ParquetFile;
 use crate::ParquetStatsExtractor;
 
 mod table;
 #[cfg(test)]
 mod tests;
 
-impl ParquetFileMetadata {
+impl ParquetFile {
     /// Answers `requests`, all over column `col`, at `grain`: from the column's zone table, with
     /// the scalar [`FileZones::answer`] path for requests the table cannot answer.
     pub(super) fn answer_zones(

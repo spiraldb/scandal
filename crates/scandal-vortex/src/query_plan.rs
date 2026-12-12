@@ -943,7 +943,7 @@ fn collect_layout_segment_announces(
 }
 
 /// Optional callback invoked when [`VortexLazyTableFile`] reads a footer from storage so callers
-/// (such as DuckDB's `MultiFileSession` or DataFusion's `FileMetadataCache`) can cache it.
+/// (such as DuckDB's `MultiFileSession` or DataFusion's file metadata cache) can cache it.
 pub type FooterCacheHook = Arc<dyn Fn(&Footer) + Send + Sync>;
 
 /// Optional synchronous mid-scan file-pruning callback returning `Ok(true)` when a runtime dynamic
@@ -1086,7 +1086,7 @@ impl LazyNode for OrderedTableFileSlot {
 
     fn expand<'a>(
         &'a self,
-        query: &'a ScanQuery,
+        request: &'a scandal::format::ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let idx = self.queue.next_idx.fetch_add(1, Ordering::AcqRel);
@@ -1100,7 +1100,7 @@ impl LazyNode for OrderedTableFileSlot {
                 }))
             });
         };
-        file.expand(query, io)
+        file.expand(request, io)
     }
 }
 
@@ -1492,9 +1492,10 @@ impl LazyNode for VortexLazyTableFile {
 
     fn expand<'a>(
         &'a self,
-        query: &'a ScanQuery,
+        request: &'a scandal::format::ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        let query = &*request.query_for(self.dtype());
         if query.is_empty() {
             let dtype = self.dtype.clone();
             return Box::pin(async move {
@@ -1845,7 +1846,7 @@ mod tests {
 
             let scan = Scan::open_with_scheduler(
                 plan,
-                Arc::clone(qp_a.blueprint()),
+                scandal::format::ScanRequest::new(Arc::clone(qp_a.blueprint())),
                 Arc::clone(&scheduler),
                 OrderMode::Unordered,
             )
@@ -1967,10 +1968,14 @@ mod tests {
 
             let plan =
                 VortexQueryPlan::build_ordered_table_plan_with_priority(lazy_files, root_dt, None);
-            let scan =
-                Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered)
-                    .with_session(session.clone())
-                    .with_expected_workers(4);
+            let scan = Scan::open_with_scheduler(
+                plan,
+                scandal::format::ScanRequest::new(bp),
+                Arc::clone(&scheduler),
+                OrderMode::Unordered,
+            )
+            .with_session(session.clone())
+            .with_expected_workers(4);
 
             let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
             let mut done = [false; 4];

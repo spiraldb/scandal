@@ -1129,6 +1129,7 @@ mod tests {
     use vortex_session::VortexSession;
 
     use crate::compile::{Blueprint, ZoneStats};
+    use crate::format::ScanRequest;
     use crate::io::IoRequest;
     use crate::plan::{
         Emit, EvalCx, EvidenceSource, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan,
@@ -1413,7 +1414,7 @@ mod tests {
             },
         ));
 
-        let scan = Scan::open(root_plan, bp, OrderMode::Unordered);
+        let scan = Scan::open(root_plan, ScanRequest::new(bp), OrderMode::Unordered);
         let mut worker = scan.worker();
         let mut batches = Vec::new();
         loop {
@@ -1486,7 +1487,7 @@ mod tests {
             },
         ));
 
-        let scan = Scan::open(root_plan, bp, OrderMode::Unordered);
+        let scan = Scan::open(root_plan, ScanRequest::new(bp), OrderMode::Unordered);
         let mut worker = scan.worker();
         let mut batches = Vec::new();
         loop {
@@ -1677,7 +1678,7 @@ mod tests {
             },
         ));
 
-        let scan = Scan::open(root_plan, bp, OrderMode::Unordered);
+        let scan = Scan::open(root_plan, ScanRequest::new(bp), OrderMode::Unordered);
         let mut worker = scan.worker();
         let mut batches = Vec::new();
         loop {

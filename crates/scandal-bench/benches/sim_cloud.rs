@@ -42,6 +42,7 @@ use parquet::arrow::arrow_reader::{ArrowPredicateFn, ArrowReaderOptions, RowFilt
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
 use parquet::file::metadata::PageIndexPolicy;
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::io::ReadBatchBuilder;
 use scandal::plan::{
     CompareOperator, FloatOrder, ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
@@ -251,7 +252,7 @@ async fn verify_and_bench_s3_coalescing() -> BenchResult {
         let bp = Arc::new(Blueprint::project_all(&struct_dt, None));
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            bp,
+            ScanRequest::new(bp),
             sched,
             OrderMode::Unordered,
         ));
@@ -561,7 +562,7 @@ async fn verify_and_bench_rung2_http_fault_recovery() -> BenchResult {
     });
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
-        bp,
+        ScanRequest::new(bp),
         sched,
         OrderMode::Unordered,
     ));
@@ -1092,7 +1093,7 @@ async fn run_scandal_parquet_once(
     let workers_n = 8usize.min(morsels);
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
-        blueprint,
+        ScanRequest::new(blueprint),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     ));
@@ -1163,7 +1164,7 @@ async fn run_scandal_vortex_once(
     let workers_n = 8usize.min(morsels);
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
-        blueprint,
+        ScanRequest::new(blueprint),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     ));

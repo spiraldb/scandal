@@ -49,6 +49,7 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use scandal::budget::SegmentBudget;
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::host::LocalFileDriver;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan, and_collect, col, gt_eq, lit, lt, lt_eq};
@@ -1061,7 +1062,7 @@ async fn run_direct_segment_budget_suite(
                 let scan = Arc::new(
                     Scan::open_with_scheduler(
                         root_plan,
-                        blueprint,
+                        ScanRequest::new(blueprint),
                         Arc::clone(&scheduler),
                         OrderMode::Unordered,
                     )

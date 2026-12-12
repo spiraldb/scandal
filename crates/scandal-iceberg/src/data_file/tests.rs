@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::task::{Context, Poll, Waker};
@@ -5,16 +6,19 @@ use std::task::{Context, Poll, Waker};
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
+use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use roaring::RoaringTreemap;
 use rustc_hash::FxHashMap;
 use scandal::compile::{Blueprint, ZoneStats};
-use scandal::format::{FileFormat, FileMetadata, FilePlan, FileScanRequest};
+use scandal::format::FilePlan;
+use scandal::format::{FileFormat, ScanRequest, ZoneGrain};
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
+use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts,
     Plan, ValueBound, ValueBoundOptions, bound,
@@ -34,7 +38,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::{IcebergDataFile, IcebergDeletes, IcebergManifestEntry, PuffinDvLocation};
-use crate::{PosDeleteSource, PuffinDv};
+use crate::{IcebergTable, PosDeleteSource, PuffinDv};
 
 const ROWS: i64 = 1_000;
 const ROW_GROUP_ROWS: usize = 250;
@@ -71,8 +75,8 @@ impl Store {
     fn open(
         &mut self,
         format: &dyn FileFormat,
-        object: ObjectId,
-    ) -> VortexResult<Arc<dyn FileMetadata>> {
+        object: &ObjectSpec,
+    ) -> VortexResult<Arc<dyn LazyNode>> {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
         let mut session = scheduler.session(&scope);
@@ -80,13 +84,8 @@ impl Store {
         drive(&scheduler, &mut self.objects, format.open(object, &mut io))?
     }
 
-    /// Plans `request` against `file`, stored as `object`.
-    fn plan(
-        &mut self,
-        file: &dyn FileMetadata,
-        object: ObjectId,
-        request: &FileScanRequest,
-    ) -> VortexResult<FilePlan> {
+    /// Plans `request` against `file`.
+    fn plan(&mut self, file: &dyn LazyNode, request: &ScanRequest) -> VortexResult<FilePlan> {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
         let mut session = scheduler.session(&scope);
@@ -94,15 +93,36 @@ impl Store {
         drive(
             &scheduler,
             &mut self.objects,
-            file.plan(object, request, &mut io),
+            FilePlan::expand(file, request, &mut io).boxed(),
         )?
+    }
+
+    /// Plans `request` against `node` in parts, as `(rows, planned rows)`.
+    fn parts(
+        &mut self,
+        node: &dyn LazyNode,
+        request: &ScanRequest,
+    ) -> VortexResult<Vec<(Range<u64>, u64)>> {
+        let scheduler = Arc::clone(&self.scheduler);
+        let scope = scheduler.scope();
+        let mut session = scheduler.session(&scope);
+        let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+        let parts = drive(
+            &scheduler,
+            &mut self.objects,
+            node.expand_parts(request, &mut io),
+        )??;
+        Ok(parts
+            .into_iter()
+            .map(|part| (part.rows, part.plan.row_count()))
+            .collect())
     }
 
     /// Scans `plan` with `blueprint`, returning the `id` column in row order.
     fn scan_ids(&mut self, plan: Arc<Plan>, blueprint: Arc<Blueprint>) -> VortexResult<Vec<i64>> {
         let scan = Scan::open_with_scheduler(
             plan,
-            blueprint,
+            ScanRequest::new(blueprint),
             Arc::clone(&self.scheduler),
             OrderMode::RowOrdered,
         );
@@ -186,8 +206,8 @@ fn data_file() -> VortexResult<Bytes> {
 /// The table type: the data file's own type, read once on a throwaway scheduler.
 fn table_dtype(format: &Arc<dyn FileFormat>, bytes: &Bytes) -> VortexResult<DType> {
     let mut store = Store::new();
-    let id = store.put(data_spec(bytes), bytes.clone());
-    let opened = store.open(format.as_ref(), id)?;
+    store.put(data_spec(bytes), bytes.clone());
+    let opened = store.open(format.as_ref(), &data_spec(bytes))?;
     Ok(opened.dtype().clone())
 }
 
@@ -212,9 +232,9 @@ fn manifest() -> IcebergManifestEntry {
     IcebergManifestEntry::new(ROWS as u64).with_column_bounds(FieldId(0), stats)
 }
 
-fn request(dtype: &DType, min_id: i64) -> FileScanRequest {
+fn request(dtype: &DType, min_id: i64) -> ScanRequest {
     let filter = bound::gt_eq(bound::col("id", dtype.clone()), bound::lit(min_id));
-    FileScanRequest::new(Arc::new(Blueprint::project_all(dtype, Some(filter))))
+    ScanRequest::new(Arc::new(Blueprint::project_all(dtype, Some(filter))))
 }
 
 fn parquet() -> Arc<dyn FileFormat> {
@@ -239,6 +259,7 @@ fn manifest_pruned_file_reads_neither_data_nor_deletes() -> VortexResult<()> {
         length: u32::try_from(dv.len()).map_err(|e| vortex_err!("{e}"))?,
     };
     let file = IcebergDataFile::new(
+        data_spec(&bytes),
         manifest().with_deletes(IcebergDeletes::PuffinDv(location)),
         dtype.clone(),
         format,
@@ -248,7 +269,7 @@ fn manifest_pruned_file_reads_neither_data_nor_deletes() -> VortexResult<()> {
     let data = store.put(data_spec(&bytes), bytes);
     let dv_obj = store.put(dv_spec, dv);
     let req = request(&dtype, ROWS);
-    let planned = store.plan(&file, data, &req)?;
+    let planned = store.plan(&file, &req)?;
     assert!(matches!(planned.plan.as_ref(), Plan::Empty { .. }));
     assert_eq!(
         store.scan_ids(planned.plan, Arc::clone(&req.blueprint))?,
@@ -283,6 +304,7 @@ fn puffin_dv_deletes_match_brute_force_past_pruned_row_groups() -> VortexResult<
         length: u32::try_from(dv.len()).map_err(|e| vortex_err!("{e}"))?,
     };
     let file = IcebergDataFile::new(
+        data_spec(&bytes),
         manifest().with_deletes(IcebergDeletes::PuffinDv(location)),
         dtype.clone(),
         format,
@@ -290,10 +312,10 @@ fn puffin_dv_deletes_match_brute_force_past_pruned_row_groups() -> VortexResult<
 
     for min_id in [0, 600, 999] {
         let mut store = Store::new();
-        let data = store.put(data_spec(&bytes), bytes.clone());
+        store.put(data_spec(&bytes), bytes.clone());
         let dv_obj = store.put(dv_spec.clone(), Bytes::from(puffin.clone()));
         let req = request(&dtype, min_id);
-        let planned = store.plan(&file, data, &req)?;
+        let planned = store.plan(&file, &req)?;
         let got = store.scan_ids(planned.plan, Arc::clone(&req.blueprint))?;
         let expected: Vec<i64> = (min_id..ROWS).filter(|id| id % 7 != 0).collect();
         assert_eq!(got, expected, "min_id = {min_id}");
@@ -327,11 +349,12 @@ fn puffin_dv_file_still_prunes_row_groups() -> VortexResult<()> {
         length: u32::try_from(dv.len()).map_err(|e| vortex_err!("{e}"))?,
     };
     let with_dv = IcebergDataFile::new(
+        data_spec(&bytes),
         manifest().with_deletes(IcebergDeletes::PuffinDv(location)),
         dtype.clone(),
         Arc::clone(&format),
     );
-    let without_dv = IcebergDataFile::new(manifest(), dtype.clone(), format);
+    let without_dv = IcebergDataFile::new(data_spec(&bytes), manifest(), dtype.clone(), format);
 
     let req = request(&dtype, 800);
     let mut data_gets = Vec::new();
@@ -339,7 +362,7 @@ fn puffin_dv_file_still_prunes_row_groups() -> VortexResult<()> {
         let mut store = Store::new();
         let data = store.put(data_spec(&bytes), bytes.clone());
         let dv_obj = store.put(dv_spec.clone(), dv.clone());
-        let planned = store.plan(file, data, &req)?;
+        let planned = store.plan(file, &req)?;
         // Only the last row group (rows 750..1000) can hold `id >= 800`.
         assert_eq!(planned.plan.row_count(), ROW_GROUP_ROWS as u64);
         let got = store.scan_ids(planned.plan, Arc::clone(&req.blueprint))?;
@@ -365,15 +388,16 @@ fn positional_deletes_match_brute_force() -> VortexResult<()> {
     let deleted = vec![0_u64, 1, 249, 250, 500, 777, 999];
     let source = PosDeleteSource::lazy_sorted(deleted.clone(), Arc::new(AtomicUsize::new(0)));
     let file = IcebergDataFile::new(
+        data_spec(&bytes),
         manifest().with_deletes(IcebergDeletes::Positional(Arc::new(source))),
         dtype.clone(),
         format,
     );
 
     let mut store = Store::new();
-    let data = store.put(data_spec(&bytes), bytes);
+    store.put(data_spec(&bytes), bytes);
     let req = request(&dtype, 300);
-    let planned = store.plan(&file, data, &req)?;
+    let planned = store.plan(&file, &req)?;
     let got = store.scan_ids(planned.plan, Arc::clone(&req.blueprint))?;
     let expected: Vec<i64> = (300..ROWS)
         .filter(|&id| !deleted.contains(&(id as u64)))
@@ -395,7 +419,12 @@ fn summarize_answers_from_the_manifest_and_only_bounds_under_deletes() -> Vortex
     let lower = || ValueBound.bind(ValueBoundOptions { upper: false });
     let upper = || ValueBound.bind(ValueBoundOptions { upper: true });
 
-    let plain = IcebergDataFile::new(manifest(), dtype.clone(), Arc::clone(&format));
+    let plain = IcebergDataFile::new(
+        data_spec(&bytes),
+        manifest(),
+        dtype.clone(),
+        Arc::clone(&format),
+    );
     let rows = Scalar::primitive(ROWS as u64, Nullability::NonNullable);
     assert_eq!(plain.summarize(&AggRequest::row_count()), Some(rows));
     assert_eq!(
@@ -413,6 +442,7 @@ fn summarize_answers_from_the_manifest_and_only_bounds_under_deletes() -> Vortex
 
     let source = PosDeleteSource::preloaded(scandal::plan::RowSet::from_indices(vec![0]));
     let deleted = IcebergDataFile::new(
+        data_spec(&bytes),
         manifest().with_deletes(IcebergDeletes::Positional(Arc::new(source))),
         dtype.clone(),
         format,
@@ -424,5 +454,91 @@ fn summarize_answers_from_the_manifest_and_only_bounds_under_deletes() -> Vortex
         ask(&deleted, lower())?,
         Some(Scalar::from(0_i64).into_nullable())
     );
+    Ok(())
+}
+
+/// A table expands only the files its manifests keep: a file the manifest prunes costs no reads,
+/// neither its data nor its deletes, and is credited as a statically pruned zone; the table's
+/// files are its reorderable zones, answered from the manifests alone.
+#[test]
+fn table_prunes_files_by_manifest_without_reading_them() -> VortexResult<()> {
+    let format = parquet();
+    let bytes = data_file()?;
+    let dtype = table_dtype(&format, &bytes)?;
+    let dv = Bytes::from(PuffinDv::encode(&RoaringTreemap::from_iter([1_u64]))?);
+    let dv_spec = ObjectSpec::new(
+        ObjectIdentity::versioned("s3://tbl/dv.puffin", "v1"),
+        4,
+        None,
+        None,
+    );
+    let location = PuffinDvLocation {
+        object: dv_spec.clone(),
+        offset: 0,
+        length: u32::try_from(dv.len()).map_err(|e| vortex_err!("{e}"))?,
+    };
+    // The second file's manifest puts every id below zero, so `id >= 500` prunes it.
+    let negative = ZoneStats::from_raw_bounds(
+        Some(Scalar::from(-2 * ROWS)),
+        Some(Scalar::from(-ROWS - 1)),
+        Some(0),
+        None,
+        true,
+        &DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
+    );
+    let pruned_spec = ObjectSpec::new(
+        ObjectIdentity::versioned("s3://tbl/data/1.parquet", "v1"),
+        16,
+        None,
+        Some(bytes.len() as u64),
+    );
+    let kept = IcebergDataFile::new(
+        data_spec(&bytes),
+        manifest(),
+        dtype.clone(),
+        Arc::clone(&format),
+    );
+    let pruned = IcebergDataFile::new(
+        pruned_spec.clone(),
+        IcebergManifestEntry::new(ROWS as u64)
+            .with_column_bounds(FieldId(0), negative)
+            .with_deletes(IcebergDeletes::PuffinDv(location)),
+        dtype.clone(),
+        format,
+    );
+    let table = IcebergTable::new(dtype.clone(), vec![Arc::new(kept), Arc::new(pruned)]);
+
+    let mut store = Store::new();
+    let kept_obj = store.put(data_spec(&bytes), bytes.clone());
+    let pruned_obj = store.put(pruned_spec, bytes);
+    let dv_obj = store.put(dv_spec, dv);
+    let req = request(&dtype, 500);
+    let planned = store.plan(&table, &req)?;
+    // The pruned file, and the kept file's two row groups below 500.
+    assert_eq!(planned.static_zones_pruned, 3);
+    assert_eq!(
+        store.scan_ids(planned.plan, Arc::clone(&req.blueprint))?,
+        (500..ROWS).collect::<Vec<_>>()
+    );
+    assert!(store.gets(kept_obj) > 0);
+    assert_eq!((store.gets(pruned_obj), store.gets(dv_obj)), (0, 0));
+
+    // In parts, each file keeps its place in the table's rows; the pruned one is still unread.
+    let rows = ROWS as u64;
+    assert_eq!(
+        store.parts(&table, &req)?,
+        [(0..rows, rows / 2), (rows..2 * rows, 0)]
+    );
+    assert_eq!((store.gets(pruned_obj), store.gets(dv_obj)), (0, 0));
+
+    let min = AggRequest::top_field(
+        &dtype,
+        FieldId(0),
+        Min.bind(NumericalAggregateOpts::default()),
+    )?;
+    let zones = table
+        .zone_aggregates(&[min], ZoneGrain::Reorderable)
+        .ok_or_else(|| vortex_err!("the manifests answer every file"))?;
+    assert_eq!(zones.rows.as_slice(), &[ROWS as u64, ROWS as u64]);
     Ok(())
 }

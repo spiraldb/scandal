@@ -13,14 +13,15 @@ use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_err};
 
 use scandal::compile::Blueprint;
-use scandal::format::{FileMetadata, FileScanRequest, IndexProbeCounters, IndexProbeCounts};
+use scandal::format::{IndexProbeCounters, IndexProbeCounts, ScanRequest};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
+use scandal::plan::LazyNode;
 use scandal::plan::{
     ColMask, EvidenceCost, EvidenceSource, FieldId, IndexEvidence, IoCx, Plan, bound,
 };
 
 use crate::ParquetSession;
-use crate::format::ParquetFileMetadata;
+use crate::format::ParquetFile;
 use crate::metadata::pq_err;
 use crate::tests::run_sans_io;
 
@@ -33,7 +34,7 @@ struct BloomFile {
     bytes: Bytes,
     scheduler: Arc<IoScheduler>,
     object: ObjectId,
-    file: ParquetFileMetadata,
+    file: ParquetFile,
 }
 
 impl BloomFile {
@@ -67,19 +68,20 @@ impl BloomFile {
         let bytes = Bytes::from(out);
 
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let object = scheduler.register(ObjectSpec::new(
+        let spec = ObjectSpec::new(
             ObjectIdentity::unique("pq-bloom-evidence"),
             16,
             None,
             Some(u64::try_from(bytes.len()).unwrap_or(0)),
-        ));
+        );
+        let object = scheduler.register(spec.clone());
         let scope = scheduler.scope();
         let mut session = scheduler.session(&scope);
         let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
         let (file, _, _) = run_sans_io(
             &scheduler,
             &bytes,
-            ParquetFileMetadata::open(object, ParquetSession::new(), &mut io),
+            ParquetFile::open(&spec, ParquetSession::new(), &mut io),
         )?;
         assert_eq!(file.metadata().num_row_groups(), GROUPS);
         Ok(Self {
@@ -102,15 +104,14 @@ impl BloomFile {
     /// The whole file planned with index probes counted in `counters`.
     fn plan(&self, counters: &Arc<IndexProbeCounters>) -> VortexResult<Arc<Plan>> {
         let blueprint = Blueprint::compile(&self.dtype(), None, ColMask::all())?;
-        let request =
-            FileScanRequest::new(Arc::new(blueprint)).with_index_probes(Arc::clone(counters));
+        let request = ScanRequest::new(Arc::new(blueprint)).with_index_probes(Arc::clone(counters));
         let scope = self.scheduler.scope();
         let mut session = self.scheduler.session(&scope);
         let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));
         let (file_plan, _, _) = run_sans_io(
             &self.scheduler,
             &self.bytes,
-            self.file.plan(self.object, &request, &mut io),
+            self.file.plan_file(&request, &mut io),
         )?;
         Ok(file_plan.plan)
     }
@@ -251,7 +252,7 @@ fn attach_leaves_a_plan_that_no_longer_covers_the_file_untouched() -> VortexResu
     let dtype = file.dtype();
     let filter = bound::gt_eq(bound::col("k", dtype.clone()), bound::lit(100_i64));
     let blueprint = Blueprint::compile(&dtype, Some(filter), ColMask::all())?;
-    let request = FileScanRequest::new(Arc::new(blueprint))
+    let request = ScanRequest::new(Arc::new(blueprint))
         .with_index_probes(Arc::new(IndexProbeCounters::default()));
     let scope = file.scheduler.scope();
     let mut session = file.scheduler.session(&scope);
@@ -259,7 +260,7 @@ fn attach_leaves_a_plan_that_no_longer_covers_the_file_untouched() -> VortexResu
     let pruned = run_sans_io(
         &file.scheduler,
         &file.bytes,
-        file.file.plan(file.object, &request, &mut io),
+        file.file.plan_file(&request, &mut io),
     )?
     .0
     .plan;

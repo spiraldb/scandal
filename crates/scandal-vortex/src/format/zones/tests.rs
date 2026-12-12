@@ -5,7 +5,8 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
-use scandal::format::{FileMetadata, ZoneAnswers, ZoneGrain};
+use scandal::format::{ZoneAnswers, ZoneGrain};
+use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId,
     IsSortedDescending, NumericalAggregateOpts, ValueBound, ValueBoundOptions,
@@ -31,7 +32,7 @@ use vortex_layout::layouts::collect::CollectStrategy;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
 
-use super::VortexFileMetadata;
+use super::VortexFileNode;
 use crate::tests::make_vortex_session;
 
 /// Rows per zone of the zone map.
@@ -58,8 +59,8 @@ fn scrambled(n: usize) -> Vec<Option<i64>> {
 }
 
 /// A file of `s` (non-null) and `u` (nullable), zoned every [`ZONE_ROWS`] rows unless `flat`,
-/// opened with every zone-map segment prefetched as `VortexFileMetadata::open` does.
-fn write(s: &[Option<i64>], u: &[Option<i64>], flat: bool) -> VortexResult<VortexFileMetadata> {
+/// opened with every zone-map segment prefetched as `VortexFileNode::open` does.
+fn write(s: &[Option<i64>], u: &[Option<i64>], flat: bool) -> VortexResult<VortexFileNode> {
     let s = PrimitiveArray::from_iter(s.iter().flatten().copied()).into_array();
     let u = PrimitiveArray::from_option_iter(u.iter().copied()).into_array();
     write_columns(vec![("s", s), ("u", u)], flat)
@@ -69,7 +70,7 @@ fn write(s: &[Option<i64>], u: &[Option<i64>], flat: bool) -> VortexResult<Vorte
 fn write_columns(
     columns: Vec<(&'static str, ArrayRef)>,
     flat: bool,
-) -> VortexResult<VortexFileMetadata> {
+) -> VortexResult<VortexFileNode> {
     write_zoned(
         columns,
         flat,
@@ -88,7 +89,7 @@ fn write_zoned(
     columns: Vec<(&'static str, ArrayRef)>,
     flat: bool,
     aggregate_fns: Option<Arc<[AggregateFnRef]>>,
-) -> VortexResult<VortexFileMetadata> {
+) -> VortexResult<VortexFileNode> {
     block_on(|handle| async move {
         let session = make_vortex_session().with_handle(handle);
         let names: Vec<&str> = columns.iter().map(|(name, _)| *name).collect();
@@ -136,11 +137,16 @@ fn write_zoned(
                 Some((u32::try_from(id).ok()?, BufferHandle::new_host(segment)))
             })
             .collect();
-        Ok(VortexFileMetadata::new(footer, segments, session.clone()))
+        Ok(VortexFileNode::new(
+            scandal::io::ObjectSpec::nvme("test.vortex", None),
+            footer,
+            segments,
+            session.clone(),
+        ))
     })
 }
 
-fn ask(file: &VortexFileMetadata, col: usize) -> VortexResult<ZoneAnswers> {
+fn ask(file: &VortexFileNode, col: usize) -> VortexResult<ZoneAnswers> {
     let sorted = IsSortedOptions { strict: false };
     let requests: Vec<AggRequest> = [
         Min.bind(NumericalAggregateOpts::default()),
@@ -382,7 +388,7 @@ fn float_zone_with_zero_min_does_not_answer_min() -> VortexResult<()> {
 }
 
 /// Every question the zone table answers column-wise.
-fn differential_requests(file: &VortexFileMetadata) -> VortexResult<Vec<AggRequest>> {
+fn differential_requests(file: &VortexFileNode) -> VortexResult<Vec<AggRequest>> {
     let sorted = IsSortedOptions { strict: false };
     [
         ValueBound.bind(ValueBoundOptions { upper: false }),

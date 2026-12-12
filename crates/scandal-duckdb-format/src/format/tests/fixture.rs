@@ -7,9 +7,10 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use scandal::compile::Blueprint;
-use scandal::format::{FileFormat, FileMetadata, FileScanRequest};
+use scandal::format::{FileFormat, ScanRequest};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
+use scandal::plan::LazyNode;
 use scandal::plan::{ColMask, FieldId, IoCx, Plan, bound};
 use scandal::scan::{OrderMode, Progress, Scan};
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -94,21 +95,29 @@ impl Fixture {
         vortex_bail!("I/O did not complete")
     }
 
-    pub(super) fn open(&self, table: &str) -> VortexResult<Arc<dyn FileMetadata>> {
+    pub(super) fn open(&self, table: &str) -> VortexResult<Arc<dyn LazyNode>> {
         let format = DuckDbFormat::table(table);
-        with_io!(self, io, self.block_on(format.open(self.object, &mut io)))
+        let spec = self
+            .scheduler
+            .object_spec(self.object)
+            .ok_or_else(|| vortex_err!("the object is not registered"))?;
+        with_io!(self, io, self.block_on(format.open(&spec, &mut io)))
     }
 
     pub(super) fn plan(
         &self,
         table: &str,
-        request: &FileScanRequest,
+        request: &ScanRequest,
     ) -> VortexResult<(Arc<Plan>, u64)> {
         let metadata = self.open(table)?;
         let file_plan = with_io!(
             self,
             io,
-            self.block_on(metadata.plan(self.object, request, &mut io))
+            self.block_on(scandal::format::FilePlan::expand(
+                metadata.as_ref(),
+                request,
+                &mut io
+            ))
         )?;
         Ok((file_plan.plan, file_plan.dynamic_zones_pruned))
     }
@@ -141,7 +150,7 @@ impl Fixture {
         let session = DuckDbSession::new();
         let scan = Scan::open_with_scheduler(
             plan,
-            blueprint,
+            ScanRequest::new(blueprint),
             Arc::clone(&self.scheduler),
             OrderMode::RowOrdered,
         )

@@ -25,6 +25,7 @@ use parquet::arrow::ProjectionMask;
 #[allow(deprecated)]
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::host::HostIoDriver;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
@@ -773,7 +774,7 @@ async fn measure_scandal_vortex_median(
             let blueprint = Arc::new(Blueprint::compile(&dtype, None, proj_mask)?);
             let scan = Arc::new(Scan::open_with_scheduler(
                 plan,
-                blueprint,
+                ScanRequest::new(blueprint),
                 scheduler,
                 OrderMode::Unordered,
             ));
@@ -975,7 +976,7 @@ async fn run_scandal_nvme_to_arrow(
     let blueprint = Arc::new(Blueprint::compile(dtype, None, proj_mask)?);
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
-        blueprint,
+        ScanRequest::new(blueprint),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     ));
@@ -1703,7 +1704,7 @@ async fn bench_scandal_vortex_filtered_or_agg(
         if is_agg {
             let scan = Arc::new(Scan::open_with_scheduler(
                 plan,
-                blueprint,
+                ScanRequest::new(blueprint),
                 Arc::clone(&scheduler),
                 OrderMode::Unordered,
             ));
@@ -1783,7 +1784,7 @@ async fn bench_scandal_vortex_filtered_or_agg(
         let arrow_target_field = build_arrow_target_field(session, &dtype, proj_cols)?;
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            blueprint,
+            ScanRequest::new(blueprint),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));

@@ -680,6 +680,13 @@ impl IoScheduler {
         Some(self.shard(object_id)?.spec.identity.clone())
     }
 
+    /// Returns the spec `object_id` was registered with (its length as registered), which
+    /// [`Self::register`] resolves back to `object_id`.
+    #[must_use]
+    pub fn object_spec(&self, object_id: ObjectId) -> Option<ObjectSpec> {
+        Some(self.shard(object_id)?.spec.clone())
+    }
+
     fn enqueue_formable(&self, shard: &Arc<ObjectShard>, sub_idx: usize) {
         let sub = &shard.sub_shards[sub_idx];
         if !sub.queued_in_formable.load(Ordering::Acquire) {

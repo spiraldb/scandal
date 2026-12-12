@@ -1,17 +1,16 @@
 //! The file formats this crate names, and the one place they map to [`FileFormat`]s.
 //!
-//! Everything else in the crate reads files through [`FileFormat`] and [`FileMetadata`] alone:
-//! a table is a list of files, each with its own format, so a table may mix formats and a caller
-//! may bring any [`FileFormat`] of its own. [`ScandalFormat`] and [`ScandalPartition`] are the
+//! Everything else in the crate reads files through [`FileFormat`] and
+//! [`scandal::plan::LazyNode`] alone: a table is a list of files, each with its own format, so a
+//! table may mix formats and a caller may bring any [`FileFormat`] of its own. [`ScandalFormat`] and [`ScandalPartition`] are the
 //! conveniences for the formats this workspace implements.
 
 use std::fmt;
 use std::sync::Arc;
 
-use scandal::format::{FileFormat, FileMetadata};
+use scandal::format::FileFormat;
 use scandal_parquet::ParquetFormat;
 use scandal_vortex::VortexFormat;
-use vortex_array::dtype::DType;
 use vortex_session::VortexSession;
 
 use crate::provider::{ScandalObjectEntry, ScandalTableConfig};
@@ -169,9 +168,6 @@ pub enum ScandalPartition {
     Vortex(ScandalObjectEntry),
     /// An Apache Parquet file.
     Parquet(ScandalObjectEntry),
-    /// An Iceberg data file, described by its manifest entry.
-    #[cfg(feature = "iceberg")]
-    Iceberg(IcebergPartitionEntry),
     /// An ORC file.
     #[cfg(feature = "orc")]
     Orc(ScandalObjectEntry),
@@ -187,21 +183,12 @@ pub enum ScandalPartition {
     },
 }
 
-/// Builds a file's metadata from what a table format already knows of it, given the table's
-/// type, without reading the file.
-pub(crate) type DescribeFile = Arc<dyn Fn(&DType) -> Arc<dyn FileMetadata> + Send + Sync>;
-
 /// A file as the provider registers it: an object, its format, and what it needs besides.
 pub(crate) struct PartitionFile {
     /// The file's object.
     pub(crate) object: ScandalObjectEntry,
     /// Opens and plans the file.
     pub(crate) format: Arc<dyn FileFormat>,
-    /// Describes the file from table metadata (an Iceberg manifest), so it is never opened at
-    /// registration.
-    pub(crate) describe: Option<DescribeFile>,
-    /// Other objects the file's plans read (a Puffin deletion vector, say).
-    pub(crate) sidecars: Vec<ScandalObjectEntry>,
     /// The caller says the file deletes rows.
     pub(crate) has_deletes: bool,
 }
@@ -212,8 +199,6 @@ impl PartitionFile {
         Self {
             object,
             format,
-            describe: None,
-            sidecars: Vec::new(),
             has_deletes: false,
         }
     }
@@ -235,8 +220,6 @@ impl ScandalPartition {
         match self {
             Self::Vortex(object) => plain(object, ScandalFormat::Vortex),
             Self::Parquet(object) => plain(object, ScandalFormat::Parquet),
-            #[cfg(feature = "iceberg")]
-            Self::Iceberg(entry) => entry.into_file(session, config),
             #[cfg(feature = "orc")]
             Self::Orc(object) => plain(object, ScandalFormat::Orc),
             #[cfg(feature = "duckdb")]

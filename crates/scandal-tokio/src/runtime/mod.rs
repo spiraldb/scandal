@@ -25,6 +25,7 @@ use crate::shared_pump::PartitionLease;
 use scandal::budget::{S3FifoStats, SegmentBudget};
 use scandal::cache::{CacheWriterGuard, ScanKvCache};
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::host::HostIoDriver;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::Plan;
@@ -319,8 +320,12 @@ impl ScanRuntime {
         order_mode: OrderMode,
     ) -> Scan {
         self.io_router.ensure_kv_writer_started();
-        let mut scan =
-            Scan::open_with_scheduler(plan, blueprint, Arc::clone(&self.scheduler), order_mode);
+        let mut scan = Scan::open_with_scheduler(
+            plan,
+            ScanRequest::new(blueprint),
+            Arc::clone(&self.scheduler),
+            order_mode,
+        );
         if let Some(kv) = &self.kv_cache {
             scan = scan.with_kv_cache(Arc::clone(kv));
         }
@@ -370,13 +375,8 @@ impl ScanRuntime {
         concurrency: usize,
         coalesce: Option<CoalesceConfig>,
     ) -> ObjectId {
-        let qualified = format!(
-            "objstore@{:x}://{}",
-            Arc::as_ptr(&store).addr(),
-            path.as_ref()
-        );
         let obj_id = self.scheduler.register(ObjectSpec::new(
-            ObjectIdentity::named(qualified),
+            Self::object_store_path_identity(&store, &path),
             concurrency,
             coalesce,
             size,
@@ -384,6 +384,20 @@ impl ScanRuntime {
         self.io_router
             .register_object_store_path_with_size(obj_id, store, path, size);
         obj_id
+    }
+
+    /// The identity [`Self::register_object_store_path`] registers `path` of `store` under:
+    /// scoped to the store instance, so distinct stores never collide.
+    #[must_use]
+    pub fn object_store_path_identity(
+        store: &Arc<dyn ObjectStore>,
+        path: &ObjectPath,
+    ) -> ObjectIdentity {
+        ObjectIdentity::named(format!(
+            "objstore@{:x}://{}",
+            Arc::as_ptr(store).addr(),
+            path.as_ref()
+        ))
     }
 
     /// Registers an `ObjectStore` path with an explicit caller-supplied [`ObjectSpec`] (e.g.
