@@ -42,17 +42,5 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 vortex-functions = { workspace = true }
 
-[[test]]
-name = "semi_join_e2e"
-required-features = ["probe"]
-
-[[test]]
-name = "merge_e2e"
-required-features = ["merge"]
-
-[[test]]
-name = "passthrough_writer_e2e"
-required-features = ["merge"]
-
 [lints]
 workspace = true

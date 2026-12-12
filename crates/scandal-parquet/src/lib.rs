@@ -17,7 +17,8 @@ pub mod stats;
 mod tests;
 
 pub use bloom::{ParquetBloomIndex, ParquetBloomStore};
-pub use builder::{ParquetIoPump, ParquetPlanBuilder, ParquetSession};
+pub(crate) use builder::ParquetPlanBuilder;
+pub use builder::{ParquetIoPump, ParquetSession};
 pub use chunk::{
     ParquetColumnChunk, ParquetDictCodesLeaf, ParquetDictValuesLeaf, ParquetRowGroupFieldTable,
     SharedRowGroupDictCache, is_all_dictionary_encoded,

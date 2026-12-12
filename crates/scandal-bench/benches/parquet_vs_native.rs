@@ -29,7 +29,7 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::{ScanRequest, ScanTuning};
 use scandal::io::ReadBatchBuilder;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
@@ -40,7 +40,8 @@ use scandal::{
     ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress, ReadResult, RowSet, Scan,
 };
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
-use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
+use scandal_bench::open::open_planned;
+use scandal_parquet::{ParquetFormat, ParquetSession};
 use vortex::VortexSessionDefault;
 use vortex::scalar::Scalar;
 use vortex_array::VortexSessionExecute;
@@ -873,7 +874,7 @@ async fn run_single_scandal_parquet(
     };
 
     let scheduler = Arc::new(IoScheduler::new(limits, None));
-    let obj_id = scheduler.register(ObjectSpec::new(
+    let obj_spec = ObjectSpec::new(
         ObjectIdentity::unique(location.as_ref()),
         if is_local {
             4_096
@@ -882,7 +883,7 @@ async fn run_single_scandal_parquet(
         },
         coalesce,
         Some(file_len),
-    ));
+    );
 
     let proj_mask = ColMask::from_indices(spec.project_cols.iter().copied().map(FieldId).collect());
     let pre_blueprint = build_pre_open_blueprint(spec, &proj_mask)?;
@@ -908,16 +909,27 @@ async fn run_single_scandal_parquet(
         } else {
             Some(65_536)
         };
-        let open_cols = pre_blueprint
-            .as_ref()
-            .map_or(&proj_mask, |bp| &bp.masks.total_cols);
-        let open_conjuncts = pre_blueprint
-            .as_ref()
-            .map_or(&[][..], |bp| bp.conjuncts.as_slice());
-        let open_fut = ParquetPlanBuilder::new(session.clone(), obj_id)
-            .with_target_morsel_rows(morsel_target)
-            .with_skip_offset_index(is_agg)
-            .open_pruned(file_len, open_cols, open_conjuncts, &mut io_cx);
+        let format = ParquetFormat::new(session.clone());
+        let tuning = ScanTuning {
+            target_morsel_rows: morsel_target,
+            ..ScanTuning::default()
+        };
+        let open_fut = async {
+            let (_, plan) = open_planned(
+                &format,
+                &obj_spec,
+                |dtype| {
+                    let blueprint = match &pre_blueprint {
+                        Some(bp) => Arc::clone(bp),
+                        None => Arc::new(Blueprint::compile(dtype, None, proj_mask.clone())?),
+                    };
+                    Ok(ScanRequest::new(blueprint).with_tuning(tuning))
+                },
+                &mut io_cx,
+            )
+            .await?;
+            Ok(plan)
+        };
         drive_open_future(
             open_fut,
             &scheduler,

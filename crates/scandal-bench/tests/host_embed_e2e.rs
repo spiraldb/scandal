@@ -53,7 +53,7 @@ use vortex_session::VortexSession;
 
 use scandal::budget::SegmentBudget;
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::{FileFormat, ScanNeeds, ScanRequest, ScanTuning};
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
@@ -63,24 +63,36 @@ use scandal::plan::{
 };
 use scandal::scan::{OrderMode, Scan};
 use scandal_bench::compat::{PartitionStream, RecordBatchStream, SyncPullScanner};
-use scandal_parquet::ParquetPlanBuilder;
+use scandal_bench::open::{full_request, open_full, open_planned};
+use scandal_parquet::ParquetFormat;
 use scandal_tokio::{ObjectStoreDriver, SharedIoPump};
-use scandal_vortex::VortexPlanBuilder;
+use scandal_vortex::VortexFormat;
 
-fn open_vortex_plan_sync(
-    session: &VortexSession,
+/// Rows per morsel the Vortex plans are laid out in, one zone each.
+const VORTEX_MORSEL_ROWS: u64 = 256;
+
+/// Opens the registered object `obj_id` through `format` and plans every row of every column
+/// for `needs` and `tuning`, driving its reads through `driver`.
+fn open_plan_sync(
+    format: &dyn FileFormat,
     scheduler: &Arc<IoScheduler>,
-    driver: &MemoryObjectDriver,
+    driver: &dyn HostIoDriver,
     obj_id: scandal::io::ObjectId,
-    file_len: u64,
+    needs: ScanNeeds,
+    tuning: ScanTuning,
 ) -> VortexResult<Arc<Plan>> {
+    let spec = scheduler
+        .object_spec(obj_id)
+        .ok_or_else(|| vortex_error::vortex_err!("object {obj_id:?} is not registered"))?;
     let scope = scheduler.scope();
     let mut io_session = scheduler.session(&scope);
     let mut io_cx = scandal::plan::IoCx::new(scheduler, &mut io_session, Some(&scope));
-    let builder = VortexPlanBuilder::new(session.clone(), obj_id)
-        .with_target_morsel_rows(Some(256))
-        .with_initial_read_size(16_384);
-    let mut fut = Box::pin(builder.open_sans_io(Some(file_len), &mut io_cx));
+    let mut fut = Box::pin(open_planned(
+        format,
+        &spec,
+        |dtype| Ok(full_request(dtype)?.with_needs(needs).with_tuning(tuning)),
+        &mut io_cx,
+    ));
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
     loop {
@@ -93,14 +105,73 @@ fn open_vortex_plan_sync(
     }
 }
 
-fn build_vortex_zoned_plan(
-    session: &VortexSession,
+/// [`open_plan_sync`], driving reads through an async `driver`.
+async fn open_plan_async(
+    format: &dyn FileFormat,
+    scheduler: &Arc<IoScheduler>,
+    driver: &dyn HostIoDriver,
     obj_id: scandal::io::ObjectId,
-    footer: &vortex_file::Footer,
+    tuning: ScanTuning,
 ) -> VortexResult<Arc<Plan>> {
-    VortexPlanBuilder::new(session.clone(), obj_id)
-        .with_target_morsel_rows(Some(256))
-        .build_footer(footer)
+    let spec = scheduler
+        .object_spec(obj_id)
+        .ok_or_else(|| vortex_error::vortex_err!("object {obj_id:?} is not registered"))?;
+    let scope = scheduler.scope();
+    let mut io_session = scheduler.session(&scope);
+    let mut io_cx = scandal::plan::IoCx::new(scheduler, &mut io_session, Some(&scope));
+    let mut fut = Box::pin(open_full(format, &spec, tuning, &mut io_cx));
+    loop {
+        let polled = {
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            fut.as_mut().poll(&mut cx)
+        };
+        match polled {
+            std::task::Poll::Ready(res) => return res.map(|(_, plan)| plan),
+            std::task::Poll::Pending => {
+                let _ = driver.drive_async(scheduler, 64).await;
+            }
+        }
+    }
+}
+
+fn vortex_tuning() -> ScanTuning {
+    ScanTuning {
+        target_morsel_rows: Some(VORTEX_MORSEL_ROWS),
+        ..ScanTuning::default()
+    }
+}
+
+fn open_vortex_plan_sync(
+    session: &VortexSession,
+    scheduler: &Arc<IoScheduler>,
+    driver: &MemoryObjectDriver,
+    obj_id: scandal::io::ObjectId,
+) -> VortexResult<Arc<Plan>> {
+    open_plan_sync(
+        &VortexFormat::new(session.clone()),
+        scheduler,
+        driver,
+        obj_id,
+        ScanNeeds::default(),
+        vortex_tuning(),
+    )
+}
+
+async fn open_vortex_plan_async(
+    session: &VortexSession,
+    scheduler: &Arc<IoScheduler>,
+    driver: &dyn HostIoDriver,
+    obj_id: scandal::io::ObjectId,
+) -> VortexResult<Arc<Plan>> {
+    open_plan_async(
+        &VortexFormat::new(session.clone()),
+        scheduler,
+        driver,
+        obj_id,
+        vortex_tuning(),
+    )
+    .await
 }
 
 #[derive(Debug)]
@@ -277,25 +348,18 @@ fn open_parquet_plan_sync(
     scheduler: &Arc<IoScheduler>,
     driver: &MemoryObjectDriver,
     obj_id: scandal::io::ObjectId,
-    file_len: u64,
 ) -> VortexResult<Arc<Plan>> {
-    let scope = scheduler.scope();
-    let mut io_session = scheduler.session(&scope);
-    let mut io_cx = scandal::plan::IoCx::new(scheduler, &mut io_session, Some(&scope));
-    let builder =
-        ParquetPlanBuilder::new(session.clone(), obj_id).with_dynamic_zone_cols(vec![FieldId(0)]);
-    let all_cols = ColMask::all();
-    let mut fut = Box::pin(builder.open_pruned(file_len, &all_cols, &[], &mut io_cx));
-    let waker = std::task::Waker::noop();
-    let mut cx = std::task::Context::from_waker(waker);
-    loop {
-        match fut.as_mut().poll(&mut cx) {
-            std::task::Poll::Ready(res) => return res,
-            std::task::Poll::Pending => {
-                let _ = driver.drive_sync(scheduler, 64);
-            }
-        }
-    }
+    open_plan_sync(
+        &ParquetFormat::new(session.clone()),
+        scheduler,
+        driver,
+        obj_id,
+        ScanNeeds {
+            dynamic_zone_cols: vec![FieldId(0)],
+            ..ScanNeeds::default()
+        },
+        ScanTuning::default(),
+    )
 }
 
 fn decode_vortex_footer(
@@ -362,7 +426,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             });
             let drv = Arc::new(MemoryObjectDriver::new());
             drv.insert(obj, vx_bytes.clone());
-            let plan = open_vortex_plan_sync(&session, &sched, &drv, obj, vx_bytes.len() as u64)?;
+            let plan = open_vortex_plan_sync(&session, &sched, &drv, obj)?;
             let open_gets = drv.object_gets(obj);
             let scan = Arc::new(Scan::open_with_scheduler(
                 plan,
@@ -384,7 +448,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             });
             let drv = Arc::new(MemoryObjectDriver::new());
             drv.insert(obj, pq_bytes.clone());
-            let plan = open_parquet_plan_sync(&session, &sched, &drv, obj, pq_bytes.len() as u64)?;
+            let plan = open_parquet_plan_sync(&session, &sched, &drv, obj)?;
             let open_gets = drv.object_gets(obj);
             let scan = Arc::new(Scan::open_with_scheduler(
                 plan,
@@ -408,7 +472,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         let vx_drv = Arc::new(MemoryObjectDriver::new());
         vx_drv.insert(vx_obj, vx_bytes.clone());
         let vx_plan =
-            open_vortex_plan_sync(&session, &vx_sched, &vx_drv, vx_obj, vx_bytes.len() as u64)?;
+            open_vortex_plan_sync(&session, &vx_sched, &vx_drv, vx_obj)?;
         let vx_open_gets = vx_drv.object_gets(vx_obj);
         let vx_dyn = TestDynamicExprSource::new();
         let vx_bp = Arc::new(
@@ -484,7 +548,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         let pq_drv = Arc::new(MemoryObjectDriver::new());
         pq_drv.insert(pq_obj, pq_bytes.clone());
         let pq_plan =
-            open_parquet_plan_sync(&session, &pq_sched, &pq_drv, pq_obj, pq_bytes.len() as u64)?;
+            open_parquet_plan_sync(&session, &pq_sched, &pq_drv, pq_obj)?;
         let pq_open_gets = pq_drv.object_gets(pq_obj);
 
         let pq_dyn = TestDynamicExprSource::new();
@@ -594,7 +658,7 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
         });
         let drv = Arc::new(MemoryObjectDriver::new());
         drv.insert(obj, pq_bytes.clone());
-        let plan = open_parquet_plan_sync(&session, &sched, &drv, obj, pq_bytes.len() as u64)?;
+        let plan = open_parquet_plan_sync(&session, &sched, &drv, obj)?;
         let open_gets = drv.object_gets(obj);
 
         let bp = Arc::new(Blueprint::compile(
@@ -662,13 +726,7 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
         });
         let drop_drv = Arc::new(MemoryObjectDriver::new());
         drop_drv.insert(drop_obj, pq_bytes.clone());
-        let drop_plan = open_parquet_plan_sync(
-            &session,
-            &drop_sched,
-            &drop_drv,
-            drop_obj,
-            pq_bytes.len() as u64,
-        )?;
+        let drop_plan = open_parquet_plan_sync(&session, &drop_sched, &drop_drv, drop_obj)?;
         let drop_scan = Arc::new(Scan::open_with_scheduler(
             drop_plan,
             ScanRequest::new(bp),
@@ -752,31 +810,16 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
         obj_driver.register_path(async_vx_id, vx_path);
         obj_driver.register_path(async_pq_id, pq_path);
 
-        let async_vx_plan = build_vortex_zoned_plan(&session, async_vx_id, &vx_footer)?;
-        let async_pq_plan = {
-            let scope = async_sched.scope();
-            let mut io_sess = async_sched.session(&scope);
-            let mut io_cx = scandal::plan::IoCx::new(&async_sched, &mut io_sess, Some(&scope));
-            let builder = ParquetPlanBuilder::new(session.clone(), async_pq_id);
-            let all_cols = ColMask::all();
-            let mut fut =
-                Box::pin(builder.open_pruned(pq_bytes.len() as u64, &all_cols, &[], &mut io_cx));
-            loop {
-                let polled = {
-                    let waker = std::task::Waker::noop();
-                    let mut cx = std::task::Context::from_waker(waker);
-                    fut.as_mut().poll(&mut cx)
-                };
-                match polled {
-                    std::task::Poll::Ready(res) => break res?,
-                    std::task::Poll::Pending => {
-                        let _ = obj_driver.drive_async(&async_sched, 64).await;
-                    }
-                }
-            }
-        };
-        // Also exercise `VortexPlanBuilder` type availability alongside `VortexDynamicZones`.
-        let _ = VortexPlanBuilder::new(session.clone(), async_vx_id);
+        let async_vx_plan =
+            open_vortex_plan_async(&session, &async_sched, obj_driver.as_ref(), async_vx_id).await?;
+        let async_pq_plan = open_plan_async(
+            &ParquetFormat::new(session.clone()),
+            &async_sched,
+            obj_driver.as_ref(),
+            async_pq_id,
+            ScanTuning::default(),
+        )
+        .await?;
 
         let async_concat = Arc::new(Plan::Concat {
             row_count: 1200,
@@ -835,14 +878,8 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
         mem_driver.insert(sync_vx_id, vx_bytes.clone());
         mem_driver.insert(sync_pq_id, pq_bytes.clone());
 
-        let sync_vx_plan = build_vortex_zoned_plan(&session, sync_vx_id, &vx_footer)?;
-        let sync_pq_plan = open_parquet_plan_sync(
-            &session,
-            &sync_sched,
-            &mem_driver,
-            sync_pq_id,
-            pq_bytes.len() as u64,
-        )?;
+        let sync_vx_plan = open_vortex_plan_sync(&session, &sync_sched, &mem_driver, sync_vx_id)?;
+        let sync_pq_plan = open_parquet_plan_sync(&session, &sync_sched, &mem_driver, sync_pq_id)?;
         let sync_concat = Arc::new(Plan::Concat {
             row_count: 1200,
             dtype: DType::Struct(
@@ -941,7 +978,7 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
         });
         let drv = Arc::new(MemoryObjectDriver::new());
         drv.insert(obj, const_pq.clone());
-        let plan = open_parquet_plan_sync(&session, &sched, &drv, obj, const_pq.len() as u64)?;
+        let plan = open_parquet_plan_sync(&session, &sched, &drv, obj)?;
         let df = TestDynamicExprSource::new();
         df.publish_expr(and(
             or(
@@ -1090,7 +1127,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         let obj_driver = Arc::new(ObjectStoreDriver::new(store, None));
         obj_driver.register_path(vx_obj, vx_path.clone());
 
-        let zoned_vx = build_vortex_zoned_plan(&session, vx_obj, &vx_footer)?;
+        let zoned_vx = open_vortex_plan_async(&session, &sched, obj_driver.as_ref(), vx_obj).await?;
         let dyn_src = TestDynamicExprSource::new();
         dyn_src.publish_bounds(0_i64, 4_095_i64);
 
@@ -1190,7 +1227,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
 
         let mem_drv = MemoryObjectDriver::new();
         mem_drv.insert(pq_obj, pq_bytes.clone());
-        let pq_plan = open_parquet_plan_sync(&session, &sched, &mem_drv, pq_obj, file_len)?;
+        let pq_plan = open_parquet_plan_sync(&session, &sched, &mem_drv, pq_obj)?;
         let bp = Arc::new(Blueprint::compile(
             vx_footer.layout().dtype(),
             None,
@@ -1246,8 +1283,8 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         let obj_driver = Arc::new(ObjectStoreDriver::new(store, None));
         obj_driver.register_path(vx_obj, vx_path);
 
-        let vx_plan1 = build_vortex_zoned_plan(&session, vx_obj, &vx_footer)?;
-        let vx_plan2 = build_vortex_zoned_plan(&session, vx_obj, &vx_footer)?;
+        let vx_plan1 = open_vortex_plan_async(&session, &sched, obj_driver.as_ref(), vx_obj).await?;
+        let vx_plan2 = open_vortex_plan_async(&session, &sched, obj_driver.as_ref(), vx_obj).await?;
         let bp = Arc::new(Blueprint::compile(
             vx_footer.layout().dtype(),
             None,

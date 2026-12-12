@@ -11,7 +11,6 @@
 //!   0-false-positive / 0-false-negative parity against brute-force oracles, and verified
 //!   RowGroup, page/zone, physical GET, and byte skipping vs full [`Scan`].
 
-#![cfg(feature = "probe")]
 
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -35,7 +34,7 @@ use scandal::kernel::{NullsOrder, SortDirection, SortOrder, ZoneKeySpan};
 use scandal::plan::{ColMask, FieldId, IoCx};
 use scandal::scan::{OrderMode, Progress, Scan};
 use scandal::semi_join::{ProbeKey, ProbeProgress, SemiJoin, SemiJoinOrderMode, SemiJoinStats};
-use scandal_parquet::{
+use crate::{
     ParquetFormat, ParquetIoPump, ParquetPlanBuilder, ParquetSchemaMap, ParquetSession,
     ParquetStatsExtractor,
 };

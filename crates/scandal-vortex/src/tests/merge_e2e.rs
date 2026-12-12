@@ -74,7 +74,7 @@ use scandal::kernel::{
 use scandal::merge::{CombineMode, Merge, MergeKey, MergeProgress, MergeState, MergeStats};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan};
 use scandal::scan::{OrderMode, Progress, Scan};
-use scandal_vortex::{
+use crate::{
     PassthroughRunSource, VortexCompositeMergeExt, VortexMergeExt, VortexMergeRun,
     VortexPassthroughWriter, VortexPlanBuilder,
 };

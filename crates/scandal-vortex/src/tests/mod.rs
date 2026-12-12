@@ -1,6 +1,17 @@
+mod custom_vortex_layout;
 mod decoded_cache;
+mod late_mat_s3_e2e;
+#[cfg(feature = "merge")]
+mod merge_e2e;
 mod nested;
+mod partial_satisfaction_e2e;
+#[cfg(feature = "merge")]
+mod passthrough_writer_e2e;
+#[cfg(feature = "probe")]
+mod semi_join_e2e;
 mod splits;
+mod subtree_expr_pushdown_e2e;
+mod vortex_custom_agg_e2e;
 
 use std::future::poll_fn;
 use std::sync::Arc;

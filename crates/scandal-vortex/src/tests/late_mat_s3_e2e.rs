@@ -35,7 +35,7 @@ use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult};
 use scandal::kernel::{LateMaterializationMode, ObjectLatencyProfile};
 use scandal::plan::{ColMask, FieldId, Plan, and, col, gt_eq, lit, lt};
 use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
-use scandal_vortex::VortexPlanBuilder;
+use crate::VortexPlanBuilder;
 
 fn make_vortex_session() -> VortexSession {
     let session = VortexSession::empty()

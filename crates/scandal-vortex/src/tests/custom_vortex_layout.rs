@@ -85,7 +85,7 @@ use scandal::plan::{
 use scandal::scan::{OrderMode, Scan};
 use scandal::split::SplitProgress;
 use scandal_tokio::{ScanArrayStream, SharedIoPump};
-use scandal_vortex::{
+use crate::{
     FlatLowerer, VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
     VortexSharedState,
 };

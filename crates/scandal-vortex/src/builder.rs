@@ -16,10 +16,10 @@ use vortex_session::VortexSession;
 
 use scandal::ScanQuery;
 use scandal::budget::DetachPolicy;
-use scandal::compile::{Blueprint, CompiledConjunct};
-use scandal::io::{
-    ByteRead, IoRequest, ObjectId, ObjectIdentity, Priority, ReadTarget,
-};
+#[cfg(test)]
+use scandal::compile::Blueprint;
+use scandal::compile::CompiledConjunct;
+use scandal::io::{ByteRead, IoRequest, ObjectId, ObjectIdentity, Priority, ReadTarget};
 use scandal::kernel::RowSet;
 use scandal::plan::{
     ColMask, EvalCx, Field, FieldMask, FieldMaskOps, IoCx, KeySlice, LeafNode, Plan, ReadBuffers,
@@ -28,16 +28,21 @@ use scandal::plan::{
 
 use crate::DEFAULT_VORTEX_MORSEL_ROWS;
 use crate::query_plan::global_next_share_id;
+#[cfg(test)]
+use crate::registry::VortexLayoutLowerer;
 use crate::registry::{
-    DecodedSegmentCache, DecodedZoneStatsCache, VortexLayoutLowerer, VortexLowerCx,
-    VortexLowererRegistry, VortexSharedState,
+    DecodedZoneStatsCache, VortexLowerCx, VortexLowererRegistry, VortexSharedState,
 };
 use crate::splits::inspect_field_splits;
 use crate::stats::{VortexFileZoneSource, VortexZonePruner};
 
-/// Ergonomic public entry point for lowering a Vortex `LayoutRef` into a `scandal::Plan`.
+/// Workers a plan's natural chunk windows are split for.
+const EXPECTED_WORKERS: usize = 16;
+
+/// Opens a Vortex footer sans-IO and, in tests, lowers a `LayoutRef` straight into a
+/// `scandal::Plan`. Hosts open files through [`crate::VortexFormat`] instead.
 #[derive(Debug, Clone)]
-pub struct VortexPlanBuilder {
+pub(crate) struct VortexPlanBuilder {
     registry: VortexLowererRegistry,
     session: VortexSession,
     object_id: ObjectId,
@@ -45,12 +50,10 @@ pub struct VortexPlanBuilder {
     initial_read_size: Option<u32>,
     scan_query: Option<Arc<ScanQuery>>,
     object_identity: Option<ObjectIdentity>,
-    shared_state: Option<Arc<VortexSharedState>>,
-    decoded_cache: Option<Arc<DecodedSegmentCache>>,
-    expected_workers: usize,
 }
 
 impl VortexPlanBuilder {
+    #[cfg(test)]
     /// Preserves natural `ChunkedLayout` row windows whenever `root` contains `>= 32` natural
     /// chunks or `>= 2` natural chunks on a small table (`full_rows <= 131,072`) with no
     /// high-fanout nested lists (`max_fanout == 1`), so morsel partitioning aligns 1-to-1 with
@@ -210,9 +213,6 @@ impl VortexPlanBuilder {
             initial_read_size: None,
             scan_query: None,
             object_identity: None,
-            shared_state: None,
-            decoded_cache: None,
-            expected_workers: 16,
         }
     }
 
@@ -224,42 +224,7 @@ impl VortexPlanBuilder {
         self
     }
 
-    /// Attaches an optional physical storage [`ObjectIdentity`] for KV caching.
-    #[must_use]
-    pub fn with_object_identity_opt(mut self, identity: Option<ObjectIdentity>) -> Self {
-        self.object_identity = identity;
-        self
-    }
-
-    /// Shares an existing [`Arc<VortexSharedState>`] across multiple files or partitions instead
-    /// of allocating a fresh `64 MiB` [`DecodedSegmentCache`] per file.
-    #[must_use]
-    pub fn with_shared_state(mut self, shared_state: Arc<VortexSharedState>) -> Self {
-        self.shared_state = Some(shared_state);
-        self
-    }
-
-    /// Sets the expected worker count used for natural chunk window splitting.
-    #[must_use]
-    pub fn with_expected_workers(mut self, expected_workers: usize) -> Self {
-        self.expected_workers = expected_workers.max(1);
-        self
-    }
-
-    /// Shares an existing bounded [`Arc<DecodedSegmentCache>`] across multiple files.
-    #[must_use]
-    pub fn with_decoded_cache(mut self, decoded_cache: Arc<DecodedSegmentCache>) -> Self {
-        self.decoded_cache = Some(decoded_cache);
-        self
-    }
-
-    /// Attaches a root [`ScanQuery`] forwarded and narrowed recursively into nested layouts.
-    #[must_use]
-    pub fn with_scan_query(mut self, scan_query: Option<Arc<ScanQuery>>) -> Self {
-        self.scan_query = scan_query;
-        self
-    }
-
+    #[cfg(test)]
     /// Derives and attaches a root [`ScanQuery`] from a compiled [`Blueprint`].
     #[must_use]
     pub fn with_blueprint(mut self, blueprint: &Blueprint, root_dtype: &DType) -> Self {
@@ -267,6 +232,7 @@ impl VortexPlanBuilder {
         self
     }
 
+    #[cfg(test)]
     /// Configures intra-chunk morsel target rows (`None` aligns morsels strictly to natural
     /// `ChunkedLayout` boundaries — ideal for high-latency cloud object storage so zero chunks
     /// are split across separate round-trips!).
@@ -276,6 +242,7 @@ impl VortexPlanBuilder {
         self
     }
 
+    #[cfg(test)]
     /// Overrides the initial footer tail read size (`None` selects `64 KiB` on local NVMe
     /// and `1 MiB` [`OBJECT_STORE_INITIAL_READ_SIZE`] on high-TTFB cloud object storage).
     #[must_use]
@@ -284,6 +251,7 @@ impl VortexPlanBuilder {
         self
     }
 
+    #[cfg(test)]
     /// Replaces or extends the [`VortexLowererRegistry`] with custom layout lowerers.
     #[must_use]
     pub fn with_registry(mut self, registry: VortexLowererRegistry) -> Self {
@@ -291,12 +259,14 @@ impl VortexPlanBuilder {
         self
     }
 
+    #[cfg(test)]
     /// Registers a single custom [`VortexLayoutLowerer`].
     pub fn register_lowerer(&mut self, lowerer: Arc<dyn VortexLayoutLowerer>) -> &mut Self {
         self.registry.register(lowerer);
         self
     }
 
+    #[cfg(test)]
     /// Lowers `layout` into a `scandal::Plan` using `segments` and `segment_map`.
     pub fn build(
         &self,
@@ -305,7 +275,7 @@ impl VortexPlanBuilder {
         segment_map: Arc<[SegmentSpec]>,
     ) -> VortexResult<Arc<Plan>> {
         let next_share_id = global_next_share_id();
-        let mut cx = VortexLowerCx::new(
+        let cx = VortexLowerCx::new(
             &self.registry,
             segments,
             segment_map,
@@ -315,24 +285,15 @@ impl VortexPlanBuilder {
         )
         .with_target_morsel_rows(self.target_morsel_rows)
         .with_scan_query(self.scan_query.clone())
-        .with_object_identity(self.object_identity.clone());
-        if let Some(shared) = &self.shared_state {
-            cx = cx.with_window_and_state(None, Arc::clone(shared));
-        } else if let Some(cache) = &self.decoded_cache {
-            let state = Arc::new(
-                VortexSharedState::new()
-                    .with_decoded_segment_cache(Arc::clone(cache))
-                    .with_expected_workers(self.expected_workers),
-            );
-            cx = cx.with_window_and_state(None, state);
-        } else {
-            let state =
-                Arc::new(VortexSharedState::new().with_expected_workers(self.expected_workers));
-            cx = cx.with_window_and_state(None, state);
-        }
+        .with_object_identity(self.object_identity.clone())
+        .with_window_and_state(
+            None,
+            Arc::new(VortexSharedState::new().with_expected_workers(EXPECTED_WORKERS)),
+        );
         self.registry.lower(layout, &cx)
     }
 
+    #[cfg(test)]
     /// Lowers an already-parsed [`Footer`] into a sans-IO `scandal::Plan` (all I/O goes through
     /// `IoScheduler` on `self.object_id`).
     pub fn build_footer(&self, footer: &Footer) -> VortexResult<Arc<Plan>> {
@@ -382,10 +343,7 @@ impl VortexPlanBuilder {
         .await?;
 
         let full_rows = footer.layout().row_count();
-        let zone_stats_cache = match &self.shared_state {
-            Some(shared) => Arc::clone(shared.decoded_zone_stats()),
-            None => Arc::new(DecodedZoneStatsCache::new()),
-        };
+        let zone_stats_cache = Arc::new(DecodedZoneStatsCache::new());
         #[expect(clippy::single_range_in_vec_init)]
         let surviving_windows = if conjuncts.is_empty() {
             vec![0..full_rows]
@@ -410,18 +368,11 @@ impl VortexPlanBuilder {
             return Ok((footer, empty_plan));
         }
 
-        let shared_state = if let Some(shared) = &self.shared_state {
-            shared.insert_preloaded_for_object(self.object_id, preloaded);
-            Arc::clone(shared)
-        } else {
-            let mut st = VortexSharedState::with_preloaded_segments(preloaded)
-                .with_expected_workers(self.expected_workers)
-                .with_zone_stats_cache(zone_stats_cache);
-            if let Some(cache) = &self.decoded_cache {
-                st = st.with_decoded_segment_cache(Arc::clone(cache));
-            }
-            Arc::new(st)
-        };
+        let shared_state = Arc::new(
+            VortexSharedState::with_preloaded_segments(preloaded)
+                .with_expected_workers(EXPECTED_WORKERS)
+                .with_zone_stats_cache(zone_stats_cache),
+        );
         let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableSegmentSource);
         let next_share_id = global_next_share_id();
         let resolved_identity = self.object_identity.clone().or_else(|| {

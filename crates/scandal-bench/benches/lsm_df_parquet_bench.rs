@@ -72,10 +72,12 @@ use scandal::kernel::{
     CompositeKeySpec, MergePolicy, NullsOrder, RowKey, SortDirection, SortKeyColumn, SortOrder,
 };
 use scandal::merge::{CombineMode, Merge};
-use scandal::plan::{ColMask, FieldId, IoCx};
+use scandal::format::ScanTuning;
+use scandal::plan::{ColMask, FieldId, IoCx, LazyNode};
+use scandal_bench::open::full_request;
 use scandal_vortex::{
     PassthroughRunSource, VortexCompositeMergeExt, VortexMergeExt, VortexMergeRun,
-    VortexPassthroughWriter, VortexPlanBuilder,
+    VortexPassthroughWriter, VortexFileNode,
 };
 use vortex::VortexSessionDefault;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -1148,15 +1150,18 @@ async fn bench_scandal_vortex_passthrough(
         let driver = LocalFileDriver::new();
 
         let mut oids = Vec::with_capacity(NUM_RUNS);
+        let mut specs = Vec::with_capacity(NUM_RUNS);
         for i in 0..NUM_RUNS {
-            let oid = scheduler.register(ObjectSpec::new(
+            let spec = ObjectSpec::new(
                 ObjectIdentity::unique(wl.vortex_paths[i].to_string_lossy().as_ref()),
                 128,
                 None,
                 Some(wl.vortex_sizes[i]),
-            ));
+            );
+            let oid = scheduler.register(spec.clone());
             driver.register_file(oid, &wl.vortex_paths[i])?;
             oids.push(oid);
+            specs.push(spec);
         }
 
         let open_scope = scheduler.scope();
@@ -1167,18 +1172,20 @@ async fn bench_scandal_vortex_passthrough(
             let mut futs = Vec::with_capacity(NUM_RUNS);
             for (i, io_sess) in sessions.iter_mut().enumerate() {
                 let oid = oids[i];
-                let sz = wl.vortex_sizes[i];
+                let spec = &specs[i];
                 let vx_s = session.clone();
                 let sched_r = &scheduler;
                 let scope_r = &open_scope;
                 futs.push(Box::pin(async move {
                     let mut io_cx = IoCx::new(sched_r, io_sess, Some(scope_r));
-                    let builder = VortexPlanBuilder::new(vx_s.clone(), oid)
-                        .with_initial_read_size(65_536)
-                        .with_target_morsel_rows(Some(ZONE_ROWS as u64));
-                    let (footer, plan) = builder.open_sans_io(Some(sz), &mut io_cx).await?;
+                    let node = VortexFileNode::open(spec, vx_s.clone(), &mut io_cx).await?;
+                    let request = full_request(node.dtype())?.with_tuning(ScanTuning {
+                        target_morsel_rows: Some(ZONE_ROWS as u64),
+                        ..ScanTuning::default()
+                    });
+                    let plan = node.expand(&request, &mut io_cx).await?;
                     Ok::<VortexMergeRun, vortex_error::VortexError>(VortexMergeRun {
-                        footer,
+                        footer: node.footer().clone(),
                         plan,
                         object_id: oid,
                         session: vx_s,

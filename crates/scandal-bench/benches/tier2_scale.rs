@@ -38,7 +38,7 @@ use parquet::basic::Compression;
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::{ScanRequest, ScanTuning};
 use scandal::host::HostIoDriver;
 use scandal::io::ReadBatchBuilder;
 use scandal::plan::{
@@ -50,9 +50,10 @@ use scandal::{
     ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress, ReadResult, RowSet, Scan,
 };
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledMetrics, ThrottledObjectStore};
-use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
+use scandal::plan::LazyNode;
+use scandal_parquet::{ParquetFile, ParquetSession};
 use scandal_tokio::ObjectStoreDriver;
-use scandal_vortex::VortexPlanBuilder;
+use scandal_vortex::VortexFileNode;
 use vortex::VortexSessionDefault;
 use vortex::scalar::Scalar;
 use vortex_array::VortexSessionExecute;
@@ -1423,7 +1424,7 @@ async fn run_single_scandal_parquet(
         Some(CoalesceConfig::object_storage())
     };
     let scheduler = Arc::new(IoScheduler::new(limits, None));
-    let obj_id = scheduler.register(ObjectSpec::new(
+    let spec = ObjectSpec::new(
         ObjectIdentity::unique(location.as_ref()),
         if is_local {
             4_096
@@ -1432,7 +1433,8 @@ async fn run_single_scandal_parquet(
         },
         coalesce,
         Some(file_len),
-    ));
+    );
+    scheduler.register(spec.clone());
 
     let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
     let pre_blueprint = build_pre_open_blueprint(session, &proj_mask, mode)?;
@@ -1461,20 +1463,18 @@ async fn run_single_scandal_parquet(
         } else {
             Some(65_536)
         };
-        let skip_off_idx = is_agg || (!is_local && mode == QueryMode::Project);
-        let mut pb = ParquetPlanBuilder::new(session.clone(), obj_id)
-            .with_target_morsel_rows(morsel_target)
-            .with_skip_offset_index(skip_off_idx);
-        if is_local {
-            pb = pb.with_tail_prefetch(64 * 1024);
-        }
-        let open_cols = pre_blueprint
-            .as_ref()
-            .map_or(&proj_mask, |bp| &bp.masks.total_cols);
-        let open_conjuncts = pre_blueprint
-            .as_ref()
-            .map_or(&[][..], |bp| bp.conjuncts.as_slice());
-        let open_fut = pb.open_pruned(file_len, open_cols, open_conjuncts, &mut io_cx);
+        let open_fut = async {
+            let file = ParquetFile::open(&spec, session.clone(), &mut io_cx).await?;
+            let blueprint = match &pre_blueprint {
+                Some(bp) => Arc::clone(bp),
+                None => Arc::new(Blueprint::compile(file.dtype(), None, proj_mask.clone())?),
+            };
+            let request = ScanRequest::new(blueprint).with_tuning(ScanTuning {
+                target_morsel_rows: morsel_target,
+                ..ScanTuning::default()
+            });
+            file.expand(&request, &mut io_cx).await
+        };
         drive_open_future(
             open_fut,
             &scheduler,
@@ -2028,7 +2028,6 @@ async fn run_single_scandal_vortex(
 ) -> BenchResult<RunMetrics> {
     let t0 = Instant::now();
     let is_cloud = local_fs_path.is_none();
-    let is_agg = matches!(mode, QueryMode::LineitemZeroIoAgg { .. });
 
     let limits = if is_cloud {
         IoLimits::object_storage()
@@ -2046,17 +2045,7 @@ async fn run_single_scandal_vortex(
             Some(file_size),
         )
     };
-    let obj_id = scheduler.register(spec);
-    let mut builder = if is_cloud {
-        VortexPlanBuilder::new(session.clone(), obj_id).with_target_morsel_rows(None)
-    } else {
-        VortexPlanBuilder::new(session.clone(), obj_id)
-    };
-    if is_agg {
-        builder = builder.with_initial_read_size(65_536);
-    } else if is_cloud && file_size >= (4 << 20) {
-        builder = builder.with_initial_read_size(4 << 20);
-    }
+    scheduler.register(spec.clone());
 
     let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
     let pre_blueprint = build_pre_open_blueprint(session, &proj_mask, mode)?;
@@ -2072,15 +2061,20 @@ async fn run_single_scandal_vortex(
     let (dtype, plan) = {
         let scope = scheduler.scope();
         let mut io_sess = scheduler.session(&scope);
-        let known_sz = local_fs_path.map(|_| file_size);
-        let open_conjuncts = pre_blueprint
-            .as_ref()
-            .map_or(&[][..], |bp| bp.conjuncts.as_slice());
         let mut open_fut = Box::pin(async {
             let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
-            builder
-                .open_pruned_sans_io(known_sz, open_conjuncts, &mut io_cx)
-                .await
+            let node = VortexFileNode::open(&spec, session.clone(), &mut io_cx).await?;
+            let blueprint = match &pre_blueprint {
+                Some(bp) => Arc::clone(bp),
+                None => Arc::new(Blueprint::compile(node.dtype(), None, proj_mask.clone())?),
+            };
+            // Object storage favours whole zones per morsel over the default target.
+            let request = ScanRequest::new(blueprint).with_tuning(ScanTuning {
+                coarse_morsels: is_cloud,
+                ..ScanTuning::default()
+            });
+            let plan = node.expand(&request, &mut io_cx).await?;
+            Ok::<_, vortex::error::VortexError>((node.footer().clone(), plan))
         });
         let (footer, plan) = loop {
             let drv_waiter = scheduler.driver_waiter();

@@ -20,7 +20,6 @@ arrow-array = { workspace = true, features = ["ffi"] }
 arrow-schema = { workspace = true, features = ["ffi"] }
 arrow-select = { workspace = true }
 futures = { workspace = true }
-parquet = { workspace = true }
 parking_lot = { workspace = true }
 rustc-hash = { workspace = true }
 vortex = { workspace = true }

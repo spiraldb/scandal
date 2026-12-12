@@ -31,17 +31,20 @@ use scandal::cache::{
     SecondHitPolicy,
 };
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
-use scandal::plan::{AggRequest, BoundExpression, Emit, NumericalAggregateOpts, col, lit, lt};
+use scandal::format::{FileFormat, ScanRequest};
+use scandal::plan::{
+    AggRequest, BoundExpression, Emit, IoCx, NumericalAggregateOpts, col, lit, lt,
+};
 use scandal::{
     CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Scan,
     ScanOptions,
 };
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::compat::PartitionStream;
-use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
+use scandal_parquet::{ParquetFormat, ParquetSession};
+use scandal::host::HostIoDriver;
 use scandal_tokio::{ObjectStoreDriver, SharedIoPump};
-use scandal_vortex::VortexPlanBuilder;
+use scandal_vortex::VortexFormat;
 use vortex::VortexSessionDefault;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
@@ -186,35 +189,38 @@ async fn write_vortex_file(
     Ok(())
 }
 
-async fn build_vortex_plan(
+/// Opens the file at `path` through `format` once, as a host that keeps opened files does: each
+/// scan expands the opened node on its own scheduler, where `ident` names the same object.
+fn open_file_plan(
     path: &Path,
     ident: ObjectIdentity,
-    vx_session: &VortexSession,
+    format: &dyn FileFormat,
 ) -> BenchResult<Arc<scandal::plan::Plan>> {
-    use vortex_file::OpenOptionsSessionExt;
-    let bytes = std::fs::read(path)?;
-    let vx_file = vx_session
-        .open_options()
-        .open_buffer(vortex_buffer::ByteBuffer::from(bytes))?;
-    let plan = VortexPlanBuilder::new(vx_session.clone(), ObjectId(1))
-        .with_object_identity(ident)
-        .build_footer(vx_file.footer())?;
-    Ok(plan)
-}
-
-fn build_parquet_plan(
-    path: &Path,
-    ident: ObjectIdentity,
-    pq_session: &VortexSession,
-) -> BenchResult<Arc<scandal::plan::Plan>> {
-    let file = std::fs::File::open(path)?;
-    let pq_meta = parquet::file::metadata::ParquetMetaDataReader::new()
-        .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional)
-        .parse_and_finish(&file)?;
-    let plan = ParquetPlanBuilder::new(pq_session.clone(), ObjectId(1))
-        .with_object_identity(ident)
-        .build(Arc::new(pq_meta))?;
-    Ok(plan)
+    let file_len = std::fs::metadata(path)?.len();
+    let spec = ObjectSpec::new(
+        ident,
+        64,
+        Some(CoalesceConfig::object_store()),
+        Some(file_len),
+    );
+    let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let driver = scandal::host::LocalFileDriver::new();
+    let obj_id = sched.register(spec.clone());
+    driver.register_file(obj_id, path)?;
+    let scope = sched.scope();
+    let mut io_session = sched.session(&scope);
+    let mut io_cx = IoCx::new(&sched, &mut io_session, Some(&scope));
+    let mut fut = format.open(&spec, &mut io_cx);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let node = loop {
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(res) => break res?,
+            std::task::Poll::Pending => {
+                let _ = driver.drive_sync(&sched, 64);
+            }
+        }
+    };
+    Ok(Arc::new(scandal::plan::Plan::Lazy(node)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -694,13 +700,21 @@ async fn main() -> BenchResult {
     let vx_obj = ObjPath::from("kv_bench.vortex");
     let vx_len = std::fs::metadata(&vx_path)?.len();
     let vx_ident = ObjectIdentity::versioned("s3://kv-bench/kv_bench.vortex", "v1");
-    let vx_plan = build_vortex_plan(&vx_path, vx_ident.clone(), &vx_session).await?;
+    let vx_plan = open_file_plan(
+        &vx_path,
+        vx_ident.clone(),
+        &VortexFormat::new(vx_session.clone()),
+    )?;
 
     let pq_obj = ObjPath::from("kv_bench.parquet");
     let pq_len = std::fs::metadata(&pq_path)?.len();
     let pq_session = ParquetSession::new();
     let pq_ident = ObjectIdentity::versioned("s3://kv-bench/kv_bench.parquet", "v1");
-    let pq_plan = build_parquet_plan(&pq_path, pq_ident.clone(), &pq_session)?;
+    let pq_plan = open_file_plan(
+        &pq_path,
+        pq_ident.clone(),
+        &ParquetFormat::new(pq_session.clone()),
+    )?;
 
     let mut results = Vec::new();
     bench_format(

@@ -10,6 +10,7 @@ use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
+#[cfg(test)]
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
@@ -45,7 +46,9 @@ use scandal::plan::{
 
 use crate::bloom::ParquetBloomStore;
 use crate::chunk::{ParquetRowGroupFieldTable, ParquetRowGroupShared, SharedRowGroupDictCache};
-use crate::metadata::{ParquetMetadataLoader, ParquetSchemaMap};
+#[cfg(test)]
+use crate::metadata::ParquetMetadataLoader;
+use crate::metadata::ParquetSchemaMap;
 use crate::stats::{ParquetStatsExtractor, ParquetZoneSource, RowGroupZoneCache};
 
 #[derive(Debug)]
@@ -134,9 +137,10 @@ impl ParquetSession {
     }
 }
 
-/// Ergonomic public builder lowering `ParquetMetaData` (or lazy unopened Parquet files) into `scandal::Plan`.
+/// Lowers `ParquetMetaData` into a `scandal::Plan` for [`crate::ParquetFile`]'s plans. Hosts open
+/// files through [`crate::ParquetFormat`] instead.
 #[derive(Clone, Debug)]
-pub struct ParquetPlanBuilder {
+pub(crate) struct ParquetPlanBuilder {
     session: VortexSession,
     object_id: ObjectId,
     object_identity: Option<ObjectIdentity>,
@@ -147,7 +151,7 @@ pub struct ParquetPlanBuilder {
     target_morsel_rows: Option<u64>,
     custom_morsel_rows: bool,
     expected_workers: usize,
-    skip_offset_index: bool,
+    #[cfg(test)]
     tail_prefetch_bytes: Option<u64>,
     sorted_key_col: Option<FieldId>,
     page_granular_key_zones: bool,
@@ -214,7 +218,7 @@ impl ParquetPlanBuilder {
             target_morsel_rows: Some(Self::DEFAULT_MORSEL_ROWS),
             custom_morsel_rows: false,
             expected_workers: Self::DEFAULT_EXPECTED_WORKERS,
-            skip_offset_index: false,
+            #[cfg(test)]
             tail_prefetch_bytes: None,
             sorted_key_col: None,
             page_granular_key_zones: false,
@@ -227,12 +231,14 @@ impl ParquetPlanBuilder {
         }
     }
 
+    #[cfg(test)]
     /// Creates a `ParquetPlanBuilder` using [`ParquetSession::new()`].
     #[must_use]
     pub fn with_default_session(object_id: ObjectId) -> Self {
         Self::new(ParquetSession::new(), object_id)
     }
 
+    #[cfg(test)]
     /// Attaches a physical storage [`ObjectIdentity`] propagated into lowered
     /// [`ParquetRowGroupFieldTable`] nodes for KV caching.
     #[must_use]
@@ -400,14 +406,7 @@ impl ParquetPlanBuilder {
         Some(Arc::from(leaves))
     }
 
-    /// Skips fetching `OffsetIndex` during `open_pruned` (used by pure 0-I/O footer-only aggregate
-    /// queries so S3 issues strictly **1 GET** for the footer tail).
-    #[must_use]
-    pub const fn with_skip_offset_index(mut self, skip_offset_index: bool) -> Self {
-        self.skip_offset_index = skip_offset_index;
-        self
-    }
-
+    #[cfg(test)]
     /// Overrides the speculative footer tail prefetch window (`0` disables speculative tail read).
     #[must_use]
     pub const fn with_tail_prefetch(mut self, tail_prefetch_bytes: u64) -> Self {
@@ -427,6 +426,7 @@ impl ParquetPlanBuilder {
         self
     }
 
+    #[cfg(test)]
     /// Runs two-phase sans-IO metadata + selective page-index + Bloom/page pruning via `IoCx`
     /// and lowers the pruned `Plan`.
     pub async fn open_pruned(
@@ -446,7 +446,7 @@ impl ParquetPlanBuilder {
                 .map(|spec| spec.identity)
         });
         let (meta, schema_map, surviving_rgs) = loader
-            .load_pruned_with_options(cols, conjuncts, !self.skip_offset_index, &self.session, io)
+            .load_pruned_with_options(cols, conjuncts, true, &self.session, io)
             .await?;
         self.with_file_len(file_len)
             .with_object_identity_opt(resolved_identity)
@@ -519,6 +519,7 @@ impl ParquetPlanBuilder {
         )
     }
 
+    #[cfg(test)]
     /// Lowers an already-decoded `Arc<ParquetMetaData>` into `scandal::Plan`.
     pub fn build(self, metadata: Arc<ParquetMetaData>) -> VortexResult<Arc<Plan>> {
         let schema_map =

@@ -37,10 +37,10 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::prelude::SessionConfig;
 use futures::future::BoxFuture;
 use object_store::local::LocalFileSystem;
-use parquet::file::reader::FileReader;
 use scandal::budget::{CacheTier, PinnedKind, S3FifoCache, SegmentBudget};
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::{FileFormat, ScanRequest};
+use scandal::plan::{IoCx, LazyNode, Plan};
 use scandal::host::HostIoDriver;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoScheduler, MemoryPlacement, ObjectIdentity, ObjectSpec,
@@ -52,13 +52,11 @@ use scandal::{ColMask, Scan};
 use scandal_bench::compat::SyncPullScanner;
 use scandal_bench::tpch_gen::SqlDatasetGen;
 use scandal_datafusion::{ScandalFormat, ScandalTableConfig, ScandalTableProvider};
-use scandal_parquet::ParquetPlanBuilder;
+use scandal_parquet::ParquetFormat as ScandalParquetFormat;
 use scandal_tokio::SharedIoPump;
-use scandal_vortex::VortexPlanBuilder;
 use tokio::runtime::Builder as RuntimeBuilder;
 use vortex::VortexSessionDefault;
 use vortex::error::SharedVortexResult;
-use vortex::file::OpenOptionsSessionExt;
 use vortex::session::VortexSession;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
@@ -453,6 +451,28 @@ fn run_df_scan(
     (median_ms(&mut samples), last_rows, rss_delta)
 }
 
+/// Opens `spec` through `format`, serving its reads synchronously from `driver`.
+fn open_sync(
+    format: &dyn FileFormat,
+    spec: &ObjectSpec,
+    sched: &Arc<IoScheduler>,
+    driver: &dyn HostIoDriver,
+) -> Arc<dyn LazyNode> {
+    let scope = sched.scope();
+    let mut io_session = sched.session(&scope);
+    let mut io_cx = IoCx::new(sched, &mut io_session, Some(&scope));
+    let mut fut = format.open(spec, &mut io_cx);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(res) => return res.expect("open file"),
+            std::task::Poll::Pending => {
+                let _ = driver.drive_sync(sched, 64);
+            }
+        }
+    }
+}
+
 fn run_sync_pull_scan(
     is_vortex: bool,
     threads: usize,
@@ -469,76 +489,32 @@ fn run_sync_pull_scan(
 
     for iter_idx in 0..=iters {
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let scan: Arc<Scan> = if is_vortex {
-            let rt = RuntimeBuilder::new_multi_thread()
-                .worker_threads(1)
-                .enable_all()
-                .build()
-                .expect("tokio rt");
-            let store: Arc<dyn object_store::ObjectStore> = Arc::new(LocalFileSystem::new());
-            let obj_path = object_store::path::Path::from(file_name.as_str());
-            rt.block_on(async {
-                let vx_session = VortexSession::default().with_tokio();
-                let open = vx_session
-                    .open_options()
-                    .open_object_store(&store, obj_path)
-                    .await
-                    .expect("open vortex");
-                let file_len = fs::metadata(file_path)
-                    .map(|m| m.len() as usize)
-                    .unwrap_or(0);
-                let obj = sched.register(ObjectSpec::new(
-                    ObjectIdentity::named(file_name.as_str()),
-                    file_len,
-                    None,
-                    None,
-                ));
-                local_driver
-                    .register_file(obj, file_path)
-                    .expect("register_file");
-                let layout = Arc::clone(open.footer().layout());
-                let segments = Arc::clone(open.footer().segment_map());
-                let plan = VortexPlanBuilder::new(vx_session, obj)
-                    .build(&layout, open.segment_source(), segments)
-                    .expect("vortex plan");
-                let bp =
-                    Arc::new(Blueprint::compile(plan.dtype(), None, ColMask::all()).expect("bp"));
-                Arc::new(Scan::open_with_scheduler(
-                    plan,
-                    ScanRequest::new(bp),
-                    sched,
-                    OrderMode::Unordered,
-                ))
-            })
+        let file_len = fs::metadata(file_path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        let spec = ObjectSpec::new(
+            ObjectIdentity::named(file_name.as_str()),
+            file_len,
+            None,
+            None,
+        );
+        let obj = sched.register(spec.clone());
+        local_driver
+            .register_file(obj, file_path)
+            .expect("register_file");
+        let format: Arc<dyn FileFormat> = if is_vortex {
+            Arc::new(scandal_vortex::VortexFormat::new(VortexSession::default()))
         } else {
-            let file = fs::File::open(file_path).expect("open parquet");
-            let meta = parquet::file::reader::SerializedFileReader::new(file)
-                .expect("parquet reader")
-                .metadata()
-                .clone();
-            let file_len = fs::metadata(file_path)
-                .map(|m| m.len() as usize)
-                .unwrap_or(0);
-            let obj = sched.register(ObjectSpec::new(
-                ObjectIdentity::named(file_name.as_str()),
-                file_len,
-                None,
-                None,
-            ));
-            local_driver
-                .register_file(obj, file_path)
-                .expect("register_file");
-            let plan = ParquetPlanBuilder::new(VortexSession::default(), obj)
-                .build(Arc::new(meta))
-                .expect("parquet plan");
-            let bp = Arc::new(Blueprint::compile(plan.dtype(), None, ColMask::all()).expect("bp"));
-            Arc::new(Scan::open_with_scheduler(
-                plan,
-                ScanRequest::new(bp),
-                sched,
-                OrderMode::Unordered,
-            ))
+            Arc::new(ScandalParquetFormat::new(VortexSession::default()))
         };
+        let node = open_sync(format.as_ref(), &spec, &sched, local_driver.as_ref());
+        let bp = Arc::new(Blueprint::compile(node.dtype(), None, ColMask::all()).expect("bp"));
+        let scan = Arc::new(Scan::open_with_scheduler(
+            Arc::new(Plan::Lazy(node)),
+            ScanRequest::new(bp),
+            sched,
+            OrderMode::Unordered,
+        ));
 
         let t0 = Instant::now();
         let total_rows = AtomicU64::new(0);

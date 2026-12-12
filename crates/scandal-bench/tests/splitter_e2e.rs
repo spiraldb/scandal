@@ -40,12 +40,14 @@ use scandal::plan::{
     FieldId, FloatOrder, IoCx, LazyNode, Plan, ScalarCompareMode, ZoneBounds, and, col,
     compare_with_mode, gt_eq, lit, lt, or,
 };
+use scandal::format::{FileFormat, ScanNeeds, ScanTuning};
 use scandal::split::{LazyExpansion, Split, SplitProgress, SplitState};
+use scandal_bench::open::{full_request, open_planned};
 use scandal::{OrderMode, Progress, Scan};
 use scandal_parquet::{
-    ParquetLazyFileNode, ParquetMetadataLoader, ParquetPlanBuilder, ParquetSession,
+    ParquetFormat, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession,
 };
-use scandal_vortex::{VortexLazyTableFile, VortexPlanBuilder, VortexQueryPlan};
+use scandal_vortex::{VortexFormat, VortexLazyTableFile, VortexQueryPlan};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
@@ -55,7 +57,7 @@ use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::{Canonical, IntoArray};
 use vortex_buffer::{ByteBuffer, ByteBufferMut};
-use vortex_error::{VortexError, VortexResult};
+use vortex_error::{VortexError, VortexResult, vortex_err};
 use vortex_file::{WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex_io::runtime::single::block_on as vx_block_on;
 use vortex_io::session::RuntimeSessionExt;
@@ -352,48 +354,49 @@ fn open_eager_multi_file_plan(
         store.by_id.insert(obj_id, data.clone());
         store.by_name.insert(Arc::from(*name), data.clone());
 
-        let child = if *is_vortex {
-            let builder = VortexPlanBuilder::new(session.clone(), obj_id)
-                .with_target_morsel_rows(Some(512))
-                .with_initial_read_size(512);
-            let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(scheduler, &mut io_sess, Some(&scope));
-                builder
-                    .open_sans_io(Some(data.len() as u64), &mut io_cx)
-                    .await
-            });
-            let waker = std::task::Waker::noop();
-            let mut cx = std::task::Context::from_waker(waker);
-            loop {
-                match fut.as_mut().poll(&mut cx) {
-                    std::task::Poll::Ready(res) => break res?.1,
-                    std::task::Poll::Pending => {
-                        let _ = store.pump(scheduler);
-                    }
-                }
-            }
+        let spec = scheduler
+            .object_spec(obj_id)
+            .ok_or_else(|| vortex_err!("object {obj_id:?} is not registered"))?;
+        let tuning = ScanTuning {
+            target_morsel_rows: Some(512),
+            ..ScanTuning::default()
+        };
+        let (format, needs): (Arc<dyn FileFormat>, ScanNeeds) = if *is_vortex {
+            (
+                Arc::new(VortexFormat::new(session.clone())),
+                ScanNeeds::default(),
+            )
         } else {
-            let builder = ParquetPlanBuilder::new(session.clone(), obj_id)
-                .with_file_len(data.len() as u64)
-                .with_target_morsel_rows(Some(512));
-            let cols = ColMask::all();
-            let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(scheduler, &mut io_sess, Some(&scope));
-                builder
-                    .open_pruned(data.len() as u64, &cols, &[], &mut io_cx)
-                    .await
-            });
-            let waker = std::task::Waker::noop();
-            let mut cx = std::task::Context::from_waker(waker);
-            loop {
-                match fut.as_mut().poll(&mut cx) {
-                    std::task::Poll::Ready(res) => break res?,
-                    std::task::Poll::Pending => {
-                        let _ = store.pump(scheduler);
-                    }
+            // Per-zone evidence on `id`, so each row group keeps its zone index.
+            (
+                Arc::new(ParquetFormat::new(session.clone())),
+                ScanNeeds {
+                    dynamic_zone_cols: vec![FieldId(0)],
+                    ..ScanNeeds::default()
+                },
+            )
+        };
+        let mut fut = Box::pin(async {
+            let mut io_cx = IoCx::new(scheduler, &mut io_sess, Some(&scope));
+            open_planned(
+                format.as_ref(),
+                &spec,
+                |dtype| Ok(full_request(dtype)?.with_needs(needs).with_tuning(tuning)),
+                &mut io_cx,
+            )
+            .await
+        });
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let child = loop {
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(res) => break res?.1,
+                std::task::Poll::Pending => {
+                    let _ = store.pump(scheduler);
                 }
             }
         };
+        drop(fut);
         children.push(child);
     }
 

@@ -43,7 +43,7 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use roaring::RoaringTreemap;
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::{OrderedScanHint, ScanNeeds, ScanRequest, ScanTuning};
 use scandal::host::HostIoDriver;
 use scandal::io::{ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::merge::{CombineMode, Merge, MergeProgress};
@@ -56,14 +56,14 @@ use scandal::{
     OrderMode, Plan, Priority, ProbeProgress, Progress, ReadResult, RowSet, Scan, SemiJoin,
     SortOrder, ZoneKeySpan,
 };
+use scandal::plan::LazyNode;
+use scandal_bench::open::full_request;
 use scandal_bench::{DatasetGen, DatasetKind, ThrottledMetrics, ThrottledObjectStore};
 use scandal_iceberg::{PosDeleteSource, PuffinDv};
-use scandal_parquet::{
-    ParquetMetadataLoader, ParquetPlanBuilder, ParquetSession, ParquetStatsExtractor,
-};
+use scandal_parquet::{ParquetFile, ParquetSession, ParquetStatsExtractor};
 use scandal_tokio::ObjectStoreDriver;
 use scandal_vortex::{
-    VortexLazyTableFile, VortexMergeExt, VortexMergeRun, VortexPlanBuilder, VortexQueryPlan,
+    VortexFileNode, VortexLazyTableFile, VortexMergeExt, VortexMergeRun, VortexQueryPlan,
     VortexSemiJoinZones,
 };
 use vortex::VortexSessionDefault;
@@ -567,7 +567,7 @@ async fn bench_semi_join_vortex(
                 Some(file_size),
             )
         };
-        let obj_id = scheduler.register(spec);
+        let obj_id = scheduler.register(spec.clone());
 
         #[cfg(unix)]
         let local_fd: Option<Arc<File>> = match local_fs_path {
@@ -581,12 +581,9 @@ async fn bench_semi_join_vortex(
         let (dtype, plan, zone_spans) = {
             let scope = scheduler.scope();
             let mut sess = scheduler.session(&scope);
-            let builder = VortexPlanBuilder::new(session.clone(), obj_id)
-                .with_target_morsel_rows(Some(8_192))
-                .with_initial_read_size(if is_cloud { 256 * 1024 } else { 65_536 });
             let mut open_fut = Box::pin(async {
                 let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
-                builder.open_sans_io(Some(file_size), &mut io_cx).await
+                open_vortex_plan(&spec, session, Some(8_192), &mut io_cx).await
             });
             let (footer, plan) = drive_vortex_open_loop(
                 open_fut.as_mut(),
@@ -723,12 +720,13 @@ async fn bench_semi_join_parquet(
             None
         };
         let scheduler = Arc::new(IoScheduler::new(limits, None));
-        let obj_id = scheduler.register(ObjectSpec::new(
+        let spec = ObjectSpec::new(
             ObjectIdentity::unique(path.as_ref()),
             if is_cloud { 64 } else { 128 },
             coalesce,
             Some(file_size),
-        ));
+        );
+        scheduler.register(spec.clone());
 
         #[cfg(unix)]
         let local_fd: Option<(Arc<File>, u64)> = match local_fs_path {
@@ -743,33 +741,29 @@ async fn bench_semi_join_parquet(
         let (plan, spans): (Arc<Plan>, Vec<(Range<u64>, ZoneKeySpan<i64>)>) = {
             let scope = scheduler.scope();
             let mut sess = scheduler.session(&scope);
-            let loader = ParquetMetadataLoader::new(obj_id, file_size)
-                .with_tail_prefetch(if is_cloud { 512 * 1024 } else { 64 * 1024 });
             let meta_fut = async {
                 let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
-                let (meta, schema_map, surviving_rgs) = loader
-                    .load_pruned_with_extra_cols(
-                        &proj_mask,
-                        &[],
-                        &[FieldId(0)],
-                        true,
-                        session,
-                        &mut io_cx,
-                    )
-                    .await?;
+                let file = ParquetFile::open(&spec, session.clone(), &mut io_cx).await?;
                 let spans = ParquetStatsExtractor::extract_semi_join_spans_for_row_groups::<i64>(
-                    &meta,
-                    &schema_map,
+                    file.metadata(),
+                    file.schema_map(),
                     FieldId(0),
-                    Some(&surviving_rgs),
+                    None,
                     order,
                     session,
                 )?;
-                let plan = ParquetPlanBuilder::new(session.clone(), obj_id)
-                    .with_file_len(file_size)
-                    .with_surviving_row_groups(surviving_rgs)
-                    .with_sorted_key_col(FieldId(0))
-                    .build_with_schema_map(meta, schema_map)?;
+                let blueprint = Blueprint::compile(file.dtype(), None, proj_mask.clone())?;
+                let request = ScanRequest::new(Arc::new(blueprint)).with_needs(ScanNeeds {
+                    ordered: Some(OrderedScanHint {
+                        column: FieldId(0),
+                        descending: false,
+                        verify_within_zones: false,
+                        fine_zones: true,
+                    }),
+                    finest_zones: vec![FieldId(0)],
+                    ..ScanNeeds::default()
+                });
+                let plan = file.expand(&request, &mut io_cx).await?;
                 Ok::<_, vortex::error::VortexError>((plan, spans))
             };
             drive_generic_io_future(
@@ -1027,7 +1021,7 @@ async fn bench_full_scan_vortex(
             },
             None,
         ));
-        let obj_id = scheduler.register(if is_cloud {
+        let spec = if is_cloud {
             ObjectSpec::object_storage(path.as_ref(), Some(file_size))
         } else {
             ObjectSpec::new(
@@ -1036,7 +1030,8 @@ async fn bench_full_scan_vortex(
                 None,
                 Some(file_size),
             )
-        });
+        };
+        scheduler.register(spec.clone());
         #[cfg(unix)]
         let local_fd = match local_fs_path {
             Some(p) => Some(Arc::new(File::open(p)?)),
@@ -1045,11 +1040,9 @@ async fn bench_full_scan_vortex(
         let (dtype, plan) = {
             let scope = scheduler.scope();
             let mut sess = scheduler.session(&scope);
-            let builder = VortexPlanBuilder::new(session.clone(), obj_id)
-                .with_initial_read_size(if is_cloud { 1 << 20 } else { 65_536 });
             let mut fut = Box::pin(async {
                 let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
-                builder.open_sans_io(Some(file_size), &mut io_cx).await
+                open_vortex_plan(&spec, session, None, &mut io_cx).await
             });
             let (footer, plan) = drive_vortex_open_loop(
                 fut.as_mut(),
@@ -1126,7 +1119,7 @@ async fn bench_full_scan_parquet(
             },
             None,
         ));
-        let obj_id = scheduler.register(ObjectSpec::new(
+        let spec = ObjectSpec::new(
             ObjectIdentity::unique(path.as_ref()),
             if is_cloud { 64 } else { 128 },
             if is_cloud {
@@ -1135,7 +1128,8 @@ async fn bench_full_scan_parquet(
                 None
             },
             Some(file_size),
-        ));
+        );
+        scheduler.register(spec.clone());
         #[cfg(unix)]
         let local_fd = match local_fs_path {
             Some(p) => Some((Arc::new(File::open(p)?), file_size)),
@@ -1146,11 +1140,14 @@ async fn bench_full_scan_parquet(
             let mut sess = scheduler.session(&scope);
             let fut = async {
                 let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
-                ParquetPlanBuilder::new(session.clone(), obj_id)
-                    .with_target_morsel_rows(Some(65_536))
-                    .with_skip_offset_index(is_cloud)
-                    .open_pruned(file_size, &proj_mask, &[], &mut io_cx)
-                    .await
+                let file = ParquetFile::open(&spec, session.clone(), &mut io_cx).await?;
+                let blueprint = Blueprint::compile(file.dtype(), None, proj_mask.clone())?;
+                let request =
+                    ScanRequest::new(Arc::new(blueprint)).with_tuning(ScanTuning {
+                        target_morsel_rows: Some(65_536),
+                        ..ScanTuning::default()
+                    });
+                file.expand(&request, &mut io_cx).await
             };
             drive_generic_io_future(
                 fut,
@@ -1638,6 +1635,7 @@ async fn bench_scandal_merge(
         ));
 
         let mut obj_ids = Vec::with_capacity(NUM_SST_RUNS);
+        let mut specs = Vec::with_capacity(NUM_SST_RUNS);
         let mut by_id_path: Vec<(ObjectId, ObjPath, u64)> = Vec::with_capacity(NUM_SST_RUNS);
         #[cfg(unix)]
         let mut local_fds: Vec<(ObjectId, Arc<File>, u64)> = Vec::with_capacity(NUM_SST_RUNS);
@@ -1658,7 +1656,8 @@ async fn bench_scandal_merge(
                     Some(sizes[i]),
                 )
             };
-            let id = scheduler.register(spec);
+            let id = scheduler.register(spec.clone());
+            specs.push(spec);
             obj_ids.push(id);
             by_id_path.push((id, obj_paths[i].clone(), sizes[i]));
             #[cfg(unix)]
@@ -1676,16 +1675,14 @@ async fn bench_scandal_merge(
             let mut open_futs = Vec::with_capacity(NUM_SST_RUNS);
             for (i, sess_i) in sess_vec.iter_mut().enumerate() {
                 let id = obj_ids[i];
-                let sz = sizes[i];
+                let spec = &specs[i];
                 let vx_s = session.clone();
                 let sched_r = &scheduler;
                 let scope_r = &open_scope;
                 open_futs.push(Box::pin(async move {
                     let mut io_cx = IoCx::new(sched_r, sess_i, Some(scope_r));
-                    let builder = VortexPlanBuilder::new(vx_s.clone(), id)
-                        .with_target_morsel_rows(Some(ZONE_LEN as u64))
-                        .with_initial_read_size(65_536);
-                    let (footer, plan) = builder.open_sans_io(Some(sz), &mut io_cx).await?;
+                    let (footer, plan) =
+                        open_vortex_plan(spec, &vx_s, Some(ZONE_LEN as u64), &mut io_cx).await?;
                     Ok::<VortexMergeRun, vortex::error::VortexError>(VortexMergeRun {
                         footer,
                         plan,
@@ -2061,12 +2058,13 @@ async fn bench_puffin_dv_vortex_nvme(
     for iter in 0..=iters {
         let t0 = Instant::now();
         let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
-        let vx_id = scheduler.register(ObjectSpec::new(
+        let vx_spec = ObjectSpec::new(
             ObjectIdentity::named(vx_obj.as_ref()),
             128,
             None,
             Some(vx_size),
-        ));
+        );
+        scheduler.register(vx_spec.clone());
         let dv_id = scheduler.register(ObjectSpec::new(
             ObjectIdentity::named(abs_dv.to_string_lossy().as_ref()),
             16,
@@ -2092,11 +2090,9 @@ async fn bench_puffin_dv_vortex_nvme(
             scheduler.flush(&mut dv_sess, Some(&scope));
 
             let mut vx_sess = scheduler.session(&scope);
-            let builder =
-                VortexPlanBuilder::new(session.clone(), vx_id).with_initial_read_size(65_536);
             let mut open_fut = Box::pin(async {
                 let mut io_cx = IoCx::new(&scheduler, &mut vx_sess, Some(&scope));
-                builder.open_sans_io(Some(vx_size), &mut io_cx).await
+                open_vortex_plan(&vx_spec, session, None, &mut io_cx).await
             });
 
             let mut footer_plan = None;
@@ -2647,6 +2643,23 @@ async fn run_scan_workers(
         let _ = ph.await;
     }
     Ok(total_rows)
+}
+
+/// Opens the Vortex file `spec` through its format node and plans every column of it, in morsels
+/// of `target_morsel_rows` rows when set: the footer and the plan a host would scan.
+async fn open_vortex_plan(
+    spec: &ObjectSpec,
+    session: &VortexSession,
+    target_morsel_rows: Option<u64>,
+    io: &mut IoCx<'_>,
+) -> vortex::error::VortexResult<(vortex_file::Footer, Arc<Plan>)> {
+    let node = VortexFileNode::open(spec, session.clone(), io).await?;
+    let request = full_request(node.dtype())?.with_tuning(ScanTuning {
+        target_morsel_rows,
+        ..ScanTuning::default()
+    });
+    let plan = node.expand(&request, io).await?;
+    Ok((node.footer().clone(), plan))
 }
 
 async fn drive_vortex_open_loop<F>(

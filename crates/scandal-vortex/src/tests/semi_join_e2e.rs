@@ -67,7 +67,7 @@ use scandal::scan::{OrderMode, Progress, Scan};
 use scandal::semi_join::{
     MatchMode, ProbeKey, ProbeProgress, SemiJoin, SemiJoinOrderMode, SemiJoinStats,
 };
-use scandal_vortex::{VortexCompositeSortedProbeExt, VortexPlanBuilder, VortexSortedProbeExt};
+use crate::{VortexCompositeSortedProbeExt, VortexPlanBuilder, VortexSortedProbeExt};
 
 const ZONE_ROWS: usize = 1_024;
 

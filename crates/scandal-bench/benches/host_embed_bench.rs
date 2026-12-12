@@ -42,12 +42,12 @@ use roaring::RoaringTreemap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::budget::SegmentBudget;
 use scandal::compile::{Blueprint, ZoneStats};
-use scandal::format::ScanRequest;
+use scandal::format::{FileFormat, ScanNeeds, ScanRequest, ScanTuning};
 use scandal::host::HostIoDriver;
 use scandal::io::{PhysicalRead, ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, DynamicExpression, DynamicExpressionOptions,
-    DynamicExpressionSource, EvalCx, EvidenceSource, FieldMaskOps, FieldPath, LeafNode,
+    DynamicExpressionSource, EvalCx, EvidenceSource, FieldMaskOps, FieldPath, LazyNode, LeafNode,
     ReadBuffers, ScalarFnExprExt, SeekGranularity, ZoneBounds, ZoneMask, and, col, get_item, gt_eq,
     lit, lt_eq, root,
 };
@@ -57,13 +57,14 @@ use scandal::{
     ReadResult, RowSet, Scan, SortOrder, ZoneKeySpan,
 };
 use scandal_bench::ThrottledObjectStore;
+use scandal_bench::open::open_planned;
 use scandal_bench::compat::{RecordBatchStream, SyncPullScanner};
 use scandal_bench::runner::pread_exact_uninit;
 use scandal_iceberg::{PosDeleteSource, PuffinDv};
 use scandal_orc::{OrcBlockCache, OrcBlockKey, OrcRowIndexZoneSource, OrcStripeLayout};
-use scandal_parquet::{ParquetPlanBuilder, ParquetSession};
+use scandal_parquet::{ParquetFormat, ParquetSession};
 use scandal_tokio::ObjectStoreDriver;
-use scandal_vortex::{VortexPlanBuilder, VortexSemiJoinZones};
+use scandal_vortex::{VortexFileNode, VortexFormat, VortexSemiJoinZones};
 use vortex::VortexSessionDefault;
 use vortex::buffer::Alignment;
 use vortex::scalar::Scalar;
@@ -82,6 +83,44 @@ const S3_TTFB: Duration = Duration::from_millis(50);
 const S3_BW_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
 
 type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Opens the registered object `obj_id` through `format`, planning `cols` of every row with
+/// `needs` and `tuning`.
+async fn open_projected(
+    format: &dyn FileFormat,
+    obj_id: ObjectId,
+    cols: &ColMask,
+    needs: ScanNeeds,
+    tuning: ScanTuning,
+    io: &mut IoCx<'_>,
+) -> vortex::error::VortexResult<Arc<Plan>> {
+    let spec = io
+        .scheduler()
+        .object_spec(obj_id)
+        .ok_or_else(|| vortex::error::vortex_err!("object {obj_id:?} is not registered"))?;
+    let (_, plan) = open_planned(
+        format,
+        &spec,
+        |dtype| {
+            Ok(
+                ScanRequest::new(Arc::new(Blueprint::compile(dtype, None, cols.clone())?))
+                    .with_needs(needs)
+                    .with_tuning(tuning),
+            )
+        },
+        io,
+    )
+    .await?;
+    Ok(plan)
+}
+
+/// [`ScanTuning`] asking for `rows`-row morsels.
+fn morsels_of(rows: u64) -> ScanTuning {
+    ScanTuning {
+        target_morsel_rows: Some(rows),
+        ..ScanTuning::default()
+    }
+}
 
 struct ThreadUnparker(Thread);
 
@@ -409,25 +448,35 @@ async fn bench_host_shape_nvme(
         let plan = if is_vortex {
             let scope = scheduler.scope();
             let mut sess = scheduler.session(&scope);
-            let builder = VortexPlanBuilder::new(session.clone(), obj_id)
-                .with_target_morsel_rows(Some(65_536))
-                .with_initial_read_size(65_536);
+            let format = VortexFormat::new(session.clone());
             let mut fut = Box::pin(async {
                 let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
-                builder.open_sans_io(Some(file_len), &mut io_cx).await
+                open_projected(
+                    &format,
+                    obj_id,
+                    &proj_mask,
+                    ScanNeeds::default(),
+                    morsels_of(65_536),
+                    &mut io_cx,
+                )
+                .await
             });
-            let (_, p) =
-                drive_sync_driver_future(fut.as_mut(), &scheduler, driver.as_ref()).await?;
-            p
+            drive_sync_driver_future(fut.as_mut(), &scheduler, driver.as_ref()).await?
         } else {
             let scope = scheduler.scope();
             let mut sess = scheduler.session(&scope);
+            let format = ParquetFormat::new(session.clone());
             let mut fut = Box::pin(async {
                 let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
-                ParquetPlanBuilder::new(session.clone(), obj_id)
-                    .with_target_morsel_rows(Some(65_536))
-                    .open_pruned(file_len, &proj_mask, &[], &mut io_cx)
-                    .await
+                open_projected(
+                    &format,
+                    obj_id,
+                    &proj_mask,
+                    ScanNeeds::default(),
+                    morsels_of(65_536),
+                    &mut io_cx,
+                )
+                .await
             });
             drive_sync_driver_future(fut.as_mut(), &scheduler, driver.as_ref()).await?
         };
@@ -970,24 +1019,32 @@ async fn bench_dynamic_filter_case(
                 &scheduler,
                 host_drv.as_ref(),
                 obj_id,
-                file_len,
                 is_cloud,
             )
             .await?
         } else {
             let scope = scheduler.scope();
             let mut sess = scheduler.session(&scope);
+            let format = ParquetFormat::new(session.clone());
+            let needs = ScanNeeds {
+                dynamic_zone_cols: if publish_dynamic {
+                    vec![FieldId(0)]
+                } else {
+                    Vec::new()
+                },
+                ..ScanNeeds::default()
+            };
             let mut fut = Box::pin(async {
                 let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
-                let mut builder = ParquetPlanBuilder::new(session.clone(), obj_id)
-                    .with_target_morsel_rows(Some(100_000))
-                    .with_skip_offset_index(is_cloud && !publish_dynamic);
-                if publish_dynamic {
-                    builder = builder.with_dynamic_zone_cols(vec![FieldId(0)]);
-                }
-                builder
-                    .open_pruned(file_len, &proj_mask, &[], &mut io_cx)
-                    .await
+                open_projected(
+                    &format,
+                    obj_id,
+                    &proj_mask,
+                    needs,
+                    morsels_of(100_000),
+                    &mut io_cx,
+                )
+                .await
             });
             drive_host_driver_future(fut.as_mut(), &scheduler, host_drv.as_ref()).await?
         };
@@ -1155,17 +1212,24 @@ async fn open_vortex_zoned_plan_sans_io(
     scheduler: &Arc<IoScheduler>,
     driver: &dyn HostIoDriver,
     obj_id: ObjectId,
-    file_len: u64,
     is_cloud: bool,
 ) -> BenchResult<Arc<Plan>> {
     let scope = scheduler.scope();
     let mut sess = scheduler.session(&scope);
-    let builder = VortexPlanBuilder::new(session.clone(), obj_id)
-        .with_target_morsel_rows(Some(if is_cloud { 65_536 } else { 8_192 }))
-        .with_initial_read_size(if is_cloud { 256 * 1024 } else { 65_536 });
+    let spec = scheduler
+        .object_spec(obj_id)
+        .ok_or("vortex file is not registered")?;
     let mut open_fut = Box::pin(async {
         let mut io_cx = IoCx::new(scheduler, &mut sess, Some(&scope));
-        builder.open_sans_io(Some(file_len), &mut io_cx).await
+        let node = VortexFileNode::open(&spec, session.clone(), &mut io_cx).await?;
+        let request = ScanRequest::new(Arc::new(Blueprint::compile(
+            node.dtype(),
+            None,
+            ColMask::all(),
+        )?))
+        .with_tuning(morsels_of(if is_cloud { 65_536 } else { 8_192 }));
+        let plan = node.expand(&request, &mut io_cx).await?;
+        Ok::<_, vortex::error::VortexError>((node.footer().clone(), plan))
     });
     let (footer, raw_plan) = drive_host_driver_future(open_fut.as_mut(), scheduler, driver).await?;
 
@@ -1389,26 +1453,35 @@ async fn bench_row_limit_case(
         let plan = if is_vortex {
             let scope = scheduler.scope();
             let mut sess = scheduler.session(&scope);
-            let builder = VortexPlanBuilder::new(session.clone(), obj_id)
-                .with_target_morsel_rows(Some(8_192))
-                .with_initial_read_size(if is_cloud { 256 * 1024 } else { 65_536 });
+            let format = VortexFormat::new(session.clone());
             let mut fut = Box::pin(async {
                 let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
-                builder.open_sans_io(Some(file_len), &mut io_cx).await
+                open_projected(
+                    &format,
+                    obj_id,
+                    &proj_mask,
+                    ScanNeeds::default(),
+                    morsels_of(8_192),
+                    &mut io_cx,
+                )
+                .await
             });
-            let (_, p) =
-                drive_host_driver_future(fut.as_mut(), &scheduler, host_drv.as_ref()).await?;
-            p
+            drive_host_driver_future(fut.as_mut(), &scheduler, host_drv.as_ref()).await?
         } else {
             let scope = scheduler.scope();
             let mut sess = scheduler.session(&scope);
+            let format = ParquetFormat::new(session.clone());
             let mut fut = Box::pin(async {
                 let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
-                ParquetPlanBuilder::new(session.clone(), obj_id)
-                    .with_target_morsel_rows(Some(if row_limit.is_some() { 8_192 } else { 65_536 }))
-                    .with_skip_offset_index(is_cloud && row_limit.is_none())
-                    .open_pruned(file_len, &proj_mask, &[], &mut io_cx)
-                    .await
+                open_projected(
+                    &format,
+                    obj_id,
+                    &proj_mask,
+                    ScanNeeds::default(),
+                    morsels_of(if row_limit.is_some() { 8_192 } else { 65_536 }),
+                    &mut io_cx,
+                )
+                .await
             });
             drive_host_driver_future(fut.as_mut(), &scheduler, host_drv.as_ref()).await?
         };
@@ -2174,31 +2247,45 @@ async fn bench_four_format_unified_stream(
             let dv_batch = s4.submit_batch(dv_b, Priority::Pioneer);
             scheduler.flush(&mut s4, Some(&scope));
 
-            let vx_s = vx_session.clone();
-            let pq_s = pq_session.clone();
-            let ice_s = vx_session.clone();
+            let vx_format = VortexFormat::new(vx_session.clone());
+            let pq_format = ParquetFormat::new(pq_session.clone());
             let all_cols = ColMask::all();
 
             let mut f_vx = Box::pin(async {
                 let mut cx = IoCx::new(&scheduler, &mut s1, Some(&scope));
-                VortexPlanBuilder::new(vx_s, vx_id)
-                    .with_initial_read_size(if is_cloud { 256 * 1024 } else { 65_536 })
-                    .open_sans_io(Some(vx_len), &mut cx)
-                    .await
+                open_projected(
+                    &vx_format,
+                    vx_id,
+                    &all_cols,
+                    ScanNeeds::default(),
+                    ScanTuning::default(),
+                    &mut cx,
+                )
+                .await
             });
             let mut f_pq = Box::pin(async {
                 let mut cx = IoCx::new(&scheduler, &mut s2, Some(&scope));
-                ParquetPlanBuilder::new(pq_s, pq_id)
-                    .with_skip_offset_index(is_cloud)
-                    .open_pruned(pq_len, &all_cols, &[], &mut cx)
-                    .await
+                open_projected(
+                    &pq_format,
+                    pq_id,
+                    &all_cols,
+                    ScanNeeds::default(),
+                    ScanTuning::default(),
+                    &mut cx,
+                )
+                .await
             });
             let mut f_ice = Box::pin(async {
                 let mut cx = IoCx::new(&scheduler, &mut s3, Some(&scope));
-                VortexPlanBuilder::new(ice_s, ice_id)
-                    .with_initial_read_size(if is_cloud { 256 * 1024 } else { 65_536 })
-                    .open_sans_io(Some(ice_len), &mut cx)
-                    .await
+                open_projected(
+                    &vx_format,
+                    ice_id,
+                    &all_cols,
+                    ScanNeeds::default(),
+                    ScanTuning::default(),
+                    &mut cx,
+                )
+                .await
             });
 
             let mut r_vx = None;
@@ -2209,7 +2296,7 @@ async fn bench_four_format_unified_stream(
                 if r_vx.is_none()
                     && let Some(res) = poll_once(f_vx.as_mut()).await
                 {
-                    r_vx = Some(res?.1);
+                    r_vx = Some(res?);
                 }
                 if r_pq.is_none()
                     && let Some(res) = poll_once(f_pq.as_mut()).await
@@ -2219,7 +2306,7 @@ async fn bench_four_format_unified_stream(
                 if r_ice.is_none()
                     && let Some(res) = poll_once(f_ice.as_mut()).await
                 {
-                    r_ice = Some(res?.1);
+                    r_ice = Some(res?);
                 }
                 if r_dv.is_none()
                     && let ReadBatchStep::Ready(res) = dv_batch.poll()

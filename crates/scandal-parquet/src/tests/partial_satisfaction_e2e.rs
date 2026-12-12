@@ -34,7 +34,7 @@ use scandal::io::{
 };
 use scandal::plan::{ColMask, FieldId, IoCx, bound};
 use scandal::scan::{OrderMode, Progress, Scan};
-use scandal_parquet::{ParquetIoPump, ParquetPlanBuilder, ParquetSession};
+use crate::{ParquetIoPump, ParquetPlanBuilder, ParquetSession};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};

@@ -30,7 +30,7 @@ use scandal::plan::{
     AggregateFnVTable, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts, bound,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
-use scandal_vortex::VortexPlanBuilder;
+use crate::VortexPlanBuilder;
 use vortex_array::aggregate_fn::fns::{
     count::Count, max::Max, min::Min, null_count::NullCount, sum_v2::SumV2,
 };

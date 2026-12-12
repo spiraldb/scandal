@@ -2412,7 +2412,9 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
     use scandal::kernel::{MergePolicy, SortOrder};
     use scandal::merge::{CombineMode, Merge, MergeProgress, RunZoneSpanDecoder};
     use scandal_duckdb_format::DuckDbMergeExt;
-    use scandal_vortex::{VortexPlanBuilder, VortexSemiJoinZones};
+    use scandal::format::{ScanRequest, ScanTuning};
+    use scandal::plan::LazyNode;
+    use scandal_vortex::{VortexFileNode, VortexSemiJoinZones};
 
     let dir = tempfile::tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
     let r0_path = dir.path().join("merge_r0.duckdb");
@@ -2782,7 +2784,6 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
     }
     let vx_bytes = build_vortex_merge_bytes(&vx_rows, 512)?;
     let vx_oid = register_mem("merge_vx.vortex", &vx_bytes);
-    let vx_file_len = Some(u64::try_from(vx_bytes.len()).unwrap_or(0));
 
     let vx_open_session = {
         use vortex_array::aggregate_fn::session::AggregateFnSession;
@@ -2817,13 +2818,20 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
         let scope = sched.scope();
         let mut io_sess = sched.session(&scope);
         let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
-        let builder = VortexPlanBuilder::new(vx_open_session.clone(), vx_oid)
-            .with_target_morsel_rows(Some(512));
-        drive_async_with_driver(
-            &sched,
-            drv.as_ref(),
-            builder.open_sans_io(vx_file_len, &mut io_cx),
-        )?
+        let vx_object = sched
+            .object_spec(vx_oid)
+            .ok_or_else(|| vortex_err!("merge_vx.vortex is not registered"))?;
+        let open = async {
+            let node = VortexFileNode::open(&vx_object, vx_open_session.clone(), &mut io_cx).await?;
+            let blueprint = Blueprint::compile(node.dtype(), None, ColMask::all())?;
+            let request = ScanRequest::new(Arc::new(blueprint)).with_tuning(ScanTuning {
+                target_morsel_rows: Some(512),
+                ..ScanTuning::default()
+            });
+            let plan = node.expand(&request, &mut io_cx).await?;
+            Ok((node.footer().clone(), plan))
+        };
+        drive_async_with_driver(&sched, drv.as_ref(), open)?
     };
     let vx_spec =
         VortexSemiJoinZones::resolve_spec(&vx_footer, FieldId(0), vx_oid, &vx_open_session)?

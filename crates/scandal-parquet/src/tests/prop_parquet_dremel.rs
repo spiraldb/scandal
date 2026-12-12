@@ -26,7 +26,7 @@ use scandal::io::{
 };
 use scandal::plan::{ColMask, Expression, IoCx, col, eq, gt_eq, lit};
 use scandal::{OrderMode, Progress, Scan};
-use scandal_parquet::ParquetPlanBuilder;
+use crate::ParquetPlanBuilder;
 use vortex_array::buffer::BufferHandle;
 use vortex_arrow::ExecuteArrowExt;
 use vortex_buffer::ByteBuffer;
