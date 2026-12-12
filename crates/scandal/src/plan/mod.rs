@@ -21,6 +21,7 @@ mod runs;
 mod sequence;
 mod value_bound;
 mod work_units;
+mod zone_selection;
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -57,11 +58,11 @@ pub use traits::{
     ReadPreview, RowSet, ScalarCompareMode, ScalarEmptyOptions, ScalarFnExecutionResult,
     ScalarFnExprExt, ScalarFnId, ScalarFnVTable, ScalarFnVTableExt, SeekGranularity, ShareId,
     SlotId, SortOrder, StrictComparison, TotalOrderFloatExtremum, TotalOrderFloatOpts,
-    TotalOrderFloatPartial, UpperBound, ZoneBounds, ZoneMask, ZoneStatRequest, and, and_collect,
-    between, bound, case_when, cast, checked_add, col, compare, compare_with_mode, dynamic,
-    dynamic_expression, eq, get_item, gt, gt_eq, ilike, in_list, in_list_of, is_nan, is_not_null,
-    is_null, like, list_contains, list_transform, lit, lt, lt_eq, mask, not, not_eq, not_ilike,
-    not_like, numeric, or, or_collect, pack, root, select, select_exclude, var,
+    TotalOrderFloatPartial, UpperBound, ZoneBounds, ZoneSelection, ZoneStatRequest, and,
+    and_collect, between, bound, case_when, cast, checked_add, col, compare, compare_with_mode,
+    dynamic, dynamic_expression, eq, get_item, gt, gt_eq, ilike, in_list, in_list_of, is_nan,
+    is_not_null, is_null, like, list_contains, list_transform, lit, lt, lt_eq, mask, not, not_eq,
+    not_ilike, not_like, numeric, or, or_collect, pack, root, select, select_exclude, var,
 };
 pub use unnest::{UnnestNullHandling, UnnestSpec};
 pub use value_bound::{ValueBound, ValueBoundOptions};

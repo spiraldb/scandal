@@ -48,8 +48,8 @@ use scandal::io::{PhysicalRead, ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, DynamicExpression, DynamicExpressionOptions,
     DynamicExpressionSource, EvalCx, EvidenceSource, FieldMaskOps, FieldPath, LazyNode, LeafNode,
-    ReadBuffers, ScalarFnExprExt, SeekGranularity, ZoneBounds, ZoneMask, and, col, get_item, gt_eq,
-    lit, lt_eq, root,
+    ReadBuffers, ScalarFnExprExt, SeekGranularity, ZoneBounds, ZoneSelection, and, col, get_item,
+    gt_eq, lit, lt_eq, root,
 };
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoRequestId,
@@ -68,6 +68,7 @@ use scandal_vortex::{VortexFileNode, VortexFormat, VortexSemiJoinZones};
 use vortex::VortexSessionDefault;
 use vortex::buffer::Alignment;
 use vortex::scalar::Scalar;
+use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType};
@@ -684,14 +685,13 @@ impl EvidenceSource for VortexOrderkeyZoneSource {
     fn eval_aggregate(
         &self,
         req: &AggRequest,
-        live_zones: &ZoneMask,
+        live_zones: &ZoneSelection,
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, vortex::error::VortexResult<Vec<Option<vortex::scalar::Scalar>>>> {
-        use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
-        let is_live = live_zones.live.first().copied().unwrap_or(false);
-        let partial = if !is_live {
-            None
-        } else if req.is_row_count() {
+        if live_zones.selected_count() == 0 {
+            return Box::pin(async { Ok(Vec::new()) });
+        }
+        let partial = if req.is_row_count() {
             Some(vortex::scalar::Scalar::from(self.rows))
         } else if req.top_field_id() == Some(FieldId(0)) {
             if req.func.is::<Min>() {

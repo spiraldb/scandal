@@ -152,7 +152,7 @@ impl ConjunctSatisfaction {
         };
         if combined.is_empty() {
             *self = Self::None;
-        } else if active_rows.difference(&combined).is_empty() {
+        } else if combined.len() == active_rows.len() {
             *self = Self::All;
         } else {
             *self = Self::Partial(combined);
@@ -181,7 +181,7 @@ impl ConjunctSatisfaction {
                 let relevant = shifted.intersect(local_live);
                 if relevant.is_empty() {
                     Self::None
-                } else if local_live.difference(&relevant).is_empty() {
+                } else if relevant.len() == local_live.len() {
                     Self::All
                 } else {
                     Self::Partial(relevant)
@@ -1184,11 +1184,7 @@ impl ZoneBounds {
     }
 }
 
-/// Boolean mask over zones in an `EvidenceSource`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ZoneMask {
-    pub live: Vec<bool>,
-}
+pub use super::zone_selection::ZoneSelection;
 
 /// Directional lower-bound statistic for a zone (`min <= all non-null, non-NaN values`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2303,7 +2299,9 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
     }
 
     /// Batched variant of [`Self::bind_zone_stat`] that resolves all stat requests for a proof
-    /// wave in one call, enabling formats to coalesce metadata/column-index reads.
+    /// wave in one call. Return one entry per request, in order, using
+    /// `None` where a column is unavailable. A length mismatch invalidates
+    /// the batch because the remaining columns cannot be identified.
     ///
     /// Defaults to delegating sequentially to [`Self::bind_zone_stat`].
     fn bind_zone_stats<'a>(
@@ -2346,32 +2344,35 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
         None
     }
 
-    /// Evaluates 0-I/O per-zone partial aggregate scalars over `live_zones` (`None` triggers per-zone leaf fallback).
+    /// Return one partial state per requested zone, in the order of
+    /// [`ZoneSelection::ordinals`]. Use `None` for an unavailable state.
+    /// Unrequested zones have no entry. The answer must contain exactly
+    /// [`ZoneSelection::selected_count`] entries.
     fn eval_aggregate<'a>(
         &'a self,
         req: &'a AggRequest,
-        live_zones: &'a ZoneMask,
+        live_zones: &'a ZoneSelection,
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             let Some(facts) = self.resident_zone_facts(req.input.as_ref())? else {
-                return Ok(vec![None; live_zones.live.len()]);
+                return Ok(vec![None; live_zones.selected_count()]);
             };
             if !facts.matches_bounds(&self.zone_bounds()) {
-                return Ok(vec![None; live_zones.live.len()]);
+                return Ok(vec![None; live_zones.selected_count()]);
             }
             Ok(facts.partials(req, live_zones))
         })
     }
 
     /// Batched variant of [`Self::eval_aggregate`] that evaluates multiple aggregate requests over
-    /// `live_zones` in one call.
+    /// `live_zones` in one call. Return one compact column per request, in request order.
     ///
     /// Defaults to delegating sequentially to [`Self::eval_aggregate`].
     fn eval_aggregates<'a>(
         &'a self,
         reqs: &'a [AggRequest],
-        live_zones: &'a ZoneMask,
+        live_zones: &'a ZoneSelection,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         Box::pin(async move {

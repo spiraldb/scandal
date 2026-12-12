@@ -9,7 +9,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::compile::ZoneStats;
-use crate::plan::{AggRequest, DynamicExprUpdates, ZoneBounds, ZoneMask, ZoneStatRequest};
+use crate::plan::{AggRequest, DynamicExprUpdates, ZoneBounds, ZoneSelection, ZoneStatRequest};
 
 /// Immutable statistics projected onto one source's physical zones. A missing
 /// column denotes row counts only. Bounds are useful for proofs even where
@@ -104,9 +104,9 @@ impl ZoneFacts {
     /// Only whole physical zones certified by ZoneFold may be selected.
     /// Never reinterpret a pruning array (e.g. widened signed zero) as state.
     #[must_use]
-    pub fn partials(&self, req: &AggRequest, whole: &ZoneMask) -> Vec<Option<Scalar>> {
-        let n = whole.live.len();
-        if self.bounds.len() != n {
+    pub fn partials(&self, req: &AggRequest, whole: &ZoneSelection) -> Vec<Option<Scalar>> {
+        let n = whole.selected_count();
+        if self.bounds.len() != whole.zone_count() {
             return vec![None; n];
         }
         let stats = match (&self.column, &req.input) {
@@ -115,13 +115,8 @@ impl ZoneFacts {
             _ => return vec![None; n],
         };
         whole
-            .live
-            .iter()
-            .enumerate()
-            .map(|(z, &live)| {
-                if !live {
-                    return None;
-                }
+            .ordinals()
+            .map(|z| {
                 let range = self.bounds.range(z)?;
                 let rows = range.end.checked_sub(range.start)?;
                 req.try_satisfy_from_zone_stats(stats.and_then(|s| s[z].as_ref()), rows, None)

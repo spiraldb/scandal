@@ -46,8 +46,8 @@ use crate::plan::{
     EvidenceCost, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable,
     IndexEvidence, IoCx, LazyNode, LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers,
     RowSet, ScalarFnExprExt, ScalarFnVTable, ScanQuery, SeekGranularity, ShareId,
-    UnnestNullHandling, UnnestSpec, ZoneBounds, ZoneMask, and, cast, col, dynamic, eq, get_item,
-    gt, gt_eq, is_null, lit, lt, lt_eq, not_eq, or, pack, root,
+    UnnestNullHandling, UnnestSpec, ZoneBounds, ZoneSelection, and, cast, col, dynamic, eq,
+    get_item, gt, gt_eq, is_null, lit, lt, lt_eq, not_eq, or, pack, root,
 };
 use crate::scan::{EvidencePolicy, OrderMode, Progress, Scan, ScanOptions, Step};
 
@@ -2293,10 +2293,10 @@ impl EvidenceSource for FixedI64ZoneSource {
     fn eval_aggregate(
         &self,
         _req: &AggRequest,
-        _live_zones: &ZoneMask,
+        selected: &ZoneSelection,
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-        ready(Ok(Vec::new())).boxed()
+        ready(Ok(vec![None; selected.selected_count()])).boxed()
     }
 }
 
@@ -3067,16 +3067,13 @@ impl EvidenceSource for FixedElemZoneSource {
     fn eval_aggregate(
         &self,
         req: &AggRequest,
-        live_zones: &ZoneMask,
+        live_zones: &ZoneSelection,
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         let bounds = self.zone_bounds();
-        let mut out = Vec::with_capacity(self.zones.len());
-        for (z, opt) in self.zones.iter().enumerate() {
-            if !live_zones.live.get(z).copied().unwrap_or(false) {
-                out.push(None);
-                continue;
-            }
+        let mut out = Vec::with_capacity(live_zones.selected_count());
+        for z in live_zones.ordinals() {
+            let opt = &self.zones[z];
             let z_rows = bounds.range(z).map_or(0, |r| r.end.saturating_sub(r.start));
             out.push(req.try_satisfy_from_zone_stats(opt.as_ref(), z_rows, Some(&self.col_dtype)));
         }

@@ -1,0 +1,163 @@
+//! The size of a zone request follows the exact selection, even on a virtual leaf.
+
+#![allow(clippy::tests_outside_test_module)]
+
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use futures::future::BoxFuture;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::scalar::Scalar;
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_error::{VortexResult, vortex_bail};
+
+use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
+use scandal::io::IoRequest;
+use scandal::plan::{
+    AggRequest, BoundExpression, EvalCx, EvidenceCost, EvidenceSource, IndexEvidence, IoCx,
+    LeafNode, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSelection, lit, lt, root,
+};
+use scandal::scan::{OrderMode, Progress, Scan};
+
+const ID: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
+
+#[derive(Debug)]
+struct SparseFile {
+    zones: usize,
+    decoded: AtomicUsize,
+    answered: AtomicUsize,
+}
+
+impl LeafNode for SparseFile {
+    fn row_count(&self) -> u64 {
+        self.zones as u64
+    }
+
+    fn dtype(&self) -> &DType {
+        &ID
+    }
+
+    fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {}
+
+    fn decode(&self, rows: &RowSet, _: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+        assert!(rows.len() <= 2);
+        self.decoded.fetch_add(1, Ordering::Relaxed);
+        Ok(
+            PrimitiveArray::from_iter(rows.to_runs_vec().into_iter().flatten().map(|r| {
+                if r == 0 {
+                    3_u64
+                } else if r == self.row_count() - 1 {
+                    7
+                } else {
+                    100
+                }
+            }))
+            .into_array(),
+        )
+    }
+}
+
+impl EvidenceSource for SparseFile {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: 1,
+            row_count: self.row_count(),
+        }
+    }
+
+    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
+        Some(EvidenceCost::InMemory)
+    }
+
+    fn eval_index<'a>(
+        &'a self,
+        _: &'a BoundExpression,
+        span: Range<u64>,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
+        Box::pin(async move {
+            let hits = RowSet::from_indices(vec![0, self.row_count() - 1]);
+            Ok(IndexEvidence::Exact(
+                hits.intersect(&RowSet::from_range(span)),
+            ))
+        })
+    }
+
+    fn eval_aggregate<'a>(
+        &'a self,
+        req: &'a AggRequest,
+        zones: &'a ZoneSelection,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+        Box::pin(async move {
+            assert!(req.is_row_count());
+            assert_eq!(zones.zone_count(), self.zones);
+            assert!(zones.ordinals().eq([0, self.zones - 1]));
+            self.answered
+                .fetch_add(zones.selected_count(), Ordering::Relaxed);
+            Ok(vec![Some(Scalar::from(1_u64)); zones.selected_count()])
+        })
+    }
+}
+
+#[test]
+fn two_hits_have_the_same_physical_work_at_any_distance() -> VortexResult<()> {
+    for zones in [4, 1_000_000_000] {
+        for order in [
+            OrderMode::Unordered,
+            OrderMode::RowOrdered,
+            OrderMode::Reverse,
+        ] {
+            let file = Arc::new(SparseFile {
+                zones,
+                decoded: AtomicUsize::new(0),
+                answered: AtomicUsize::new(0),
+            });
+            let plan = Arc::new(Plan::Indexed {
+                data: Arc::new(Plan::Leaf(Arc::<SparseFile>::clone(&file))),
+                evidence: Arc::<SparseFile>::clone(&file),
+            });
+            let filter = lt(root(), lit(10_u64)).bind(&ID)?;
+            let query = match order {
+                OrderMode::Unordered => {
+                    Blueprint::compile_aggregates(Some(filter), vec![AggRequest::row_count()])
+                }
+                _ => Blueprint::project_all(&ID, Some(filter)),
+            };
+            let scan = Scan::open(plan, ScanRequest::new(Arc::new(query)), order);
+            let mut ctx = ExecutionCtx::new(scan.session().clone());
+            let mut worker = scan.worker();
+            let mut values = Vec::new();
+            for turn in 0..128 {
+                match worker.step()? {
+                    Progress::Batch(batch) => values.extend_from_slice(
+                        batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<u64>(),
+                    ),
+                    Progress::Done => break,
+                    Progress::Yield => {}
+                    Progress::Blocked(_) => vortex_bail!("unexpected I/O"),
+                }
+                assert!(turn < 127);
+            }
+            if order == OrderMode::Unordered {
+                assert_eq!(worker.take_agg_state().finish()?, [Scalar::from(2_u64)]);
+                assert_eq!(file.answered.load(Ordering::Relaxed), 2);
+                assert_eq!(file.decoded.load(Ordering::Relaxed), 0);
+            } else {
+                assert_eq!(
+                    values,
+                    if order == OrderMode::Reverse {
+                        [7, 3]
+                    } else {
+                        [3, 7]
+                    }
+                );
+                assert_eq!(file.decoded.load(Ordering::Relaxed), 1);
+            }
+        }
+    }
+    Ok(())
+}

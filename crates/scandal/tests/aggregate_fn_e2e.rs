@@ -56,7 +56,7 @@ use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
     AggregateFnVTable, AggregateFnVTableExt, BoundExpression, EvalCx, EvidenceSource, FieldId,
     FieldMask, FieldMaskOps, FieldTable, IoCx, LazyNode, LeafNode, NumericalAggregateOpts, Plan,
-    ReadBuffers, RowSet, ZoneBounds, ZoneMask, bound,
+    ReadBuffers, RowSet, ZoneBounds, ZoneSelection, bound,
 };
 use scandal::scan::{OrderMode, Progress, Scan, ScanAggState};
 
@@ -251,24 +251,17 @@ impl EvidenceSource for MockZoneSource {
         Box::pin(async move { res })
     }
 
-    fn eval_aggregate(
-        &self,
-        req: &AggRequest,
-        live_zones: &ZoneMask,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-        let req = req.clone();
-        let live = live_zones.live.clone();
-        let bounds = self.bounds.clone();
-        let per_zone = self.per_zone.clone();
+    fn eval_aggregate<'a>(
+        &'a self,
+        req: &'a AggRequest,
+        live_zones: &'a ZoneSelection,
+        _io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+        let bounds = &self.bounds;
+        let per_zone = &self.per_zone;
         Box::pin(async move {
-            let n = bounds.len();
-            let mut out = Vec::with_capacity(n);
-            for z in 0..n {
-                if !live.get(z).copied().unwrap_or(false) {
-                    out.push(None);
-                    continue;
-                }
+            let mut out = Vec::with_capacity(live_zones.selected_count());
+            for z in live_zones.ordinals() {
                 let z_rows = bounds.range(z).map_or(0, |r| r.end.saturating_sub(r.start));
                 if req.is_row_count() {
                     out.push(req.try_satisfy_from_zone_stats(None, z_rows, None));
@@ -1389,10 +1382,15 @@ impl EvidenceSource for OverlappingZones {
     fn eval_aggregate<'a>(
         &'a self,
         _: &'a AggRequest,
-        _: &'a ZoneMask,
+        selected: &'a ZoneSelection,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        Box::pin(async { Ok(vec![Some(Scalar::from(2_i64)), Some(Scalar::from(3_i64))]) })
+        Box::pin(async move {
+            Ok(selected
+                .ordinals()
+                .map(|z| Some(Scalar::from([2_i64, 3][z])))
+                .collect())
+        })
     }
 }
 

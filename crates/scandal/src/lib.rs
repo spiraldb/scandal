@@ -112,7 +112,7 @@ pub use plan::traits::{
     FieldTable, IndexEvidence, IoCx, KeySlice, Lambda, LazyNode, LeafNode, LowerBound, NestedNode,
     NumericalAggregateOpts, PartitionIndex, PartitionSource, PreloadedDeletes, ReadBuffers,
     ScalarFnExprExt, SeekGranularity, ShareId, SlotId, StrictComparison, UpperBound, ZoneBounds,
-    ZoneMask,
+    ZoneSelection,
 };
 pub use plan::{
     Chunking, ConstantEvidenceSource, PinnedArcKey, Plan, RowDomain, RowSpan, ScanQuery,

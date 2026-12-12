@@ -4,7 +4,7 @@ use super::window::VortexWindowZoneStats;
 use scandal::compile::ZoneStats;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, EvidenceSource, FieldId, NumericalAggregateOpts, ValueBound,
-    ValueBoundOptions, ZoneBounds, ZoneMask,
+    ValueBoundOptions, ZoneBounds, ZoneSelection,
 };
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -189,29 +189,25 @@ fn window_facts_separate_offsets_bounds_and_complete_partials() -> VortexResult<
     let max_facts = all.resident_zone_facts(max.input.as_ref())?.unwrap();
     let bound_facts = all.resident_zone_facts(upper.input.as_ref())?.unwrap();
     assert!(Arc::ptr_eq(&max_facts, &bound_facts));
-    let both = ZoneMask {
-        live: vec![true, true],
-    };
-    let one = ZoneMask { live: vec![true] };
+    let both = ZoneSelection::all(2);
+    let one = ZoneSelection::all(1);
     let extrema = max_facts.partials(&max, &both);
     assert_eq!(extrema, [Some(Scalar::from(7_i64).into_nullable()), None]);
     let bounds = bound_facts.partials(&upper, &both);
     assert_eq!(hints, [bounds[1].clone(), bounds[0].clone()]);
     assert_eq!(bounds[0], bounds[1]);
     assert!(bounds[0].is_some());
-    assert_eq!(tail.aggregate(&upper, &one)?[0], bounds[1]);
-    assert_eq!(tail.aggregate(&max, &one)?, [None]);
+    assert_eq!(tail.aggregate(&upper, &one)[0], bounds[1]);
+    assert_eq!(tail.aggregate(&max, &one), [None]);
     assert_eq!(
-        all.aggregate(&sum, &both)?,
+        all.aggregate(&sum, &both),
         [
             Some(SumV2::partial_from_sum(Scalar::from(8_i64), false)?),
             None
         ]
     );
-    let masked = ZoneMask {
-        live: vec![false, true],
-    };
-    assert_eq!(all.aggregate(&sum, &masked)?, [None, None]);
+    let masked = [false, true].into_iter().collect();
+    assert_eq!(all.aggregate(&sum, &masked), [None]);
     assert!(
         window(1, 3)
             .resident_zone_facts(max.input.as_ref())?

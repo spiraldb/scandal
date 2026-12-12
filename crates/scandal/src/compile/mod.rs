@@ -37,7 +37,7 @@ mod tests {
 
     use crate::io::{IoLimits, IoScheduler};
     use crate::plan::{
-        AggRequest, BoundExpression, EvidenceSource, FieldId, IoCx, ZoneBounds, ZoneMask,
+        AggRequest, BoundExpression, EvidenceSource, FieldId, IoCx, ZoneBounds, ZoneSelection,
     };
 
     use super::{
@@ -75,10 +75,10 @@ mod tests {
         fn eval_aggregate(
             &self,
             _req: &AggRequest,
-            _live_zones: &ZoneMask,
+            selected: &ZoneSelection,
             _io: &mut IoCx<'_>,
         ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-            ready(Ok(Vec::new())).boxed()
+            ready(Ok(vec![None; selected.selected_count()])).boxed()
         }
     }
 

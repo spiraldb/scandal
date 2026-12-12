@@ -34,7 +34,7 @@ use crate::kernel::SortOrder;
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{
     AggRequest, ColMask, DeleteSource, EvidenceSource, FieldId, NodeTask, Plan, ReadBuffers,
-    RowSet, ZoneMask,
+    RowSet, ZoneSelection,
 };
 use crate::scan::worker::WORKER_SESSION;
 use crate::sync::Waiter;
@@ -475,15 +475,16 @@ impl Probe {
                     let (progress, waiter) = self.prereq_wake.poll(&mut task);
                     match progress {
                         Poll::Ready(Ok(summaries)) => {
-                            let vals: Vec<Option<Scalar>> = (0..nzones)
-                                .map(|z| {
-                                    summaries
-                                        .get(z)
-                                        .and_then(Option::as_ref)
-                                        .filter(|s| !s.is_null())
-                                        .cloned()
-                                })
-                                .collect();
+                            // A short column might omit any zone. Using its prefix
+                            // could assign a later bound to the wrong physical rows.
+                            let vals = if summaries.len() == nzones {
+                                summaries
+                                    .into_iter()
+                                    .map(|s| s.filter(|v| !v.is_null()))
+                                    .collect()
+                            } else {
+                                vec![None; nzones]
+                            };
                             let col_id = self
                                 .key_schema
                                 .as_ref()
@@ -510,9 +511,7 @@ impl Probe {
                                         .unwrap_or(WaveExecState::Idle);
                                     continue;
                                 };
-                                let mask = ZoneMask {
-                                    live: vec![true; nzones],
-                                };
+                                let mask = ZoneSelection::all(nzones);
                                 let next_task = NodeTask::new_in_scope(
                                     z_src,
                                     (req, mask),

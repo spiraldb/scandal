@@ -8,7 +8,7 @@ use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::Scalar;
 
-use crate::plan::{AggRequest, ZoneBounds, ZoneMask};
+use crate::plan::{AggRequest, ZoneBounds, ZoneSelection};
 
 pub(in crate::scan) struct SumBounds {
     pub(in crate::scan) requests: Vec<AggRequest>,
@@ -40,9 +40,9 @@ impl SumBounds {
         &self,
         columns: &[Vec<Option<Scalar>>],
         bounds: &ZoneBounds,
-        live: &ZoneMask,
+        live: &ZoneSelection,
     ) -> bool {
-        if columns.len() != self.requests.len() || bounds.len() != live.live.len() {
+        if columns.len() != self.requests.len() || bounds.len() != live.zone_count() {
             return false;
         }
         let read = |value: &Option<Scalar>| {
@@ -54,13 +54,10 @@ impl SumBounds {
         };
         for [minima, maxima] in columns.as_chunks::<2>().0 {
             let mut budget = i64::MAX as u64;
-            for (zone, &selected) in live.live.iter().enumerate() {
-                if !selected {
-                    continue;
-                }
+            for (offset, zone) in live.ordinals().enumerate() {
                 let (Some(min), Some(max), Some(span)) = (
-                    minima.get(zone).and_then(read),
-                    maxima.get(zone).and_then(read),
+                    minima.get(offset).and_then(read),
+                    maxima.get(offset).and_then(read),
                     bounds.range(zone),
                 ) else {
                     return false;

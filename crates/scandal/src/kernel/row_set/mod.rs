@@ -64,8 +64,18 @@ impl Eq for RowSet {}
 impl RowSet {
     /// Threshold below which point ordinals stay in `Indices` instead of `Bitmap`/`Roaring`.
     const SPARSE_INDEX_MAX: usize = 4096;
-    /// Maximum span (`hi - lo`) for materializing a single dense `Bitmap` during set algebra.
+    /// Maximum span for creating a bitmap from sparse operands alone.
     const MAX_BITMAP_SPAN: u64 = 1 << 20;
+
+    /// Do not explode an already packed selection into millions of runs
+    /// just because it crosses the sparse-to-dense conversion threshold.
+    /// Allow padding by at most the resident bitmap size across gaps.
+    fn bitmap_span(mask: &Mask) -> u64 {
+        if mask.all_false() || mask.all_true() {
+            return Self::MAX_BITMAP_SPAN;
+        }
+        Self::MAX_BITMAP_SPAN.max((mask.len() as u64).saturating_mul(2))
+    }
 
     /// Constructs an empty `RowSet`.
     #[must_use]
@@ -735,23 +745,24 @@ impl RowSet {
                 Self::from_roaring(&self.to_roaring() | &other.to_roaring())
             }
             (Self::Roaring(a), Self::Roaring(b)) => Self::from_roaring((**a).clone() | &**b),
-            _ => {
+            (Self::Bitmap { mask, .. }, x) | (x, Self::Bitmap { mask, .. }) => {
                 if let (Some(ba), Some(bb)) = (self.bounds(), other.bounds()) {
                     let lo = ba.start.min(bb.start);
                     let hi = ba.end.max(bb.end);
-                    let span = hi.saturating_sub(lo);
-                    if span <= Self::MAX_BITMAP_SPAN
-                        && matches!(
-                            (self, other),
-                            (Self::Bitmap { .. }, _) | (_, Self::Bitmap { .. })
-                        )
+                    if let Self::Range(range) = x
+                        && range.start <= lo
+                        && range.end >= hi
+                    {
+                        return x.clone();
+                    }
+                    if hi - lo <= Self::bitmap_span(mask)
                         && let (Some(ma), Some(mb)) =
                             (self.slice_to_mask(lo..hi), other.slice_to_mask(lo..hi))
                     {
                         return Self::from_mask(lo, &ma | &mb);
                     }
                 }
-                if self.is_run_like() && other.is_run_like() {
+                if x.is_run_like() {
                     return Self::from_normalized_runs(Self::union_runs(
                         &self.to_runs_vec(),
                         &other.to_runs_vec(),
@@ -759,6 +770,24 @@ impl RowSet {
                 }
                 Self::from_roaring(&self.to_roaring() | &other.to_roaring())
             }
+            (Self::Indices(_), runs) | (runs, Self::Indices(_)) if runs.is_run_like() => {
+                Self::from_normalized_runs(Self::union_runs(
+                    &self.to_runs_vec(),
+                    &other.to_runs_vec(),
+                ))
+            }
+            (Self::Roaring(points), runs) | (runs, Self::Roaring(points))
+                if runs.is_run_like()
+                    && points.len().saturating_mul(u64::BITS.into()) < runs.len() =>
+            {
+                // A few points must never turn a much larger contiguous
+                // interval into a tree of 64K bitmap containers.
+                Self::from_normalized_runs(Self::union_runs(
+                    &self.to_runs_vec(),
+                    &other.to_runs_vec(),
+                ))
+            }
+            _ => Self::from_roaring(&self.to_roaring() | &other.to_roaring()),
         }
     }
 
@@ -808,7 +837,7 @@ impl RowSet {
                 Self::from_mask(*base, mask.clone().bitand_not(&rhs_mask))
             }
             (Self::Range(r), Self::Bitmap { base, mask }) => {
-                if r.end - r.start <= Self::MAX_BITMAP_SPAN {
+                if r.end - r.start <= Self::bitmap_span(mask) {
                     return match other.slice_to_mask(r.clone()) {
                         Some(rhs) => Self::from_mask(r.start, !&rhs),
                         None => self.clone(),
@@ -817,6 +846,15 @@ impl RowSet {
                 Self::subtract_bitmap(std::slice::from_ref(r), *base, mask)
             }
             (Self::Runs(runs), Self::Bitmap { base, mask }) => {
+                if let Some(span) = self.bounds()
+                    && span.end - span.start <= Self::bitmap_span(mask)
+                    && let (Some(lhs), Some(rhs)) = (
+                        self.slice_to_mask(span.clone()),
+                        other.slice_to_mask(span.clone()),
+                    )
+                {
+                    return Self::from_mask(span.start, lhs.bitand_not(&rhs));
+                }
                 Self::subtract_bitmap(runs, *base, mask)
             }
             (Self::Range(r), Self::Indices(idx)) => {
@@ -831,80 +869,89 @@ impl RowSet {
                 Self::difference_runs_with_roaring(std::slice::from_ref(r), rb)
             }
             (Self::Runs(runs), Self::Roaring(rb)) => Self::difference_runs_with_roaring(runs, rb),
+            (Self::Roaring(a), Self::Range(range)) => {
+                let mut remaining = (**a).clone();
+                remaining.remove_range(range.clone());
+                Self::from_roaring(remaining)
+            }
+            (Self::Roaring(a), Self::Runs(runs)) if runs.len() <= 8 => {
+                let mut remaining = (**a).clone();
+                for run in runs.iter() {
+                    remaining.remove_range(run.clone());
+                }
+                Self::from_roaring(remaining)
+            }
+            (Self::Roaring(_), Self::Runs(runs)) => {
+                // Subtract intervals from the actual selected runs. Expanding
+                // even one gap to a Roaring treemap can dwarf the entire input.
+                Self::from_normalized_runs(Self::difference_runs(&self.to_runs_vec(), runs))
+            }
             (Self::Roaring(a), Self::Roaring(b)) => Self::from_roaring((**a).clone() - &**b),
             _ => Self::from_roaring(&self.to_roaring() - &other.to_roaring()),
+        }
+    }
+
+    /// Candidate spans can contain holes. Stream exact runs without caching
+    /// a slice per set bit. Merge neighbours before testing whole-zone coverage,
+    /// including across Roaring's high-word boundaries.
+    pub(crate) fn visit_runs(&self, mut visit: impl FnMut(Range<u64>)) {
+        let mut pending: Option<Range<u64>> = None;
+        let mut push = |run: Range<u64>| {
+            if run.is_empty() {
+                return;
+            }
+            if let Some(last) = &mut pending
+                && last.end == run.start
+            {
+                last.end = run.end;
+            } else if let Some(last) = pending.replace(run) {
+                visit(last);
+            }
+        };
+        match self {
+            Self::Empty => {}
+            Self::Range(run) => push(run.clone()),
+            Self::Runs(runs) => runs.iter().cloned().for_each(push),
+            Self::Indices(points) => {
+                for &row in points.iter() {
+                    push(row..row.saturating_add(1));
+                }
+            }
+            Self::Bitmap { base, mask } => match mask.bit_buffer() {
+                AllOr::None => {}
+                AllOr::All => push(*base..base.saturating_add(mask.len() as u64)),
+                AllOr::Some(bits) => {
+                    for (start, end) in bits.set_slices() {
+                        push(base.saturating_add(start as u64)..base.saturating_add(end as u64));
+                    }
+                }
+            },
+            Self::Roaring(rows) => {
+                for (high, bitmap) in rows.bitmaps() {
+                    let base = u64::from(high) << 32;
+                    let mut iter = bitmap.iter();
+                    while let Some(run) = iter.next_range() {
+                        let start = base | u64::from(*run.start());
+                        let end = base | u64::from(*run.end());
+                        push(start..end.saturating_add(1));
+                    }
+                }
+            }
+        }
+        if let Some(last) = pending {
+            visit(last);
         }
     }
 
     /// Materializes sorted, disjoint, non-adjacent intervals representing this `RowSet`.
     #[must_use]
     pub fn to_runs_vec(&self) -> Vec<Range<u64>> {
-        match self {
-            Self::Empty => Vec::new(),
-            Self::Range(r) => {
-                if r.start < r.end {
-                    vec![r.clone()]
-                } else {
-                    Vec::new()
-                }
-            }
-            Self::Runs(runs) => runs.to_vec(),
-            Self::Bitmap { base, mask } => match mask.slices() {
-                AllOr::All => {
-                    let len = u64::try_from(mask.len()).unwrap_or(0);
-                    if len > 0 {
-                        std::iter::once(*base..*base + len).collect()
-                    } else {
-                        Vec::new()
-                    }
-                }
-                AllOr::None => Vec::new(),
-                AllOr::Some(slices) => slices
-                    .iter()
-                    .map(|&(s, e)| {
-                        let s64 = u64::try_from(s).unwrap_or(0);
-                        let e64 = u64::try_from(e).unwrap_or(0);
-                        *base + s64..*base + e64
-                    })
-                    .collect(),
-            },
-            Self::Roaring(rb) => {
-                let mut runs: Vec<Range<u64>> = Vec::new();
-                for (hi32, bm) in rb.bitmaps() {
-                    let base64 = u64::from(hi32) << 32;
-                    let mut it = bm.iter();
-                    while let Some(r32) = it.next_range() {
-                        let s = base64 | u64::from(*r32.start());
-                        let e_incl = base64 | u64::from(*r32.end());
-                        let Some(e) = e_incl.checked_add(1) else {
-                            continue;
-                        };
-                        if let Some(last) = runs.last_mut()
-                            && last.end == s
-                        {
-                            last.end = e;
-                        } else {
-                            runs.push(s..e);
-                        }
-                    }
-                }
-                runs
-            }
-            Self::Indices(idx) => {
-                let mut runs: Vec<Range<u64>> = Vec::new();
-                for &val in idx.iter() {
-                    if let Some(last) = runs.last_mut()
-                        && last.end == val
-                        && val < u64::MAX
-                    {
-                        last.end = val + 1;
-                    } else if val < u64::MAX {
-                        runs.push(val..val + 1);
-                    }
-                }
-                runs
-            }
+        if let Self::Runs(runs) = self {
+            return runs.to_vec();
         }
+        let mut runs = Vec::new();
+        self.visit_runs(|run| runs.push(run));
+        runs
     }
 
     fn is_run_like(&self) -> bool {
@@ -987,6 +1034,8 @@ impl RowSet {
                 let e = s + idx[s..].partition_point(|&x| x < range.end);
                 if s >= e {
                     Self::Empty
+                } else if s == 0 && e == idx.len() {
+                    self.clone()
                 } else {
                     Self::from_sorted_unique_indices(idx[s..e].to_vec())
                 }
@@ -1134,11 +1183,11 @@ impl RowSet {
         let e2 = b2.saturating_add(u64::try_from(m2.len()).ok()?);
         let lo = b1.min(b2);
         let hi = e1.max(e2);
-        if hi - lo > Self::MAX_BITMAP_SPAN {
-            return None;
-        }
         if b1 == b2 && m1.len() == m2.len() {
             return Some(Self::from_mask(b1, m1 | m2));
+        }
+        if hi - lo > Self::bitmap_span(m1).max(Self::bitmap_span(m2)) {
+            return None;
         }
         let span = usize::try_from(hi - lo).ok()?;
         let pad = |base: u64, end: u64, mask: &Mask| -> Option<BitBuffer> {
@@ -1161,6 +1210,14 @@ impl RowSet {
         let lhs = pad(b1, e1, m1)?;
         let rhs = pad(b2, e2, m2)?;
         Some(Self::from_mask(lo, Mask::from_buffer(&lhs | &rhs)))
+    }
+
+    /// A fragmented result alone does not justify expanding the other
+    /// operand into a treemap. Bound the bitmap payload by the space that
+    /// would hold one u64 position per existing point.
+    fn can_pack_runs(runs: &[Range<u64>], points: u64) -> bool {
+        let rows = runs.iter().map(|run| run.end - run.start).sum::<u64>();
+        rows <= points.saturating_mul(u64::BITS.into())
     }
 
     fn intersect_runs_with_roaring(runs: &[Range<u64>], rb: &RoaringTreemap) -> Self {
@@ -1193,6 +1250,7 @@ impl RowSet {
         }
 
         let mut out_runs: Vec<Range<u64>> = Vec::new();
+        let mut can_pack = None;
         for run in runs {
             if run.start >= run.end {
                 continue;
@@ -1234,7 +1292,9 @@ impl RowSet {
                         && last.end == s64
                     {
                         last.end = e64;
-                    } else if out_runs.len() < 65_536 {
+                    } else if out_runs.len() < 65_536
+                        || !*can_pack.get_or_insert_with(|| Self::can_pack_runs(runs, rb.len()))
+                    {
                         out_runs.push(s64..e64);
                     } else {
                         let mut runs_rb = RoaringTreemap::new();
@@ -1494,6 +1554,7 @@ impl RowSet {
         // O(runs) interval subtraction using `RoaringBitmap::Iter::next_range()` instead of
         // per-element `rb.iter()` or materializing a multi-million-row `RoaringTreemap`!
         let mut out: Vec<Range<u64>> = Vec::with_capacity(runs.len() + 16);
+        let mut can_pack = None;
         for run in runs {
             if run.start >= run.end {
                 continue;
@@ -1532,7 +1593,9 @@ impl RowSet {
                     let del_s = base64 | u64::from(rs);
                     let del_e_incl = (base64 | u64::from((*r32.end()).min(lo_end))).min(last_incl);
                     if del_s > cur {
-                        if out.len() >= 65_536 {
+                        if out.len() >= 65_536
+                            && *can_pack.get_or_insert_with(|| Self::can_pack_runs(runs, rb.len()))
+                        {
                             fragmented = true;
                             break 'parts;
                         }
@@ -1715,6 +1778,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fragmented_proofs_do_not_expand_the_space_between_hits() {
+        let n = 1_u64 << 50;
+        let count = 65_540_u64;
+        let points = RowSet::from_roaring((0..count).map(|i| i * 2).collect());
+        let domain = RowSet::from_ranges([0..n / 2, n / 2 + 1..n]);
+        let residual = domain.difference(&points);
+        assert_eq!(residual.len(), n - 1 - count);
+        assert_eq!(domain.intersect(&points).len(), count);
+        assert!(residual.contains(n - 1));
+        assert!(!residual.contains(n / 2));
+        assert!(!residual.contains(2 * (count - 1)));
     }
 
     #[test]

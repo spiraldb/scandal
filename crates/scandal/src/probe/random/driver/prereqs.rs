@@ -14,7 +14,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use crate::plan::{
     AggRequest, EvidenceSource, FieldId, FieldMaskOps, IoCx, NodeTask, Plan, PreloadedDeletes,
-    RowSet, ZoneBounds, ZoneMask,
+    RowSet, ZoneBounds, ZoneSelection,
 };
 use crate::probe::random::batch::ProbeWave;
 use crate::sync::{WaitQueue, Waiter};
@@ -59,14 +59,14 @@ impl EvidenceSource for PerColumnStructZoneSource {
     fn eval_aggregate<'a>(
         &'a self,
         req: &'a AggRequest,
-        mask: &'a ZoneMask,
+        mask: &'a ZoneSelection,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let Some(col_id) = req.top_field_id() else {
-            return Box::pin(async { Ok(Vec::new()) });
+            return Box::pin(async move { Ok(vec![None; mask.selected_count()]) });
         };
         let Some((col_dtype, ev)) = self.cols.get(&col_id) else {
-            return Box::pin(async { Ok(Vec::new()) });
+            return Box::pin(async move { Ok(vec![None; mask.selected_count()]) });
         };
         let root_req = AggRequest::root(col_dtype.clone(), req.func.clone());
         Box::pin(async move { ev.eval_aggregate(&root_req, mask, io).await })
@@ -165,9 +165,7 @@ impl Probe {
                                                 .insert(col_id, vec![(None, None); nzones]);
                                             continue;
                                         };
-                                        let mask = ZoneMask {
-                                            live: vec![true; nzones],
-                                        };
+                                        let mask = ZoneSelection::all(nzones);
                                         let task = NodeTask::new_in_scope(
                                             z_src,
                                             (req, mask),

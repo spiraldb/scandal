@@ -8,7 +8,7 @@ use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 use scandal::format::{FilePlan, FileZone, FileZones, ScanRequest, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, EvidenceSource, FieldMaskOps, IoCx, LazyNode, Plan, ZoneBounds, ZoneMask,
+    AggRequest, EvidenceSource, FieldMaskOps, IoCx, LazyNode, Plan, ZoneBounds, ZoneSelection,
 };
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
@@ -217,12 +217,17 @@ impl EvidenceSource for StrideEvidence {
     fn eval_aggregate(
         &self,
         req: &AggRequest,
-        live_zones: &ZoneMask,
+        live_zones: &ZoneSelection,
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-        let answer = if live_zones.live.first().copied() != Some(true) {
-            None
-        } else if req.is_row_count() {
+        if live_zones.zone_count() != self.zone_bounds().len() {
+            let n = live_zones.selected_count();
+            return Box::pin(async move { Ok(vec![None; n]) });
+        }
+        if live_zones.selected_count() == 0 {
+            return Box::pin(async { Ok(Vec::new()) });
+        }
+        let answer = if req.is_row_count() {
             req.try_satisfy_from_zone_stats(None, self.rows, None)
         } else {
             let dtype = req.input.as_ref().map(BoundExpression::dtype);

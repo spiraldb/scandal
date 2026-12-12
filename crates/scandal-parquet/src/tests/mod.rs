@@ -36,7 +36,7 @@ use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentit
 use scandal::plan::{
     AggRequest, ColMask, CompareOperator, EvidenceSource, FieldId, FieldMask, FieldMaskOps,
     FloatOrder, IndexEvidence, IoCx, Plan, ReadPreview, RowSequence, RowSet, ScalarCompareMode,
-    SeekGranularity, ValueBound, ValueBoundOptions, ZoneMask, bound,
+    SeekGranularity, ValueBound, ValueBoundOptions, ZoneSelection, bound,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -920,7 +920,7 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     let scope = scheduler.scope();
     let mut session_io = scope.session();
     let mut io = IoCx::new(&scope, &mut session_io);
-    let one = ZoneMask { live: vec![true] };
+    let one = ZoneSelection::all(1);
     let (full, _, _) = run_sans_io(
         &scheduler,
         &file_bytes,

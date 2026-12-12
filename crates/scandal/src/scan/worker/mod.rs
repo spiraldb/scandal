@@ -72,7 +72,7 @@ use crate::plan::{
     AggRequest, Chunking, ColMask, ConjunctSatisfaction, DeleteSource, EvidenceCost,
     EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, IndexEvidence, IoCx,
     LazyNode, NestedNode, NodeTask, Plan, ReadBuffers, RowSet, SeekGranularity, ShareId,
-    ZoneBounds, ZoneMask,
+    ZoneBounds, ZoneSelection,
 };
 use crate::scan::ScanAggState;
 use crate::scan::driver::DeliveryBatch;

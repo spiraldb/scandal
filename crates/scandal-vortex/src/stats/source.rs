@@ -28,16 +28,20 @@ use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::io::{ByteRead, ObjectId, ReadBatch, ReadTarget};
 use scandal::plan::{
     AggRequest, DynamicExprUpdates, EvidenceCost, EvidenceSource, Field, FieldMaskOps, IoCx,
-    ZoneBounds, ZoneMask,
+    ZoneBounds, ZoneSelection,
 };
 
 use crate::registry::VortexSharedState;
 
 use super::extract::{
-    align_stat_dtype, build_prebuilt_from_struct, canon_opt, extract_zone_stats_from_struct,
-    lookup_prebuilt_stat, resolve_zone_stat_column, zone_stats_from_aggregate_stats,
+    align_stat_dtype, build_prebuilt_from_struct, extract_zone_stats_from_struct,
+    lookup_prebuilt_stat, resolve_zone_partial, resolve_zone_stat_column,
+    zone_stats_from_aggregate_stats,
 };
 use super::{await_zone_read_batch, decode_flat_stats_handle, stage_zone_read_batch};
+
+#[cfg(test)]
+mod tests;
 
 /// Column-level [`EvidenceSource`] backed by a Vortex `ZonedLayout` stats table.
 pub struct VortexZoneSource {
@@ -96,6 +100,12 @@ impl VortexZoneSource {
             cached_stats_table: OnceLock::new(),
             cached_zone_stats: OnceLock::new(),
         }
+    }
+
+    // A zone table describes the column itself, even when the column is a
+    // struct and a child's aggregate has exactly the same state type.
+    fn describes(&self, input: &BoundExpression) -> bool {
+        input.is_root() && input.dtype() == &self.col_dtype
     }
 
     fn stats_segment_id(&self) -> Option<u32> {
@@ -269,9 +279,7 @@ impl EvidenceSource for VortexZoneSource {
     fn visit_bounds(&self, req: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
         let base = self.zone_base_idx?;
         let stats = self.cached_zone_stats.get()?;
-        if !req.pure_field_path()?.parts().is_empty()
-            || req.input.as_ref()?.dtype() != &self.col_dtype
-        {
+        if !self.describes(req.input.as_ref()?) {
             return None;
         }
         req.visit_bounds(&self.zone_bounds(), zones, |z| {
@@ -325,8 +333,7 @@ impl EvidenceSource for VortexZoneSource {
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         let bounds = self.zone_bounds();
         let nzones = bounds.len();
-        let is_col_root = FieldMaskOps::pure_field_path(input)
-            .is_some_and(|fp| fp.parts().is_empty() && nzones > 0);
+        let is_col_root = nzones > 0 && self.describes(input);
         let Some(base_z) = self.zone_base_idx.filter(|_| is_col_root) else {
             return Box::pin(async { Ok(None) });
         };
@@ -476,20 +483,22 @@ impl EvidenceSource for VortexZoneSource {
         }))
     }
 
-    fn eval_aggregate(
-        &self,
-        req: &AggRequest,
-        live_zones: &ZoneMask,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+    fn eval_aggregate<'a>(
+        &'a self,
+        req: &'a AggRequest,
+        live: &'a ZoneSelection,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let bounds = self.zone_bounds();
-        let req = req.clone();
-        let live = live_zones.live.clone();
-        let needs_table = !req.is_row_count()
-            && self.zone_base_idx.is_some()
+        let n = live.selected_count();
+        if n == 0 || live.zone_count() != bounds.len() {
+            return Box::pin(async move { Ok(vec![None; n]) });
+        }
+        let needs_table = self.zone_base_idx.is_some()
             && req
-                .pure_field_path()
-                .is_some_and(|fp| fp.parts().len() <= 1);
+                .input
+                .as_ref()
+                .is_some_and(|input| self.describes(input));
         let (pre_decoded, staged_batch) = if needs_table {
             match self.prepare_stats_table(io) {
                 Ok(pair) => pair,
@@ -499,23 +508,14 @@ impl EvidenceSource for VortexZoneSource {
             (None, None)
         };
         Box::pin(async move {
-            let n = bounds.len();
             if req.is_row_count() {
-                let mut out = Vec::with_capacity(n);
-                for (idx, &is_live) in live.iter().enumerate() {
-                    if !is_live {
-                        out.push(None);
-                    } else if let Some(range) = bounds.range(idx) {
-                        out.push(req.try_satisfy_from_zone_stats(
-                            None,
-                            range.end - range.start,
-                            None,
-                        ));
-                    } else {
-                        out.push(None);
-                    }
-                }
-                return Ok(out);
+                return Ok(live
+                    .ordinals()
+                    .map(|z| {
+                        let range = bounds.range(z)?;
+                        req.try_satisfy_from_zone_stats(None, range.end - range.start, None)
+                    })
+                    .collect());
             }
 
             let Some(base_z) = self.zone_base_idx else {
@@ -532,24 +532,31 @@ impl EvidenceSource for VortexZoneSource {
 
             // 1. Direct `can_satisfy == Exact` match against stored `ZonedLayout` `AggregateFnRef`s
             //    (covers built-ins + arbitrary custom `AggregateFnVTable`s!).
-            let matched_col = match resolve_zone_stat_column(&st, &self.aggregate_fns, &req.func)? {
-                Some((arr, true)) => Some(arr),
-                _ => None,
-            };
-
-            if let Some(field_arr) = canon_opt(matched_col.as_ref(), &mut ctx)? {
+            if let Some(field_arr) = resolve_zone_partial(&st, &self.aggregate_fns, req) {
+                let Some(dtype) = req
+                    .partial_dtype()
+                    .filter(|dt| field_arr.dtype().eq_ignore_nullability(dt))
+                else {
+                    return Ok(vec![None; n]);
+                };
+                let align = field_arr.dtype() != &dtype;
+                // Retain decoder state across selected ordinals without requiring
+                // a canonical copy of the entire file's statistics column.
+                let mut probe = field_arr.repeated_probe();
                 let mut out = Vec::with_capacity(n);
-                for (z, &is_live) in live.iter().enumerate() {
-                    if !is_live || base_z + z >= field_arr.len() {
+                for z in live.ordinals() {
+                    let Some(idx) = base_z.checked_add(z).filter(|&i| i < field_arr.len()) else {
                         out.push(None);
                         continue;
-                    }
-                    let sc = field_arr.execute_scalar(base_z + z, &mut ctx)?;
-                    if sc.is_null() {
-                        out.push(None);
+                    };
+                    let sc = probe.execute_scalar(idx, &mut ctx)?;
+                    out.push(if sc.is_null() {
+                        None
+                    } else if align {
+                        sc.cast(&dtype).ok()
                     } else {
-                        out.push(Some(sc));
-                    }
+                        Some(sc)
+                    });
                 }
                 return Ok(out);
             }
@@ -557,33 +564,30 @@ impl EvidenceSource for VortexZoneSource {
             // 2. Bridge stored legacy `vortex.sum` + `vortex.null_count` into `SumV2` partial scalars,
             //    and synthesize `Count`, `Min`, `Max`, `NullCount`, `NanCount`, or constant `Sum` from `ZoneStats`.
             let z_stats = self.get_or_extract_zone_stats(&st)?;
-            let sum_col = if let Some(sum_v2_opts) = req.func.as_opt::<SumV2>() {
+            let mut sum_col = if let Some(sum_v2_opts) = req.func.as_opt::<SumV2>() {
                 self.aggregate_fns
                     .iter()
                     .find(|stored| stored.as_opt::<Sum>() == Some(sum_v2_opts))
                     .and_then(|stored| st.unmasked_field_by_name_opt(stored.to_string()))
-                    .map(|c| canon_opt(Some(c), &mut ctx))
-                    .transpose()?
-                    .flatten()
+                    .map(|c| c.repeated_probe())
             } else {
                 None
             };
 
             let mut out = Vec::with_capacity(n);
-            for (z, &is_live) in live.iter().enumerate() {
-                if !is_live {
-                    out.push(None);
-                    continue;
-                }
+            for z in live.ordinals() {
                 let Some(range) = bounds.range(z) else {
                     out.push(None);
                     continue;
                 };
                 let zone_rows = range.end - range.start;
-                let z_idx = base_z + z;
+                let Some(z_idx) = base_z.checked_add(z) else {
+                    out.push(None);
+                    continue;
+                };
 
-                if let Some(s_col) = &sum_col
-                    && z_idx < s_col.len()
+                if let Some(s_col) = &mut sum_col
+                    && z_idx < s_col.array().len()
                     && let Some(nc) = z_stats.get(z_idx).and_then(|zs| zs.null_count)
                 {
                     if nc == zone_rows {
@@ -683,19 +687,30 @@ impl VortexFileZoneSource {
         let path = req.pure_field_path()?;
         let (agg_stats, col_dtype) = self.lookup_path_stats(&path)?;
 
+        if req.input.as_ref()?.dtype() != col_dtype {
+            return None;
+        }
+        let state_dtype = req.partial_dtype()?;
+
         // 1. Direct `can_satisfy` over recorded `AggregateStat` entries (built-ins + custom `AggregateFnVTable`s!).
         for stat in agg_stats.iter() {
-            if stat.aggregate_fn().can_satisfy(&req.func) == AggregateFnSatisfaction::Exact {
-                if let Some(partial) = stat.partial() {
-                    if !(req.func.is::<Sum>() && partial.is_null()) {
-                        return Some(partial.clone());
-                    }
-                } else if let Precision::Exact(val) = stat.value()
-                    && req.func.state_dtype(col_dtype) == req.func.return_dtype(col_dtype)
-                    && !(req.func.is::<Sum>() && val.is_null())
-                {
-                    return Some(val.clone());
+            if stat.aggregate_fn().can_satisfy(&req.func) != AggregateFnSatisfaction::Exact {
+                continue;
+            }
+            let state = match stat.partial() {
+                Some(partial) => partial,
+                None if req.func.return_dtype(col_dtype).as_ref() == Some(&state_dtype) => {
+                    let Precision::Exact(value) = stat.value() else {
+                        continue;
+                    };
+                    value
                 }
+                None => continue,
+            };
+            if state.dtype().eq_ignore_nullability(&state_dtype)
+                && !(req.func.is::<Sum>() && state.is_null())
+            {
+                return state.cast(&state_dtype).ok();
             }
         }
 
@@ -745,6 +760,9 @@ impl VortexFileZoneSource {
         let Some((agg_stats, col_dtype)) = self.lookup_path_stats(&path) else {
             return Ok(None);
         };
+        if input.dtype() != col_dtype {
+            return Ok(None);
+        }
         let bounds = self.zone_bounds();
         let zs = Self::physical_column_stats(agg_stats, col_dtype);
         if let Some(arr) = ZoneStats::bind_stat_array(&[zs], &bounds, col_dtype, agg, stat_dtype)? {
@@ -825,22 +843,17 @@ impl EvidenceSource for VortexFileZoneSource {
     fn eval_aggregate<'a>(
         &'a self,
         req: &'a AggRequest,
-        live_zones: &'a ZoneMask,
+        live_zones: &'a ZoneSelection,
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        let live = live_zones.live.clone();
-        let n = self.zone_bounds().len();
-        let single = self.satisfy_from_file_stats(req);
         Box::pin(async move {
-            let mut out = Vec::with_capacity(n);
-            for idx in 0..n {
-                if live.get(idx).copied().unwrap_or(false) {
-                    out.push(single.clone());
-                } else {
-                    out.push(None);
-                }
+            if live_zones.zone_count() != self.zone_bounds().len() {
+                return Ok(vec![None; live_zones.selected_count()]);
             }
-            Ok(out)
+            Ok(live_zones
+                .ordinals()
+                .map(|_| self.satisfy_from_file_stats(req))
+                .collect())
         })
     }
 }

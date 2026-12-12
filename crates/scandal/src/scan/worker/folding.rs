@@ -21,7 +21,7 @@ impl Worker {
         &mut self,
         source: &dyn EvidenceSource,
         requests: &[AggRequest],
-        mask: &ZoneMask,
+        mask: &ZoneSelection,
     ) -> VortexResult<Option<Columns>> {
         let mut io = IoCx::new(&self.io_scope, &mut self.io_session);
         let mut task = source.eval_aggregates(requests, mask, &mut io);
@@ -30,7 +30,9 @@ impl Worker {
             return Ok(None);
         };
         let columns = result?;
-        if columns.len() != requests.len() || columns.iter().any(|c| c.len() != mask.live.len()) {
+        if columns.len() != requests.len()
+            || columns.iter().any(|c| c.len() != mask.selected_count())
+        {
             return Ok(None);
         }
         Ok(Some(columns))
@@ -59,34 +61,33 @@ impl Worker {
         let Some(fold) = ZoneFold::selected(bounds, data.row_count(), &decision.rows) else {
             return Ok(None);
         };
-        let fold = fold.require_proofs(self.planner.residuals(satisfaction), &decision.satisfied);
+        let fold = fold.require_proofs(self.planner.residuals(satisfaction));
         let require_all = !bp.reorder_partials;
         if let Some(group) = group {
             if fold.possible(require_all)
                 && let Some(columns) =
-                    self.resident_partials(source, &group.requests, fold.mask())?
+                    self.resident_partials(source, &group.requests, fold.selection())?
             {
                 return Self::fold_groups(&fold, &group, &columns, require_all);
             }
             return Ok(None);
         }
-        let live_count = decision.live.iter().filter(|&&v| v).count() as u64;
+        let live_count = decision.live.count() as u64;
         let mut folded_count = 0;
         let mut reduction = None;
         if fold.possible(false)
-            && let Some(columns) = self.resident_partials(source, bp.aggregates(), fold.mask())?
+            && let Some(columns) =
+                self.resident_partials(source, bp.aggregates(), fold.selection())?
         {
             let completed = fold.complete(&columns);
-            if require_all && (!fold.possible(true) || completed != *fold.mask()) {
+            if require_all && (!fold.possible(true) || completed.contains(&false)) {
                 // A checked sum is reorderable only with a proof about all
                 // surviving zones, including the ones left to decode.
                 let mut proven = false;
-                if completed.live.contains(&true)
+                if completed.contains(&true)
                     && let Some(proof) = SumBounds::for_requests(bp.aggregates())
                 {
-                    let live = ZoneMask {
-                        live: decision.live.clone(),
-                    };
+                    let live = ZoneSelection::new(bounds.len(), decision.live.clone());
                     if let Some(extrema) = self.resident_partials(source, &proof.requests, &live)? {
                         proven = proof.permits_reordering(&extrema, bounds, &live);
                     }
@@ -97,7 +98,7 @@ impl Worker {
                     return Ok(None);
                 }
             }
-            for (z, &complete) in completed.live.iter().enumerate() {
+            for (z, &complete) in completed.iter().enumerate() {
                 if complete {
                     folded_count += 1;
                     for (slot, column) in columns.iter().enumerate() {
@@ -133,11 +134,11 @@ impl Worker {
         };
         let mut folded = fold.complete(measures);
         let mut groups = Vec::new();
-        for (z, complete) in folded.live.iter_mut().enumerate() {
+        for (z, (ordinal, complete)) in fold.selection().ordinals().zip(&mut folded).enumerate() {
             if !*complete {
                 continue;
             }
-            let Some(span) = fold.bounds().range(z) else {
+            let Some(span) = fold.bounds().range(ordinal) else {
                 return Ok(None);
             };
             let Some(key) = group.constant_key(
@@ -217,7 +218,7 @@ impl Worker {
                 continue;
             }
             let Some(columns) =
-                self.resident_partials(field.source.as_ref(), &field.requests, fold.mask())?
+                self.resident_partials(field.source.as_ref(), &field.requests, fold.selection())?
             else {
                 continue;
             };
@@ -280,7 +281,7 @@ impl Worker {
         }
         for field in &fields.batches {
             let Some(values) =
-                self.resident_partials(field.source.as_ref(), &field.requests, fold.mask())?
+                self.resident_partials(field.source.as_ref(), &field.requests, fold.selection())?
             else {
                 return Ok(false);
             };

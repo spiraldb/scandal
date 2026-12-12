@@ -11,7 +11,8 @@ use crate::plan::ZoneBounds;
 impl ZoneBounds {
     /// Zone ordinals intersecting a source span. Ragged partitions must
     /// already have been checked with `covers` at acquisition.
-    pub(crate) fn overlapping(&self, rows: Range<u64>) -> Range<usize> {
+    #[must_use]
+    pub fn overlapping(&self, rows: Range<u64>) -> Range<usize> {
         if rows.is_empty() {
             return 0..0;
         }

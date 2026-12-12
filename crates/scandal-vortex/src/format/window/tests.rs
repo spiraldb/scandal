@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use scandal::compile::ZoneStats;
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, FieldId, NumericalAggregateOpts, ZoneBounds, ZoneMask,
+    AggRequest, AggregateFnVTableExt, FieldId, NumericalAggregateOpts, ZoneBounds, ZoneSelection,
 };
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
@@ -13,7 +13,8 @@ use vortex_error::VortexResult;
 use super::{VortexWindowZoneStats, VortexZoneStatEntry};
 
 #[test]
-fn interleaved_aggregates_match_single_requests_above_projection_cap() -> VortexResult<()> {
+fn sparse_window_aggregates_keep_physical_ordinals_across_interleaved_requests() -> VortexResult<()>
+{
     const ZONES: usize = 4097;
     let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
     let root = DType::struct_(
@@ -42,7 +43,12 @@ fn interleaved_aggregates_match_single_requests_above_projection_cap() -> Vortex
             },
             is_sorted: false,
         };
-        vec![entry; ZONES].into()
+        let mut entries = vec![entry; ZONES + 1];
+        let last = &mut entries[ZONES];
+        last.max = Some(Scalar::from(hi + 10));
+        last.zone_stats.max = last.max.clone();
+        last.sum = Some(Scalar::from(hi + 11));
+        entries.into()
     };
     let window = VortexWindowZoneStats {
         projected: Default::default(),
@@ -50,7 +56,7 @@ fn interleaved_aggregates_match_single_requests_above_projection_cap() -> Vortex
             zone_len: 2,
             row_count: 2 * ZONES as u64,
         },
-        zone_offset: 0,
+        zone_offset: 1,
         struct_dtype: root.clone(),
         cols: Arc::new(
             [(FieldId(0), column(7)), (FieldId(1), column(9))]
@@ -73,11 +79,8 @@ fn interleaved_aggregates_match_single_requests_above_projection_cap() -> Vortex
         max(2)?,
         AggRequest::top_field(&root, FieldId(0), sum)?,
     ];
-    let mut live = ZoneMask {
-        live: vec![true; ZONES],
-    };
-    live.live[1] = false;
-    let batch = window.aggregates(&requests, &live)?;
+    let live: ZoneSelection = (0..ZONES).map(|z| z == 2 || z == ZONES - 1).collect();
+    let batch = window.aggregates(&requests, &live);
     assert_eq!(batch.len(), requests.len());
     assert_eq!(batch[1][0], Some(Scalar::from(2_u64)));
     assert_ne!(batch[0][0], batch[2][0]);
@@ -86,9 +89,15 @@ fn interleaved_aggregates_match_single_requests_above_projection_cap() -> Vortex
         batch[4][0],
         Some(SumV2::partial_from_sum(Scalar::from(8_i64), false)?)
     );
+    assert_eq!(batch[0][1], Some(Scalar::from(17_i64).into_nullable()));
+    assert_eq!(
+        batch[4][1],
+        Some(SumV2::partial_from_sum(Scalar::from(18_i64), false)?)
+    );
     for (req, result) in requests.iter().zip(batch) {
-        assert_eq!(result[1], None);
-        assert_eq!(result, window.aggregate(req, &live)?);
+        let dense = window.aggregate(req, &ZoneSelection::all(ZONES));
+        assert_eq!(dense.len(), ZONES);
+        assert_eq!(result, [dense[2].clone(), dense[ZONES - 1].clone()]);
     }
     assert!(window.projected.read().is_empty());
     Ok(())

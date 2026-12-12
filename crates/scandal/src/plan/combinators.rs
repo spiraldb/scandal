@@ -34,7 +34,7 @@ use super::Plan;
 use super::traits::{
     AggRequest, AggregateFnRef, BoundExpression, EvalCx, EvidenceSource, Field, FieldId, FieldMask,
     FieldMaskOps, FieldPath, FieldTable, IoCx, IoRequest, LeafNode, ReadBuffers, ReadPreview,
-    RowSet, SeekGranularity, ZoneBounds, ZoneMask,
+    RowSet, SeekGranularity, ZoneBounds, ZoneSelection,
 };
 
 // ============================================================================
@@ -193,16 +193,11 @@ impl EvidenceSource for ConstantEvidenceSource {
     fn eval_aggregate(
         &self,
         req: &AggRequest,
-        live_zones: &ZoneMask,
+        live_zones: &ZoneSelection,
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-        let n = self.zone_bounds().len();
-        if n == 0 {
-            return ready(Ok(Vec::new())).boxed();
-        }
-        let is_live = live_zones.live.first().copied().unwrap_or(false);
-        if !is_live {
-            return ready(Ok(vec![None])).boxed();
+        if live_zones.zone_count() != self.zone_bounds().len() || !live_zones.contains(0) {
+            return ready(Ok(vec![None; live_zones.selected_count()])).boxed();
         }
         if req.is_row_count() {
             let cnt = req.try_satisfy_from_zone_stats(None, self.row_count, None);

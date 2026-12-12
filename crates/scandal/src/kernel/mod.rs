@@ -26,6 +26,7 @@ pub mod probe;
 pub mod row_key;
 pub mod row_set;
 mod sorted_array;
+pub(crate) mod zone_set;
 pub(crate) mod zones;
 
 pub use coalesce::CoalesceConfig;

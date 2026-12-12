@@ -21,6 +21,9 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
+    use futures::FutureExt;
+    use vortex_array::aggregate_fn::fns::null_count::NullCount;
+    use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions};
     use vortex_array::buffer::BufferHandle;
     use vortex_array::dtype::{DType, Nullability, PType};
     use vortex_buffer::ByteBuffer;
@@ -32,7 +35,8 @@ mod tests {
         ReadBatchBuilder,
     };
     use scandal::plan::{
-        CompareOperator, EvidenceSource, FloatOrder, IoCx, ScalarCompareMode, ZoneBounds, bound,
+        AggRequest, CompareOperator, EvidenceSource, FieldId, FloatOrder, IoCx, ScalarCompareMode,
+        ZoneBounds, ZoneSelection, bound,
     };
 
     use super::{OrcBlockCache, OrcBlockKey, OrcGroup, OrcRowIndexZoneSource, OrcStripeLayout};
@@ -103,6 +107,22 @@ mod tests {
     }
 
     #[test]
+    fn sparse_row_counts_use_physical_strides_including_short_tail() -> VortexResult<()> {
+        let source = OrcRowIndexZoneSource::new(30_017, 10_000, Vec::new());
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
+        let zones = ZoneSelection::from_iter([false, true, false, true]);
+        let counts = source
+            .eval_aggregate(&AggRequest::row_count(), &zones, &mut io)
+            .now_or_never()
+            .ok_or_else(|| vortex_err!("row counts should be resident"))??;
+        assert_eq!(counts, vec![Some(10_000_u64.into()), Some(17_u64.into())]);
+        Ok(())
+    }
+
+    #[test]
     fn s7_orc_row_index_10k_stride_pruning() -> VortexResult<()> {
         let z0 = ZoneStats {
             min: Some(1.0_f64.into()),
@@ -154,6 +174,17 @@ mod tests {
         let scope = sched.scope();
         let mut io_sess = scope.session();
         let mut io_cx = IoCx::new(&scope, &mut io_sess);
+        let table = DType::struct_(
+            [("other", DType::Primitive(PType::F64, Nullability::Nullable))],
+            Nullability::NonNullable,
+        );
+        let unrelated = AggRequest::top_field(&table, FieldId(0), NullCount.bind(EmptyOptions))?;
+        let selected = ZoneSelection::from_iter([false, true]);
+        let answer = zs
+            .eval_aggregate(&unrelated, &selected, &mut io_cx)
+            .now_or_never()
+            .ok_or_else(|| vortex_err!("resident statistics"))??;
+        assert_eq!(answer, [None]);
         let mut exec_ctx = EvidenceEvaluator::pruning_execution_ctx();
         let mask = EvidenceEvaluator::eval_proof_now(
             &falsify,

@@ -10,7 +10,7 @@ use crate::budget::S3FifoCache;
 use crate::io::{IoLimits, IoScheduler, ObjectBinding, ObjectId, ObjectSpec};
 use crate::plan::{
     AggRequest, ColMask, DeleteSource, EvidenceSource, FieldId, IoCx, Plan, RowSet, ZoneBounds,
-    ZoneMask,
+    ZoneSelection,
 };
 use crate::probe::{KeySchema, PointProbeProgress, Probe, ProbeWave};
 
@@ -40,12 +40,15 @@ impl EvidenceSource for Metadata {
     fn eval_aggregate<'a>(
         &'a self,
         _: &'a AggRequest,
-        _: &'a ZoneMask,
+        zones: &'a ZoneSelection,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             io.bind_object(&self.0)?;
-            Ok(vec![Some(Scalar::from(10_i64)), Some(Scalar::from(20_i64))])
+            Ok(zones
+                .ordinals()
+                .map(|i| Some(Scalar::from([10_i64, 20_i64][i])))
+                .collect())
         })
     }
 }
@@ -108,5 +111,65 @@ fn cached_layout_binds_both_key_bounds_and_deletes_per_host() -> VortexResult<()
             assert_eq!(routes.0.load(Ordering::Relaxed), 3);
         }
     }
+    Ok(())
+}
+
+/// This malformed source omitted the missing first zone. Neither extremum
+/// can be attributed to a zone, so a point probe must ignore the column.
+#[derive(Debug)]
+struct ShortBounds;
+
+impl EvidenceSource for ShortBounds {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: 1,
+            row_count: 2,
+        }
+    }
+
+    fn eval_aggregate<'a>(
+        &'a self,
+        _: &'a AggRequest,
+        _: &'a ZoneSelection,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+        Box::pin(async { Ok(vec![Some(Scalar::from(20_i64))]) })
+    }
+}
+
+#[test]
+fn incomplete_bounds_cannot_prune_the_first_match() -> VortexResult<()> {
+    let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let fields = SingleColTable {
+        dtype: DType::Struct(
+            StructFields::new(FieldNames::from(["k"]), vec![dtype.clone()]),
+            Nullability::NonNullable,
+        ),
+        leaf: Arc::new(Plan::Leaf(Arc::new(MemLeaf {
+            dtype,
+            values: vec![10, 20],
+        }))),
+    };
+
+    let plan = Arc::new(Plan::Indexed {
+        data: Arc::new(Plan::Struct {
+            fields: Arc::new(fields),
+            row_count: 2,
+        }),
+        evidence: Arc::new(ShortBounds),
+    });
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let mut probe = Probe::open_files_in_scope(
+        vec![plan],
+        ColMask::all(),
+        Some(KeySchema::single(FieldId(0))),
+        scheduler.scope(),
+        Arc::new(S3FifoCache::new(1024, 1024)),
+    );
+    probe.push_wave(ProbeWave::from_scalar_keys([10_i64]))?;
+    let PointProbeProgress::Batch(batch) = probe.step()? else {
+        panic!("a missing bound must leave the key for evaluation");
+    };
+    assert_eq!(batch.request_indices, [0]);
     Ok(())
 }
