@@ -1,6 +1,4 @@
-//! Column-wise zone analysis for the zone-order rules: each file's zone table (one row per zone)
-//! is read as count, flag and typed bound columns, so proving a table's global order or a top-k's
-//! zone separation is a few passes over native slices rather than a scalar per zone.
+//! Verify physical ordering across zones using native columns of counts, flags and bounds.
 
 mod bounds;
 #[cfg(test)]
@@ -119,86 +117,6 @@ impl TableZones {
     /// `declared_descending` order when the table declares one.
     pub(crate) fn order(&self, declared_descending: Option<bool>) -> ZoneOrder {
         ZoneOrder::new(&self.files, declared_descending)
-    }
-
-    /// Whether best-first top-k zone reordering prunes enough: see
-    /// [`has_beneficial_topk_zone_separation`](super::sort_elim::has_beneficial_topk_zone_separation).
-    pub(crate) fn topk_separation(&self, options: SortOptions) -> bool {
-        let zones = self.zone_count();
-        if zones <= 1 {
-            // A single zone has no tail zones to prune; keep multi-partition scan parallelism.
-            return false;
-        }
-        let zone_rows = || {
-            self.files
-                .iter()
-                .flat_map(|f| f.rows.iter().zip(&f.nulls).map(|(&r, &n)| (r, n)))
-        };
-        if options.nulls_first {
-            let null_bearing = zone_rows().filter(|&(_, nulls)| nulls > 0).count();
-            if null_bearing > 0 && (zones - null_bearing) * 4 >= zones {
-                return true;
-            }
-        } else {
-            let all_null = zone_rows()
-                .filter(|&(rows, nulls)| rows > 0 && nulls == rows)
-                .count();
-            if all_null < zones && all_null * 4 >= zones {
-                return true;
-            }
-        }
-        let value_zones: usize = self.files.iter().map(|f| f.value.true_count()).sum();
-        if value_zones <= 1 {
-            return false;
-        }
-        // Order zones best-first (by `min` ascending, or `max` descending) and take the better of
-        // the first two zones' far bounds as the pivot the top-k's threshold reaches.
-        let (key, far, best) = if options.descending {
-            (Side::Max, Side::Min, Ordering::Greater)
-        } else {
-            (Side::Min, Side::Max, Ordering::Less)
-        };
-        let mut top: [Option<(DynamicValue, DynamicValue)>; 2] = [None, None];
-        for file in &self.files {
-            let Some(bounds) = &file.bounds else {
-                continue;
-            };
-            for zone in bounds
-                .best_two(key, &file.value, best)
-                .into_iter()
-                .flatten()
-            {
-                let candidate = (bounds.dynamic(key, zone), bounds.dynamic(far, zone));
-                let beats = |slot: &Option<(DynamicValue, DynamicValue)>| {
-                    slot.as_ref()
-                        .is_none_or(|(k, _)| candidate.0.partial_cmp_value(k) == Some(best))
-                };
-                if beats(&top[0]) {
-                    top = [Some(candidate), top[0].take()];
-                } else if beats(&top[1]) {
-                    top[1] = Some(candidate);
-                }
-            }
-        }
-        let [Some((_, first_far)), Some((_, second_far))] = top else {
-            return false;
-        };
-        // The pivot is the tighter far bound: the smaller `max` ascending, the larger `min`
-        // descending.
-        let pivot = if second_far.partial_cmp_value(&first_far) == Some(best) {
-            second_far
-        } else {
-            first_far
-        };
-        let prunable: usize = self
-            .files
-            .iter()
-            .filter_map(|file| {
-                let bounds = file.bounds.as_ref()?;
-                Some(bounds.count(key, &file.value, &pivot, best.reverse()))
-            })
-            .sum();
-        prunable > 0 && prunable * 4 >= value_zones
     }
 }
 

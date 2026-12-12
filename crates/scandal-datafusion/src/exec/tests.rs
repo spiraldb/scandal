@@ -2,7 +2,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, SortOptions};
 use datafusion::catalog::TableProvider as _;
 use datafusion::common::config::ConfigOptions;
 use datafusion::logical_expr::Operator;
@@ -137,13 +137,22 @@ async fn static_and_live_filters_share_the_lazy_directory_budget()
         config,
     )?;
     let plan = provider.scan(&ctx.state(), None, &[], None).await?;
-    let Err(err) = collect(plan, ctx.task_ctx()).await else {
-        return Err("expected a lazy file type mismatch".into());
-    };
-    assert!(
-        err.to_string()
-            .contains("does not match the directory's type")
-    );
+    let exec = (plan.as_ref() as &dyn Any)
+        .downcast_ref::<ScandalExec>()
+        .ok_or("expected ScandalExec")?;
+    let ranked = exec.clone_with_zone_sort_order(FieldId(0), SortOptions::default());
+    assert!(ranked.zone_sort_order().is_some());
+    // An unavailable region could hold the winner. Even a best-first scan
+    // must report the failure instead of returning a successful subset.
+    for input in [plan, Arc::new(ranked)] {
+        let Err(err) = collect(input, ctx.task_ctx()).await else {
+            return Err("expected a lazy file type mismatch".into());
+        };
+        assert!(
+            err.to_string()
+                .contains("does not match the directory's type")
+        );
+    }
     Ok(())
 }
 
@@ -288,48 +297,6 @@ async fn metadata_aggregate_merges_partials_across_physical_types()
         &Int64Array::from(vec![-4_i64])
     );
     Ok(())
-}
-
-#[derive(Debug)]
-struct BrokenSequence;
-
-impl scandal::plan::PartitionSource for BrokenSequence {
-    fn region_count(&self) -> usize {
-        3
-    }
-    fn positions(&self) -> Option<&dyn scandal::plan::PartitionIndex> {
-        Some(self)
-    }
-
-    fn dtype(&self) -> &vortex_array::dtype::DType {
-        const { &vortex_array::dtype::DType::Null }
-    }
-    fn materialize(
-        &self,
-        index: usize,
-        _: Option<&scandal::plan::ScanQuery>,
-    ) -> vortex_error::VortexResult<Arc<scandal::plan::Plan>> {
-        if index == 1 {
-            vortex_error::vortex_bail!("winner unavailable");
-        }
-        Ok(scandal::plan::ConstantLeaf::null(self.dtype().clone(), 1).into_plan())
-    }
-}
-
-impl scandal::plan::PartitionIndex for BrokenSequence {
-    fn row_count(&self) -> u64 {
-        3
-    }
-
-    fn child_row_range(&self, index: usize) -> std::ops::Range<u64> {
-        index as u64..index as u64 + 1
-    }
-}
-
-#[test]
-fn topk_cannot_sort_only_the_successfully_materialized_children() {
-    let root = scandal::plan::Plan::from_partition_source(Arc::new(BrokenSequence));
-    assert!(super::announce::topk_units(&root).is_err());
 }
 
 #[tokio::test]

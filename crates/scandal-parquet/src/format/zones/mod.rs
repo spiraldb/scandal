@@ -69,10 +69,9 @@ impl ParquetFile {
         }
     }
 
-    /// The column's only leaf, if it has exactly one.
+    /// A top-level column whose leaf statistics describe the column itself.
     pub(super) fn single_leaf(&self, col: FieldId) -> Option<usize> {
-        let leaves = self.schema_map().leaf_range(col)?;
-        (leaves.len() == 1).then_some(leaves.start)
+        ParquetStatsExtractor::single_leaf(self.schema_map(), col).map(|(index, _)| index)
     }
 
     /// The direction a row group's first sorting column declares, when that column is `leaf`.

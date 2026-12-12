@@ -181,6 +181,10 @@ impl LazyNode for VortexFileNode {
         self.footer.layout().row_count()
     }
 
+    fn visit_summary(&self, request: &AggRequest, _max_regions: usize) -> Option<Scalar> {
+        self.summarize(request)
+    }
+
     fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
         self.summarize_from_footer(request)
     }
@@ -234,7 +238,7 @@ impl<'a> VortexScanParams<'a> {
     #[must_use]
     pub fn for_request(request: &'a ScanRequest, dtype: &DType) -> Self {
         let (needs, tuning) = (&request.needs, &request.tuning);
-        let one_zone_per_morsel = needs.zone_order.is_some() || needs.ordered.is_some();
+        let one_zone_per_morsel = request.ranks_dynamic_zones() || needs.ordered.is_some();
         let prune = request.allows_open_pruning();
         Self {
             static_conjuncts: if prune {

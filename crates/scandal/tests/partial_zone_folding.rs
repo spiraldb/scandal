@@ -25,7 +25,7 @@ use scandal::plan::{
     IndexEvidence, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
     ZoneMask, lit, lt, root,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, PriorityOrder, Progress, Scan};
 use scandal::split::ResolvedDeleteSource;
 
 #[derive(Debug)]
@@ -274,11 +274,27 @@ fn signed_sum_keeps_the_earlier_negative_term_before_the_overflow_boundary() -> 
         data: Arc::new(Plan::Leaf(values)),
         evidence: Arc::new(LaterSums),
     };
-    let scan = Scan::open(
-        Arc::new(plan),
-        ScanRequest::new(Arc::new(query)),
-        OrderMode::Unordered,
-    );
+    let order = PriorityOrder::descending(root().bind(plan.dtype())?).with_min_zone_rows(1);
+    let plan = Arc::new(plan);
+    let request = Arc::new(ScanRequest::new(Arc::new(query)));
+    for ranked in [false, true] {
+        let builder = Scan::builder(
+            Arc::clone(&plan),
+            Arc::clone(&request),
+            OrderMode::Unordered,
+        );
+        let scan = if ranked {
+            builder.with_priority_order(order.clone())
+        } else {
+            builder
+        }
+        .start();
+        check_sum(&scan)?;
+    }
+    Ok(())
+}
+
+fn check_sum(scan: &Scan) -> VortexResult<()> {
     let mut worker = scan.worker();
     for _ in 0..256 {
         if matches!(worker.step()?, Progress::Done) {

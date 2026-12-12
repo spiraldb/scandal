@@ -2,6 +2,7 @@
 //! GETs include outstanding requests. Bytes count only ranges returned by the store.
 
 use std::error::Error;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -9,9 +10,12 @@ use std::time::{Duration, Instant};
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
+use datafusion::physical_plan::{collect, displayable};
 use futures::TryStreamExt;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 #[cfg(feature = "iceberg")]
 use scandal_datafusion::{IcebergDataFormat, IcebergPartitionEntry};
 use scandal_datafusion::{
@@ -34,6 +38,7 @@ pub(super) struct FooterGate {
     window_ready: Semaphore,
     blocked_files: AtomicUsize,
     outside_window: AtomicUsize,
+    release_on_data: bool,
 }
 
 impl FooterGate {
@@ -44,12 +49,25 @@ impl FooterGate {
             window_ready: Semaphore::new(0),
             blocked_files: AtomicUsize::new(0),
             outside_window: AtomicUsize::new(0),
+            release_on_data: false,
+        }
+    }
+
+    pub(super) fn after_read(&self, path: &ObjectPath, range: &Range<u64>) {
+        // The first Parquet column begins immediately after the magic bytes.
+        if self.release_on_data && path.as_ref() == "0002.parquet" && range.contains(&4) {
+            self.release.close();
         }
     }
 
     pub(super) async fn before_read(&self, path: &ObjectPath) {
-        if path.as_ref() > "0004.parquet" {
+        if path.as_ref() > "0004.parquet" && !self.release.is_closed() {
             self.outside_window.fetch_add(1, Ordering::Relaxed);
+            if self.release_on_data {
+                // If the fast footer frees a slot, hold its replacement too.
+                // A fast memory store must not race ahead of the data read.
+                drop(self.release.acquire().await);
+            }
         }
         // Give the match to the scan only once all four files have issued
         // reads. This removes the race with a fast in-memory second file.
@@ -263,6 +281,82 @@ async fn limit_returns_while_unrelated_footers_are_held() -> TestResult<()> {
         // Three blocked reads plus the matching file's footer, indexes and two columns.
         assert!(sample.io.gets <= 12, "{mode:?} {sample:?}");
     }
+    Ok(())
+}
+
+/// The directory advertises no bounds. Hold three footers, including the
+/// winner, until a *data* read from the remaining file completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn best_first_reads_before_discovery_finishes_and_keeps_the_late_winner() -> TestResult<()> {
+    let gate = Arc::new(FooterGate {
+        release_on_data: true,
+        ..FooterGate::new()
+    });
+    let store = Arc::new(CountingObjectStore {
+        gate: Some(Arc::clone(&gate)),
+        ..CountingObjectStore::new()
+    });
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let encode = |keys: Int64Array| -> TestResult<Bytes> {
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::None)
+            .build();
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(keys)])?;
+        let mut writer = ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), Some(props))?;
+        writer.write(&batch)?;
+        Ok(Bytes::from(writer.into_inner()?))
+    };
+    let early = encode(Int64Array::from_iter_values(0..32_768))?;
+    // Ensure the 64 KiB footer tail cannot itself open the gate.
+    assert!(early.len() > 64 * 1024 + 4);
+    let late = encode(Int64Array::from(vec![100_000]))?;
+    let other = encode(Int64Array::from(vec![-1]))?;
+    let mut entries = Vec::new();
+    for file in 1..=32 {
+        let bytes = match file {
+            1 => &late,
+            2 => &early,
+            _ => &other,
+        };
+        let path = ObjectPath::from(format!("{file:04}.parquet"));
+        store.put(&path, bytes.clone().into()).await?;
+        entries.push(ScandalObjectEntry::with_size(path, bytes.len() as u64));
+    }
+    let provider = ScandalTableProvider::try_from_lazy_files(
+        ScandalFormat::Parquet,
+        schema,
+        Arc::<CountingObjectStore>::clone(&store),
+        entries,
+        ScandalTableConfig::new().with_lazy_footer_concurrency(4),
+    )?;
+    let ctx = make_scandal_ctx(4);
+    ctx.register_table("events", Arc::new(provider))?;
+    let plan = ctx
+        .sql("SELECT k FROM events ORDER BY k DESC LIMIT 3")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let shown = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(shown.contains("zone_order=k(DESC)"), "{shown}");
+    assert_eq!(store.snapshot(), Io::default());
+    let result = timeout(Duration::from_secs(30), collect(plan, ctx.task_ctx())).await;
+    let released = gate.release.is_closed();
+    gate.window_ready.close();
+    gate.release.close();
+    let batches = result.map_err(|_| format!("Top-K stalled with {:?}", store.snapshot()))??;
+    assert!(released);
+    assert_eq!(gate.blocked_files.load(Ordering::Relaxed), 0b111);
+    assert!(gate.outside_window.load(Ordering::Relaxed) <= 1);
+    let mut keys = Vec::new();
+    for batch in batches {
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or("expected Int64 keys")?;
+        keys.extend_from_slice(values.values());
+    }
+    assert_eq!(keys, [100_000, 32_767, 32_766]);
     Ok(())
 }
 

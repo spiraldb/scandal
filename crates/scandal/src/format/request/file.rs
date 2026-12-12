@@ -99,7 +99,7 @@ impl ScanRequest {
                 return Err(vortex_err!("ordered column is outside the table schema"));
             }
         }
-        needs.zone_order = needs.zone_order.and_then(|mut hint| {
+        child.spec.tuning.zone_order = child.spec.tuning.zone_order.and_then(|mut hint| {
             hint.column = projection.physical_column(hint.column)?;
             Some(hint)
         });

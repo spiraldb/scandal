@@ -248,7 +248,7 @@ impl ScanBuilder {
     #[must_use]
     pub fn start(self) -> Scan {
         let Self {
-            shape,
+            mut shape,
             source,
             scheduler,
             keep_opened,
@@ -286,7 +286,24 @@ impl ScanBuilder {
             .pruned
             .get_or_insert_with(|| Arc::new(PrunedZones::default()));
 
-        let reduction = request.blueprint.is_reduction();
+        // Only legal preferences may reach either the format or the
+        // frontier. Changing the order of partials can change overflow or
+        // which value a First accumulator sees.
+        let reduction = bindings.blueprint.is_reduction();
+        if shape.order_mode != OrderMode::Unordered
+            || (reduction && !bindings.blueprint.reorder_partials)
+        {
+            shape.priority_order = None;
+            bindings.spec.tuning.zone_order = None;
+        } else if shape.priority_order.is_some() {
+            // An explicitly bound expression takes precedence over a column hint.
+            bindings.spec.tuning.zone_order = None;
+        } else if let Some(hint) = bindings.tuning.zone_order {
+            shape.priority_order = PriorityOrder::bind(shape.root.dtype(), hint);
+            if shape.priority_order.is_none() {
+                bindings.spec.tuning.zone_order = None;
+            }
+        }
         let binding_error = binding_error.or_else(|| {
             (segment_ends.is_some()
                 && (shape.requested_limit.is_some() || reduction || request.blueprint.is_unnest()))

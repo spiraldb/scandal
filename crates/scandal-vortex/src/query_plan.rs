@@ -9,14 +9,13 @@
 //! avoids repeating expression rewrites across hundreds of files or partitions in multi-file and
 //! table-scan bridges.
 
-use std::cmp::Ordering as CmpOrdering;
 use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Not as _;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicU64;
 
 use futures::future::BoxFuture;
 use parking_lot::RwLock;
@@ -30,11 +29,9 @@ use scandal::kernel::RowSet;
 use scandal::plan::{
     AggRequest, DeleteSource, DynamicExprUpdates, Emit, EvidenceSource, Field, FieldId, FieldMask,
     FieldMaskOps, IoCx, LazyNode, PartitionIndex, PartitionSource, Plan, ScanQuery, ValueBound,
-    ValueBoundOptions, ZoneMask,
+    ZoneMask,
 };
-use scandal::scan::PriorityOrder;
 use vortex_array::VortexSessionExecute as _;
-use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::expr::{BoundExpression, ExactBoundExpr};
@@ -588,75 +585,13 @@ impl VortexQueryPlan {
     }
 
     /// Combines lazy table files into one [`Plan::RowSequence`] for cross-file work-stealing inside a
-    /// single [`scandal::scan::Scan`].
+    /// single [`scandal::scan::Scan`]. The layout retains physical file order. Supply ranking
+    /// per execution through [`scandal::scan::ScanBuilder::with_priority_order`].
     #[must_use]
     pub fn build_table_plan(files: Vec<Arc<VortexLazyTableFile>>, dtype: DType) -> Arc<Plan> {
         let children: Vec<Arc<Plan>> = files
             .into_iter()
             .map(|file| Arc::new(Plan::Lazy(file)))
-            .collect();
-        Plan::from_partitions(dtype, children)
-    }
-
-    /// Combines lazy table files into an [`OrderMode::Unordered`] table [`Plan`] that claims files
-    /// in strict monotonic best-first order (`0, 1, 2, ...`) across concurrent workers regardless
-    /// of `Frontier` bisection — ensuring Top-K dynamic filters converge on Wave 0 (`f_0 .. f_{W-1}`)
-    /// and prune unopened later files at 0 bytes of I/O.
-    ///
-    /// Must only be used for [`scandal::scan::OrderMode::Unordered`] scans without a
-    /// table-relative `row_limit` or `row_index()` projection.
-    #[must_use]
-    pub fn build_ordered_table_plan_with_priority(
-        mut files: Vec<Arc<VortexLazyTableFile>>,
-        dtype: DType,
-        priority: Option<&PriorityOrder>,
-    ) -> Arc<Plan> {
-        if files.len() <= 1 {
-            return Self::build_table_plan(files, dtype);
-        }
-        if let Some(po) = priority {
-            let func = ValueBound.bind(ValueBoundOptions {
-                upper: po.descending,
-            });
-            let req = AggRequest::expr(po.expr.clone(), func);
-            let mut scored: Vec<(Option<Scalar>, Arc<VortexLazyTableFile>)> = files
-                .into_iter()
-                .map(|f| {
-                    let stat = f.cached_priority_bound(&req);
-                    (stat, f)
-                })
-                .collect();
-            if scored
-                .iter()
-                .any(|(st, _)| st.as_ref().is_some_and(|s| !s.is_null()))
-            {
-                let desc = po.descending;
-                scored.sort_by(|a, b| compare_priority_scalars(a.0.as_ref(), b.0.as_ref(), desc));
-            }
-            files = scored.into_iter().map(|(_, f)| f).collect();
-        }
-
-        let slot_rows = files
-            .iter()
-            .map(|f| f.row_count())
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let n = files.len();
-        let queue = Arc::new(OrderedFileQueue {
-            files: Arc::from(files),
-            next_idx: AtomicUsize::new(0),
-        });
-        let children: Vec<Arc<Plan>> = (0..n)
-            .map(|slot_idx| {
-                let node: Arc<dyn LazyNode> = Arc::new(OrderedTableFileSlot {
-                    queue: Arc::clone(&queue),
-                    slot_idx,
-                    slot_rows,
-                    dtype: dtype.clone(),
-                });
-                Arc::new(Plan::Lazy(node))
-            })
             .collect();
         Plan::from_partitions(dtype, children)
     }
@@ -906,24 +841,6 @@ pub type FooterCacheHook = Arc<dyn Fn(&Footer) + Send + Sync>;
 /// filter (e.g. Top-K or hash-join pushdown) proves this file can contribute zero rows.
 pub type FilePruneHook = Arc<dyn Fn() -> VortexResult<bool> + Send + Sync>;
 
-fn compare_priority_scalars(
-    a: Option<&Scalar>,
-    b: Option<&Scalar>,
-    descending: bool,
-) -> CmpOrdering {
-    let a = a.filter(|s| !s.is_null());
-    let b = b.filter(|s| !s.is_null());
-    match (a, b) {
-        (Some(sa), Some(sb)) => {
-            let ord = sa.partial_cmp(sb).unwrap_or(CmpOrdering::Equal);
-            if descending { ord.reverse() } else { ord }
-        }
-        (Some(_), None) => CmpOrdering::Less,
-        (None, Some(_)) => CmpOrdering::Greater,
-        (None, None) => CmpOrdering::Equal,
-    }
-}
-
 struct PrunablePartitions {
     inner: Arc<dyn PartitionSource>,
     pruner: FilePruneHook,
@@ -995,65 +912,6 @@ fn wrap_plan_with_pruner(plan: Arc<Plan>, pruner: &FilePruneHook) -> Arc<Plan> {
             }
         }
         _ => plan,
-    }
-}
-
-struct OrderedFileQueue {
-    files: Arc<[Arc<VortexLazyTableFile>]>,
-    next_idx: AtomicUsize,
-}
-
-struct OrderedTableFileSlot {
-    queue: Arc<OrderedFileQueue>,
-    slot_idx: usize,
-    slot_rows: u64,
-    dtype: DType,
-}
-
-impl fmt::Debug for OrderedTableFileSlot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OrderedTableFileSlot")
-            .field("slot_idx", &self.slot_idx)
-            .field("slot_rows", &self.slot_rows)
-            .finish_non_exhaustive()
-    }
-}
-
-impl LazyNode for OrderedTableFileSlot {
-    fn row_count(&self) -> u64 {
-        self.slot_rows
-    }
-
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn cache_identity(&self) -> Option<PlanCacheIdentity> {
-        // `OrderedTableFileSlot` claims the next file dynamically via `queue.next_idx.fetch_add(1)`
-        // inside `expand()`/`expand_query()`. Returning a peeked identity here would allow a KV hit
-        // to bypass `fetch_add(1)` (duplicating files[0] and dropping files[last]) or race across
-        // workers. Per-morsel `VortexFieldTable` identities still enable Tier-1/Tier-2 caching.
-        None
-    }
-
-    fn expand<'a>(
-        &'a self,
-        request: &'a scandal::format::ScanRequest,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        if request.deletes.is_some() {
-            return Box::pin(async {
-                vortex_error::vortex_bail!(
-                    "Vortex selection plans cannot apply an external file delete mask"
-                )
-            });
-        }
-        let idx = self.queue.next_idx.fetch_add(1, Ordering::AcqRel);
-        let Some(file) = self.queue.files.get(idx) else {
-            let dtype = self.dtype.clone();
-            return Box::pin(async move { Ok(Arc::new(Plan::Empty { dtype })) });
-        };
-        file.expand(request, io)
     }
 }
 
@@ -1205,23 +1063,16 @@ impl VortexLazyTableFile {
         self
     }
 
-    /// Summarizes `req` from the cached [`Footer`]'s file-level statistics when this file covers
-    /// the full row domain (`0..footer.row_count()` with `Selection::All`).
+    /// Exact partials require an unrestricted file, including when the pruner currently keeps it.
     #[must_use]
     pub fn summarize_cached_stats(&self, req: &AggRequest) -> Option<Scalar> {
-        if self.row_range.is_some() || !matches!(self.selection, Selection::All) {
+        if self.pruner.is_some()
+            || self.row_range.is_some()
+            || !matches!(self.selection, Selection::All)
+        {
             return None;
         }
         self.cached_source()?.eval_aggregate_sync(req)
-    }
-
-    /// Physical file bounds remain valid for a subset. Only use these to order
-    /// work, never to discharge filters or answer exact aggregates on a slice.
-    fn cached_priority_bound(&self, req: &AggRequest) -> Option<Scalar> {
-        let _ = req.func.as_opt::<ValueBound>()?;
-        let source = self.cached_source()?;
-        let facts = source.resident_zone_facts(req.input.as_ref()).ok()??;
-        facts.partials(req, &ZoneMask { live: vec![true] }).pop()?
     }
 
     fn cached_source(&self) -> Option<VortexFileZoneSource> {
@@ -1410,10 +1261,17 @@ impl LazyNode for VortexLazyTableFile {
         &self.dtype
     }
 
-    fn summarize(&self, req: &AggRequest) -> Option<Scalar> {
-        if self.pruner.is_some() {
-            return None;
+    fn visit_summary(&self, req: &AggRequest, _max_regions: usize) -> Option<Scalar> {
+        // Only a scheduling estimate can ignore row visibility.
+        if req.func.is::<ValueBound>() {
+            let source = self.cached_source()?;
+            let facts = source.resident_zone_facts(req.input.as_ref()).ok()??;
+            return facts.partials(req, &ZoneMask { live: vec![true] }).pop()?;
         }
+        self.summarize_cached_stats(req)
+    }
+
+    fn summarize(&self, req: &AggRequest) -> Option<Scalar> {
         self.summarize_cached_stats(req)
     }
 
@@ -1667,21 +1525,29 @@ impl VortexQueryPlanCache {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use scandal::compile::Blueprint;
     use scandal::io::{
-        CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
+        ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
+        ReadResult,
     };
     use scandal::kernel::RowSet;
-    use scandal::plan::{ColMask, DeleteSource, FieldId, LazyNode, Plan};
-    use scandal::scan::{OrderMode, Progress, Scan};
+    use scandal::plan::{
+        AggRequest, AggregateFnVTableExt, ColMask, DeleteSource, FieldId, LazyNode,
+        NumericalAggregateOpts, Plan, ValueBound, ValueBoundOptions,
+    };
+    use scandal::scan::{OrderMode, PriorityOrder, Progress, Scan};
     use vortex_array::IntoArray;
+    use vortex_array::aggregate_fn::fns::min::Min;
     use vortex_array::aggregate_fn::session::AggregateFnSession;
     use vortex_array::arrays::{PrimitiveArray, StructArray};
+    use vortex_array::buffer::BufferHandle;
     use vortex_array::dtype::session::DTypeSession;
     use vortex_array::dtype::{DType, Nullability, PType};
     use vortex_array::memory::MemorySession;
     use vortex_array::optimizer::kernels::KernelSession;
+    use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::session::ScalarFnSession;
     use vortex_array::session::ArraySession;
     use vortex_buffer::{Buffer, ByteBufferMut};
@@ -1848,12 +1714,7 @@ mod tests {
     }
 
     #[test]
-    fn ordered_table_plan_claims_wave_zero_monotonically_and_prunes_mid_scan_at_zero_io()
-    -> VortexResult<()> {
-        use scandal::io::{ByteRead, ReadResult};
-        use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
-        use vortex_array::buffer::BufferHandle;
-
+    fn reusing_table_in_opposite_orders_prunes_files_beyond_the_first_wave() -> VortexResult<()> {
         vx_block_on(|handle| async {
             let session = test_session().with_handle(handle);
             let num_files = 16usize;
@@ -1891,7 +1752,7 @@ mod tests {
             let qp = Arc::new(VortexQueryPlan::from_blueprint(Arc::clone(&bp), &root_dt));
 
             let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-            let cutoff_ts = Arc::new(AtomicI64::new(i64::MAX));
+            let winner = Arc::new(AtomicUsize::new(usize::MAX));
             let mut obj_to_idx = rustc_hash::FxHashMap::default();
             let mut lazy_files = Vec::with_capacity(num_files);
 
@@ -1903,8 +1764,7 @@ mod tests {
                     Some(bytes.len() as u64),
                 ));
                 obj_to_idx.insert(obj_id, file_idx);
-                let file_min_ts = (file_idx as i64) * 1_000_000;
-                let cutoff_ref = Arc::clone(&cutoff_ts);
+                let winning_file = Arc::clone(&winner);
                 let lazy = super::VortexLazyTableFile::new(
                     obj_id,
                     root_dt.clone(),
@@ -1913,104 +1773,106 @@ mod tests {
                 )
                 .with_known_file_size(Some(bytes.len() as u64))
                 .with_cached_footer(footer)
-                .with_pruner(move || Ok(file_min_ts > cutoff_ref.load(AtomicOrdering::Acquire)));
+                .with_pruner(move || {
+                    let best = winning_file.load(Ordering::Acquire);
+                    Ok(best != usize::MAX && best != file_idx)
+                });
+                assert!(lazy.summarize(&AggRequest::row_count()).is_none());
                 lazy_files.push(Arc::new(lazy));
             }
 
-            // Supply files worst-first so monotone claims require actual footer ranking.
             lazy_files.reverse();
-            let priority =
-                scandal::scan::PriorityOrder::ascending(col("event_time").bind(&root_dt)?);
-            let plan = VortexQueryPlan::build_ordered_table_plan_with_priority(
-                lazy_files,
-                root_dt,
-                Some(&priority),
-            );
-            let scan = Scan::builder_with_scheduler(
-                plan,
-                scandal::format::ScanRequest::new(bp),
-                Arc::clone(&scheduler),
-                OrderMode::Unordered,
-            )
-            .with_session(session.clone())
-            .with_expected_workers(4)
-            .start();
+            let key = col("event_time").bind(&root_dt)?;
+            let plan = VortexQueryPlan::build_table_plan(lazy_files, root_dt);
+            for (best, priority) in [
+                (0, PriorityOrder::ascending(key.clone())),
+                (num_files - 1, PriorityOrder::descending(key)),
+            ] {
+                winner.store(usize::MAX, Ordering::Release);
+                let scan = Scan::builder_with_scheduler(
+                    Arc::clone(&plan),
+                    scandal::format::ScanRequest::new(Arc::clone(&bp)),
+                    Arc::clone(&scheduler),
+                    OrderMode::Unordered,
+                )
+                .with_session(session.clone())
+                .with_priority_order(priority.with_external_feedback())
+                .with_expected_workers(4)
+                .start();
 
-            let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
-            let mut done = [false; 4];
-            let mut reads_per_file = vec![0usize; num_files];
-            let mut pr_buf = Vec::new();
-            let mut batches = 0usize;
+                let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
+                let mut done = [false; 4];
+                let mut reads_per_file = vec![0usize; num_files];
+                let mut pr_buf = Vec::new();
+                let mut batches = 0usize;
 
-            while !done.iter().all(|&d| d) {
-                let mut progressed = false;
-                for (idx, w) in workers.iter_mut().enumerate() {
-                    if done[idx] {
-                        continue;
-                    }
-                    match w.step()? {
-                        Progress::Batch(_) => {
-                            batches += 1;
-                            progressed = true;
-                            // Simulate Top-K tightening to file 0's range as soon as the first batch arrives!
-                            if batches == 1 {
-                                cutoff_ts.store(500_000, AtomicOrdering::Release);
+                while !done.iter().all(|&d| d) {
+                    let mut progressed = false;
+                    for (idx, w) in workers.iter_mut().enumerate() {
+                        if done[idx] {
+                            continue;
+                        }
+                        match w.step()? {
+                            Progress::Batch(_) => {
+                                batches += 1;
+                                progressed = true;
+                                // Simulate a Top-K cutoff that leaves only the best file.
+                                if batches == 1 {
+                                    winner.store(best, Ordering::Release);
+                                }
+                            }
+                            Progress::Yield => {
+                                progressed = true;
+                            }
+                            Progress::Blocked(_) => {}
+                            Progress::Done => {
+                                done[idx] = true;
+                                progressed = true;
                             }
                         }
-                        Progress::Yield => {
-                            progressed = true;
-                        }
-                        Progress::Blocked(_) => {}
-                        Progress::Done => {
-                            done[idx] = true;
-                            progressed = true;
-                        }
+                    }
+                    pr_buf.clear();
+                    let n = scheduler.take_reads(32, &mut pr_buf);
+                    for pr in pr_buf.drain(..) {
+                        let f_idx = obj_to_idx[&pr.object];
+                        reads_per_file[f_idx] += 1;
+                        let src = &file_blobs[f_idx];
+                        let slice = match pr.read {
+                            ByteRead::Range { offset, len, .. } => {
+                                let s = offset as usize;
+                                src.slice(s..(s + len as usize))
+                            }
+                            ByteRead::Suffix { len } => {
+                                let l = (len as usize).min(src.len());
+                                src.slice((src.len() - l)..src.len())
+                            }
+                        };
+                        scheduler.complete(
+                            pr.id,
+                            Ok(ReadResult::new(
+                                BufferHandle::new_host(slice),
+                                Some(src.len() as u64),
+                            )),
+                        );
+                    }
+                    if !progressed && n == 0 {
+                        vortex_error::vortex_bail!("stalled waiting on workers");
                     }
                 }
-                pr_buf.clear();
-                let n = scheduler.take_reads(32, &mut pr_buf);
-                for pr in pr_buf.drain(..) {
-                    let f_idx = obj_to_idx[&pr.object];
-                    reads_per_file[f_idx] += 1;
-                    let src = &file_blobs[f_idx];
-                    let slice = match pr.read {
-                        ByteRead::Range { offset, len, .. } => {
-                            let s = offset as usize;
-                            src.slice(s..(s + len as usize))
-                        }
-                        ByteRead::Suffix { len } => {
-                            let l = (len as usize).min(src.len());
-                            src.slice((src.len() - l)..src.len())
-                        }
-                    };
-                    scheduler.complete(
-                        pr.id,
-                        Ok(ReadResult::new(
-                            BufferHandle::new_host(slice),
-                            Some(src.len() as u64),
-                        )),
-                    );
-                }
-                if !progressed && n == 0 {
-                    vortex_error::vortex_bail!("stalled waiting on workers");
-                }
-            }
 
-            assert!(batches >= 1);
-            // Wave 0 claimed only files 0..4 (never bisection files 8 or 12!), so files 4..16 must do ZERO I/O!
-            for (f_idx, &reads) in reads_per_file.iter().enumerate().take(num_files).skip(4) {
-                assert_eq!(
-                    reads, 0,
-                    "unopened file {f_idx} should be pruned at 0 I/O, got {reads} reads"
-                );
+                assert!(batches >= 1);
+                assert!(reads_per_file[best] > 0);
+                let mut other_reads = 0;
+                for (idx, reads) in reads_per_file.into_iter().enumerate() {
+                    match idx.abs_diff(best) {
+                        0 => {}
+                        1..=3 => other_reads += reads,
+                        _ => assert_eq!(reads, 0, "read outside first wave at file {idx}"),
+                    }
+                }
+                // Already-open files can also skip their remaining chunks.
+                assert!(other_reads < 3 * 4, "read every chunk of the losing files");
             }
-            // And already-opened Wave-0 files 1..4 prune remaining chunks mid-scan instead of reading all 4 chunks!
-            let wave0_other_reads: usize = reads_per_file[1..4].iter().sum();
-            assert!(
-                wave0_other_reads < 3 * 4,
-                "expected mid-scan PrunablePartitions to prune remaining chunks of files 1..4, got reads {:?}",
-                &reads_per_file[0..4]
-            );
             Ok(())
         })
     }
@@ -2140,7 +2002,7 @@ mod tests {
             assert_ne!(win0_a.fingerprint_bytes(), win0_v2.fingerprint_bytes());
 
             // 3. `SelectionDeleteSource::cache_digest()` changes when deleted/kept rows change,
-            //    and `VortexLazyTableFile` / `OrderedTableFileSlot` expose `cache_identity()`.
+            //    and the table retains each physical file’s selection-specific cache identity.
             let del_1 = SelectionDeleteSource::Deleted(RowSet::from_indices(vec![1, 5]));
             let del_2 = SelectionDeleteSource::Deleted(RowSet::from_indices(vec![1, 6]));
             let keep_1 = SelectionDeleteSource::Keep(RowSet::from_indices(vec![1, 5]));
@@ -2198,21 +2060,31 @@ mod tests {
                 .ok_or_else(|| vortex_error::vortex_err!("missing lazy_b cache_identity"))?;
             assert_ne!(id_lazy_a.fingerprint_bytes(), id_lazy_b.fingerprint_bytes());
 
-            let ordered_plan = VortexQueryPlan::build_ordered_table_plan_with_priority(
-                vec![Arc::clone(&lazy_a), Arc::clone(&lazy_b)],
-                root_dt,
-                None,
-            );
-            let Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) =
-                ordered_plan.as_ref()
+            // Both selections start at row 2. The file minimum is still a lower bound
+            // on the selected values, but using it for their exact minimum would be wrong.
+            let key = col("k").bind(&root_dt)?;
+            let min = AggRequest::expr(key.clone(), Min.bind(NumericalAggregateOpts::default()));
+            let lower = AggRequest::expr(key, ValueBound.bind(ValueBoundOptions { upper: false }));
+            let plan = VortexQueryPlan::build_table_plan(vec![lazy_a, lazy_b], root_dt);
+            let Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) = plan.as_ref()
             else {
-                vortex_error::vortex_bail!("expected Plan::RowSequence for ordered table plan");
+                vortex_error::vortex_bail!("expected a stored table sequence");
             };
-            // Ordered slots claim files dynamically via `next_idx.fetch_add(1)` on expand, so
-            // they must fail closed (`None`) at the slot boundary to avoid duplicate/cross-file
-            // cache hits; lowered per-morsel `VortexFieldTable`s still carry exact identities.
-            assert!(children[0].cache_identity().is_none());
-            assert!(children[1].cache_identity().is_none());
+            for (child, identity) in children.iter().zip([id_lazy_a, id_lazy_b]) {
+                assert!(child.summarize(&min).is_none());
+                assert!(child.summarize(&lower).is_none());
+                let Plan::Lazy(file) = child.as_ref() else {
+                    vortex_error::vortex_bail!("missing file")
+                };
+                assert_eq!(
+                    file.visit_summary(&lower, 1),
+                    Some(Scalar::from(0_i64).into_nullable())
+                );
+                let actual = child
+                    .cache_identity()
+                    .ok_or_else(|| vortex_error::vortex_err!("missing file identity"))?;
+                assert_eq!(actual.fingerprint_bytes(), identity.fingerprint_bytes());
+            }
 
             Ok(())
         })
