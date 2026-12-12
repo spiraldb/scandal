@@ -190,21 +190,6 @@ impl ScanQuery {
         raw.and_then(|p| CompiledProof::compile(p).ok().map(Arc::new))
     }
 
-    /// Replaces `self.output`.
-    #[must_use]
-    pub fn with_output(mut self, output: Option<Emit>) -> Self {
-        self.unnest_element_filter = extract_unnest_element_filter(&output, false);
-        self.output = output;
-        self
-    }
-
-    /// Replaces `self.field_masks`.
-    #[must_use]
-    pub fn with_field_masks(mut self, field_masks: Vec<FieldMask>) -> Self {
-        self.field_masks = field_masks;
-        self
-    }
-
     /// Replaces `self.has_opaque_filters`.
     #[must_use]
     pub const fn with_has_opaque_filters(mut self, has_opaque_filters: bool) -> Self {

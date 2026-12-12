@@ -97,7 +97,7 @@ enum PlanConsumer<'a> {
 /// The table planned for one scan: the plans of its parts in its row domain, the plan the scan
 /// runs over them, and the request both were planned for.
 pub(crate) struct OpenedPlan {
-    /// The plan the scan runs.
+    /// The plan the scan runs. For per-type aggregates only its schema is used.
     pub(crate) root: Arc<Plan>,
     /// The plans of the table's parts that kept rows, in row order.
     pub(crate) parts: Vec<Arc<Plan>>,
@@ -925,9 +925,9 @@ impl ScandalExec {
                     .map_err(vortex_to_df_err)?;
                 SharedIoPump::new(Arc::clone(&scheduler), io_driver)
             };
-            let empty_plan = Arc::new(Plan::Leaf(Arc::new(EmptyVortexLeaf {
+            let empty_plan = Arc::new(Plan::Empty {
                 dtype: schema_fallback_dtype,
-            })));
+            });
             let pruned_est = if self.total_rows == 0 {
                 0
             } else {
@@ -1006,7 +1006,7 @@ impl ScandalExec {
             && !one_zone
             && !with_row_addr
             && self.table.plan().dtype() == &schema_fallback_dtype
-            && (matches!(self.table.plan().as_ref(), Plan::Concat { .. })
+            && (matches!(self.table.plan().as_ref(), Plan::Concat(_))
                 || self.output_partitions <= footer_budget)
         {
             // Unopened files may estimate zero rows. Only expansion knows what survives.
@@ -1052,15 +1052,18 @@ impl ScandalExec {
             .collect();
         let parts = live_file_plans.clone();
         let mut root_plan = if live_file_plans.is_empty() {
-            Arc::new(Plan::Leaf(Arc::new(EmptyVortexLeaf {
+            Arc::new(Plan::Empty {
                 dtype: fallback_dtype,
-            })))
+            })
+        } else if file_request.blueprint().is_aggregate() {
+            // The aggregate adapter consumes the original parts grouped by physical type.
+            // Only the first type is needed here to bind its initial accumulator.
+            Arc::clone(&live_file_plans[0])
         } else if live_file_plans.len() == 1
             && let Some(only) = live_file_plans.pop()
         {
             only
         } else {
-            let total_plan_rows: u64 = live_file_plans.iter().map(|p| p.row_count()).sum();
             let dtype = live_file_plans
                 .first()
                 .map(|p| p.dtype().clone())
@@ -1075,11 +1078,7 @@ impl ScandalExec {
             } else {
                 live_file_plans
             };
-            Arc::new(Plan::Concat {
-                row_count: total_plan_rows,
-                dtype,
-                children,
-            })
+            Plan::try_concat(dtype, children).map_err(vortex_to_df_err)?
         };
 
         // A file can expose a different physical type from the table schema.
@@ -1099,7 +1098,8 @@ impl ScandalExec {
         if let Some((sort_col, sort_opts)) = self.zone_sort_order {
             root_plan =
                 reorder_plan_zones_for_topk(root_plan, sort_col, sort_opts, &scheduler, &pump)
-                    .await;
+                    .await
+                    .map_err(vortex_to_df_err)?;
         }
 
         Ok(OpenedPlan {

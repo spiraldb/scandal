@@ -97,7 +97,12 @@ impl Probe {
                                 for (idx, child_plan) in fetched {
                                     if let Plan::Indexed { data, evidence } = child_plan.as_ref() {
                                         let b = evidence.zone_bounds();
-                                        if !b.is_empty() {
+                                        if b.covers_plan(&self.files[fi].chunks[ci].plan)
+                                            && b.covers_plan(data)
+                                            && common_bounds
+                                                .as_ref()
+                                                .is_none_or(|bounds| bounds == &b)
+                                        {
                                             if common_bounds.is_none() {
                                                 common_bounds = Some(b);
                                             }
@@ -109,12 +114,11 @@ impl Probe {
                                     }
                                 }
                                 if let Some(bounds) = common_bounds {
-                                    let base = self.files[fi].chunks[ci].local_range.start;
                                     let adapter = Arc::new(PerColumnStructZoneSource {
                                         bounds,
                                         cols: col_evs,
                                     });
-                                    self.files[fi].chunks[ci].zones.push((adapter, base));
+                                    self.files[fi].chunks[ci].zones.push((adapter, 0));
                                 }
                             }
                         }

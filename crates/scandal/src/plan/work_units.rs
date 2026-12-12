@@ -12,7 +12,7 @@ impl Plan {
     pub fn work_units(&self) -> usize {
         match self {
             Self::Sequence(seq) => seq.len(),
-            Self::Concat { children, .. } => children.len(),
+            Self::Concat(children) => children.len(),
             Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.work_units(),
             Self::Empty { .. } => 0,
             Self::Lazy(_) => 1,
@@ -31,7 +31,7 @@ impl Plan {
         match self {
             Self::Lazy(_) => true,
             Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.has_lazy_nodes(),
-            Self::Concat { children, .. } => children.iter().any(|child| child.has_lazy_nodes()),
+            Self::Concat(children) => children.iter().any(|child| child.has_lazy_nodes()),
             Self::Sequence(_)
             | Self::Struct { .. }
             | Self::List { .. }
@@ -48,7 +48,7 @@ impl Plan {
     pub fn starts_fanned_out(&self) -> bool {
         match self {
             Self::Sequence(seq) => seq.len() > 1,
-            Self::Concat { children, .. } => children.len() > 1,
+            Self::Concat(children) => children.len() > 1,
             _ => false,
         }
     }

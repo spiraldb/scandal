@@ -6,7 +6,6 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
-use vortex_array::{ArrayRef, Canonical, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_file::{DeserializeStep, EOF_SIZE, Footer, SegmentSpec};
@@ -19,12 +18,8 @@ use scandal::budget::DetachPolicy;
 #[cfg(test)]
 use scandal::compile::Blueprint;
 use scandal::compile::CompiledConjunct;
-use scandal::io::{ByteRead, IoRequest, ObjectId, ObjectIdentity, Priority, ReadTarget};
-use scandal::kernel::RowSet;
-use scandal::plan::{
-    ColMask, EvalCx, Field, FieldMask, FieldMaskOps, IoCx, KeySlice, LeafNode, Plan, ReadBuffers,
-    SeekGranularity, SortOrder,
-};
+use scandal::io::{ByteRead, ObjectId, ObjectIdentity, Priority, ReadTarget};
+use scandal::plan::{ColMask, Field, FieldMask, FieldMaskOps, IoCx, Plan};
 
 use crate::DEFAULT_VORTEX_MORSEL_ROWS;
 use crate::query_plan::global_next_share_id;
@@ -362,9 +357,9 @@ impl VortexPlanBuilder {
         };
 
         if surviving_windows.is_empty() {
-            let empty_plan = Arc::new(Plan::Leaf(Arc::new(EmptyVortexLeaf {
+            let empty_plan = Arc::new(Plan::Empty {
                 dtype: footer.layout().dtype().clone(),
-            })));
+            });
             return Ok((footer, empty_plan));
         }
 
@@ -434,9 +429,7 @@ impl VortexPlanBuilder {
         }
 
         let mut children = Vec::with_capacity(morsel_windows.len());
-        let mut total_surv_rows = 0u64;
         for win in morsel_windows {
-            total_surv_rows = total_surv_rows.saturating_add(win.end.saturating_sub(win.start));
             children.push(base_cx.with_row_window(Some(win)).lower(footer.layout())?);
         }
         let plan = if children.len() == 1
@@ -444,11 +437,7 @@ impl VortexPlanBuilder {
         {
             only
         } else {
-            Arc::new(Plan::Concat {
-                row_count: total_surv_rows,
-                dtype: footer.layout().dtype().clone(),
-                children,
-            })
+            Plan::try_concat(footer.layout().dtype().clone(), children)?
         };
         Ok((footer, plan))
     }
@@ -527,45 +516,6 @@ pub async fn open_footer_sans_io(
     let tail_start = file_size.saturating_sub(full_tail.len() as u64);
     let preloaded = extract_covered_segments(tail_start, full_tail, footer.segment_map())?;
     Ok((footer, preloaded))
-}
-
-#[derive(Debug)]
-pub(crate) struct EmptyVortexLeaf {
-    pub(crate) dtype: DType,
-}
-
-impl LeafNode for EmptyVortexLeaf {
-    fn row_count(&self) -> u64 {
-        0
-    }
-
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn seekable_granularity(&self) -> SeekGranularity {
-        SeekGranularity::Row
-    }
-
-    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
-
-    fn decode(
-        &self,
-        _rows: &RowSet,
-        _bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
-    ) -> VortexResult<ArrayRef> {
-        Canonical::try_empty(&self.dtype).map(IntoArray::into_array)
-    }
-
-    fn probe_sorted(
-        &self,
-        _keys: &KeySlice<'_>,
-        _order: &SortOrder,
-        _bufs: &ReadBuffers,
-    ) -> Option<VortexResult<RowSet>> {
-        None
-    }
 }
 
 async fn fetch_single_target(io: &mut IoCx<'_>, target: ReadTarget) -> VortexResult<BufferHandle> {

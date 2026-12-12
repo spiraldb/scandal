@@ -658,7 +658,7 @@ impl ScandalTableProvider {
         let table = if config.exact_lazy_schema {
             ScandalTable::exact_directory(directory.into_layout().map_err(vortex_to_df_err)?)
         } else {
-            ScandalTable::new(directory.into_plan())
+            ScandalTable::new(directory.into_plan().map_err(vortex_to_df_err)?)
         }
         .with_formats(format.name())
         .with_deletes(config.has_deletes);

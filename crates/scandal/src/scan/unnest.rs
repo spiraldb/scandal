@@ -34,7 +34,9 @@ use crate::compile::{
     rebind_bound_expr,
 };
 use crate::io::IoRequest;
-use crate::plan::{ColMask, FieldId, FieldMaskOps, IoCx, Plan, ReadBuffers, RowSet, UnnestSpec};
+use crate::plan::{
+    ColMask, FieldId, FieldMaskOps, IoCx, Plan, ReadBuffers, RowSet, UnnestSpec, ZoneBounds,
+};
 
 use super::compute::{
     DecodedOutput, LeaseRuntime, LeaseState, PlanPath, apply_bound_with_row_idx,
@@ -329,7 +331,7 @@ fn plan_contains_deleted(plan: &Plan) -> bool {
         Plan::Dict { codes, values, .. } => {
             plan_contains_deleted(codes) || plan_contains_deleted(values)
         }
-        Plan::Concat { children, .. } => children.iter().any(|c| plan_contains_deleted(c)),
+        Plan::Concat(children) => children.iter().any(|c| plan_contains_deleted(c)),
         Plan::List {
             offsets,
             elements,
@@ -585,6 +587,55 @@ fn normalize_non_monotonic_ranges(mut runs: Vec<Range<u64>>) -> RowSet {
     RowSet::from_ranges(merged)
 }
 
+/// Reconstructing survivors from zones is safe only for a complete partition
+/// in the element domain. A struct field must cover the enclosing rows too.
+struct ElementZones {
+    bounds: ZoneBounds,
+    live: Vec<bool>,
+    pruned: u64,
+}
+
+impl ElementZones {
+    fn new(data: &Plan, enclosing: Option<u64>, bounds: ZoneBounds, rows: &RowSet) -> Option<Self> {
+        if !bounds.covers_plan(data) || enclosing.is_some_and(|n| n != data.row_count()) {
+            return None;
+        }
+        let live = (0..bounds.len())
+            .map(|z| bounds.range(z).is_some_and(|r| rows.overlaps_range(r)))
+            .collect();
+        Some(Self {
+            bounds,
+            live,
+            pruned: 0,
+        })
+    }
+
+    fn falsify(&mut self, mask: &Mask) {
+        if mask.len() != self.live.len() || mask.true_count() == 0 {
+            return;
+        }
+        for (z, live) in self.live.iter_mut().enumerate() {
+            if *live && mask.value(z) {
+                *live = false;
+                self.pruned += 1;
+            }
+        }
+    }
+
+    fn finish(self, rows: RowSet) -> (RowSet, u64) {
+        if self.pruned == 0 {
+            return (rows, 0);
+        }
+        let surviving = self
+            .live
+            .into_iter()
+            .enumerate()
+            .filter(|(_, live)| *live)
+            .filter_map(|(z, _)| self.bounds.range(z));
+        (rows.intersect(&RowSet::from_ranges(surviving)), self.pruned)
+    }
+}
+
 /// Tries to prune dead element zones synchronously (`0` waits) across `Plan::Indexed`,
 /// `Plan::Struct`, `Plan::Sequence`, and `Plan::Concat` inside `elem_plan`.
 ///
@@ -601,56 +652,29 @@ pub(crate) fn try_prune_elem_zones_sync(
     }
     match elem_plan {
         Plan::Indexed { data, evidence } => {
-            let bounds = evidence.zone_bounds();
-            let nzones = bounds.len();
-            let mut cur_rows = elem_rows.clone();
-            let mut pruned_zones = 0_u64;
-            if nzones > 0 {
-                let mut zone_live: Vec<bool> = (0..nzones)
-                    .map(|z| {
-                        bounds
-                            .range(z)
-                            .is_some_and(|r| !cur_rows.intersect(&RowSet::from_range(r)).is_empty())
-                    })
-                    .collect();
-                let mut pruned_any = false;
-                for conj in elem_conjuncts {
-                    if let Some(proof) = &conj.falsify_proof {
-                        let mask = match EvidenceEvaluator::eval_compiled_proof_now(
-                            proof,
-                            evidence.as_ref(),
-                            &bounds,
-                            io,
-                            exec_ctx,
-                        ) {
-                            Some(Ok(m)) => m,
-                            Some(Err(e)) => return Some(Err(e)),
-                            None => return None,
-                        };
-                        for (z, live_slot) in zone_live
-                            .iter_mut()
-                            .enumerate()
-                            .take(nzones.min(mask.len()))
-                        {
-                            if *live_slot && mask.value(z) {
-                                *live_slot = false;
-                                pruned_any = true;
-                                pruned_zones += 1;
-                            }
-                        }
-                        if zone_live.iter().all(|&b| !b) {
-                            return Some(Ok((RowSet::empty(), pruned_zones)));
-                        }
+            let Some(mut zones) = ElementZones::new(data, None, evidence.zone_bounds(), elem_rows)
+            else {
+                return try_prune_elem_zones_sync(data, elem_rows, elem_conjuncts, io, exec_ctx);
+            };
+            for conj in elem_conjuncts {
+                if let Some(proof) = &conj.falsify_proof {
+                    let mask = match EvidenceEvaluator::eval_compiled_proof_now(
+                        proof,
+                        evidence.as_ref(),
+                        &zones.bounds,
+                        io,
+                        exec_ctx,
+                    )? {
+                        Ok(m) => m,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    zones.falsify(&mask);
+                    if zones.live.iter().all(|live| !live) {
+                        break;
                     }
                 }
-                if pruned_any {
-                    let surviving: Vec<_> = (0..nzones)
-                        .filter(|&z| zone_live[z])
-                        .filter_map(|z| bounds.range(z))
-                        .collect();
-                    cur_rows = cur_rows.intersect(&RowSet::from_ranges(surviving));
-                }
             }
+            let (cur_rows, pruned_zones) = zones.finish(elem_rows.clone());
             if cur_rows.is_empty() {
                 return Some(Ok((RowSet::empty(), pruned_zones)));
             }
@@ -683,54 +707,31 @@ pub(crate) fn try_prune_elem_zones_sync(
                 if any_ancestor_nullable && conj.single_path_null_can_satisfy {
                     continue;
                 }
-                if let Plan::Indexed { evidence, .. } = col_plan.as_ref() {
-                    let bounds = evidence.zone_bounds();
-                    let nzones = bounds.len();
-                    if nzones == 0 {
+                if let Plan::Indexed { data, evidence } = col_plan.as_ref() {
+                    let Some(mut zones) = ElementZones::new(
+                        data,
+                        Some(elem_plan.row_count()),
+                        evidence.zone_bounds(),
+                        &cur_rows,
+                    ) else {
                         continue;
-                    }
-                    let mut zone_live: Vec<bool> = (0..nzones)
-                        .map(|z| {
-                            bounds.range(z).is_some_and(|r| {
-                                !cur_rows.intersect(&RowSet::from_range(r)).is_empty()
-                            })
-                        })
-                        .collect();
+                    };
                     let mask = match EvidenceEvaluator::eval_compiled_proof_now(
                         proof,
                         evidence.as_ref(),
-                        &bounds,
+                        &zones.bounds,
                         io,
                         exec_ctx,
-                    ) {
-                        Some(Ok(m)) => m,
-                        Some(Err(e)) => return Some(Err(e)),
-                        None => return None,
+                    )? {
+                        Ok(m) => m,
+                        Err(e) => return Some(Err(e)),
                     };
-                    let mut pruned_this_col = false;
-                    for (z, live_slot) in zone_live
-                        .iter_mut()
-                        .enumerate()
-                        .take(nzones.min(mask.len()))
-                    {
-                        if *live_slot && mask.value(z) {
-                            *live_slot = false;
-                            pruned_this_col = true;
-                            pruned_zones += 1;
-                        }
-                    }
-                    if zone_live.iter().all(|&b| !b) {
+                    zones.falsify(&mask);
+                    let (survivors, count) = zones.finish(cur_rows);
+                    cur_rows = survivors;
+                    pruned_zones += count;
+                    if cur_rows.is_empty() {
                         return Some(Ok((RowSet::empty(), pruned_zones)));
-                    }
-                    if pruned_this_col {
-                        let surviving: Vec<_> = (0..nzones)
-                            .filter(|&z| zone_live[z])
-                            .filter_map(|z| bounds.range(z))
-                            .collect();
-                        cur_rows = cur_rows.intersect(&RowSet::from_ranges(surviving));
-                        if cur_rows.is_empty() {
-                            return Some(Ok((RowSet::empty(), pruned_zones)));
-                        }
                     }
                 }
             }
@@ -772,7 +773,7 @@ pub(crate) fn try_prune_elem_zones_sync(
             }
             Some(Ok((acc_rows, total_pruned)))
         }
-        Plan::Concat { children, .. } => {
+        Plan::Concat(children) => {
             let Some(bounds) = elem_rows.bounds() else {
                 return Some(Ok((RowSet::empty(), 0)));
             };
@@ -828,53 +829,29 @@ pub(crate) fn prune_elem_zones_async<'a>(
         }
         match elem_plan {
             Plan::Indexed { data, evidence } => {
-                let bounds = evidence.zone_bounds();
-                let nzones = bounds.len();
-                let mut cur_rows = elem_rows;
-                let mut pruned_zones = 0_u64;
-                if nzones > 0 {
-                    let mut zone_live: Vec<bool> = (0..nzones)
-                        .map(|z| {
-                            bounds.range(z).is_some_and(|r| {
-                                !cur_rows.intersect(&RowSet::from_range(r)).is_empty()
-                            })
-                        })
-                        .collect();
-                    let mut pruned_any = false;
-                    for conj in elem_conjuncts {
-                        if let Some(proof) = &conj.falsify_proof {
-                            let mask = EvidenceEvaluator::eval_compiled_proof(
-                                proof,
-                                evidence.as_ref(),
-                                &bounds,
-                                io,
-                                exec_ctx,
-                            )
-                            .await?;
-                            for (z, live_slot) in zone_live
-                                .iter_mut()
-                                .enumerate()
-                                .take(nzones.min(mask.len()))
-                            {
-                                if *live_slot && mask.value(z) {
-                                    *live_slot = false;
-                                    pruned_any = true;
-                                    pruned_zones += 1;
-                                }
-                            }
-                            if zone_live.iter().all(|&b| !b) {
-                                return Ok((RowSet::empty(), pruned_zones));
-                            }
+                let Some(mut zones) =
+                    ElementZones::new(data, None, evidence.zone_bounds(), &elem_rows)
+                else {
+                    return prune_elem_zones_async(data, elem_rows, elem_conjuncts, io, exec_ctx)
+                        .await;
+                };
+                for conj in elem_conjuncts {
+                    if let Some(proof) = &conj.falsify_proof {
+                        let mask = EvidenceEvaluator::eval_compiled_proof(
+                            proof,
+                            evidence.as_ref(),
+                            &zones.bounds,
+                            io,
+                            exec_ctx,
+                        )
+                        .await?;
+                        zones.falsify(&mask);
+                        if zones.live.iter().all(|live| !live) {
+                            break;
                         }
                     }
-                    if pruned_any {
-                        let surviving: Vec<_> = (0..nzones)
-                            .filter(|&z| zone_live[z])
-                            .filter_map(|z| bounds.range(z))
-                            .collect();
-                        cur_rows = cur_rows.intersect(&RowSet::from_ranges(surviving));
-                    }
                 }
+                let (cur_rows, pruned_zones) = zones.finish(elem_rows);
                 if cur_rows.is_empty() {
                     return Ok((RowSet::empty(), pruned_zones));
                 }
@@ -902,51 +879,29 @@ pub(crate) fn prune_elem_zones_async<'a>(
                     if any_ancestor_nullable && conj.single_path_null_can_satisfy {
                         continue;
                     }
-                    if let Plan::Indexed { evidence, .. } = col_plan.as_ref() {
-                        let bounds = evidence.zone_bounds();
-                        let nzones = bounds.len();
-                        if nzones == 0 {
+                    if let Plan::Indexed { data, evidence } = col_plan.as_ref() {
+                        let Some(mut zones) = ElementZones::new(
+                            data,
+                            Some(elem_plan.row_count()),
+                            evidence.zone_bounds(),
+                            &cur_rows,
+                        ) else {
                             continue;
-                        }
-                        let mut zone_live: Vec<bool> = (0..nzones)
-                            .map(|z| {
-                                bounds.range(z).is_some_and(|r| {
-                                    !cur_rows.intersect(&RowSet::from_range(r)).is_empty()
-                                })
-                            })
-                            .collect();
+                        };
                         let mask = EvidenceEvaluator::eval_compiled_proof(
                             proof,
                             evidence.as_ref(),
-                            &bounds,
+                            &zones.bounds,
                             io,
                             exec_ctx,
                         )
                         .await?;
-                        let mut pruned_this_col = false;
-                        for (z, live_slot) in zone_live
-                            .iter_mut()
-                            .enumerate()
-                            .take(nzones.min(mask.len()))
-                        {
-                            if *live_slot && mask.value(z) {
-                                *live_slot = false;
-                                pruned_this_col = true;
-                                pruned_zones += 1;
-                            }
-                        }
-                        if zone_live.iter().all(|&b| !b) {
+                        zones.falsify(&mask);
+                        let (survivors, count) = zones.finish(cur_rows);
+                        cur_rows = survivors;
+                        pruned_zones += count;
+                        if cur_rows.is_empty() {
                             return Ok((RowSet::empty(), pruned_zones));
-                        }
-                        if pruned_this_col {
-                            let surviving: Vec<_> = (0..nzones)
-                                .filter(|&z| zone_live[z])
-                                .filter_map(|z| bounds.range(z))
-                                .collect();
-                            cur_rows = cur_rows.intersect(&RowSet::from_ranges(surviving));
-                            if cur_rows.is_empty() {
-                                return Ok((RowSet::empty(), pruned_zones));
-                            }
                         }
                     }
                 }
@@ -978,7 +933,7 @@ pub(crate) fn prune_elem_zones_async<'a>(
                 }
                 Ok((acc_rows, total_pruned))
             }
-            Plan::Concat { children, .. } => {
+            Plan::Concat(children) => {
                 let Some(bounds) = elem_rows.bounds() else {
                     return Ok((RowSet::empty(), 0));
                 };
@@ -2499,3 +2454,42 @@ fn strip_list_leaf_from_parent_struct(
 
 // Unused ColMask helper suppression guard: keep module self-contained.
 const _: Option<fn() -> ColMask> = None;
+
+#[cfg(test)]
+mod tests {
+    use super::{ElementZones, Mask, RowSet, Scalar, ZoneBounds};
+    use crate::plan::ConstantLeaf;
+
+    #[test]
+    fn element_zones_require_full_coverage_even_for_sparse_selections() {
+        let data = ConstantLeaf::new(Scalar::from(0_i64), 6).into_plan();
+        let rows = RowSet::from_ranges([0..1, 3..4, 5..6]);
+        let gap = ZoneBounds::Ragged([0..2, 4..6].into());
+        let short = ZoneBounds::Fixed {
+            zone_len: 2,
+            row_count: 4,
+        };
+        for enclosing in [None, Some(6)] {
+            assert!(ElementZones::new(&data, enclosing, gap.clone(), &rows).is_none());
+            assert!(ElementZones::new(&data, enclosing, short.clone(), &rows).is_none());
+        }
+        // Complete statistics for a shorter field still omit the final element.
+        let field = ConstantLeaf::new(Scalar::from(0_i64), 4).into_plan();
+        assert!(ElementZones::new(&field, Some(6), short, &rows).is_none());
+    }
+
+    #[test]
+    fn element_proofs_only_remove_selected_rows_in_matching_zones() {
+        let data = ConstantLeaf::new(Scalar::from(0_i64), 8).into_plan();
+        let rows = RowSet::from_ranges([1..3, 6..7]);
+        let bounds = ZoneBounds::Fixed {
+            zone_len: 2,
+            row_count: 8,
+        };
+        let mut zones = ElementZones::new(&data, Some(8), bounds, &rows).unwrap();
+        zones.falsify(&Mask::from_iter([true, true]));
+        zones.falsify(&Mask::from_iter([true, false, true, false]));
+        zones.falsify(&Mask::from_iter([true, false, false, true]));
+        assert_eq!(zones.finish(rows), (RowSet::from_range(2..3), 2));
+    }
+}

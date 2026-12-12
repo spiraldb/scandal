@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::WindowedPlan;
 use crate::io::{IoLimits, IoScheduler};
-use crate::plan::{FieldMask, NestedNode};
+use crate::plan::{EvidenceSource, FieldMask, NestedNode, ZoneBounds};
 use futures::future::BoxFuture;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, Nullability, PType};
@@ -248,5 +248,36 @@ async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexRes
         vortex_bail!("expected delete")
     };
     assert_eq!(mask, &RowSet::from_range(1..2));
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Incomplete(ZoneBounds);
+
+impl EvidenceSource for Incomplete {
+    fn zone_bounds(&self) -> ZoneBounds {
+        self.0.clone()
+    }
+}
+
+#[test]
+fn incomplete_evidence_cannot_drop_rows_at_split_time() -> VortexResult<()> {
+    let bp = Arc::new(Blueprint::project_all(
+        &DTYPE,
+        Some(crate::plan::eq(crate::plan::root(), crate::plan::lit(1_u64)).bind(&DTYPE)?),
+    ));
+    for ranges in [vec![], vec![0..1, 2..4], vec![0..3, 2..4]] {
+        let plan = Plan::Indexed {
+            data: RowIdLeaf::new(0, 4).into_plan(),
+            evidence: Arc::new(Incomplete(ZoneBounds::Ragged(ranges.into()))),
+        };
+        let mut splitter = Splitter::new(Arc::new(plan), 1).with_blueprint(Arc::clone(&bp));
+        let SplitProgress::Done(parts) = splitter.step()? else {
+            vortex_bail!("unexpected I/O")
+        };
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].row_range, 0..4);
+        assert_eq!(splitter.stats().zones_evaluated, 0);
+    }
     Ok(())
 }

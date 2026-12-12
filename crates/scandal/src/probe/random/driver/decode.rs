@@ -259,9 +259,8 @@ impl Probe {
                 );
                 Ok(ChunkedArray::try_new(chunks, out_dt)?.into_array())
             }
-            Plan::Concat {
-                children, dtype, ..
-            } => {
+            Plan::Concat(children) => {
+                let dtype = children.dtype();
                 let mut chunks = Vec::new();
                 let mut offset = 0_u64;
                 for child in children {
@@ -362,7 +361,7 @@ impl Probe {
                 }
                 Ok(out)
             }
-            Plan::Concat { children, .. } => {
+            Plan::Concat(children) => {
                 let mut per_col: Vec<Vec<ArrayRef>> = vec![Vec::new(); ordered_cols.len()];
                 let mut offset = 0u64;
                 for child in children {
@@ -420,10 +419,8 @@ pub(super) fn extract_plan_dtype(plan: &Plan) -> Option<&DType> {
     match plan {
         Plan::Leaf(leaf) => Some(leaf.dtype()),
         Plan::Struct { fields, .. } => Some(fields.dtype()),
-        Plan::Concat { dtype, .. }
-        | Plan::Dict { dtype, .. }
-        | Plan::List { dtype, .. }
-        | Plan::Empty { dtype } => Some(dtype),
+        Plan::Concat(children) => Some(children.dtype()),
+        Plan::Dict { dtype, .. } | Plan::List { dtype, .. } | Plan::Empty { dtype } => Some(dtype),
         Plan::Sequence(seq) => Some(seq.dtype()),
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => extract_plan_dtype(data),
         Plan::Nested(n) => Some(n.dtype()),
@@ -437,37 +434,45 @@ pub(super) fn flatten_plan_chunks(
     inherited_zones: &mut Vec<(Arc<dyn EvidenceSource>, u64)>,
     inherited_deletes: &mut Vec<(Arc<dyn DeleteSource>, u64)>,
     out: &mut Vec<ChunkDesc>,
-) {
+) -> VortexResult<()> {
     match plan.as_ref() {
         Plan::Indexed { data, evidence } => {
+            if !evidence.zone_bounds().covers_plan(data) {
+                return flatten_plan_chunks(
+                    data,
+                    base_offset,
+                    inherited_zones,
+                    inherited_deletes,
+                    out,
+                );
+            }
             inherited_zones.push((Arc::clone(evidence), base_offset));
-            flatten_plan_chunks(data, base_offset, inherited_zones, inherited_deletes, out);
+            flatten_plan_chunks(data, base_offset, inherited_zones, inherited_deletes, out)?;
             inherited_zones.pop();
         }
         Plan::Deleted { data, deletes } => {
             inherited_deletes.push((Arc::clone(deletes), base_offset));
-            flatten_plan_chunks(data, base_offset, inherited_zones, inherited_deletes, out);
+            flatten_plan_chunks(data, base_offset, inherited_zones, inherited_deletes, out)?;
             inherited_deletes.pop();
         }
         Plan::Sequence(seq) => {
             for i in 0..seq.len() {
-                if let Ok(child) = seq.materialize(i, None) {
-                    let cr = seq.child_row_range(i);
-                    flatten_plan_chunks(
-                        &child,
-                        base_offset.saturating_add(cr.start),
-                        inherited_zones,
-                        inherited_deletes,
-                        out,
-                    );
-                }
+                let child = seq.materialize(i, None)?;
+                let cr = seq.child_row_range(i);
+                flatten_plan_chunks(
+                    &child,
+                    base_offset.saturating_add(cr.start),
+                    inherited_zones,
+                    inherited_deletes,
+                    out,
+                )?;
             }
         }
-        Plan::Concat { children, .. } => {
+        Plan::Concat(children) => {
             let mut cur = base_offset;
             for child in children {
                 let len = child.row_count();
-                flatten_plan_chunks(child, cur, inherited_zones, inherited_deletes, out);
+                flatten_plan_chunks(child, cur, inherited_zones, inherited_deletes, out)?;
                 cur = cur.saturating_add(len);
             }
         }
@@ -493,6 +498,7 @@ pub(super) fn flatten_plan_chunks(
             });
         }
     }
+    Ok(())
 }
 
 pub(super) fn collect_tiered_reads(
@@ -555,7 +561,7 @@ pub(super) fn collect_tiered_reads(
                 }
             }
         }
-        Plan::Concat { children, .. } => {
+        Plan::Concat(children) => {
             let mut offset = 0_u64;
             for child in children {
                 let c_len = child.row_count();

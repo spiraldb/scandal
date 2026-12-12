@@ -153,7 +153,7 @@ impl ScandalTableProvider {
         } else {
             Arc::new(FxHashMap::default())
         };
-        let table = ScandalTable::new(directory.into_plan())
+        let table = ScandalTable::new(directory.into_plan().map_err(vortex_to_df_err)?)
             .with_formats(formats)
             .with_deletes(may_have_deletes);
         let total_bytes = storage.total_bytes();

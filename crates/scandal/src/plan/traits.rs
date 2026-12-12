@@ -1064,6 +1064,12 @@ pub enum ZoneBounds {
 }
 
 impl ZoneBounds {
+    /// Only a complete partition of known physical positions can prove rows absent.
+    #[must_use]
+    pub fn covers_plan(&self, data: &Plan) -> bool {
+        data.has_exact_row_count() && self.covers(data.row_count())
+    }
+
     /// Whether the zones form a disjoint partition of exactly this domain.
     /// Reject invalid metadata before using it to discard or fold rows.
     #[must_use]
@@ -1802,7 +1808,7 @@ fn build_projection_expr(
                     entries.push((name.clone(), sub_expr));
                 }
             }
-            let packed = pack(entries, NonNullPackHelper::nullability(*nullability));
+            let packed = pack(entries, Nullability::NonNullable);
             if nullability.is_nullable() {
                 Ok(mask(packed, is_not_null(child)))
             } else {
@@ -1820,17 +1826,6 @@ fn build_projection_expr(
             Ok(list_transform(child, lambda))
         }
         _ => Ok(child),
-    }
-}
-
-struct NonNullPackHelper;
-
-impl NonNullPackHelper {
-    #[inline]
-    const fn nullability(n: Nullability) -> Nullability {
-        match n {
-            Nullability::Nullable | Nullability::NonNullable => Nullability::NonNullable,
-        }
     }
 }
 
@@ -2189,27 +2184,15 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
         })
     }
 
-    /// Cost model for [`Self::eval_index`] (defaults to [`EvidenceCost::InMemory`]).
-    fn evidence_cost(&self) -> EvidenceCost {
+    /// Cost to acquire statistics for this source. Resident stats require no I/O.
+    fn zone_stat_cost(&self) -> EvidenceCost {
         EvidenceCost::InMemory
     }
 
-    /// Cost model for zone-level statistics (`bind_zone_stat` / `eval_aggregate`).
-    ///
-    /// Defaults to delegating to [`Self::evidence_cost`] for backwards compatibility; sources that
-    /// keep zone statistics in memory while backing secondary indexes with physical I/O (or vice
-    /// versa) can override [`Self::zone_stat_cost`] and [`Self::index_cost`] independently.
-    fn zone_stat_cost(&self) -> EvidenceCost {
-        self.evidence_cost()
-    }
-
-    /// Per-predicate cost model for secondary-index lookup ([`Self::eval_index`]).
-    ///
-    /// Returning `None` indicates that no secondary index is applicable to `predicate` (skipping
-    /// `eval_index` cleanly); returning `Some(cost)` feeds the scheduler alongside current resource grants.
-    /// Defaults to `Some(self.evidence_cost())` for backwards compatibility.
+    /// Advertise a lookup only for predicates supported by this index. Statistics-only
+    /// sources leave this absent so they never compete with a real acquisition.
     fn index_cost(&self, _predicate: &BoundExpression) -> Option<EvidenceCost> {
-        Some(self.evidence_cost())
+        None
     }
 
     /// Optional secondary-index lookup (`Bloom`, `Roaring` bitmap, `Tantivy` inverted index, etc.)
@@ -2241,9 +2224,10 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
 pub struct FieldGroup {
     /// Top-level field indices within the parent [`FieldTable`] covered by this group.
     pub field_indices: Vec<usize>,
-    /// A single [`Plan`] whose output is a `StructArray` containing the fields in
-    /// `field_indices` (in the same order, matching the parent table's field names/dtypes).
-    pub plan: Arc<Plan>,
+    /// One packed leaf over the parent rows producing a non-nullable `StructArray`.
+    /// Its fields must match `field_indices` in order, name and dtype. The parent table
+    /// supplies struct validity separately. Groups must be nonempty and disjoint.
+    pub leaf: Arc<dyn LeafNode>,
 }
 
 pub trait FieldTable: Send + Sync + fmt::Debug + 'static {

@@ -13,7 +13,7 @@ use vortex_mask::Mask;
 use crate::compile::{Blueprint, EvidenceEvaluator};
 use crate::io::{IoScheduler, IoScope, IoSession};
 use crate::plan::{
-    EvidenceCost, EvidenceSource, IndexEvidence, IoCx, PreparedIndex, RowSet, ZoneBounds,
+    EvidenceCost, EvidenceSource, IndexEvidence, IoCx, Plan, PreparedIndex, RowSet, ZoneBounds,
 };
 
 struct TaskStorage<T: ?Sized + 'static, Arg> {
@@ -257,11 +257,15 @@ pub(crate) struct IndexedPruneDriver {
 impl IndexedPruneDriver {
     pub(crate) fn start(
         evidence: Arc<dyn EvidenceSource>,
-        total_rows: u64,
+        data: &Plan,
         blueprint: Arc<Blueprint>,
         scheduler: &Arc<IoScheduler>,
-    ) -> Self {
+    ) -> Option<Self> {
         let bounds = evidence.zone_bounds();
+        if bounds.is_empty() || !bounds.covers_plan(data) {
+            return None;
+        }
+        let total_rows = data.row_count();
         let nzones = bounds.len();
         let mut driver = Self {
             evidence,
@@ -271,10 +275,8 @@ impl IndexedPruneDriver {
             live: vec![true; nzones],
             phase: None,
         };
-        if nzones > 0 {
-            driver.advance_conjunct(0, scheduler);
-        }
-        driver
+        driver.advance_conjunct(0, scheduler);
+        Some(driver)
     }
 
     pub(crate) fn num_zones(&self) -> usize {
@@ -290,9 +292,6 @@ impl IndexedPruneDriver {
         scheduler: &Arc<IoScheduler>,
     ) -> Poll<VortexResult<Option<Vec<Range<u64>>>>> {
         let nzones = self.bounds.len();
-        if nzones == 0 {
-            return Poll::Ready(Ok(Some(Vec::new())));
-        }
 
         loop {
             let Some(mut phase) = self.phase.take() else {

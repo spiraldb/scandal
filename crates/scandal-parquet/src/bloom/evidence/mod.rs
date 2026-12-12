@@ -31,6 +31,7 @@ const ASSUMED_FILTER_BYTES: usize = 2_048;
 /// One file's bloom filters, each read on its first probe.
 #[derive(Debug)]
 pub struct ParquetBloomIndex {
+    group_ends: Option<Box<[u64]>>,
     store: ParquetBloomStore,
     schema_map: ParquetSchemaMap,
 }
@@ -43,7 +44,17 @@ impl ParquetBloomIndex {
         metadata: Arc<ParquetMetaData>,
         schema_map: ParquetSchemaMap,
     ) -> Self {
+        let mut rows = 0_u64;
+        let group_ends = metadata
+            .row_groups()
+            .iter()
+            .map(|group| {
+                rows = rows.checked_add(u64::try_from(group.num_rows()).ok()?)?;
+                Some(rows)
+            })
+            .collect();
         Self {
+            group_ends,
             store: ParquetBloomStore::new(object_id, metadata),
             schema_map,
         }
@@ -58,34 +69,34 @@ impl ParquetBloomIndex {
         plan: Arc<Plan>,
         counters: Arc<IndexProbeCounters>,
     ) -> Arc<Plan> {
-        let plan_rows = plan.row_count();
-        if file_rows(self.store.metadata()) != plan_rows {
+        if !plan.has_exact_row_count()
+            || self
+                .group_ends
+                .as_ref()
+                .and_then(|ends| ends.last())
+                .copied()
+                != Some(plan.row_count())
+        {
             return plan;
         }
         let mut next_row = 0;
-        self.wrap(plan, &counters, plan_rows, &mut next_row)
+        self.wrap(plan, &counters, &mut next_row)
     }
 
     fn wrap(
         self: &Arc<Self>,
         plan: Arc<Plan>,
         counters: &Arc<IndexProbeCounters>,
-        plan_rows: u64,
         next_row: &mut u64,
     ) -> Arc<Plan> {
         match plan.as_ref() {
-            Plan::Concat {
-                row_count,
-                dtype,
-                children,
-            } => Arc::new(Plan::Concat {
-                row_count: *row_count,
-                dtype: dtype.clone(),
-                children: children
+            Plan::Concat(children) => Plan::concat(
+                children.dtype().clone(),
+                children
                     .iter()
-                    .map(|child| self.wrap(Arc::clone(child), counters, plan_rows, next_row))
+                    .map(|child| self.wrap(Arc::clone(child), counters, next_row))
                     .collect(),
-            }),
+            ),
             Plan::Sequence(inner) => {
                 let first_row = *next_row;
                 *next_row = next_row.saturating_add(inner.row_count());
@@ -93,25 +104,30 @@ impl ParquetBloomIndex {
                     inner: Arc::clone(inner),
                     index: Arc::clone(self),
                     first_row,
-                    plan_rows,
                     counters: Arc::clone(counters),
                 })))
             }
             Plan::Deleted { data, deletes } => Arc::new(Plan::Deleted {
-                data: self.wrap(Arc::clone(data), counters, plan_rows, next_row),
+                data: self.wrap(Arc::clone(data), counters, next_row),
                 deletes: Arc::clone(deletes),
             }),
             Plan::Indexed { data, evidence } => {
                 let first_row = *next_row;
                 *next_row = next_row.saturating_add(data.row_count());
+                // A negative probe proves absence only inside its own row group.
+                let Some(ends) = self.group_ends.as_deref() else {
+                    return plan;
+                };
+                let group = ends.partition_point(|&end| end <= first_row);
+                if data.row_count() == 0 || ends.get(group).is_none_or(|&end| *next_row > end) {
+                    return plan;
+                }
                 Arc::new(Plan::Indexed {
                     data: Arc::clone(data),
                     evidence: Arc::new(BloomEvidence {
                         inner: Arc::clone(evidence),
                         index: Arc::clone(self),
-                        first_row,
-                        rows: data.row_count(),
-                        plan_rows,
+                        group,
                         counters: Arc::clone(counters),
                     }),
                 })
@@ -124,38 +140,12 @@ impl ParquetBloomIndex {
     }
 }
 
-/// Total rows across the file's row groups.
-fn file_rows(metadata: &ParquetMetaData) -> u64 {
-    metadata
-        .row_groups()
-        .iter()
-        .map(|rg| u64::try_from(rg.num_rows()).unwrap_or(0))
-        .sum()
-}
-
-/// The row group holding file row `row`, when the plan still covers the whole file.
-fn row_group_at(metadata: &ParquetMetaData, plan_rows: u64, row: u64) -> Option<usize> {
-    if file_rows(metadata) != plan_rows {
-        return None;
-    }
-    let mut start = 0_u64;
-    for (idx, rg) in metadata.row_groups().iter().enumerate() {
-        let end = start.saturating_add(u64::try_from(rg.num_rows()).unwrap_or(0));
-        if (start..end).contains(&row) {
-            return Some(idx);
-        }
-        start = end;
-    }
-    (metadata.num_row_groups() == 1).then_some(0)
-}
-
 /// A sequence whose children are wrapped as they materialize.
 #[derive(Debug)]
 struct BloomSequence {
     inner: Arc<dyn PlanSequence>,
     index: Arc<ParquetBloomIndex>,
     first_row: u64,
-    plan_rows: u64,
     counters: Arc<IndexProbeCounters>,
 }
 
@@ -182,12 +172,15 @@ impl PlanSequence for BloomSequence {
 
     fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
         let child = self.inner.materialize(idx, query)?;
-        let mut next_row = self
-            .first_row
-            .saturating_add(self.inner.child_row_range(idx).start);
-        Ok(self
-            .index
-            .wrap(child, &self.counters, self.plan_rows, &mut next_row))
+        let range = self.inner.child_row_range(idx);
+        if !child.has_exact_row_count()
+            || range.end.checked_sub(range.start) != Some(child.row_count())
+            || range.end > self.inner.row_count()
+        {
+            return Ok(child);
+        }
+        let mut next_row = self.first_row + range.start;
+        Ok(self.index.wrap(child, &self.counters, &mut next_row))
     }
 }
 
@@ -196,9 +189,7 @@ impl PlanSequence for BloomSequence {
 struct BloomEvidence {
     inner: Arc<dyn EvidenceSource>,
     index: Arc<ParquetBloomIndex>,
-    first_row: u64,
-    rows: u64,
-    plan_rows: u64,
+    group: usize,
     counters: Arc<IndexProbeCounters>,
 }
 
@@ -258,7 +249,7 @@ impl EvidenceSource for BloomEvidence {
         }
         let index = &self.index;
         let metadata = index.store.metadata();
-        let rg = row_group_at(metadata, self.plan_rows, self.first_row)?;
+        let rg = self.group;
         let mut estimated_bytes = 0_usize;
         let mut any = false;
         for clause in &clauses {
@@ -285,17 +276,14 @@ impl EvidenceSource for BloomEvidence {
         _row_range: Range<u64>,
         io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
-        if self.rows == 0 || MembershipClause::extract_all(conjunct).is_empty() {
+        if MembershipClause::extract_all(conjunct).is_empty() {
             return Box::pin(async { Ok(IndexEvidence::Unknown) });
         }
         let scheduler = Arc::clone(io.scheduler());
         let conjunct = conjunct.clone();
         Box::pin(async move {
             let index = &self.index;
-            let Some(rg) = row_group_at(index.store.metadata(), self.plan_rows, self.first_row)
-            else {
-                return Ok(IndexEvidence::Unknown);
-            };
+            let rg = self.group;
             self.counters.record_probe();
             let scope = scheduler.scope();
             let mut session = scheduler.session(&scope);

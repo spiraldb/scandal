@@ -266,13 +266,13 @@ impl Worker {
                                     .with_retained_evidence(retained_evidence),
                                 );
                                 self.adopt_concat_run(run);
-                            } else if let Plan::Concat { children, .. } = expanded.as_ref()
+                            } else if let Plan::Concat(children) = expanded.as_ref()
                                 && children.len() > 1
                             {
                                 let eff_children = if self.output.is_reverse_rows() {
                                     children.iter().rev().cloned().collect()
                                 } else {
-                                    children.clone()
+                                    children.to_vec()
                                 };
                                 let run = Arc::new(
                                     ConcatRun::new(
@@ -745,7 +745,7 @@ impl Worker {
                     )?;
                     return Ok(());
                 }
-                Plan::Concat { children, .. } => {
+                Plan::Concat(children) => {
                     if children.is_empty() {
                         if let Some(guard) = state.span_guard.take() {
                             drop(guard);

@@ -1207,11 +1207,7 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
 
     let zoned_clean_plan = Arc::new(Plan::Indexed {
         evidence: all_clean_zones,
-        data: Arc::new(Plan::Concat {
-            row_count: 12,
-            dtype: float_dt.clone(),
-            children: vec![z0_leaf, z1_leaf, z2_leaf],
-        }),
+        data: Plan::concat(float_dt.clone(), vec![z0_leaf, z1_leaf, z2_leaf]),
     });
 
     let bp_agg = Arc::new(Blueprint::compile_aggregates(None, vec![req_max.clone()]));
@@ -1298,11 +1294,7 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
 
     let zoned_mixed_plan = Arc::new(Plan::Indexed {
         evidence: mixed_zones,
-        data: Arc::new(Plan::Concat {
-            row_count: 12,
-            dtype: float_dt,
-            children: vec![h0_leaf, h1_leaf, h2_leaf],
-        }),
+        data: Plan::concat(float_dt, vec![h0_leaf, h1_leaf, h2_leaf]),
     });
 
     let scan_mixed = Scan::open_with_scheduler(

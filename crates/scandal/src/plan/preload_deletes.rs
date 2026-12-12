@@ -21,20 +21,12 @@ impl Plan {
     ) -> BoxFuture<'a, VortexResult<Arc<Self>>> {
         async move {
             Ok(match self.as_ref() {
-                Self::Concat {
-                    row_count,
-                    dtype,
-                    children,
-                } => {
+                Self::Concat(children) => {
                     let mut preloaded = Vec::with_capacity(children.len());
                     for child in children {
                         preloaded.push(child.preload_deletes(io).await?);
                     }
-                    Arc::new(Self::Concat {
-                        row_count: *row_count,
-                        dtype: dtype.clone(),
-                        children: preloaded,
-                    })
+                    Self::try_concat(children.dtype().clone(), preloaded)?
                 }
                 Self::Indexed { data, evidence } => Arc::new(Self::Indexed {
                     data: data.preload_deletes(io).await?,

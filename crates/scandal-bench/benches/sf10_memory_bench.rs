@@ -1028,12 +1028,7 @@ async fn run_direct_segment_budget_suite(
                     }
                 }
 
-                let total_plan_rows: u64 = child_plans.iter().map(|p| p.row_count()).sum();
-                let root_plan = Arc::new(Plan::Concat {
-                    row_count: total_plan_rows,
-                    dtype: li_dtype.clone(),
-                    children: child_plans,
-                });
+                let root_plan = Plan::try_concat(li_dtype.clone(), child_plans)?;
 
                 let scan = Arc::new(
                     Scan::open_with_scheduler(

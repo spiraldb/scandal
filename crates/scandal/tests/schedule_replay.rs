@@ -140,11 +140,7 @@ fn table(scheduler: &IoScheduler, coalesce: u64) -> Arc<Plan> {
             })
         })
         .collect();
-    Arc::new(Plan::Concat {
-        row_count: u64::from(ROWS),
-        dtype,
-        children,
-    })
+    Plan::concat(dtype, children)
 }
 
 /// Record only the tail of a stalled schedule. Format it only on failure,

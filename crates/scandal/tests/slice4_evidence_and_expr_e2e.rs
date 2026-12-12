@@ -538,8 +538,8 @@ impl EvidenceSource for MockSecondaryIndex {
         self.bounds.clone()
     }
 
-    fn evidence_cost(&self) -> EvidenceCost {
-        self.cost
+    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
+        Some(self.cost)
     }
 
     fn eval_index(
@@ -1007,11 +1007,7 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
             cols: vec![c1_x, c1_p],
         }),
     });
-    let concat_plan = Arc::new(Plan::Concat {
-        row_count: 4,
-        dtype: struct_dt.clone(),
-        children: vec![ch0, ch1],
-    });
+    let concat_plan = Plan::concat(struct_dt.clone(), vec![ch0, ch1]);
     // Wrapping in `Plan::Deleted` forces `expand_scout_step` to push a single `Lease` holding `Plan::Concat`!
     let wrapped_concat = Arc::new(Plan::Deleted {
         data: concat_plan,

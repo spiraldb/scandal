@@ -4,21 +4,9 @@
 
 use std::sync::Arc;
 
-use vortex_array::dtype::DType;
-
 use super::Plan;
 
 impl Plan {
-    /// The concatenation of `children`, of type `dtype`.
-    #[must_use]
-    pub fn concat(dtype: DType, children: Vec<Arc<Self>>) -> Arc<Self> {
-        Arc::new(Self::Concat {
-            row_count: children.iter().map(|child| child.row_count()).sum(),
-            dtype,
-            children,
-        })
-    }
-
     /// Visits the plan's pieces in row order, each with its first row in the plan's rows. A plan
     /// that concatenates nothing is its own one piece, at row 0.
     pub fn for_each_piece<E>(
@@ -53,7 +41,7 @@ impl Plan {
     where
         F: FnMut(&Arc<Self>, u64) -> Result<(), E>,
     {
-        let Self::Concat { children, .. } = self.as_ref() else {
+        let Self::Concat(children) = self.as_ref() else {
             return visit(self, first_row);
         };
         let mut row = first_row;
@@ -68,12 +56,7 @@ impl Plan {
     where
         F: FnMut(Arc<Self>, u64) -> Result<Arc<Self>, E>,
     {
-        let Self::Concat {
-            row_count,
-            dtype,
-            children,
-        } = self.as_ref()
-        else {
+        let Self::Concat(children) = self.as_ref() else {
             return map(Arc::clone(self), first_row);
         };
         let mut row = first_row;
@@ -84,13 +67,9 @@ impl Plan {
         }
         let dtype = match (children.first(), mapped.first()) {
             (Some(before), Some(after)) if before.dtype() != after.dtype() => after.dtype().clone(),
-            _ => dtype.clone(),
+            _ => children.dtype().clone(),
         };
-        Ok(Arc::new(Self::Concat {
-            row_count: *row_count,
-            dtype,
-            children: mapped,
-        }))
+        Ok(Self::concat(dtype, mapped))
     }
 }
 

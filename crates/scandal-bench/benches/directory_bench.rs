@@ -82,6 +82,7 @@ fn directory(files: usize, objects: &[ObjectSpec], format: &Arc<dyn FileFormat>)
             |directory, object| directory.unopened(object.clone(), Arc::clone(format)),
         )
         .into_plan()
+        .expect("valid benchmark directory")
 }
 
 fn objects(files: usize) -> Vec<ObjectSpec> {

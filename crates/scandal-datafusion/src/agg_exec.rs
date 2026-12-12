@@ -420,15 +420,11 @@ struct DTypeAggGroup {
 }
 
 impl DTypeAggGroup {
-    fn into_root(mut self) -> Arc<Plan> {
+    fn into_root(mut self) -> DFResult<Arc<Plan>> {
         if self.parts.len() == 1 {
-            return self.parts.swap_remove(0);
+            return Ok(self.parts.swap_remove(0));
         }
-        Arc::new(Plan::Concat {
-            row_count: self.parts.iter().map(|p| p.row_count()).sum(),
-            dtype: self.dtype,
-            children: self.parts,
-        })
+        Plan::try_concat(self.dtype, self.parts).map_err(vortex_to_df_err)
     }
 }
 
@@ -687,7 +683,7 @@ impl ScandalAggExec {
             }
             scans.push(Arc::new(
                 Scan::open_with_scheduler(
-                    group.into_root(),
+                    group.into_root()?,
                     group_request,
                     Arc::clone(&scheduler),
                     OrderMode::Unordered,

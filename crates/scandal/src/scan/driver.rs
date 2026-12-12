@@ -204,8 +204,6 @@ pub struct ScanOptions {
     pub evidence_policy: EvidencePolicy,
     /// Optional shared sans-IO KV cache (`None` default, zero overhead when disabled).
     pub kv_cache: Option<Arc<ScanKvCache>>,
-    /// Optional format-agnostic scan-global [`crate::io::MetadataCache`].
-    pub metadata_cache: Option<Arc<crate::io::MetadataCache>>,
     /// Maximum number of concurrent `Plan::Lazy` scouts per worker (`1` default).
     ///
     /// Increasing this value allows high-RTT object stores to overlap metadata opens across
@@ -224,11 +222,6 @@ impl PartialEq for ScanOptions {
             && self.evidence_policy == other.evidence_policy
             && self.late_mat_gate == other.late_mat_gate
             && match (&self.kv_cache, &other.kv_cache) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            }
-            && match (&self.metadata_cache, &other.metadata_cache) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 _ => false,
@@ -264,7 +257,6 @@ impl ScanOptions {
             late_mat_gate: LateMatCostGate::new(),
             evidence_policy: EvidencePolicy::Adaptive,
             kv_cache: None,
-            metadata_cache: None,
             max_concurrent_lazy_scouts: 1,
             max_scan_lazy_scouts: usize::MAX,
         }
@@ -299,13 +291,6 @@ impl ScanOptions {
     #[must_use]
     pub const fn with_late_mat_gate(mut self, gate: LateMatCostGate) -> Self {
         self.late_mat_gate = gate;
-        self
-    }
-
-    /// Attaches a format-agnostic scan-global [`crate::io::MetadataCache`].
-    #[must_use]
-    pub fn with_metadata_cache(mut self, cache: Arc<crate::io::MetadataCache>) -> Self {
-        self.metadata_cache = Some(cache);
         self
     }
 
@@ -743,11 +728,6 @@ impl Scan {
         self.work.evidence_policy = options.evidence_policy;
         self.work.late_mat_gate = options.late_mat_gate;
         self.work.kv_cache = options.kv_cache;
-        if let Some(cache) = options.metadata_cache
-            && let Some(sched) = Arc::get_mut(&mut self.work.scheduler)
-        {
-            sched.set_metadata_cache(cache);
-        }
         self.work.max_concurrent_lazy_scouts = options.max_concurrent_lazy_scouts.max(1);
         self.work
             .frontier
@@ -768,7 +748,6 @@ impl Scan {
             late_mat_gate: self.work.late_mat_gate,
             evidence_policy: self.work.evidence_policy,
             kv_cache: self.work.kv_cache.clone(),
-            metadata_cache: Some(Arc::clone(self.work.scheduler.metadata_cache())),
             max_concurrent_lazy_scouts: self.work.max_concurrent_lazy_scouts,
             max_scan_lazy_scouts: self.work.frontier.lazy_scout_limit(),
         }

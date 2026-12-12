@@ -285,17 +285,6 @@ impl ConcatRun {
         }
     }
 
-    /// Returns `true` iff child `idx` is an eager `Plan::Lazy` node.
-    #[must_use]
-    pub fn is_lazy_child(&self, idx: usize) -> bool {
-        match &self.source {
-            RunSource::Eager { children, .. } => children
-                .get(idx)
-                .is_some_and(|c| matches!(c.as_ref(), Plan::Lazy(_))),
-            RunSource::Sequence { .. } => false,
-        }
-    }
-
     /// Returns the `DType` if this run is backed by a [`PlanSequence`].
     #[must_use]
     pub fn sequence_dtype(&self) -> Option<&DType> {
@@ -743,27 +732,21 @@ mod tests {
             _request: &'a crate::format::ScanRequest,
             _io: &'a mut IoCx<'_>,
         ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-            let dt = self.dtype.clone();
             Box::pin(async move {
-                Ok(Arc::new(Plan::Concat {
-                    row_count: 16,
-                    dtype: dt,
-                    children: Vec::new(),
-                }))
+                Ok(
+                    crate::plan::ConstantLeaf::new(vortex_array::scalar::Scalar::from(0_i32), 16)
+                        .into_plan(),
+                )
             })
         }
     }
 
     #[test]
     fn steal_run_balances_100_items_across_18_workers_without_exponential_skew() {
-        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
         let children: Vec<Arc<Plan>> = (0..100)
             .map(|_| {
-                Arc::new(Plan::Concat {
-                    row_count: 1,
-                    dtype: dtype.clone(),
-                    children: Vec::new(),
-                })
+                crate::plan::ConstantLeaf::new(vortex_array::scalar::Scalar::from(0_i32), 1)
+                    .into_plan()
             })
             .collect();
         let frontier = Frontier::new();
@@ -823,12 +806,8 @@ mod tests {
 
     #[test]
     fn unsplittable_run_shares_its_head_with_a_peer() {
-        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        let chunk = Arc::new(Plan::Concat {
-            row_count: 1,
-            dtype,
-            children: Vec::new(),
-        });
+        let chunk = crate::plan::ConstantLeaf::new(vortex_array::scalar::Scalar::from(0_i32), 1)
+            .into_plan();
         let frontier = Frontier::new();
         frontier.push_concat_run(Arc::new(ConcatRun::new(
             0,

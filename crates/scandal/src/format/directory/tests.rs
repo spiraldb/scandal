@@ -24,13 +24,14 @@ struct StubFormat {
 
 #[derive(Debug)]
 struct StubFile {
+    reusable: bool,
     dtype: DType,
     rows: u64,
 }
 
 impl LazyNode for StubFile {
     fn is_reusable_metadata(&self) -> bool {
-        true
+        self.reusable
     }
 
     fn has_exact_row_count(&self) -> bool {
@@ -73,6 +74,7 @@ impl FileFormat for StubFormat {
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         self.opened.fetch_add(1, Ordering::Relaxed);
         let file: Arc<dyn LazyNode> = Arc::new(StubFile {
+            reusable: true,
             dtype: self.dtype.clone(),
             rows: self.rows,
         });
@@ -93,50 +95,66 @@ fn int(nullability: Nullability) -> DType {
     DType::Primitive(PType::I64, nullability)
 }
 
-fn expand(plan: &Arc<Plan>) -> VortexResult<Arc<Plan>> {
+fn expand(plan: &Arc<Plan>, kept: &Arc<CountKept>) -> VortexResult<Arc<Plan>> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scheduler.session(&scope);
     let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
-    let request = ScanRequest::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
+    let mut request = ScanRequest::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
+    request.keep_opened = Some(Arc::clone(kept) as Arc<dyn KeepOpened>);
     plan.expand_files(&request, &mut io, 4)
         .now_or_never()
         .unwrap_or_else(|| unreachable!("stub files expand without waiting"))
 }
 
 #[test]
-fn layout_releases_directory_and_scan_bindings_independently() -> VortexResult<()> {
+fn direct_and_reusable_roots_validate_schema_extent_and_lifetime() -> VortexResult<()> {
+    let dtype = int(Nullability::NonNullable);
+    let opened = |dtype, rows, reusable| {
+        Arc::new(StubFile {
+            dtype,
+            rows,
+            reusable,
+        }) as Arc<dyn LazyNode>
+    };
+    let transient = || Directory::new(dtype.clone()).opened(opened(dtype.clone(), 1, false));
+    assert!(transient().into_layout().is_err());
+    transient().into_plan()?;
+
+    let mismatched =
+        || Directory::new(dtype.clone()).opened(opened(int(Nullability::Nullable), 1, true));
+    assert!(mismatched().into_layout().is_err());
+    assert!(mismatched().into_plan().is_err());
+    let rebound = mismatched()
+        .accepting_other_types()
+        .opened(opened(dtype.clone(), 1, true))
+        .into_plan()?;
+    let Plan::Concat(files) = rebound.as_ref() else {
+        unreachable!("two opened files")
+    };
+    assert_ne!(files[0].dtype(), files[1].dtype());
+
+    let overflow = || {
+        Directory::new(dtype.clone())
+            .opened(opened(dtype.clone(), u64::MAX, true))
+            .opened(opened(dtype.clone(), 1, true))
+    };
+    assert!(overflow().into_layout().is_err());
+    assert!(overflow().accepting_other_types().into_plan().is_err());
+    Ok(())
+}
+
+#[test]
+fn layout_releases_each_execution_cache_independently() -> VortexResult<()> {
     let dtype = int(Nullability::NonNullable);
     let format = Arc::new(StubFormat {
         dtype: dtype.clone(),
         rows: 10,
         opened: AtomicUsize::new(0),
     });
-    // A legacy host-bound node cannot be smuggled into the reusable
-    // snapshot by adding it back as if it were opened metadata.
-    let bound = Directory::new(dtype.clone())
-        .keeping_opened(Arc::new(CountKept::default()))
-        .unopened(
-            ObjectSpec::nvme("f", None),
-            Arc::clone(&format) as Arc<dyn FileFormat>,
-        )
-        .into_plan();
-    let Plan::Lazy(node) = bound.as_ref() else {
-        unreachable!("one deferred file")
-    };
-    assert!(
-        Directory::new(dtype.clone())
-            .opened(Arc::clone(node))
-            .into_layout()
-            .is_err()
-    );
-    let original = Arc::new(CountKept::default());
-    let weak = Arc::downgrade(&original);
     let layout = Directory::new(dtype.clone())
-        .keeping_opened(original)
         .unopened(ObjectSpec::nvme("f", None), format)
         .into_layout()?;
-    assert!(weak.upgrade().is_none());
 
     let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
     let plan = layout.plan(request, OrderMode::Unordered)?;
@@ -175,23 +193,21 @@ fn unopened_files_open_on_expand_and_are_kept() -> VortexResult<()> {
     });
     let kept = Arc::new(CountKept::default());
     let opened: Arc<dyn LazyNode> = Arc::new(StubFile {
+        reusable: true,
         dtype: dtype.clone(),
         rows: 10,
     });
-    let mut directory = Directory::new(dtype)
-        .with_unopened_rows(10)
-        .keeping_opened(Arc::clone(&kept) as Arc<dyn KeepOpened>)
-        .opened(opened);
+    let mut directory = Directory::new(dtype).with_unopened_rows(10).opened(opened);
     for i in 0..3 {
         directory = directory.unopened(
             ObjectSpec::nvme(format!("f{i}"), None),
             Arc::clone(&format) as Arc<dyn FileFormat>,
         );
     }
-    let plan = directory.into_plan();
+    let plan = directory.into_plan()?;
     assert_eq!(plan.row_count(), 40);
 
-    let expanded = expand(&plan)?;
+    let expanded = expand(&plan, &kept)?;
     assert!(matches!(expanded.as_ref(), Plan::Empty { .. }));
     assert_eq!(format.opened.load(Ordering::Relaxed), 3);
     assert_eq!(kept.0.load(Ordering::Relaxed), 3);
@@ -201,7 +217,7 @@ fn unopened_files_open_on_expand_and_are_kept() -> VortexResult<()> {
 /// A file whose type differs from the directory's fails the expansion rather than scanning
 /// rows of the wrong type, and is not kept.
 #[test]
-fn unopened_file_of_another_type_is_rejected() {
+fn unopened_file_of_another_type_is_rejected() -> VortexResult<()> {
     let format = Arc::new(StubFormat {
         dtype: int(Nullability::Nullable),
         rows: 10,
@@ -209,23 +225,23 @@ fn unopened_file_of_another_type_is_rejected() {
     });
     let kept = Arc::new(CountKept::default());
     let plan = Directory::new(int(Nullability::NonNullable))
-        .keeping_opened(Arc::clone(&kept) as Arc<dyn KeepOpened>)
         .unopened(ObjectSpec::nvme("f", None), format)
-        .into_plan();
+        .into_plan()?;
 
-    let err = expand(&plan).err().map(|err| err.to_string());
+    let err = expand(&plan, &kept).err().map(|err| err.to_string());
     assert!(
         err.as_deref()
             .is_some_and(|err| err.contains("does not match the directory's type")),
         "{err:?}"
     );
     assert_eq!(kept.0.load(Ordering::Relaxed), 0);
+    Ok(())
 }
 
 #[test]
 fn splitting_distinguishes_empty_from_unopened_files() -> VortexResult<()> {
     let dtype = int(Nullability::NonNullable);
-    let empty = Directory::new(dtype.clone()).into_plan();
+    let empty = Directory::new(dtype.clone()).into_plan()?;
     assert!(
         matches!(Splitter::new(empty, 2).step()?, SplitProgress::Done(splits) if splits.is_empty())
     );
@@ -235,6 +251,7 @@ fn splitting_distinguishes_empty_from_unopened_files() -> VortexResult<()> {
             let mut directory = Directory::new(dtype.clone()).with_unopened_rows(estimate);
             if let Some(rows) = prefix {
                 directory = directory.opened(Arc::new(StubFile {
+                    reusable: true,
                     dtype: dtype.clone(),
                     rows,
                 }));

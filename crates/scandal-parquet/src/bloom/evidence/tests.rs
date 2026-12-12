@@ -147,7 +147,7 @@ type Zone = (std::ops::Range<u64>, Arc<dyn EvidenceSource>);
 fn indexed_zones(plan: &Arc<Plan>) -> VortexResult<Vec<Zone>> {
     fn walk(plan: &Arc<Plan>, next_row: &mut u64, out: &mut Vec<Zone>) -> VortexResult<()> {
         match plan.as_ref() {
-            Plan::Concat { children, .. } => {
+            Plan::Concat(children) => {
                 for child in children {
                     walk(child, next_row, out)?;
                 }
@@ -338,5 +338,22 @@ fn attach_leaves_a_plan_that_no_longer_covers_the_file_untouched() -> VortexResu
         Arc::ptr_eq(&attached, &pruned),
         "a pruned plan must not be wrapped"
     );
+    Ok(())
+}
+
+#[test]
+fn an_outer_index_cannot_use_the_first_groups_bloom_for_the_entire_file() -> VortexResult<()> {
+    let file = BloomFile::write()?;
+    let counters = Arc::new(IndexProbeCounters::default());
+    let data = file.plan(&counters)?;
+    let rows = data.row_count();
+    let outer = Arc::new(Plan::Indexed {
+        evidence: Arc::new(scandal::plan::ConstantEvidenceSource::new(&data, [])),
+        data,
+    });
+    let attached =
+        Arc::new(file.file.bloom_index(file.object)).attach(Arc::clone(&outer), counters);
+    assert!(rows > ROWS_PER_GROUP as u64);
+    assert!(Arc::ptr_eq(&outer, &attached));
     Ok(())
 }

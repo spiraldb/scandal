@@ -1009,7 +1009,7 @@ fn collect_plan_targets(
                 collect_plan_targets(&child, masks, reqs)?;
             }
         }
-        Plan::Concat { children, .. } => {
+        Plan::Concat(children) => {
             for child in children {
                 collect_plan_targets(child, masks, reqs)?;
             }

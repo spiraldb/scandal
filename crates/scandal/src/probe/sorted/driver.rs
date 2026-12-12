@@ -152,13 +152,10 @@ impl SortedProbe<RowKey> {
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> Self {
-        let root_plan = runs.first().map(|(p, _)| Arc::clone(p)).unwrap_or_else(|| {
-            Arc::new(Plan::Concat {
-                row_count: 0,
-                dtype: DType::Null,
-                children: Vec::new(),
-            })
-        });
+        let root_plan = runs
+            .first()
+            .map(|(p, _)| Arc::clone(p))
+            .unwrap_or_else(|| Arc::new(Plan::Empty { dtype: DType::Null }));
         Self::open_composite_runs_inner(root_plan, runs, key_spec, proj_cols, order_mode, scheduler)
     }
 
@@ -235,13 +232,10 @@ impl<K: ProbeKey> SortedProbe<K> {
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> Self {
-        let root_plan = runs.first().map(|(p, _)| Arc::clone(p)).unwrap_or_else(|| {
-            Arc::new(Plan::Concat {
-                row_count: 0,
-                dtype: DType::Null,
-                children: Vec::new(),
-            })
-        });
+        let root_plan = runs
+            .first()
+            .map(|(p, _)| Arc::clone(p))
+            .unwrap_or_else(|| Arc::new(Plan::Empty { dtype: DType::Null }));
         Self::open_runs_inner(
             root_plan, runs, key_col, proj_cols, order, order_mode, scheduler,
         )
@@ -1295,7 +1289,7 @@ impl<K: ProbeKey> SortedProbe<K> {
                 }
                 Ok(combined)
             }
-            Plan::Concat { children, .. } => {
+            Plan::Concat(children) => {
                 let mut offset = 0u64;
                 let mut combined = RowSet::empty();
                 for child in children {
@@ -1429,9 +1423,8 @@ impl<K: ProbeKey> SortedProbe<K> {
                 };
                 Ok(ChunkedArray::try_new(chunks, out_dt)?.into_array())
             }
-            Plan::Concat {
-                children, dtype, ..
-            } => {
+            Plan::Concat(children) => {
+                let dtype = children.dtype();
                 if children.len() == 1 {
                     return self.decode_chunk_plan_with_cols(&children[0], rows, bufs, cols_mask);
                 }
@@ -1477,7 +1470,9 @@ fn chunk_struct_dtype(plan: &Plan) -> Option<&DType> {
         Plan::Struct { fields, .. } => Some(fields.dtype()),
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => chunk_struct_dtype(data),
         Plan::Sequence(seq) if matches!(seq.dtype(), DType::Struct(..)) => Some(seq.dtype()),
-        Plan::Concat { dtype, .. } if matches!(dtype, DType::Struct(..)) => Some(dtype),
+        Plan::Concat(children) if matches!(children.dtype(), DType::Struct(..)) => {
+            Some(children.dtype())
+        }
         _ => None,
     }
 }
@@ -1535,7 +1530,7 @@ fn collect_plan_reads(
                 }
             }
         }
-        Plan::Concat { children, .. } => {
+        Plan::Concat(children) => {
             let mut offset = 0u64;
             for child in children {
                 let c_len = child.row_count();

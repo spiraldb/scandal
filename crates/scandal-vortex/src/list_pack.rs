@@ -790,7 +790,7 @@ fn collect_subplan_leaf_reads(
             let all_vals = RowSet::from_range(0..values.row_count());
             collect_subplan_leaf_reads(values, &all_vals, masks, speculate_list_elements, out)
         }
-        Plan::Concat { children, .. } => {
+        Plan::Concat(children) => {
             let mut cur = 0_u64;
             for child in children {
                 let c_end = cur.saturating_add(child.row_count());
@@ -915,7 +915,7 @@ fn is_single_segment_subplan(plan: &Plan, rows: &RowSet, masks: &[FieldMask]) ->
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             is_single_segment_subplan(data, rows, masks)
         }
-        Plan::Concat { children, .. } => {
+        Plan::Concat(children) => {
             children.len() <= 1
                 && children
                     .first()
@@ -1048,7 +1048,7 @@ fn execute_subplan_with_bufs<'a>(
                         .await?;
                 DictArray::try_new(codes_arr, vals_arr).map(IntoArray::into_array)
             }
-            Plan::Concat { children, .. } => {
+            Plan::Concat(children) => {
                 let mut chunks = Vec::new();
                 let mut cur = 0_u64;
                 for child in children {

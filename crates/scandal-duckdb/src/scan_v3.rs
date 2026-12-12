@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use scandal::budget::SegmentBudget;
-use scandal::format::{PrunedZones, ScanRequest};
+use scandal::format::{Layout, PrunedZones, ScanRequest};
 use scandal::io::IoLimits;
 use scandal::plan::IoCx;
 use scandal::plan::LazyNode;
@@ -35,6 +35,7 @@ use crate::native_io::RegisteredObject;
 use crate::native_io::Waiting;
 use crate::native_io::WorkerWaitState;
 use crate::scan_request::FileRows;
+use crate::table_scan::TableFiles;
 use crate::table_scan::file_spec;
 
 /// A joined V3 worker handle that releases its one-shot pending-claimer token on first step or
@@ -156,9 +157,7 @@ impl V3FileScan {
                 (request.with_deletes(deletes), kept)
             }
             FileRows::None => {
-                let empty_plan = Arc::new(Plan::Concat {
-                    children: Vec::new(),
-                    row_count: 0,
+                let empty_plan = Arc::new(Plan::Empty {
                     dtype: metadata.dtype().clone(),
                 });
                 return Ok(Self::finished(empty_plan, &request, io));
@@ -390,25 +389,24 @@ impl Drop for V3TableScan {
 }
 
 impl V3TableScan {
-    /// Opens one Scan v3 of the table `plan`, whose files' objects `registered_objects` keeps
-    /// registered on `io`, for `request`.
-    ///
-    /// Opens no file here: workers claim the table's lazy file nodes and read their metadata on
-    /// demand through `io` (DuckDB's `FileSystem` + async tasks).
+    /// Bind the query and attach DuckDB's metadata cache to this execution.
+    /// Workers open deferred files on demand through `io`.
     pub(crate) fn open(
-        plan: Arc<Plan>,
+        layout: &Layout,
+        cache: Arc<TableFiles>,
         registered_objects: Vec<RegisteredObject>,
         io: DuckDbIo,
-        request: Arc<ScanRequest>,
+        request: ScanRequest,
         expected_workers: usize,
-    ) -> Self {
-        let initial_units = plan.work_units().max(1);
+    ) -> VortexResult<Self> {
+        let plan = layout.plan(request, OrderMode::Unordered)?;
+        let initial_units = layout.root().work_units().max(1);
         // Local reads run inline. Remote directory runs share the host's allowance,
         // so a worker can overlap two opens even when other workers are idle.
         let mut options = ScanOptions::new();
         if io.has_remote_objects() {
             let budget = io.scheduler().limits().concurrency.max(1);
-            if matches!(plan.as_ref(), Plan::Concat { .. }) {
+            if layout.file_count() > 1 {
                 options = options
                     .with_max_concurrent_lazy_scouts(budget.min(2))
                     .with_max_scan_lazy_scouts(budget);
@@ -419,17 +417,12 @@ impl V3TableScan {
             }
         }
         let scan = Arc::new(
-            Scan::open_with_scheduler(
-                plan,
-                request,
-                Arc::clone(io.scheduler()),
-                OrderMode::Unordered,
-            )
-            .with_options(options)
-            .with_session(SESSION.clone())
-            .with_expected_workers(expected_workers.max(1)),
+            plan.start_with_keep_opened(Arc::clone(io.scheduler()), cache)
+                .with_options(options)
+                .with_session(SESSION.clone())
+                .with_expected_workers(expected_workers.max(1)),
         );
-        Self {
+        Ok(Self {
             scan,
             io,
             _registered_objects: registered_objects,
@@ -438,7 +431,7 @@ impl V3TableScan {
             completed_batches: AtomicUsize::new(0),
             max_progress_bps: AtomicUsize::new(0),
             exhausted: AtomicBool::new(false),
-        }
+        })
     }
 
     /// Creates a new work-stealing [`V3TableWorker`] attached to this table-wide scan.
@@ -759,7 +752,7 @@ mod tests {
         ];
         let dtype = f0.dtype().clone();
         let projection = optimize_and_bind(root(), &dtype).unwrap();
-        let request = Arc::new(request(None, projection, 4));
+        let request = request(None, projection, 4);
         let io = test_duckdb_io(4);
         let format = ScandalFormat::Vortex.file_format(&[], false).unwrap();
         let table =
@@ -768,9 +761,11 @@ mod tests {
             .iter()
             .map(|path| io.register_object(ObjectSpec::nvme(path.as_ref(), None)))
             .collect();
-        let plan = table.plan(&paths);
-        assert_eq!(plan.dtype(), &dtype);
-        let table_scan = V3TableScan::open(plan, registered, io, request, 4);
+        let layout = table.layout(&paths).unwrap();
+        assert_eq!(layout.dtype(), &dtype);
+        assert!(!layout.root().has_exact_row_count());
+        let table_scan =
+            V3TableScan::open(&layout, Arc::clone(&table), registered, io, request, 4).unwrap();
 
         let mut worker = table_scan.worker();
         let mut prev_progress = table_scan.progress();
@@ -809,6 +804,9 @@ mod tests {
             "progress must advance above 0% after lazy files expand into Plan::Sequence"
         );
         assert!((table_scan.progress() - 100.0).abs() < f64::EPSILON);
+        // Only the next snapshot sees the file opened by this execution.
+        assert!(!layout.root().has_exact_row_count());
+        assert!(table.layout(&paths).unwrap().root().has_exact_row_count());
     }
 
     #[test]

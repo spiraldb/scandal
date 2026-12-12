@@ -581,11 +581,7 @@ mod tests {
         let slots = CanonicalSlots::new();
         let share_id = ShareId(42);
         let values = VarBinViewArray::from_iter_str(["alpha", "beta", "gamma"]).into_array();
-        let dummy_plan = Arc::new(Plan::Concat {
-            row_count: 0,
-            dtype: DType::Null,
-            children: Vec::new(),
-        });
+        let dummy_plan = Arc::new(Plan::Empty { dtype: DType::Null });
         let expr = eq(root(), lit("beta")).bind(values.dtype())?;
 
         // 1. Err during compute must remove the uninitialized cell from all 3 maps.

@@ -74,17 +74,20 @@ impl FileFormat for VortexFormat {
 
 /// A Vortex file's footer and the zone-map segments of its columns, with per-column zone
 /// statistics decoded on first use and kept for later queries.
+#[derive(Clone)]
 pub struct VortexFileNode {
     /// The file, registered on each plan's scheduler.
     object: ObjectSpec,
     footer: Footer,
     zone_segments: Arc<FxHashMap<u32, BufferHandle>>,
-    zone_bounds: RwLock<CachedVortexZoneBounds>,
-    zone_tables: RwLock<FxHashMap<FieldId, Option<Arc<VortexZoneTable>>>>,
-    zone_answers: ZoneAnswerCache,
+    zone_bounds: Arc<RwLock<CachedVortexZoneBounds>>,
+    zone_tables: Arc<RwLock<CachedZoneTables>>,
+    zone_answers: Arc<ZoneAnswerCache>,
     zone_stats: Arc<DecodedZoneStatsCache>,
     session: VortexSession,
 }
+
+type CachedZoneTables = FxHashMap<FieldId, Option<Arc<VortexZoneTable>>>;
 
 impl fmt::Debug for VortexFileNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -141,9 +144,9 @@ impl VortexFileNode {
             object,
             footer,
             zone_segments: Arc::new(zone_segments),
-            zone_bounds: RwLock::new(FxHashMap::default()),
-            zone_tables: RwLock::new(FxHashMap::default()),
-            zone_answers: ZoneAnswerCache::default(),
+            zone_bounds: Arc::default(),
+            zone_tables: Arc::default(),
+            zone_answers: Arc::default(),
             zone_stats: Arc::new(DecodedZoneStatsCache::new()),
             session,
         }
@@ -281,10 +284,15 @@ impl VortexFileNode {
                 params.prefer_natural_chunks = false;
             }
             let (plan, dynamic_zones_pruned) = self.plan_scan(object, &params, io).await?;
-            Ok(FilePlan {
+            let plan = FilePlan {
                 dynamic_zones_pruned,
                 ..FilePlan::new(plan)
-            })
+            };
+            // Without open predicates the windows partition the file in order.
+            if params.open_conjuncts.is_empty() {
+                return Ok(plan.with_file_zones(request, || Arc::new(self.clone())));
+            }
+            Ok(plan)
         }
         .boxed()
     }

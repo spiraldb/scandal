@@ -261,11 +261,7 @@ impl ScanRuntimeBuilder {
             Arc::clone(&io_router) as Arc<dyn HostIoDriver>,
         );
 
-        let empty_plan = Arc::new(Plan::Concat {
-            row_count: 0,
-            dtype: DType::Null,
-            children: Vec::new(),
-        });
+        let empty_plan = Arc::new(Plan::Empty { dtype: DType::Null });
         let empty_bp = Arc::new(Blueprint::project_all(&DType::Null, None));
         let sentinel_scan = Arc::new(Scan::open_with_scheduler(
             empty_plan,

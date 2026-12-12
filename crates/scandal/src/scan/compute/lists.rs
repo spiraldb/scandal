@@ -124,7 +124,7 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
             }
             Ok(resolved_any)
         }
-        Plan::Concat { children, .. } => {
+        Plan::Concat(children) => {
             if children.len() == 1 {
                 let child_plan_path = plan_path.push(PlanStep::Child(0));
                 return resolve_ready_lists_at_plan_path(

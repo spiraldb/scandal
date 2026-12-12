@@ -128,7 +128,7 @@ fn plan_contains_list_or_lazy(plan: &Plan) -> bool {
         Plan::Dict { codes, values, .. } => {
             plan_contains_list_or_lazy(codes) || plan_contains_list_or_lazy(values)
         }
-        Plan::Concat { children, .. } => children.iter().any(|c| plan_contains_list_or_lazy(c)),
+        Plan::Concat(children) => children.iter().any(|c| plan_contains_list_or_lazy(c)),
         Plan::Sequence(seq) => dtype_contains_list(seq.dtype()),
         Plan::Struct { .. } => true,
     }

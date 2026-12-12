@@ -171,15 +171,22 @@ pub(crate) fn table_scan_init_global(
         .max(1);
 
     ensure_whole_files(&global)?;
-    let request = Arc::new(global.file_scan_request(expected_workers, table.bind.is_remote));
+    let request = global.file_scan_request(expected_workers, table.bind.is_remote);
     // Registration: each file's object maps to the file on DuckDB's `FileSystem` for the scan.
     let registered = table
         .paths
         .iter()
         .map(|path| io.register_object(file_spec(path)))
         .collect();
-    let plan = table.table.plan(&table.paths);
-    let scan = V3TableScan::open(plan, registered, io, request, expected_workers);
+    let layout = table.table.layout(&table.paths)?;
+    let scan = V3TableScan::open(
+        &layout,
+        Arc::clone(&table.table),
+        registered,
+        io,
+        request,
+        expected_workers,
+    )?;
     Ok(TableGlobalState {
         global,
         scan,

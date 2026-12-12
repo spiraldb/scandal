@@ -125,7 +125,7 @@ impl LeafNode for TenantEpochLeaf {
     fn dtype(&self) -> &DType {
         match self.inner.as_ref() {
             Plan::Leaf(l) => l.dtype(),
-            Plan::Concat { dtype, .. } => dtype,
+            Plan::Concat(children) => children.dtype(),
             _ => &DType::Null,
         }
     }
@@ -502,11 +502,7 @@ impl VortexLayoutLowerer for CustomTenantStructLowerer {
             }));
         }
 
-        Ok(Arc::new(Plan::Concat {
-            row_count: full_rows,
-            dtype: layout.dtype().clone(),
-            children,
-        }))
+        Ok(Plan::concat(layout.dtype().clone(), children))
     }
 }
 

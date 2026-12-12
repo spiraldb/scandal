@@ -2138,7 +2138,7 @@ async fn bench_puffin_dv_vortex_nvme(
 
         // Attach sliced `RowSet::Roaring` per morsel so all 16 workers steal morsels in parallel
         // (and 100%-deleted morsels are skipped in 0 data I/O!).
-        let deleted_plan = attach_dv_per_morsel(&raw_plan, &dv_rowset, &dtype);
+        let deleted_plan = attach_dv_per_morsel(&raw_plan, &dv_rowset);
 
         let field = build_arrow_target_field_fast(session, &dtype, cols)?;
         let bp = Arc::new(Blueprint::compile(&dtype, None, proj_mask.clone())?);
@@ -2174,15 +2174,14 @@ async fn bench_puffin_dv_vortex_nvme(
     Ok(samples[samples.len() / 2])
 }
 
-fn attach_dv_per_morsel(plan: &Arc<Plan>, dv: &RowSet, dtype: &DType) -> Arc<Plan> {
+fn attach_dv_per_morsel(plan: &Arc<Plan>, dv: &RowSet) -> Arc<Plan> {
     let base = match plan.as_ref() {
         Plan::Indexed { data, .. } => data,
         _ => plan,
     };
-    if let Plan::Concat { children, .. } = base.as_ref() {
+    if let Plan::Concat(children) = base.as_ref() {
         let mut out_children = Vec::with_capacity(children.len());
         let mut offset = 0u64;
-        let mut kept_rows = 0u64;
         for child in children {
             let len = child.row_count();
             let win = offset..(offset + len);
@@ -2192,7 +2191,6 @@ fn attach_dv_per_morsel(plan: &Arc<Plan>, dv: &RowSet, dtype: &DType) -> Arc<Pla
                 Some(m) if m.all_true() => continue,
                 Some(m) => RowSet::from_mask(0, m),
             };
-            kept_rows += len;
             if local_del.is_empty() {
                 out_children.push(Arc::clone(child));
             } else {
@@ -2202,11 +2200,7 @@ fn attach_dv_per_morsel(plan: &Arc<Plan>, dv: &RowSet, dtype: &DType) -> Arc<Pla
                 }));
             }
         }
-        return Arc::new(Plan::Concat {
-            row_count: kept_rows,
-            dtype: dtype.clone(),
-            children: out_children,
-        });
+        return Plan::concat(children.dtype().clone(), out_children);
     }
     Arc::new(Plan::Deleted {
         data: Arc::clone(base),
@@ -2326,11 +2320,7 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
             }));
         }
 
-        let root_plan = Arc::new(Plan::Concat {
-            row_count: 6_000_000,
-            dtype: dt.clone(),
-            children,
-        });
+        let root_plan = Plan::try_concat(dt.clone(), children)?;
 
         // Drive `Splitter` with `Blueprint(l_shipdate >= 10400)`: prunes 9 of 10 data files BEFORE touching DVs!
         let mut splitter = Scan::splitter(root_plan, 4)
@@ -2359,12 +2349,7 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
 
         // Scan surviving splits!
         let split_plans: Vec<Arc<Plan>> = splits.into_iter().map(|s| s.plan).collect();
-        let surv_rows_count: u64 = split_plans.iter().map(|p| p.row_count()).sum();
-        let surv_root = Arc::new(Plan::Concat {
-            row_count: surv_rows_count,
-            dtype: dt.clone(),
-            children: split_plans,
-        });
+        let surv_root = Plan::try_concat(dt.clone(), split_plans)?;
         let field = build_arrow_target_field_fast(vx_session, &dt, &[0, 1, 2])?;
         let scan = Arc::new(Scan::open_with_scheduler(
             surv_root,
@@ -2828,7 +2813,7 @@ fn collect_announce_reads(
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }
-        Plan::Concat { children, .. } => {
+        Plan::Concat(children) => {
             for c in children {
                 collect_announce_reads(c, cols, out)?;
             }

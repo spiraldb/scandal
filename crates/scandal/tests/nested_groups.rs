@@ -402,6 +402,7 @@ struct PackedGroupLeaf {
     a_vals: Vec<i32>,
     b_vals: Vec<i32>,
     dtype: DType,
+    decoded_names: FieldNames,
     decode_calls: Arc<AtomicUsize>,
 }
 
@@ -431,7 +432,7 @@ impl LeafNode for PackedGroupLeaf {
             .collect();
         let len = a.len();
         let sa = StructArray::try_new(
-            FieldNames::from(["a", "b"]),
+            self.decoded_names.clone(),
             vec![
                 PrimitiveArray::new(Buffer::from(a), Validity::NonNullable).into_array(),
                 PrimitiveArray::new(Buffer::from(b), Validity::NonNullable).into_array(),
@@ -446,7 +447,7 @@ impl LeafNode for PackedGroupLeaf {
 #[derive(Debug)]
 struct GroupedFieldTable {
     dtype: DType,
-    group_plan: Arc<Plan>,
+    group_plan: Arc<dyn LeafNode>,
     col_c: Arc<Plan>,
 }
 
@@ -471,7 +472,7 @@ impl FieldTable for GroupedFieldTable {
         if indices.contains(&0) && indices.contains(&1) {
             Ok(vec![FieldGroup {
                 field_indices: vec![0, 1],
-                plan: Arc::clone(&self.group_plan),
+                leaf: Arc::clone(&self.group_plan),
             }])
         } else {
             Ok(Vec::new())
@@ -479,14 +480,15 @@ impl FieldTable for GroupedFieldTable {
     }
 }
 
-#[test]
-fn colocated_field_group_decodes_once_for_multiple_columns() -> VortexResult<()> {
+fn scan_packed_group(
+    declared_names: FieldNames,
+    decoded_names: FieldNames,
+    group_decode_calls: &Arc<AtomicUsize>,
+    c_decode_calls: &Arc<AtomicUsize>,
+) -> VortexResult<Vec<ArrayRef>> {
     let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
     let group_dt = DType::Struct(
-        StructFields::new(
-            FieldNames::from(["a", "b"]),
-            vec![i32_dt.clone(), i32_dt.clone()],
-        ),
+        StructFields::new(declared_names, vec![i32_dt.clone(), i32_dt.clone()]),
         Nullability::NonNullable,
     );
     let table_dt = DType::Struct(
@@ -497,21 +499,18 @@ fn colocated_field_group_decodes_once_for_multiple_columns() -> VortexResult<()>
         Nullability::NonNullable,
     );
 
-    let group_decode_calls = Arc::new(AtomicUsize::new(0));
-    let c_decode_calls = Arc::new(AtomicUsize::new(0));
-    let c_decoded_rows = Arc::new(AtomicUsize::new(0));
-
-    let group_plan = Arc::new(Plan::Leaf(Arc::new(PackedGroupLeaf {
+    let group_plan = Arc::new(PackedGroupLeaf {
         a_vals: vec![1, 2, 3, 4],
         b_vals: vec![10, 20, 30, 40],
         dtype: group_dt,
-        decode_calls: Arc::clone(&group_decode_calls),
-    })));
+        decoded_names,
+        decode_calls: Arc::clone(group_decode_calls),
+    });
     let col_c = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
         values: vec![100, 200, 300, 400],
         dtype: i32_dt,
-        decode_calls: Arc::clone(&c_decode_calls),
-        decoded_rows: Arc::clone(&c_decoded_rows),
+        decode_calls: Arc::clone(c_decode_calls),
+        decoded_rows: Arc::new(AtomicUsize::new(0)),
     })));
 
     let plan = Arc::new(Plan::Struct {
@@ -532,6 +531,32 @@ fn colocated_field_group_decodes_once_for_multiple_columns() -> VortexResult<()>
         OrderMode::RowOrdered,
     );
     let (batches, _, _) = drive_scan_sync(&scan, &sched, &[])?;
+    Ok(batches)
+}
+
+#[test]
+fn field_group_rejects_swapped_same_type_columns() {
+    let group_calls = Arc::new(AtomicUsize::new(0));
+    let c_calls = Arc::new(AtomicUsize::new(0));
+    let ordered = FieldNames::from(["a", "b"]);
+    let swapped = FieldNames::from(["b", "a"]);
+
+    let error =
+        scan_packed_group(swapped.clone(), swapped.clone(), &group_calls, &c_calls).unwrap_err();
+    assert!(error.to_string().contains("FieldGroup column"), "{error}");
+    assert_eq!(group_calls.load(Ordering::Relaxed), 0);
+
+    let error = scan_packed_group(ordered, swapped, &group_calls, &c_calls).unwrap_err();
+    assert!(error.to_string().contains("Decoded FieldGroup"), "{error}");
+    assert_eq!(group_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn colocated_field_group_decodes_once_for_multiple_columns() -> VortexResult<()> {
+    let group_decode_calls = Arc::new(AtomicUsize::new(0));
+    let c_decode_calls = Arc::new(AtomicUsize::new(0));
+    let names = FieldNames::from(["a", "b"]);
+    let batches = scan_packed_group(names.clone(), names, &group_decode_calls, &c_decode_calls)?;
 
     assert_eq!(
         group_decode_calls.load(Ordering::Relaxed),
@@ -676,11 +701,7 @@ fn configurable_max_concurrent_lazy_scouts_overlaps_lazy_opens() -> VortexResult
                 })))
             })
             .collect();
-        Arc::new(Plan::Concat {
-            row_count: 64,
-            dtype: i32_dt.clone(),
-            children,
-        })
+        Plan::concat(i32_dt.clone(), children)
     };
 
     let backing = vec![0u8; 8192];

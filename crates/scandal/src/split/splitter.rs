@@ -416,7 +416,7 @@ impl Splitter {
     }
 
     fn seed_initial_slots(&self, root_plan: &Arc<Plan>, total: u64) -> Vec<FrontierSlot> {
-        if let Plan::Concat { children, .. } = root_plan.as_ref()
+        if let Plan::Concat(children) = root_plan.as_ref()
             && !self.child_sources.is_empty()
             && self.child_sources.len() == children.len()
         {
@@ -614,14 +614,14 @@ impl Splitter {
                     Plan::Indexed { data, evidence } => {
                         if let Some(bp) = blueprint
                             && !bp.conjuncts.is_empty()
-                        {
-                            changed = true;
-                            let driver = IndexedPruneDriver::start(
+                            && let Some(driver) = IndexedPruneDriver::start(
                                 Arc::clone(evidence),
-                                data.row_count(),
+                                data,
                                 Arc::clone(bp),
                                 scheduler,
-                            );
+                            )
+                        {
+                            changed = true;
                             stats.zones_evaluated += driver.num_zones();
                             next.push(FrontierSlot::PruningIndexed {
                                 seg,
@@ -687,7 +687,7 @@ impl Splitter {
                             );
                         }
                     }
-                    Plan::Concat { children, .. } => {
+                    Plan::Concat(children) => {
                         if seg.pending_deletes.is_none()
                             && Self::should_descend_concat(
                                 &seg.plan,
@@ -810,7 +810,7 @@ impl Splitter {
             }
             return current_count < target_splits || seg_rows > ideal_split_rows;
         }
-        if let Plan::Concat { children, .. } = plan {
+        if let Plan::Concat(children) = plan {
             if children.len() <= 1 {
                 return children.first().is_some_and(|c| {
                     Self::should_descend_concat(
@@ -836,7 +836,7 @@ impl Splitter {
             Plan::Indexed { data, .. } => {
                 has_filters || Self::contains_unresolved_inner(data, has_filters, expand_lazy)
             }
-            Plan::Concat { children, .. } => children
+            Plan::Concat(children) => children
                 .iter()
                 .any(|c| Self::contains_unresolved_inner(c, has_filters, expand_lazy)),
             _ => false,
@@ -1115,12 +1115,7 @@ impl Splitter {
                 last.row_range = last.row_range.start..tail_split.row_range.end;
                 last.estimated_rows += tail_split.estimated_rows;
                 let dtype = WindowedPlan::dtype(&last.plan);
-                let combined_rows = last.plan.row_count() + tail_split.plan.row_count();
-                last.plan = Arc::new(Plan::Concat {
-                    row_count: combined_rows,
-                    dtype,
-                    children: vec![Arc::clone(&last.plan), tail_split.plan],
-                });
+                last.plan = Plan::concat(dtype, vec![Arc::clone(&last.plan), tail_split.plan]);
             }
         }
 
@@ -1134,9 +1129,7 @@ impl Splitter {
                 Self::has_opaque_window(data)
             }
             Plan::Dict { codes, .. } => Self::has_opaque_window(codes),
-            Plan::Concat { children, .. } => {
-                children.iter().any(|child| Self::has_opaque_window(child))
-            }
+            Plan::Concat(children) => children.iter().any(|child| Self::has_opaque_window(child)),
             Plan::List {
                 offsets, validity, ..
             } => {
@@ -1214,12 +1207,7 @@ impl Splitter {
             let dtype = children
                 .first()
                 .map_or(vortex_array::dtype::DType::Null, |p| WindowedPlan::dtype(p));
-            let total_rows: u64 = children.iter().map(|c| c.row_count()).sum();
-            Arc::new(Plan::Concat {
-                row_count: total_rows,
-                dtype,
-                children,
-            })
+            Plan::concat(dtype, children)
         };
 
         Split {

@@ -184,11 +184,7 @@ impl EvidenceSource for DuckDbRowGroupEvidence {
         self.bounds.clone()
     }
 
-    fn index_cost(&self, _predicate: &BoundExpression) -> Option<EvidenceCost> {
-        None
-    }
-
-    fn evidence_cost(&self) -> EvidenceCost {
+    fn zone_stat_cost(&self) -> EvidenceCost {
         if self.object_id.is_none() {
             return EvidenceCost::InMemory;
         }
@@ -423,7 +419,7 @@ mod tests {
         let ev = DuckDbRowGroupEvidence::new(Arc::clone(&table), Arc::clone(&store), 0)
             .with_object_id(ObjectId(1));
         assert_eq!(
-            ev.evidence_cost(),
+            ev.zone_stat_cost(),
             EvidenceCost::IoIndex {
                 estimated_bytes: usize::try_from(DEFAULT_BLOCK_ALLOC_SIZE).unwrap_or(0),
             }
@@ -431,6 +427,6 @@ mod tests {
 
         // Once block 7 is loaded into `MetadataBlockStore`, cost drops to `EvidenceCost::InMemory`.
         store.insert(7, Bytes::from_static(&[0_u8; 16]));
-        assert_eq!(ev.evidence_cost(), EvidenceCost::InMemory);
+        assert_eq!(ev.zone_stat_cost(), EvidenceCost::InMemory);
     }
 }

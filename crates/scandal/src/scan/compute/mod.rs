@@ -7,6 +7,7 @@
 
 mod decode;
 mod execute;
+mod fields;
 mod filter;
 mod lease_state;
 mod lists;

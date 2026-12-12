@@ -98,10 +98,8 @@ impl PlanSequence for VortexStructSequence {
             );
         };
         if runtime_query.is_some_and(ScanQuery::is_empty) {
-            return Ok(Arc::new(Plan::Concat {
-                row_count: 0,
+            return Ok(Arc::new(Plan::Empty {
                 dtype: self.layout.dtype().clone(),
-                children: Vec::new(),
             }));
         }
         let (scan_query, shared_queries) =
@@ -249,10 +247,8 @@ impl VortexLayoutLowerer for StructLowerer {
         };
 
         if indices.is_empty() || (rows.is_empty() && cx.row_window().is_some()) {
-            return Ok(Arc::new(Plan::Concat {
-                row_count: 0,
+            return Ok(Arc::new(Plan::Empty {
                 dtype: layout.dtype().clone(),
-                children: Vec::new(),
             }));
         }
 
@@ -327,7 +323,6 @@ impl VortexLayoutLowerer for ChunkedLowerer {
             .row_window()
             .map(|w| w.start.min(full_rows)..w.end.min(full_rows))
             .unwrap_or(0..full_rows);
-        let out_rows = window.end.saturating_sub(window.start);
 
         if let Some(chunked) = layout.as_opt::<Chunked>() {
             let nchildren = chunked.nchildren();
@@ -377,11 +372,7 @@ impl VortexLayoutLowerer for ChunkedLowerer {
             {
                 return Ok(only);
             }
-            return Ok(Arc::new(Plan::Concat {
-                row_count: out_rows,
-                dtype: layout.dtype().clone(),
-                children,
-            }));
+            return Plan::try_concat(layout.dtype().clone(), children);
         }
 
         let layout_children = layout.children()?;
@@ -419,11 +410,7 @@ impl VortexLayoutLowerer for ChunkedLowerer {
         {
             return Ok(only);
         }
-        Ok(Arc::new(Plan::Concat {
-            row_count: out_rows,
-            dtype: layout.dtype().clone(),
-            children,
-        }))
+        Plan::try_concat(layout.dtype().clone(), children)
     }
 }
 

@@ -189,11 +189,7 @@ impl DuckDbProbeDeleteSource {
                 }
                 Arc::clone(plan)
             }
-            Plan::Concat {
-                row_count,
-                dtype,
-                children,
-            } => {
+            Plan::Concat(children) => {
                 let adapted: Vec<Arc<Plan>> = children
                     .iter()
                     .enumerate()
@@ -211,11 +207,7 @@ impl DuckDbProbeDeleteSource {
                         },
                     )
                     .collect();
-                Arc::new(Plan::Concat {
-                    row_count: *row_count,
-                    dtype: dtype.clone(),
-                    children: adapted,
-                })
+                Plan::concat(children.dtype().clone(), adapted)
             }
             _ => Arc::clone(plan),
         }

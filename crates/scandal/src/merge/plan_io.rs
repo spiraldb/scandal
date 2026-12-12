@@ -24,7 +24,8 @@ impl MergePlanIo {
         match plan {
             Plan::Leaf(leaf) => Some(leaf.dtype()),
             Plan::Struct { fields, .. } => Some(fields.dtype()),
-            Plan::Concat { dtype, .. } | Plan::Dict { dtype, .. } => Some(dtype),
+            Plan::Concat(children) => Some(children.dtype()),
+            Plan::Dict { dtype, .. } => Some(dtype),
             Plan::Sequence(seq) => Some(seq.dtype()),
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::plan_dtype(data),
             _ => None,
@@ -95,7 +96,7 @@ impl MergePlanIo {
                 }
                 RowSet::from_ranges(out)
             }
-            Plan::Concat { children, .. } => {
+            Plan::Concat(children) => {
                 let mut out = Vec::new();
                 let mut off = 0u64;
                 for child in children {
@@ -154,7 +155,7 @@ impl MergePlanIo {
                     }
                 }
             }
-            Plan::Concat { children, .. } => {
+            Plan::Concat(children) => {
                 let mut cur = base;
                 for c in children {
                     let len = c.row_count();
@@ -243,7 +244,7 @@ impl MergePlanIo {
                     }
                 }
             }
-            Plan::Concat { children, .. } => {
+            Plan::Concat(children) => {
                 let mut offset = 0u64;
                 for child in children {
                     if offset >= bounds.end {
@@ -391,7 +392,7 @@ impl MergePlanIo {
                 }
                 Ok(())
             }
-            Plan::Concat { children, .. } => {
+            Plan::Concat(children) => {
                 let mut offset = 0u64;
                 for child in children {
                     if offset >= bounds.end {
@@ -649,7 +650,7 @@ impl MergePlanIo {
                 }
                 Ok(())
             }
-            Plan::Concat { children, .. } => {
+            Plan::Concat(children) => {
                 let mut offset = 0u64;
                 for child in children {
                     if offset >= bounds.end {
@@ -760,7 +761,7 @@ impl MergePlanIo {
                 };
                 Ok(Some(arr.execute::<BoolArray>(exec_ctx)?))
             }
-            Plan::Concat { children, .. } => {
+            Plan::Concat(children) => {
                 let mut parts = Vec::new();
                 let mut offset = 0u64;
                 let mut saw_validity = false;

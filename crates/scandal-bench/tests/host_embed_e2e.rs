@@ -820,33 +820,7 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
         )
         .await?;
 
-        let async_concat = Arc::new(Plan::Concat {
-            row_count: 1200,
-            dtype: async_pq_plan
-                .row_count()
-                .checked_add(0)
-                .map(|_| {
-                    vortex_array::dtype::DType::Struct(
-                        vortex_array::dtype::StructFields::new(
-                            FieldNames::from(["id", "score", "tag"]),
-                            vec![
-                                DType::Primitive(
-                                    vortex_array::dtype::PType::I64,
-                                    Nullability::NonNullable,
-                                ),
-                                DType::Primitive(
-                                    vortex_array::dtype::PType::F64,
-                                    Nullability::NonNullable,
-                                ),
-                                DType::Utf8(Nullability::NonNullable),
-                            ],
-                        ),
-                        Nullability::NonNullable,
-                    )
-                })
-                .unwrap_or(DType::Null),
-            children: vec![async_vx_plan, async_pq_plan],
-        });
+        let async_concat = Plan::try_concat(tbl_dt.clone(), vec![async_vx_plan, async_pq_plan])?;
         let async_scan = Arc::new(Scan::open_with_scheduler(
             async_concat,
             ScanRequest::new(Arc::clone(&bp)),
@@ -879,21 +853,7 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
 
         let sync_vx_plan = open_vortex_plan_sync(&session, &sync_sched, &mem_driver, sync_vx_id)?;
         let sync_pq_plan = open_parquet_plan_sync(&session, &sync_sched, &mem_driver, sync_pq_id)?;
-        let sync_concat = Arc::new(Plan::Concat {
-            row_count: 1200,
-            dtype: DType::Struct(
-                vortex_array::dtype::StructFields::new(
-                    FieldNames::from(["id", "score", "tag"]),
-                    vec![
-                        DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
-                        DType::Primitive(vortex_array::dtype::PType::F64, Nullability::NonNullable),
-                        DType::Utf8(Nullability::NonNullable),
-                    ],
-                ),
-                Nullability::NonNullable,
-            ),
-            children: vec![sync_vx_plan, sync_pq_plan],
-        });
+        let sync_concat = Plan::try_concat(tbl_dt.clone(), vec![sync_vx_plan, sync_pq_plan])?;
         let sync_scan = Arc::new(Scan::open_with_scheduler(
             sync_concat,
             ScanRequest::new(bp),
