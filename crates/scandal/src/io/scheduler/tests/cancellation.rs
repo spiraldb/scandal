@@ -25,7 +25,7 @@ fn useful_io_follows_live_members_while_credit_follows_acknowledgement() {
         let mut session = scope.session();
         let _ = session.submit(target(offset), intent);
         scope.flush(&mut session);
-        scope
+        (scope, session)
     };
     let fetch = IoIntent::Fetch(Priority::Demand);
     let left = subscribe(0, fetch);

@@ -52,7 +52,7 @@ impl IoScheduler {
             let fetch_cnt = session
                 .flushing
                 .iter()
-                .filter(|(r, _)| r.intent.delivers_completion())
+                .filter(|(r, dst)| dst.live() && r.intent.delivers_completion())
                 .count();
             if fetch_cnt > 0 {
                 session

@@ -30,14 +30,13 @@ use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::Blueprint;
 use scandal::format::{ScanSpec, ScanTuning};
-use scandal::io::ReadBatchBuilder;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
     ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
-    ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress, ReadResult, RowSet, Scan,
+    ObjectIdentity, ObjectSpec, OrderMode, Plan, Progress, ReadResult, RowSet, Scan,
 };
 use scandal_bench::open::open_planned;
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
@@ -1007,11 +1006,9 @@ async fn run_single_scandal_parquet(
         let mut reqs = Vec::new();
         collect_announce_reads(&plan, &blueprint.masks().total_cols, &mut reqs)?;
         if !reqs.is_empty() {
-            let mut builder = ReadBatchBuilder::with_capacity(0);
             for r in reqs {
-                builder.add_announce(r.target);
+                let _ = retain_sess.submit(r.target, IoIntent::Announce);
             }
-            let _ = retain_sess.submit_batch(builder, Priority::Demand);
             retain_scope.flush(&mut retain_sess);
         }
     } else {

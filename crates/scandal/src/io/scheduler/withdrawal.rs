@@ -1,11 +1,12 @@
 //! A subscription can end with a lease, an explicit release, or an entire
 //! scope. Reprice surviving subscribers at the same point in all three cases.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::IoScheduler;
 use super::demand::{DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter};
-use crate::io::session::CompletionSink;
+use crate::io::session::{CompletionSink, SessionInbox};
 use crate::io::{MemoryPlacement, ReadTarget, ScopeId};
 
 impl DemandEntry {
@@ -27,16 +28,37 @@ impl IoScheduler {
     pub(in crate::io) fn withdraw_batch(
         &self,
         owner: usize,
-        targets: &[(ReadTarget, MemoryPlacement)],
+        targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
     ) {
-        self.withdraw_interest(targets.iter().copied(), |entry| {
+        self.withdraw_fetches(targets, |sink| {
+            matches!(sink,
+                CompletionSink::Batch { batch, .. } if batch.ptr_addr() == owner
+            )
+        });
+    }
+
+    pub(in crate::io) fn withdraw_inbox(
+        &self,
+        inbox: &Arc<SessionInbox>,
+        targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
+    ) {
+        self.withdraw_fetches(targets, |sink| {
+            matches!(sink,
+                CompletionSink::Inbox(other) if Arc::ptr_eq(inbox,other)
+            )
+        });
+    }
+
+    fn withdraw_fetches(
+        &self,
+        targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
+        belongs: impl Fn(&CompletionSink) -> bool,
+    ) {
+        self.withdraw_interest(targets, |entry| {
             let before = entry.fetches.len();
-            // A batch sink is weak. No consumer, waker or buffer can be
-            // destroyed by removing it while holding the demand lock.
-            entry.fetches.retain(|fetch| {
-                !matches!(&fetch.sink,
-                CompletionSink::Batch { batch, .. } if batch.ptr_addr() == owner)
-            });
+            // A batch sink is weak and a departing session still owns its
+            // inbox. Neither removal can run a waker under the stripe lock.
+            entry.fetches.retain(|fetch| !belongs(&fetch.sink));
             before - entry.fetches.len()
         });
     }

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use vortex_array::buffer::BufferHandle;
 use vortex_error::{SharedVortexResult, vortex_err};
 
@@ -24,8 +25,8 @@ pub(super) enum CompletionSink {
     Batch { batch: BatchSink, slot: BatchSlotId },
 }
 
-/// A conditional read has an owner, but no completion slot. Keeping the
-/// owner until flush also covers cancellation before publication.
+/// Only explicit session requests belong to the scope itself. A staged
+/// batch or hint is a weak producer until publication under the stripe lock.
 #[derive(Debug, Default)]
 pub(crate) enum Destination {
     #[default]
@@ -101,6 +102,9 @@ pub struct IoSession {
     scope_id: ScopeId,
     next_req_seq: u64,
     pub(crate) inbox: Arc<SessionInbox>,
+    // Only inbox requests belong to this session. A batch can be moved
+    // to another worker without transferring the producing session.
+    direct: FxHashMap<IoRequestId, (ReadTarget, MemoryPlacement)>,
     pub(crate) submits: Vec<(IoRequest, Destination)>,
     pub(super) flushing: Vec<(IoRequest, Destination)>,
     pub(crate) releases: Vec<(ReadTarget, MemoryPlacement)>,
@@ -114,6 +118,12 @@ pub struct IoSession {
 impl Drop for IoSession {
     fn drop(&mut self) {
         self.active_sessions.fetch_sub(1, Ordering::AcqRel);
+        if !self.direct.is_empty() {
+            if let Some(io) = self.scheduler.upgrade() {
+                io.withdraw_inbox(&self.inbox, self.direct.values().copied());
+            }
+            let _ = self.inbox.queue.notify_all();
+        }
         // Published slots follow the consumer. Only this session can settle
         // batches that never made it to a flush.
         let mut cancelled = None;
@@ -153,6 +163,7 @@ impl IoSession {
             scope_id,
             next_req_seq: 1,
             inbox: Arc::new(SessionInbox::new()),
+            direct: FxHashMap::default(),
             submits: Vec::with_capacity(32),
             flushing: Vec::with_capacity(32),
             releases: Vec::with_capacity(32),
@@ -192,12 +203,16 @@ impl IoSession {
         IoRequestId((((self.id.0 as u64) & 0x003F_FFFF) << 40) | (seq & 0x00FF_FFFF_FFFF))
     }
 
+    /// Direct fetches follow this session's inbox until completion or drop.
+    /// Explicit announcements and prefetches remain scope-owned.
     /// Stages a single `IoRequest` into the local submit buffer (zero locks).
     #[inline]
     pub fn submit(&mut self, target: ReadTarget, intent: IoIntent) -> IoRequestId {
         self.submit_placed(target, intent, MemoryPlacement::Host)
     }
 
+    /// Direct fetches follow this session's inbox until completion or drop.
+    /// Explicit announcements and prefetches remain scope-owned.
     /// Stages a single `IoRequest` targeting `placement` (`Host` or `Device(DeviceId)`) into the
     /// local submit buffer (zero locks).
     #[inline]
@@ -209,6 +224,9 @@ impl IoSession {
     ) -> IoRequestId {
         let req = IoRequest::new(self.next_request_id(), target, intent).with_placement(placement);
         let request_id = req.request_id;
+        if intent.delivers_completion() {
+            self.direct.insert(request_id, (target, placement));
+        }
         self.submits.push((req, Destination::Session));
         request_id
     }
@@ -242,6 +260,9 @@ impl IoSession {
         {
             let mut arrived = self.inbox.arrived.lock();
             out.append(&mut *arrived);
+        }
+        for completion in &out[before..] {
+            self.direct.remove(&completion.request_id);
         }
         out.len() - before
     }

@@ -141,6 +141,14 @@ impl DemandEntry {
         self.retainers.push(hint);
     }
 
+    /// A passive sibling can join this session's wave, never initiate it.
+    pub(super) fn seeds_for(&self, id: SessionId) -> bool {
+        self.fetches.iter().any(|w| w.session_id == id)
+            || self.retainers.iter().any(
+                |r| matches!(r.hint, Hint::Ahead(session, _, IoIntent::Prefetch) if session == id),
+            )
+    }
+
     pub(super) fn has_session(&self, id: SessionId) -> bool {
         self.fetches.iter().any(|w| w.session_id == id)
             || self
@@ -366,7 +374,7 @@ impl Demand {
                             seed_key: Some((p, s))
                         } if p == prio && s == seq
                     )
-                    && e.has_session(session_id)
+                    && e.seeds_for(session_id)
                 {
                     return Some((prio, idx, seq, k));
                 }
