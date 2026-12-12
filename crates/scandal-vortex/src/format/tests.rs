@@ -1,7 +1,11 @@
+use std::sync::Arc;
+
 use scandal::compile::ZoneStats;
+use scandal::plan::FieldId;
 use vortex_array::scalar::Scalar;
 
 use super::VortexZoneStatEntry;
+use super::plan::window_zone_stats;
 
 fn zone(min: Option<Scalar>, max: Option<Scalar>, null_count: u64) -> VortexZoneStatEntry {
     VortexZoneStatEntry {
@@ -112,4 +116,34 @@ fn union_carries_nan_and_unknown_null_counts() {
     assert_eq!(union.zone_stats.nan_count, None);
     assert_eq!(union.null_count, None);
     assert!(VortexZoneStatEntry::union(&[]).is_none());
+}
+
+#[test]
+fn sliced_windows_project_each_source_zone_before_union() {
+    let mut mixed = i64_zone(1, 5, 1);
+    mixed.sum = Some(Scalar::from(15_i64));
+    let mut tail = i64_zone(12, 13, 0);
+    tail.sum = Some(Scalar::from(25_i64));
+    let decoded = [
+        (FieldId(0), 4, Arc::from(vec![i64_zone(0, 3, 0); 4])),
+        (FieldId(1), 6, Arc::from([mixed, zone(None, None, 6), tail])),
+    ];
+    let (ranges, columns) = window_zone_stats(&decoded, 2, 14, 4, 14);
+    assert_eq!(ranges, [0..2, 2..6, 6..10, 10..12]);
+    let entries = &columns[&FieldId(1)];
+    // The first slice may miss the only null, as may the 4..6 part of 4..8.
+    for entry in &entries[..2] {
+        assert_eq!(entry.null_count, None);
+        assert_eq!(entry.zone_stats.null_count, None);
+        assert!(!entry.zone_stats.is_exact);
+        assert_eq!(entry.sum, None);
+    }
+    assert_eq!(entries[0].zone_stats.min, Some(Scalar::from(1_i64)));
+    assert_eq!(entries[2].null_count, Some(4));
+    // The final two rows cover the entire short zone.
+    assert_eq!(entries[3].sum, Some(Scalar::from(25_i64)));
+    let (_, columns) = window_zone_stats(&decoded, 0, 13, 4, 14);
+    let sliced_tail = &columns[&FieldId(1)][3];
+    assert_eq!(sliced_tail.sum, None);
+    assert!(!sliced_tail.zone_stats.is_exact);
 }

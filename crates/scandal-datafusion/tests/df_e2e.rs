@@ -51,9 +51,9 @@ use object_store::{
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use scandal::plan::AggRequest;
 #[cfg(feature = "probe")]
 use scandal::plan::SortOrder;
-use scandal::plan::{AggRequest, Plan};
 #[cfg(feature = "probe")]
 use scandal_datafusion::ScandalSortedProbeExec;
 use scandal_datafusion::{
@@ -1491,7 +1491,10 @@ async fn iceberg_puffin_dv_sql_and_zero_delete_gets_on_pruned_files() -> VortexR
         "Expected Iceberg registration to read no file, read {registration_reads} ranges"
     );
     vortex_ensure!(
-        matches!(ice_prov.table().plan().as_ref(), Plan::Lazy(_)),
+        matches!(
+            ice_prov.table().plan().as_ref(),
+            scandal::plan::Plan::Lazy(_)
+        ),
         "Expected the Iceberg table to register as one node"
     );
 
@@ -2016,6 +2019,50 @@ fn collect_scandal_agg_execs(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<ScandalAg
         }
     }
     out
+}
+
+#[tokio::test]
+async fn vortex_count_nullable_column_is_independent_of_morsel_size()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let path = tmp.path().join("sliced.vortex");
+    let keys = 0..32_768_i64;
+    // Concentrate each zone's 256 nulls in its first morsel.
+    let values = keys.clone().map(|k| (k % 8_192 >= 256).then_some(k));
+    let batch = RecordBatch::try_from_iter([
+        (
+            "k",
+            Arc::new(Int64Array::from_iter_values(keys)) as arrow_array::ArrayRef,
+        ),
+        (
+            "v",
+            Arc::new(Int64Array::from_iter(values)) as arrow_array::ArrayRef,
+        ),
+    ])?;
+    std::fs::write(
+        &path,
+        write_vortex_bytes(&make_vortex_writer_session(), &batch, 8_192)?,
+    )?;
+
+    for target in [None, Some(512), Some(1_003), Some(16_384)] {
+        let ctx = make_scandal_ctx(4);
+        let mut config = ScandalTableConfig::new();
+        if let Some(rows) = target {
+            config = config.with_target_morsel_rows(rows);
+        }
+        let provider =
+            ScandalTableProvider::try_from_local_path(ScandalFormat::Vortex, &path, config).await?;
+        ctx.register_table("tbl", Arc::new(provider))?;
+        for (start, expected) in [(0, 31_744), (8_192, 23_808)] {
+            let sql = format!("SELECT COUNT(v) FROM tbl WHERE k >= {start}");
+            let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+            assert!(!collect_scandal_agg_execs(&plan).is_empty());
+            let out = collect(plan, ctx.task_ctx()).await?;
+            let count = out[0].column(0).as_primitive::<Int64Type>().value(0);
+            assert_eq!(count, expected, "{sql}, target={target:?}");
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4653,5 +4700,61 @@ async fn kv_cache_forwards_to_core_scan_tier1_and_tier2_on_vortex_and_parquet() 
         );
     }
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn all_null_primary_zones_must_preserve_secondary_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let mut paths = Vec::new();
+    for value in [10_i64, 1] {
+        let batch = RecordBatch::try_from_iter([
+            (
+                "a",
+                Arc::new(Int64Array::new_null(2)) as arrow_array::ArrayRef,
+            ),
+            (
+                "b",
+                Arc::new(Int64Array::from(vec![value; 2])) as arrow_array::ArrayRef,
+            ),
+        ])?;
+        let path = dir.path().join(format!("{value}.parquet"));
+        std::fs::write(&path, write_parquet_bytes(&batch, 2)?)?;
+        paths.push(path);
+    }
+    let builder = SessionStateBuilder::new()
+        .with_config(SessionConfig::new().with_target_partitions(4))
+        .with_default_features();
+    let state =
+        scandal_datafusion::register_scandal_new_rules(register_scandal_rules(builder)).build();
+    let ctx = SessionContext::new_with_state(state);
+    let table = ScandalTableProvider::try_from_local_paths(
+        ScandalFormat::Parquet,
+        paths,
+        ScandalTableConfig::new(),
+    )
+    .await?;
+    ctx.register_table("tbl", Arc::new(table))?;
+    for order in ["ASC NULLS FIRST", "DESC NULLS LAST"] {
+        let out = ctx
+            .sql(&format!(
+                "SELECT a,b FROM tbl ORDER BY a {order}, b ASC LIMIT 2"
+            ))
+            .await?
+            .collect()
+            .await?;
+        let values: Vec<_> = out
+            .iter()
+            .flat_map(|b| {
+                b.column(1)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(values, [1, 1]);
+    }
     Ok(())
 }

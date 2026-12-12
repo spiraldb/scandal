@@ -90,17 +90,37 @@ impl Plan {
                         (Arc::clone(child), at)
                     })
                     .collect();
-                let expanded: Vec<Vec<PlanPart>> = stream::iter(placed)
-                    .map(|(child, start)| {
-                        expand_child(child, start, request.clone(), Arc::clone(&scheduler))
-                    })
-                    .buffered(concurrency.max(1))
-                    .try_collect()
-                    .await?;
-                Ok(expanded.into_iter().flatten().collect())
+                expand_placed(placed, &request, &scheduler, concurrency).await
             }
             _ => Ok(vec![PlanPart::whole(Arc::clone(self), self.row_count())]),
         }
+    }
+
+    /// Expands the pieces holding `rows` in the original physical row domain. When the
+    /// node cannot locate every row exactly, or the request permits pruning, use
+    /// ordinary whole-plan expansion. File-owned deletes remain with their nodes.
+    /// Parent-relative deletes require an explicit mapping into each addressed file.
+    pub async fn expand_addressed_parts(
+        self: &Arc<Self>,
+        rows: &[u64],
+        request: &ScanRequest,
+        io: &mut IoCx<'_>,
+        concurrency: usize,
+    ) -> VortexResult<Vec<PlanPart>> {
+        if request.deletes.is_some() {
+            vortex_error::vortex_bail!("addressed expansion requires file-relative deletes");
+        }
+        if request.needs.row_address
+            && let Self::Lazy(node) = self.as_ref()
+            && let Some(parts) = node.locate_rows(rows)
+        {
+            let placed = parts
+                .into_iter()
+                .map(|part| (part.plan, part.rows.start))
+                .collect();
+            return expand_placed(placed, request, io.scheduler(), concurrency).await;
+        }
+        self.expand_parts(request, io, concurrency).await
     }
 
     /// This plan with its lazy root, or each lazy child of its root concatenation, expanded for
@@ -124,6 +144,20 @@ impl Plan {
             _ => Ok(Arc::clone(self)),
         }
     }
+}
+
+async fn expand_placed(
+    placed: Vec<(Arc<Plan>, u64)>,
+    request: &ScanRequest,
+    scheduler: &Arc<IoScheduler>,
+    concurrency: usize,
+) -> VortexResult<Vec<PlanPart>> {
+    let expanded: Vec<Vec<PlanPart>> = stream::iter(placed)
+        .map(|(child, start)| expand_child(child, start, request.clone(), Arc::clone(scheduler)))
+        .buffered(concurrency.max(1))
+        .try_collect()
+        .await?;
+    Ok(expanded.into_iter().flatten().collect())
 }
 
 /// `child`, starting at row `start` of its parent, expanded into parts for `request` on its own

@@ -131,7 +131,7 @@ fn summaries(files: &[Vec<Zone>], declared: Option<bool>) -> Vec<Summary> {
         .collect()
 }
 
-/// The old `check_zone_sequence`.
+/// Scalar reference including ties between adjacent all-null zones.
 fn oracle_sequence(
     zones: &[Summary],
     reverse: bool,
@@ -158,6 +158,13 @@ fn oracle_sequence(
     } else {
         zones.iter().collect()
     };
+    if !allow_tie
+        && ordered
+            .windows(2)
+            .any(|pair| pair.iter().all(|zone| zone.nulls == zone.rows))
+    {
+        return false;
+    }
     let (mut seen_value, mut seen_trailing) = (false, false);
     let mut values = Vec::new();
     for z in ordered {

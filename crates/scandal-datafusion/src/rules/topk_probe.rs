@@ -523,9 +523,11 @@ async fn hydrate_deferred_columns_via_random_probe(
     let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
 
     let sess = probe_source.vortex_session().clone();
-    // The table is planned whole and unpruned, unopened files opening now, in parts in its row
-    // domain; each address, a table row number, is read from the part holding it.
-    let parts = plan_for_row_addresses(probe_source.table().plan(), &scheduler, &pump).await?;
+    let proj_mask =
+        ColMask::from_indices(deferred_table_cols.iter().copied().map(FieldId).collect());
+    // Keep winner order and duplicates when translating physical rows into probe addresses.
+    let parts =
+        plan_for_row_addresses(probe_source, &rows, proj_mask.clone(), &scheduler, &pump).await?;
     let starts: Vec<u64> = parts.iter().map(|part| part.rows.start).collect();
     let addrs = rows
         .into_iter()
@@ -545,8 +547,6 @@ async fn hydrate_deferred_columns_via_random_probe(
         .collect::<DFResult<Vec<_>>>()?;
     let file_plans = parts.into_iter().map(|part| part.plan).collect();
     let pre_open_metrics = pump.metrics();
-    let proj_mask =
-        ColMask::from_indices(deferred_table_cols.iter().copied().map(FieldId).collect());
     let cache = Arc::new(S3FifoCache::<ReadTarget, BufferHandle>::new(
         16 * 1024 * 1024,
         4 * 1024 * 1024,
@@ -1214,15 +1214,16 @@ impl LeafNode for EmptyExtendedLeaf {
     }
 }
 
-/// Plans all of the table `plan`, unpruned, for reading rows by address, in parts in its row
-/// domain, each planning all its rows.
+/// Plans the pieces holding the winners, preserving each piece's physical row domain.
 async fn plan_for_row_addresses(
-    plan: &Arc<Plan>,
+    source: &ScandalExec,
+    rows: &[u64],
+    projection: ColMask,
     scheduler: &Arc<IoScheduler>,
     pump: &Arc<SharedIoPump>,
 ) -> DFResult<Vec<PlanPart>> {
-    let blueprint =
-        Blueprint::compile(plan.dtype(), None, ColMask::all()).map_err(vortex_to_df_err)?;
+    let plan = source.table().plan();
+    let blueprint = Blueprint::compile(plan.dtype(), None, projection).map_err(vortex_to_df_err)?;
     let request = ScanRequest::new(Arc::new(blueprint))
         .with_needs(ScanNeeds {
             row_address: true,
@@ -1235,8 +1236,11 @@ async fn plan_for_row_addresses(
     let scope = scheduler.scope();
     let mut session = scheduler.session(&scope);
     let mut io = IoCx::new(scheduler, &mut session, Some(&scope));
-    let parts = drive_with_pump(plan.expand_parts(&request, &mut io, usize::MAX), pump)
-        .await
-        .map_err(vortex_to_df_err)?;
-    Ok(parts)
+    let concurrency = source.config().lazy_footer_concurrency;
+    drive_with_pump(
+        plan.expand_addressed_parts(rows, &request, &mut io, concurrency),
+        pump,
+    )
+    .await
+    .map_err(vortex_to_df_err)
 }
