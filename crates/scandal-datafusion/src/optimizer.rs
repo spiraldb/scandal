@@ -274,7 +274,7 @@ impl TopKZoneOrderRule {
         }
         let col = FieldId(*scan.projection().get(slot)?);
         let field = scan.table_schema().fields().get(col.0)?;
-        (supports_minmax_or_count_col(field.data_type()) && scan.has_physical_column(col))
+        supports_minmax_or_count_col(field.data_type())
             .then(|| scan.clone_with_zone_sort_order(col, options))
     }
 }
@@ -417,14 +417,6 @@ impl PhysicalOptimizerRule for SortedProbeJoinRule {
                 }
                 None => scandal_exec.projection().to_vec(),
             };
-
-            if !scandal_exec.has_physical_column(FieldId(table_key_idx))
-                || final_table_proj
-                    .iter()
-                    .any(|&idx| !scandal_exec.has_physical_column(FieldId(idx)))
-            {
-                return Ok(Transformed::no(node));
-            }
 
             let remapped_sort = match pushed_sort_opt {
                 None => None,

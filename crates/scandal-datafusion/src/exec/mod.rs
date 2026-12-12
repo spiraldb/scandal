@@ -30,7 +30,6 @@ use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, Plan};
 use scandal::scan::ScanAdmission;
 
 use vortex_array::dtype::DType;
-use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
 use crate::expr::{
@@ -122,6 +121,7 @@ impl ScandalExec {
         mut config: ScandalTableConfig,
         vortex_session: VortexSession,
     ) -> DFResult<Self> {
+        table.validate_schema(&vortex_session, &table_schema)?;
         let mut proj_fields = Vec::with_capacity(projection.len());
         for &idx in &projection {
             let field = table_schema.fields().get(idx).ok_or_else(|| {
@@ -310,32 +310,6 @@ impl ScandalExec {
     #[must_use]
     pub const fn table_schema(&self) -> &SchemaRef {
         &self.table_schema
-    }
-
-    // Ordinal-only ordering and key probes need the same field at the
-    // requested position. Named predicates and projections can still rebind.
-    pub(crate) fn has_physical_column(&self, id: FieldId) -> bool {
-        if self.table.requires_rebinding(id) {
-            return false;
-        }
-        let Some(fields) = self.table.plan().dtype().as_struct_fields_opt() else {
-            return false;
-        };
-        let Some(logical) = self.table_schema.fields().get(id.0) else {
-            return false;
-        };
-        fields
-            .field_name(id.0)
-            .is_some_and(|physical| physical.as_ref() == logical.name().as_str())
-            && self
-                .vortex_session
-                .arrow()
-                .from_arrow_field(logical)
-                .is_ok_and(|ty| {
-                    fields
-                        .field_by_index(id.0)
-                        .is_some_and(|actual| actual == ty)
-                })
     }
 
     /// Projected table column indices.
@@ -675,15 +649,11 @@ impl ScandalExec {
         let with_row_addr = self.with_row_address;
         let preserve_sidecar_zones = self.config.vortex_bloom_index.is_some();
 
-        let base_table_dtype = self
-            .vortex_session
-            .arrow()
-            .from_arrow_schema(self.table_schema.as_ref())
-            .unwrap_or(DType::Null);
-        let schema_fallback_dtype = if with_row_addr {
-            crate::rules::topk_probe::extend_dtype_with_row_address(&base_table_dtype)
+        let base_table_dtype = self.table.plan().dtype();
+        let scan_dtype = if with_row_addr {
+            crate::rules::topk_probe::extend_dtype_with_row_address(base_table_dtype)
         } else {
-            base_table_dtype
+            base_table_dtype.clone()
         };
 
         let mut all_preds = self.pushed_predicates.clone();
@@ -707,7 +677,8 @@ impl ScandalExec {
         let is_static_unmasked = custom_compile_bp.is_none()
             && all_preds.len() == self.pushed_predicates.len()
             && self.nested_field_masks.is_none();
-        let compile = |dtype: &DType| -> DFResult<Arc<Blueprint>> {
+        let compile = || -> DFResult<Arc<Blueprint>> {
+            let dtype = &scan_dtype;
             if let Some(compile_fn) = custom_compile_bp {
                 return compile_fn(dtype, &all_preds);
             }
@@ -715,11 +686,6 @@ impl ScandalExec {
                 PushedPredicate::bind_conjunction(&all_preds, dtype).map_err(vortex_to_df_err)?;
             let compiled = if let Some(ref masks) = self.nested_field_masks {
                 Blueprint::compile_masks(dtype, filter, masks)
-            } else if dtype != &schema_fallback_dtype {
-                // Only the original table defines these ordinals. Bind
-                // named output fields against the discovered physical type.
-                let masks = proj_mask.to_field_masks(&schema_fallback_dtype);
-                Blueprint::compile_masks(dtype, filter, &masks)
             } else {
                 Blueprint::compile(dtype, filter, proj_mask.clone())
             }
@@ -730,12 +696,12 @@ impl ScandalExec {
             if let Some(cached) = self.cached_static_blueprint.get() {
                 Arc::clone(cached)
             } else {
-                let compiled = compile(&schema_fallback_dtype)?;
+                let compiled = compile()?;
                 let _ = self.cached_static_blueprint.set(Arc::clone(&compiled));
                 compiled
             }
         } else {
-            compile(&schema_fallback_dtype)?
+            compile()?
         };
 
         let pruned = Arc::new(PrunedZones::default());
@@ -771,9 +737,7 @@ impl ScandalExec {
         let _rt_guard = self.config.runtime.as_ref().map(|rt| rt.acquire_io_guard());
         let io = self.storage.io(&self.config, coalesce);
         if open_dyn.always_false {
-            let empty_plan = Arc::new(Plan::Empty {
-                dtype: schema_fallback_dtype,
-            });
+            let empty_plan = Arc::new(Plan::Empty { dtype: scan_dtype });
             let pruned_est = if self.total_rows == 0 {
                 0
             } else {
@@ -782,8 +746,6 @@ impl ScandalExec {
             pruned.record(0, pruned_est);
             return Ok(OpenedPlan {
                 input: ScanInput::Direct(empty_plan),
-                parts: Vec::new(),
-                predicates: all_preds,
                 request: Arc::new(ScanRequest::new(blueprint).with_pruned(pruned)),
                 open_cols,
                 io,
@@ -793,7 +755,7 @@ impl ScandalExec {
         io.bind_custom_plan(&self.table)?;
         let mut file_request = ScanRequest::new(blueprint)
             .with_pruned(pruned)
-            .with_table_dtype(schema_fallback_dtype.clone())
+            .with_table_dtype(scan_dtype.clone())
             .with_needs(needs)
             .with_tuning(ScanTuning {
                 zone_order: self.traversal.zone_hint(),
@@ -815,7 +777,7 @@ impl ScandalExec {
             let counters = file_request.index_probes.get_or_insert_with(Arc::default);
             Arc::new(BoundSidecar::new(
                 Arc::clone(index),
-                schema_fallback_dtype.clone(),
+                scan_dtype.clone(),
                 Arc::clone(counters),
             ))
         });
@@ -826,15 +788,12 @@ impl ScandalExec {
         if sidecar.is_none()
             && !with_row_addr
             && let Some(root) = self.table.incremental_root()
-            && root.dtype() == &schema_fallback_dtype
         {
             return Ok(OpenedPlan {
                 input: ScanInput::Directory {
                     root: Arc::clone(root),
                     footer_budget,
                 },
-                parts: Vec::new(),
-                predicates: all_preds,
                 request: file_request,
                 open_cols,
                 io,
@@ -843,61 +802,43 @@ impl ScandalExec {
         let planner =
             FilePlanner::new(Arc::clone(&file_request), footer_budget).with_sidecar(sidecar);
         let all_file_plans = planner.plan(self.table.plan(), &io).await?;
-        let fallback_dtype = all_file_plans
-            .first()
-            .map(|p| p.dtype().clone())
-            .unwrap_or_else(|| schema_fallback_dtype.clone());
         let mut live_file_plans: Vec<Arc<Plan>> = all_file_plans
             .into_iter()
             .filter(|p| !p.is_proven_empty())
             .collect();
-        let parts = live_file_plans.clone();
         let root_plan = if live_file_plans.is_empty() {
             Arc::new(Plan::Empty {
-                dtype: fallback_dtype,
+                dtype: scan_dtype.clone(),
             })
-        } else if file_request.blueprint().is_aggregate() {
-            // The aggregate adapter consumes the original parts grouped by physical type.
-            // Only the first type is needed here to bind its initial accumulator.
-            Arc::clone(&live_file_plans[0])
         } else if live_file_plans.len() == 1
             && let Some(only) = live_file_plans.pop()
         {
             only
         } else {
-            let dtype = live_file_plans
-                .first()
-                .map(|p| p.dtype().clone())
-                .unwrap_or(fallback_dtype);
-            let children = if self.output_ordering().is_some() {
+            // Keep file order for checked reductions. Interleaving morsels
+            // changes which intermediate sums can overflow.
+            let children = if file_request.blueprint().is_reduction() {
+                live_file_plans
+            } else if self.output_ordering().is_some() {
                 flatten_multi_file_morsels(live_file_plans, false)
             } else if !preserve_sidecar_zones {
                 flatten_multi_file_morsels(live_file_plans, !local && self.limit.is_none())
             } else {
                 live_file_plans
             };
-            Plan::try_from_partitions(dtype, children).map_err(vortex_to_df_err)?
+            Plan::try_from_partitions(scan_dtype.clone(), children).map_err(vortex_to_df_err)?
         };
 
-        // A file can expose a different physical type from the table schema.
-        // Rebind the same query once, keeping the request's execution bindings.
-        let actual_dtype = root_plan.dtype();
-        let request = if *actual_dtype != schema_fallback_dtype {
-            Arc::new(
-                (*file_request)
-                    .clone()
-                    .with_blueprint(compile(actual_dtype)?)
-                    .with_table_dtype(actual_dtype.clone()),
-            )
-        } else {
-            file_request
-        };
+        if root_plan.dtype() != &scan_dtype {
+            return Err(DataFusionError::Plan(format!(
+                "table expanded to {}, expected {scan_dtype}",
+                root_plan.dtype()
+            )));
+        }
 
         Ok(OpenedPlan {
             input: ScanInput::Direct(root_plan),
-            predicates: all_preds,
-            parts,
-            request,
+            request: file_request,
             open_cols,
             io,
         })

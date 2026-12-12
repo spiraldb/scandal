@@ -809,16 +809,9 @@ fn try_lower_aggs_full(
             return Ok(None);
         }
     }
-    // Streamed states address physical fields by ordinal. Every companion
-    // must resolve to the same field in every file as well.
-    if streamed
-        && !out.iter().all(|agg| {
-            agg.supports_streaming_partial()
-                && agg
-                    .column()
-                    .is_none_or(|id| scandal_exec.has_physical_column(id))
-        })
-    {
+    // Every input is bound to the same declared table. The final merge
+    // needs a compatible state for every companion in the batch.
+    if streamed && !out.iter().all(ScandalAggExpr::supports_streaming_partial) {
         return Ok(None);
     }
     Ok(Some(out))

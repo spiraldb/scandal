@@ -68,20 +68,6 @@ impl Plan {
     /// Concatenate like-typed partitions in physical order. Keep singleton boundaries
     /// (a host may address a file by ordinal). An empty input has the supplied type.
     pub fn try_from_partitions(dtype: DType, children: Vec<Arc<Self>>) -> VortexResult<Arc<Self>> {
-        for (i, child) in children.iter().enumerate() {
-            if child.dtype() != &dtype {
-                vortex_bail!("partition {i} has type {}, expected {dtype}", child.dtype());
-            }
-        }
-        Self::try_partitions_for_rebinding(dtype, children)
-    }
-
-    /// A table resolving each file against its own schema explicitly opts out of
-    /// homogeneous typing. Ordinal validation remains mandatory.
-    pub(crate) fn try_partitions_for_rebinding(
-        dtype: DType,
-        children: Vec<Arc<Self>>,
-    ) -> VortexResult<Arc<Self>> {
         if children.is_empty() {
             return Ok(Arc::new(Self::Empty { dtype }));
         }
@@ -94,6 +80,9 @@ impl Plan {
         let mut preserves_physical_rows = true;
         let mut exact = true;
         for (i, child) in children.iter().enumerate() {
+            if child.dtype() != &dtype {
+                vortex_bail!("partition {i} has type {}, expected {dtype}", child.dtype());
+            }
             let domain = child.row_domain();
             rows = rows
                 .checked_add(domain.estimate())

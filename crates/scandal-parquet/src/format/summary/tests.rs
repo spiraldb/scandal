@@ -9,16 +9,18 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::format::ZoneGrain;
-use scandal::io::ObjectId;
+use scandal::compile::Blueprint;
+use scandal::format::{Directory, ScanRequest, ZoneGrain};
+use scandal::io::{IoLimits, IoScheduler, ObjectId};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, LazyNode,
     NumericalAggregateOpts, Plan, RowSequence, ValueBound, ValueBoundOptions,
 };
+use scandal::scan::{OrderMode, Progress};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
-use vortex_array::dtype::Nullability;
+use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
@@ -41,6 +43,7 @@ fn three_row_group_file() -> VortexResult<ParquetFile> {
     let props = WriterProperties::builder()
         .set_max_row_group_row_count(Some(2))
         .set_statistics_enabled(EnabledStatistics::Chunk)
+        .set_column_bloom_filter_enabled(ColumnPath::from("a"), true)
         .set_column_statistics_enabled(ColumnPath::from("c"), EnabledStatistics::None)
         .build();
     let batch = RecordBatch::try_new(
@@ -151,6 +154,73 @@ fn a_single_descendants_nulls_do_not_count_null_structs() -> VortexResult<()> {
         assert!(file.zone_aggregates(&requests, grain).is_none());
     }
     Ok(())
+}
+
+#[test]
+fn reordered_footer_folds_without_reads_but_widening_requires_data() -> VortexResult<()> {
+    let physical: Arc<dyn LazyNode> = Arc::new(three_row_group_file()?);
+    let table = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["b", "a"]),
+            vec![
+                DType::Primitive(PType::I64, Nullability::Nullable),
+                DType::Primitive(PType::I64, Nullability::NonNullable),
+            ],
+        ),
+        Nullability::NonNullable,
+    );
+    assert!(
+        Directory::new(table.clone())
+            .resolve_file(Arc::clone(&physical))
+            .is_err()
+    );
+    let directory = Directory::resolving(table.clone());
+    let file = directory.resolve_file(Arc::clone(&physical))?;
+    let a = AggRequest::top_field(&table, FieldId(1), max())?;
+    let b = AggRequest::top_field(&table, FieldId(0), max())?;
+    let grain = ZoneGrain::Reorderable;
+    assert!(file.has_membership_index(FieldId(1)));
+    assert!(!file.has_membership_index(FieldId(0)));
+    assert_eq!(file.visit_summary(&a, 2), None);
+    assert_eq!(file.visit_summary(&a, 3), Some(nullable(9_i64)));
+    assert_eq!(file.summarize(&a), Some(nullable(9_i64)));
+    let requests = std::slice::from_ref(&a);
+    assert!(
+        file.zone_aggregates(requests, grain)
+            .is_some_and(|zones| zones.covers(requests, 6))
+    );
+    let nullable_parent =
+        Directory::resolving(table.as_nullable()).resolve_file(Arc::clone(&physical))?;
+    assert_eq!(nullable_parent.summarize(&a), None);
+    assert!(!nullable_parent.has_membership_index(FieldId(1)));
+    // Even a stale physical request cannot bypass the table's widening.
+    for changed in [
+        b,
+        AggRequest::top_field(physical.dtype(), FieldId(1), max())?,
+    ] {
+        assert_eq!(file.summarize(&changed), None);
+        assert_eq!(file.visit_summary(&changed, 3), None);
+        assert!(file.zone_aggregates(&[changed], grain).is_none());
+    }
+
+    let layout = directory.opened(physical).into_layout()?;
+    let request = ScanRequest::new(Arc::new(Blueprint::compile_aggregates(None, vec![a])));
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let scan = layout
+        .plan(request, OrderMode::Unordered)?
+        .start(Arc::clone(&scheduler));
+    let mut worker = scan.worker();
+    let mut reads = Vec::new();
+    for _ in 0..32 {
+        let progress = worker.step()?;
+        scheduler.take_reads(32, &mut reads);
+        assert!(reads.is_empty(), "footer aggregate issued a read");
+        if matches!(progress, Progress::Done) {
+            assert_eq!(worker.finish_aggregates()?, [nullable(9_i64)]);
+            return Ok(());
+        }
+    }
+    vortex_bail!("footer aggregate did not complete")
 }
 
 #[test]

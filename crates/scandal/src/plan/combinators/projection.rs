@@ -1,5 +1,7 @@
 //! Validate a file schema once, then adapt its expanded regions on demand.
 
+mod lazy;
+
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -8,21 +10,23 @@ use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
+use crate::compile::mask::rebind_bound_expr_to_dtype;
 use crate::plan::{
-    BoundExpression, EvidenceCost, EvidenceSource, FieldId, FieldMaskOps, IndexEvidence, IoCx,
-    PartitionIndex, PartitionSource, Plan, RowSequence, ScanQuery, ZoneBounds,
+    AggRequest, BoundExpression, EvidenceCost, EvidenceSource, Field, FieldId, FieldMask,
+    FieldMaskOps, IndexEvidence, IoCx, PartitionIndex, PartitionSource, Plan, RowSequence,
+    ScanQuery, ZoneBounds,
 };
 
 use super::{CastLeaf, FieldMapping, RemapFieldTable};
 
 #[derive(Debug)]
-pub(crate) struct FileProjection {
+pub(crate) struct SchemaProjection {
     physical: DType,
     table: DType,
     mappings: Option<Arc<[FieldMapping]>>,
 }
 
-impl FileProjection {
+impl SchemaProjection {
     /// Resolve names and types before any file I/O. Equal schemas keep the
     /// original format's evidence and query pushdown path.
     pub(crate) fn try_new(table: &DType, physical: &DType) -> VortexResult<Option<Arc<Self>>> {
@@ -88,6 +92,33 @@ impl FileProjection {
                 || (src.is_float() && dst.is_float()))
     }
 
+    /// Supply the physical inputs, keeping the output and any residual
+    /// predicate above the projection. Missing fields are constants.
+    pub(crate) fn input_query(
+        &self,
+        query: &ScanQuery,
+        filters: Vec<BoundExpression>,
+    ) -> ScanQuery {
+        let mut masks = query.field_masks().to_vec();
+        if let DType::Struct(fields, _) = &self.physical {
+            masks.retain(|mask| match mask {
+                FieldMask::All => true,
+                FieldMask::Exact(path) | FieldMask::Prefix(path) => match path.parts().first() {
+                    Some(Field::Name(name)) => fields.find(name).is_some(),
+                    _ => true,
+                },
+            });
+        }
+        ScanQuery::from_field_masks(masks)
+            .with_filters(filters)
+            .with_has_opaque_filters(true)
+            .with_compaction_allowed(query.compaction_allowed())
+    }
+
+    pub(crate) const fn table_dtype(&self) -> &DType {
+        &self.table
+    }
+
     pub(crate) fn physical_column(&self, table: FieldId) -> Option<FieldId> {
         match self.mappings.as_ref()?.get(table.0)? {
             FieldMapping::Physical(id) => Some(*id),
@@ -113,6 +144,9 @@ impl FileProjection {
             );
         }
         match plan.as_ref() {
+            Plan::Lazy(node) if self.mappings.is_some() => {
+                Ok(Arc::new(Plan::Lazy(self.project_node(Arc::clone(node)))))
+            }
             Plan::Struct { row_count, fields } => Ok(RemapFieldTable {
                 inner: Arc::clone(fields),
                 row_count: *row_count,
@@ -198,7 +232,7 @@ impl FileProjection {
 #[derive(Debug)]
 struct ProjectedIndex {
     source: Arc<dyn EvidenceSource>,
-    projection: Arc<FileProjection>,
+    projection: Arc<SchemaProjection>,
 }
 
 impl ProjectedIndex {
@@ -235,7 +269,7 @@ impl EvidenceSource for ProjectedIndex {
 #[derive(Debug)]
 struct ProjectedPartitions {
     source: Arc<dyn PartitionSource>,
-    projection: Arc<FileProjection>,
+    projection: Arc<SchemaProjection>,
 }
 
 impl PartitionSource for ProjectedPartitions {
@@ -255,9 +289,34 @@ impl PartitionSource for ProjectedPartitions {
         &self.projection.table
     }
 
-    fn materialize(&self, idx: usize, _query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
-        // A narrowed table predicate has no meaning in the file's coordinate system.
-        self.projection.apply(&self.source.materialize(idx, None)?)
+    fn partition_summaries(
+        &self,
+        request: &AggRequest,
+        ordinals: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
+        self.source
+            .partition_summaries(&self.projection.rebind(request)?, ordinals)
+    }
+
+    fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        let projection = &self.projection;
+        let input = query
+            .filter(|_| projection.mappings.is_some())
+            .map(|query| {
+                let filters = query
+                    .filters()
+                    .iter()
+                    .filter(|expr| {
+                        FieldMaskOps::unchanged_inputs(
+                            expr,
+                            &[&projection.table, &projection.physical],
+                        )
+                    })
+                    .filter_map(|expr| rebind_bound_expr_to_dtype(expr, &projection.physical).ok())
+                    .collect();
+                projection.input_query(query, filters)
+            });
+        projection.apply(&self.source.materialize(idx, input.as_ref())?)
     }
 }
 

@@ -175,7 +175,7 @@ async fn distinct_streams_only_into_an_uninterrupted_final_merge() -> TestResult
 }
 
 #[tokio::test]
-async fn streamed_states_require_physical_identity_for_each_measure() -> TestResult<()> {
+async fn streamed_states_bind_each_measure_to_the_table() -> TestResult<()> {
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
     let input = scan(&ctx, true).await?;
     let schema = input.schema();
@@ -203,7 +203,7 @@ async fn streamed_states_require_physical_identity_for_each_measure() -> TestRes
             vec![Arc::clone(&id), measure],
         )?;
         let optimized = rule.optimize(single, &ConfigOptions::default())?;
-        assert!(optimized.children()[0].is::<crate::ScandalExec>());
+        assert!(optimized.children()[0].is::<ScandalAggExec>());
         let rows = collect(optimized, ctx.task_ctx()).await?;
         assert_eq!(rows[0].column(0).as_primitive::<Int64Type>().value(0), 3);
         assert_eq!(

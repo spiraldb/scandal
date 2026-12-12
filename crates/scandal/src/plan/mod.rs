@@ -32,7 +32,7 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_err};
 
 pub use chunk_deletes::ChunkDeletes;
-pub(crate) use combinators::FileProjection;
+pub(crate) use combinators::SchemaProjection;
 pub use combinators::{
     CastLeaf, ConstantEvidenceSource, ConstantLeaf, FieldMapping, RemapFieldTable, RowIdLeaf,
 };

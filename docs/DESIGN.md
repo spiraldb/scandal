@@ -91,8 +91,10 @@ query with `Layout::plan`. Use `plan.start(scheduler)` for default settings or
 The builder configures workers, limits and host resources before the scan creates
 its frontier. Use `map_options` to change one setting while retaining inherited
 options. A running scan can accept dynamic filter updates and cancellation.
-Configure shared metadata caches when constructing the scheduler. A host resolving different physical file schemas
-can use `Directory::accepting_other_types` with the fallible `into_plan` path.
+Configure shared metadata caches when constructing the scheduler. Use
+`Directory::resolving(table_dtype)` to bind files by name against one declared
+schema. Both `into_plan` and `into_layout` check opened files immediately.
+Deferred files undergo the same check when their metadata arrives.
 
 **Storage snapshots.** In DataFusion, build a `ScandalStorage` with
 `local_files`, `object_store` or `in_namespace`. Build custom layouts from

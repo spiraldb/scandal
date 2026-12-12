@@ -7,14 +7,13 @@
 mod distinct;
 mod partial;
 
-use std::cmp::Ordering as CmpOrdering;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::provider::TableIo;
 use arrow_array::{ArrayRef as ArrowArrayRef, Int64Array, RecordBatch, UInt64Array};
-use arrow_schema::{DataType, SchemaRef, TimeUnit};
+use arrow_schema::{DataType, SchemaRef};
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result as DFResult, ScalarValue, Statistics};
@@ -35,19 +34,19 @@ use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, Emit, FieldId,
     NumericalAggregateOpts, TotalOrderFloatExtremum, TotalOrderFloatOpts,
 };
-use scandal::scan::Scan;
+use scandal::scan::{OrderMode, Scan};
 use scandal_tokio::{SharedScanLease, StreamLease};
 use vortex_array::aggregate_fn::fns::{count::Count as VxCount, max::Max, min::Min, sum_v2::SumV2};
 use vortex_array::dtype::DType;
-use vortex_array::scalar::{PValue, Scalar};
-use vortex_arrow::ArrowSessionExt;
+use vortex_array::scalar::Scalar;
+use vortex_datafusion::convert::TryToDataFusion;
 use vortex_error::VortexError;
 use vortex_expr::Expression;
 
 use self::distinct::DistinctCount;
 use crate::exec::ScandalExec;
 use crate::exec::execution::{Execution, RunState};
-use crate::expr::{DynamicValue, OpenTimeDynamicPruning, PushedPredicate};
+use crate::expr::{OpenTimeDynamicPruning, PushedPredicate};
 use crate::provider::vortex_to_df_err;
 
 /// Supported pushdown aggregate descriptor lowered onto [`ScandalAggExec`] and [`ScandalGroupByExec`](crate::ScandalGroupByExec).
@@ -439,38 +438,29 @@ impl SharedAggCounters {
 
 struct SharedAggScanState {
     io: TableIo,
-    scans: Vec<(Arc<Scan>, StreamLease)>,
+    scan: Arc<Scan>,
+    lease: StreamLease,
     counters: Arc<SharedAggCounters>,
 }
 
 impl RunState for SharedAggScanState {
     fn is_exhausted(&self) -> bool {
-        self.scans.iter().all(|(scan, _)| scan.is_exhausted())
+        self.scan.is_exhausted()
     }
 
     fn cancel(&self) {
-        for (scan, _) in &self.scans {
-            scan.cancel();
-        }
+        self.scan.cancel();
     }
 
     fn finish(&self) {
         let metrics = self.io.metrics();
-        let mut totals = ScandalAggTelemetry {
+        let telemetry = self.scan.telemetry();
+        self.counters.record(ScandalAggTelemetry {
             physical_gets: metrics.physical_gets,
             bytes_transferred: metrics.bytes_read,
-            ..Default::default()
-        };
-        for (scan, _) in &self.scans {
-            let t = scan.telemetry();
-            totals.zones_folded_zero_io = totals
-                .zones_folded_zero_io
-                .saturating_add(t.zones_folded_zero_io);
-            totals.zones_scanned_fallback = totals
-                .zones_scanned_fallback
-                .saturating_add(t.zones_scanned_fallback);
-        }
-        self.counters.record(totals);
+            zones_folded_zero_io: telemetry.zones_folded_zero_io,
+            zones_scanned_fallback: telemetry.zones_scanned_fallback,
+        });
     }
 }
 
@@ -574,12 +564,6 @@ impl ScandalAggExec {
     ) -> DFResult<SharedAggScanState> {
         let streaming = aggs.iter().any(ScandalAggExpr::requires_streaming_partial);
         let pushed_preds = source.pushed_predicates();
-        let fallback_schema_dtype = source
-            .vortex_session()
-            .arrow()
-            .from_arrow_schema(source.table_schema().as_ref())
-            .unwrap_or(DType::Null);
-
         let all_aggs_zone_foldable = aggs.iter().all(|a| {
             matches!(
                 a,
@@ -593,7 +577,7 @@ impl ScandalAggExec {
         let all_preds_zone_provable = pushed_preds.is_empty()
             || pushed_preds.iter().all(|p| {
                 p.expr()
-                    .bind(&fallback_schema_dtype)
+                    .bind(source.table().plan().dtype())
                     .ok()
                     .and_then(|b| EvidenceEvaluator::compile_falsify(&b))
                     .is_some()
@@ -641,29 +625,25 @@ impl ScandalAggExec {
             )
             .await?;
 
-        let io = opened.io.clone();
-        let scans = opened
-            .aggregate_builders(&source, compile)?
-            .into_iter()
-            .map(|builder| {
-                let scan = Arc::new(if streaming {
-                    builder
-                        .start_partials(partial::MAX_INPUT_ROWS)
-                        .map_err(map_agg_vortex_err)?
-                } else {
-                    builder.start()
-                });
-                // Keep pump interest between workers. The execution owns cancellation.
-                let mut lease = SharedScanLease::new(Arc::clone(&scan))
-                    .with_pump(Arc::clone(&io.pump))
-                    .acquire();
-                lease.mark_completed_cleanly();
-                Ok((scan, lease))
-            })
-            .collect::<DFResult<Vec<_>>>()?;
+        // All files contribute to the same table-bound requests in scan order.
+        // Regrouping by physical type could change checked SUM overflow.
+        let builder = opened.scan_builder(&source, OrderMode::Unordered)?;
+        let scan = Arc::new(if streaming {
+            builder
+                .start_partials(partial::MAX_INPUT_ROWS)
+                .map_err(map_agg_vortex_err)?
+        } else {
+            builder.start()
+        });
+        // Keep pump interest between workers. The execution owns cancellation.
+        let mut lease = SharedScanLease::new(Arc::clone(&scan))
+            .with_pump(Arc::clone(&opened.io.pump))
+            .acquire();
+        lease.mark_completed_cleanly();
         Ok(SharedAggScanState {
-            io,
-            scans,
+            io: opened.io,
+            scan,
+            lease,
             counters,
         })
     }
@@ -841,28 +821,23 @@ impl ExecutionPlan for ScandalAggExec {
                 let shared = ticket.start().await?;
                 // Dropping a worker loses any partials it has already accumulated.
                 ticket.require_completion();
-                let mut group_outputs = Vec::with_capacity(shared.scans.len());
-                for (_, lease) in &shared.scans {
-                    ticket.check()?;
-                    let mut state = lease
-                        .drive_partial()
-                        .await
-                        .map_err(|err| ticket.fail(map_agg_vortex_err(err)))?;
-                    ticket.check()?;
-                    group_outputs.push(
-                        state
-                            .finish()
-                            .map_err(|err| ticket.fail(map_agg_vortex_err(err)))?,
-                    );
-                }
-                let batch = output_agg_batch(&aggs, &group_outputs, &schema)
+                let mut state = shared
+                    .lease
+                    .drive_partial()
+                    .await
+                    .map_err(|err| ticket.fail(map_agg_vortex_err(err)))?;
+                ticket.check()?;
+                let values = state
+                    .finish()
+                    .map_err(|err| ticket.fail(map_agg_vortex_err(err)))?;
+                let batch = output_agg_batch(&aggs, values.into_iter().map(Some), &schema)
                     .map_err(|err| ticket.fail(err))?;
                 ticket.check()?;
                 ticket.complete();
                 batch
             } else {
                 // A late partition still contributes one identity row to the final merge.
-                output_agg_batch(&aggs, &[], &schema)?
+                output_agg_batch(&aggs, std::iter::repeat(None), &schema)?
             };
             baseline.record_output(batch.num_rows());
             baseline.done();
@@ -881,389 +856,88 @@ fn map_agg_vortex_err(err: VortexError) -> DataFusionError {
     }
 }
 
-#[derive(Clone, Debug)]
-enum ExactBound {
-    Bool(bool),
-    Float32(f32),
-    Float64(f64),
-    Dyn(DynamicValue),
-}
-
-impl ExactBound {
-    fn from_scalar(s: &Scalar) -> Option<Self> {
-        if s.is_null() {
-            return None;
-        }
-        let storage = s
-            .as_extension_opt()
-            .map(|e| e.to_storage_scalar())
-            .unwrap_or_else(|| s.clone());
-        if let Some(b) = storage.as_bool_opt() {
-            return b.value().map(Self::Bool);
-        }
-        if let Some(p) = storage.as_primitive_opt() {
-            match p.pvalue()? {
-                PValue::F32(v) => return Some(Self::Float32(v)),
-                PValue::F64(v) => return Some(Self::Float64(v)),
-                _ => {}
-            }
-        }
-        DynamicValue::from_scalar(&storage).map(Self::Dyn)
-    }
-
-    fn cmp_total(&self, other: &Self) -> Option<CmpOrdering> {
-        match (self, other) {
-            (Self::Bool(a), Self::Bool(b)) => Some(a.cmp(b)),
-            // IEEE-754 totalOrder matching Arrow & DataFusion Min/Max (`-0.0 < +0.0`, `+Inf < NaN`).
-            (Self::Float32(a), Self::Float32(b)) => Some(a.total_cmp(b)),
-            (Self::Float64(a), Self::Float64(b)) => Some(a.total_cmp(b)),
-            (Self::Float32(a), Self::Float64(b)) => Some(f64::from(*a).total_cmp(b)),
-            (Self::Float64(a), Self::Float32(b)) => Some(a.total_cmp(&f64::from(*b))),
-            (Self::Dyn(a), Self::Dyn(b)) => a.partial_cmp_value(b),
-            _ => None,
-        }
-    }
-
-    fn to_df_scalar(&self, target_dt: &DataType) -> DFResult<ScalarValue> {
-        match self {
-            Self::Bool(b) => Ok(ScalarValue::Boolean(Some(*b))),
-            Self::Float32(v) => Ok(match target_dt {
-                DataType::Float64 => ScalarValue::Float64(Some(f64::from(*v))),
-                _ => ScalarValue::Float32(Some(*v)),
-            }),
-            #[expect(clippy::cast_possible_truncation)]
-            Self::Float64(v) => Ok(match target_dt {
-                DataType::Float32 => ScalarValue::Float32(Some(*v as f32)),
-                _ => ScalarValue::Float64(Some(*v)),
-            }),
-            Self::Dyn(dv) => dyn_val_to_df_scalar(dv, target_dt),
-        }
-    }
-}
-
-fn update_exact_bound(slot: &mut Option<ExactBound>, candidate: ExactBound, is_max: bool) {
-    match slot {
-        None => *slot = Some(candidate),
-        Some(cur) => {
-            let replace = if is_max {
-                candidate.cmp_total(cur) == Some(CmpOrdering::Greater)
-            } else {
-                candidate.cmp_total(cur) == Some(CmpOrdering::Less)
-            };
-            if replace {
-                *slot = Some(candidate);
-            }
-        }
-    }
-}
-
-fn sum_counts_at(slot_idx: usize, group_outputs: &[Vec<Scalar>]) -> u64 {
-    let mut total = 0_u64;
-    for grp in group_outputs {
-        if let Some(sc) = grp.get(slot_idx)
-            && !sc.is_null()
-            && let Some(n) = sc.as_primitive_opt().and_then(|p| p.as_::<u64>())
-        {
-            total = total.saturating_add(n);
-        }
-    }
-    total
-}
-
+/// Translate one worker's slots into DataFusion's output schema. A late
+/// partition supplies absent slots, distinct from a real, possibly null scalar.
 fn output_agg_batch(
     aggs: &[ScandalAggExpr],
-    group_outputs: &[Vec<Scalar>],
+    mut slots: impl Iterator<Item = Option<Scalar>>,
     output_schema: &SchemaRef,
 ) -> DFResult<RecordBatch> {
     let mut columns: Vec<ArrowArrayRef> = Vec::with_capacity(output_schema.fields().len());
-    let mut req_cursor = 0usize;
-    let mut out_cursor = 0usize;
-
+    let mut next = || {
+        slots
+            .next()
+            .ok_or_else(|| DataFusionError::Internal("Missing aggregate slot".into()))
+    };
     for agg in aggs {
+        let value = next()?;
+        let target = output_schema
+            .fields()
+            .get(columns.len())
+            .ok_or_else(|| DataFusionError::Internal("Missing aggregate output field".into()))?
+            .data_type();
         match agg {
             ScandalAggExpr::CountDistinct { .. } => {
-                // Only a single streamed partial can pass through here. Combining
-                // cardinalities across groups would double count overlapping keys.
-                let [group] = group_outputs else {
-                    return Err(DataFusionError::Internal(
-                        "Expected one DISTINCT partial".into(),
-                    ));
-                };
-                let state = group
-                    .get(req_cursor)
+                let state = value
                     .ok_or_else(|| DataFusionError::Internal("Missing DISTINCT state".into()))?;
-                columns.push(DistinctCount::arrow_state(
-                    state,
-                    output_schema.field(out_cursor).data_type(),
-                )?);
-                req_cursor += 1;
-                out_cursor += 1;
+                columns.push(DistinctCount::arrow_state(&state, target)?);
             }
             ScandalAggExpr::CountStar
             | ScandalAggExpr::CountCol { .. }
             | ScandalAggExpr::CountExpr { .. } => {
-                let total = sum_counts_at(req_cursor, group_outputs);
-                req_cursor += 1;
-                out_cursor += 1;
-                let count_i64 = i64::try_from(total)
+                let count = i64::try_from(count_value(value.as_ref())?)
                     .map_err(|_| DataFusionError::Execution("COUNT overflowed i64".into()))?;
-                columns.push(Arc::new(Int64Array::from(vec![count_i64])));
+                columns.push(Arc::new(Int64Array::from(vec![count])));
             }
             ScandalAggExpr::Min { .. }
             | ScandalAggExpr::MinExpr { .. }
             | ScandalAggExpr::Max { .. }
-            | ScandalAggExpr::MaxExpr { .. } => {
-                let target_dt = output_schema
-                    .fields()
-                    .get(out_cursor)
-                    .map_or(&DataType::Int64, |f| f.data_type());
-                let is_max = matches!(
-                    agg,
-                    ScandalAggExpr::Max { .. } | ScandalAggExpr::MaxExpr { .. }
-                );
-                let mut bound: Option<ExactBound> = None;
-                for grp in group_outputs {
-                    if let Some(sc) = grp.get(req_cursor)
-                        && let Some(eb) = ExactBound::from_scalar(sc)
-                    {
-                        update_exact_bound(&mut bound, eb, is_max);
-                    }
-                }
-                req_cursor += 1;
-                out_cursor += 1;
-                let sv = match bound {
-                    Some(eb) => eb.to_df_scalar(target_dt)?,
-                    None => ScalarValue::try_from(target_dt)?,
-                };
-                columns.push(cast_scalar_to_col(sv, target_dt)?);
+            | ScandalAggExpr::MaxExpr { .. }
+            | ScandalAggExpr::Sum { .. }
+            | ScandalAggExpr::SumExpr { .. } => {
+                columns.push(output_scalar(value.as_ref(), target)?.to_array_of_size(1)?);
             }
-            ScandalAggExpr::Sum { .. } | ScandalAggExpr::SumExpr { .. } => {
-                let target_dt = output_schema
-                    .fields()
-                    .get(out_cursor)
-                    .map_or(&DataType::Int64, |f| f.data_type());
-                let sv = finalize_sum_column(req_cursor, group_outputs, target_dt)?;
-                req_cursor += 1;
-                out_cursor += 1;
-                columns.push(cast_scalar_to_col(sv, target_dt)?);
-            }
-            ScandalAggExpr::AvgPartial { .. } => {
-                let total_cnt = sum_counts_at(req_cursor, group_outputs);
-                let sum_sv =
-                    finalize_sum_column(req_cursor + 1, group_outputs, &DataType::Float64)?;
-                req_cursor += 2;
-                out_cursor += 2;
-                // DataFusion uses two null slots as the empty AVG state.
-                columns.push(Arc::new(UInt64Array::from(vec![
-                    (total_cnt != 0).then_some(total_cnt),
-                ])));
-                columns.push(sum_sv.to_array_of_size(1)?);
-            }
-            ScandalAggExpr::AvgSingle { .. } => {
-                let total_cnt = sum_counts_at(req_cursor, group_outputs);
-                let sum_sv =
-                    finalize_sum_column(req_cursor + 1, group_outputs, &DataType::Float64)?;
-                req_cursor += 2;
-                out_cursor += 1;
-                let avg_opt = if total_cnt == 0 {
-                    None
-                } else if let ScalarValue::Float64(Some(s)) = sum_sv {
-                    #[expect(clippy::cast_precision_loss)]
-                    Some(s / (total_cnt as f64))
+            ScandalAggExpr::AvgPartial { .. } | ScandalAggExpr::AvgSingle { .. } => {
+                let count = count_value(value.as_ref())?;
+                let sum = output_scalar(next()?.as_ref(), &DataType::Float64)?;
+                if matches!(agg, ScandalAggExpr::AvgPartial { .. }) {
+                    // DataFusion uses two null slots as the empty AVG state.
+                    columns.push(Arc::new(UInt64Array::from(vec![
+                        (count != 0).then_some(count),
+                    ])));
+                    columns.push(sum.to_array_of_size(1)?);
                 } else {
-                    None
-                };
-                columns.push(ScalarValue::Float64(avg_opt).to_array_of_size(1)?);
+                    let avg = match sum {
+                        #[expect(clippy::cast_precision_loss)]
+                        ScalarValue::Float64(Some(sum)) if count != 0 => Some(sum / count as f64),
+                        _ => None,
+                    };
+                    columns.push(ScalarValue::Float64(avg).to_array_of_size(1)?);
+                }
             }
         }
     }
     RecordBatch::try_new(Arc::clone(output_schema), columns).map_err(DataFusionError::from)
 }
 
-fn cast_scalar_to_col(sv: ScalarValue, target_dt: &DataType) -> DFResult<ArrowArrayRef> {
-    let arr = sv.to_array_of_size(1)?;
-    if arr.data_type() == target_dt {
-        Ok(arr)
+fn count_value(value: Option<&Scalar>) -> DFResult<u64> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(0);
+    };
+    value
+        .as_primitive_opt()
+        .and_then(|p| p.as_::<u64>())
+        .ok_or_else(|| DataFusionError::Internal("Invalid COUNT state".into()))
+}
+
+fn output_scalar(value: Option<&Scalar>, target: &DataType) -> DFResult<ScalarValue> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return ScalarValue::try_from(target);
+    };
+    let scalar: ScalarValue = value.try_to_df().map_err(vortex_to_df_err)?;
+    if scalar.data_type() == *target {
+        Ok(scalar)
     } else {
-        arrow_cast::cast(arr.as_ref(), target_dt).map_err(DataFusionError::from)
+        scalar.cast_to(target)
     }
-}
-
-#[expect(clippy::cast_precision_loss)]
-fn finalize_sum_column(
-    idx: usize,
-    group_outputs: &[Vec<Scalar>],
-    target_dt: &DataType,
-) -> DFResult<ScalarValue> {
-    match target_dt {
-        DataType::Int64 => {
-            let mut acc: Option<i64> = None;
-            for grp in group_outputs {
-                let Some(sc) = grp.get(idx) else {
-                    continue;
-                };
-                if sc.is_null() {
-                    continue;
-                }
-                let Some(prim) = sc.as_primitive_opt() else {
-                    continue;
-                };
-                let val_i64 = match prim.pvalue() {
-                    Some(PValue::I64(v)) => v,
-                    Some(PValue::U64(v)) => i64::try_from(v).map_err(|_| {
-                        DataFusionError::Execution(
-                            "Arithmetic overflow in Int64 SUM aggregate".to_string(),
-                        )
-                    })?,
-                    _ => continue,
-                };
-                acc = Some(match acc {
-                    None => val_i64,
-                    Some(cur) => cur.checked_add(val_i64).ok_or_else(|| {
-                        DataFusionError::Execution(
-                            "Arithmetic overflow in Int64 SUM aggregate".to_string(),
-                        )
-                    })?,
-                });
-            }
-            Ok(ScalarValue::Int64(acc))
-        }
-        DataType::UInt64 => {
-            let mut acc: Option<u64> = None;
-            for grp in group_outputs {
-                let Some(sc) = grp.get(idx) else {
-                    continue;
-                };
-                if sc.is_null() {
-                    continue;
-                }
-                let Some(prim) = sc.as_primitive_opt() else {
-                    continue;
-                };
-                let val_u64 = match prim.pvalue() {
-                    Some(PValue::U64(v)) => v,
-                    Some(PValue::I64(v)) => u64::try_from(v).map_err(|_| {
-                        DataFusionError::Execution(
-                            "Arithmetic overflow in UInt64 SUM aggregate".to_string(),
-                        )
-                    })?,
-                    _ => continue,
-                };
-                acc = Some(match acc {
-                    None => val_u64,
-                    Some(cur) => cur.checked_add(val_u64).ok_or_else(|| {
-                        DataFusionError::Execution(
-                            "Arithmetic overflow in UInt64 SUM aggregate".to_string(),
-                        )
-                    })?,
-                });
-            }
-            Ok(ScalarValue::UInt64(acc))
-        }
-        _ => {
-            let mut acc: Option<f64> = None;
-            for grp in group_outputs {
-                let Some(sc) = grp.get(idx) else {
-                    continue;
-                };
-                if sc.is_null() {
-                    continue;
-                }
-                if let Some(prim) = sc.as_primitive_opt() {
-                    let vf = match prim.pvalue() {
-                        Some(PValue::F64(v)) => Some(v),
-                        Some(PValue::F32(v)) => Some(f64::from(v)),
-                        Some(PValue::I64(v)) => Some(v as f64),
-                        Some(PValue::U64(v)) => Some(v as f64),
-                        _ => None,
-                    };
-                    if let Some(v) = vf {
-                        acc = Some(acc.map_or(v, |cur| cur + v));
-                    }
-                }
-            }
-            match acc {
-                Some(v) => Ok(ScalarValue::Float64(Some(v))),
-                None => ScalarValue::try_from(target_dt),
-            }
-        }
-    }
-}
-
-fn dyn_val_to_f64(dv: &DynamicValue) -> Option<f64> {
-    #[expect(clippy::cast_precision_loss)]
-    match dv {
-        DynamicValue::I64(v) => Some(*v as f64),
-        DynamicValue::U64(v) => Some(*v as f64),
-        DynamicValue::F64(v) => Some(*v),
-        _ => None,
-    }
-}
-
-#[expect(clippy::cast_possible_truncation)]
-fn dyn_val_to_df_scalar(dv: &DynamicValue, target_dt: &DataType) -> DFResult<ScalarValue> {
-    let as_i64 = |dv: &DynamicValue| -> Option<i64> {
-        match dv {
-            DynamicValue::I64(v) => Some(*v),
-            DynamicValue::U64(v) => i64::try_from(*v).ok(),
-            DynamicValue::F64(v) => Some(*v as i64),
-            _ => None,
-        }
-    };
-    let as_u64 = |dv: &DynamicValue| -> Option<u64> {
-        match dv {
-            DynamicValue::U64(v) => Some(*v),
-            DynamicValue::I64(v) => u64::try_from(*v).ok(),
-            DynamicValue::F64(v) => Some(*v as u64),
-            _ => None,
-        }
-    };
-    Ok(match target_dt {
-        DataType::Int8 => ScalarValue::Int8(as_i64(dv).and_then(|v| i8::try_from(v).ok())),
-        DataType::Int16 => ScalarValue::Int16(as_i64(dv).and_then(|v| i16::try_from(v).ok())),
-        DataType::Int32 => ScalarValue::Int32(as_i64(dv).and_then(|v| i32::try_from(v).ok())),
-        DataType::Date32 => ScalarValue::Date32(as_i64(dv).and_then(|v| i32::try_from(v).ok())),
-        DataType::Int64 => ScalarValue::Int64(as_i64(dv)),
-        DataType::Date64 => ScalarValue::Date64(as_i64(dv)),
-        DataType::Timestamp(unit, tz) => {
-            let v = as_i64(dv);
-            match unit {
-                TimeUnit::Second => ScalarValue::TimestampSecond(v, tz.clone()),
-                TimeUnit::Millisecond => ScalarValue::TimestampMillisecond(v, tz.clone()),
-                TimeUnit::Microsecond => ScalarValue::TimestampMicrosecond(v, tz.clone()),
-                TimeUnit::Nanosecond => ScalarValue::TimestampNanosecond(v, tz.clone()),
-            }
-        }
-        DataType::UInt8 => ScalarValue::UInt8(as_u64(dv).and_then(|v| u8::try_from(v).ok())),
-        DataType::UInt16 => ScalarValue::UInt16(as_u64(dv).and_then(|v| u16::try_from(v).ok())),
-        DataType::UInt32 => ScalarValue::UInt32(as_u64(dv).and_then(|v| u32::try_from(v).ok())),
-        DataType::UInt64 => ScalarValue::UInt64(as_u64(dv)),
-        DataType::Float32 => ScalarValue::Float32(dyn_val_to_f64(dv).map(|v| v as f32)),
-        DataType::Float64 => ScalarValue::Float64(dyn_val_to_f64(dv)),
-        DataType::Utf8 => match dv {
-            DynamicValue::Utf8(s) => ScalarValue::Utf8(Some(s.to_string())),
-            _ => ScalarValue::try_from(target_dt)?,
-        },
-        DataType::LargeUtf8 => match dv {
-            DynamicValue::Utf8(s) => ScalarValue::LargeUtf8(Some(s.to_string())),
-            _ => ScalarValue::try_from(target_dt)?,
-        },
-        DataType::Utf8View => match dv {
-            DynamicValue::Utf8(s) => ScalarValue::Utf8View(Some(s.to_string())),
-            _ => ScalarValue::try_from(target_dt)?,
-        },
-        DataType::Binary => match dv {
-            DynamicValue::Bytes(b) => ScalarValue::Binary(Some(b.to_vec())),
-            _ => ScalarValue::try_from(target_dt)?,
-        },
-        DataType::LargeBinary => match dv {
-            DynamicValue::Bytes(b) => ScalarValue::LargeBinary(Some(b.to_vec())),
-            _ => ScalarValue::try_from(target_dt)?,
-        },
-        DataType::BinaryView => match dv {
-            DynamicValue::Bytes(b) => ScalarValue::BinaryView(Some(b.to_vec())),
-            _ => ScalarValue::try_from(target_dt)?,
-        },
-        _ => ScalarValue::try_from(target_dt)?,
-    })
 }

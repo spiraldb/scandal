@@ -143,14 +143,15 @@ async fn filtered_aggregate_over_estimated_custom_table_needs_no_offsets() {
     }
     let table = EstimatedTable(directory.into_plan().unwrap());
     let total_bytes = storage.total_bytes();
-    let provider = ScandalTableProvider::from_table(
+    let provider = ScandalTableProvider::try_from_table(
         ScandalTable::from_node(Arc::new(table)),
         storage,
         schema(false),
         2 * ROWS as u64,
         total_bytes,
         ScandalTableConfig::new(),
-    );
+    )
+    .unwrap();
     assert_eq!(count_and_sum(provider).await, EXPECTED);
 }
 
@@ -227,13 +228,14 @@ async fn one_node_spans_the_tables_objects() {
         .collect();
     let table = IcebergTable::new(dtype, files);
     let total_bytes = storage.total_bytes();
-    let provider = ScandalTableProvider::from_table(
+    let provider = ScandalTableProvider::try_from_table(
         ScandalTable::from_node(Arc::new(table)),
         storage,
         schema(false),
         2 * ROWS as u64,
         total_bytes,
         ScandalTableConfig::new(),
-    );
+    )
+    .unwrap();
     assert_eq!(count_and_sum(provider).await, EXPECTED);
 }

@@ -8,9 +8,7 @@ use vortex_error::{VortexResult, vortex_err};
 
 use super::{OpenPredicates, ScanRequest};
 use crate::compile::QueryMasks;
-use crate::plan::{
-    ColMask, Field, FieldId, FieldMask, FileProjection, IoCx, LazyNode, Plan, ScanQuery,
-};
+use crate::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, SchemaProjection};
 
 impl ScanRequest {
     /// Expand an opened file as rows of the declared table. This is the
@@ -22,26 +20,24 @@ impl ScanRequest {
         file: &Arc<dyn LazyNode>,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Plan>> {
-        let Some(projection) = FileProjection::try_new(table, file.dtype())? else {
+        let Some(projection) = SchemaProjection::try_new(table, file.dtype())? else {
             if self.folds_from(file.as_ref()) {
                 return Ok(Arc::new(Plan::Lazy(Arc::clone(file))));
             }
             return file.expand(self, io).await;
         };
-        self.expand_projected_file(table, file, &projection, io)
-            .await
+        self.expand_projected_file(file, &projection, io).await
     }
 
     /// Schema resolution is independent of the generation that supplies
     /// predicates, row restrictions and file-relative deletes.
-    pub(in crate::format) async fn expand_projected_file(
+    pub(crate) async fn expand_projected_file(
         &self,
-        table: &DType,
         file: &Arc<dyn LazyNode>,
-        projection: &Arc<FileProjection>,
+        projection: &Arc<SchemaProjection>,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Plan>> {
-        let request = self.physical_request(table, file.dtype(), projection)?;
+        let request = self.physical_request(projection.table_dtype(), file.dtype(), projection)?;
         let plan = file.expand(&request, io).await?;
         projection.apply_file(&plan, &request, io).await
     }
@@ -62,19 +58,9 @@ impl ScanRequest {
         &self,
         table: &DType,
         file: &DType,
-        projection: &FileProjection,
+        projection: &SchemaProjection,
     ) -> VortexResult<Self> {
         let query = self.query_for(table);
-        let mut masks = query.field_masks().to_vec();
-        if let DType::Struct(fields, _) = file {
-            masks.retain(|mask| match mask {
-                FieldMask::All => true,
-                FieldMask::Exact(path) | FieldMask::Prefix(path) => match path.parts().first() {
-                    Some(Field::Name(name)) => fields.find(name).is_some(),
-                    _ => true,
-                },
-            });
-        }
         let mut child = self.clone().with_materialized_fields();
         let ids = |columns: &mut Vec<FieldId>| {
             *columns = columns
@@ -112,9 +98,8 @@ impl ScanRequest {
         let predicates = OpenPredicates::for_file(self, file);
         let filters = predicates.all.iter().map(|c| c.eval.clone()).collect();
         child.region = Some(Arc::new(
-            ScanQuery::from_field_masks(masks)
-                .with_filters(filters)
-                .with_has_opaque_filters(true)
+            projection
+                .input_query(&query, filters)
                 .with_compaction_allowed(
                     query.compaction_allowed() && !child.spec.preserve_positions,
                 ),
