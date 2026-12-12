@@ -42,7 +42,7 @@ use roaring::RoaringTreemap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::budget::SegmentBudget;
 use scandal::compile::{Blueprint, ZoneStats};
-use scandal::format::{FileFormat, ScanNeeds, ScanRequest, ScanTuning};
+use scandal::format::{FileFormat, ScanNeeds, ScanSpec, ScanTuning};
 use scandal::host::HostIoDriver;
 use scandal::io::{PhysicalRead, ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::plan::{
@@ -104,7 +104,7 @@ async fn open_projected(
         &spec,
         |dtype| {
             Ok(
-                ScanRequest::new(Arc::new(Blueprint::compile(dtype, None, cols.clone())?))
+                ScanSpec::new(Arc::new(Blueprint::compile(dtype, None, cols.clone())?))
                     .with_needs(needs)
                     .with_tuning(tuning),
             )
@@ -514,10 +514,10 @@ async fn bench_host_shape_nvme(
         let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            ScanRequest::new(bp),
+            ScanSpec::new(bp),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
-        ));
+        )?);
 
         let rows = match shape {
             HostShape::RawScan => {
@@ -1109,10 +1109,10 @@ async fn bench_dynamic_filter_case(
         )?);
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            ScanRequest::new(bp),
+            ScanSpec::new(bp),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
-        ));
+        )?);
         let published = Arc::new(AtomicBool::new(false));
         let min_k = spec.min_key;
         let max_k = spec.max_key;
@@ -1216,12 +1216,13 @@ async fn open_vortex_zoned_plan_sans_io(
     let mut open_fut = Box::pin(async {
         let mut io_cx = IoCx::new(&scope, &mut sess);
         let node = VortexFileNode::open(&spec, session.clone(), &mut io_cx).await?;
-        let request = ScanRequest::new(Arc::new(Blueprint::compile(
+        let request = ScanSpec::new(Arc::new(Blueprint::compile(
             node.dtype(),
             None,
             ColMask::all(),
         )?))
-        .with_tuning(morsels_of(if is_cloud { 65_536 } else { 8_192 }));
+        .with_tuning(morsels_of(if is_cloud { 65_536 } else { 8_192 }))
+        .into_request(scandal::compile::EvidenceEvaluator::default_session());
         let plan = node.expand(&request, &mut io_cx).await?;
         Ok::<_, vortex::error::VortexError>((node.footer().clone(), plan))
     });
@@ -1493,10 +1494,10 @@ async fn bench_row_limit_case(
         let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
         let mut builder = Scan::builder_with_scheduler(
             plan,
-            ScanRequest::new(bp),
+            ScanSpec::new(bp),
             Arc::clone(&scheduler),
             order_mode,
-        );
+        )?;
         if let Some(lim) = row_limit {
             builder = builder.with_row_limit(lim);
         }
@@ -2070,10 +2071,10 @@ async fn bench_orc_1rtt_vs_multi_rtt(
         let plan = Plan::try_from_partitions(orc_dtype.clone(), children)?;
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            ScanRequest::new(Arc::clone(&bp)),
+            ScanSpec::new(Arc::clone(&bp)),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
-        ));
+        )?);
         let mut stream = RecordBatchStream::new(scan, 4, Arc::clone(&host_drv));
         let mut rows = 0usize;
         while let Some(item) = stream.next().await {
@@ -2353,10 +2354,10 @@ async fn bench_four_format_unified_stream(
 
         let scan = Arc::new(Scan::open_with_scheduler(
             unified_root,
-            ScanRequest::new(Arc::clone(&bp)),
+            ScanSpec::new(Arc::clone(&bp)),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
-        ));
+        )?);
 
         // Stream ALL 4 formats through unified `RecordBatchStream` — zero format-specific host code!
         let mut got_rows = 0usize;

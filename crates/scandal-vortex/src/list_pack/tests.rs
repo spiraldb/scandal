@@ -178,7 +178,7 @@ fn listview_lowering_preserves_out_of_order_overlapping_and_nullable_views() -> 
     let segment_map: Arc<[SegmentSpec]> = Arc::from(specs);
     let scan_views = |bp: Blueprint, selection| -> VortexResult<ArrayRef> {
         let bp = Arc::new(bp);
-        let request = scandal::format::ScanRequest::new(bp);
+        let request = scandal::format::ScanSpec::new(bp);
         let plan = VortexLowerCx::new(
             &registry,
             Arc::new(UnreachableSegmentSource),
@@ -189,7 +189,10 @@ fn listview_lowering_preserves_out_of_order_overlapping_and_nullable_views() -> 
         )
         .lower_selected(
             &lv_layout,
-            request.query_for(lv_layout.dtype()),
+            request
+                .clone()
+                .into_request(scandal::compile::EvidenceEvaluator::default_session())
+                .query_for(lv_layout.dtype()),
             None,
             selection,
             Arc::clone(&shared_state),
@@ -199,7 +202,7 @@ fn listview_lowering_preserves_out_of_order_overlapping_and_nullable_views() -> 
             request,
             Arc::new(IoScheduler::new(IoLimits::unlimited(), None)),
             OrderMode::RowOrdered,
-        )
+        )?
         .with_session(session.clone())
         .start();
         let mut worker = scan.worker();
@@ -363,10 +366,10 @@ fn listview_s3_batches_metadata_and_speculatively_prefetches_elements_in_one_wav
         let bp = Arc::new(Blueprint::project_all(&list_dtype, None));
         let scan = Scan::builder_with_scheduler(
             plan,
-            scandal::format::ScanRequest::new(bp),
+            scandal::format::ScanSpec::new(bp),
             Arc::clone(&sched),
             OrderMode::RowOrdered,
-        )
+        )?
         .with_session(session.clone())
         .with_late_materialization_mode(mode)
         .start();

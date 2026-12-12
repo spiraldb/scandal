@@ -18,7 +18,7 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::io::IoRequest;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, BoundExpression, EvalCx, EvidenceCost, EvidenceSource,
@@ -141,9 +141,9 @@ fn exact_hits_survive_partial_zone_folding_and_missing_metadata() -> VortexResul
             };
             let scan = Scan::open(
                 Arc::new(plan),
-                ScanRequest::new(Arc::new(query)),
+                ScanSpec::new(Arc::new(query)),
                 OrderMode::Unordered,
-            );
+            )?;
             let mut worker = scan.worker();
             for step in 0..256 {
                 if matches!(worker.step()?, Progress::Done) {
@@ -216,9 +216,9 @@ fn later_metadata_does_not_win_first_over_earlier_data() -> VortexResult<()> {
     };
     let scan = Scan::open(
         Arc::new(plan),
-        ScanRequest::new(Arc::new(query)),
+        ScanSpec::new(Arc::new(query)),
         OrderMode::Unordered,
-    );
+    )?;
     let mut worker = scan.worker();
     for _ in 0..256 {
         if matches!(worker.step()?, Progress::Done) {
@@ -288,13 +288,9 @@ fn signed_sum_keeps_the_earlier_negative_term_before_the_overflow_boundary() -> 
     };
     let order = PriorityOrder::descending(root().bind(plan.dtype())?).with_min_zone_rows(1);
     let plan = Arc::new(plan);
-    let request = Arc::new(ScanRequest::new(Arc::new(query)));
+    let request = ScanSpec::new(Arc::new(query));
     for ranked in [false, true] {
-        let builder = Scan::builder(
-            Arc::clone(&plan),
-            Arc::clone(&request),
-            OrderMode::Unordered,
-        );
+        let builder = Scan::builder(Arc::clone(&plan), request.clone(), OrderMode::Unordered)?;
         let scan = if ranked {
             builder.with_priority_order(order.clone())
         } else {

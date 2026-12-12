@@ -42,14 +42,4 @@ impl Plan {
             | Self::Empty { .. } => false,
         }
     }
-
-    /// Whether a scan places the plan's pieces straight on its frontier, with no root piece to
-    /// scout first.
-    #[must_use]
-    pub fn starts_fanned_out(&self) -> bool {
-        match self {
-            Self::RowSequence(seq) => seq.region_count() > 1,
-            _ => false,
-        }
-    }
 }

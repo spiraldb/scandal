@@ -26,7 +26,7 @@ mod tests {
     use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
     use scandal::compile::Blueprint;
-    use scandal::format::{IndexProbeCounters, PrunedZones, ScanNeeds, ScanRequest, ScanTuning};
+    use scandal::format::{IndexProbeCounters, PrunedZones, ScanNeeds, ScanSpec, ScanTuning};
     use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity};
     use scandal::plan::{
         DeleteSource, EvalCx, FieldId, IoCx, LazyNode, LeafNode, Plan, ReadBuffers, RowSet, bound,
@@ -114,7 +114,8 @@ mod tests {
             }],
         );
         let filter = bound::eq(bound::root(dtype.clone()), bound::lit(999_i64));
-        let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))));
+        let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))))
+            .into_request(scandal::compile::EvidenceEvaluator::default_session());
         let expanded = rt.block_on(snap.expand(&request, &mut io))?;
         assert_eq!(expanded.row_count(), 0);
         assert_eq!(pruned_calls.load(Ordering::Relaxed), 0);
@@ -176,7 +177,7 @@ mod tests {
         let deletes = Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![1, 3])));
         let deleted_plan = Arc::new(Plan::Deleted { data, deletes });
         let bp = Arc::new(Blueprint::project_all(&dtype, None));
-        let scan = Scan::open(deleted_plan, ScanRequest::new(bp), OrderMode::RowOrdered);
+        let scan = Scan::open(deleted_plan, ScanSpec::new(bp), OrderMode::RowOrdered)?;
         let mut w = scan.worker();
         let mut got = Vec::new();
         let mut ctx = ExecutionCtx::new(vortex_session::VortexSession::empty());
@@ -219,8 +220,8 @@ mod tests {
                 request: &'a scandal::format::ScanRequest,
                 _io: &'a mut IoCx<'_>,
             ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-                assert_eq!(request.needs.finest_zones, [FieldId(0)]);
-                assert_eq!(request.tuning.expected_workers, 7);
+                assert_eq!(request.needs().finest_zones, [FieldId(0)]);
+                assert_eq!(request.tuning().expected_workers, 7);
                 if let Some(probes) = &request.index_probes {
                     probes.record_probe();
                 }
@@ -254,9 +255,7 @@ mod tests {
         let filter = bound::gt(bound::root(dtype.clone()), bound::lit(50_i64));
         let probes = Arc::new(IndexProbeCounters::default());
         let pruned = Arc::new(PrunedZones::default());
-        let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))))
-            .with_index_probes(Arc::clone(&probes))
-            .with_pruned(Arc::clone(&pruned))
+        let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))))
             .with_needs(ScanNeeds {
                 finest_zones: vec![FieldId(0)],
                 ..ScanNeeds::default()
@@ -264,7 +263,10 @@ mod tests {
             .with_tuning(ScanTuning {
                 expected_workers: 7,
                 ..ScanTuning::default()
-            });
+            })
+            .into_request(scandal::compile::EvidenceEvaluator::default_session())
+            .with_index_probes(Arc::clone(&probes))
+            .with_pruned(Arc::clone(&pruned));
 
         let pruned_del_calls = Arc::new(AtomicUsize::new(0));
         let f0_filters = Arc::new(AtomicUsize::new(99));
@@ -511,7 +513,8 @@ mod tests {
                 delete_source: Some(Arc::new(chained_ok)),
             }],
         );
-        let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
+        let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)))
+            .into_request(scandal::compile::EvidenceEvaluator::default_session());
         let exp_ok = rt.block_on(snap_identified.expand(&request, &mut io))?;
         let Plan::RowSequence(scandal::plan::RowSequence::Stored(c_ok)) = exp_ok.as_ref() else {
             vortex_bail!("expected Plan::RowSequence");

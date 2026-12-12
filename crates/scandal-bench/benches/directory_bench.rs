@@ -10,7 +10,7 @@ use divan::Bencher;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use scandal::compile::Blueprint;
-use scandal::format::{Directory, FileFormat, ScanRequest};
+use scandal::format::{Directory, FileFormat, ScanRequest, ScanSpec};
 use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
 use scandal::plan::{IoCx, LazyNode, Plan};
 use vortex_array::dtype::{DType, Nullability, PType};
@@ -104,7 +104,8 @@ fn build(bencher: Bencher<'_, '_>, files: usize) {
 fn expand_files(bencher: Bencher<'_, '_>, files: usize) {
     let objects = objects(files);
     let format: Arc<dyn FileFormat> = Arc::new(StubFormat(dtype()));
-    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype(), None)));
+    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype(), None)))
+        .into_request(scandal::compile::EvidenceEvaluator::default_session());
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     bencher
         .with_inputs(|| directory(files, &objects, &format))

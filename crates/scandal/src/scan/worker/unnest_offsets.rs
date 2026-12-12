@@ -15,7 +15,7 @@ impl Worker {
         let mut reqs = Vec::new();
         super::unnest::collect_unnest_offsets_reads(
             &state,
-            &self.planner.request.blueprint,
+            self.planner.request.blueprint(),
             &target,
             &state.lease.live_rows,
             &mut reqs,
@@ -75,14 +75,14 @@ impl Worker {
         if self.shared.cancelled.load(Ordering::Acquire) || self.shared.output.is_done() {
             return self.finish_terminal_empty_unnest(state);
         }
-        let Some(cu) = self.planner.request.blueprint.compiled_unnest().cloned() else {
+        let Some(cu) = self.planner.request.blueprint().compiled_unnest().cloned() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
         let has_elem_or_post_filter = !cu.elem_conjuncts.is_empty()
             || self
                 .planner
                 .request
-                .blueprint
+                .blueprint()
                 .unnest_spec()
                 .is_some_and(|s| s.post_filter.is_some());
         let page_raw_rows = if has_elem_or_post_filter {
@@ -98,7 +98,8 @@ impl Worker {
         let rem_offsets = (!offsets_plan.is_exhausted()).then(|| Box::new(offsets_plan));
 
         if !page_offsets.raw_elem_rows.is_empty() && !cu.elem_conjuncts.is_empty() {
-            let elem_conjuncts = snapshot_elem_conjuncts(&cu.elem_conjuncts, &self.shared.session);
+            let elem_conjuncts =
+                snapshot_elem_conjuncts(&cu.elem_conjuncts, self.shared.request.session());
             let sync_res = {
                 let mut io_cx = IoCx::new(&self.shared.io_scope, &mut self.io_session);
                 super::unnest::try_prune_elem_zones_sync(
@@ -165,7 +166,7 @@ impl Worker {
         elem_rows: RowSet,
         bufs: &ReadBuffers,
     ) -> VortexResult<()> {
-        let Some(cu) = self.planner.request.blueprint.compiled_unnest().cloned() else {
+        let Some(cu) = self.planner.request.blueprint().compiled_unnest().cloned() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
         if elem_rows.is_empty() && rem_offsets.is_none() && !offsets_plan.has_any_synth_null {

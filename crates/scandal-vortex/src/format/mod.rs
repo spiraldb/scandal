@@ -237,7 +237,7 @@ impl<'a> VortexScanParams<'a> {
     /// carries no [`ScanQuery`].
     #[must_use]
     pub fn for_request(request: &'a ScanRequest, dtype: &DType) -> Self {
-        let (needs, tuning) = (&request.needs, &request.tuning);
+        let (needs, tuning) = (request.needs(), request.tuning());
         let one_zone_per_morsel = request.ranks_dynamic_zones() || needs.ordered.is_some();
         let prune = request.allows_open_pruning();
         Self {
@@ -254,7 +254,7 @@ impl<'a> VortexScanParams<'a> {
             prefer_natural_chunks: tuning.target_morsel_rows.is_none() && !one_zone_per_morsel,
             one_zone_per_morsel,
             expected_workers: tuning.expected_workers,
-            deletes: request.deletes.as_ref(),
+            deletes: request.deletes(),
         }
     }
 }
@@ -271,7 +271,7 @@ impl VortexFileNode {
             let mut params = VortexScanParams::for_request(request, self.dtype());
             // An ordered scan over fine zones gets one morsel per zone of the key's zone map,
             // so each morsel lines up with the zone statistics `zone_aggregates` answers from.
-            if let Some(ordered) = request.needs.ordered
+            if let Some(ordered) = request.needs().ordered
                 && ordered.fine_zones
                 && params.target_morsel_rows.is_none()
                 && let Some(zone_len) = self.zone_len(ordered.column)

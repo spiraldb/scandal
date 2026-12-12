@@ -12,7 +12,7 @@ impl Worker {
             && self
                 .planner
                 .request
-                .blueprint
+                .blueprint()
                 .conjuncts
                 .iter()
                 .zip(self.planner.updates.iter())
@@ -32,7 +32,7 @@ impl Worker {
             columns: mut needed_cols,
             projection,
         } = FieldDemand::choose(
-            &self.planner.request.blueprint,
+            self.planner.request.blueprint(),
             self.planner.residuals(&state.satisfaction),
         );
         if projection == Projection::FoldAggregates
@@ -46,7 +46,7 @@ impl Worker {
             if let Some(inputs) = &mut state.aggregate_inputs {
                 if residual {
                     // Read and decode the same shared batch across I/O resumes.
-                    inputs.columns = self.planner.request.blueprint.masks.with_filters(
+                    inputs.columns = self.planner.request.blueprint().masks.with_filters(
                         &inputs.columns,
                         state.lease.plan.dtype(),
                         self.planner.residuals(&state.satisfaction).remaining(),
@@ -68,7 +68,7 @@ impl Worker {
                     return Ok(());
                 }
                 if let Some((values_plan, key_dtype)) = FieldDemand::distinct_values(
-                    &self.planner.request.blueprint,
+                    self.planner.request.blueprint(),
                     &state.lease.plan,
                     state.lease.live_rows.len(),
                 )? {
@@ -82,7 +82,7 @@ impl Worker {
             }
             Projection::Unnest => {
                 if !self.needs_nested_parent_decode(&state.lease.plan)
-                    && let Some(spec) = self.planner.request.blueprint.unnest_spec()
+                    && let Some(spec) = self.planner.request.blueprint().unnest_spec()
                     && let Some(target) = super::unnest::try_resolve_unnest_list_target(
                         &state.lease.plan,
                         &spec.list_path,
@@ -107,7 +107,7 @@ impl Worker {
             Some(inputs) => inputs.columns.clone(),
             None => {
                 FieldDemand::choose(
-                    &self.planner.request.blueprint,
+                    self.planner.request.blueprint(),
                     self.planner.residuals(&state.satisfaction),
                 )
                 .columns
@@ -125,7 +125,7 @@ impl Worker {
     ) -> VortexResult<()> {
         let masks = masks_for_plan(&state.lease.plan, &needed_cols);
         if state.has_ready_unresolved_lists(
-            &self.planner.request.blueprint,
+            self.planner.request.blueprint(),
             &state.lease.plan,
             &state.lease.live_rows,
             &masks,
@@ -146,7 +146,7 @@ impl Worker {
 
         if check_missing_reads {
             let mut reqs = Vec::new();
-            let bp = &self.planner.request.blueprint;
+            let bp = self.planner.request.blueprint();
             if let Some(inputs) = &state.aggregate_inputs
                 && !self.planner.residuals(&state.satisfaction).any_remaining()
             {
@@ -188,7 +188,7 @@ impl Worker {
 
         let mut uncached_nested = Vec::new();
         state.collect_uncached_nested_nodes(
-            &self.planner.request.blueprint,
+            self.planner.request.blueprint(),
             &state.lease.plan,
             &state.lease.live_rows,
             &masks,
@@ -212,7 +212,7 @@ impl Worker {
         let val_rows = values_plan.dictionary_value_rows()?;
         let mut reqs = Vec::new();
         state.collect_reads(
-            &self.planner.request.blueprint,
+            self.planner.request.blueprint(),
             &values_plan,
             &val_rows,
             &mut reqs,
@@ -242,7 +242,7 @@ impl Worker {
         let val_rows = values_plan.dictionary_value_rows()?;
         let mut uncached_nested = Vec::new();
         state.collect_uncached_nested_nodes(
-            &self.planner.request.blueprint,
+            self.planner.request.blueprint(),
             &values_plan,
             &val_rows,
             &[FieldMask::All],

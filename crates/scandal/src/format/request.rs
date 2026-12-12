@@ -10,9 +10,9 @@ use predicates::OpenPredicates;
 #[cfg(test)]
 mod tests;
 
-use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use vortex_session::VortexSession;
 
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail};
@@ -53,9 +53,62 @@ impl ScanSpec {
         &self.blueprint
     }
 
-    pub(crate) fn bind(self) -> ScanRequest {
+    /// Bind an engine's compiled query with default requirements.
+    #[must_use]
+    pub fn new(blueprint: Arc<Blueprint>) -> Self {
+        ScanSpec {
+            blueprint,
+            table_dtype: None,
+            require_field_tables: false,
+            needs: ScanNeeds::default(),
+            tuning: ScanTuning::default(),
+            deletes: None,
+        }
+    }
+
+    /// Resolve the compiled dependencies against a table schema before file expansion.
+    #[must_use]
+    pub fn with_table_dtype(mut self, dtype: DType) -> Self {
+        self.table_dtype = Some(dtype);
+        self
+    }
+
+    /// Replaces what the request needs of the plan.
+    #[must_use]
+    pub fn with_needs(mut self, needs: ScanNeeds) -> Self {
+        self.needs = needs;
+        self
+    }
+
+    /// Replaces how the request would like the plan laid out.
+    #[must_use]
+    pub fn with_tuning(mut self, tuning: ScanTuning) -> Self {
+        self.tuning = tuning;
+        self
+    }
+
+    /// Deletes `deletes`, in file row ordinals, from the planned file.
+    #[must_use]
+    pub fn with_deletes(mut self, deletes: Arc<dyn DeleteSource>) -> Self {
+        self.deletes = Some(deletes);
+        self
+    }
+
+    /// Snapshot predicates for a standalone format operation, outside a scan.
+    /// To run a scan, pass the specification directly to the scan builder.
+    #[must_use]
+    pub fn into_request(self, session: &VortexSession) -> ScanRequest {
+        let mut request = self.for_execution(session);
+        request.open = OpenPredicates::snapshot(request.blueprint(), session);
+        request
+    }
+
+    /// Workers bind the open predicates when planning the first region
+    /// of a generation. Do not read a live predicate just to discard it.
+    pub(crate) fn for_execution(self, session: &VortexSession) -> ScanRequest {
         ScanRequest {
-            open: OpenPredicates::snapshot(&self.blueprint),
+            open: None,
+            session: session.clone(),
             spec: self,
             region: None,
             bound_merges: None,
@@ -66,12 +119,20 @@ impl ScanSpec {
     }
 }
 
-/// A query bound for expansion. Formats read the immutable [`ScanSpec`]
-/// through the request and obtain a derived region view with [`Self::query_for`].
-/// Counters and host callbacks belong only to this execution.
+/// A snapshot for format expansion. A child can carry proofs and physical
+/// ordinals that hold only inside that region. It cannot start a scan.
+///
+/// ```compile_fail,E0308
+/// use scandal::format::{Layout, ScanRequest};
+/// use scandal::OrderMode;
+/// fn restart(layout: &Layout, view: ScanRequest) {
+///     let _ = layout.plan(view, OrderMode::Unordered);
+/// }
+/// ```
 #[derive(Clone, Debug)]
 pub struct ScanRequest {
-    pub(crate) spec: ScanSpec,
+    spec: ScanSpec,
+    session: VortexSession,
     region: Option<Arc<ScanQuery>>,
     /// Execution-local refinement of the compiled merge laws, indexed by
     /// output measure. No allocation when the physical input adds no proof.
@@ -84,67 +145,58 @@ pub struct ScanRequest {
     pub pruned: Option<Arc<PrunedZones>>,
 }
 
-impl Deref for ScanRequest {
-    type Target = ScanSpec;
-
-    fn deref(&self) -> &Self::Target {
-        &self.spec
-    }
-}
-
 impl ScanRequest {
+    /// The compiled query. For scoped inputs and proofs use [Self::query_for].
+    #[must_use]
+    pub fn blueprint(&self) -> &Arc<Blueprint> {
+        self.spec.blueprint()
+    }
+
+    /// Requirements in this region's physical coordinates.
+    #[must_use]
+    pub fn needs(&self) -> &ScanNeeds {
+        &self.spec.needs
+    }
+
+    /// Layout preferences for this expansion.
+    #[must_use]
+    pub fn tuning(&self) -> &ScanTuning {
+        &self.spec.tuning
+    }
+
+    /// File-relative deletes still owned by this region.
+    #[must_use]
+    pub fn deletes(&self) -> Option<&Arc<dyn DeleteSource>> {
+        self.spec.deletes.as_ref()
+    }
+
+    /// Session used for predicate binding and evaluation in this execution.
+    #[must_use]
+    pub fn session(&self) -> &VortexSession {
+        &self.session
+    }
+
+    pub(crate) fn clear_zone_order(&mut self) {
+        self.spec.tuning.zone_order = None;
+    }
+
     /// A rank key warrants keeping zones independently addressable when
     /// the consumer can tighten a predicate on that same column.
     #[must_use]
     pub fn ranks_dynamic_zones(&self) -> bool {
-        self.tuning
+        self.spec
+            .tuning
             .zone_order
-            .is_some_and(|key| self.needs.dynamic_zone_cols.contains(&key.column))
-    }
-
-    /// Bind an engine's compiled query with default requirements.
-    #[must_use]
-    pub fn new(blueprint: Arc<Blueprint>) -> Self {
-        ScanSpec {
-            blueprint,
-            table_dtype: None,
-            require_field_tables: false,
-            needs: ScanNeeds::default(),
-            tuning: ScanTuning::default(),
-            deletes: None,
-        }
-        .bind()
-    }
-
-    /// The consumer rewrites field tables synchronously after expanding a file.
-    /// Preserve lazy partitions, but expose each partition's fields when it is
-    /// materialized. A positional scan alone does not require this.
-    #[must_use]
-    pub fn with_materialized_fields(mut self) -> Self {
-        self.spec.require_field_tables = true;
-        self
+            .is_some_and(|key| self.spec.needs.dynamic_zone_cols.contains(&key.column))
     }
 
     /// Whether the consumer needs to inspect fields before worker execution.
     #[must_use]
     pub fn requires_field_tables(&self) -> bool {
-        self.require_field_tables
-            || self.tuning.random_access
-            || self.needs.ordered.is_some()
-            || !self.needs.finest_zones.is_empty()
-    }
-
-    /// Resolve the compiled dependencies against a table schema before file expansion.
-    #[must_use]
-    pub fn with_table_dtype(mut self, dtype: DType) -> Self {
-        self.spec.table_dtype = Some(dtype);
-        self
-    }
-
-    /// An expansion view may contain ancestor proofs that hold only for
-    /// selected rows. It cannot authorize a new scan over an entire root.
-    pub(crate) fn is_region(&self) -> bool {
-        self.region.is_some()
+        self.spec.require_field_tables
+            || self.spec.tuning.random_access
+            || self.spec.needs.ordered.is_some()
+            || !self.spec.needs.finest_zones.is_empty()
     }
 
     /// Predicates for opening this region, derived solely from the compiled query.
@@ -152,7 +204,7 @@ impl ScanRequest {
     pub fn open_conjuncts(&self) -> &[CompiledConjunct] {
         self.open
             .as_ref()
-            .map_or(&self.blueprint.conjuncts, |open| &open.all)
+            .map_or(&self.spec.blueprint.conjuncts, |open| &open.all)
     }
 
     /// Static predicates in this region for attributing zone pruning.
@@ -176,8 +228,9 @@ impl ScanRequest {
     /// no row address is projected.
     #[must_use]
     pub fn requires_positions(&self) -> bool {
-        self.needs.row_address
+        self.spec.needs.row_address
             || self
+                .spec
                 .needs
                 .ordered
                 .is_some_and(|order| order.verify_within_zones)
@@ -204,7 +257,9 @@ impl ScanRequest {
             .region
             .clone()
             .unwrap_or_else(|| Arc::new(self.root_demand(dtype)));
-        if self.deletes.is_some() && (!query.has_opaque_filters() || query.compaction_allowed()) {
+        if self.spec.deletes.is_some()
+            && (!query.has_opaque_filters() || query.compaction_allowed())
+        {
             query = Arc::new(Arc::unwrap_or_clone(query).with_row_restriction());
         } else if self.requires_positions() && query.compaction_allowed() {
             query = Arc::new(Arc::unwrap_or_clone(query).preserve_positions());
@@ -214,8 +269,8 @@ impl ScanRequest {
 
     fn root_demand(&self, dtype: &DType) -> ScanQuery {
         let query = ScanQuery::from_snapshots(
-            &self.blueprint,
-            self.table_dtype.as_ref().unwrap_or(dtype),
+            &self.spec.blueprint,
+            self.spec.table_dtype.as_ref().unwrap_or(dtype),
             self.open_conjuncts(),
         );
         if self.requires_positions() {
@@ -228,7 +283,7 @@ impl ScanRequest {
     /// Use after a format has incorporated this file's deletes into its physical plan.
     /// Reapplying the mask to a compacted child would use the wrong coordinates.
     #[must_use]
-    pub fn after_file_expansion(mut self) -> Self {
+    pub(crate) fn after_file_expansion(mut self) -> Self {
         self.spec.deletes = None;
         self
     }
@@ -238,10 +293,13 @@ impl ScanRequest {
     /// it just opened leaves such a child lazy, so the scan folds it without reading.
     #[must_use]
     pub fn folds_from(&self, node: &dyn LazyNode) -> bool {
-        self.summary_requests(self.blueprint.residuals(&[]), self.deletes.is_some())
-            .is_some_and(|requests| {
-                (0..requests.len()).all(|slot| self.summary_partial(slot, node).is_some())
-            })
+        self.summary_requests(
+            self.spec.blueprint.residuals(&[]),
+            self.spec.deletes.is_some(),
+        )
+        .is_some_and(|requests| {
+            (0..requests.len()).all(|slot| self.summary_partial(slot, node).is_some())
+        })
     }
 
     /// A whole-node summary only proves output for an unrestricted aggregate.
@@ -251,7 +309,7 @@ impl ScanRequest {
         residuals: ResidualConjuncts<'_>,
         pending_deletes: bool,
     ) -> Option<&[AggRequest]> {
-        if !self.blueprint.is_aggregate()
+        if !self.spec.blueprint.is_aggregate()
             || pending_deletes
             || residuals.any_remaining()
             || self
@@ -261,7 +319,7 @@ impl ScanRequest {
         {
             return None;
         }
-        Some(self.blueprint.aggregates())
+        Some(self.spec.blueprint.aggregates())
     }
 
     /// Counts the zones nodes prune while expanding in `pruned`.
@@ -286,20 +344,6 @@ impl ScanRequest {
         self
     }
 
-    /// Replaces what the request needs of the plan.
-    #[must_use]
-    pub fn with_needs(mut self, needs: ScanNeeds) -> Self {
-        self.spec.needs = needs;
-        self
-    }
-
-    /// Replaces how the request would like the plan laid out.
-    #[must_use]
-    pub fn with_tuning(mut self, tuning: ScanTuning) -> Self {
-        self.spec.tuning = tuning;
-        self
-    }
-
     /// Bind a table's delete source before expanding the underlying file. Synchronous
     /// consumers need the full mask before even deferred chunks take their slices.
     pub async fn bind_file_deletes(
@@ -308,24 +352,19 @@ impl ScanRequest {
         row_count: u64,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Self> {
-        if self.deletes.is_some() {
+        if self.spec.deletes.is_some() {
             vortex_bail!(
                 "combine external and table file deletes in the same physical domain before expansion"
             );
         }
-        let deletes = if self.needs.preload_deletes {
+        let deletes = if self.spec.needs.preload_deletes {
             deletes.preload(row_count, io).await?
         } else {
             deletes
         };
-        Ok(self.clone().with_deletes(deletes))
-    }
-
-    /// Deletes `deletes`, in file row ordinals, from the planned file.
-    #[must_use]
-    pub fn with_deletes(mut self, deletes: Arc<dyn DeleteSource>) -> Self {
-        self.spec.deletes = Some(deletes);
-        self
+        let mut child = self.clone();
+        child.spec.deletes = Some(deletes);
+        Ok(child)
     }
 }
 

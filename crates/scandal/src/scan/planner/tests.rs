@@ -11,7 +11,7 @@ use super::fields::{FieldDemand, Projection};
 use super::fold::AggregateDemand;
 use super::{EvidenceScope, Planner};
 use crate::compile::{Blueprint, EvidenceEvaluator};
-use crate::format::ScanRequest;
+use crate::format::ScanSpec;
 use crate::plan::{
     AggRequest, CompareOperator, ConjunctSatisfaction, EvidenceCost, IndexEvidence, LayoutOutput,
     PredicateId, RowSet, col, dynamic, is_null, lit, lt,
@@ -92,7 +92,10 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
     let session = EvidenceEvaluator::default_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let mut planner = Planner::new(
-        Arc::new(ScanRequest::new(Arc::clone(&bp))),
+        Arc::new(
+            ScanSpec::new(Arc::clone(&bp))
+                .into_request(crate::compile::EvidenceEvaluator::default_session()),
+        ),
         session,
         &mut ctx,
     );
@@ -232,7 +235,10 @@ fn equal_length_residuals_retain_their_compiled_slots_across_updates() -> Vortex
     let session = EvidenceEvaluator::default_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let mut planner = Planner::new(
-        Arc::new(ScanRequest::new(Arc::clone(&bp))),
+        Arc::new(
+            ScanSpec::new(Arc::clone(&bp))
+                .into_request(crate::compile::EvidenceEvaluator::default_session()),
+        ),
         session,
         &mut ctx,
     );

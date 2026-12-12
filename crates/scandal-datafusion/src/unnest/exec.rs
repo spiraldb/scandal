@@ -30,7 +30,6 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use datafusion_physical_expr_common::physical_expr::is_volatile;
 use scandal::compile::Blueprint;
 use scandal::plan::{Emit, FieldId, FieldPath, UnnestNullHandling, UnnestSpec};
-use scandal::scan::OrderMode;
 use vortex_array::dtype::DType;
 use vortex_datafusion::convert::{DefaultExpressionConverter, ExpressionConverter};
 use vortex_expr::{Expression, and_collect};
@@ -188,21 +187,16 @@ impl ScandalUnnestExec {
     async fn init_shared_state(&self) -> DFResult<SharedScanState> {
         let open_dyn = extract_open_time_dynamic_pruning(self.source.dynamic_filters());
 
-        let opened = self
-            .source
-            .open_plan_for_custom_blueprint(
-                &[],
-                &[],
-                self.out_partitions,
-                &open_dyn,
-                |dt, preds| self.compile_blueprint_for_dtype(dt, preds),
-            )
-            .await?;
+        let opened = self.source.open_plan_for_custom_blueprint(
+            &[],
+            &[],
+            self.out_partitions,
+            &open_dyn,
+            |dt, preds| self.compile_blueprint_for_dtype(dt, preds),
+        )?;
 
-        let scan = opened
-            .scan_builder(&self.source, OrderMode::Unordered)?
-            .start();
-        Ok(SharedScanState::new(Arc::new(scan), opened.io, None))
+        let scan = opened.builder.start();
+        Ok(SharedScanState::new(Arc::new(scan), opened.io))
     }
 
     fn clone_for_stream(&self) -> Self {

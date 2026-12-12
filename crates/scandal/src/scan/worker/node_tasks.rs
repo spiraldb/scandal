@@ -190,7 +190,7 @@ impl Worker {
         let args = UnnestElemZonesTaskArgs {
             elem_rows,
             elem_conjuncts,
-            session: self.shared.session.clone(),
+            session: self.shared.request.session().clone(),
         };
         NodeTask::new_in_scope(
             elem_plan,

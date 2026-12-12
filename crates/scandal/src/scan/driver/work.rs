@@ -23,6 +23,7 @@ use crate::scan::scheduling::observe::Observer;
 
 #[derive(Debug, Default)]
 pub(super) struct WorkConfig {
+    pub(super) index: Option<Arc<dyn crate::plan::RegionIndex>>,
     pub(super) observer: Option<Arc<Observer>>,
     pub(super) object_binding: Option<Arc<dyn ObjectBinding>>,
     pub(super) options: ScanOptions,
@@ -34,12 +35,10 @@ pub(super) struct WorkConfig {
 pub(in crate::scan) struct Work {
     pub(in crate::scan) observer: Option<Arc<Observer>>,
     pub(in crate::scan) partials: Option<Arc<PartialWindow>>,
-    pub(in crate::scan) binding_error: Option<&'static str>,
     pub(in crate::scan) frontier: Arc<Frontier>,
     pub(in crate::scan) steal_pool: Arc<StealPool>,
     pub(in crate::scan) scheduler: Arc<IoScheduler>,
     pub(in crate::scan) io_scope: Arc<IoScope>,
-    pub(in crate::scan) session: VortexSession,
     pub(in crate::scan) canonical_slots: Arc<CanonicalSlots>,
     pub(in crate::scan) dict_filter_cache: SharedDictFilterCache,
     pub(in crate::scan) ewma: Arc<ConjunctEwmaTable>,
@@ -75,7 +74,6 @@ impl Work {
         scheduler: Arc<IoScheduler>,
         output: OutputControl,
         config: WorkConfig,
-        binding_error: Option<&'static str>,
     ) -> Self {
         let scope = scheduler.scope().with_cancellation_group();
         let io_scope = Arc::new(match config.object_binding {
@@ -86,14 +84,10 @@ impl Work {
         Self {
             observer: config.observer,
             partials: None,
-            binding_error,
             frontier,
             steal_pool: StealPool::new(),
             scheduler,
             io_scope,
-            session: config
-                .session
-                .unwrap_or_else(|| crate::scan::worker::WORKER_SESSION.clone()),
             canonical_slots: config.canonical_slots.unwrap_or_default(),
             dict_filter_cache: Arc::new(crate::scan::compute::ShardedDictFilterCache::new()),
             ewma: config.ewma.unwrap_or_default(),

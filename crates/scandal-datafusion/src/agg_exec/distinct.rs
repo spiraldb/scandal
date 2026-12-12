@@ -220,7 +220,7 @@ mod tests {
     use std::cell::Cell;
 
     use scandal::compile::Blueprint;
-    use scandal::format::ScanRequest;
+    use scandal::format::ScanSpec;
     use scandal::plan::{AggRequest, AggregateFnVTableExt, RowIdLeaf};
     use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -250,7 +250,7 @@ mod tests {
             );
             let bp = Blueprint::compile_aggregates(None, vec![request])
                 .with_reorderable_aggregates(|req| req.func.is::<DistinctCount>());
-            let scan = Scan::builder(root, ScanRequest::new(Arc::new(bp)), OrderMode::Unordered)
+            let scan = Scan::builder(root, ScanSpec::new(Arc::new(bp)), OrderMode::Unordered)?
                 .start_partials(MAX_INPUT_ROWS)?;
             let mut worker = scan.worker();
             let mut ctx = ExecutionCtx::new(scan.session().clone());

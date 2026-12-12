@@ -75,7 +75,7 @@ impl Worker {
             self.agg_state.swap_selectors(scratch);
         }
         if let Some((meta, count)) = cache {
-            let bp = &self.planner.request.blueprint;
+            let bp = self.planner.request.blueprint();
             let mut local = ScanAggState::try_new(bp.aggregates())?;
             fold(&mut local, &mut self.exec_ctx)?;
             if let Ok(partials) = local.export_partials() {

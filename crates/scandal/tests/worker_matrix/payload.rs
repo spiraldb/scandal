@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::io::{
     ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, PhysicalRead, PhysicalReadId,
     ReadResult, ReadTarget,
@@ -140,10 +140,10 @@ fn trial(
             row_count: 1,
             fields,
         }),
-        ScanRequest::new(Arc::new(query)),
+        ScanSpec::new(Arc::new(query)),
         Arc::clone(&io),
         OrderMode::RowOrdered,
-    )
+    )?
     .with_options(ScanOptions::new().with_late_materialization_mode(mode))
     .start();
     let mut worker = scan.worker();

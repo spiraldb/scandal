@@ -45,7 +45,7 @@ impl Planner {
         session: &VortexSession,
         ctx: &mut ExecutionCtx,
     ) -> Self {
-        let updates = Arc::clone(request.blueprint.dyn_updates());
+        let updates = Arc::clone(request.blueprint().dyn_updates());
         let mut planner = Self {
             ordered_reduction: request.needs_sequential_fold(),
             request,
@@ -112,7 +112,7 @@ impl Planner {
             }
             changed(c_idx, cur_gen);
             self.proofs[c_idx] = Some(CachedDynamicProofs::snapshot(
-                &self.request.blueprint.conjuncts[c_idx],
+                &self.request.blueprint().conjuncts[c_idx],
                 cur_gen,
                 ctx,
                 |expr| compile_falsify(expr, session),
@@ -131,7 +131,7 @@ impl Planner {
         }
         let prepared = self
             .request
-            .blueprint
+            .blueprint()
             .conjuncts
             .get(c_idx)
             .and_then(|conj| evidence.prepare_index(conj))
@@ -149,7 +149,10 @@ impl Planner {
         &'a self,
         proofs: &'a [ConjunctSatisfaction],
     ) -> ResidualConjuncts<'a> {
-        self.request.blueprint.residuals(proofs).live(&self.updates)
+        self.request
+            .blueprint()
+            .residuals(proofs)
+            .live(&self.updates)
     }
 
     pub(in crate::scan) fn expired(&self, idx: usize, proof: &ConjunctSatisfaction) -> bool {
@@ -180,7 +183,7 @@ impl Planner {
         };
         let residuals = self
             .request
-            .blueprint
+            .blueprint()
             .residuals(satisfaction)
             .snapshot(&cur_gens);
         let (dtype, generations, base) = self.cached_lazy_query.get_or_insert_with(|| {
@@ -195,7 +198,7 @@ impl Planner {
             generations.clone_from(&cur_gens);
             *base = Expansion::snapshot(&self.request, lazy_dtype);
         }
-        let bp = &self.request.blueprint;
+        let bp = self.request.blueprint();
         if demand.shared() || !bp.is_aggregate() {
             return base.residual(&residuals, has_row_restriction);
         }

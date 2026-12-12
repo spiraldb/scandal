@@ -27,7 +27,7 @@ use scandal::plan::FieldId;
 use scandal_tokio::ScanRuntimeBuilder;
 use vortex_expr::{get_item, root};
 
-use super::{ScanInput, ScandalExec};
+use super::ScandalExec;
 use crate::{
     ScandalAggExec, ScandalAggExpr, ScandalFormat, ScandalGroupByExec, ScandalObjectEntry,
     ScandalTableConfig, ScandalTableProvider,
@@ -94,7 +94,6 @@ async fn static_and_live_filters_share_the_lazy_directory_budget()
         assert_eq!(source.output_partitions, 2);
         assert_eq!(scan.options().max_scan_lazy_scouts, 1);
         assert_eq!(scan.options().max_concurrent_lazy_scouts, 1);
-        assert!(run.state.announce_scope.is_none());
         streams.push(futures::stream::select(
             first,
             source.execute(1, ctx.task_ctx())?,
@@ -328,20 +327,19 @@ async fn coalescing_gap_does_not_replan_the_scan() -> Result<(), Box<dyn std::er
         let exec = (plan.as_ref() as &dyn Any)
             .downcast_ref::<ScandalExec>()
             .ok_or("expected ScandalExec")?;
-        let opened = exec.open_plan_with_zone_cols(&[]).await?;
+        let opened = exec.open_plan_with_zone_cols(&[])?;
         // Reusable metadata binds only the files the scan expands.
-        assert!(matches!(opened.input, ScanInput::Directory { .. }));
         assert_eq!(opened.io.scheduler().object_rtt_ns_hint(), 0);
         let parts = opened.expanded_parts().await?;
         assert_eq!(
             opened.io.scheduler().object_rtt_ns_hint(),
             ObjectLatencyProfile::object_store().rtt_ns,
         );
-        let state = exec.init_shared_state().await?;
+        let state = exec.init_shared_state()?;
         observations.push((
-            opened.request.tuning.coarse_morsels,
+            opened.request.tuning().coarse_morsels,
             parts.len(),
-            state.announce_scope.is_some(),
+            state.scan.options().max_scan_lazy_scouts,
         ));
         let batches = collect(plan, ctx.task_ctx()).await?;
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);

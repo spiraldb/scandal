@@ -26,10 +26,10 @@ impl Worker {
         } = index;
         let total_rows = lease.plan.row_count();
         if let Some(progress) = progress
-            && (self.planner.request.blueprint.is_reduction() || !progress.unchanged())
+            && (self.planner.request.blueprint().is_reduction() || !progress.unchanged())
         {
             let decision = progress.finish(bounds, &lease.live_rows, satisfaction);
-            self.record_evidence(&decision, self.planner.request.blueprint.is_aggregate());
+            self.record_evidence(&decision, self.planner.request.blueprint().is_aggregate());
             if decision.rows.is_empty() {
                 return Ok(Resolution::Retire(None));
             }

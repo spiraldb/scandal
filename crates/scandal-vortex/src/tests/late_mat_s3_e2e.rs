@@ -30,7 +30,7 @@ use vortex_session::VortexSession;
 
 use crate::VortexPlanBuilder;
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::host::HostScanTelemetry;
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult};
 use scandal::kernel::{LateMaterializationMode, ObjectLatencyProfile};
@@ -106,10 +106,10 @@ fn run_vortex_s3_scan(
 ) -> VortexResult<(Vec<i64>, VortexSimStats, HostScanTelemetry)> {
     let scan = Scan::builder_with_scheduler(
         plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
-    )
+    )?
     .with_options(options)
     .start();
     let mut worker = scan.worker();

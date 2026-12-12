@@ -72,7 +72,7 @@ impl RowSequence {
         &self,
         request: &ScanRequest,
     ) -> VortexResult<impl Iterator<Item = VortexResult<(Arc<Plan>, Option<RowSpan>)>> + '_> {
-        if request.deletes.is_some() {
+        if request.deletes().is_some() {
             vortex_bail!("attach file-relative deletes before concatenating files");
         }
         Ok((0..self.region_count()).map(|index| self.discover_with_span(index, None)))
@@ -189,7 +189,7 @@ impl Plan {
         io: &mut IoCx<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<PlanPart>> {
-        if request.deletes.is_some() {
+        if request.deletes().is_some() {
             vortex_error::vortex_bail!("addressed expansion requires file-relative deletes");
         }
         if request.requires_positions() {

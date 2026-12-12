@@ -51,7 +51,7 @@ impl OrcFile {
                 continue;
             }
             let evidence = Arc::new(evidence);
-            if !request.needs.finest_zones.is_empty() {
+            if !request.needs().finest_zones.is_empty() {
                 retained.push(Arc::clone(&evidence));
             }
             let table = StrideTable {

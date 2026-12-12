@@ -7,7 +7,7 @@ use std::sync::mpsc;
 
 use futures::future::BoxFuture;
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoScheduler, ObjectSpec, PhysicalRead, Priority, ReadResult,
     ReadTarget,
@@ -133,10 +133,10 @@ fn trial(
     });
     let scan = Scan::builder_with_scheduler(
         with_fallback(first, manifest),
-        ScanRequest::new(Arc::new(blueprint)),
+        ScanSpec::new(Arc::new(blueprint)),
         Arc::clone(&io),
         OrderMode::RowOrdered,
-    )
+    )?
     .with_options(ScanOptions::new().with_evidence_policy(policy))
     .with_row_limit(1)
     .start();
@@ -309,10 +309,10 @@ fn pair_with_field_index(cheap_first: bool, field_index: bool) -> VortexResult<P
     let (tx, rx) = mpsc::channel();
     let scan = Scan::builder_with_scheduler(
         plan,
-        ScanRequest::new(Arc::new(blueprint)),
+        ScanSpec::new(Arc::new(blueprint)),
         Arc::clone(&io),
         OrderMode::RowOrdered,
-    )
+    )?
     .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::Adaptive))
     .with_evidence_observer(move |event| tx.send(event).expect("live observer"))
     .start();

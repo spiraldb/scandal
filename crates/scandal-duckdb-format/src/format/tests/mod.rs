@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use scandal::format::{ScanNeeds, ScanRequest, ZoneGrain};
+use scandal::format::{ScanNeeds, ScanSpec, ZoneGrain};
 use scandal::plan::{
     self, AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, CompareOperator,
     FieldPath, NumericalAggregateOpts, ValueBound, ValueBoundOptions, bound,
@@ -49,7 +49,11 @@ fn plans_return_the_bridge_rows_filtered_and_unfiltered() -> VortexResult<()> {
     for table in ["plain", "deleted"] {
         for (filter, keep) in &filters {
             let bp = blueprint(&dt, filter.clone())?;
-            let (plan, _) = fixture.plan(table, &ScanRequest::new(Arc::clone(&bp)))?;
+            let (plan, _) = fixture.plan(
+                table,
+                &ScanSpec::new(Arc::clone(&bp))
+                    .into_request(scandal::compile::EvidenceEvaluator::default_session()),
+            )?;
             let got = fixture.scan(plan, Arc::clone(&bp))?;
             let bridge = fixture.scan(fixture.bridge_plan(table)?, bp)?;
             assert_eq!(got, bridge, "{table} with {filter:?}");
@@ -81,7 +85,10 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
         &dt,
         Some(bound::gt_eq(col(&dt, "id"), bound::lit(250_000_i64))),
     )?;
-    let request = ScanRequest::new(bp);
+    let spec = ScanSpec::new(bp);
+    let request = spec
+        .clone()
+        .into_request(scandal::compile::EvidenceEvaluator::default_session());
     let (plan, dynamic) = fixture.plan("deleted", &request)?;
     assert_eq!(
         plan.row_count(),
@@ -99,16 +106,18 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
         plan::col("id"),
     )
     .bind(&dt)?;
-    let dynamic_request = ScanRequest::new(blueprint(&dt, Some(filter))?);
+    let dynamic_request = ScanSpec::new(blueprint(&dt, Some(filter))?)
+        .into_request(scandal::compile::EvidenceEvaluator::default_session());
     let (plan, dynamic) = fixture.plan("deleted", &dynamic_request)?;
     assert_eq!(plan.row_count(), last_zone_rows);
     assert_eq!(dynamic, u64::try_from(zones.zone_count() - 1).unwrap_or(0));
 
     // Row addresses cover the whole table, so nothing is pruned.
-    let addressed = request.with_needs(ScanNeeds {
+    let addressed = spec.with_needs(ScanNeeds {
         row_address: true,
         ..ScanNeeds::default()
     });
+    let addressed = addressed.into_request(scandal::compile::EvidenceEvaluator::default_session());
     let (plan, _) = fixture.plan("deleted", &addressed)?;
     assert_eq!(plan.row_count(), zones.rows.iter().sum::<u64>());
     Ok(())

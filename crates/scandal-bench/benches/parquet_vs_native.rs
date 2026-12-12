@@ -29,7 +29,7 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::Blueprint;
-use scandal::format::{ScanRequest, ScanTuning};
+use scandal::format::{ScanSpec, ScanTuning};
 use scandal::io::ReadBatchBuilder;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
@@ -923,7 +923,7 @@ async fn run_single_scandal_parquet(
                         Some(bp) => Arc::clone(bp),
                         None => Arc::new(Blueprint::compile(dtype, None, proj_mask.clone())?),
                     };
-                    Ok(ScanRequest::new(blueprint).with_tuning(tuning))
+                    Ok(ScanSpec::new(blueprint).with_tuning(tuning))
                 },
                 &mut io_cx,
             )
@@ -949,10 +949,10 @@ async fn run_single_scandal_parquet(
     if is_agg {
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            ScanRequest::new(blueprint),
+            ScanSpec::new(blueprint),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
-        ));
+        )?);
         let mut w = scan.worker();
         loop {
             match w.step()? {
@@ -1034,10 +1034,10 @@ async fn run_single_scandal_parquet(
 
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(blueprint),
+        ScanSpec::new(blueprint),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
-    ));
+    )?);
 
     let max_io = io_concurrency.max(1);
     let mut total_rows = 0_u64;

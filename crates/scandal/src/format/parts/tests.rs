@@ -11,7 +11,7 @@ use vortex_error::VortexResult;
 
 use super::PlanPart;
 use crate::compile::Blueprint;
-use crate::format::ScanRequest;
+use crate::format::{ScanRequest, ScanSpec};
 use crate::io::{IoLimits, IoScheduler, ObjectBinding, ObjectId, ObjectSpec};
 use crate::plan::{IoCx, LazyNode, PartitionIndex, PartitionSource, Plan, ScanQuery};
 
@@ -135,7 +135,8 @@ fn parts_place_pruned_and_nested_pieces_in_the_row_domain() -> VortexResult<()> 
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
-    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&int(), None)));
+    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
+        .into_request(crate::compile::EvidenceEvaluator::default_session());
     let parts = table
         .expand_parts(&request, &mut io, 2)
         .now_or_never()
@@ -165,14 +166,15 @@ fn estimated_children_cannot_assign_addresses_even_when_the_estimate_is_zero() -
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
-    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&int(), None))).with_needs(
-        crate::format::ScanNeeds {
+    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
+        .with_needs(crate::format::ScanNeeds {
             row_address: true,
             ..Default::default()
-        },
-    );
+        })
+        .into_request(crate::compile::EvidenceEvaluator::default_session());
     assert!(!table.is_proven_empty());
-    let ordinary = ScanRequest::new(Arc::new(Blueprint::project_all(&int(), None)));
+    let ordinary = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
+        .into_request(crate::compile::EvidenceEvaluator::default_session());
     let plans = table
         .expand_file_plans(&ordinary, &mut io, 2)
         .now_or_never()
@@ -252,12 +254,12 @@ fn addressed_children_retain_host_binding_and_absolute_offsets() -> VortexResult
     let scope = scheduler.scope().with_object_binding(registry.clone());
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
-    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&int(), None))).with_needs(
-        crate::format::ScanNeeds {
+    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
+        .with_needs(crate::format::ScanNeeds {
             row_address: true,
             ..Default::default()
-        },
-    );
+        })
+        .into_request(crate::compile::EvidenceEvaluator::default_session());
     let parts = table
         .expand_addressed_parts(&[6], &request, &mut io, 2)
         .now_or_never()
@@ -345,7 +347,8 @@ fn deferred_files_keep_physical_prefixes_across_pruning_and_reordering() -> Vort
     let scope = scheduler.scope().with_object_binding(registry.clone());
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
-    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&int(), None)));
+    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
+        .into_request(crate::compile::EvidenceEvaluator::default_session());
     let catalog = Arc::new(Catalog::default());
     let table = Plan::from_partition_source(catalog.clone());
     let parts = {
@@ -421,12 +424,12 @@ fn positions_do_not_imply_files_are_already_open() -> VortexResult<()> {
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
-    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&int(), None))).with_needs(
-        crate::format::ScanNeeds {
+    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
+        .with_needs(crate::format::ScanNeeds {
             row_address: true,
             ..Default::default()
-        },
-    );
+        })
+        .into_request(crate::compile::EvidenceEvaluator::default_session());
     let parts = root
         .expand_parts(&request, &mut io, 2)
         .now_or_never()
@@ -441,7 +444,8 @@ fn positions_do_not_imply_files_are_already_open() -> VortexResult<()> {
             .all(|p| matches!(p.plan.as_ref(), Plan::Leaf(_)))
     );
     let pruned = Plan::from_partition_source(Arc::new(PlacedFiles { prune_first: true }));
-    let ordinary = ScanRequest::new(Arc::new(Blueprint::project_all(&int(), None)));
+    let ordinary = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
+        .into_request(crate::compile::EvidenceEvaluator::default_session());
     let kept = pruned
         .expand_parts(&ordinary, &mut io, 2)
         .now_or_never()

@@ -24,7 +24,7 @@ impl Worker {
         range: &Range<u64>,
         context: &RegionContext,
     ) -> VortexResult<()> {
-        if self.planner.request.needs.row_address || !context.evidence.is_empty() {
+        if self.planner.request.needs().row_address || !context.evidence.is_empty() {
             plan.check_extent(range.end - range.start)?;
         }
         Ok(())
@@ -32,7 +32,7 @@ impl Worker {
 
     pub(super) fn expand_scout(
         &mut self,
-        scout: Scout,
+        mut scout: Scout,
         mut satisfaction: SatisfactionVec,
         mut retained_evidence: RegionContext,
         is_lookahead: bool,
@@ -70,6 +70,34 @@ impl Worker {
             return Ok(());
         }
 
+        // A directory distributes the offer alongside its other region
+        // context. Consume it before a child can compact rows, preserving
+        // the native evidence and lazy object identities underneath.
+        if retained_evidence.index.is_some() {
+            let descends = match scout.plan.as_ref() {
+                Plan::RowSequence(_) => true,
+                Plan::Lazy(node) => {
+                    node.file_layout().is_some() && self.planner.request.deletes().is_none()
+                }
+                _ => false,
+            };
+            if !descends
+                && let Some(index) = retained_evidence.index.take()
+                && scout.plan.row_domain().exact_count()
+                    == Some(scout.row_range.end - scout.row_range.start)
+            {
+                let rows = match self.shared.output.reverse_row_count() {
+                    Some(total) => total - scout.row_range.end..total - scout.row_range.start,
+                    None => scout.row_range.clone(),
+                };
+                if let Some(evidence) = index.bind(rows) {
+                    scout.plan = Arc::new(Plan::Indexed {
+                        data: scout.plan,
+                        evidence,
+                    });
+                }
+            }
+        }
         match scout.plan.as_ref() {
             Plan::Empty { .. } => {
                 self.shared.output.mark_pruned(scout.row_range);
@@ -207,7 +235,7 @@ impl Worker {
                 // Neither the node's summary nor its cache identity includes
                 // deletes supplied by the caller at expansion time.
                 let pending_deletes =
-                    self.planner.request.deletes.is_some() && self.is_lazy_root(lazy);
+                    self.planner.request.deletes().is_some() && self.is_lazy_root(lazy);
                 if !pending_deletes && lazy.discovery().is_some() {
                     let speculative = is_lookahead && self.shared.output.order_buffer().is_none();
                     let pending = PendingNode::ScoutLazy {

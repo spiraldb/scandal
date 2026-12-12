@@ -74,10 +74,10 @@ fn discovery_opens_a_file_before_enumerating_sibling_directories() -> VortexResu
         });
         let ordered = Scan::builder_with_scheduler(
             Plan::from_partition_source(source),
-            ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
+            ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
-        )
+        )?
         .with_row_limit(1)
         .start();
         let Err(error) = ordered.worker().step() else {
@@ -90,10 +90,10 @@ fn discovery_opens_a_file_before_enumerating_sibling_directories() -> VortexResu
     }
     let scan = Scan::builder_with_scheduler(
         Plan::from_partition_source(manifest.clone()),
-        ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
+        ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))),
         Arc::clone(&scheduler),
         OrderMode::WorkerOrdered,
-    )
+    )?
     .with_row_limit(1)
     .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
     .start();
@@ -201,10 +201,10 @@ fn singleton_survivor_seeks_directly_to_virtual_tail() -> VortexResult<()> {
                 data,
                 deletes: Arc::new(StaticDeleteSource(deleted)),
             }),
-            ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
+            ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))),
             Arc::clone(&scheduler),
             order,
-        )
+        )?
         .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
         .start();
         assert_eq!(
@@ -277,9 +277,9 @@ fn nested_filter_dependencies_survive_on_demand_partitioning() -> VortexResult<(
         let bp = Blueprint::compile_emit(Some(predicate), Emit::Project(col("x").bind(&dtype)?));
         let (batches, _) = collect_all_batches(&Scan::open(
             input,
-            ScanRequest::new(Arc::new(bp)),
+            ScanSpec::new(Arc::new(bp)),
             OrderMode::RowOrdered,
-        ))?;
+        )?)?;
         let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
         let mut values = Vec::new();
         for batch in batches {
@@ -310,9 +310,9 @@ fn projected_field_cannot_compact_away_parent_positions() -> VortexResult<()> {
     let bp = Blueprint::compile_emit(None, Emit::Project(col("x").bind(&dtype)?));
     let result = collect_all_batches(&Scan::open(
         input,
-        ScanRequest::new(Arc::new(bp)),
+        ScanSpec::new(Arc::new(bp)),
         OrderMode::RowOrdered,
-    ));
+    )?);
     let Err(error) = result else {
         panic!("silently removed two positions from a projected field");
     };
@@ -366,10 +366,10 @@ fn zero_prefetch_grant_skips_unrequested_list_elements() -> VortexResult<()> {
             data,
             deletes: Arc::new(StaticDeleteSource(RowSet::from_range(1..2))),
         }),
-        ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
+        ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))),
         scheduler.clone(),
         OrderMode::RowOrdered,
-    )
+    )?
     .start();
     let mut worker = scan.worker();
     let mut rows = 0;
@@ -427,13 +427,13 @@ fn a_manifest_grant_cannot_open_every_file_in_a_directory() -> VortexResult<()> 
         inner: Plan::from_partitions(dtype.clone(), files),
         recorded_filters: Arc::default(),
     })));
-    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
     let scan = Scan::builder_with_scheduler(
         manifest,
         request,
         Arc::clone(&scheduler),
         OrderMode::Unordered,
-    )
+    )?
     .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
     .with_expected_workers(2)
     .start();

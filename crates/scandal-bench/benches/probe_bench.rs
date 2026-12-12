@@ -316,7 +316,7 @@ where
     }
 }
 
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use vortex_error::{VortexResult, vortex_err};
 
 async fn drive_single_probe_wave(
@@ -463,7 +463,7 @@ async fn open_parquet_probe_plan(
             &format,
             &spec,
             |dtype| {
-                Ok(ScanRequest::new(Arc::new(Blueprint::compile(
+                Ok(ScanSpec::new(Arc::new(Blueprint::compile(
                     dtype,
                     None,
                     proj_mask.clone(),
@@ -746,7 +746,7 @@ async fn bench_full_scan_single_pass(
                 &format,
                 &spec,
                 |dtype| {
-                    Ok(ScanRequest::new(Arc::new(Blueprint::compile(
+                    Ok(ScanSpec::new(Arc::new(Blueprint::compile(
                         dtype,
                         None,
                         proj_mask.clone(),
@@ -764,10 +764,10 @@ async fn bench_full_scan_single_pass(
     let scan = Arc::new(
         Scan::builder_with_scheduler(
             plan,
-            ScanRequest::new(bp),
+            ScanSpec::new(bp),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
-        )
+        )?
         .with_session(session.clone())
         .start(),
     );
@@ -1189,10 +1189,12 @@ async fn bench_sorted_probe_mode(
                 async {
                     let mut io_cx = IoCx::new(&scope, &mut io_sess);
                     let node = VortexFileNode::open(&spec, session.clone(), &mut io_cx).await?;
-                    let request = full_request(node.dtype())?.with_tuning(ScanTuning {
-                        target_morsel_rows: Some(BLOCK_ROWS),
-                        ..ScanTuning::default()
-                    });
+                    let request = full_request(node.dtype())?
+                        .with_tuning(ScanTuning {
+                            target_morsel_rows: Some(BLOCK_ROWS),
+                            ..ScanTuning::default()
+                        })
+                        .into_request(scandal::compile::EvidenceEvaluator::default_session());
                     let plan = node.expand(&request, &mut io_cx).await?;
                     Ok((node.footer().clone(), plan))
                 },
@@ -1244,7 +1246,7 @@ async fn bench_sorted_probe_mode(
                             session,
                         )?;
                     let blueprint = Blueprint::compile(file.dtype(), None, proj_mask.clone())?;
-                    let request = ScanRequest::new(Arc::new(blueprint)).with_needs(ScanNeeds {
+                    let request = ScanSpec::new(Arc::new(blueprint)).with_needs(ScanNeeds {
                         ordered: Some(OrderedScanHint {
                             column: FieldId(0),
                             descending: order.direction == SortDirection::Descending,
@@ -1252,7 +1254,7 @@ async fn bench_sorted_probe_mode(
                             fine_zones: true,
                         }),
                         ..ScanNeeds::default()
-                    });
+                    }).into_request(scandal::compile::EvidenceEvaluator::default_session());
                     let plan = file.expand(&request, &mut io_cx).await?;
                     Ok((plan, spans))
                 },

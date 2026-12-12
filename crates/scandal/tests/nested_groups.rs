@@ -30,7 +30,7 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::io::{
     ByteRead, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectSpec, Priority, ReadBatch,
     ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
@@ -281,10 +281,10 @@ fn check_nested_filter(threshold: Option<i32>) -> VortexResult<()> {
     let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let scan = Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         Arc::clone(&sched),
         OrderMode::RowOrdered,
-    );
+    )?;
     let (batches, _, _) = drive_scan_sync(&scan, &sched, &[])?;
 
     assert_eq!(eval_filter_calls.load(Ordering::Relaxed), expected_calls);
@@ -395,10 +395,10 @@ fn lease_nested_overlaps_io_across_multiple_nested_fields() -> VortexResult<()> 
     let bp = Arc::new(Blueprint::compile(&struct_dt, None, ColMask::all())?);
     let scan = Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         Arc::clone(&sched),
         OrderMode::RowOrdered,
-    );
+    )?;
     let backing = vec![0u8; 4096];
     let (batches, rtt_waves, reads_per_wave) = drive_scan_sync(&scan, &sched, &backing)?;
 
@@ -541,10 +541,10 @@ fn scan_packed_group(
     let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let scan = Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         Arc::clone(&sched),
         OrderMode::RowOrdered,
-    );
+    )?;
     let (batches, _, _) = drive_scan_sync(&scan, &sched, &[])?;
     Ok(batches)
 }
@@ -726,10 +726,10 @@ fn configurable_max_concurrent_lazy_scouts_overlaps_lazy_opens() -> VortexResult
     let bp1 = Arc::new(Blueprint::compile(&i32_dt, None, ColMask::all())?);
     let scan_default = Scan::open_with_scheduler(
         make_plan(&sched_default),
-        ScanRequest::new(bp1),
+        ScanSpec::new(bp1),
         Arc::clone(&sched_default),
         OrderMode::RowOrdered,
-    );
+    )?;
     let (_, _, waves_default) = drive_scan_sync(&scan_default, &sched_default, &backing)?;
     assert_eq!(waves_default[0], 1);
 
@@ -738,10 +738,10 @@ fn configurable_max_concurrent_lazy_scouts_overlaps_lazy_opens() -> VortexResult
     let bp2 = Arc::new(Blueprint::compile(&i32_dt, None, ColMask::all())?);
     let scan_parallel = Scan::builder_with_scheduler(
         make_plan(&sched_parallel),
-        ScanRequest::new(bp2),
+        ScanSpec::new(bp2),
         Arc::clone(&sched_parallel),
         OrderMode::RowOrdered,
-    )
+    )?
     .with_options(ScanOptions::new().with_max_concurrent_lazy_scouts(4))
     .start();
     let (batches, _, waves_parallel) = drive_scan_sync(&scan_parallel, &sched_parallel, &backing)?;

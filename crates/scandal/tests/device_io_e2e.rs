@@ -49,7 +49,7 @@ use vortex_error::{SharedVortexResult, VortexResult, vortex_bail, vortex_err};
 
 use scandal::budget::SegmentBudget;
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::host::HostIoDriver;
 use scandal::io::{
     ByteRead, CoalesceConfig, Completion, DeviceId, IoIntent, IoLimits, IoRequest, IoRequestId,
@@ -581,10 +581,10 @@ mod tests {
         )?);
         let scan = Scan::open_with_scheduler(
             root,
-            ScanRequest::new(bp),
+            ScanSpec::new(bp),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
-        );
+        )?;
         let actual = drive_scan(&scan, &driver, 2)?;
 
         assert_eq!(actual, expected);
@@ -1090,10 +1090,10 @@ mod tests {
         )?);
         let scan = Scan::open_with_scheduler(
             root,
-            ScanRequest::new(bp),
+            ScanSpec::new(bp),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
-        );
+        )?;
         let actual = drive_scan(&scan, &driver, 2)?;
 
         assert_eq!(actual, expected);
@@ -1173,10 +1173,10 @@ mod tests {
         )?);
         let scan_a = Scan::open_with_scheduler(
             root_a,
-            ScanRequest::new(bp_a),
+            ScanSpec::new(bp_a),
             scheduler_a,
             OrderMode::RowOrdered,
-        );
+        )?;
         let out_a = drive_scan(&scan_a, &read_at_driver, 2)?;
         assert_eq!(out_a, vals_a);
         assert_eq!(read_at_driver.total_gets(), 2);
@@ -1256,10 +1256,10 @@ mod tests {
         )?);
         let scan_b = Scan::open_with_scheduler(
             root_b,
-            ScanRequest::new(bp_b),
+            ScanSpec::new(bp_b),
             scheduler_b,
             OrderMode::RowOrdered,
-        );
+        )?;
         let out_b = drive_scan(&scan_b, &seg_driver, 2)?;
         assert_eq!(out_b, vec![10, 20, 30, 40, 50, 60, 70, 80]);
         assert_eq!(seg_driver.total_requests(), 2);

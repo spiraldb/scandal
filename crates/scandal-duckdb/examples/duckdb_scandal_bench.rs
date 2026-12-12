@@ -15,7 +15,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::CoalesceConfig;
@@ -407,10 +407,10 @@ fn run_direct_scandal_vs_duckdb(
         drv.insert(oid, Arc::clone(&file), file_len);
         let scan = Scan::builder_with_scheduler(
             Arc::clone(&li_plan),
-            ScanRequest::new(Arc::clone(&bp_range)),
+            ScanSpec::new(Arc::clone(&bp_range)),
             Arc::clone(&sched),
             OrderMode::Unordered,
-        )
+        )?
         .with_session(session.clone())
         .start();
         let mut w = scan.worker();
@@ -464,10 +464,10 @@ fn run_direct_scandal_vs_duckdb(
         drv.insert(oid, Arc::clone(&file), file_len);
         let scan = Scan::builder_with_scheduler(
             Arc::clone(&li_plan),
-            ScanRequest::new(Arc::clone(&bp_wide)),
+            ScanSpec::new(Arc::clone(&bp_wide)),
             Arc::clone(&sched),
             OrderMode::Unordered,
-        )
+        )?
         .with_session(session.clone())
         .start();
         let mut w = scan.worker();

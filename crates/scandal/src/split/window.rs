@@ -781,9 +781,10 @@ mod tests {
         let bp = Arc::new(Blueprint::project_all(&u64_dt, None));
         let scan = Scan::open(
             plan,
-            crate::format::ScanRequest::new(bp),
+            crate::format::ScanSpec::new(bp),
             OrderMode::RowOrdered,
-        );
+        )
+        .expect("valid scan");
         let mut worker = scan.worker();
         let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
         let mut out = Vec::new();

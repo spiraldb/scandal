@@ -52,7 +52,7 @@ impl ScanRequest {
     pub(crate) fn merge_law(&self, slot: usize) -> MergeLaw {
         self.bound_merges
             .as_ref()
-            .map_or_else(|| self.blueprint.merge_law(slot), |laws| laws[slot])
+            .map_or_else(|| self.spec.blueprint.merge_law(slot), |laws| laws[slot])
     }
 
     pub(crate) fn can_reorder_slot(&self, slot: usize) -> bool {
@@ -60,13 +60,13 @@ impl ScanRequest {
     }
 
     pub(crate) fn can_reorder_all(&self) -> bool {
-        self.blueprint.is_reduction()
-            && (0..self.blueprint.aggregates().len()).all(|slot| self.can_reorder_slot(slot))
+        self.spec.blueprint.is_reduction()
+            && (0..self.spec.blueprint.aggregates().len()).all(|slot| self.can_reorder_slot(slot))
     }
 
     pub(crate) fn needs_sequential_fold(&self) -> bool {
-        self.blueprint.is_aggregate()
-            && (0..self.blueprint.aggregates().len()).any(|slot| {
+        self.spec.blueprint.is_aggregate()
+            && (0..self.spec.blueprint.aggregates().len()).any(|slot| {
                 matches!(
                     self.merge_law(slot),
                     MergeLaw::Ordered | MergeLaw::NeedsProof
@@ -75,17 +75,17 @@ impl ScanRequest {
     }
 
     pub(crate) fn can_concatenate_all(&self) -> bool {
-        self.blueprint.is_reduction()
-            && (0..self.blueprint.aggregates().len())
+        self.spec.blueprint.is_reduction()
+            && (0..self.spec.blueprint.aggregates().len())
                 .all(|slot| self.merge_law(slot) != MergeLaw::NeedsProof)
     }
 
     /// Opening a child and folding its summary must agree on legality.
     pub(crate) fn summary_partial(&self, slot: usize, node: &dyn LazyNode) -> Option<Scalar> {
-        if !self.blueprint.can_fold_slot(slot) {
+        if !self.spec.blueprint.can_fold_slot(slot) {
             return None;
         }
-        let request = &self.blueprint.aggregates()[slot];
+        let request = &self.spec.blueprint.aggregates()[slot];
         let value = node.summarize(request)?;
         if self.merge_law(slot) == MergeLaw::NeedsProof
             && !SumBounds::for_request(request)?.permits_summary(node)

@@ -48,8 +48,8 @@ fn leaf(values: &[i64]) -> Arc<Plan> {
     TrackingLeaf::new(PrimitiveArray::from_iter(values.iter().copied()).into_array()).0
 }
 
-fn request(plan: &Plan) -> ScanRequest {
-    ScanRequest::new(Arc::new(Blueprint::project_all(plan.dtype(), None)))
+fn request(plan: &Plan) -> ScanSpec {
+    ScanSpec::new(Arc::new(Blueprint::project_all(plan.dtype(), None)))
 }
 
 fn values(scan: &Scan) -> VortexResult<Vec<i64>> {
@@ -77,9 +77,9 @@ fn deferred_visits_use_child_local_extents_and_delete_positions() -> VortexResul
                 stored.clone(),
                 request(&stored),
                 OrderMode::Unordered,
-            ))?;
+            )?)?;
             let deferred = Plan::from_partition_source(Arc::new(Deferred::new(parts, files)));
-            let scan = Scan::open(deferred.clone(), request(&deferred), OrderMode::Unordered);
+            let scan = Scan::open(deferred.clone(), request(&deferred), OrderMode::Unordered)?;
             assert_eq!(values(&scan)?, expected);
         }
     }
@@ -100,8 +100,7 @@ fn deferred_positions_are_rejected_before_discovery() {
                 row_address: matches!(mode, OrderMode::Unordered),
                 ..ScanNeeds::default()
             });
-            let scan = Scan::open(input.clone(), req, mode);
-            let Err(error) = scan.worker().step() else {
+            let Err(error) = Scan::open(input.clone(), req, mode) else {
                 panic!("assigned a position in a deferred directory")
             };
             assert!(
@@ -127,7 +126,7 @@ fn limit_stops_virtual_directory_after_nested_lazy_discovery() -> VortexResult<(
         ..Deferred::new(vec![file], true)
     });
     let input = Plan::from_partition_source(source.clone());
-    let scan = Scan::builder(input.clone(), request(&input), OrderMode::WorkerOrdered)
+    let scan = Scan::builder(input.clone(), request(&input), OrderMode::WorkerOrdered)?
         .with_row_limit(2)
         .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
         .start();
@@ -147,11 +146,8 @@ fn count_cannot_skip_an_unplaced_dictionary_codes_domain() {
         ShareId(1),
     ));
     let count = Blueprint::compile_aggregates(None, vec![AggRequest::row_count()]);
-    let scan = Scan::open(
-        input,
-        ScanRequest::new(Arc::new(count)),
-        OrderMode::Unordered,
-    );
+    let scan = Scan::open(input, ScanSpec::new(Arc::new(count)), OrderMode::Unordered)
+        .expect("valid scan");
     let Err(error) = collect_all_batches(&scan) else {
         panic!("COUNT(*) accepted an estimated zero for dictionary codes")
     };
@@ -169,7 +165,8 @@ fn dictionary_projection_requires_a_placed_values_domain() {
         true,
         ShareId(2),
     ));
-    let scan = Scan::open(input.clone(), request(&input), OrderMode::Unordered);
+    let scan =
+        Scan::open(input.clone(), request(&input), OrderMode::Unordered).expect("valid scan");
     let Err(error) = collect_all_batches(&scan) else {
         panic!("dictionary projection accepted an unplaced values mask")
     };
@@ -233,7 +230,7 @@ impl PartitionSource for EmptyManifest {
 fn synchronous_pruning_yields_and_observes_cancellation() -> VortexResult<()> {
     let manifest = Arc::new(EmptyManifest(AtomicUsize::new(0)));
     let input = Plan::from_partition_source(manifest.clone());
-    let scan = Scan::builder(input.clone(), request(&input), OrderMode::Unordered).start();
+    let scan = Scan::builder(input.clone(), request(&input), OrderMode::Unordered)?.start();
     let mut worker = scan.worker();
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     assert!(matches!(

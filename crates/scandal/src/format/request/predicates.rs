@@ -3,12 +3,13 @@ use std::sync::Arc;
 
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
+use vortex_session::VortexSession;
 
 use super::ScanRequest;
 use crate::compile::QueryMasks;
 use crate::plan::{LayoutPredicate, PredicateId, ScanQuery};
 
-use crate::compile::{Blueprint, CompiledConjunct, EvidenceEvaluator};
+use crate::compile::{Blueprint, CompiledConjunct};
 
 #[derive(Debug, Default)]
 pub(super) struct OpenPredicates {
@@ -45,18 +46,18 @@ impl OpenPredicates {
         bound
     }
 
-    pub(super) fn snapshot(bp: &Blueprint) -> Option<Arc<Self>> {
+    pub(super) fn snapshot(bp: &Blueprint, session: &VortexSession) -> Option<Arc<Self>> {
         let updates = bp.dyn_updates();
         if updates.iter().all(Option::is_none) {
             return None;
         }
-        let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+        let mut ctx = ExecutionCtx::new(session.clone());
         let bindings = bp.conjuncts().iter().enumerate().map(|(slot, c)| {
             let bound = if updates[slot].is_some() {
                 Self::pruning_only(Blueprint::compile_single_conjunct(
                     Blueprint::snapshot_dynamic_expr(&c.eval),
                     c.filter_cols.clone(),
-                    None,
+                    Some(session),
                     &mut ctx,
                 ))
             } else {
@@ -71,7 +72,7 @@ impl OpenPredicates {
         if inputs.row_predicates().is_empty() {
             return Self::default();
         }
-        let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+        let mut ctx = ExecutionCtx::new(request.session().clone());
         let bindings = inputs.row_predicates().iter().filter_map(|predicate| {
             let PredicateId::Filter(slot) = predicate.id else {
                 return None;
@@ -81,17 +82,17 @@ impl OpenPredicates {
             let bound = Blueprint::compile_single_conjunct(
                 predicate.expression.clone(),
                 cols,
-                None,
+                Some(request.session()),
                 &mut ctx,
             );
             Some((slot, Self::pruning_only(bound)))
         });
-        Self::collect(&request.blueprint, bindings)
+        Self::collect(&request.spec.blueprint, bindings)
     }
 
     pub(super) fn residual(request: &ScanRequest, predicates: &[LayoutPredicate]) -> Arc<Self> {
         let snapshot = request.open_conjuncts();
-        debug_assert_eq!(snapshot.len(), request.blueprint.conjuncts().len());
+        debug_assert_eq!(snapshot.len(), request.spec.blueprint.conjuncts().len());
         let bindings = predicates.iter().filter_map(|predicate| {
             let PredicateId::Filter(slot) = predicate.id else {
                 return None;
@@ -100,6 +101,6 @@ impl OpenPredicates {
             debug_assert_eq!(bound.eval, predicate.expression);
             Some((slot, bound.clone()))
         });
-        Arc::new(Self::collect(&request.blueprint, bindings))
+        Arc::new(Self::collect(&request.spec.blueprint, bindings))
     }
 }

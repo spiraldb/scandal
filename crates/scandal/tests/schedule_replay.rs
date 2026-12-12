@@ -11,7 +11,7 @@ use std::env;
 use std::sync::Arc;
 
 use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
     ObjectIdentity, ObjectSpec, Priority, ReadResult, ReadTarget,
@@ -203,10 +203,10 @@ fn replay(seed: u64, cancel: bool) -> VortexResult<()> {
     let blueprint = Blueprint::compile(plan.dtype(), Some(predicate), projection)?;
     let scan = Scan::builder_with_scheduler(
         plan,
-        ScanRequest::new(Arc::new(blueprint)),
+        ScanSpec::new(Arc::new(blueprint)),
         Arc::clone(&scheduler),
         order,
-    )
+    )?
     .with_options(ScanOptions::new().with_expected_workers(workers))
     .start();
     let mut active: Vec<_> = (0..workers).map(|_| scan.worker()).collect();

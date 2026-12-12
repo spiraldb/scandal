@@ -1,13 +1,10 @@
-//! The declarative file-format API: how a file becomes a plan node.
+//! A format describes physical layout and implements discovery and decoding.
+//! A table adapter can assemble these nodes into a root [crate::Plan]. The
+//! execution host supplies resources and drives the scan without knowing how
+//! the root is stored. Core derives a [ScanRequest] for each region from the
+//! engine's [ScanSpec] and the current proofs and row restrictions.
 //!
-//! A format crate (`scandal-parquet`, `scandal-vortex`, ...) implements [`FileFormat`], whose
-//! [`FileFormat::open`] reads a file's footer into a [`LazyNode`]: the opened file, a node of the
-//! table's reusable [`Layout`]. Host optimizer rules ask its root metadata questions
-//! ([`crate::plan::Plan::zone_aggregates`], [`crate::plan::Plan::summarize`]) and express what
-//! they decided as a [`ScanRequest`], which each node turns into its part of the plan when the
-//! scan expands it.
-//!
-//! The lifecycle has two phases:
+//! File-backed nodes use two operations.
 //!
 //! 1. **Open** ([`FileFormat::open`]), once per file and cacheable across queries: read the footer
 //!    through the sans-IO [`IoCx`] and keep whatever metadata later questions need. How much a format reads up front

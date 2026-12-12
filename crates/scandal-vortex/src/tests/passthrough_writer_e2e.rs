@@ -70,7 +70,7 @@ use vortex_session::VortexSession;
 
 use crate::{VortexMergeExt, VortexPassthroughWriter, VortexPlanBuilder};
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{MergePolicy, SortOrder, ZoneKeySpan};
@@ -422,10 +422,10 @@ async fn read_with_scandal_vortex(
     let scan = Arc::new(
         Scan::builder_with_scheduler(
             plan,
-            ScanRequest::new(bp),
+            ScanSpec::new(bp),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
-        )
+        )?
         .with_session(session.clone())
         .start(),
     );

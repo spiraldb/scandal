@@ -26,7 +26,7 @@ use crate::{
     VortexSharedState, natural_chunk_boundaries, natural_chunk_boundaries_with_masks,
 };
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 
 use super::make_vortex_session;
 
@@ -278,7 +278,8 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
         Nullability::NonNullable,
     )
     .bind(&root_dt)?;
-    let qplan = ScanRequest::new(Arc::new(Blueprint::compile_project(None, proj)));
+    let qplan = ScanSpec::new(Arc::new(Blueprint::compile_project(None, proj)))
+        .into_request(scandal::compile::EvidenceEvaluator::default_session());
     let session = make_vortex_session();
     let scheduler = IoScheduler::new(IoLimits::unlimited(), None);
     let obj_id = scheduler.register(ObjectSpec::nvme("vx-nested-split-test", None));

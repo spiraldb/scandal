@@ -178,21 +178,6 @@ impl ScanQuery {
         self.has_opaque_filters
     }
 
-    /// Strip explicit masks for a virtual field supplied by a wrapper.
-    /// Wildcards still select all physical fields in the wrapped layout.
-    #[must_use]
-    pub fn without_virtual_field_mask(mut self, name: &str) -> Self {
-        let mut masks = self.field_masks.to_vec();
-        masks.retain(|mask| match mask {
-            FieldMask::All => true,
-            FieldMask::Exact(path) | FieldMask::Prefix(path) => {
-                !matches!(path.parts().first(), Some(Field::Name(field)) if field.as_ref() == name)
-            }
-        });
-        self.field_masks = masks.into();
-        self
-    }
-
     pub(crate) fn from_snapshots(
         blueprint: &Blueprint,
         root_dtype: &DType,
@@ -1135,7 +1120,7 @@ fn unbind_lambda_body(expr: &BoundExpression, params: &[FieldName]) -> VortexRes
 #[cfg(test)]
 mod tests {
     use crate::compile::Blueprint;
-    use crate::format::ScanRequest;
+    use crate::format::ScanSpec;
     use std::sync::Arc;
 
     use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
@@ -1234,7 +1219,8 @@ mod tests {
         .with_element_filter(elem_filter.clone())
         .with_post_filter(post_filter)
         .with_null_handling(UnnestNullHandling::Drop);
-        let query = ScanRequest::new(Arc::new(Blueprint::compile_emit(None, Emit::unnest(spec))))
+        let query = ScanSpec::new(Arc::new(Blueprint::compile_emit(None, Emit::unnest(spec))))
+            .into_request(crate::compile::EvidenceEvaluator::default_session())
             .query_for(&root_dt);
         assert!(!query.emit().expect("emit").is_reduction());
 

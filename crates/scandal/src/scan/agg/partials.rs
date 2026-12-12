@@ -42,7 +42,7 @@ impl PartialWindow {
         request: &ScanRequest,
         limit: NonZeroUsize,
     ) -> VortexResult<Arc<Self>> {
-        let bp = &request.blueprint;
+        let bp = request.blueprint();
         vortex_ensure!(
             bp.is_aggregate() && !bp.aggregates().is_empty(),
             "Partial delivery requires a scalar aggregate"

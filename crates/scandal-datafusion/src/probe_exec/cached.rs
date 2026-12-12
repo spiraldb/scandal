@@ -5,8 +5,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use datafusion::common::Result as DFResult;
-use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::format::{OrderedScanHint, ScanNeeds, ScanRequest, ScanTuning};
+use scandal::compile::Blueprint;
+use scandal::format::{OrderedScanHint, ScanNeeds, ScanSpec, ScanTuning};
 use scandal::io::IoScheduler;
 use scandal::kernel::{ProbeKey, SortDirection, ZoneKeySpan};
 use scandal::plan::{ColMask, IoCx, Plan};
@@ -41,7 +41,7 @@ impl ProbeBuild {
         };
         let blueprint =
             Blueprint::compile(table.dtype(), None, read_cols).map_err(vortex_to_df_err)?;
-        let request = ScanRequest::new(Arc::new(blueprint))
+        let request = ScanSpec::new(Arc::new(blueprint))
             .with_tuning(ScanTuning {
                 target_morsel_rows,
                 ..ScanTuning::default()
@@ -58,7 +58,8 @@ impl ProbeBuild {
                 // The probe skips by the key's finest zones.
                 finest_zones: vec![key],
                 ..ScanNeeds::default()
-            });
+            })
+            .into_request(self.probe_source.vortex_session());
         let scope = host.scope();
         let pump = &host.pump;
         let mut session = scope.session();
@@ -66,7 +67,7 @@ impl ProbeBuild {
         // One file at a time: each reads only its key's page indexes.
         // File-local probes do not need table offsets. Rebase table
         // summaries only when the snapshot establishes those offsets.
-        let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+        let mut ctx = ExecutionCtx::new(self.probe_source.vortex_session().clone());
         let (files, table_spans) = if table.has_exact_row_count() {
             let parts = drive_with_pump(table.expand_parts(&request, &mut io, 1), pump)
                 .await

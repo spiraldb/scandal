@@ -70,7 +70,7 @@ use crate::{
     DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES, DecodedSegmentCache, DecodedZoneStatsCache,
     VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder, VortexZonePruner,
 };
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 
 /// In-memory `IoScheduler` test pump helper for unit tests.
 #[derive(Debug, Default)]
@@ -163,10 +163,10 @@ fn drive_scan_in_memory(
     let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj)?);
     let scan = Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
-    );
+    )?;
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     for _ in 0..4096_u64 {
@@ -506,10 +506,10 @@ fn open_sans_io_preloads_tail_and_announces_coalesced_reads() -> VortexResult<()
         let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj)?);
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanRequest::new(bp),
+            ScanSpec::new(bp),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
-        );
+        )?;
         let mut worker = scan.worker();
         let mut scan_gets = 0usize;
         let mut rows = 0usize;
@@ -595,10 +595,10 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         let bp = Arc::new(Blueprint::compile_aggregates(None, aggs));
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanRequest::new(bp),
+            ScanSpec::new(bp),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
-        );
+        )?;
         let mut worker = scan.worker();
         let mut data_gets = 0usize;
         loop {
@@ -668,10 +668,10 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         );
         let scan_flt = Scan::open_with_scheduler(
             pruned_plan,
-            ScanRequest::new(bp_flt),
+            ScanSpec::new(bp_flt),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
-        );
+        )?;
         let mut w_flt = scan_flt.worker();
         let mut surv_rows = 0usize;
         loop {

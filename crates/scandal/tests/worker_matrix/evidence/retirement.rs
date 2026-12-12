@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoScheduler, ObjectSpec, PhysicalReadId, Priority, ReadResult,
     ReadTarget,
@@ -52,8 +52,9 @@ impl Race {
             }))),
         });
         let filter = gt(root(), lit(0_u64)).bind(&ID)?;
-        let request = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, Some(filter))));
-        let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&io), OrderMode::RowOrdered);
+        let request = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, Some(filter))));
+        let scan =
+            Scan::open_with_scheduler(plan, request, Arc::clone(&io), OrderMode::RowOrdered)?;
         let mut producer = scan.worker();
         assert!(matches!(producer.poll()?, Step::Blocked(_)));
         let scope = io.scope();

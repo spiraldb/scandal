@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::kernel::LateMaterializationMode::{AlwaysFuseSingleRtt, AlwaysLate};
 use scandal::plan::{EvalCx, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
@@ -106,14 +106,14 @@ fn trial(host: Host, views: bool, delivery: Delivery) -> VortexResult<()> {
             ],
         ),
     });
-    let request = ScanRequest::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
+    let request = ScanSpec::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
     let fused = delivery != Delivery::DemandOnly;
     let mode = if fused {
         AlwaysFuseSingleRtt
     } else {
         AlwaysLate
     };
-    let scan = Scan::builder_with_scheduler(plan, request, Arc::clone(&io), OrderMode::RowOrdered)
+    let scan = Scan::builder_with_scheduler(plan, request, Arc::clone(&io), OrderMode::RowOrdered)?
         .with_options(ScanOptions::new().with_late_materialization_mode(mode))
         .start();
     let mut worker = scan.worker();

@@ -83,10 +83,10 @@ fn view_projection_requests_nested_sizes_then_the_selected_element_union() -> Vo
     );
     let scan = Scan::builder_with_scheduler(
         plan,
-        ScanRequest::new(Arc::new(query)),
+        ScanSpec::new(Arc::new(query)),
         Arc::clone(&io),
         OrderMode::RowOrdered,
-    )
+    )?
     .start();
     let mut worker = scan.worker();
     let mut expected_io = [sizes_id, elements_id].into_iter();
@@ -171,8 +171,8 @@ fn invalid_mappings_fail_before_projecting_selected_positions() {
             elements,
             validity: None,
         });
-        let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
-        collect_all_batches(&Scan::open(plan, request, OrderMode::RowOrdered))
+        let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+        collect_all_batches(&Scan::open(plan, request, OrderMode::RowOrdered).expect("valid scan"))
     };
     for mapping in [
         ListMapping::Offsets(leaf(vec![-1, 1])),

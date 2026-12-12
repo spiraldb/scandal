@@ -12,7 +12,7 @@ use std::task::{Context, Poll, Waker};
 use bytes::Bytes;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::format::FilePlan;
-use scandal::format::{FileFormat, ScanRequest};
+use scandal::format::{FileFormat, ScanRequest, ScanSpec};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::plan::IoCx;
@@ -212,10 +212,10 @@ impl Fixture {
     fn scan(&self, plan: &FilePlan, blueprint: &Arc<Blueprint>) -> VortexResult<Vec<ArrayRef>> {
         let scan = Scan::open_with_scheduler(
             Arc::clone(&plan.plan),
-            ScanRequest::new(Arc::clone(blueprint)),
+            ScanSpec::new(Arc::clone(blueprint)),
             Arc::clone(&self.scheduler),
             OrderMode::RowOrdered,
-        );
+        )?;
         let mut worker = scan.worker();
         let mut batches = Vec::new();
         loop {

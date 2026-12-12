@@ -5,7 +5,7 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::Blueprint;
-use scandal::format::{ScanRequest, ScanTuning};
+use scandal::format::{ScanSpec, ScanTuning};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, ColMask, FieldId, IoCx, LazyNode, NumericalAggregateOpts,
@@ -69,12 +69,13 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
     });
     let predicate = bound::eq(bound::col("k", file.dtype().clone()), bound::lit(1_i32));
     let blueprint = Blueprint::compile(file.dtype(), Some(predicate), ColMask::all())?;
-    let request = ScanRequest::new(Arc::new(blueprint))
+    let request = ScanSpec::new(Arc::new(blueprint))
         .with_tuning(ScanTuning {
             target_morsel_rows: Some(256),
             ..ScanTuning::default()
         })
-        .with_deletes(Arc::<StaticLiveRowsDeleteSource>::clone(&deletes));
+        .with_deletes(Arc::<StaticLiveRowsDeleteSource>::clone(&deletes))
+        .into_request(scandal::compile::EvidenceEvaluator::default_session());
     let (planned, _, _) = run_sans_io(&scheduler, &bytes, file.plan_file(&request, &mut io))?;
     let Plan::RowSequence(RowSequence::OnDemand(groups)) = planned.plan.as_ref() else {
         vortex_bail!("expected lazy row groups after footer pruning");

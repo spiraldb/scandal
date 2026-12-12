@@ -8,7 +8,9 @@ use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
 use scandal::compile::Blueprint;
-use scandal::format::{Directory, FileCatalog, FileFormat, FileSchema, Layout, ScanRequest};
+use scandal::format::{
+    Directory, FileCatalog, FileFormat, FileSchema, Layout, ScanRequest, ScanSpec,
+};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::plan::{
     BoundExpression, CompareOperator, IoCx, LazyNode, Plan, RowIdLeaf, dynamic, eq, lit, root,
@@ -211,10 +213,10 @@ fn dynamic_filter_preserves_bounded_footer_overlap_on_both_hosts() -> VortexResu
                 let blueprint = Blueprint::project_all(&ID, Some(predicate.bind(&ID)?));
                 let scan = Scan::builder_with_scheduler(
                     Arc::clone(layout.root()),
-                    ScanRequest::new(Arc::new(blueprint)),
+                    ScanSpec::new(Arc::new(blueprint)),
                     Arc::clone(&io),
                     OrderMode::Unordered,
-                )
+                )?
                 .with_options(
                     ScanOptions::new()
                         .with_expected_workers(1)
@@ -271,10 +273,10 @@ fn filter_limit(
     let blueprint = Blueprint::project_all(&ID, Some(predicate.bind(&ID)?));
     Ok(Scan::builder_with_scheduler(
         plan,
-        ScanRequest::new(Arc::new(blueprint)),
+        ScanSpec::new(Arc::new(blueprint)),
         io,
         OrderMode::Unordered,
-    )
+    )?
     .with_options(
         ScanOptions::new()
             .with_expected_workers(1)

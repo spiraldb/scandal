@@ -17,7 +17,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::io::IoRequest;
 use scandal::plan::{
     AggRequest, AggregateFnRef, AggregateFnVTableExt, EvalCx, EvidenceSource, FieldId, FieldMask,
@@ -223,11 +223,7 @@ fn check_aggregates(plan: Arc<Plan>, measure: AggregateFnRef, expected: i64) -> 
 }
 
 fn run_aggregates(plan: Arc<Plan>, query: Blueprint) -> VortexResult<Vec<Scalar>> {
-    let scan = Scan::open(
-        plan,
-        ScanRequest::new(Arc::new(query)),
-        OrderMode::Unordered,
-    );
+    let scan = Scan::open(plan, ScanSpec::new(Arc::new(query)), OrderMode::Unordered)?;
     let mut worker = scan.worker();
     for _ in 0..256 {
         if matches!(worker.step()?, Progress::Done) {
@@ -265,12 +261,8 @@ fn partial_windows_follow_each_measures_own_residual_selection() -> VortexResult
     ];
     let mut merged = ScanAggState::try_new(&requests)?;
     let query = Blueprint::compile_aggregates(None, requests);
-    let scan = Scan::builder(
-        plan,
-        ScanRequest::new(Arc::new(query)),
-        OrderMode::Unordered,
-    )
-    .start_partials(NonZeroUsize::MIN)?;
+    let scan = Scan::builder(plan, ScanSpec::new(Arc::new(query)), OrderMode::Unordered)?
+        .start_partials(NonZeroUsize::MIN)?;
     let mut worker = scan.worker();
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     let mut batches = 0;

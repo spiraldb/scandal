@@ -39,7 +39,7 @@ use futures::future::BoxFuture;
 use object_store::local::LocalFileSystem;
 use scandal::budget::{BudgetIntent, CacheTier, PinnedKind, S3FifoCache, SegmentBudget};
 use scandal::compile::Blueprint;
-use scandal::format::{FileFormat, ScanRequest};
+use scandal::format::{FileFormat, ScanSpec};
 use scandal::host::HostIoDriver;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead, Priority,
@@ -509,12 +509,15 @@ fn run_sync_pull_scan(
         };
         let node = open_sync(format.as_ref(), &spec, &sched, local_driver.as_ref());
         let bp = Arc::new(Blueprint::compile(node.dtype(), None, ColMask::all()).expect("bp"));
-        let scan = Arc::new(Scan::open_with_scheduler(
-            Arc::new(Plan::Lazy(node)),
-            ScanRequest::new(bp),
-            sched,
-            OrderMode::Unordered,
-        ));
+        let scan = Arc::new(
+            Scan::open_with_scheduler(
+                Arc::new(Plan::Lazy(node)),
+                ScanSpec::new(bp),
+                sched,
+                OrderMode::Unordered,
+            )
+            .expect("valid scan"),
+        );
 
         let t0 = Instant::now();
         let total_rows = AtomicU64::new(0);

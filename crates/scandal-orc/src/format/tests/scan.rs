@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use scandal::compile::Blueprint;
-use scandal::format::{Directory, ScanNeeds, ScanRequest, ZoneGrain};
+use scandal::format::{Directory, ScanNeeds, ScanSpec, ZoneGrain};
 use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, ColMask, CompareOperator, FieldId, NumericalAggregateOpts,
@@ -76,7 +76,11 @@ fn unfiltered_plan_scans_every_written_row() -> VortexResult<()> {
         let file = fixture.open()?;
         assert_eq!(file.row_count(), ROWS as u64);
         let bp = blueprint(file.as_ref(), None)?;
-        let plan = fixture.plan(file.as_ref(), &ScanRequest::new(Arc::clone(&bp)))?;
+        let plan = fixture.plan(
+            file.as_ref(),
+            &ScanSpec::new(Arc::clone(&bp))
+                .into_request(scandal::compile::EvidenceEvaluator::default_session()),
+        )?;
         assert_eq!(plan.plan.row_count(), ROWS as u64);
         assert_rows(&fixture, &fixture.scan(&plan, &bp)?, |_| true)?;
     }
@@ -90,7 +94,11 @@ fn filtered_plan_prunes_refuted_strides_and_keeps_matching_rows() -> VortexResul
     let fixture = Fixture::new(columns(Nulls::Half))?;
     let file = fixture.open()?;
     let bp = blueprint(file.as_ref(), Some(15_000))?;
-    let plan = fixture.plan(file.as_ref(), &ScanRequest::new(Arc::clone(&bp)))?;
+    let plan = fixture.plan(
+        file.as_ref(),
+        &ScanSpec::new(Arc::clone(&bp))
+            .into_request(scandal::compile::EvidenceEvaluator::default_session()),
+    )?;
     assert_eq!(plan.plan.row_count(), (ROWS - 10_000) as u64);
     assert_eq!(plan.dynamic_zones_pruned, 0);
     assert_rows(&fixture, &fixture.scan(&plan, &bp)?, |r| r >= 15_000)?;
@@ -114,11 +122,12 @@ fn expanded_zones_cover_retained_strides_in_both_open_modes() -> VortexResult<()
         .unopened(fixture.spec()?, Arc::new(OrcFormat))
         .into_layout()?;
     for (lower, first) in [(15_000, 1_usize), (20_000, 2), (0, 0), (30_000, 3)] {
-        let request =
-            ScanRequest::new(blueprint(file.as_ref(), Some(lower))?).with_needs(ScanNeeds {
+        let request = ScanSpec::new(blueprint(file.as_ref(), Some(lower))?)
+            .with_needs(ScanNeeds {
                 finest_zones: vec![FieldId(0)],
                 ..ScanNeeds::default()
-            });
+            })
+            .into_request(scandal::compile::EvidenceEvaluator::default_session());
         for layout in [&opened, &deferred] {
             let plan = fixture
                 .with_io(|io| fixture.block_on(layout.root().expand_files(&request, io, 1)))?;
@@ -151,7 +160,11 @@ fn plan_refuting_every_stride_scans_nothing() -> VortexResult<()> {
     let fixture = Fixture::new(columns(Nulls::None))?;
     let file = fixture.open()?;
     let bp = blueprint(file.as_ref(), Some(1_000_000))?;
-    let plan = fixture.plan(file.as_ref(), &ScanRequest::new(Arc::clone(&bp)))?;
+    let plan = fixture.plan(
+        file.as_ref(),
+        &ScanSpec::new(Arc::clone(&bp))
+            .into_request(scandal::compile::EvidenceEvaluator::default_session()),
+    )?;
     assert_eq!(plan.plan.row_count(), 0);
     assert_rows(&fixture, &fixture.scan(&plan, &bp)?, |_| false)?;
     Ok(())
@@ -172,15 +185,20 @@ fn dynamic_pruning_is_counted_and_row_addresses_disable_pruning() -> VortexResul
     )
     .bind(file.dtype())?;
     let bp = Arc::new(Blueprint::project_all(file.dtype(), Some(filter)));
-    let request = ScanRequest::new(Arc::clone(&bp));
+    let spec = ScanSpec::new(Arc::clone(&bp));
+    let request = spec
+        .clone()
+        .into_request(scandal::compile::EvidenceEvaluator::default_session());
     let plan = fixture.plan(file.as_ref(), &request)?;
     assert_eq!(plan.plan.row_count(), (ROWS - 10_000) as u64);
     assert_eq!(plan.dynamic_zones_pruned, 1);
 
-    let addressed = request.with_needs(ScanNeeds {
-        row_address: true,
-        ..ScanNeeds::default()
-    });
+    let addressed = spec
+        .with_needs(ScanNeeds {
+            row_address: true,
+            ..ScanNeeds::default()
+        })
+        .into_request(scandal::compile::EvidenceEvaluator::default_session());
     let plan = fixture.plan(file.as_ref(), &addressed)?;
     assert_eq!(plan.plan.row_count(), ROWS as u64);
     assert_rows(&fixture, &fixture.scan(&plan, &bp)?, |r| r >= 15_000)?;
