@@ -4,12 +4,14 @@
 mod fields;
 mod groups;
 mod ordering;
+mod slots;
 #[cfg(test)]
 mod tests;
 
 pub(in crate::scan) use fields::FieldBatches;
 pub(in crate::scan) use groups::GroupRequest;
 pub(in crate::scan) use ordering::SumBounds;
+pub(crate) use slots::AggregateInputs;
 
 use vortex_array::scalar::Scalar;
 use vortex_mask::Mask;

@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::scan::group_by::build_zone_folded_group_batch;
-use crate::scan::planner::fold::{FieldBatches, GroupRequest, SumBounds, ZoneFold};
+use crate::scan::planner::fold::{
+    AggregateInputs, FieldBatches, GroupRequest, SumBounds, ZoneFold,
+};
 
 type Columns = Vec<Vec<Option<Scalar>>>;
 
@@ -118,9 +120,8 @@ impl Worker {
         Ok(reduction)
     }
 
-    /// Root and field-level grouping consume the same column order. Check
-    /// constancy before finalizing measures, since an unproven group will
-    /// execute on data and cannot report overflow from an unrelated total.
+    /// Root and field-level grouping consume the same column order. Only
+    /// forward states for zones with a proven constant key.
     fn fold_groups(
         fold: &ZoneFold<'_>,
         group: &GroupRequest<'_>,
@@ -167,7 +168,14 @@ impl Worker {
                 };
                 state.fold_partial(slot, partial)?;
             }
-            rows.push((key, state.finish()?));
+            let Some(partials) = state
+                .export_partials()?
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(None);
+            };
+            rows.push((key, partials));
         }
         let batch = build_zone_folded_group_batch(group.key, aggs, &rows)?;
         Ok(Some(Reduction {
@@ -176,8 +184,9 @@ impl Worker {
         }))
     }
 
-    /// Independent aggregates may have different partitions. Each must cover
-    /// the entire selection before any of the staged partials can be committed.
+    /// Stage independently covered measures. A generation change can alter
+    /// the selection while reads are in flight, so only static selections
+    /// may carry partials across the decode boundary.
     pub(super) fn try_fold_struct_indexed_aggregates(
         &mut self,
         state: &mut LeaseState,
@@ -191,39 +200,36 @@ impl Worker {
         let Some(fields) = FieldBatches::bind(&lease.plan, requests)? else {
             return Ok(false);
         };
-        let mut staged = vec![Vec::new(); requests.len()];
+        if fields.batches.is_empty() {
+            return Ok(false);
+        }
+        let mut inputs = AggregateInputs::new(requests.len());
         for slot in fields.counts {
-            let Some(count) =
-                requests[slot].try_satisfy_from_zone_stats(None, lease.live_rows.len(), None)
-            else {
-                return Ok(false);
-            };
-            staged[slot].push(count);
+            inputs.count(slot, lease.live_rows.len());
         }
         for field in fields.batches {
             let Some(fold) =
                 ZoneFold::selected(&field.bounds, lease.plan.row_count(), &lease.live_rows)
             else {
-                return Ok(false);
+                continue;
             };
             if !fold.possible(true) {
-                return Ok(false);
+                continue;
             }
             let Some(columns) =
                 self.resident_partials(field.source.as_ref(), &field.requests, fold.mask())?
             else {
-                return Ok(false);
+                continue;
             };
             for (slot, column) in field.slots.into_iter().zip(columns) {
-                for (&live, value) in fold.mask().live.iter().zip(column) {
-                    if live {
-                        let Some(partial) = value else {
-                            return Ok(false);
-                        };
-                        staged[slot].push(partial);
-                    }
-                }
+                inputs.offer(slot, &fold, column);
             }
+        }
+        if !inputs.complete() {
+            if !self.planner.has_any_dynamic_conjunct() {
+                state.aggregate_inputs = inputs.residual(requests, lease.plan.dtype());
+            }
+            return Ok(false);
         }
         let mut cache_state = state
             .pending_result_cache
@@ -231,8 +237,8 @@ impl Worker {
             .map(|_| ScanAggState::try_new(requests))
             .transpose()?;
         let target = cache_state.as_mut().unwrap_or(&mut self.agg_state);
-        for (idx, values) in staged.iter().enumerate() {
-            for partial in values {
+        for idx in 0..requests.len() {
+            for partial in inputs.values(idx) {
                 target.fold_partial(idx, partial)?;
             }
         }
@@ -257,7 +263,7 @@ impl Worker {
         let Some(fields) = FieldBatches::bind(&lease.plan, &group.requests)? else {
             return Ok(false);
         };
-        let Some(bounds) = fields.common_bounds() else {
+        let Some(bounds) = fields.common_bounds(group.requests.len()) else {
             return Ok(false);
         };
         let Some(fold) = ZoneFold::selected(bounds, lease.plan.row_count(), &lease.live_rows)

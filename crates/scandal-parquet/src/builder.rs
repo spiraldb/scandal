@@ -896,7 +896,7 @@ impl PlanSequence for ParquetRowGroupSequence {
         false
     }
 
-    fn len(&self) -> usize {
+    fn region_count(&self) -> usize {
         self.rg_indices.len()
     }
 

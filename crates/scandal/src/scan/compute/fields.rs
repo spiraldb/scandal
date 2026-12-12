@@ -23,7 +23,7 @@ pub(super) struct ProjectedField<'a> {
 
 impl ProjectedField<'_> {
     pub fn step(&self) -> PlanStep {
-        PlanStep::Field(u32::try_from(self.index).unwrap_or(u32::MAX))
+        PlanStep::Field(self.index)
     }
 }
 
@@ -96,8 +96,7 @@ impl<'a> ProjectedFields<'a> {
                 fields.push(field);
             }
             // Key by a member instead of the group's position in this projection.
-            let first = u32::try_from(fields[0].index)
-                .map_err(|_| vortex_err!("FieldGroup index exceeds u32"))?;
+            let first = fields[0].index;
             projection.groups.push(ProjectedGroup {
                 plan: Arc::new(Plan::Leaf(group.leaf)),
                 fields,

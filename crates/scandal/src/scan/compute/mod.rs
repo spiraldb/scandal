@@ -33,6 +33,7 @@ use crate::plan::{
 use crate::sync::{SpanGuard, Waiter};
 
 use super::frontier::Lease;
+use super::planner::fold::AggregateInputs;
 use super::unnest::{UnnestFinalPlan, UnnestListTarget, UnnestOffsetsPlan};
 
 pub(crate) use self::decode::{
@@ -341,7 +342,7 @@ pub(crate) enum DecodedOutput {
     Empty,
     Project(ArrayRef),
     AggregateRows(u64),
-    AggregateBatch(ArrayRef),
+    AggregateBatch(ArrayRef, Option<Box<AggregateInputs>>),
 }
 
 pub(crate) enum ComputeOutcome {

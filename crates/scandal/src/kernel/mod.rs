@@ -4,7 +4,7 @@
 //! Pure synchronous zero-I/O execution kernels.
 //!
 //! Contains selection-set algebra (`RowSet`), per-conjunct pruning `Evidence` + lock-free
-//! `DynamicFilter`, cache-line-aligned single-`AtomicU64` Bisect-on-Steal `Cursor`, and
+//! `DynamicFilter`, cache-line-aligned Bisect-on-Steal `Cursor`, and
 //! bidirectional aligned range `Coalescer`.
 
 pub(crate) mod admission;
@@ -15,6 +15,7 @@ pub mod gallop;
 pub mod key_runs;
 pub mod late_mat;
 pub mod loser_tree;
+pub(crate) mod partitions;
 pub mod probe;
 #[cfg(any(feature = "probe", feature = "merge"))]
 pub mod row_key;

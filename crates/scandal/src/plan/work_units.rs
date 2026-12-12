@@ -11,7 +11,7 @@ impl Plan {
     #[must_use]
     pub fn work_units(&self) -> usize {
         match self {
-            Self::Sequence(seq) => seq.len(),
+            Self::Sequence(seq) => seq.region_count(),
             Self::Concat(children) => children.len(),
             Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.work_units(),
             Self::Empty { .. } => 0,
@@ -47,7 +47,7 @@ impl Plan {
     #[must_use]
     pub fn starts_fanned_out(&self) -> bool {
         match self {
-            Self::Sequence(seq) => seq.len() > 1,
+            Self::Sequence(seq) => seq.region_count() > 1,
             Self::Concat(children) => children.len() > 1,
             _ => false,
         }

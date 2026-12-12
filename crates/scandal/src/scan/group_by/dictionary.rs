@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+use rustc_hash::FxHashSet;
+use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::dict::{DictArrayExt, DictArraySlotsExt};
+use vortex_mask::Mask;
+
+use super::*;
+
+struct DictionaryCodes<'a> {
+    codes: &'a PrimitiveArray,
+    valid: Mask,
+    dict_len: usize,
+}
+
+impl DictionaryCodes<'_> {
+    #[inline]
+    fn checked_slot(
+        &self,
+        code: impl TryInto<usize> + Copy + std::fmt::Display,
+    ) -> VortexResult<usize> {
+        code.try_into()
+            .ok()
+            .filter(|&slot| slot < self.dict_len)
+            .ok_or_else(|| {
+                vortex_err!(
+                    "dictionary code {code} out of bounds for {} values",
+                    self.dict_len
+                )
+            })
+    }
+
+    /// Reserve the extra slot only for null codes. Null payloads are arbitrary.
+    fn for_each(&self, mut visit: impl FnMut(usize)) -> VortexResult<()> {
+        let all_valid = self.valid.all_true();
+        match_each_integer_ptype!(self.codes.ptype(), |C| {
+            for (row, &code) in self.codes.as_slice::<C>().iter().enumerate() {
+                if !all_valid && !self.valid.value(row) {
+                    visit(self.dict_len);
+                    continue;
+                }
+                let slot = self.checked_slot(code)?;
+                visit(slot);
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Prove uniqueness for common string dictionaries with one hash per
+/// referenced code. Other representations conservatively decline the proof.
+fn distinct_keys(keys: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+    if keys.len() <= 1 {
+        return Ok(true);
+    }
+    if !matches!(keys.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+        return Ok(false);
+    }
+    let views = keys.clone().execute::<VarBinViewArray>(ctx)?;
+    let valid = views.validity()?.execute_mask(keys.len(), ctx)?;
+    let mut seen = FxHashSet::default();
+    Ok((0..keys.len()).all(|i| seen.insert(valid.value(i).then(|| views.bytes_at(i)))))
+}
+
+pub(super) fn try_eval_dict_key_group_by(
+    batch: &ArrayRef,
+    dict: ArrayView<'_, Dict>,
+    aggs: &[AggRequest],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let values = dict.values().clone();
+    let dict_len = values.len();
+    let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
+    let valid = codes.validity()?.execute_mask(codes.len(), ctx)?;
+    let slots = DictionaryCodes {
+        codes: &codes,
+        valid,
+        dict_len,
+    };
+    // Even when bypassing slot allocation, never return an invalid key.
+    if dict_len > 262_144 {
+        slots.for_each(|_| {})?;
+        return Ok(None);
+    }
+
+    if aggs.is_empty() {
+        let names = group_by_field_names(1, 0);
+        if dict.has_all_values_referenced() && slots.valid.all_true() {
+            slots.for_each(|_| {})?;
+            let key_col = if values.dtype() == dict.dtype() {
+                values
+            } else {
+                values.cast(dict.dtype().clone())?
+            };
+            return Ok(Some(
+                StructArray::try_new(names, vec![key_col], dict_len, Validity::NonNullable)?
+                    .into_array(),
+            ));
+        }
+
+        let mut seen = vec![false; dict_len];
+        let mut saw_null = false;
+        slots.for_each(|slot| {
+            if slot == dict_len {
+                saw_null = true;
+            } else {
+                seen[slot] = true;
+            }
+        })?;
+
+        let hit_codes: Vec<u32> = seen
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &s)| s.then_some(i as u32))
+            .collect();
+        let key_col = materialize_dict_hit_keys(&values, &hit_codes, saw_null, dict.dtype())?;
+        let out_len = key_col.len();
+        return Ok(Some(
+            StructArray::try_new(names, vec![key_col], out_len, Validity::NonNullable)?
+                .into_array(),
+        ));
+    }
+
+    let mut group_counts = vec![0u64; dict_len + 1];
+    let mut row_slots = Vec::with_capacity(codes.len());
+    slots.for_each(|slot| {
+        group_counts[slot] += 1;
+        row_slots.push(slot as u32);
+    })?;
+
+    let hit_codes: Vec<u32> = (0..dict_len)
+        .filter(|&i| group_counts[i] > 0)
+        .map(|i| i as u32)
+        .collect();
+    let saw_null = group_counts[dict_len] > 0;
+    let mut active_slots: Vec<usize> = hit_codes.iter().map(|&c| c as usize).collect();
+    if saw_null {
+        active_slots.push(dict_len);
+    }
+
+    let key_col = materialize_dict_hit_keys(&values, &hit_codes, saw_null, dict.dtype())?;
+    // Codes need not be unique by logical value. For example a null code
+    // and a code pointing at a null value belong to one group. Splitting a
+    // group by code can reorder its rows even if each slot is stable.
+    if aggs.iter().any(|req| !req.permits_reordered_partials()) && !distinct_keys(&key_col, ctx)? {
+        // Integer keys can be grouped by decoded value. Other keys retain
+        // the original row order through the streaming singleton path.
+        return Ok(None);
+    }
+    Slots {
+        rows: &row_slots,
+        counts: &group_counts,
+        active: &active_slots,
+    }
+    .aggregate(batch, key_col, aggs, ctx)
+    .map(Some)
+}
+
+fn materialize_dict_hit_keys(
+    values: &ArrayRef,
+    hit_codes: &[u32],
+    saw_null: bool,
+    out_dtype: &DType,
+) -> VortexResult<ArrayRef> {
+    let taken = if hit_codes.is_empty() {
+        None
+    } else {
+        let idx = PrimitiveArray::from_iter(hit_codes.iter().copied()).into_array();
+        Some(values.take(idx)?)
+    };
+    let out = match (taken, saw_null) {
+        (Some(arr), false) => arr,
+        (None, true) => ConstantArray::new(Scalar::null(out_dtype.as_nullable()), 1).into_array(),
+        (None, false) => Canonical::try_empty(out_dtype)?.into_array(),
+        (Some(arr), true) => {
+            let nullable_dt = out_dtype.as_nullable();
+            let left = if arr.dtype() == &nullable_dt {
+                arr
+            } else {
+                arr.cast(nullable_dt.clone())?
+            };
+            let right = ConstantArray::new(Scalar::null(nullable_dt.clone()), 1).into_array();
+            ChunkedArray::try_new(vec![left, right], nullable_dt)?.into_array()
+        }
+    };
+    if out.dtype() == out_dtype {
+        Ok(out)
+    } else {
+        out.cast(out_dtype.clone())
+    }
+}

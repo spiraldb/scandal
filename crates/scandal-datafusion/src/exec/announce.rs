@@ -114,7 +114,7 @@ fn collect_piece_targets(
             Ok(())
         }
         Plan::Sequence(seq) => {
-            for i in 0..seq.len() {
+            for i in 0..seq.region_count() {
                 collect_generic_plan_targets_masks(&seq.materialize(i, None)?, masks, out)?;
             }
             Ok(())
@@ -251,7 +251,7 @@ pub(super) fn topk_units(plan: &Arc<Plan>) -> VortexResult<Vec<Arc<Plan>>> {
     fn collect(plan: &Arc<Plan>, units: &mut Vec<Arc<Plan>>) -> VortexResult<()> {
         plan.for_each_piece(|piece, _| {
             if let Plan::Sequence(sequence) = piece.as_ref() {
-                for i in 0..sequence.len() {
+                for i in 0..sequence.region_count() {
                     collect(&sequence.materialize(i, None)?, units)?;
                 }
             } else {

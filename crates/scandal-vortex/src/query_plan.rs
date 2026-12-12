@@ -955,8 +955,8 @@ impl PlanSequence for PrunablePlanSequence {
         self.inner.may_open_files()
     }
 
-    fn len(&self) -> usize {
-        self.inner.len()
+    fn region_count(&self) -> usize {
+        self.inner.region_count()
     }
 
     fn row_count(&self) -> u64 {
@@ -2125,7 +2125,7 @@ mod tests {
             else {
                 vortex_error::vortex_bail!("expected multi-window Plan::Sequence");
             };
-            assert!(seq_a.len() >= 3);
+            assert!(seq_a.region_count() >= 3);
 
             let win0_a = seq_a
                 .materialize(0, None)?

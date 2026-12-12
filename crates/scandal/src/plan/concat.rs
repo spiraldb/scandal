@@ -11,14 +11,26 @@ use super::{Plan, RowDomain};
 /// An immutable list of physical children. The extent and boundaries are derived together,
 /// so a caller cannot accidentally report an empty parent for a nonempty child.
 #[derive(Clone, Debug)]
-pub struct Concat {
+pub struct Concat(Arc<Partitions>);
+
+#[derive(Debug)]
+struct Partitions {
     dtype: DType,
     children: Box<[Arc<Plan>]>,
     domain: RowDomain,
-    ends: Option<Box<[u64]>>,
+    ends: Box<[u64]>,
+    files: usize,
 }
 
 impl Plan {
+    pub(crate) fn is_unopened_file(&self) -> bool {
+        match self {
+            Self::Lazy(node) => node.file_layout().is_none(),
+            Self::Deleted { data, .. } | Self::Indexed { data, .. } => data.is_unopened_file(),
+            _ => false,
+        }
+    }
+
     /// Concatenate like-typed partitions in physical order. Keep singleton boundaries
     /// (a host may address a file by ordinal). An empty input has the supplied type.
     pub fn try_concat(dtype: DType, children: Vec<Arc<Self>>) -> VortexResult<Arc<Self>> {
@@ -40,22 +52,20 @@ impl Plan {
             return Ok(Arc::new(Self::Empty { dtype }));
         }
         let mut rows = 0_u64;
-        let mut ends = None;
+        let mut ends = Vec::with_capacity(children.len());
+        let mut files = 0;
         let mut exact = true;
         for (i, child) in children.iter().enumerate() {
             let domain = child.row_domain();
             rows = rows
                 .checked_add(domain.estimate())
                 .ok_or_else(|| vortex_err!("partition {i} exceeds the u64 row domain"))?;
-            if domain.exact_count().is_none() {
-                exact = false;
-                ends = None;
-            } else if exact {
-                ends.get_or_insert_with(|| Vec::with_capacity(children.len()))
-                    .push(rows);
-            }
+            exact &= domain.exact_count().is_some();
+            ends.push(rows);
+            files += usize::from(child.is_unopened_file());
         }
-        Ok(Arc::new(Self::Concat(Concat {
+        Ok(Arc::new(Self::Concat(Concat(Arc::new(Partitions {
+            files,
             dtype,
             children: children.into_boxed_slice(),
             domain: if exact {
@@ -63,8 +73,8 @@ impl Plan {
             } else {
                 RowDomain::Estimated(rows)
             },
-            ends: ends.map(Vec::into_boxed_slice),
-        })))
+            ends: ends.into_boxed_slice(),
+        })))))
     }
 
     /// Reassemble partitions with an established schema and extent. Use
@@ -82,19 +92,34 @@ impl Plan {
 
 impl Concat {
     #[must_use]
-    pub const fn dtype(&self) -> &DType {
-        &self.dtype
+    pub fn dtype(&self) -> &DType {
+        &self.0.dtype
     }
 
     #[must_use]
-    pub const fn domain(&self) -> RowDomain {
-        self.domain
+    pub fn domain(&self) -> RowDomain {
+        self.0.domain
     }
 
     /// Exclusive physical ends, including repeated ends for empty partitions.
     #[must_use]
     pub fn ends(&self) -> Option<&[u64]> {
-        self.ends.as_deref()
+        self.domain().exact_count().map(|_| self.0.ends.as_ref())
+    }
+
+    pub(crate) fn unopened_files(&self) -> usize {
+        self.0.files
+    }
+
+    /// Scheduling offsets may be estimated. Only `ends` and `locate`
+    /// expose addresses to consumers that depend on physical positions.
+    pub(crate) fn scheduling_range(&self, index: usize) -> Range<u64> {
+        let start = if index == 0 {
+            0
+        } else {
+            self.0.ends[index - 1]
+        };
+        start..self.0.ends[index]
     }
 
     /// Find the partition containing a physical ordinal. Empty partitions own no rows.
@@ -111,7 +136,7 @@ impl Deref for Concat {
     type Target = [Arc<Plan>];
 
     fn deref(&self) -> &Self::Target {
-        &self.children
+        &self.0.children
     }
 }
 

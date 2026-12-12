@@ -48,11 +48,11 @@ pub(super) struct Discovery {
     files: Vec<Source>,
     ready: Vec<Source>,
     next_rank: u64,
-    unclaimed: usize,
+    unclaimed: u128,
 }
 
 impl Discovery {
-    pub(super) fn unclaimed(&self) -> usize {
+    pub(super) fn unclaimed(&self) -> u128 {
         self.unclaimed
     }
 
@@ -78,12 +78,8 @@ impl Frontier {
     /// taking the lock. Files alone and opaque sequences need no index array.
     pub(crate) fn push_discovery(&self, run: Arc<ConcatRun>) {
         debug_assert!(run.needs_admission());
-        // Virtual ordinals are native-width. Only the bisectable execution
-        // cursor packs a pair of u32s into one atomic word.
-        let count = match &run.source {
-            RunSource::Sequence { sequence, .. } => sequence.len(),
-            RunSource::Eager { children, .. } => children.len(),
-        };
+        let (first, end) = run.cursor.snapshot();
+        let count = end - first;
         if count == 0 {
             return;
         }
@@ -113,8 +109,8 @@ impl Frontier {
                 return;
             }
             (Ordinals::Selected(indices.into_iter()), None)
-        } else if matches!(run.source, RunSource::Eager { .. })
-            && (0..count).any(|i| !run.needs_grant(i))
+        } else if let RunSource::Eager { children, .. } = &run.source
+            && children.unopened_files() < count
         {
             let (files, ready): (Vec<_>, Vec<_>) = (0..count).partition(|&i| run.needs_grant(i));
             (
@@ -122,7 +118,7 @@ impl Frontier {
                 Some(Ordinals::Selected(ready.into_iter())),
             )
         } else {
-            (Ordinals::Range(0..count), None)
+            (Ordinals::Range(first..end), None)
         };
 
         let mut state = self.state.lock();
@@ -134,7 +130,7 @@ impl Frontier {
         // virtual parent can fill memory before its first file is opened.
         let rank = queue.next_rank;
         queue.next_rank += 1;
-        queue.unclaimed = queue.unclaimed.saturating_add(pending);
+        queue.unclaimed += pending as u128;
         if let Some(indices) = ready {
             queue.ready.push(Source {
                 run: Arc::clone(&run),
@@ -211,11 +207,11 @@ mod tests {
     struct SparseDirectory;
 
     impl PlanSequence for SparseDirectory {
-        fn len(&self) -> usize {
+        fn region_count(&self) -> usize {
             (1usize << 32) + 1
         }
         fn row_count(&self) -> u64 {
-            self.len() as u64
+            self.region_count() as u64
         }
         fn dtype(&self) -> &DType {
             &DType::Null
@@ -231,8 +227,9 @@ mod tests {
     #[test]
     fn sparse_discovery_does_not_alias_large_ordinals() {
         let frontier = Frontier::new();
-        let run = ConcatRun::from_sequence(0, Arc::new(SparseDirectory), SeekGranularity::Row)
-            .with_selection(RowSet::from_indices(vec![0, 1_u64 << 32]), false);
+        let (run, _) = ConcatRun::from_sequence(0, Arc::new(SparseDirectory), SeekGranularity::Row)
+            .with_selection(RowSet::from_indices(vec![0, 1_u64 << 32]), false, false)
+            .unwrap();
         frontier.push_discovery(Arc::new(run));
         for expected in [0, 1_usize << 32] {
             let DiscoveryClaim::Child(run, index, _) = frontier.discover(true) else {

@@ -182,7 +182,7 @@ impl File {
 fn morsels(plan: &Arc<Plan>) -> VortexResult<usize> {
     match plan.as_ref() {
         Plan::Concat(children) => children.iter().map(morsels).sum(),
-        Plan::Sequence(seq) => (0..seq.len())
+        Plan::Sequence(seq) => (0..seq.region_count())
             .map(|idx| morsels(&seq.materialize(idx, None)?))
             .sum(),
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => morsels(data),

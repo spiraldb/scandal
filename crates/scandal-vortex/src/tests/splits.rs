@@ -93,7 +93,7 @@ fn natural_splits_subdivide_131k_tpch_and_merge_soft_slivers() -> VortexResult<(
     let plan_128k = registry.lower(&one_128k, &cx)?;
     match plan_128k.as_ref() {
         Plan::Sequence(seq) => {
-            assert_eq!(seq.len(), 2);
+            assert_eq!(seq.region_count(), 2);
             assert_eq!(seq.child_row_range(0), 0..65_536);
             assert_eq!(seq.child_row_range(1), 65_536..131_072);
         }
@@ -282,7 +282,7 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
     let lowered = registry.lower(&root, &cx)?;
     match lowered.as_ref() {
         Plan::Sequence(seq) => {
-            assert_eq!(seq.len(), 2);
+            assert_eq!(seq.region_count(), 2);
             assert_eq!(seq.child_row_range(0), 0..131_072);
             assert_eq!(seq.child_row_range(1), 131_072..262_144);
         }
@@ -359,7 +359,7 @@ fn sub_2m_tables_preserve_natural_chunks_and_narrow_active_columns() -> VortexRe
     let lowered_small = builder.build(&small, Arc::new(UnreachableSegmentSource), Arc::from([]))?;
     match lowered_small.as_ref() {
         Plan::Sequence(seq) => {
-            assert_eq!(seq.len(), 2);
+            assert_eq!(seq.region_count(), 2);
             assert_eq!(seq.child_row_range(0), 0..65_536);
             assert_eq!(seq.child_row_range(1), 65_536..100_000);
         }
@@ -428,7 +428,7 @@ fn pruned_struct_reuses_splits_and_clips_only_boundary_chunks() -> VortexResult<
                 })?;
         // Cache, sequence and this local handle all reference the same file index.
         assert_eq!(Arc::strong_count(&index), 3);
-        assert_eq!(seq.len(), 3);
+        assert_eq!(seq.region_count(), 3);
         assert_eq!(seq.row_count(), 16_386);
         for (idx, expected) in [0..8187, 8187..16_379, 16_379..16_386]
             .into_iter()

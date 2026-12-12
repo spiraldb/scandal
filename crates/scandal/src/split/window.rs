@@ -552,7 +552,7 @@ impl WindowedPlan {
                 if seq.is_empty() {
                     return true;
                 }
-                let sample = [0, seq.len() / 2, seq.len() - 1];
+                let sample = [0, seq.region_count() / 2, seq.region_count() - 1];
                 for idx in sample {
                     if let Ok(c) = seq.materialize(idx, None)
                         && !Self::visit_objects(&c, found)

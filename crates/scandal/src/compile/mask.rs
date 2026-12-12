@@ -87,18 +87,9 @@ impl QueryMasks {
                 }
             }
             Emit::Aggregate(requests) => {
-                let mut a_masks: Vec<FieldMask> = Vec::new();
-                let mut a_all = false;
-                for req in requests {
-                    let r_masks = req.referenced_field_masks();
-                    Self::merge_masks(&mut a_masks, &mut a_all, &r_masks);
-                }
+                let a_masks = Self::aggregate_masks(requests);
                 Self::merge_masks(&mut union_masks, &mut union_all, &a_masks);
-                let agg_cm = if a_all {
-                    ColMask::all()
-                } else {
-                    Self::masks_to_col_mask(&a_masks, root_dt)
-                };
+                let agg_cm = Self::masks_to_col_mask(&a_masks, root_dt);
                 (ColMask::from_indices(Vec::new()), agg_cm)
             }
             Emit::GroupBy { keys, aggs } => {
@@ -242,6 +233,25 @@ impl QueryMasks {
             }
         }
         None
+    }
+
+    fn aggregate_masks<'a>(requests: impl IntoIterator<Item = &'a AggRequest>) -> Vec<FieldMask> {
+        let mut masks = Vec::new();
+        let mut all = false;
+        for request in requests {
+            Self::merge_masks(&mut masks, &mut all, &request.referenced_field_masks());
+            if all {
+                break;
+            }
+        }
+        masks
+    }
+
+    pub(crate) fn aggregate_columns<'a>(
+        requests: impl IntoIterator<Item = &'a AggRequest>,
+        root: &DType,
+    ) -> ColMask {
+        Self::masks_to_col_mask(&Self::aggregate_masks(requests), Some(root))
     }
 
     fn merge_masks(acc: &mut Vec<FieldMask>, acc_all: &mut bool, incoming: &[FieldMask]) {
@@ -588,6 +598,10 @@ impl NodeFolderContext for ReferencedFieldPaths {
                 .as_struct_fields_opt()
                 .ok_or_else(|| vortex_err!("Select child is not a struct"))?;
             let included_fields = selection.normalize_to_included_fields(child_fields.names())?;
+            // Even an empty struct projection inherits its parent's validity.
+            if included_fields.is_empty() {
+                return Ok(FoldDownContext::Continue(vec![FieldPath::root()]));
+            }
 
             let mut narrowed = Vec::with_capacity(requested.len());
             for path in requested {

@@ -1042,7 +1042,7 @@ fn parquet_cache_identity_distinct_across_row_groups_windows_and_versions() -> V
                 }
             }
             Plan::Sequence(seq) => {
-                for idx in 0..seq.len() {
+                for idx in 0..seq.region_count() {
                     let child = seq.materialize(idx, None)?;
                     collect_window_plans(&child, out)?;
                 }

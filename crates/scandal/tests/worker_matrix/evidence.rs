@@ -105,12 +105,12 @@ impl EvidenceSource for PositiveIndex {
 struct Manifest(Arc<Plan>);
 
 impl PlanSequence for Manifest {
-    fn len(&self) -> usize {
+    fn region_count(&self) -> usize {
         1_000_000
     }
 
     fn row_count(&self) -> u64 {
-        self.len() as u64
+        self.region_count() as u64
     }
 
     fn dtype(&self) -> &DType {

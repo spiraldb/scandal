@@ -1,0 +1,164 @@
+//! Translate native grouped partials to DataFusion's partial aggregate schema.
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+use arrow_array::{
+    Array, ArrayRef as ArrowArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions,
+    StructArray, UInt64Array,
+};
+use arrow_schema::{Field, SchemaRef};
+use arrow_select::nullif::nullif;
+use datafusion::arrow::buffer::ScalarBuffer;
+use datafusion::common::{DataFusionError, Result as DFResult};
+
+use crate::agg_exec::ScandalAggExpr;
+use crate::exec::reconcile_column_array;
+
+/// SUM and the sum component of AVG both lower to SumV2. DataFusion has no
+/// overflow bit, so fail before exposing a stale sum to its final aggregate.
+/// Only an empty input becomes a null state. A zero sum is still a value.
+fn sum_state(column: &ArrowArrayRef, target: &Field) -> DFResult<ArrowArrayRef> {
+    let invalid = || DataFusionError::Internal("Invalid GroupBy SumV2 partial".to_string());
+    let state = column
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .filter(|s| s.null_count() == 0)
+        .ok_or_else(invalid)?;
+    let flag = |name: &str| {
+        state
+            .column_by_name(name)
+            .and_then(|c| c.as_any().downcast_ref::<BooleanArray>())
+            .filter(|c| c.null_count() == 0)
+            .ok_or_else(invalid)
+    };
+    let sum = state
+        .column_by_name("sum")
+        .filter(|c| c.null_count() == 0)
+        .ok_or_else(invalid)?;
+    if flag("is_overflow")?.true_count() != 0 {
+        return Err(DataFusionError::Execution(format!(
+            "Arithmetic overflow in {} SUM aggregate",
+            sum.data_type()
+        )));
+    }
+    let empty = flag("is_empty")?;
+    if empty.true_count() == 0 {
+        return reconcile_column_array(sum, target);
+    }
+    reconcile_column_array(&nullif(sum.as_ref(), empty)?, target)
+}
+
+pub(super) fn convert_raw_group_by_record_batch(
+    raw_batch: &RecordBatch,
+    aggs: &[ScandalAggExpr],
+    output_schema: &SchemaRef,
+) -> DFResult<RecordBatch> {
+    let num_rows = raw_batch.num_rows();
+    if num_rows == 0 {
+        return Ok(RecordBatch::new_empty(Arc::clone(output_schema)));
+    }
+    // AVG contributes two slots on both sides. Every other aggregate
+    // contributes one, even when the native state is a struct.
+    if raw_batch.num_columns() == 0 || raw_batch.num_columns() != output_schema.fields().len() {
+        return Err(DataFusionError::Internal(format!(
+            "Emit::GroupBy produced {} columns for {} DataFusion fields",
+            raw_batch.num_columns(),
+            output_schema.fields().len()
+        )));
+    }
+
+    let mut columns: Vec<ArrowArrayRef> = Vec::with_capacity(output_schema.fields().len());
+    columns.push(reconcile_column_array(
+        raw_batch.column(0),
+        output_schema.field(0),
+    )?);
+
+    for agg in aggs {
+        let idx = columns.len();
+        match agg {
+            ScandalAggExpr::CountStar
+            | ScandalAggExpr::CountCol { .. }
+            | ScandalAggExpr::CountExpr { .. } => {
+                let Some(cnt_col) = raw_batch.columns().get(idx) else {
+                    return Err(DataFusionError::Internal(
+                        "Missing GroupBy count column".to_string(),
+                    ));
+                };
+                let target_field = output_schema.field(idx);
+                let arr: ArrowArrayRef =
+                    if let Some(u64_arr) = cnt_col.as_any().downcast_ref::<UInt64Array>() {
+                        if (u64_arr.values().iter().fold(0u64, |a, &v| a | v) >> 63) != 0 {
+                            return Err(DataFusionError::Execution(
+                                "COUNT overflowed i64".to_string(),
+                            ));
+                        }
+                        Arc::new(Int64Array::new(
+                            ScalarBuffer::from(u64_arr.values().inner().clone()),
+                            u64_arr.nulls().cloned(),
+                        ))
+                    } else {
+                        reconcile_column_array(cnt_col, target_field)?
+                    };
+                columns.push(arr);
+            }
+            ScandalAggExpr::Min { .. }
+            | ScandalAggExpr::MinExpr { .. }
+            | ScandalAggExpr::Max { .. }
+            | ScandalAggExpr::MaxExpr { .. } => {
+                let Some(col) = raw_batch.columns().get(idx) else {
+                    return Err(DataFusionError::Internal(
+                        "Missing GroupBy aggregate column".to_string(),
+                    ));
+                };
+                columns.push(reconcile_column_array(col, output_schema.field(idx))?);
+            }
+            ScandalAggExpr::Sum { .. } | ScandalAggExpr::SumExpr { .. } => {
+                let col = raw_batch.columns().get(idx).ok_or_else(|| {
+                    DataFusionError::Internal("Missing GroupBy SUM partial".to_string())
+                })?;
+                columns.push(sum_state(col, output_schema.field(idx))?);
+            }
+            ScandalAggExpr::AvgPartial { .. } => {
+                let (Some(cnt_col), Some(sum_col)) = (
+                    raw_batch.columns().get(idx),
+                    raw_batch.columns().get(idx + 1),
+                ) else {
+                    return Err(DataFusionError::Internal(
+                        "Missing GroupBy AVG partial columns".to_string(),
+                    ));
+                };
+                let cnt_field = output_schema.field(idx);
+                let cnt_arr: ArrowArrayRef = if cnt_field.is_nullable()
+                    && let Some(u64_arr) = cnt_col.as_any().downcast_ref::<UInt64Array>()
+                {
+                    Arc::new(
+                        u64_arr
+                            .values()
+                            .iter()
+                            .map(|&c| (c > 0).then_some(c))
+                            .collect::<UInt64Array>(),
+                    )
+                } else {
+                    reconcile_column_array(cnt_col, cnt_field)?
+                };
+                columns.push(cnt_arr);
+                columns.push(sum_state(sum_col, output_schema.field(idx + 1))?);
+            }
+            ScandalAggExpr::AvgSingle { .. } => {
+                return Err(DataFusionError::Internal(
+                    "Unexpected AvgSingle inside streaming partial ScandalGroupByExec".to_string(),
+                ));
+            }
+        }
+    }
+
+    RecordBatch::try_new_with_options(
+        Arc::clone(output_schema),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(num_rows)),
+    )
+    .map_err(DataFusionError::from)
+}

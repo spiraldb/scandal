@@ -743,8 +743,10 @@ pub(crate) fn try_prune_elem_zones_sync(
             };
             let mut acc_rows = RowSet::empty();
             let mut total_pruned = 0_u64;
-            let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
-            for i in start_idx..seq.len() {
+            let start_idx = seq
+                .child_index_at_row(bounds.start)
+                .unwrap_or(seq.region_count());
+            for i in start_idx..seq.region_count() {
                 let cr = seq.child_row_range(i);
                 if cr.start >= bounds.end {
                     break;
@@ -913,8 +915,10 @@ pub(crate) fn prune_elem_zones_async<'a>(
                 };
                 let mut acc_rows = RowSet::empty();
                 let mut total_pruned = 0_u64;
-                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
-                for i in start_idx..seq.len() {
+                let start_idx = seq
+                    .child_index_at_row(bounds.start)
+                    .unwrap_or(seq.region_count());
+                for i in start_idx..seq.region_count() {
                     let cr = seq.child_row_range(i);
                     if cr.start >= bounds.end {
                         break;

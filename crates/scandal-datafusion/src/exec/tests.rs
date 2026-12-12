@@ -203,7 +203,7 @@ async fn metadata_aggregate_merges_partials_across_physical_types()
 struct BrokenSequence;
 
 impl scandal::plan::PlanSequence for BrokenSequence {
-    fn len(&self) -> usize {
+    fn region_count(&self) -> usize {
         3
     }
     fn row_count(&self) -> u64 {

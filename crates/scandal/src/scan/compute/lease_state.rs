@@ -50,10 +50,10 @@ pub(crate) struct ResolvedListOffsets {
 pub(crate) enum PlanStep {
     Root,
     SubRoot,
-    Field(u32),
-    Group(u32),
+    Field(usize),
+    Group(usize),
     StructValidity,
-    Child(u32),
+    Child(usize),
     DictCodes,
     DictValues,
     ListOffsets,
@@ -81,10 +81,7 @@ impl PlanPath {
     #[inline]
     #[must_use]
     pub(crate) fn root_field(idx: usize) -> Self {
-        Self(smallvec![
-            PlanStep::Root,
-            PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)),
-        ])
+        Self(smallvec![PlanStep::Root, PlanStep::Field(idx),])
     }
 
     #[inline]
@@ -243,6 +240,7 @@ pub(crate) struct PendingResultCacheMeta {
 #[derive(Debug)]
 pub(crate) struct LeaseState {
     pub(crate) lease: Lease,
+    pub(crate) aggregate_inputs: Option<Box<super::AggregateInputs>>,
     pub(crate) satisfaction: SatisfactionVec,
     pub(crate) span_guard: Option<SpanGuard<ArrayRef>>,
     pub(crate) col_cache: ColumnCache,
@@ -281,6 +279,7 @@ impl LeaseState {
             wave1_fused_filters: false,
             wave1_fused_payload: false,
             pending_result_cache: None,
+            aggregate_inputs: None,
             kv_probed_conjuncts: SmallVec::new(),
             storage_bytes_read: 0,
         }
@@ -468,8 +467,10 @@ impl LeaseState {
                 let Some(bounds) = rows.bounds() else {
                     return Ok(());
                 };
-                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
-                for i in start_idx..seq.len() {
+                let start_idx = seq
+                    .child_index_at_row(bounds.start)
+                    .unwrap_or(seq.region_count());
+                for i in start_idx..seq.region_count() {
                     let cr = seq.child_row_range(i);
                     if cr.start >= bounds.end {
                         break;
@@ -477,8 +478,7 @@ impl LeaseState {
                     let shifted = slice_and_shift_rows(rows, &bounds, cr.start, cr.end);
                     if !shifted.is_empty() {
                         let child = seq.materialize(i, None)?;
-                        let child_plan_path =
-                            plan_path.push(PlanStep::Child(u32::try_from(i).unwrap_or(u32::MAX)));
+                        let child_plan_path = plan_path.push(PlanStep::Child(i));
                         self.collect_reads_at_plan_path(
                             blueprint,
                             &child,
@@ -521,8 +521,7 @@ impl LeaseState {
                     }
                     let shifted = slice_and_shift_rows(rows, &bounds, offset, end);
                     if !shifted.is_empty() {
-                        let child_plan_path =
-                            plan_path.push(PlanStep::Child(u32::try_from(i).unwrap_or(u32::MAX)));
+                        let child_plan_path = plan_path.push(PlanStep::Child(i));
                         self.collect_reads_at_plan_path(
                             blueprint,
                             child,
@@ -685,8 +684,7 @@ impl LeaseState {
                             continue;
                         }
                     }
-                    let next_path =
-                        plan_path.push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
+                    let next_path = plan_path.push(PlanStep::Field(idx));
                     self.collect_speculative_list_candidates_at_path(
                         blueprint,
                         &child,
@@ -728,8 +726,7 @@ impl LeaseState {
                     }
                     let shifted = slice_and_shift_rows(rows, &bounds, offset, end);
                     if !shifted.is_empty() {
-                        let child_path =
-                            plan_path.push(PlanStep::Child(u32::try_from(i).unwrap_or(u32::MAX)));
+                        let child_path = plan_path.push(PlanStep::Child(i));
                         self.collect_speculative_list_candidates_at_path(
                             blueprint,
                             child,
@@ -748,8 +745,10 @@ impl LeaseState {
                 let Some(bounds) = rows.bounds() else {
                     return Ok(());
                 };
-                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
-                for i in start_idx..seq.len() {
+                let start_idx = seq
+                    .child_index_at_row(bounds.start)
+                    .unwrap_or(seq.region_count());
+                for i in start_idx..seq.region_count() {
                     let cr = seq.child_row_range(i);
                     if cr.start >= bounds.end {
                         break;
@@ -757,8 +756,7 @@ impl LeaseState {
                     let shifted = slice_and_shift_rows(rows, &bounds, cr.start, cr.end);
                     if !shifted.is_empty() {
                         let child = seq.materialize(i, None)?;
-                        let child_path =
-                            plan_path.push(PlanStep::Child(u32::try_from(i).unwrap_or(u32::MAX)));
+                        let child_path = plan_path.push(PlanStep::Child(i));
                         self.collect_speculative_list_candidates_at_path(
                             blueprint,
                             &child,
@@ -863,8 +861,7 @@ impl LeaseState {
                     let is_full_child = child_masks.iter().any(FieldMask::matches_all);
                     let slot = blueprint.slot_for_field_id(FieldId(idx));
                     if !(is_root && is_full_child && self.col_cache.has(slot, rows)) {
-                        let next_plan_path =
-                            plan_path.push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
+                        let next_plan_path = plan_path.push(PlanStep::Field(idx));
                         self.collect_uncached_nested_at_plan_path(
                             blueprint,
                             &child,
@@ -898,8 +895,10 @@ impl LeaseState {
                 let Some(bounds) = rows.bounds() else {
                     return Ok(());
                 };
-                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
-                for i in start_idx..seq.len() {
+                let start_idx = seq
+                    .child_index_at_row(bounds.start)
+                    .unwrap_or(seq.region_count());
+                for i in start_idx..seq.region_count() {
                     let cr = seq.child_row_range(i);
                     if cr.start >= bounds.end {
                         break;
@@ -907,8 +906,7 @@ impl LeaseState {
                     let shifted = slice_and_shift_rows(rows, &bounds, cr.start, cr.end);
                     if !shifted.is_empty() {
                         let child = seq.materialize(i, None)?;
-                        let child_plan_path =
-                            plan_path.push(PlanStep::Child(u32::try_from(i).unwrap_or(u32::MAX)));
+                        let child_plan_path = plan_path.push(PlanStep::Child(i));
                         self.collect_uncached_nested_at_plan_path(
                             blueprint,
                             &child,
@@ -951,8 +949,7 @@ impl LeaseState {
                     }
                     let shifted = slice_and_shift_rows(rows, &bounds, offset, end);
                     if !shifted.is_empty() {
-                        let child_plan_path =
-                            plan_path.push(PlanStep::Child(u32::try_from(i).unwrap_or(u32::MAX)));
+                        let child_plan_path = plan_path.push(PlanStep::Child(i));
                         self.collect_uncached_nested_at_plan_path(
                             blueprint,
                             child,
@@ -1090,8 +1087,7 @@ impl LeaseState {
                             continue;
                         }
                     }
-                    let next_plan_path =
-                        plan_path.push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
+                    let next_plan_path = plan_path.push(PlanStep::Field(idx));
                     if self.has_ready_unresolved_lists_at_plan_path(
                         blueprint,
                         &child,
@@ -1110,8 +1106,10 @@ impl LeaseState {
                 let Some(bounds) = rows.bounds() else {
                     return Ok(false);
                 };
-                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
-                for i in start_idx..seq.len() {
+                let start_idx = seq
+                    .child_index_at_row(bounds.start)
+                    .unwrap_or(seq.region_count());
+                for i in start_idx..seq.region_count() {
                     let cr = seq.child_row_range(i);
                     if cr.start >= bounds.end {
                         break;
@@ -1119,8 +1117,7 @@ impl LeaseState {
                     let shifted = slice_and_shift_rows(rows, &bounds, cr.start, cr.end);
                     if !shifted.is_empty() {
                         let child = seq.materialize(i, None)?;
-                        let child_plan_path =
-                            plan_path.push(PlanStep::Child(u32::try_from(i).unwrap_or(u32::MAX)));
+                        let child_plan_path = plan_path.push(PlanStep::Child(i));
                         if self.has_ready_unresolved_lists_at_plan_path(
                             blueprint,
                             &child,
@@ -1165,8 +1162,7 @@ impl LeaseState {
                     }
                     let shifted = slice_and_shift_rows(rows, &bounds, offset, end);
                     if !shifted.is_empty() {
-                        let child_plan_path =
-                            plan_path.push(PlanStep::Child(u32::try_from(i).unwrap_or(u32::MAX)));
+                        let child_plan_path = plan_path.push(PlanStep::Child(i));
                         if self.has_ready_unresolved_lists_at_plan_path(
                             blueprint,
                             child,
@@ -1340,8 +1336,10 @@ fn collect_all_nested_leaf_reads(
             let Some(bounds) = rows.bounds() else {
                 return Ok(());
             };
-            let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
-            for i in start_idx..seq.len() {
+            let start_idx = seq
+                .child_index_at_row(bounds.start)
+                .unwrap_or(seq.region_count());
+            for i in start_idx..seq.region_count() {
                 let cr = seq.child_row_range(i);
                 if cr.start >= bounds.end {
                     break;
@@ -1408,7 +1406,7 @@ fn is_single_segment_plan(plan: &Plan, rows: &RowSet, masks: &[FieldMask]) -> bo
         }
         Plan::Sequence(seq) => {
             seq.is_empty()
-                || (seq.len() == 1
+                || (seq.region_count() == 1
                     && seq
                         .materialize(0, None)
                         .is_ok_and(|c| is_single_segment_plan(&c, rows, masks)))

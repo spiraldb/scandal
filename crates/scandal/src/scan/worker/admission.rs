@@ -28,7 +28,7 @@ impl Worker {
         };
         match work {
             PrefixWork::Run(run, index) => {
-                self.start_claimed_child(&run, Some(index as usize), lookahead, permit)
+                self.start_claimed_child(&run, Some(index), lookahead, permit)
             }
             PrefixWork::Ready(item) => {
                 let (work, proofs, evidence) = *item;
@@ -51,15 +51,11 @@ impl Worker {
     pub(super) fn claim_from_run(
         &mut self,
         run: &Arc<ConcatRun>,
+        admitted: usize,
         is_lookahead: bool,
     ) -> VortexResult<bool> {
         self.frontier.begin_scout();
-        self.start_claimed_child(
-            run,
-            run.cursor.claim_next().map(|i| i as usize),
-            is_lookahead,
-            None,
-        )
+        self.start_claimed_child(run, run.cursor.claim_at(admitted), is_lookahead, None)
     }
 
     pub(super) fn discover_child(
@@ -126,7 +122,7 @@ impl Worker {
             if let Some((row_range, plan)) = materialized {
                 // A manifest can reveal a directory. Only an actual file
                 // transfers a provisional grant to its descendants.
-                if provisional && !crate::scan::frontier::is_file(&plan) {
+                if provisional && !plan.is_unopened_file() {
                     run_ev.grant = None;
                 }
                 if let Some((rows, opaque)) = selected {

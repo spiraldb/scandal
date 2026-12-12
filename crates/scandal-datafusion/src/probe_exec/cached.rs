@@ -117,11 +117,7 @@ impl ScandalSortedProbeExec {
                     .map(|(rows, _)| rows.clone())
                     .collect()
             });
-        let weight = |rows: Range<u64>| match &candidates {
-            Some(candidates) => candidate_rows(candidates, rows),
-            None => rows.end - rows.start,
-        };
-        plan.split_runs(splits, weight)
+        plan.split_runs(splits, candidates.as_deref())
             .into_iter()
             .map(|(run, rows)| {
                 let run_spans = spans.as_ref().map(|s| slice_and_rebase_spans(s, rows));
@@ -137,14 +133,4 @@ impl ScandalSortedProbeExec {
             })
             .collect()
     }
-}
-
-/// The rows of `candidates` (sorted, disjoint) inside `rows`.
-fn candidate_rows(candidates: &[Range<u64>], rows: Range<u64>) -> u64 {
-    let first = candidates.partition_point(|c| c.end <= rows.start);
-    candidates[first..]
-        .iter()
-        .take_while(|c| c.start < rows.end)
-        .map(|c| c.end.min(rows.end) - c.start.max(rows.start))
-        .sum()
 }

@@ -2,16 +2,15 @@
 //! `GROUP BY` and `DISTINCT` (`Emit::GroupBy`) format-agnostically across Vortex, Parquet,
 //! Iceberg, ORC, DuckDB, and Mixed tables backed by [`ScandalExec`].
 
+mod partial;
+
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use arrow_array::{
-    Array, ArrayRef as ArrowArrayRef, Int64Array, RecordBatch, RecordBatchOptions, UInt64Array,
-};
+use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
-use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result as DFResult, Statistics};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
@@ -31,10 +30,11 @@ use vortex_array::dtype::DType;
 use vortex_arrow::ArrowSessionExt;
 use vortex_expr::Expression;
 
+use self::partial::convert_raw_group_by_record_batch;
 use crate::agg_exec::ScandalAggExpr;
 use crate::exec::{
     ExecStreamTicket, GlobalScanCounters, OpenedPlan, ScandalExec, ScandalExecTelemetry,
-    SharedScanState, StreamSlotTracker, build_plan_properties, reconcile_column_array,
+    SharedScanState, StreamSlotTracker, build_plan_properties,
 };
 use crate::expr::{OpenTimeDynamicPruning, PushedPredicate};
 use crate::provider::vortex_to_df_err;
@@ -377,9 +377,11 @@ impl ExecutionPlan for ScandalGroupByExec {
                 .await?;
             let maybe_scan = state.scan.lock().clone();
             let inner = maybe_scan.map(|scan| {
-                let dtype = vortex_array::dtype::DType::Null; // exec_clone.output_schema.as_ref());
+                let dtype = DType::Null;
                 let exec_ctx = vortex_array::ExecutionCtx::new(scan.session().clone());
                 let ps = scandal_tokio::ScanArrayStream::new(scan, Arc::clone(&state.pump), dtype);
+                // Export the native partials without an Arrow target or permutation.
+                // Only the outer stream converts them to DataFusion's scalar states.
                 crate::exec::arrow_stream::ScandalArrowStream::new(
                     ps,
                     Arc::clone(&exec_clone.output_schema),
@@ -484,118 +486,4 @@ impl Drop for ScandalGroupByPartitionStream {
         }
         self.ticket.release(!self.done);
     }
-}
-
-fn convert_raw_group_by_record_batch(
-    raw_batch: &RecordBatch,
-    aggs: &[ScandalAggExpr],
-    output_schema: &SchemaRef,
-) -> DFResult<RecordBatch> {
-    let num_rows = raw_batch.num_rows();
-    if num_rows == 0 {
-        return Ok(RecordBatch::new_empty(Arc::clone(output_schema)));
-    }
-    if raw_batch.num_columns() == 0 {
-        return Err(DataFusionError::Internal(
-            "Emit::GroupBy produced 0-column RecordBatch".to_string(),
-        ));
-    }
-
-    let mut columns: Vec<ArrowArrayRef> = Vec::with_capacity(output_schema.fields().len());
-    columns.push(reconcile_column_array(
-        raw_batch.column(0),
-        output_schema.field(0),
-    )?);
-
-    let mut raw_idx = 1usize;
-    let mut out_idx = 1usize;
-    for agg in aggs {
-        match agg {
-            ScandalAggExpr::CountStar
-            | ScandalAggExpr::CountCol { .. }
-            | ScandalAggExpr::CountExpr { .. } => {
-                let Some(cnt_col) = raw_batch.columns().get(raw_idx) else {
-                    return Err(DataFusionError::Internal(
-                        "Missing GroupBy count column".to_string(),
-                    ));
-                };
-                let target_field = output_schema.field(out_idx);
-                let arr: ArrowArrayRef =
-                    if let Some(u64_arr) = cnt_col.as_any().downcast_ref::<UInt64Array>() {
-                        if (u64_arr.values().iter().fold(0u64, |a, &v| a | v) >> 63) != 0 {
-                            return Err(DataFusionError::Execution(
-                                "COUNT overflowed i64".to_string(),
-                            ));
-                        }
-                        Arc::new(Int64Array::new(
-                            ScalarBuffer::from(u64_arr.values().inner().clone()),
-                            u64_arr.nulls().cloned(),
-                        ))
-                    } else {
-                        reconcile_column_array(cnt_col, target_field)?
-                    };
-                columns.push(arr);
-                raw_idx += 1;
-                out_idx += 1;
-            }
-            ScandalAggExpr::Min { .. }
-            | ScandalAggExpr::MinExpr { .. }
-            | ScandalAggExpr::Max { .. }
-            | ScandalAggExpr::MaxExpr { .. }
-            | ScandalAggExpr::Sum { .. }
-            | ScandalAggExpr::SumExpr { .. } => {
-                let Some(col) = raw_batch.columns().get(raw_idx) else {
-                    return Err(DataFusionError::Internal(
-                        "Missing GroupBy aggregate column".to_string(),
-                    ));
-                };
-                columns.push(reconcile_column_array(col, output_schema.field(out_idx))?);
-                raw_idx += 1;
-                out_idx += 1;
-            }
-            ScandalAggExpr::AvgPartial { .. } => {
-                let (Some(cnt_col), Some(sum_col)) = (
-                    raw_batch.columns().get(raw_idx),
-                    raw_batch.columns().get(raw_idx + 1),
-                ) else {
-                    return Err(DataFusionError::Internal(
-                        "Missing GroupBy AVG partial columns".to_string(),
-                    ));
-                };
-                let cnt_field = output_schema.field(out_idx);
-                let cnt_arr: ArrowArrayRef = if cnt_field.is_nullable()
-                    && let Some(u64_arr) = cnt_col.as_any().downcast_ref::<UInt64Array>()
-                {
-                    Arc::new(
-                        u64_arr
-                            .values()
-                            .iter()
-                            .map(|&c| (c > 0).then_some(c))
-                            .collect::<UInt64Array>(),
-                    )
-                } else {
-                    reconcile_column_array(cnt_col, cnt_field)?
-                };
-                columns.push(cnt_arr);
-                columns.push(reconcile_column_array(
-                    sum_col,
-                    output_schema.field(out_idx + 1),
-                )?);
-                raw_idx += 2;
-                out_idx += 2;
-            }
-            ScandalAggExpr::AvgSingle { .. } => {
-                return Err(DataFusionError::Internal(
-                    "Unexpected AvgSingle inside streaming partial ScandalGroupByExec".to_string(),
-                ));
-            }
-        }
-    }
-
-    RecordBatch::try_new_with_options(
-        Arc::clone(output_schema),
-        columns,
-        &RecordBatchOptions::new().with_row_count(Some(num_rows)),
-    )
-    .map_err(DataFusionError::from)
 }

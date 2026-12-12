@@ -40,16 +40,16 @@ impl FieldBatches {
                 continue;
             }
             let Some(path) = request.pure_field_path().filter(|p| !p.is_root()) else {
-                return Ok(None);
+                continue;
             };
             let index = if let Some(idx) = by_path.get(&path) {
                 *idx
             } else {
                 let Some(resolved) = resolve_path_in_plan(plan, &path)? else {
-                    return Ok(None);
+                    continue;
                 };
                 let Plan::Indexed { data, evidence } = resolved.leaf_plan.as_ref() else {
-                    return Ok(None);
+                    continue;
                 };
                 if resolved.any_ancestor_nullable
                     || data.row_count() != plan.row_count()
@@ -57,7 +57,7 @@ impl FieldBatches {
                     || !data.preserves_physical_rows()
                     || evidence.zone_stat_cost() != EvidenceCost::InMemory
                 {
-                    return Ok(None);
+                    continue;
                 }
                 let idx = batches.len();
                 by_path.insert(path, idx);
@@ -77,19 +77,30 @@ impl FieldBatches {
             if (batch.dtype.is_nullable() && !input.is_nullable())
                 || !batch.dtype.eq_ignore_nullability(&input)
             {
-                return Ok(None);
+                continue;
             }
             batch
                 .requests
                 .push(AggRequest::root(batch.dtype.clone(), request.func.clone()));
             batch.slots.push(slot);
         }
+        batches.retain(|batch| !batch.requests.is_empty());
         Ok(Some(Self { batches, counts }))
     }
 
     /// Group keys and measures combine by zone ordinal, so all fields must
     /// partition the same physical rows in precisely the same way.
-    pub(in crate::scan) fn common_bounds(&self) -> Option<&ZoneBounds> {
+    pub(in crate::scan) fn common_bounds(&self, request_count: usize) -> Option<&ZoneBounds> {
+        if self
+            .batches
+            .iter()
+            .map(|batch| batch.slots.len())
+            .sum::<usize>()
+            + self.counts.len()
+            != request_count
+        {
+            return None;
+        }
         let (first, rest) = self.batches.split_first()?;
         rest.iter()
             .all(|b| b.bounds == first.bounds)

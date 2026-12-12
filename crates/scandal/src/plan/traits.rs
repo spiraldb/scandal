@@ -1353,6 +1353,16 @@ impl AggRequest {
             .map_or(DType::Null, |e| e.dtype().clone())
     }
 
+    /// Mergeable state consumed by Vortex accumulators and emitted by grouped
+    /// scans. A function without a state type cannot be split across groups.
+    #[must_use]
+    pub fn partial_dtype(&self) -> Option<DType> {
+        match &self.input {
+            Some(input) => self.func.state_dtype(input.dtype()),
+            None => Some(DType::Primitive(PType::U64, Nullability::NonNullable)),
+        }
+    }
+
     /// Output scalar `DType` produced by finalizing this aggregate.
     #[must_use]
     pub fn return_dtype(&self) -> Option<DType> {
@@ -1720,10 +1730,9 @@ pub enum Emit {
     /// Emit streaming partial grouped aggregate batches (`StructArray` with columns
     /// `[k0, ..., a0, ...]`, where `aggs = []` computes `DISTINCT keys`).
     ///
-    /// Exploits 0-I/O satisfied constant zones, 0-codes `Plan::Dict` `DISTINCT`
-    /// (`all_values_referenced`), compressed `DictArray` code-indexed accumulation,
-    /// `ConstantArray`/`RunEndArray` fast paths, and exact streaming-partial fallback for the host
-    /// engine's final hash-aggregate to merge.
+    /// Each measure has its [partial state type](AggRequest::partial_dtype).
+    /// A key can occur in multiple batches or rows. Merge its states with
+    /// the corresponding aggregate function before finalizing the result.
     GroupBy {
         keys: Vec<BoundExpression>,
         aggs: Vec<AggRequest>,
@@ -2013,12 +2022,12 @@ pub trait PlanSequence: Send + Sync + fmt::Debug + 'static {
         true
     }
 
-    /// Total number of child plans (`0..len()`).
-    fn len(&self) -> usize;
+    /// Total number of child plans (`0..region_count()`).
+    fn region_count(&self) -> usize;
 
     /// Returns `true` if the sequence has zero children.
     fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.region_count() == 0
     }
 
     /// Total logical row count across all children.
@@ -2039,7 +2048,7 @@ pub trait PlanSequence: Send + Sync + fmt::Debug + 'static {
 
     /// Binary-searches the child index containing `row` (`0..row_count()`).
     fn child_index_at_row(&self, row: u64) -> Option<usize> {
-        let n = self.len();
+        let n = self.region_count();
         if n == 0 || row >= self.row_count() {
             return None;
         }

@@ -11,6 +11,7 @@ use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
+use super::planner::fold::AggregateInputs;
 use crate::plan::{AccumulatorRef, AggRequest, AggregateFnRef};
 
 /// Overflow checking policy applied before `AccumulatorRef::finish`.
@@ -70,7 +71,7 @@ impl ScanAggState {
                     return ScanAggSlot::CountStar(0);
                 }
                 let input_dtype = req.input_dtype();
-                let partial_dtype = req.func.state_dtype(&input_dtype);
+                let partial_dtype = req.partial_dtype();
                 let overflow_check = if req.func.is::<SumV2>() {
                     SumOverflowCheck::SqlSumV2
                 } else if req.func.is::<Sum>() {
@@ -174,8 +175,32 @@ impl ScanAggState {
         requests: &[AggRequest],
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
+        self.fold_inputs(batch, requests, None, ctx)
+    }
+
+    /// Each slot consumes exactly one source. On a result cache miss the
+    /// caller stages this entire tuple in a lease-local accumulator.
+    pub(super) fn fold_inputs(
+        &mut self,
+        batch: &ArrayRef,
+        requests: &[AggRequest],
+        inputs: Option<&AggregateInputs>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
         let n = u64::try_from(batch.len()).unwrap_or(u64::MAX);
-        for (slot, req) in self.slots.iter_mut().zip(requests) {
+        if self.slots.len() != requests.len() {
+            vortex_bail!("aggregate slot count does not match the request count");
+        }
+        for (idx, req) in requests.iter().enumerate() {
+            if let Some(inputs) = inputs
+                && !inputs.values(idx).is_empty()
+            {
+                for partial in inputs.values(idx) {
+                    self.fold_partial(idx, partial)?;
+                }
+                continue;
+            }
+            let slot = &mut self.slots[idx];
             match slot {
                 ScanAggSlot::CountStar(total) => {
                     *total = total.saturating_add(n);
@@ -238,19 +263,7 @@ impl ScanAggState {
     /// aggregate function lacks a partial state `DType`.
     #[must_use]
     pub fn expected_partial_dtypes(requests: &[AggRequest]) -> Option<Vec<DType>> {
-        let mut out = Vec::with_capacity(requests.len());
-        for req in requests {
-            if req.is_row_count() {
-                out.push(DType::Primitive(
-                    vortex_array::dtype::PType::U64,
-                    vortex_array::dtype::Nullability::NonNullable,
-                ));
-            } else {
-                let input_dt = req.input_dtype();
-                out.push(req.func.state_dtype(&input_dt)?);
-            }
-        }
-        Some(out)
+        requests.iter().map(AggRequest::partial_dtype).collect()
     }
 
     /// Exports the current partial scalar vector (`Vec<Option<Scalar>>`) across all slots without

@@ -68,7 +68,7 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
     let Plan::Sequence(groups) = planned.plan.as_ref() else {
         vortex_bail!("expected lazy row groups after bloom pruning");
     };
-    assert_eq!(groups.len(), 2);
+    assert_eq!(groups.region_count(), 2);
     assert_eq!(groups.child_row_range(0), 0..512);
     assert_eq!(groups.child_row_range(1), 512..1024);
     // Workers may claim groups in either order.

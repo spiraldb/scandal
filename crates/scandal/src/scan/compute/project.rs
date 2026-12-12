@@ -48,8 +48,11 @@ pub(crate) fn execute_decode_lease(
     let live_rows_orig = state.lease.live_rows.clone();
 
     if runtime.bindings.blueprint.is_aggregate() {
-        let agg_cols = runtime.bindings.blueprint.masks.agg_cols.clone();
-        if !residual && agg_cols.is_empty() {
+        let bp = &runtime.bindings.blueprint;
+        let inputs = state.aggregate_inputs.take();
+        let agg_cols = inputs.as_ref().map_or(&bp.masks.agg_cols, |i| &i.columns);
+        let count_only = agg_cols.is_empty() && bp.aggregates().iter().all(|r| r.is_row_count());
+        if !residual && count_only {
             return Ok(DecodedOutput::AggregateRows(live_rows_orig.len()));
         }
         let needed = if residual {
@@ -58,7 +61,15 @@ pub(crate) fn execute_decode_lease(
             agg_cols.clone()
         };
         let slot0 = runtime.bindings.blueprint.slot_for_field_id(FieldId(0));
-        let mut agg_arr = if !residual
+        let mut agg_arr = if !residual && needed.is_empty() {
+            StructArray::try_new(
+                FieldNames::empty(),
+                Vec::new(),
+                usize::try_from(live_rows_orig.len())?,
+                Validity::NonNullable,
+            )?
+            .into_array()
+        } else if !residual
             && (peel_dict_plan(&plan).is_some() || matches!(plan.as_ref(), Plan::Leaf(_)))
             && let Some(cached) = state.col_cache.get_or_materialize(slot0, &live_rows_orig)?
         {
@@ -86,12 +97,12 @@ pub(crate) fn execute_decode_lease(
         {
             return Ok(DecodedOutput::Empty);
         }
-        if agg_cols.is_empty() {
+        if count_only {
             return Ok(DecodedOutput::AggregateRows(
                 u64::try_from(agg_arr.len()).unwrap_or(0),
             ));
         }
-        return Ok(DecodedOutput::AggregateBatch(agg_arr));
+        return Ok(DecodedOutput::AggregateBatch(agg_arr, inputs));
     }
 
     let slot0 = runtime.bindings.blueprint.slot_for_field_id(FieldId(0));

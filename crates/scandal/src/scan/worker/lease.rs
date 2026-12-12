@@ -163,7 +163,7 @@ impl Worker {
                         self.prune_lease(state);
                         return Ok(());
                     }
-                    if seq.len() == 1
+                    if seq.region_count() == 1
                         && (!seq.may_open_files() || state.lease.lease_evidence.grant.is_some())
                     {
                         let runtime_query =
@@ -180,7 +180,7 @@ impl Worker {
                         return Ok(());
                     }
                     if children.len() == 1
-                        && (!crate::scan::frontier::is_file(&children[0])
+                        && (!children[0].is_unopened_file()
                             || state.lease.lease_evidence.grant.is_some())
                     {
                         state.lease.plan = Arc::clone(&children[0]);

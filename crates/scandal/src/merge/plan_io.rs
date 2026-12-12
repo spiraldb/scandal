@@ -76,7 +76,7 @@ impl MergePlanIo {
             }
             Plan::Sequence(seq) => {
                 let mut out = Vec::new();
-                for i in 0..seq.len() {
+                for i in 0..seq.region_count() {
                     let cr = seq.child_row_range(i);
                     let len = cr.end.saturating_sub(cr.start);
                     if len == 0 {
@@ -148,7 +148,7 @@ impl MergePlanIo {
                 Self::collect_natural_ranges(data, base, out);
             }
             Plan::Sequence(seq) => {
-                for i in 0..seq.len() {
+                for i in 0..seq.region_count() {
                     let cr = seq.child_row_range(i);
                     if cr.end > cr.start {
                         out.push(base.saturating_add(cr.start)..base.saturating_add(cr.end));
@@ -224,8 +224,10 @@ impl MergePlanIo {
                 Self::collect_plan_reads(elements, &elem_rows, &all, true, out)?;
             }
             Plan::Sequence(seq) => {
-                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
-                for i in start_idx..seq.len() {
+                let start_idx = seq
+                    .child_index_at_row(bounds.start)
+                    .unwrap_or(seq.region_count());
+                for i in start_idx..seq.region_count() {
                     let cr = seq.child_row_range(i);
                     if cr.start >= bounds.end {
                         break;
@@ -368,8 +370,10 @@ impl MergePlanIo {
                 Ok(())
             }
             Plan::Sequence(seq) => {
-                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
-                for i in start_idx..seq.len() {
+                let start_idx = seq
+                    .child_index_at_row(bounds.start)
+                    .unwrap_or(seq.region_count());
+                for i in start_idx..seq.region_count() {
                     let cr = seq.child_row_range(i);
                     if cr.start >= bounds.end {
                         break;
@@ -628,8 +632,10 @@ impl MergePlanIo {
                 Ok(())
             }
             Plan::Sequence(seq) => {
-                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
-                for i in start_idx..seq.len() {
+                let start_idx = seq
+                    .child_index_at_row(bounds.start)
+                    .unwrap_or(seq.region_count());
+                for i in start_idx..seq.region_count() {
                     let cr = seq.child_row_range(i);
                     if cr.start >= bounds.end {
                         break;
@@ -722,8 +728,10 @@ impl MergePlanIo {
             Plan::Sequence(seq) => {
                 let mut parts = Vec::new();
                 let mut saw_validity = false;
-                let start_idx = seq.child_index_at_row(bounds.start).unwrap_or(seq.len());
-                for i in start_idx..seq.len() {
+                let start_idx = seq
+                    .child_index_at_row(bounds.start)
+                    .unwrap_or(seq.region_count());
+                for i in start_idx..seq.region_count() {
                     let cr = seq.child_row_range(i);
                     if cr.start >= bounds.end {
                         break;

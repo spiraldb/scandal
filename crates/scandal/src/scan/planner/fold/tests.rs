@@ -3,7 +3,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use super::{GroupRequest, ZoneFold};
+use super::{AggregateInputs, GroupRequest, ZoneFold};
 use crate::compile::Blueprint;
 use crate::plan::{AggRequest, Emit, RowSet, ZoneBounds, lit, lt, root};
 
@@ -70,4 +70,29 @@ fn constant_keys_require_unambiguous_null_population() -> VortexResult<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn coverage_is_local_to_the_slot_and_exact_selection() {
+    let aligned = ZoneBounds::Ragged(vec![0..2, 2..5, 5..9].into());
+    let cut = ZoneBounds::Fixed {
+        zone_len: 3,
+        row_count: 9,
+    };
+    let rows = RowSet::from_ranges([0..2, 5..9]);
+    let mut inputs = AggregateInputs::new(4);
+    let exact = ZoneFold::selected(&aligned, 9, &rows).unwrap();
+    let partial = ZoneFold::selected(&cut, 9, &rows).unwrap();
+    let value = Some(Scalar::from(42_u64));
+    inputs.offer(0, &exact, vec![value.clone(), None, value.clone()]);
+    inputs.offer(1, &partial, vec![value.clone(); 3]);
+    inputs.offer(2, &exact, vec![value.clone(), None, None]);
+    inputs.offer(3, &exact, vec![value]);
+    assert_eq!(
+        inputs.values(0),
+        &[Scalar::from(42_u64), Scalar::from(42_u64)]
+    );
+    for slot in 1..4 {
+        assert!(inputs.values(slot).is_empty());
+    }
 }

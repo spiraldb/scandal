@@ -128,22 +128,15 @@ impl PriorityOrder {
 
     /// Reorders `Plan::Concat` children best-first using `LazyNode::summarize` while preserving
     /// every child's original row range. Returns `None` if no child has summary stats.
-    pub(crate) fn order_concat_children(
-        &self,
-        base_offset: u64,
-        children: &[Arc<Plan>],
-    ) -> Option<Vec<(Range<u64>, Arc<Plan>)>> {
+    pub(crate) fn order_concat_children(&self, children: &[Arc<Plan>]) -> Option<Arc<[usize]>> {
         if children.len() <= 1 {
             return None;
         }
         let req = self.bound_request();
         let exact = self.agg_request();
         let mut any_stat = false;
-        let mut scored: Vec<(Option<Scalar>, Range<u64>, Arc<Plan>)> =
-            Vec::with_capacity(children.len());
-        let mut off = base_offset;
-        for child in children {
-            let end = off.saturating_add(child.row_count());
+        let mut scored = Vec::with_capacity(children.len());
+        for (index, child) in children.iter().enumerate() {
             let mut view = child.evidence();
             let mut restricted = false;
             while let EvidenceView::Restricted(data) = view {
@@ -159,20 +152,14 @@ impl PriorityOrder {
             if stat.as_ref().is_some_and(|s| !s.is_null()) {
                 any_stat = true;
             }
-            scored.push((stat, off..end, Arc::clone(child)));
-            off = end;
+            scored.push((stat, index));
         }
         if !any_stat {
             return None;
         }
         let desc = self.descending;
         scored.sort_by(|a, b| Self::compare_scalars(a.0.as_ref(), b.0.as_ref(), desc));
-        Some(
-            scored
-                .into_iter()
-                .map(|(_, range, child)| (range, child))
-                .collect(),
-        )
+        Some(scored.into_iter().map(|(_, index)| index).collect())
     }
 }
 
@@ -451,8 +438,8 @@ impl PlanSequence for ReversedPlanSequence {
         self.inner.may_open_files()
     }
 
-    fn len(&self) -> usize {
-        self.inner.len()
+    fn region_count(&self) -> usize {
+        self.inner.region_count()
     }
 
     fn row_count(&self) -> u64 {
@@ -465,7 +452,7 @@ impl PlanSequence for ReversedPlanSequence {
 
     fn child_row_range(&self, idx: usize) -> Range<u64> {
         let rows = self.row_count();
-        let child_count = self.len();
+        let child_count = self.region_count();
         if idx >= child_count {
             return rows..rows;
         }
@@ -476,7 +463,7 @@ impl PlanSequence for ReversedPlanSequence {
 
     fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
         let rev_idx = self
-            .len()
+            .region_count()
             .checked_sub(1)
             .and_then(|last| last.checked_sub(idx))
             .ok_or_else(|| vortex_err!("ReversedPlanSequence index {idx} out of bounds"))?;
