@@ -1224,7 +1224,7 @@ impl VortexLowerCx {
     /// Marks `row_window` as one slice of an exhaustive, disjoint morsel partition covering `0..full_rows`
     /// of the enclosing layout (as opposed to an external partial `row_range` filter).
     #[must_use]
-    pub const fn with_exhaustive_morsel_split(mut self, exhaustive: bool) -> Self {
+    pub(crate) const fn with_exhaustive_morsel_split(mut self, exhaustive: bool) -> Self {
         self.is_exhaustive_morsel_split = exhaustive;
         self
     }
@@ -1251,7 +1251,7 @@ impl VortexLowerCx {
 
     /// Attaches an optional `[lo..hi)` row window and shared state for morsel-partitioned lowering.
     #[must_use]
-    pub fn with_window_and_state(
+    pub(crate) fn with_window_and_state(
         mut self,
         row_window: Option<Range<u64>>,
         shared_state: Arc<VortexSharedState>,
