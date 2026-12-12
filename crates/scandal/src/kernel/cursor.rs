@@ -55,6 +55,25 @@ impl Cursor {
         end.saturating_sub(claimed)
     }
 
+    /// Claims only the ordinal whose row range was admitted. A peer advancing
+    /// the head invalidates that admission, so the caller must recheck demand.
+    #[inline]
+    pub(crate) fn claim_at(&self, claimed: u32) -> Option<u32> {
+        let (head, end) = self.snapshot();
+        if head != claimed || head >= end {
+            return None;
+        }
+        self.state
+            .compare_exchange(
+                Self::pack(head, end),
+                Self::pack(head + 1, end),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| head)
+    }
+
     /// Atomically claims the next sequential index `claimed_idx`, returning `None` when exhausted.
     #[inline]
     pub fn claim_next(&self) -> Option<u32> {
@@ -219,6 +238,20 @@ mod loom_tests {
     use loom::thread;
 
     use super::*;
+
+    #[test]
+    fn loom_ordered_admission_cannot_claim_the_next_child_by_racing() {
+        loom::model(|| {
+            let run = Arc::new(Cursor::new(0, 2, SeekGranularity::Row));
+            let peer = Arc::clone(&run);
+            let other = thread::spawn(move || peer.claim_at(0));
+            let here = run.claim_at(0);
+            let there = other.join().unwrap_or_default();
+            assert!(matches!((here, there), (Some(0), None) | (None, Some(0))));
+            assert_eq!(run.claim_next(), Some(1));
+            assert_eq!(run.remaining(), 0);
+        });
+    }
 
     #[test]
     fn loom_cursor_claim_and_split_linearizable() {

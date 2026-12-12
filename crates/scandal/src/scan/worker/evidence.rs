@@ -107,10 +107,10 @@ impl Worker {
     fn is_scout_pruned_by_retained_evidence(
         &mut self,
         scout_range: &Range<u64>,
-        retained_evidence: &LeaseEvidenceVec,
+        retained_evidence: &RegionContext,
     ) -> VortexResult<bool> {
         if !self.planner.has_any_dynamic_conjunct()
-            || retained_evidence.is_empty()
+            || retained_evidence.evidence.is_empty()
             || scout_range.start >= scout_range.end
         {
             return Ok(false);
@@ -118,7 +118,7 @@ impl Worker {
         let cur_gens = self.current_dyn_gens();
         let span_len = scout_range.end - scout_range.start;
 
-        for ret in retained_evidence {
+        for ret in &retained_evidence.evidence {
             if ret.evaluated_dyn_gens == cur_gens {
                 continue;
             }
@@ -170,10 +170,10 @@ impl Worker {
         &mut self,
         global_range: &Range<u64>,
         live_rows: &mut RowSet,
-        lease_evidence: &mut LeaseEvidenceVec,
+        lease_evidence: &mut RegionContext,
     ) -> VortexResult<bool> {
         if !self.planner.has_any_dynamic_conjunct()
-            || lease_evidence.is_empty()
+            || lease_evidence.evidence.is_empty()
             || live_rows.is_empty()
         {
             return Ok(!live_rows.is_empty());
@@ -182,7 +182,7 @@ impl Worker {
         let lease_len = global_range.end.saturating_sub(global_range.start);
         let prev_pruned = self.stats.zones_pruned_dynamic;
 
-        for ret in lease_evidence.iter_mut() {
+        for ret in lease_evidence.evidence.iter_mut() {
             if ret.evaluated_dyn_gens == cur_gens {
                 continue;
             }
@@ -234,18 +234,26 @@ impl Worker {
         &mut self,
         scout: Scout,
         mut satisfaction: SatisfactionVec,
-        retained_evidence: LeaseEvidenceVec,
+        retained_evidence: RegionContext,
         is_lookahead: bool,
     ) -> VortexResult<()> {
         self.ensure_satisfaction_len(&mut satisfaction);
         self.revalidate_satisfaction(&mut satisfaction);
+        if !scout.row_range.is_empty() && scout.plan.is_proven_empty() {
+            self.output.mark_pruned(scout.row_range);
+            self.frontier.finish_scout();
+            return Ok(());
+        }
         if self.is_past_limit_cutoff(scout.row_range.start) {
             self.telemetry.mark_cancelled_early();
             self.output.mark_pruned(scout.row_range);
             self.frontier.finish_scout();
             return Ok(());
         }
-        if self.is_scout_pruned_by_retained_evidence(&scout.row_range, &retained_evidence)? {
+        if self
+            .is_scout_pruned_by_retained_evidence(&scout.row_range, &retained_evidence)
+            .inspect_err(|_| self.frontier.finish_scout())?
+        {
             self.output.mark_pruned(scout.row_range);
             self.frontier.finish_scout();
             return Ok(());
@@ -258,7 +266,10 @@ impl Worker {
                 Ok(())
             }
             Plan::Concat { children, .. } => {
-                if children.len() > 1 {
+                if children.is_empty() {
+                    // Materialization can prune an entire declared sequence range.
+                    self.output.mark_pruned(scout.row_range);
+                } else if children.len() > 1 {
                     let run = if self.output.order_buffer().is_none()
                         && let Some(ordered) = self.priority_order.as_ref().and_then(|po| {
                             po.order_concat_children(scout.row_range.start, children)
@@ -325,7 +336,7 @@ impl Worker {
                     let runtime_query = self.planner.sequence_query(
                         seq.dtype(),
                         &satisfaction,
-                        !retained_evidence.is_empty(),
+                        !retained_evidence.evidence.is_empty(),
                     );
                     let child = match seq.materialize(0, runtime_query.as_deref()) {
                         Ok(c) => c,
@@ -456,6 +467,7 @@ impl Worker {
                     evidence: Arc::clone(evidence),
                     satisfaction,
                     retained_evidence,
+                    overlap: self.overlap_candidate(data, est_bytes),
                     bounds,
                     task,
                 };
@@ -538,7 +550,9 @@ impl Worker {
                         .collect::<Option<Vec<_>>>()
                 {
                     for (idx, partial) in partials.iter().enumerate() {
-                        self.agg_state.fold_partial(idx, partial)?;
+                        self.agg_state
+                            .fold_partial(idx, partial)
+                            .inspect_err(|_| self.frontier.finish_scout())?;
                     }
                     self.stats.zones_folded_zero_io += 1;
                     self.flush_telemetry();
@@ -559,7 +573,7 @@ impl Worker {
                 let query = self.planner.lazy_scan_query(
                     lazy.dtype(),
                     &satisfaction,
-                    !retained_evidence.is_empty(),
+                    !retained_evidence.evidence.is_empty(),
                 );
                 if query.is_empty() || lazy.prune(&query) == crate::plan::PruneDecision::Prune {
                     self.output.mark_pruned(scout.row_range);
@@ -612,7 +626,7 @@ impl Worker {
         data: Arc<Plan>,
         evidence: Arc<dyn EvidenceSource>,
         mut satisfaction: SatisfactionVec,
-        mut retained_evidence: LeaseEvidenceVec,
+        mut retained_evidence: RegionContext,
         bounds: &ZoneBounds,
         resolved: ResolvedEvidence,
     ) -> VortexResult<()> {
@@ -620,7 +634,7 @@ impl Worker {
             && self.planner.has_any_dynamic_conjunct()
             && evidence.zone_stat_cost() == EvidenceCost::InMemory
         {
-            retained_evidence.push(RetainedEvidence {
+            retained_evidence.evidence.push(RetainedEvidence {
                 source: Arc::clone(&evidence),
                 base_row_offset: row_range.start,
                 evaluated_dyn_gens: self.current_dyn_gens(),
@@ -1158,8 +1172,7 @@ impl Worker {
         let Some(plan) = binding.plan_path(
             zones,
             |predicate| evidence.index_cost(predicate),
-            || self.estimate_leaf_bytes(data, active_rows, &ColMask::all()),
-            || self.high_latency(data, Some(&state.lease.plan)),
+            || self.opportunity(data, Some(&state.lease.plan), active_rows, &ColMask::all()),
         ) else {
             return Ok(None);
         };
@@ -1609,13 +1622,6 @@ impl Worker {
         total
     }
 
-    fn high_latency(&self, data: &Plan, fallback_plan: Option<&Plan>) -> bool {
-        WindowedPlan::discover_single_object(data)
-            .or_else(|| fallback_plan.and_then(WindowedPlan::discover_single_object))
-            .and_then(|oid| self.scheduler.latency_profile(oid))
-            .is_some_and(|p| p.is_high_latency())
-    }
-
     fn index_action(
         &self,
         cost: Option<EvidenceCost>,
@@ -1624,59 +1630,9 @@ impl Worker {
         live_rows: &RowSet,
         filter_cols: &ColMask,
     ) -> IndexAction {
-        IndexAction::choose(
-            cost,
-            || self.estimate_leaf_bytes(data, live_rows, filter_cols),
-            || self.high_latency(data, fallback_plan),
-        )
-    }
-
-    pub(super) fn estimate_leaf_bytes(
-        &self,
-        data: &Plan,
-        live_rows: &RowSet,
-        filter_cols: &ColMask,
-    ) -> u64 {
-        let mut reqs = Vec::new();
-        let empty_state = LeaseState::new(
-            Lease::new(
-                0..0,
-                RowSet::empty(),
-                Arc::new(Plan::Concat {
-                    row_count: 0,
-                    dtype: DType::Null,
-                    children: Vec::new(),
-                }),
-            ),
-            SatisfactionVec::new(),
-        );
-        if empty_state
-            .collect_reads_masked(
-                &self.planner.request.blueprint,
-                data,
-                live_rows,
-                filter_cols,
-                &mut reqs,
-            )
-            .is_ok()
-            && !reqs.is_empty()
-        {
-            let mut seen = FxHashSet::default();
-            let mut total = 0_u64;
-            for r in reqs {
-                if seen.insert(r.target) {
-                    let len = match r.target.read {
-                        ByteRead::Range { len, .. } | ByteRead::Suffix { len } => u64::from(len),
-                    };
-                    total = total.saturating_add(len);
-                }
-            }
-            if total > 0 {
-                return total;
-            }
-        }
-        let elem_bytes = Self::leaf_row_elem_bytes(data, filter_cols);
-        live_rows.len().saturating_mul(elem_bytes)
+        IndexAction::choose(cost, || {
+            self.opportunity(data, fallback_plan, live_rows, filter_cols)
+        })
     }
 
     pub(super) fn leaf_row_elem_bytes(data: &Plan, filter_cols: &ColMask) -> u64 {
@@ -1860,7 +1816,7 @@ impl Worker {
         plan: &Arc<Plan>,
         live_rows: RowSet,
         satisfaction: &[ConjunctSatisfaction],
-        retained_evidence: &LeaseEvidenceVec,
+        retained_evidence: &RegionContext,
     ) -> VortexResult<()> {
         self.push_sliced_leases_with_deletes(
             row_range,
@@ -1878,7 +1834,7 @@ impl Worker {
         plan: &Arc<Plan>,
         live_rows: RowSet,
         satisfaction: &[ConjunctSatisfaction],
-        retained_evidence: &LeaseEvidenceVec,
+        retained_evidence: &RegionContext,
         has_opaque_deletes: bool,
     ) -> VortexResult<()> {
         if let Plan::Sequence(seq) = plan.as_ref() {
@@ -1930,62 +1886,20 @@ impl Worker {
                 return Ok(());
             }
 
-            let reverse_rows = self.output.is_reverse_rows();
-            let total_seq_rows = seq.row_count();
-            let mut sub_leases: Vec<(Range<u64>, Arc<Plan>, RowSet, SatisfactionVec)> = Vec::new();
-            for i in 0..seq.len() {
-                let cr = seq.child_row_range(i);
-                let offset = cr.start;
-                let end = cr.end;
-                let global_range = if reverse_rows {
-                    row_range
-                        .start
-                        .saturating_add(total_seq_rows.saturating_sub(end))
-                        ..row_range
-                            .start
-                            .saturating_add(total_seq_rows.saturating_sub(offset))
-                            .min(row_range.end)
-                } else {
-                    row_range.start.saturating_add(offset)
-                        ..row_range.start.saturating_add(end).min(row_range.end)
-                };
-                let local_rows = live_rows.intersect(&RowSet::from_range(offset..end));
-                if local_rows.is_empty() {
-                    if global_range.start < global_range.end {
-                        self.output.mark_pruned(global_range);
-                    }
-                } else {
-                    let shifted = local_rows.shifted_back(offset);
-                    let sub_sat: SatisfactionVec = satisfaction
-                        .iter()
-                        .map(|s| s.slice_to_window(offset, end, &shifted))
-                        .collect();
-                    let runtime_query = self.planner.sequence_query(seq.dtype(), &sub_sat, true);
-                    let child = seq.materialize(i, runtime_query.as_deref())?;
-                    sub_leases.push((global_range, child, shifted, sub_sat));
-                }
-            }
-            if reverse_rows {
-                for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases {
-                    self.push_sliced_leases(
-                        sub_range,
-                        &sub_plan,
-                        sub_rows,
-                        &sub_sat,
-                        retained_evidence,
-                    )?;
-                }
+            // Defer mask and proof slicing until a worker claims the child. In particular,
+            // an ordered LIMIT may never reach most of a preloaded delete vector's sequence.
+            let sequence: Arc<dyn crate::plan::PlanSequence> = if self.output.is_reverse_rows() {
+                Arc::new(crate::scan::driver::ReversedPlanSequence::new(Arc::clone(
+                    seq,
+                )))
             } else {
-                for (sub_range, sub_plan, sub_rows, sub_sat) in sub_leases.into_iter().rev() {
-                    self.push_sliced_leases(
-                        sub_range,
-                        &sub_plan,
-                        sub_rows,
-                        &sub_sat,
-                        retained_evidence,
-                    )?;
-                }
-            }
+                Arc::clone(seq)
+            };
+            let run = ConcatRun::from_sequence(row_range.start, sequence, SeekGranularity::Row)
+                .with_selection(live_rows, has_opaque_deletes)
+                .with_satisfaction(satisfaction.iter().cloned().collect())
+                .with_retained_evidence(retained_evidence.clone());
+            self.adopt_concat_run(Arc::new(run));
             return Ok(());
         }
 
@@ -2221,7 +2135,7 @@ impl Worker {
             && self.planner.has_any_dynamic_conjunct()
             && evidence.zone_stat_cost() == EvidenceCost::InMemory
         {
-            state.lease.lease_evidence.push(RetainedEvidence {
+            state.lease.lease_evidence.evidence.push(RetainedEvidence {
                 source: Arc::clone(evidence),
                 base_row_offset: state.lease.row_range.start,
                 evaluated_dyn_gens: self.current_dyn_gens(),

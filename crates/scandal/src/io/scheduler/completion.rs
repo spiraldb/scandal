@@ -59,10 +59,10 @@ impl IoScheduler {
             demand.in_flight_count = demand.in_flight_count.saturating_sub(1);
             let prev_in_flight = shard.in_flight_count.fetch_sub(1, Ordering::AcqRel);
             new_in_flight = prev_in_flight.saturating_sub(1);
-            self.in_flight_reads.0.fetch_sub(1, Ordering::AcqRel);
             self.in_flight_bytes
                 .0
                 .fetch_sub(group.byte_len, Ordering::AcqRel);
+            self.in_flight_reads.0.fetch_sub(1, Ordering::AcqRel);
             if group.budget_reserved
                 && let Some(budget) = &self.budget
             {
@@ -355,7 +355,7 @@ impl IoScheduler {
                 }
             }
         }
-        if any_enqueued || self.formable_len.0.load(Ordering::Acquire) > 0 {
+        if any_enqueued || self.may_have_waiting_demand(1) {
             let _ = self.driver_queue.notify_all();
         }
 
@@ -454,7 +454,7 @@ impl IoScheduler {
                 }
             }
         }
-        if released_held && self.formable_len.0.load(Ordering::Acquire) > 0 {
+        if released_held && self.may_have_waiting_demand(0) {
             let _ = self.driver_queue.notify_all();
         }
     }

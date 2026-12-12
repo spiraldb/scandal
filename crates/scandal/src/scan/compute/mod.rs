@@ -31,7 +31,7 @@ use crate::plan::{
 };
 use crate::sync::{SpanGuard, Waiter};
 
-use super::frontier::{Lease, SatisfactionVec};
+use super::frontier::Lease;
 use super::unnest::{UnnestFinalPlan, UnnestListTarget, UnnestOffsetsPlan};
 
 pub(crate) use self::decode::{
@@ -175,16 +175,6 @@ impl ComputeWork {
         self.unlocks_io
     }
 
-    /// Reclaims the underlying `(Lease, SatisfactionVec)` when this work unit is unordered
-    /// (`span_guard.is_none()`) so an early-retiring `Worker` can return it to `Frontier`.
-    pub(crate) fn into_reclaimable_lease(self) -> Option<(Lease, SatisfactionVec)> {
-        let state = self.inner.state;
-        if state.span_guard.is_some() {
-            return None;
-        }
-        Some((state.lease, state.satisfaction))
-    }
-
     /// Logical starting row of the underlying lease (used for Pioneer / FIFO prioritization).
     #[inline]
     #[must_use]
@@ -195,6 +185,7 @@ impl ComputeWork {
 
 /// Opaque result returned by [`ComputeWork::execute`] and consumed by [`super::Worker::complete`].
 pub struct ComputeResult {
+    pub(super) _grant: Option<super::frontier::LazyScoutPermit>,
     pub(crate) outcome: Box<ComputeOutcome>,
 }
 

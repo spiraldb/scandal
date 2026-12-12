@@ -14,6 +14,7 @@ use crate::plan::{
     AggRequest, CompareOperator, ConjunctSatisfaction, EvidenceCost, IndexEvidence, RowSet, col,
     dynamic, is_null, lit, lt,
 };
+use crate::scan::scheduling::Opportunity;
 
 fn schema() -> DType {
     DType::Struct(
@@ -167,11 +168,9 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
 #[test]
 fn io_probes_require_both_sufficient_savings_and_remote_read_size() {
     let choose = |estimated_bytes, leaf, remote| {
-        IndexAction::choose(
-            Some(EvidenceCost::IoIndex { estimated_bytes }),
-            || leaf,
-            || remote,
-        )
+        IndexAction::choose(Some(EvidenceCost::IoIndex { estimated_bytes }), || {
+            Opportunity::test(leaf, remote)
+        })
     };
     assert_eq!(
         choose(21, 100, false),

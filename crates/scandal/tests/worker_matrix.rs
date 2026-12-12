@@ -11,15 +11,25 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
+use futures::future::BoxFuture;
 use scandal::compile::Blueprint;
 use scandal::format::ScanRequest;
-use scandal::plan::{Plan, PlanSequence, RowIdLeaf, ScanQuery};
-use scandal::scan::{OrderMode, Scan, Step, Worker};
+use scandal::io::{
+    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectSpec, Priority,
+    ReadResult, ReadTarget,
+};
+use scandal::plan::{
+    EvalCx, IoCx, LazyNode, LeafNode, Plan, PlanSequence, ReadBuffers, RowIdLeaf, RowSet,
+    ScanQuery, eq, lit, root,
+};
+use scandal::scan::{OrderMode, Scan, ScanOptions, Step, Worker};
 use tokio::runtime::Builder;
 use tokio::sync::oneshot;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, Nullability, PType};
-use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 
 const CHILD_ROWS: u64 = 1024;
@@ -28,6 +38,7 @@ const LIMIT: u64 = 2 * CHILD_ROWS + 7;
 #[derive(Debug, Default)]
 struct MillionChildren {
     opened: AtomicUsize,
+    prune_first: bool,
 }
 
 impl PlanSequence for MillionChildren {
@@ -53,6 +64,15 @@ impl PlanSequence for MillionChildren {
         let base = self.child_row_range(idx).start;
         assert!(base < LIMIT, "materialized poisoned tail child {idx}");
         self.opened.fetch_add(1, Ordering::Relaxed);
+        if self.prune_first && idx == 0 {
+            return Ok(Arc::new(Plan::Concat {
+                row_count: 0,
+                dtype: self.dtype().clone(),
+                children: vec![Arc::new(Plan::Empty {
+                    dtype: self.dtype().clone(),
+                })],
+            }));
+        }
         Ok(RowIdLeaf::new(base, CHILD_ROWS).into_plan())
     }
 }
@@ -152,7 +172,11 @@ enum Host {
 
 impl Host {
     fn run(self, scan: &Scan, roles: Vec<Rendezvous>) -> Vec<ArrayRef> {
-        let tasks = roles.into_iter().map(|role| collect(scan.worker(), role));
+        self.drive(roles.into_iter().map(|role| (scan.worker(), role)))
+    }
+
+    fn drive(self, workers: impl Iterator<Item = (Worker, Rendezvous)>) -> Vec<ArrayRef> {
+        let tasks = workers.map(|(worker, role)| collect(worker, role));
         match self {
             Self::Tokio => {
                 let runtime = Builder::new_multi_thread()
@@ -191,9 +215,10 @@ impl Host {
         let blueprint = Arc::new(Blueprint::project_all(plan.dtype(), None));
         let scan = Scan::open(plan, ScanRequest::new(blueprint), OrderMode::RowOrdered);
         let (scan, roles) = if let Some(limit) = limit {
-            // A second consumer can legitimately steal the upper half of a
-            // sequence. Isolate sequential demand for the strict prefix check.
-            (scan.with_row_limit(limit), vec![Rendezvous::Solo])
+            (
+                scan.with_row_limit(limit).with_expected_workers(4),
+                (0..4).map(|_| Rendezvous::Solo).collect(),
+            )
         } else {
             let (claimed_tx, claimed_rx) = oneshot::channel();
             let (registered_tx, registered_rx) = oneshot::channel();
@@ -210,6 +235,10 @@ impl Host {
         for batch in self.run(&scan, roles) {
             let array = batch.execute::<PrimitiveArray>(&mut ctx).expect("row IDs");
             ids.extend_from_slice(array.as_slice::<u64>());
+        }
+        // Worker join order is independent of the order buffer's publication order.
+        if limit.is_some() {
+            ids.sort_unstable();
         }
         assert!(ids.into_iter().eq(0..expected), "wrong row ID sequence");
     }
@@ -231,3 +260,264 @@ fn million_child_limit_stops_mid_child_on_both_hosts() {
         assert_eq!(children.opened.load(Ordering::Relaxed), 3);
     }
 }
+
+#[test]
+fn ordered_limit_skips_deleted_children_without_opening_the_tail() {
+    let children = Arc::new(MillionChildren::default());
+    let plan = Arc::new(Plan::Deleted {
+        data: Arc::new(Plan::Sequence(Arc::<MillionChildren>::clone(&children))),
+        deletes: Arc::new(scandal::split::ResolvedDeleteSource::new(
+            scandal::plan::RowSet::from_range(0..CHILD_ROWS + 5),
+        )),
+    });
+    let blueprint = Arc::new(Blueprint::project_all(plan.dtype(), None));
+    let scan = Scan::open(plan, ScanRequest::new(blueprint), OrderMode::RowOrdered)
+        .with_row_limit(CHILD_ROWS);
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    let mut ids = Vec::new();
+    for batch in Host::Fixed.run(&scan, vec![Rendezvous::Solo]) {
+        let array = batch.execute::<PrimitiveArray>(&mut ctx).expect("row IDs");
+        ids.extend_from_slice(array.as_slice::<u64>());
+    }
+    assert!(ids.into_iter().eq(CHILD_ROWS + 5..2 * CHILD_ROWS + 5));
+    assert_eq!(children.opened.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn empty_concat_retires_its_declared_span_and_reopens_the_limit_window() {
+    for host in [Host::Tokio, Host::Fixed] {
+        let children = Arc::new(MillionChildren {
+            prune_first: true,
+            ..Default::default()
+        });
+        let sequence: Arc<dyn PlanSequence> = Arc::<MillionChildren>::clone(&children);
+        let plan = Arc::new(Plan::Sequence(sequence));
+        let blueprint = Arc::new(Blueprint::project_all(plan.dtype(), None));
+        let scan = Scan::open(plan, ScanRequest::new(blueprint), OrderMode::RowOrdered)
+            .with_expected_workers(2)
+            .with_row_limit(1);
+        let mut ctx = ExecutionCtx::new(scan.session().clone());
+        let batches = host.run(&scan, vec![Rendezvous::Solo, Rendezvous::Solo]);
+        assert_eq!(batches.len(), 1);
+        let ids = batches
+            .into_iter()
+            .next()
+            .expect("one batch")
+            .execute::<PrimitiveArray>(&mut ctx)
+            .expect("row IDs");
+        assert_eq!(ids.as_slice::<u64>(), &[CHILD_ROWS]);
+        assert_eq!(children.opened.load(Ordering::Relaxed), 2);
+    }
+}
+
+static ID: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
+
+#[derive(Debug)]
+struct DataPage(ReadTarget);
+
+impl LeafNode for DataPage {
+    fn row_count(&self) -> u64 {
+        1
+    }
+
+    fn dtype(&self) -> &DType {
+        &ID
+    }
+
+    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+        if !rows.is_empty() {
+            out.push(IoRequest::new(
+                IoRequestId(0),
+                self.0,
+                IoIntent::Fetch(Priority::Demand),
+            ));
+        }
+    }
+
+    fn decode(
+        &self,
+        rows: &RowSet,
+        bufs: &ReadBuffers,
+        _: &mut EvalCx<'_>,
+    ) -> VortexResult<ArrayRef> {
+        let ids = rows
+            .to_runs_vec()
+            .into_iter()
+            .flatten()
+            .map(|_| u64::from(bufs.get(&self.0).expect("data page").as_host().as_slice()[0]));
+        Ok(PrimitiveArray::from_iter(ids).into_array())
+    }
+}
+
+#[derive(Debug)]
+struct File {
+    pages: [ReadTarget; 2],
+    opens: Arc<AtomicUsize>,
+}
+
+impl LazyNode for File {
+    fn row_count(&self) -> u64 {
+        1
+    }
+
+    fn dtype(&self) -> &DType {
+        &ID
+    }
+
+    fn expand<'a>(
+        &'a self,
+        _: &'a ScanRequest,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        // Assign pages in open order, independent of how workers split the run.
+        let i = self.opens.fetch_add(1, Ordering::Relaxed);
+        let child = if let Some(&target) = self.pages.get(i) {
+            Arc::new(Plan::Leaf(Arc::new(DataPage(target))))
+        } else {
+            RowIdLeaf::new(i as u64, 1).into_plan()
+        };
+        Box::pin(async move { Ok(child) })
+    }
+}
+
+#[test]
+fn file_grants_follow_pending_data_on_both_hosts() -> VortexResult<()> {
+    for host in [Host::Fixed, Host::Tokio] {
+        for limited in [true, false] {
+            let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+            let objects = [0, 1].map(|id| {
+                scheduler.register(ObjectSpec::nvme(format!("mem://file/{id}"), Some(1)))
+            });
+            let opens = Arc::new(AtomicUsize::new(0));
+            let pages = objects.map(|object| ReadTarget::new(object, ByteRead::range(0, 1)));
+            let children = (0..4)
+                .map(|_| {
+                    Arc::new(Plan::Lazy(Arc::new(File {
+                        pages,
+                        opens: Arc::clone(&opens),
+                    })))
+                })
+                .collect();
+            let plan = Arc::new(Plan::Concat {
+                row_count: 4,
+                dtype: ID.clone(),
+                children,
+            });
+            let filter = limited
+                .then(|| eq(root(), lit(1_u64)).bind(&ID))
+                .transpose()?;
+            let request = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, filter)));
+            let mut scan = Scan::open_with_scheduler(
+                plan,
+                request,
+                Arc::clone(&scheduler),
+                OrderMode::Unordered,
+            )
+            .with_options(
+                ScanOptions::new()
+                    .with_expected_workers(4)
+                    .with_max_scan_lazy_scouts(2),
+            );
+            if limited {
+                scan = scan.with_row_limit(1);
+            }
+
+            // Poll every peer before allowing either page to complete. A grant
+            // released at expansion would let a peer open the in-memory tail.
+            let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
+            for worker in &mut workers {
+                assert!(matches!(worker.poll()?, Step::Blocked(_)));
+            }
+            let mut pending = Vec::new();
+            assert_eq!(scheduler.take_reads(4, &mut pending), 2);
+            assert_eq!(opens.load(Ordering::Relaxed), 2);
+            assert_eq!(scan.admission().active_file_count, 2);
+            let finish = |idx: usize, value: u8| {
+                let read = pending
+                    .iter()
+                    .find(|r| r.object == objects[idx])
+                    .expect("page");
+                let bytes = ByteBuffer::from(vec![value]);
+                scheduler.complete(
+                    read.id,
+                    Ok(ReadResult::new(BufferHandle::new_host(bytes), None)),
+                );
+            };
+            finish(1, 1);
+            if !limited {
+                finish(0, 0);
+            }
+            let batches = host.drive(workers.into_iter().map(|worker| (worker, Rendezvous::Solo)));
+            assert_eq!(scan.admission().active_file_count, 0);
+            assert_eq!(scan.admission().peak_file_count, 2);
+            if limited {
+                // The only match must end the scan before the stalled read returns.
+                finish(0, 0);
+            } else {
+                assert_eq!(opens.load(Ordering::Relaxed), 4);
+            }
+            let io = scan.admission().scheduler;
+            assert_eq!(io.queued_reads, 0);
+            assert_eq!(io.submitted_reads, 0);
+            assert_eq!(io.submitted_bytes, 0);
+            let mut ctx = ExecutionCtx::new(scan.session().clone());
+            let mut ids = Vec::new();
+            for batch in batches {
+                ids.extend_from_slice(batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<u64>());
+            }
+            ids.sort_unstable();
+            assert_eq!(ids, if limited { vec![1] } else { vec![0, 1, 2, 3] });
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ordered_handoff_wakes_a_parked_peer_without_a_limit() -> VortexResult<()> {
+    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let object = scheduler.register(ObjectSpec::nvme("mem://handoff", Some(1)));
+        let page = ReadTarget::new(object, ByteRead::range(0, 1));
+        let file = Arc::new(Plan::Lazy(Arc::new(File {
+            pages: [page; 2],
+            opens: Arc::new(AtomicUsize::new(0)),
+        })));
+        let query = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, None)));
+        let scan = Scan::open_with_scheduler(file, query, Arc::clone(&scheduler), mode);
+        let mut owner = scan.worker();
+        let mut peer = scan.worker();
+        assert!(matches!(owner.poll()?, Step::Blocked(_)));
+        let mut reads = Vec::new();
+        assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+        let Step::Blocked(wait) = peer.poll()? else {
+            panic!("idle ordered peer must park")
+        };
+        drop(owner);
+        assert!(
+            wait.has_advanced(),
+            "retiring driver did not wake ordered peer"
+        );
+        assert!(matches!(peer.poll()?, Step::Blocked(_)));
+        scheduler.complete(
+            reads[0].id,
+            Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::from(vec![42])),
+                None,
+            )),
+        );
+        let batches = Host::Fixed.drive(std::iter::once((peer, Rendezvous::Solo)));
+        let mut ctx = ExecutionCtx::new(scan.session().clone());
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0]
+                .clone()
+                .execute::<PrimitiveArray>(&mut ctx)?
+                .as_slice::<u64>(),
+            &[42]
+        );
+    }
+    Ok(())
+}
+
+#[path = "worker_matrix/evidence.rs"]
+mod evidence;

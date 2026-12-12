@@ -339,22 +339,14 @@ impl RegisteredObject {
 
 impl Drop for RegisteredObject {
     fn drop(&mut self) {
-        let should_unregister = {
-            let mut refs = self.io.0.registered_refs.lock();
-            if let Some(count) = refs.get_mut(&self.object_id) {
-                *count -= 1;
-                if *count == 0 {
-                    refs.remove(&self.object_id);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
+        let mut refs = self.io.0.registered_refs.lock();
+        let Some(count) = refs.get_mut(&self.object_id) else {
+            return;
         };
-        if should_unregister {
-            self.io.0.scheduler.unregister(self.object_id);
+        *count -= 1;
+        if *count == 0 {
+            refs.remove(&self.object_id);
+            self.io.0.scheduler.unregister_guarded(self.object_id, refs);
         }
     }
 }
@@ -402,8 +394,8 @@ impl DuckDbIo {
         if !is_local_location(&spec.identity.location) {
             self.0.has_remote_objects.store(true, Ordering::Relaxed);
         }
-        let object_id = self.0.scheduler.register(spec);
         let mut refs = self.0.registered_refs.lock();
+        let object_id = self.0.scheduler.register(spec);
         *refs.entry(object_id).or_insert(0) += 1;
         drop(refs);
         RegisteredObject {

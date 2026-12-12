@@ -85,6 +85,12 @@ impl ScandalArrowStream {
         self
     }
 
+    /// Samples scan admission and shared scheduler demand for diagnostics.
+    #[must_use]
+    pub fn admission(&self) -> scandal::scan::ScanAdmission {
+        self.inner.admission()
+    }
+
     /// Returns a snapshot of scan-wide telemetry.
     #[must_use]
     pub fn telemetry(&self) -> scandal::host::HostScanTelemetry {

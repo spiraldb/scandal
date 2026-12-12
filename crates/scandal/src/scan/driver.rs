@@ -19,7 +19,7 @@ use crate::cache::ScanKvCache;
 use crate::compile::Blueprint;
 use crate::format::{PrunedZones, ScanRequest};
 use crate::host::HostScanTelemetry;
-use crate::io::{IoIntent, IoLimits, IoRequest, IoScheduler};
+use crate::io::{IoAdmission, IoIntent, IoLimits, IoRequest, IoScheduler};
 use crate::kernel::{LateMatCostGate, LateMaterializationMode};
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
 use crate::plan::{
@@ -158,6 +158,19 @@ impl PriorityOrder {
     }
 }
 
+/// Controls for comparing optional I/O-backed secondary indexes.
+/// Resident proofs and all residual predicates remain active in every mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EvidencePolicy {
+    /// Use available work, latency and memory grants to choose or overlap reads.
+    #[default]
+    Adaptive,
+    /// Probe every applicable index and wait for its result.
+    AlwaysWait,
+    /// Bypass optional index reads.
+    AlwaysRead,
+}
+
 /// Declarative sans-IO execution options for [`Scan`].
 #[derive(Clone, Debug)]
 pub struct ScanOptions {
@@ -169,6 +182,8 @@ pub struct ScanOptions {
     pub row_idx_offset: u64,
     /// Sans-IO adaptive 1-RTT vs. 2-RTT late-materialization cost gate.
     pub late_mat_gate: LateMatCostGate,
+    /// Scheduling policy for optional secondary indexes.
+    pub evidence_policy: EvidencePolicy,
     /// Optional shared sans-IO KV cache (`None` default, zero overhead when disabled).
     pub kv_cache: Option<Arc<ScanKvCache>>,
     /// Optional format-agnostic scan-global [`crate::io::MetadataCache`].
@@ -178,6 +193,9 @@ pub struct ScanOptions {
     /// Increasing this value allows high-RTT object stores to overlap metadata opens across
     /// multiple lazy files/partitions simultaneously.
     pub max_concurrent_lazy_scouts: usize,
+    /// Scan-wide limit on active lazy files in concat runs.
+    /// A grant covers cache lookup, expansion and all descendant work. Defaults to unlimited.
+    pub max_scan_lazy_scouts: usize,
 }
 
 impl PartialEq for ScanOptions {
@@ -185,6 +203,7 @@ impl PartialEq for ScanOptions {
         self.chunking == other.chunking
             && self.expected_workers == other.expected_workers
             && self.row_idx_offset == other.row_idx_offset
+            && self.evidence_policy == other.evidence_policy
             && self.late_mat_gate == other.late_mat_gate
             && match (&self.kv_cache, &other.kv_cache) {
                 (None, None) => true,
@@ -197,6 +216,7 @@ impl PartialEq for ScanOptions {
                 _ => false,
             }
             && self.max_concurrent_lazy_scouts == other.max_concurrent_lazy_scouts
+            && self.max_scan_lazy_scouts == other.max_scan_lazy_scouts
     }
 }
 
@@ -209,6 +229,13 @@ impl Default for ScanOptions {
 }
 
 impl ScanOptions {
+    /// Set the policy for optional I/O-backed secondary indexes.
+    #[must_use]
+    pub const fn with_evidence_policy(mut self, policy: EvidencePolicy) -> Self {
+        self.evidence_policy = policy;
+        self
+    }
+
     /// Constructs default [`ScanOptions`].
     #[must_use]
     pub const fn new() -> Self {
@@ -217,9 +244,11 @@ impl ScanOptions {
             expected_workers: 1,
             row_idx_offset: 0,
             late_mat_gate: LateMatCostGate::new(),
+            evidence_policy: EvidencePolicy::Adaptive,
             kv_cache: None,
             metadata_cache: None,
             max_concurrent_lazy_scouts: 1,
+            max_scan_lazy_scouts: usize::MAX,
         }
     }
 
@@ -281,6 +310,13 @@ impl ScanOptions {
     #[must_use]
     pub const fn with_max_concurrent_lazy_scouts(mut self, max_scouts: usize) -> Self {
         self.max_concurrent_lazy_scouts = if max_scouts == 0 { 1 } else { max_scouts };
+        self
+    }
+
+    /// Bounds active lazy files across workers in concat runs (minimum one).
+    #[must_use]
+    pub const fn with_max_scan_lazy_scouts(mut self, max_scouts: usize) -> Self {
+        self.max_scan_lazy_scouts = if max_scouts == 0 { 1 } else { max_scouts };
         self
     }
 }
@@ -435,6 +471,23 @@ impl PlanSequence for ReversedPlanSequence {
     }
 }
 
+/// Point-in-time admission diagnostics. Scan-local counts and shared scheduler
+/// counters have different scopes. Their byte totals can overlap and must not be summed.
+#[derive(Clone, Copy, Debug)]
+pub struct ScanAdmission {
+    /// File grants held through cache lookup, expansion and descendant work.
+    pub active_file_count: usize,
+    /// Peak simultaneous file grants, zero when the cap is disabled.
+    pub peak_file_count: usize,
+    /// Bytes behind the current prefix in this scan's order buffer.
+    pub ordered_bytes: usize,
+    /// Pending and submitted reads and retained buffers across this scheduler.
+    pub scheduler: IoAdmission,
+    /// Live permits and evictable cache charges in the shared segment budget.
+    pub segment_bytes: Option<usize>,
+    pub cached_bytes: Option<usize>,
+}
+
 /// A single execution, including its host bindings and outstanding work.
 pub struct Scan {
     shape: ScanShape,
@@ -504,8 +557,7 @@ impl Scan {
         let reduction = request.blueprint.is_reduction();
         let frontier = shape.frontier(reduction);
         let rows = shape.root.row_count();
-        let output =
-            Self::build_output_control(rows, shape.order_mode, shape.requested_limit, reduction);
+        let output = Self::build_output_control(&shape, reduction, &scheduler, false);
         let work = Work::new(frontier, request, scheduler, output);
         if !reduction && shape.requested_limit == Some(0) && rows > 0 {
             work.telemetry.mark_cancelled_early();
@@ -518,11 +570,14 @@ impl Scan {
     }
 
     fn build_output_control(
-        total_rows: u64,
-        order_mode: OrderMode,
-        requested_limit: Option<u64>,
+        shape: &ScanShape,
         is_reduction: bool,
+        scheduler: &IoScheduler,
+        file_cap: bool,
     ) -> OutputControl {
+        let total_rows = shape.root.row_count();
+        let order_mode = shape.order_mode;
+        let requested_limit = shape.requested_limit;
         if is_reduction {
             return OutputControl::Unordered {
                 limit: None,
@@ -530,8 +585,18 @@ impl Scan {
             };
         }
         if matches!(order_mode, OrderMode::RowOrdered | OrderMode::Reverse) {
+            let buffer = OrderBuffer::new(total_rows, requested_limit);
+            // Reordering is optional. Respect small host grants, while the
+            // earliest required span remains eligible even at zero headroom.
+            if (requested_limit.is_some() || file_cap)
+                && let Some(budget) = scheduler.budget()
+            {
+                buffer.set_reorder_ceiling_bytes(
+                    buffer.reorder_ceiling_bytes().min(budget.capacity_bytes()),
+                );
+            }
             OutputControl::RowOrdered {
-                buffer: Arc::new(OrderBuffer::new(total_rows, requested_limit)),
+                buffer: Arc::new(buffer),
                 reverse_row_count: (order_mode == OrderMode::Reverse).then_some(total_rows),
             }
         } else {
@@ -555,13 +620,21 @@ impl Scan {
         );
     }
 
+    fn rebuild_frontier(&mut self) {
+        let frontier = self
+            .shape
+            .frontier(self.work.request.blueprint.is_reduction());
+        frontier.set_lazy_scout_limit(self.work.frontier.lazy_scout_limit());
+        self.work.frontier = frontier;
+    }
+
     fn rebuild_output_control(&mut self) {
         let is_reduction = self.work.request.blueprint.is_reduction();
         self.work.output = Self::build_output_control(
-            self.shape.root.row_count(),
-            self.shape.order_mode,
-            self.shape.requested_limit,
+            &self.shape,
             is_reduction,
+            &self.work.scheduler,
+            self.work.frontier.lazy_scout_limit() != usize::MAX,
         );
         if !is_reduction && self.shape.requested_limit == Some(0) && self.shape.root.row_count() > 0
         {
@@ -577,9 +650,7 @@ impl Scan {
             return self;
         }
         self.shape.priority_order = Some(order);
-        self.work.frontier = self
-            .shape
-            .frontier(self.work.request.blueprint.is_reduction());
+        self.rebuild_frontier();
         self
     }
 
@@ -635,7 +706,7 @@ impl Scan {
         if self.shape.order_mode == OrderMode::Reverse
             && was_reduction != self.work.request.blueprint.is_reduction()
         {
-            self.work.frontier = self.shape.frontier(!was_reduction);
+            self.rebuild_frontier();
         }
         self.rebuild_output_control();
         self
@@ -682,6 +753,7 @@ impl Scan {
         self.work.chunking = options.chunking;
         self.work.expected_workers = options.expected_workers.max(1);
         self.work.row_idx_offset = options.row_idx_offset;
+        self.work.evidence_policy = options.evidence_policy;
         self.work.late_mat_gate = options.late_mat_gate;
         self.work.kv_cache = options.kv_cache;
         if let Some(cache) = options.metadata_cache
@@ -690,6 +762,12 @@ impl Scan {
             sched.set_metadata_cache(cache);
         }
         self.work.max_concurrent_lazy_scouts = options.max_concurrent_lazy_scouts.max(1);
+        self.work
+            .frontier
+            .set_lazy_scout_limit(options.max_scan_lazy_scouts.max(1));
+        if self.work.output.order_buffer().is_some() {
+            self.rebuild_output_control();
+        }
         self
     }
 
@@ -701,9 +779,11 @@ impl Scan {
             expected_workers: self.work.expected_workers,
             row_idx_offset: self.work.row_idx_offset,
             late_mat_gate: self.work.late_mat_gate,
+            evidence_policy: self.work.evidence_policy,
             kv_cache: self.work.kv_cache.clone(),
             metadata_cache: Some(Arc::clone(self.work.scheduler.metadata_cache())),
             max_concurrent_lazy_scouts: self.work.max_concurrent_lazy_scouts,
+            max_scan_lazy_scouts: self.work.frontier.lazy_scout_limit(),
         }
     }
 
@@ -865,7 +945,7 @@ impl Scan {
         }
         self.work.canonical_slots.clear();
         self.work.dict_filter_cache.clear();
-        self.work.frontier.notify_waiters();
+        self.work.frontier.cancel();
         self.work.steal_pool.notify_all();
     }
 
@@ -903,6 +983,25 @@ impl Scan {
     pub fn is_exhausted(&self) -> bool {
         self.is_cancelled()
             || (self.work.frontier.is_exhausted() && self.work.steal_pool.total_len() == 0)
+    }
+
+    /// Reads counters on demand without adding a clock or a metrics sink to the worker.
+    #[must_use]
+    pub fn admission(&self) -> ScanAdmission {
+        let (active_file_count, peak_file_count) = self.work.frontier.lazy_scout_counts();
+        let budget = self.work.scheduler.budget();
+        ScanAdmission {
+            active_file_count,
+            peak_file_count,
+            ordered_bytes: self
+                .work
+                .output
+                .order_buffer()
+                .map_or(0, |buffer| buffer.buffered_bytes()),
+            scheduler: self.work.scheduler.admission(),
+            segment_bytes: budget.map(|b| b.in_use_bytes()),
+            cached_bytes: budget.map(|b| b.cached_bytes()),
+        }
     }
 
     /// Returns a live [`HostScanTelemetry`] snapshot aggregated across all workers.

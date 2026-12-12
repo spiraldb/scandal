@@ -44,6 +44,7 @@ impl ComputeWork {
             kind,
         } = *self.inner;
 
+        let grant = state.lease.lease_evidence.grant.clone();
         let outcome = match kind {
             ComputeKind::FilterStep {
                 order,
@@ -82,6 +83,7 @@ impl ComputeWork {
                         drop(bufs);
                         drop(state);
                         return Ok(ComputeResult {
+                            _grant: grant,
                             outcome: Box::new(ComputeOutcome::Pruned {
                                 row_range,
                                 span_guard,
@@ -155,6 +157,7 @@ impl ComputeWork {
                             drop(bufs);
                             drop(state);
                             return Ok(ComputeResult {
+                                _grant: grant,
                                 outcome: Box::new(outcome),
                             });
                         }
@@ -324,10 +327,12 @@ impl ComputeWork {
                                     drop(bufs);
                                     drop(state);
                                     return Ok(ComputeResult {
+                                        _grant: grant,
                                         outcome: Box::new(outcome),
                                     });
                                 }
                                 return Ok(ComputeResult {
+                                    _grant: grant,
                                     outcome: Box::new(ComputeOutcome::FilterStep {
                                         state,
                                         order,
@@ -345,6 +350,7 @@ impl ComputeWork {
                         drop(bufs);
                         drop(state);
                         return Ok(ComputeResult {
+                            _grant: grant,
                             outcome: Box::new(ComputeOutcome::Pruned {
                                 row_range,
                                 span_guard,
@@ -443,6 +449,7 @@ impl ComputeWork {
                             drop(bufs);
                             drop(state);
                             return Ok(ComputeResult {
+                                _grant: grant,
                                 outcome: Box::new(outcome),
                             });
                         }
@@ -794,6 +801,7 @@ impl ComputeWork {
         };
 
         Ok(ComputeResult {
+            _grant: grant,
             outcome: Box::new(outcome),
         })
     }

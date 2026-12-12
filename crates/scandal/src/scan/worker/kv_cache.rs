@@ -27,7 +27,7 @@ use crate::plan::{
 };
 use crate::scan::ScanAggState;
 use crate::scan::compute::{LeaseState, PendingResultCacheMeta, plan_dtype};
-use crate::scan::frontier::{LeaseEvidenceVec, SatisfactionVec};
+use crate::scan::frontier::{RegionContext, SatisfactionVec};
 use crate::split::WindowedPlan;
 
 use super::{PendingNode, PipelineSlot, Worker};
@@ -44,11 +44,6 @@ impl ActiveKvLookup {
             self.continuation,
             KvLookupContinuation::ScoutLazyResult { .. }
         )
-    }
-
-    #[inline]
-    pub(super) fn into_continuation(self) -> KvLookupContinuation {
-        self.continuation
     }
 }
 
@@ -67,7 +62,7 @@ pub(super) enum KvLookupContinuation {
         lazy: Arc<dyn LazyNode>,
         query: Arc<ScanQuery>,
         satisfaction: SatisfactionVec,
-        retained_evidence: LeaseEvidenceVec,
+        retained_evidence: RegionContext,
         meta: PendingResultCacheMeta,
     },
     LeaseResult {
@@ -163,7 +158,7 @@ impl Worker {
         row_range: &Range<u64>,
         lazy: &Arc<dyn LazyNode>,
         satisfaction: &SatisfactionVec,
-        retained_evidence: &LeaseEvidenceVec,
+        retained_evidence: &RegionContext,
     ) -> VortexResult<bool> {
         let Some(kv) = self.kv_cache.clone() else {
             return Ok(false);
@@ -205,9 +200,11 @@ impl Worker {
             return Ok(false);
         }
 
-        let query =
-            self.planner
-                .lazy_scan_query(lazy.dtype(), satisfaction, !retained_evidence.is_empty());
+        let query = self.planner.lazy_scan_query(
+            lazy.dtype(),
+            satisfaction,
+            !retained_evidence.evidence.is_empty(),
+        );
         if query.is_empty() {
             return Ok(false);
         }
@@ -562,7 +559,9 @@ impl Worker {
                 meta,
             } => {
                 if let Some(bytes) = hit_opt
-                    && self.try_apply_cached_scan_output_scout(row_range.clone(), bytes)?
+                    && self
+                        .try_apply_cached_scan_output_scout(row_range.clone(), bytes)
+                        .inspect_err(|_| self.frontier.finish_scout())?
                 {
                     self.frontier.finish_scout();
                     return Ok(());

@@ -108,10 +108,12 @@ impl MetadataCache {
         let Some(stamp) = version.filter(|&stamp| FileStamp::of(path) == Some(stamp)) else {
             return;
         };
-        if LOCAL_FILES.len() >= MAX_CACHED_LOCAL_FILES
-            && let Some(evict) = LOCAL_FILES.iter().next().map(|entry| entry.key().clone())
-        {
-            LOCAL_FILES.remove(&evict);
+        if LOCAL_FILES.len() >= MAX_CACHED_LOCAL_FILES {
+            // Drop the iterator's shard read lock before removing from the same shard.
+            let evict = LOCAL_FILES.iter().next().map(|entry| entry.key().clone());
+            if let Some(key) = evict {
+                LOCAL_FILES.remove(&key);
+            }
         }
         LOCAL_FILES.insert(
             (Arc::clone(&self.reader), Arc::clone(path)),

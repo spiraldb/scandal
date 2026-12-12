@@ -14,10 +14,57 @@ use crate::io::types::{
     ByteRead, CoalesceConfig, Completion, MemoryPlacement, PhysicalRead, PhysicalReadId, Priority,
 };
 
-use super::IoScheduler;
 use super::demand::{BatchDeliveries, DemandEntry, EntryState, InFlightGroup, SessionDeliveries};
+use super::{IoScheduler, ObjectShard};
+
+#[cfg(test)]
+mod tests;
 
 impl IoScheduler {
+    // Shard locks protect demand, but other sub-shards can consume either limit while
+    // we form the read. Claim the object last so a provisional object slot never
+    // suppresses a sibling's requeue without a corresponding completion.
+    fn try_admit_read(&self, shard: &ObjectShard, bytes: usize, priority: Priority) -> bool {
+        let reads = &self.in_flight_reads.0;
+        let previous = if self.limits.concurrency == usize::MAX {
+            reads.fetch_add(1, Ordering::AcqRel)
+        } else {
+            match reads.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < self.limits.concurrency).then(|| n + 1)
+            }) {
+                Ok(previous) => previous,
+                Err(_) => return false,
+            }
+        };
+        let limit = self.limits.in_flight_bytes;
+        let in_flight = &self.in_flight_bytes.0;
+        if limit == 0 || priority == Priority::Pioneer {
+            in_flight.fetch_add(bytes, Ordering::AcqRel);
+        } else if in_flight
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                let total = used.checked_add(bytes)?;
+                (total <= limit || (previous == 0 && used == 0)).then_some(total)
+            })
+            .is_err()
+        {
+            reads.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+
+        if shard
+            .in_flight_count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < shard.spec.concurrency).then(|| n + 1)
+            })
+            .is_ok()
+        {
+            return true;
+        }
+        in_flight.fetch_sub(bytes, Ordering::AcqRel);
+        reads.fetch_sub(1, Ordering::AcqRel);
+        false
+    }
+
     /// Pulls up to `max` coalesced [`PhysicalRead`]s ready for execution, respecting per-object
     /// concurrency, global `IoLimits::concurrency`, and `IoLimits::in_flight_bytes` (with Pioneer
     /// priority ordering `(Priority::{Pioneer, Demand, Prefetch}, seq)`).
@@ -127,6 +174,10 @@ impl IoScheduler {
             let _ = &mut scoped_shards;
 
             let mut requeue = false;
+            let mut refund = None;
+            // While this seed is off the global queue, the last completion can
+            // miss it. Only retry capacity races, never a blocked memory budget.
+            let mut capacity_race = true;
             {
                 let mut demand = shard.sub_shards[sub_idx].demand.lock();
                 while out.len() - start_len < max
@@ -172,6 +223,7 @@ impl IoScheduler {
                         demand.pop_seed_at(prio, seed_idx);
                     }
 
+                    capacity_race = false;
                     let Some(seed_entry) = demand.entries.get(&seed_key) else {
                         continue;
                     };
@@ -191,7 +243,7 @@ impl IoScheduler {
                             .as_ref()
                             .is_some_and(SegmentBudget::reserves_host_io);
 
-                    let coalesce_for_read =
+                    let mut coalesce_for_read =
                         if enforce_host_budget && let Some(budget) = &self.budget {
                             let cap = budget.capacity_bytes();
                             if seed_len_bytes > cap {
@@ -223,6 +275,19 @@ impl IoScheduler {
                         } else {
                             shard.spec.coalesce
                         };
+
+                    // An oversized first seed may make progress, but optional neighbors
+                    // and gaps must still fit. The atomic claim below handles stale estimates.
+                    if prio != Priority::Pioneer
+                        && self.limits.in_flight_bytes != 0
+                        && let Some(config) = &mut coalesce_for_read
+                    {
+                        let free = self
+                            .limits
+                            .in_flight_bytes
+                            .saturating_sub(self.in_flight_bytes());
+                        config.max_size = config.max_size.min(free as u64);
+                    }
 
                     let (mut phys_byte_read, mut members) = match seed_read {
                         ByteRead::Range { offset, len, .. } => demand.plan_coalesced_range(
@@ -428,6 +493,16 @@ impl IoScheduler {
                         }
                     }
 
+                    if !self.try_admit_read(&shard, phys_bytes, prio) {
+                        capacity_race = true;
+                        if budget_reserved {
+                            refund = Some((phys_bytes, seed_placement));
+                        }
+                        demand.seeds[prio as usize].insert(seed_idx, (seq, seed_key));
+                        requeue = true;
+                        break;
+                    }
+
                     let sub_seq = demand.next_read_seq;
                     demand.next_read_seq = demand.next_read_seq.wrapping_add(1);
                     let read_seq = (sub_seq << 4) | (sub_idx as u32 & 0xF);
@@ -436,7 +511,6 @@ impl IoScheduler {
                     demand.commit_coalesced_members(&members, phys_id);
 
                     demand.in_flight_count += 1;
-                    shard.in_flight_count.fetch_add(1, Ordering::AcqRel);
                     demand.in_flight.insert(
                         read_seq,
                         InFlightGroup {
@@ -447,11 +521,6 @@ impl IoScheduler {
                             members,
                         },
                     );
-
-                    self.in_flight_reads.0.fetch_add(1, Ordering::AcqRel);
-                    self.in_flight_bytes
-                        .0
-                        .fetch_add(phys_bytes, Ordering::AcqRel);
 
                     out.push(PhysicalRead {
                         id: phys_id,
@@ -479,8 +548,17 @@ impl IoScheduler {
                 }
             }
 
+            // Releasing a budget can wake waiters. Publish the seed and unlock first.
             if session_filter.is_none() && requeue {
                 self.enqueue_formable(&shard, sub_idx);
+            }
+            if let Some((bytes, placement)) = refund
+                && let Some(budget) = &self.budget
+            {
+                budget.release_for(bytes, placement);
+            }
+            if requeue && capacity_race && self.in_flight_reads() == 0 {
+                self.notify_driver();
             }
         }
 

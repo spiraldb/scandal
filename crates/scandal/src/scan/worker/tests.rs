@@ -699,7 +699,7 @@ fn idle_worker_blocks_on_frontier_waiter_until_lazy_scout_expands_or_cancels() -
         "expanding a lazy node must wake parked frontier waiters"
     );
 
-    // Dropping Worker 0 mid-scout on a second scan must also wake Worker 1 via finish_scout.
+    // A retiring worker transfers the in-flight footer and wakes its peer.
     let scan2 = Scan::open_with_scheduler(
         root,
         ScanRequest::new(bp),
@@ -717,8 +717,13 @@ fn idle_worker_blocks_on_frontier_waiter_until_lazy_scout_expands_or_cancels() -
     drop(a);
     assert!(
         w.has_advanced(),
-        "dropping a worker mid-scout must release active_scouts and wake peers"
+        "dropping a worker mid-scout must wake peers"
     );
+    let Progress::Blocked(wait) = b.step()? else {
+        panic!("the pending footer must survive worker retirement");
+    };
+    scan2.cancel();
+    assert!(wait.has_advanced());
     assert!(matches!(b.step()?, Progress::Done));
     Ok(())
 }
@@ -3988,7 +3993,17 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
     let lim_chunked_scan = Scan::open(build_concat(), ScanRequest::new(bp), OrderMode::RowOrdered)
         .with_row_limit(6)
         .with_chunking(Chunking::Aligned { max_rows: 4 });
-    let (lim_chunked_batches, _) = collect_all_batches(&lim_chunked_scan)?;
+    let mut first_worker = lim_chunked_scan.worker();
+    let first_chunk = loop {
+        match first_worker.step()? {
+            Progress::Batch(batch) => break batch,
+            Progress::Yield | Progress::Blocked(_) => {}
+            Progress::Done => panic!("missing first chunk"),
+        }
+    };
+    drop(first_worker);
+    let (mut lim_chunked_batches, _) = collect_all_batches(&lim_chunked_scan)?;
+    lim_chunked_batches.insert(0, first_chunk);
     let lim_lens: Vec<usize> = lim_chunked_batches.iter().map(ArrayRef::len).collect();
     assert_eq!(lim_lens, vec![4, 2]);
     let mut lim_chunked_v = Vec::new();
@@ -6078,5 +6093,260 @@ fn limit_can_use_second_file_while_first_footer_stalls() -> VortexResult<()> {
         )),
     );
     assert!(matches!(worker.step()?, Progress::Done));
+    Ok(())
+}
+
+#[test]
+fn lazy_footer_admission_is_shared_and_refills_across_workers() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let children = (0..12)
+        .map(|i| {
+            let object = scheduler.register(ObjectSpec::nvme(format!("mem://grant/{i}"), Some(16)));
+            Arc::new(Plan::Lazy(Arc::new(IoBlockingLazy {
+                split: false,
+                object,
+                dtype: dtype.clone(),
+            })))
+        })
+        .collect();
+    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let root = Arc::new(Plan::Concat {
+        row_count: 0,
+        dtype,
+        children,
+    });
+    let scan =
+        Scan::open_with_scheduler(root, request, Arc::clone(&scheduler), OrderMode::Unordered)
+            .with_options(
+                crate::scan::ScanOptions::new()
+                    .with_max_concurrent_lazy_scouts(2)
+                    .with_max_scan_lazy_scouts(4),
+            );
+    let mut workers: Vec<_> = (0..8).map(|_| scan.worker()).collect();
+    for worker in &mut workers {
+        assert!(matches!(worker.step()?, Progress::Blocked(_)));
+    }
+    let mut pending = Vec::new();
+    scheduler.take_reads(12, &mut pending);
+    assert_eq!(pending.len(), 4, "workers must share the four footer slots");
+    assert_eq!(scan.admission().active_file_count, 4);
+
+    let finish = |id| {
+        scheduler.complete(
+            id,
+            Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::zeroed(16)),
+                None,
+            )),
+        );
+    };
+    // Leave three original reads stalled and repeatedly recycle the fourth slot.
+    for _ in 0..2 {
+        let ready = pending.pop().unwrap();
+        finish(ready.id);
+        let mut rows = 0;
+        for _ in 0..16 {
+            for worker in &mut workers {
+                match worker.step()? {
+                    Progress::Batch(batch) => rows += batch.len(),
+                    Progress::Yield | Progress::Blocked(_) => {}
+                    Progress::Done => panic!("worker finished with stalled files"),
+                }
+            }
+            scheduler.take_reads(12, &mut pending);
+            assert!(pending.len() <= 4, "one completion freed too many slots");
+            if rows == 2 && pending.len() == 4 {
+                break;
+            }
+        }
+        assert_eq!(rows, 2, "stalled footers blocked the ready file");
+        assert_eq!(pending.len(), 4, "released slot was never reused");
+        assert!(pending.iter().all(|read| read.object != ready.object));
+    }
+
+    scan.cancel();
+    for read in pending.drain(..) {
+        finish(read.id);
+    }
+    for worker in &mut workers {
+        assert!(matches!(worker.step()?, Progress::Done));
+    }
+    assert_eq!(scheduler.take_reads(12, &mut pending), 0);
+    let drained = scan.admission();
+    assert_eq!(drained.active_file_count, 0);
+    assert_eq!(drained.peak_file_count, 4);
+    assert_eq!(drained.scheduler.submitted_bytes, 0);
+    Ok(())
+}
+
+#[test]
+fn busy_footer_permit_does_not_hide_ready_child_between_lazy_files() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let lazy = |key| {
+        let object = scheduler.register(ObjectSpec::nvme(format!("mem://mixed/{key}"), Some(16)));
+        Arc::new(Plan::Lazy(Arc::new(IoBlockingLazy {
+            split: false,
+            object,
+            dtype: dtype.clone(),
+        })))
+    };
+    let eager = Arc::new(Plan::Struct {
+        row_count: 1,
+        fields: Arc::new(VecFieldTable {
+            dtype: dtype.clone(),
+            cols: vec![Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
+                arr: PrimitiveArray::from_iter([42_i64]).into_array(),
+                object: None,
+                byte_len: 0,
+                decodes: Arc::new(AtomicUsize::new(0)),
+            })))],
+        }),
+    });
+    let plan = Arc::new(Plan::Concat {
+        children: vec![lazy(0), eager, lazy(1)],
+        row_count: 1,
+        dtype: dtype.clone(),
+    });
+    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let scan =
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::Unordered)
+            .with_options(crate::scan::ScanOptions::new().with_max_scan_lazy_scouts(1))
+            .with_expected_workers(2)
+            .with_row_limit(1);
+    let mut first = scan.worker();
+    let mut peer = scan.worker();
+    let Progress::Blocked(stalled) = first.step()? else {
+        return Err(vortex_error::vortex_err!("footer should be pending"));
+    };
+    let mut reads = Vec::new();
+    assert_eq!(scheduler.take_reads(3, &mut reads), 1);
+    let mut count = 0;
+    for _ in 0..8 {
+        match peer.step()? {
+            Progress::Batch(batch) => {
+                count += batch.len();
+                break;
+            }
+            Progress::Yield => continue,
+            other => return Err(vortex_error::vortex_err!("ready child starved: {other:?}")),
+        }
+    }
+    assert_eq!(count, 1);
+    assert!(
+        stalled.has_advanced(),
+        "LIMIT must wake the worker behind the held footer"
+    );
+    assert!(matches!(first.step()?, Progress::Done));
+    scheduler.complete(
+        reads[0].id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::zeroed(16)),
+            None,
+        )),
+    );
+    assert!(matches!(first.step()?, Progress::Done));
+    Ok(())
+}
+
+#[test]
+fn file_grant_survives_until_last_descendant_compute_is_published() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let objects = [0, 1]
+        .map(|i| scheduler.register(ObjectSpec::nvme(format!("mem://compute/{i}"), Some(16))));
+    let children = objects
+        .iter()
+        .map(|&object| {
+            Arc::new(Plan::Lazy(Arc::new(IoBlockingLazy {
+                split: true,
+                object,
+                dtype: dtype.clone(),
+            })))
+        })
+        .collect();
+    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let root = Arc::new(Plan::Concat {
+        row_count: 0,
+        dtype,
+        children,
+    });
+    let scan =
+        Scan::open_with_scheduler(root, request, Arc::clone(&scheduler), OrderMode::Unordered)
+            .with_options(crate::scan::ScanOptions::new().with_max_scan_lazy_scouts(1));
+    let mut worker = scan.worker();
+    let finish = |id| {
+        scheduler.complete(
+            id,
+            Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::zeroed(16)),
+                None,
+            )),
+        );
+    };
+    let mut reads = Vec::new();
+    assert!(matches!(worker.poll()?, Step::Blocked(_)));
+    assert_eq!(scheduler.take_reads(2, &mut reads), 1);
+    let first = reads.pop().unwrap();
+    assert_eq!(first.object, objects[0]);
+    assert_eq!(worker.dependencies().metadata_count, 1);
+    // Retire the driver mid-footer. The next worker inherits the pending
+    // operation and its permit without issuing a second read.
+    drop(worker);
+    let mut worker = scan.worker();
+    assert!(matches!(worker.poll()?, Step::Blocked(_)));
+    assert_eq!(scheduler.take_reads(2, &mut reads), 0);
+    assert_eq!(scan.admission().active_file_count, 1);
+    finish(first.id);
+
+    // The host finishes both groups but publishes them out of order.
+    let Step::Compute(work) = worker.poll()? else {
+        return Err(vortex_error::vortex_err!("expected first group"));
+    };
+    let held = work.execute()?;
+    let Step::Compute(sibling) = worker.poll()? else {
+        return Err(vortex_error::vortex_err!("expected second group"));
+    };
+    assert_eq!(worker.complete(sibling.execute()?)?.unwrap().len(), 1);
+    let Step::Blocked(waiter) = worker.poll()? else {
+        return Err(vortex_error::vortex_err!(
+            "expected file admission to block"
+        ));
+    };
+    assert_eq!(scheduler.take_reads(2, &mut reads), 0);
+    assert_eq!(scan.admission().active_file_count, 1);
+    assert!(!waiter.has_advanced());
+
+    assert_eq!(worker.complete(held)?.unwrap().len(), 1);
+    assert!(waiter.has_advanced(), "exhausted run retained the grant");
+    assert!(matches!(worker.poll()?, Step::Blocked(_)));
+    assert_eq!(scheduler.take_reads(2, &mut reads), 1);
+    assert_eq!(reads[0].object, objects[1]);
+    scan.cancel();
+    finish(reads[0].id);
+    assert!(matches!(worker.poll()?, Step::Done));
+    let drained = scan.admission();
+    assert_eq!(drained.active_file_count, 0);
+    assert_eq!(drained.peak_file_count, 1);
+    assert_eq!(drained.scheduler.submitted_bytes, 0);
     Ok(())
 }

@@ -1,0 +1,110 @@
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+use vortex_array::buffer::BufferHandle;
+use vortex_buffer::ByteBuffer;
+
+use crate::budget::SegmentBudget;
+use crate::io::object::{ObjectIdentity, ObjectSpec};
+use crate::io::types::{
+    ByteRead, CoalesceConfig, IoIntent, IoLimits, Priority, ReadResult, ReadTarget,
+};
+
+use super::IoScheduler;
+
+#[test]
+fn concurrent_sub_shards_share_slots_and_refund_losing_reservations() {
+    const N: usize = 8;
+    // Saturate one dimension at a time. No completion can race the initial drains.
+    for (limits, object_limit) in [
+        (IoLimits::new(0, 1), N),
+        (IoLimits::new(0, N), 1),
+        (IoLimits::new(4096, N), N),
+    ] {
+        let budget = SegmentBudget::new(65536).with_host_io_reservation(true);
+        let sched = Arc::new(IoScheduler::new(limits, Some(budget.clone())));
+        let object = sched.register(ObjectSpec::new(
+            ObjectIdentity::named("striped"),
+            object_limit,
+            None,
+            None,
+        ));
+        let scope = sched.scope();
+        let mut session = sched.session(&scope);
+        let sid = session.id();
+        for i in 0..N {
+            let read = ByteRead::range((i as u64) << 22, 4096);
+            let _ = session.submit(
+                ReadTarget::new(object, read),
+                IoIntent::Fetch(Priority::Demand),
+            );
+        }
+        sched.flush(&mut session, Some(&scope));
+
+        let start = Barrier::new(N);
+        let mut outputs = [const { Vec::new() }; N];
+        thread::scope(|threads| {
+            for (i, out) in outputs.iter_mut().enumerate() {
+                let sched = &sched;
+                let start = &start;
+                threads.spawn(move || {
+                    start.wait();
+                    sched.take_reads_for_session_shards(sid, &[(object, i as u8)], 1, out);
+                });
+            }
+        });
+        let mut reads: Vec<_> = outputs.into_iter().flatten().collect();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(sched.admission().queued_reads, N - 1);
+        assert_eq!(budget.in_use_bytes(), 4096);
+
+        // Each completion must make the next seed dispatchable without another flush.
+        for i in 0..N {
+            if i != 0 {
+                assert_eq!(sched.take_reads(N, &mut reads), 1);
+            }
+            let bytes = BufferHandle::new_host(ByteBuffer::full(0, 4096));
+            sched.complete(reads[i].id, Ok(ReadResult::new(bytes, None)));
+        }
+        assert_eq!(sched.in_flight_reads(), 0);
+        assert_eq!(sched.in_flight_bytes(), 0);
+        assert_eq!(sched.admission().queued_reads, 0);
+        let mut completions = Vec::new();
+        assert_eq!(session.poll_completions(&mut completions), N);
+        drop(completions);
+        assert_eq!(budget.in_use_bytes(), 0);
+    }
+}
+
+#[test]
+fn coalescing_charges_gaps_and_only_pioneers_bypass_a_full_window() {
+    let sched = Arc::new(IoScheduler::new(IoLimits::new(12, 8), None));
+    let object = sched.register(ObjectSpec::new(
+        ObjectIdentity::named("ranges"),
+        8,
+        Some(CoalesceConfig::new(8, 64)),
+        None,
+    ));
+    let scope = sched.scope();
+    let mut session = sched.session(&scope);
+    let mut reads = Vec::new();
+    let target = |offset| ReadTarget::new(object, ByteRead::range(offset, 4));
+    let _ = session.submit(target(128), IoIntent::Fetch(Priority::Demand));
+    sched.flush(&mut session, Some(&scope));
+    assert_eq!(sched.take_reads(1, &mut reads), 1);
+
+    // The ranges fit separately. A coalesced span would exceed the remaining eight bytes.
+    for offset in [0, 8] {
+        let _ = session.submit(target(offset), IoIntent::Fetch(Priority::Demand));
+    }
+    sched.flush(&mut session, Some(&scope));
+    assert_eq!(sched.take_reads_for_session(session.id(), 8, &mut reads), 2);
+    assert_eq!(reads[1].read.len(), 4);
+    assert_eq!(reads[2].read.len(), 4);
+
+    let _ = session.submit(target(256), IoIntent::Fetch(Priority::Pioneer));
+    sched.flush(&mut session, Some(&scope));
+    assert_eq!(sched.take_reads(1, &mut reads), 1);
+    assert_eq!(reads[3].priority, Priority::Pioneer);
+    assert_eq!(sched.in_flight_bytes(), 16);
+}

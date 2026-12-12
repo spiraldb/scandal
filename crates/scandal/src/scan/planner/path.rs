@@ -4,6 +4,7 @@ use vortex_array::expr::BoundExpression;
 
 use super::{EvidenceBinding, EvidencePlan, IndexAction};
 use crate::plan::EvidenceCost;
+use crate::scan::scheduling::Opportunity;
 
 impl EvidenceBinding {
     /// An I/O-backed zone map only rides along with an approved probe. Keep
@@ -12,10 +13,9 @@ impl EvidenceBinding {
         self,
         zones: EvidenceCost,
         index_cost: impl FnOnce(&BoundExpression) -> Option<EvidenceCost>,
-        leaf_bytes: impl FnOnce() -> u64,
-        high_latency: impl FnOnce() -> bool,
+        opportunity: impl FnOnce() -> Opportunity,
     ) -> Option<EvidencePlan> {
-        let action = IndexAction::choose(index_cost(&self.predicate), leaf_bytes, high_latency);
+        let action = IndexAction::choose(index_cost(&self.predicate), opportunity);
         if zones != EvidenceCost::InMemory && !action.should_probe() {
             return None;
         }
@@ -36,6 +36,7 @@ mod tests {
     use super::super::{EvidenceScope, IndexProbe};
     use crate::compile::Blueprint;
     use crate::plan::{EvidenceCost, col, lit, lt};
+    use crate::scan::scheduling::Opportunity;
 
     #[test]
     fn declining_a_remote_probe_preserves_inline_zones_only() -> VortexResult<()> {
@@ -64,8 +65,7 @@ mod tests {
                         estimated_bytes: 16,
                     })
                 },
-                || 4096,
-                || remote,
+                || Opportunity::test(4096, remote),
             )
         };
         let deferred = EvidenceCost::IoIndex {

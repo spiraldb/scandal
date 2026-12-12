@@ -6,6 +6,7 @@ pub mod driver;
 pub mod frontier;
 pub mod group_by;
 mod planner;
+mod scheduling;
 pub(crate) mod steal;
 #[doc(hidden)]
 pub use steal::{BenchStealPool, BenchWorkerDeque};
@@ -14,9 +15,11 @@ pub mod worker;
 
 pub use agg::{ScanAggSlot, ScanAggState};
 pub use compute::{ComputeResult, ComputeWork, DriveStep, InlineExecutor, Step, WorkerExecutor};
-pub use driver::{OrderMode, PriorityOrder, Progress, Scan, ScanOptions, ScanPlan};
+pub use driver::{
+    EvidencePolicy, OrderMode, PriorityOrder, Progress, Scan, ScanAdmission, ScanOptions, ScanPlan,
+};
 pub use frontier::{ConcatRun, Frontier, FrontierWork, Lease, SatisfactionVec, Scout};
-pub use worker::{Worker, WorkerStats};
+pub use worker::{Worker, WorkerDependencies, WorkerStats};
 
 #[cfg(test)]
 mod request_tests;

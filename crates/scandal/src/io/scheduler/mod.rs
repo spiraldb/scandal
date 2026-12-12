@@ -1,5 +1,6 @@
 //! Owned hardened sans-IO `IoScheduler` (`DESIGN.md` §4.1–4.2, `PR #12594`, `R4`, `R12`, `R19`, `S2`, `S9`).
 
+mod admission;
 mod completion;
 mod demand;
 mod dispatch;
@@ -28,6 +29,7 @@ use crate::io::types::{ByteRead, IoLimits, MemoryPlacement};
 use crate::kernel::ObjectLatencyProfile;
 use crate::sync::{WaitQueue, Waiter};
 
+pub use self::admission::IoAdmission;
 use self::demand::{BatchDeliveries, Demand, EntryState, SessionDeliveries};
 use self::shards::ShardIndex;
 
@@ -462,6 +464,13 @@ impl IoScheduler {
     /// Unregisters an `ObjectId` from the scheduler, releasing any retained `Held` buffers,
     /// gap slabs, in-flight reservations, and parked fetch waiters cleanly.
     pub fn unregister(&self, id: ObjectId) -> bool {
+        self.unregister_guarded(id, ())
+    }
+
+    /// Retires the last host lease under the same guard used for registration and counting.
+    /// Releases the guard after removing the identity, before draining buffers or waking
+    /// waiters. A concurrent registration of that identity then gets a fresh object ID.
+    pub fn unregister_guarded<G>(&self, id: ObjectId, lease_guard: G) -> bool {
         let removed = {
             let mut reg = self.registry.write();
             if let Some(shard) = reg.by_id.remove(&id) {
@@ -472,6 +481,7 @@ impl IoScheduler {
                 None
             }
         };
+        drop(lease_guard);
         let Some(shard) = removed else {
             return false;
         };
@@ -489,6 +499,7 @@ impl IoScheduler {
         ) = (0usize, 0usize, 0usize, 0usize);
         for (sub_idx, sub) in shard.sub_shards.iter().enumerate() {
             let mut demand = sub.demand.lock();
+            demand.retired = true;
             let slabs: usize = demand.gap_slabs.drain(..).map(|s| s.buffer.len()).sum();
             let mut held = 0usize;
             for (k, mut entry) in demand.entries.drain() {
@@ -552,6 +563,13 @@ impl IoScheduler {
                 .0
                 .fetch_sub(drained_if_bytes, Ordering::AcqRel);
         }
+        // A late completion for this ID cannot wake the driver once its shard is gone.
+        // Other objects may now fit the global concurrency or byte limit.
+        if (drained_if_reads > 0 || drained_slab_bytes > 0 || drained_held_bytes > 0)
+            && self.may_have_waiting_demand(0)
+        {
+            self.notify_driver();
+        }
         for (_, batch, mut slots) in rejected_batches {
             batch.complete_slots(&mut slots);
         }
@@ -614,11 +632,7 @@ impl IoScheduler {
                 // Evictable `gap_slabs` and Host `EntryState::Held` slices are reclaimed on demand,
                 // so exclude them before comparing against the 75% prefetch ceiling (never letting
                 // `in_use` above the ceiling look like positive headroom).
-                let reclaimable = self
-                    .gap_slab_bytes
-                    .0
-                    .load(Ordering::Relaxed)
-                    .saturating_add(self.held_host_bytes.0.load(Ordering::Relaxed));
+                let reclaimable = self.retained_host_bytes();
                 let ceiling = budget
                     .capacity_bytes()
                     .saturating_sub(budget.capacity_bytes() / 4);
@@ -645,6 +659,15 @@ impl IoScheduler {
     #[must_use]
     pub fn has_formable_io(&self) -> bool {
         self.formable_len.0.load(Ordering::Acquire) > 0
+    }
+
+    // A global drain temporarily removes a seed from formable before it
+    // reserves memory and read slots. Notify a concurrent drain too, so
+    // releasing the last grant cannot race a failed reservation and requeue.
+    fn may_have_waiting_demand(&self, own_operations: usize) -> bool {
+        // Read the guard first. Acquiring a drain's final decrement makes
+        // its republished seed visible to the subsequent queue check.
+        self.forming_reads.0.load(Ordering::Acquire) > own_operations || self.has_formable_io()
     }
 
     /// Epoch-checked [`Waiter`] notified whenever new formable demand arrives for the I/O driver.

@@ -42,7 +42,7 @@ async fn exact_lazy_directory_opens_files_only_in_workers() -> Result<(), Box<dy
     ];
     let config = ScandalTableConfig::new()
         .with_exact_lazy_schema(true)
-        .with_lazy_footer_concurrency(5);
+        .with_lazy_footer_concurrency(1);
     let provider = ScandalTableProvider::try_from_lazy_files(
         ScandalFormat::Parquet,
         schema,
@@ -64,7 +64,9 @@ async fn exact_lazy_directory_opens_files_only_in_workers() -> Result<(), Box<dy
         let guard = state.scan.lock();
         let scan = guard.as_ref().ok_or("missing scan")?;
         assert!(Arc::ptr_eq(scan.plan(), exec.table().plan()));
-        assert_eq!(scan.options().max_concurrent_lazy_scouts, 2);
+        // Two partitions must still defer file opens when they share one footer slot.
+        assert_eq!(exec.output_partitions, 2);
+        assert_eq!(scan.options().max_scan_lazy_scouts, 1);
         assert!(state.announce_scope.lock().is_none());
     }
     for entry in &entries {
