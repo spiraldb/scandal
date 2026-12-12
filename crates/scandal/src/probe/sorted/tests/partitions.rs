@@ -21,8 +21,8 @@ use crate::plan::{
 };
 use crate::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode, SortedProbeProgress};
 use crate::scan::worker::WORKER_SESSION;
-use crate::split::ResolvedDeleteSource;
 use crate::split::window::ResolvedKeepDeleteSource;
+use crate::split::{ResolvedDeleteSource, WindowedPlan};
 
 pub(super) static DTYPE: DType = DType::Primitive(PType::I64, Nullability::NonNullable);
 
@@ -489,5 +489,48 @@ fn partitioned_key_lifts_both_halves_of_a_duplicate_run() -> VortexResult<()> {
     for key in keys {
         assert_eq!(key.probe_calls.load(Ordering::Relaxed), 1);
     }
+    Ok(())
+}
+
+#[test]
+fn sortedness_is_local_to_the_window() -> VortexResult<()> {
+    let plan = WindowedPlan::slice(&leaf(&[99, 1, 2, 0]), 1..3)?;
+    let mut probe = SortedProbe::<i64>::new(plan);
+    probe.push_keys(&[1])?;
+    probe.finish_keys();
+    let io = probe.scheduler().clone();
+    let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
+    let batches = drive_probe(&mut probe, &io, &MemoryObjectDriver::new())?;
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        batches[0]
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<i64>(),
+        [1]
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_key_input_cannot_seal_a_complement() -> VortexResult<()> {
+    let mut probe = SortedProbe::<i64>::new(leaf(&[1, 2, 3])).with_match_mode(MatchMode::Exclude);
+    probe.push_keys(&[1])?;
+    assert!(probe.push_keys(&[3, 2]).is_err());
+    assert!(probe.push_keys(&[4]).is_err());
+    probe.finish_keys();
+    assert!(matches!(probe.step()?, SortedProbeProgress::Done));
+
+    let mut missing = SortedProbe::<i64>::open(
+        leaf(&[1, 2, 3]),
+        FieldId(9),
+        ColMask::all(),
+        SortOrder::ascending_sql(),
+        SortedProbeOrderMode::Unordered,
+        probe.scheduler().clone(),
+    )
+    .with_match_mode(MatchMode::Exclude);
+    missing.finish_keys();
+    assert!(missing.step().is_err());
     Ok(())
 }

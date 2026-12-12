@@ -71,6 +71,15 @@ impl PlanPath {
         })
     }
 
+    pub(crate) fn in_list_metadata(&self) -> bool {
+        self.0.iter().any(|step| {
+            matches!(
+                step,
+                PlanStep::ListOffsets | PlanStep::ListSizes | PlanStep::ListValidity
+            )
+        })
+    }
+
     pub(crate) fn in_dictionary(&self) -> bool {
         self.0.contains(&PlanStep::DictValues)
     }

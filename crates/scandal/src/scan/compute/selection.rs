@@ -40,7 +40,7 @@ impl SelectionInputs for Vec<PendingNestedNode> {
 #[derive(Debug, Default)]
 pub(crate) struct SelectionState {
     pub(crate) col_cache: ColumnCache,
-    pub(crate) nested_cache: Vec<(NestedCacheKey, ArrayRef)>,
+    nested_cache: FxHashMap<PlanPath, Vec<(RowSet, Vec<FieldMask>, ArrayRef)>>,
     list_resolved: FxHashMap<PlanPath, Vec<(RowSet, ResolvedList)>>,
 }
 
@@ -115,6 +115,26 @@ impl SelectionState {
             bufs,
             ctx,
         )
+    }
+
+    pub(crate) fn insert_nested(&mut self, (path, rows, masks): NestedCacheKey, array: ArrayRef) {
+        self.nested_cache
+            .entry(path)
+            .or_default()
+            .push((rows, masks, array));
+    }
+
+    pub(super) fn nested(
+        &self,
+        path: &PlanPath,
+        rows: &RowSet,
+        masks: &[FieldMask],
+    ) -> Option<&ArrayRef> {
+        self.nested_cache
+            .get(path)?
+            .iter()
+            .find(|(r, m, _)| r == rows && m.as_slice() == masks)
+            .map(|(_, _, array)| array)
     }
 
     pub(super) fn finish_page(&mut self) {
@@ -302,11 +322,7 @@ impl SelectionState {
                 Ok(())
             }
             Plan::Nested(nested) => {
-                let already_cached = self
-                    .nested_cache
-                    .iter()
-                    .any(|((p, r, m), _)| p == plan_path && r == rows && m.as_slice() == masks);
-                if !already_cached {
+                if self.nested(plan_path, rows, masks).is_none() {
                     out.nested(|| {
                         (
                             plan_path.clone(),

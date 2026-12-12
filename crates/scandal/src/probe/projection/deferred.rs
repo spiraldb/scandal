@@ -11,7 +11,7 @@ use vortex_array::ArrayRef;
 use vortex_error::VortexResult;
 
 use crate::io::IoScope;
-use crate::plan::{NodeTask, ReadBuffers};
+use crate::plan::NodeTask;
 use crate::scan::compute::NestedCacheKey;
 use crate::sync::{WaitRegistration, Waiter};
 
@@ -48,7 +48,6 @@ impl Future for NestedRead {
 #[derive(Debug, Default)]
 pub(super) struct Deferred {
     pub(super) reads: Reads,
-    pub(super) keys: ReadBuffers,
     pub(super) dirty: FxHashSet<usize>,
     tasks: FuturesUnordered<NestedRead>,
     submitted: Arc<AtomicUsize>,
@@ -67,14 +66,15 @@ impl Deferred {
     ) {
         let stage = selection.stage.get_or_insert_with(Box::default);
         stage.lists = deps.lists;
-        if stage.lists {
-            self.dirty.insert(index);
-        }
+        debug_assert_eq!(stage.pending_metadata, 0);
         for (path, rows, masks, node) in deps.nested {
             // A path identifies one row/mask demand within a single immutable
             // binding. Revisiting a sibling must not start that demand twice.
             if !stage.active.insert(path.clone()) {
                 continue;
+            }
+            if path.in_list_metadata() {
+                stage.pending_metadata += 1;
             }
             let task = NodeTask::new_in_scope(
                 Arc::clone(node.arc()),
@@ -88,6 +88,11 @@ impl Deferred {
                 task,
                 submitted: Arc::clone(&self.submitted),
             });
+        }
+        // A partitioned offset column can deliver a completion per page.
+        // Rewalk this selection once per coordinate level, not once per page.
+        if stage.lists && stage.pending_metadata == 0 {
+            self.dirty.insert(index);
         }
     }
 
@@ -110,17 +115,14 @@ impl Deferred {
                 .expect("format task belongs to a staged selection");
             let removed = stage.active.remove(&key.0);
             debug_assert!(removed, "each completion retires an outstanding path");
-            stage.state.nested_cache.push((key, result?));
-            if stage.lists {
-                self.dirty.insert(index);
+            if key.0.in_list_metadata() {
+                debug_assert!(stage.pending_metadata > 0);
+                stage.pending_metadata -= 1;
+                if stage.pending_metadata == 0 && stage.lists {
+                    self.dirty.insert(index);
+                }
             }
-        }
-    }
-
-    pub(super) fn reuse(&mut self, ordinary: &ReadBuffers) {
-        if self.reads.can_reuse() {
-            self.reads.reuse(&self.keys);
-            self.reads.reuse(ordinary);
+            stage.state.insert_nested(key, result?);
         }
     }
 

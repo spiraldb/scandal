@@ -513,11 +513,7 @@ pub(super) fn decode_selection(
             resolved.assemble(elements_arr, exec_ctx)
         }
         Plan::Nested(_) => {
-            if let Some((_, arr)) = state
-                .nested_cache
-                .iter()
-                .find(|((p, r, m), _)| p == plan_path && r == rows && m.as_slice() == masks)
-            {
+            if let Some(arr) = state.nested(plan_path, rows, masks) {
                 return Ok(arr.clone());
             }
             vortex_bail!("Internal error: NestedNode cache miss in ComputeWork::execute")

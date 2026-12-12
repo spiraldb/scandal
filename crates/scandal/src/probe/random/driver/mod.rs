@@ -292,12 +292,17 @@ impl Probe {
         )
     }
 
-    /// Sets the key schema between waves. Changing it mid-wave invalidates
-    /// the probe because pending projections are bound to the earlier schema.
+    /// Sets the schema for subsequent key lookups. Changing it while
+    /// key evidence or key columns are outstanding invalidates the probe.
     #[must_use]
     pub fn with_key_schema(mut self, key_schema: KeySchema) -> Self {
         match self.exec {
-            WaveExecState::Idle => {
+            WaveExecState::Idle
+            | WaveExecState::FetchingPayload { .. }
+            | WaveExecState::ResolvingDeletes {
+                pending_wave: ProbeWave::RowIds(_),
+                ..
+            } => {
                 self.key_types = None;
                 self.key_schema = Some(key_schema);
             }

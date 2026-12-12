@@ -348,6 +348,26 @@ impl LeafNode for ParquetColumnChunk {
         if keys.len == 0 || win_len == 0 {
             return Some(Ok(RowSet::empty()));
         }
+        // The page kernels search complete pages. The input promises order
+        // only within the logical window, so both edges must be page cuts.
+        if self.window_range != (0..self.rg_rows) {
+            let locs = self.page_locations.as_deref()?;
+            let chunk =
+                PageRangePlanner::validate_chunk_bounds(&self.col_meta, self.file_len).ok()?;
+            if !PageRangePlanner::offset_index_is_sound(locs, &chunk, self.rg_rows) {
+                return None;
+            }
+            for edge in [self.window_range.start, self.window_range.end] {
+                if edge != 0
+                    && edge != self.rg_rows
+                    && locs
+                        .binary_search_by_key(&i64::try_from(edge).ok()?, |p| p.first_row_index)
+                        .is_err()
+                {
+                    return None;
+                }
+            }
+        }
         Some(self.probe_sorted_inner(storage_dtype, keys, *order, win_len, bufs))
     }
 }

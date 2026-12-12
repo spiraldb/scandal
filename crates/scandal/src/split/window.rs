@@ -182,24 +182,12 @@ impl LeafNode for WindowedLeaf {
         order: &SortOrder,
         bufs: &ReadBuffers,
     ) -> Option<VortexResult<RowSet>> {
-        // Searching the inner leaf may touch pages the window didn't request.
-        // Keep the compressed path when the pages are shared across windows.
+        // Neither sortedness nor read coverage extends past the advertised
+        // window. Clipping the results of a wider search cannot recover misses.
         if self.row_count() != self.inner.row_count() {
-            let mut requests = Vec::new();
-            self.inner.reads(
-                &RowSet::from_range(0..self.inner.row_count()),
-                &mut requests,
-            );
-            if requests
-                .iter()
-                .any(|req| req.intent.delivers_completion() && bufs.get_request(req).is_none())
-            {
-                return None;
-            }
+            return None;
         }
-        let res = self.inner.probe_sorted(keys, order, bufs)?;
-        let span = RowSpan::new(self.window.clone());
-        Some(res.map(|matches| span.local_selection(&matches)))
+        self.inner.probe_sorted(keys, order, bufs)
     }
 }
 

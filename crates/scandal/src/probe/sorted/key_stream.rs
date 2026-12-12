@@ -69,6 +69,12 @@ impl<K: ProbeKey> KeyStream<K> {
         self.phase = KeyStreamPhase::Exhausted;
     }
 
+    pub(super) fn abort(&mut self) {
+        let _ = self.encoder.finish();
+        self.pending.clear();
+        self.phase = KeyStreamPhase::Exhausted;
+    }
+
     /// Drains all currently ready `KeyRun`s.
     pub fn drain_runs(&mut self) -> Vec<KeyRun<K>> {
         self.pending.drain(..).collect()

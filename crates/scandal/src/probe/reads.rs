@@ -83,7 +83,7 @@ impl Reads {
     /// Only keep key buffers named by this payload. Exact lookup is logarithmic
     /// on large waves, including misses on disjoint key and payload columns.
     pub(super) fn reuse(&mut self, keys: &ReadBuffers) {
-        if self.requests.is_empty() {
+        if keys.is_empty() || self.requests.is_empty() {
             return;
         }
         let hits = self

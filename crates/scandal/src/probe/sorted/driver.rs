@@ -248,6 +248,13 @@ impl<K: ProbeKey> SortedProbe<K> {
             runs.into_iter()
                 .map(|(p, spans)| {
                     FieldMaskOps::check_names(p.dtype())?;
+                    let nfields = p
+                        .dtype()
+                        .as_struct_fields_opt()
+                        .map_or(1, |fields| fields.nfields());
+                    if key_col.0 >= nfields {
+                        vortex_bail!("missing sorted key column {}", key_col.0);
+                    }
                     SortedFileState::from_plan(&p, spans, order, prefix.clone())
                 })
                 .collect::<VortexResult<Vec<_>>>()
@@ -355,7 +362,10 @@ impl<K: ProbeKey> SortedProbe<K> {
 
     /// Pushes a sorted batch of probe keys into the RLE `KeyStream`.
     pub fn push_keys(&mut self, keys: &[K]) -> VortexResult<()> {
-        self.keys.push_keys(keys)?;
+        if self.state == SortedProbeState::Done {
+            vortex_bail!("cannot push keys after sorted probe ended");
+        }
+        self.keys.push_keys(keys).inspect_err(|_| self.abort())?;
         if self.state == SortedProbeState::NeedKeys {
             self.state = SortedProbeState::Probing;
         }
@@ -457,11 +467,16 @@ impl<K: ProbeKey> SortedProbe<K> {
     /// An error ends the stream. A failed key wave cannot establish which
     /// rows are safe to emit as an anti-join complement.
     pub fn step(&mut self) -> VortexResult<SortedProbeProgress> {
-        self.advance().inspect_err(|_| {
-            self.wave = ActiveWave::Idle;
-            self.state = SortedProbeState::Done;
-            self.io_scope.clear();
-        })
+        self.advance().inspect_err(|_| self.abort())
+    }
+
+    fn abort(&mut self) {
+        self.wave = ActiveWave::Idle;
+        self.state = SortedProbeState::Done;
+        self.metadata_locked = true;
+        self.keys.abort();
+        self.io_scope.clear();
+        debug_assert!(self.keys.is_done());
     }
 
     fn advance(&mut self) -> VortexResult<SortedProbeProgress> {

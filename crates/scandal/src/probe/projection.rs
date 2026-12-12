@@ -57,6 +57,7 @@ struct Selection {
 struct Stage {
     state: SelectionState,
     lists: bool,
+    pending_metadata: usize,
     active: FxHashSet<PlanPath>,
 }
 
@@ -122,9 +123,9 @@ impl Projections {
     pub(super) fn reuse(&mut self, keys: ReadBuffers) {
         self.reads.reuse(&keys);
         if let Some(staged) = &mut self.staged {
-            if !staged.dirty.is_empty() {
-                staged.keys = keys;
-            }
+            // Retain only known dependencies. A delayed list lookup must
+            // not pin the complete key wave, including every miss.
+            staged.reads.reuse(&keys);
         }
     }
 
@@ -269,7 +270,9 @@ impl Projections {
         loop {
             let epoch = staged.waiter();
             staged.poll_nested(&mut self.selections, submitted)?;
-            staged.reuse(&self.reads.buffers);
+            if staged.reads.can_reuse() {
+                staged.reads.reuse(&self.reads.buffers);
+            }
             let list = staged.reads.poll(&mut cache, scope, session, submitted)?;
             if list.is_none() && !staged.dirty.is_empty() {
                 for index in mem::take(&mut staged.dirty) {
@@ -279,6 +282,7 @@ impl Projections {
                         .as_mut()
                         .expect("queued list belongs to a staged selection");
                     debug_assert!(stage.lists);
+                    debug_assert_eq!(stage.pending_metadata, 0);
                     if !stage.state.resolve_lists(
                         &sel.plan,
                         &sel.rows,
@@ -287,13 +291,7 @@ impl Projections {
                         slots,
                         ctx,
                     )? {
-                        if stage.active.is_empty() {
-                            vortex_bail!(
-                                "probe list metadata unavailable after all inputs completed"
-                            );
-                        }
-                        // This selection is requeued by its next format completion.
-                        continue;
+                        vortex_bail!("probe list metadata unavailable after all inputs completed");
                     }
                     let deps = sel.collect(&self.scratch, |leaf, rows, path| {
                         if path.in_list() {

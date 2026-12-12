@@ -450,7 +450,14 @@ impl VortexFlatLeaf {
         order: SortOrder,
         bufs: &ReadBuffers,
     ) -> VortexResult<RowSet> {
-        let raw = self.decode_raw_segment(None, bufs)?;
+        let mut raw = self.decode_raw_segment(None, bufs)?;
+        // The sort guarantee applies only inside this logical leaf.
+        // Search the advertised rows, including their own null span.
+        if self.row_window != (0..self.full_row_count) {
+            raw = raw.slice(
+                usize::try_from(self.row_window.start)?..usize::try_from(self.row_window.end)?,
+            )?;
+        }
         let mut exec_ctx = self.session.create_execution_ctx();
         let nulls = if raw.dtype().is_nullable() {
             let mask = raw.validity()?.execute_mask(raw.len(), &mut exec_ctx)?;
@@ -463,36 +470,26 @@ impl VortexFlatLeaf {
         };
 
         let enc_id = raw.encoding_id();
-        let matched_full = if enc_id.as_ref() == "vortex.alp"
-            && matches!(raw.dtype(), DType::Primitive(PType::F64, _))
+        let ordered_values = matches!(
+            raw.dtype(),
+            DType::Primitive(PType::I32 | PType::I64, _) | DType::Utf8(_) | DType::Binary(_)
+        );
+        if enc_id.as_ref() == "vortex.alp" && matches!(raw.dtype(), DType::Primitive(PType::F64, _))
         {
-            self.probe_alp_f64_raw(&raw, nulls, keys, order, &mut exec_ctx)?
+            self.probe_alp_f64_raw(&raw, nulls, keys, order, &mut exec_ctx)
         } else if enc_id.as_ref() == "vortex.fsst"
             && matches!(raw.dtype(), DType::Utf8(_) | DType::Binary(_))
         {
-            Self::probe_fsst_raw(&raw, nulls, keys, order, &mut exec_ctx)?
-        } else if let Some(re) = raw.as_opt::<RunEnd>() {
-            Self::probe_runend_raw(&re, keys, order, &mut exec_ctx)?
-        } else if let Some(dict) = raw.as_opt::<Dict>() {
-            Self::probe_dict_raw(&dict, nulls, keys, order, &mut exec_ctx)?
+            Self::probe_fsst_raw(&raw, nulls, keys, order, &mut exec_ctx)
+        } else if ordered_values && let Some(re) = raw.as_opt::<RunEnd>() {
+            Self::probe_runend_raw(&re, keys, order, &mut exec_ctx)
+        } else if (ordered_values || matches!(raw.dtype(), DType::Primitive(PType::F64, _)))
+            && let Some(dict) = raw.as_opt::<Dict>()
+        {
+            Self::probe_dict_raw(&dict, nulls, keys, order, &mut exec_ctx)
         } else {
-            Self::probe_canonical_or_clamped(&raw, nulls, keys, order, &mut exec_ctx)?
-        };
-
-        if self.row_window.start == 0 && self.row_window.end == self.full_row_count {
-            return Ok(matched_full);
+            Self::probe_canonical_or_clamped(&raw, nulls, keys, order, &mut exec_ctx)
         }
-        let windowed = matched_full.intersect(&RowSet::from_range(self.row_window.clone()));
-        if windowed.is_empty() || self.row_window.start == 0 {
-            return Ok(windowed);
-        }
-        let base = self.row_window.start;
-        let shifted: Vec<Range<u64>> = windowed
-            .to_runs_vec()
-            .into_iter()
-            .map(|r| (r.start - base)..(r.end - base))
-            .collect();
-        Ok(RowSet::from_sorted_disjoint_runs(shifted))
     }
 
     fn probe_alp_f64_raw(
