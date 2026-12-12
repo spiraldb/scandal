@@ -7,7 +7,9 @@ pub mod frontier;
 pub mod group_by;
 mod planner;
 mod scheduling;
+pub use scheduling::observe::{EvidenceEvent, EvidencePrice};
 pub use scheduling::turn::{AdmissionStop, WorkSource};
+pub use scheduling::{EvidenceAction, EvidenceSkip};
 pub(crate) mod steal;
 #[doc(hidden)]
 pub use steal::{BenchStealPool, BenchWorkerDeque};

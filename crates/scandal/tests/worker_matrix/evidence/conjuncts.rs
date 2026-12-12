@@ -3,18 +3,24 @@
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 
 use futures::future::BoxFuture;
 use scandal::compile::Blueprint;
 use scandal::format::ScanRequest;
-use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadTarget};
-use scandal::plan::{
-    BoundExpression, EvidenceCost, EvidenceSource, IndexEvidence, IoCx, Plan, RowSet, ZoneBounds,
-    and, gt, lit, not_eq, root,
+use scandal::io::{
+    ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalRead, ReadResult, ReadTarget,
 };
-use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions};
+use scandal::plan::{
+    BoundExpression, EvidenceCost, EvidenceSource, FieldId, FieldMask, FieldTable, IndexEvidence,
+    IoCx, Plan, RowSet, ZoneBounds, and, col, gt, lit, not_eq, root,
+};
+use scandal::scan::{EvidenceEvent, EvidencePolicy, OrderMode, Scan, ScanOptions, Step};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 
 use super::{DataPage, Host, ID, PAGE_BYTES, Page, drive, run_trace, with_fallback};
@@ -23,7 +29,7 @@ use super::{DataPage, Host, ID, PAGE_BYTES, Page, drive, run_trace, with_fallbac
 struct TwoIndexes {
     positive: BoundExpression,
     positive_byte: ReadTarget,
-    // The index for value != 3 can be resident or require an independent read.
+    // The second index can be resident or require an independent read.
     other_byte: Option<ReadTarget>,
     positive_calls: AtomicUsize,
     other_calls: AtomicUsize,
@@ -38,13 +44,17 @@ impl EvidenceSource for TwoIndexes {
     }
 
     fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
-        Some(
-            if predicate == &self.positive || self.other_byte.is_some() {
-                EvidenceCost::IoIndex { estimated_bytes: 1 }
-            } else {
-                EvidenceCost::InMemory
+        let target = if predicate == &self.positive {
+            Some(self.positive_byte)
+        } else {
+            self.other_byte
+        };
+        Some(match target {
+            Some(target) => EvidenceCost::IoIndex {
+                estimated_bytes: target.read.len(),
             },
-        )
+            None => EvidenceCost::InMemory,
+        })
     }
 
     fn eval_index<'a>(
@@ -70,7 +80,7 @@ impl EvidenceSource for TwoIndexes {
             if let Some(target) = target {
                 let buffers = io.fetch([target]).await?;
                 let bits = buffers.get(&target).expect("membership byte");
-                if positive && bits.as_host().as_slice()[0] == 0 {
+                if bits.as_host().as_slice()[0] == 0 {
                     return Ok(IndexEvidence::Candidates(RowSet::empty()));
                 }
             }
@@ -80,7 +90,14 @@ impl EvidenceSource for TwoIndexes {
     }
 }
 
-fn trial(host: Host, manifest: bool, resident_first: bool, value: u8) -> VortexResult<()> {
+fn trial(
+    host: Host,
+    manifest: bool,
+    resident_first: bool,
+    value: u8,
+    policy: EvidencePolicy,
+) -> VortexResult<()> {
+    let race = policy == EvidencePolicy::Adaptive;
     let io = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let target = |path, len| {
         let object = io.register(ObjectSpec::object_storage(path, Some(u64::from(len))));
@@ -119,12 +136,12 @@ fn trial(host: Host, manifest: bool, resident_first: bool, value: u8) -> VortexR
         Arc::clone(&io),
         OrderMode::RowOrdered,
     )
-    .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::AlwaysWait))
+    .with_options(ScanOptions::new().with_evidence_policy(policy))
     .with_row_limit(1)
     .start();
     let trace = run_trace(
         host,
-        drive(scan.worker(), io, index, page, value, false, false),
+        drive(scan.worker(), io, index, page, value, race, false),
     )?;
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     let mut ids = Vec::new();
@@ -142,7 +159,7 @@ fn trial(host: Host, manifest: bool, resident_first: bool, value: u8) -> VortexR
     );
     assert_eq!(trace.probes, 1);
     assert_eq!(trace.pages, usize::from(value > 0));
-    assert_eq!(trace.stalls, 1 + trace.pages);
+    assert_eq!(trace.stalls, 1 + if race { 0 } else { trace.pages });
     assert_eq!(decodes.load(Ordering::Relaxed) > 0, value > 0);
     let io = scan.admission().scheduler;
     assert_eq!(io.retained_bytes, 0);
@@ -157,10 +174,273 @@ fn trial(host: Host, manifest: bool, resident_first: bool, value: u8) -> VortexR
 fn stop_on_empty_candidates_and_resume_without_reprobing() -> VortexResult<()> {
     for host in [Host::Fixed, Host::Tokio] {
         for manifest in [false, true] {
-            trial(host, manifest, false, 0)?;
+            trial(host, manifest, false, 0, EvidencePolicy::AlwaysWait)?;
+            // A committed filter page retires the second probe. Value 3
+            // still fails the residual and returns the fallback row.
+            trial(host, manifest, false, 3, EvidencePolicy::Adaptive)?;
             for value in [0, 2, 3] {
-                trial(host, manifest, true, value)?;
+                trial(host, manifest, true, value, EvidencePolicy::AlwaysWait)?;
             }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct TwoKeys {
+    dtype: DType,
+    keys: [Arc<Plan>; 2],
+}
+
+impl FieldTable for TwoKeys {
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn resident_field(&self, field: FieldId) -> Option<Arc<Plan>> {
+        Some(Arc::clone(&self.keys[field.0]))
+    }
+
+    fn fields(&self, _: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        panic!("the negative probe must prune before lowering either key")
+    }
+}
+
+fn dispatch(io: &IoScheduler, expected: ReadTarget) -> PhysicalRead {
+    let mut reads = Vec::new();
+    assert_eq!(io.take_reads(2, &mut reads), 1);
+    let read = reads.pop().expect("one physical read");
+    assert_eq!((read.object, read.read), (expected.object, expected.read));
+    read
+}
+
+fn respond(io: &IoScheduler, read: PhysicalRead, value: u8) {
+    let bytes = ByteBuffer::from(vec![value; read.read.len()]);
+    io.complete(
+        read.id,
+        Ok(ReadResult::new(BufferHandle::new_host(bytes), None)),
+    );
+}
+
+struct Pair {
+    scan: Scan,
+    io: Arc<IoScheduler>,
+    rx: mpsc::Receiver<EvidenceEvent>,
+    evidence: Arc<TwoIndexes>,
+    pages: [ReadTarget; 2],
+    decodes: Arc<AtomicUsize>,
+}
+
+fn pair(cheap_first: bool) -> VortexResult<Pair> {
+    let io = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let target = |path, len| {
+        let object = io.register(ObjectSpec::object_storage(path, Some(u64::from(len))));
+        ReadTarget::new(object, ByteRead::range(0, len))
+    };
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["expensive", "cheap"]),
+            vec![ID.clone(), ID.clone()],
+        ),
+        Nullability::NonNullable,
+    );
+    let cheap = gt(col("cheap"), lit(0_u64));
+    let expensive = gt(col("expensive"), lit(0_u64));
+    let index = target("s3://fixture/cheap-index", 1);
+    let other = target("s3://fixture/expensive-index", 2);
+    let evidence = Arc::new(TwoIndexes {
+        positive: cheap.bind(&dtype)?,
+        positive_byte: index,
+        other_byte: Some(other),
+        positive_calls: AtomicUsize::new(0),
+        other_calls: AtomicUsize::new(0),
+    });
+    let filter = if cheap_first {
+        and(cheap, expensive)
+    } else {
+        and(expensive, cheap)
+    };
+    let blueprint = Blueprint::project_all(&dtype, Some(filter.bind(&dtype)?));
+    assert_eq!(blueprint.conjuncts().len(), 2);
+    assert_eq!(
+        blueprint.conjuncts()[0].eval == evidence.positive,
+        cheap_first
+    );
+
+    let page = target("s3://fixture/cheap-page", PAGE_BYTES);
+    let decodes = Arc::new(AtomicUsize::new(0));
+    let other_page = target("s3://fixture/expensive-page", PAGE_BYTES);
+    let keys = [other_page, page].map(|read| {
+        Arc::new(Plan::Leaf(Arc::new(Page {
+            data: DataPage(read),
+            extra: None,
+            decodes: Arc::clone(&decodes),
+        })))
+    });
+    let plan = Arc::new(Plan::Indexed {
+        data: Arc::new(Plan::Struct {
+            row_count: 1,
+            fields: Arc::new(TwoKeys { dtype, keys }),
+        }),
+        evidence: Arc::<TwoIndexes>::clone(&evidence),
+    });
+    let (tx, rx) = mpsc::channel();
+    let scan = Scan::builder_with_scheduler(
+        plan,
+        ScanRequest::new(Arc::new(blueprint)),
+        Arc::clone(&io),
+        OrderMode::RowOrdered,
+    )
+    .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::Adaptive))
+    .with_evidence_observer(move |event| tx.send(event).expect("live observer"))
+    .start();
+    Ok(Pair {
+        scan,
+        io,
+        rx,
+        evidence,
+        pages: [page, other_page],
+        decodes,
+    })
+}
+
+#[test]
+fn dropping_a_handed_back_queue_releases_probe_and_page() -> VortexResult<()> {
+    let Pair { scan, io, rx, .. } = pair(false)?;
+    let mut worker = scan.worker();
+    assert!(matches!(worker.poll()?, Step::Blocked(_)));
+    assert!(matches!(worker.poll()?, Step::Blocked(_)));
+    assert!(
+        rx.try_iter()
+            .any(|event| matches!(event, EvidenceEvent::Prefetched { .. }))
+    );
+    drop(worker);
+    assert!(io.active_sessions() > 0);
+    drop(scan);
+    assert_eq!(io.active_sessions(), 0);
+    assert_eq!(io.admission(), Default::default());
+    Ok(())
+}
+
+fn two_keys(host: Host, cheap_first: bool, cheap_matches: bool) -> VortexResult<()> {
+    let Pair {
+        scan,
+        io,
+        rx,
+        evidence,
+        pages: [page, other_page],
+        decodes,
+    } = pair(cheap_first)?;
+    let index = evidence.positive_byte;
+    let other = evidence.other_byte.expect("second cold probe");
+    let mut worker = scan.worker();
+    let (probe, expected) = if cheap_matches {
+        (other, other_page)
+    } else {
+        (index, page)
+    };
+    run_trace(host, async move {
+        if cheap_matches {
+            // Finish before the grace turn. No page is dispatched for this probe.
+            let Step::Blocked(waiter) = worker.poll()? else {
+                panic!("expected the cheap probe");
+            };
+            respond(&io, dispatch(&io, index), 1);
+            waiter.wait().await;
+        }
+        let Step::Blocked(_) = worker.poll()? else {
+            panic!("expected the negative probe");
+        };
+        let pending = dispatch(&io, probe);
+        let Step::Blocked(waiter) = worker.poll()? else {
+            panic!("expected overlap while the negative probe is pending");
+        };
+        let speculative = dispatch(&io, expected);
+        respond(&io, pending, 0);
+        respond(&io, speculative, 0);
+        waiter.wait().await;
+        assert!(matches!(worker.poll()?, Step::Done));
+        Ok(())
+    })?;
+    assert_eq!(evidence.positive_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        evidence.other_calls.load(Ordering::Relaxed),
+        usize::from(cheap_matches)
+    );
+    assert_eq!(decodes.load(Ordering::Relaxed), 0);
+    let scheduler = scan.admission().scheduler;
+    assert_eq!(
+        (
+            scheduler.queued_reads,
+            scheduler.submitted_reads,
+            scheduler.retained_bytes
+        ),
+        (0, 0, 0)
+    );
+
+    let events = rx.try_iter().collect::<Vec<_>>();
+    let id = events
+        .iter()
+        .find_map(|event| match *event {
+            EvidenceEvent::Planned {
+                id,
+                index: Some(EvidenceCost::IoIndex { estimated_bytes }),
+                ..
+            } if estimated_bytes == probe.read.len() => Some(id),
+            _ => None,
+        })
+        .expect("planned the negative probe");
+    let mut raced = Vec::new();
+    for event in events {
+        match event {
+            EvidenceEvent::Repriced {
+                id: decision,
+                price,
+                ..
+            } if decision == id => {
+                assert_eq!(price.candidate, Some(expected));
+                raced.push("repriced");
+            }
+            EvidenceEvent::Armed {
+                id: decision,
+                target,
+            } if decision == id => {
+                assert_eq!(target, expected);
+                raced.push("armed");
+            }
+            EvidenceEvent::Prefetched {
+                id: decision,
+                target,
+            } => {
+                assert_eq!((decision, target), (id, expected));
+                raced.push("prefetched");
+            }
+            _ => {}
+        }
+    }
+    if cheap_matches {
+        assert_eq!(raced, ["repriced", "armed", "prefetched"]);
+    } else {
+        assert_eq!(raced, ["armed", "prefetched"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn cheaper_probe_races_its_own_page_in_either_conjunct_order() -> VortexResult<()> {
+    for host in [Host::Fixed, Host::Tokio] {
+        for cheap_first in [false, true] {
+            two_keys(host, cheap_first, false)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn positive_probe_reprices_and_races_only_the_remaining_key() -> VortexResult<()> {
+    for host in [Host::Fixed, Host::Tokio] {
+        for cheap_first in [false, true] {
+            two_keys(host, cheap_first, true)?;
         }
     }
     Ok(())

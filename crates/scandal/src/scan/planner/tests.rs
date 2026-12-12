@@ -16,7 +16,7 @@ use crate::plan::{
     dynamic, is_null, lit, lt,
 };
 use crate::scan::scheduling::Opportunity;
-use crate::scan::scheduling::{IndexAction, IndexProbe, IndexSkip};
+use crate::scan::scheduling::{EvidenceAction, EvidenceSkip, IndexProbe};
 
 fn schema() -> DType {
     DType::Struct(
@@ -42,7 +42,7 @@ fn path_proofs_respect_parent_validity_and_null_matches() -> VortexResult<()> {
         let plan = scope
             .bind(0, conjunct, None, &[])
             .unwrap()
-            .evaluate(IndexAction::Probe, None);
+            .evaluate(EvidenceAction::Probe, None);
         let exact = IndexEvidence::Exact(rows.clone());
         assert_eq!(plan.strength.restrict(exact.clone()), exact);
         assert!(
@@ -55,7 +55,7 @@ fn path_proofs_respect_parent_validity_and_null_matches() -> VortexResult<()> {
     let plan = path(true)
         .bind(0, conjunct, None, &[])
         .unwrap()
-        .evaluate(IndexAction::Probe, None);
+        .evaluate(EvidenceAction::Probe, None);
     assert!(plan.falsify.is_some());
     assert!(plan.satisfy.is_none());
     assert_eq!(
@@ -161,7 +161,7 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
     let plan = EvidenceScope::Root
         .bind(0, conjunct, Some(&after), &sat)
         .unwrap()
-        .evaluate(IndexAction::Probe, None);
+        .evaluate(EvidenceAction::Probe, None);
     assert!(matches!(plan.index, Some(IndexProbe::Direct(expr)) if expr == after.snap_eval));
     assert!(plan.satisfy.is_none());
     let rows = RowSet::from_range(1..3);
@@ -175,27 +175,27 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
 #[test]
 fn io_probes_require_both_sufficient_savings_and_remote_read_size() {
     let choose = |estimated_bytes, leaf, remote| {
-        IndexAction::choose(Some(EvidenceCost::IoIndex { estimated_bytes }), || {
+        EvidenceAction::choose(Some(EvidenceCost::IoIndex { estimated_bytes }), || {
             Opportunity::test(leaf, remote)
         })
     };
     assert_eq!(
         choose(21, 100, false),
-        IndexAction::Skip(IndexSkip::TooManyBytes)
+        EvidenceAction::Skip(EvidenceSkip::TooManyBytes)
     );
     assert_eq!(
         choose(20, 100, false),
-        IndexAction::Defer {
+        EvidenceAction::Defer {
             estimated_bytes: 20
         }
     );
     assert_eq!(
         choose(20, 1_048_575, true),
-        IndexAction::Skip(IndexSkip::ExtraRoundTrip)
+        EvidenceAction::Skip(EvidenceSkip::ExtraRoundTrip)
     );
     assert_eq!(
         choose(20, 1_048_576, true),
-        IndexAction::Defer {
+        EvidenceAction::Defer {
             estimated_bytes: 20
         }
     );

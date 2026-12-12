@@ -6,16 +6,122 @@ mod tests;
 
 use super::*;
 use crate::plan::ReadPreview;
-use crate::scan::EvidencePolicy;
-use crate::scan::scheduling::Opportunity;
+use crate::scan::scheduling::{EvidencePlan, Opportunity};
+use crate::scan::{EvidenceEvent, EvidencePolicy};
+use parking_lot::Mutex;
+use std::sync::Weak;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 
-#[derive(Debug, Default)]
-pub(super) enum Overlap {
+#[derive(Debug, Copy, Clone, Default)]
+pub(super) enum Race {
     #[default]
-    Disabled,
-    Offered(IoRequest),
-    Armed(IoRequest),
+    Idle,
+    Offered {
+        id: u64,
+        read: IoRequest,
+    },
+    Armed {
+        id: u64,
+        read: IoRequest,
+    },
+    Spent,
+}
+
+impl Race {
+    fn for_plan(plan: &EvidencePlan) -> Self {
+        let Some(read) = plan
+            .opportunity
+            .and_then(|offer| offer.race(plan.deferred_bytes()?))
+        else {
+            return Self::Idle;
+        };
+        Self::Offered {
+            id: plan.decision_id,
+            read,
+        }
+    }
+}
+
+/// The worker and the future alternate ownership at poll boundaries. A single
+/// probe needs no communication. Multiple operations share one revocable offer
+/// so each suspension exposes exactly the operation currently being awaited.
+#[derive(Debug)]
+pub(super) enum Overlap {
+    Single(Race),
+    Queue(Arc<Mutex<Race>>),
+}
+
+impl Overlap {
+    pub(super) fn for_queue(
+        queue: &[(usize, EvidencePlan)],
+        owner: &Arc<Work>,
+    ) -> (Self, Publication) {
+        match queue {
+            [(_, plan)] => (Self::Single(Race::for_plan(plan)), Publication::default()),
+            _ if queue
+                .iter()
+                .any(|(_, p)| p.opportunity.is_some_and(|o| o.overlap.is_some())) =>
+            {
+                let current = Arc::new(Mutex::new(Race::Idle));
+                (
+                    Self::Queue(Arc::clone(&current)),
+                    Publication {
+                        slot: Some(current),
+                        owner: Arc::downgrade(owner),
+                    },
+                )
+            }
+            _ => (Self::Single(Race::Idle), Publication::default()),
+        }
+    }
+
+    fn current(&self) -> Race {
+        match self {
+            Self::Single(state) => *state,
+            Self::Queue(state) => *state.lock(),
+        }
+    }
+
+    fn set(&mut self, next: Race) {
+        match self {
+            Self::Single(state) => *state = next,
+            Self::Queue(state) => *state.lock() = next,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Publication {
+    slot: Option<Arc<Mutex<Race>>>,
+    // Handing a suspended task back to its own frontier must not retain the scan.
+    owner: Weak<Work>,
+}
+
+impl Publication {
+    pub(super) fn peers(&self) -> Option<usize> {
+        if matches!(*self.slot.as_ref()?.lock(), Race::Spent) {
+            return None;
+        }
+        Some(self.owner.upgrade()?.evidence_peers())
+    }
+
+    pub(super) fn publish(&self, plan: &EvidencePlan) {
+        if let Some(slot) = &self.slot {
+            let mut active = slot.lock();
+            if !matches!(*active, Race::Spent) {
+                *active = Race::for_plan(plan);
+            }
+        }
+    }
+}
+
+impl Work {
+    pub(super) fn evidence_peers(&self) -> usize {
+        self.active_workers
+            .load(Ordering::Relaxed)
+            .max(self.options.expected_workers)
+            .max(1)
+    }
 }
 
 impl Worker {
@@ -55,6 +161,7 @@ impl Worker {
             profile: ObjectLatencyProfile::in_memory(),
             independent_work: false,
             overlap: None,
+            probe_headroom: None,
         };
         if self.evidence_policy != EvidencePolicy::Adaptive {
             return offer;
@@ -162,12 +269,12 @@ impl Worker {
             };
             profile.get_or_insert(backend);
             if can_overlap
-                && offer.overlap.is_none()
+                && offer
+                    .overlap
+                    .is_none_or(|page| bytes < page.target.read.len())
                 && request.placement().is_host()
                 && backend.is_high_latency()
-                && self.shared.scheduler.limits().concurrency > 1
                 && bytes > 0
-                && bytes <= self.overlap_grant(backend)
             {
                 offer.overlap = Some(*request);
                 profile = Some(backend);
@@ -185,23 +292,15 @@ impl Worker {
             }
         }
         offer.profile = profile.unwrap_or_else(ObjectLatencyProfile::in_memory);
+        if offer.overlap.is_some() {
+            offer.price_race(&self.shared.scheduler, Some(self.shared.evidence_peers()));
+        }
         if offer.profile.is_high_latency() {
             offer.independent_work = self.shared.scheduler.has_formable_io()
                 || self.shared.scheduler.in_flight_reads() > 0
                 || self.deque.summary().ready_count > 0;
         }
         offer
-    }
-
-    fn overlap_grant(&self, profile: ObjectLatencyProfile) -> usize {
-        let peers = self
-            .shared
-            .active_workers
-            .load(Ordering::Relaxed)
-            .max(self.expected_workers)
-            .max(1);
-        let headroom = self.shared.scheduler.prefetch_headroom_bytes() / peers;
-        headroom.min(Opportunity::round_trip_bytes(profile) as usize)
     }
 
     pub(super) fn reconsider_evidence(&mut self) {
@@ -222,34 +321,34 @@ impl Worker {
                 }
                 PendingEvidence::Column { .. } | PendingEvidence::PreFilterWave { .. } => continue,
             };
-            match overlap {
-                Overlap::Disabled => {}
-                Overlap::Offered(read) => {
-                    *overlap = Overlap::Armed(*read);
+            match overlap.current() {
+                Race::Idle | Race::Spent => {}
+                Race::Offered { id, read } => {
+                    overlap.set(Race::Armed { id, read });
+                    if let Some(observer) = &self.shared.observer {
+                        observer.emit(EvidenceEvent::Armed {
+                            id,
+                            target: read.target,
+                        });
+                    }
                     recheck = true;
                 }
-                Overlap::Armed(read) => {
+                Race::Armed { id, read } => {
                     if issued
                         || self.shared.scheduler.in_flight_reads()
                             >= self.shared.scheduler.limits().concurrency
                     {
                         continue;
                     }
-                    let read = *read;
                     if self.shared.scheduler.read_is_committed(read) {
-                        *overlap = Overlap::Disabled;
+                        overlap.set(Race::Idle);
                         continue;
                     }
                     let Some(profile) = self.shared.scheduler.latency_profile(read.target.object)
                     else {
                         continue;
                     };
-                    let peers = self
-                        .shared
-                        .active_workers
-                        .load(Ordering::Relaxed)
-                        .max(self.expected_workers)
-                        .max(1);
+                    let peers = self.shared.evidence_peers();
                     let available = self.shared.scheduler.prefetch_headroom_bytes() / peers;
                     let bytes = read.target.read.len();
                     if !profile.is_high_latency()
@@ -258,7 +357,7 @@ impl Worker {
                     {
                         continue;
                     }
-                    *overlap = Overlap::Disabled;
+                    overlap.set(Race::Spent);
                     // A host may re-poll before it dispatches the probe.
                     // Queue behind demand at prefetch priority in either order.
                     let scope = Arc::new(self.shared.io_scope.child());
@@ -270,6 +369,12 @@ impl Worker {
                         .stats
                         .evidence_prefetch_bytes
                         .saturating_add(bytes as u64);
+                    if let Some(observer) = &self.shared.observer {
+                        observer.emit(EvidenceEvent::Prefetched {
+                            id,
+                            target: read.target,
+                        });
+                    }
                     issued = true;
                 }
             }

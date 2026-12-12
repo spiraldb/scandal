@@ -10,7 +10,7 @@ use vortex_array::dtype::{Nullability, PType};
 #[derive(Debug)]
 struct ColdFields {
     dtype: DType,
-    read: IoRequest,
+    reads: [IoRequest; 2],
     exact: bool,
 }
 
@@ -27,7 +27,7 @@ impl FieldTable for ColdFields {
         assert_eq!(field, FieldId(1));
         assert_eq!(row_count, 20);
         assert_eq!(rows.bounds(), Some(5..7));
-        let reads = vec![self.read, self.read];
+        let reads = self.reads.to_vec();
         Some(if self.exact {
             ReadPreview::Exact(reads)
         } else {
@@ -38,7 +38,7 @@ impl FieldTable for ColdFields {
 
 #[test]
 fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -> VortexResult<()> {
-    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::new(2048, 2), None));
     let object = scheduler.register(ObjectSpec::object_storage("s3://preview", Some(4096)));
     let target = ReadTarget::new(object, ByteRead::range(512, 1024));
     let intent = IoIntent::Fetch(Priority::Demand);
@@ -50,16 +50,16 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     );
     let table = DType::struct_([("k", key)], Nullability::NonNullable);
     let filter = gt(col("k"), lit(0_i64)).bind(&table)?;
-    let plan = |read, exact| Plan::Struct {
+    let plan = |reads, exact| Plan::Struct {
         row_count: 20,
         fields: Arc::new(ColdFields {
             dtype: physical.clone(),
-            read,
+            reads,
             exact,
         }),
     };
     let scan = Scan::open_with_scheduler(
-        Arc::new(plan(read, true)),
+        Arc::new(plan([read; 2], true)),
         ScanRequest::new(Arc::new(Blueprint::project_all(
             &table,
             Some(filter.clone()),
@@ -70,7 +70,7 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     let worker = scan.worker();
     let price = |read, exact, expr: &BoundExpression| {
         worker.opportunity(
-            &plan(read, exact),
+            &plan([read; 2], exact),
             None,
             &RowSet::from_range(5..7),
             &ColMask::all(),
@@ -83,6 +83,25 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     assert_eq!(estimate.cold_bytes, 1024);
     assert!(estimate.overlap.is_none());
     assert_eq!(price(read, true, &filter).overlap, Some(read));
+
+    // Either order exposes the smaller page. Capacity changes should
+    // change its price without forcing projection or a second preview.
+    let mut wide = read;
+    wide.target.read = ByteRead::range(1536, 2048);
+    for pair in [[wide, read], [read, wide]] {
+        let mut offer = worker.opportunity(
+            &plan(pair, true),
+            None,
+            &RowSet::from_range(5..7),
+            &ColMask::all(),
+            Some(&filter),
+        );
+        offer.price_race(&scheduler, Some(2));
+        assert_eq!(offer.race(1), None);
+        offer.price_race(&scheduler, Some(1));
+        assert_eq!(offer.race(1), Some(read));
+        assert_eq!(offer.cold_bytes, 3072);
+    }
 
     let missing = DType::struct_(
         [("absent", DType::Bool(Nullability::NonNullable))],

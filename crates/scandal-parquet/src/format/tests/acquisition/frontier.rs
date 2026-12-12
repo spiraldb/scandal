@@ -1,0 +1,126 @@
+//! Re-run with `cargo +ohm test -p scandal-parquet paired_bloom -- --nocapture`.
+//! Counts exclude the footer and any explicitly preloaded page indexes.
+
+use std::sync::Arc;
+
+use arrow_array::UInt64Array;
+use bytes::Bytes;
+use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
+use scandal::kernel::{LateMaterializationMode, ObjectLatencyProfile};
+use scandal::plan::{ColMask, FieldId, LazyNode, Plan, bound};
+use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions};
+use vortex_error::{VortexResult, vortex_err};
+
+use super::{PROBE, Trace, open_file, write_keys};
+use crate::ParquetSession;
+
+fn run(
+    bytes: &Bytes,
+    resident: bool,
+    delayed: bool,
+    probe: u64,
+    policy: EvidencePolicy,
+) -> VortexResult<Trace> {
+    let (scheduler, object, file) =
+        open_file(bytes, ObjectLatencyProfile::object_store(), resident)?;
+    let metadata = Arc::clone(file.metadata());
+    let filter = bound::eq(bound::col("id", file.dtype().clone()), bound::lit(probe));
+    let query = Blueprint::compile(
+        file.dtype(),
+        Some(filter),
+        ColMask::from_indices(vec![FieldId(1)]),
+    )?;
+    // Hold payload scheduling fixed. Otherwise remote scans can also speculate
+    // on the payload, obscuring the price of a racing filter read.
+    let options = ScanOptions::new()
+        .with_evidence_policy(policy)
+        .with_late_materialization_mode(LateMaterializationMode::AlwaysLate);
+    let scan = Scan::builder_with_scheduler(
+        Arc::new(Plan::Lazy(Arc::new(file))),
+        ScanRequest::new(Arc::new(query)),
+        scheduler,
+        OrderMode::RowOrdered,
+    )
+    .with_options(options)
+    .with_session(ParquetSession::new())
+    .start();
+    let trace = Trace::drive_timed(&scan, object, bytes.clone(), delayed, |_| {})?;
+    let present = probe == PROBE + 1;
+    eprintln!(
+        "resident={resident} delayed={delayed} present={present} {policy:?} requests={} bytes={} before_first_completion={}",
+        trace.reads.len(),
+        trace.bytes(),
+        trace.before_first_completion,
+    );
+
+    let key = metadata.row_group(0).column(0);
+    let bloom = u64::try_from(
+        key.bloom_filter_offset()
+            .ok_or_else(|| vortex_err!("missing Bloom filter"))?,
+    )?;
+    let (start, size) = key.byte_range();
+    let index = key
+        .column_index_range()
+        .ok_or_else(|| vortex_err!("missing column index"))?;
+    let acquire = match policy {
+        EvidencePolicy::AlwaysWait => true,
+        EvidencePolicy::AlwaysRead => false,
+        EvidencePolicy::Adaptive => resident,
+    };
+    let race = resident && delayed && policy == EvidencePolicy::Adaptive;
+    let needs_data = !acquire || present;
+    assert_eq!(trace.touches(bloom..bloom + 1), acquire);
+    assert_eq!(trace.touches(index), !resident && needs_data);
+    assert_eq!(trace.touches(start..start + size), needs_data || race);
+    let (payload, len) = metadata.row_group(0).column(1).byte_range();
+    assert_eq!(trace.touches(payload..payload + len), present);
+    if resident && acquire {
+        assert!(trace.reads[0].contains(&bloom));
+        assert_eq!(trace.before_first_completion, if race { 2 } else { 1 });
+        if race {
+            assert_eq!(trace.reads[1], start..start + size);
+        }
+    }
+    Ok(trace)
+}
+
+#[test]
+fn paired_bloom_acquisition_measures_physical_dispatch() -> VortexResult<()> {
+    // Interleave 64 distinct even keys so every 16-row page brackets both probes.
+    // The present key occurs exactly once per 64 rows, always at offset eight.
+    let keys = UInt64Array::from_iter_values(
+        (0..1024_u64).map(|i| PROBE - 63 + 2 * ((i % 16) * 4 + (i / 16) % 4)),
+    );
+    let bytes = write_keys(keys, 1024)?;
+    let hits = (8..1024_u64).step_by(64).collect::<Vec<_>>();
+    for (resident, delayed) in [(false, false), (true, false), (true, true)] {
+        for (probe, expected) in [(PROBE, &[][..]), (PROBE + 1, hits.as_slice())] {
+            let trial = |policy| -> VortexResult<Trace> {
+                let trace = run(&bytes, resident, delayed, probe, policy)?;
+                assert_eq!(trace.payload, expected, "{policy:?}");
+                Ok(trace)
+            };
+            let read = trial(EvidencePolicy::AlwaysRead)?;
+            let wait = trial(EvidencePolicy::AlwaysWait)?;
+            let adaptive = trial(EvidencePolicy::Adaptive)?;
+            if expected.is_empty() {
+                assert_eq!(wait.reads.len(), 1);
+                assert!(wait.bytes() < read.bytes());
+            } else {
+                assert_eq!(wait.reads.len(), read.reads.len() + 1);
+                assert!(wait.bytes() > read.bytes());
+            }
+            if !resident {
+                assert_eq!(adaptive.bytes(), read.bytes());
+                assert_eq!(adaptive.reads.len(), read.reads.len());
+            } else if delayed && expected.is_empty() {
+                assert!(adaptive.bytes() > read.bytes());
+            } else {
+                assert_eq!(adaptive.bytes(), wait.bytes());
+                assert_eq!(adaptive.reads.len(), wait.reads.len());
+            }
+        }
+    }
+    Ok(())
+}
