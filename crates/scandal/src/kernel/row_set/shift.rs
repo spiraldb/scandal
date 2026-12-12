@@ -53,6 +53,12 @@ impl RowSet {
                 base: base - by,
                 mask,
             },
+            // The first set bit may lie after the offset even when the
+            // backing mask starts earlier. Trim padding without expanding runs.
+            Self::Bitmap { base, mask } => {
+                let offset = usize::try_from(by - base).unwrap_or(mask.len());
+                Self::from_mask(0, mask.slice(offset..))
+            }
             Self::Indices(rows) => {
                 Self::Indices(rows.iter().map(|row| row - by).collect::<Arc<_>>())
             }

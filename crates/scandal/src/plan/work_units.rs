@@ -1,18 +1,17 @@
 //! How much parallel work a plan offers a scan before the scan expands anything, so a host can
 //! size its workers without walking the plan itself.
 
-use super::Plan;
+use super::{Plan, RowSequence};
 
 impl Plan {
     /// Upper bound on the work units a scan of this plan can hand out before expanding any
     /// node, looking through index and delete wrappers so a pruned scan does not look like one
-    /// unit: a sequence's or concatenation's pieces, one for an unexpanded node, none for an
+    /// unit: a sequence's partitions, one for an unexpanded node, none for an
     /// empty plan.
     #[must_use]
     pub fn work_units(&self) -> usize {
         match self {
-            Self::Sequence(seq) => seq.region_count(),
-            Self::Concat(children) => children.len(),
+            Self::RowSequence(seq) => seq.region_count(),
             Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.work_units(),
             Self::Empty { .. } => 0,
             Self::Lazy(_) => 1,
@@ -31,9 +30,9 @@ impl Plan {
         match self {
             Self::Lazy(_) => true,
             Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.has_lazy_nodes(),
-            Self::Concat(children) => children.iter().any(|child| child.has_lazy_nodes()),
-            Self::Sequence(_)
-            | Self::Struct { .. }
+            Self::RowSequence(RowSequence::Stored(children)) => children.has_lazy_nodes(),
+            Self::RowSequence(RowSequence::OnDemand(source)) => source.may_open_files(),
+            Self::Struct { .. }
             | Self::List { .. }
             | Self::Dict { .. }
             | Self::Nested(_)
@@ -47,8 +46,7 @@ impl Plan {
     #[must_use]
     pub fn starts_fanned_out(&self) -> bool {
         match self {
-            Self::Sequence(seq) => seq.region_count() > 1,
-            Self::Concat(children) => children.len() > 1,
+            Self::RowSequence(seq) => seq.region_count() > 1,
             _ => false,
         }
     }

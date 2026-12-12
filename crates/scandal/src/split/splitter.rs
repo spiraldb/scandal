@@ -1,6 +1,6 @@
 //! Sans-IO distributed `Splitter` (`Split`, `SplitState`, `SplitProgress`, `Splitter`) (`DESIGN.md` §1).
 //!
-//! Expands only the minimal `Plan::{Lazy, Concat, Indexed, Deleted}` metadata hierarchy required
+//! Expands only the minimal `Plan::{Lazy, RowSequence, Indexed, Deleted}` metadata hierarchy required
 //! to produce `target_splits` load-balanced `Split`s through `IoScheduler`, skipping pruned
 //! files and zones via optional `Blueprint` and embedding `SplitDescriptor`s with pre-fetched
 //! footer bytes for 0-redundant-GET remote execution.
@@ -17,7 +17,8 @@ use crate::format::ScanRequest;
 use crate::io::{IoLimits, IoScheduler, NodeTask};
 use crate::kernel::RowSet;
 use crate::plan::{
-    AggRequest, ColMask, DeleteSource, Plan, PreloadedDeletes, RowSpan, SeekGranularity,
+    AggRequest, ColMask, DeleteSource, Plan, PreloadedDeletes, RowSequence, RowSpan,
+    SeekGranularity, SelectedPartition,
 };
 use crate::sync::{WaitQueue, Waiter};
 
@@ -67,6 +68,8 @@ pub enum LazyExpansion {
 pub struct SplitterStats {
     pub lazy_expansions: usize,
     pub zones_evaluated: usize,
+    /// Fully pruned segments. With explicit child sources this counts whole
+    /// sources, independently of how many zones were rejected inside each.
     pub segments_pruned: usize,
     pub pruned_rows: u64,
     pub delete_sources_resolved: usize,
@@ -126,8 +129,13 @@ enum FrontierSlot {
 }
 
 enum SplitterPhase {
-    Pending { root_plan: Arc<Plan> },
-    Expanding { slots: Vec<FrontierSlot> },
+    Pending {
+        root_plan: Arc<Plan>,
+    },
+    Expanding {
+        slots: Vec<FrontierSlot>,
+        source_count: Option<usize>,
+    },
     Done,
 }
 
@@ -290,13 +298,20 @@ impl Splitter {
             if total == 0 {
                 return Ok(SplitProgress::Done(Vec::new()));
             }
-            let slots = self.seed_initial_slots(&root_plan, total);
-            self.phase = SplitterPhase::Expanding { slots };
+            let (slots, source_count) = self.seed_initial_slots(&root_plan, total)?;
+            self.phase = SplitterPhase::Expanding {
+                slots,
+                source_count,
+            };
         }
 
         let expand_cols = self.cols.clone().unwrap_or_else(ColMask::all);
         loop {
-            let SplitterPhase::Expanding { ref mut slots } = self.phase else {
+            let SplitterPhase::Expanding {
+                ref mut slots,
+                source_count,
+            } = self.phase
+            else {
                 return Ok(SplitProgress::Done(Vec::new()));
             };
 
@@ -353,7 +368,7 @@ impl Splitter {
                                 runs_opt,
                                 &mut next_slots,
                                 &mut self.stats,
-                            );
+                            )?;
                         }
                         Poll::Ready(Err(e)) => return Err(e),
                         Poll::Pending => {
@@ -409,48 +424,64 @@ impl Splitter {
                     _ => None,
                 })
                 .collect();
+            if let Some(count) = source_count {
+                // A source may lose all its zones in separate I/O waves. Count
+                // it once, using its physical origin even if paths repeat.
+                let origin = |s: &PlanSegment| s.global_range.start - s.source_range.start;
+                let surviving = ready_segments
+                    .chunk_by(|a, b| origin(a) == origin(b))
+                    .count();
+                self.stats.segments_pruned = count - surviving;
+            }
             self.phase = SplitterPhase::Done;
-            let splits = self.partition_segments(ready_segments);
+            let splits = self.partition_segments(ready_segments)?;
             return Ok(SplitProgress::Done(splits));
         }
     }
 
-    fn seed_initial_slots(&self, root_plan: &Arc<Plan>, total: u64) -> Vec<FrontierSlot> {
-        if let Plan::Concat(children) = root_plan.as_ref()
+    fn seed_initial_slots(
+        &self,
+        root_plan: &Arc<Plan>,
+        total: u64,
+    ) -> VortexResult<(Vec<FrontierSlot>, Option<usize>)> {
+        if let Plan::RowSequence(seq) = root_plan.as_ref()
             && !self.child_sources.is_empty()
-            && self.child_sources.len() == children.len()
+            && self.child_sources.len() == seq.region_count()
         {
-            let mut out = Vec::with_capacity(children.len());
-            let mut off = 0u64;
-            for (child, src) in children.iter().zip(self.child_sources.iter()) {
-                let len = child.row_count();
-                let end = off.saturating_add(len);
-                if len > 0 {
-                    out.push(FrontierSlot::Unresolved(PlanSegment {
-                        global_range: off..end,
-                        source_range: 0..len,
-                        source_id: Some(Arc::clone(src)),
-                        plan: Arc::clone(child),
-                        pending_deletes: None,
-                        deleted: None,
-                        estimated_rows: len,
-                    }));
+            let mut out = Vec::with_capacity(seq.region_count());
+            for part in seq.selected(&RowSet::from_range(0..total)) {
+                let part = part?;
+                let child = part.materialize(None)?;
+                if child.is_proven_empty() {
+                    continue;
                 }
-                off = end;
+                let len = part.span.row_count();
+                out.push(FrontierSlot::Unresolved(PlanSegment {
+                    global_range: part.span.rows(),
+                    source_range: 0..len,
+                    source_id: Some(Arc::clone(&self.child_sources[part.index])),
+                    plan: child,
+                    pending_deletes: None,
+                    deleted: None,
+                    estimated_rows: len,
+                }));
             }
-            return out;
+            return Ok((out, Some(seq.region_count())));
         }
 
         let root_src = self.lookup_plan_source(root_plan);
-        vec![FrontierSlot::Unresolved(PlanSegment {
-            global_range: 0..total,
-            source_range: 0..total,
-            source_id: root_src,
-            plan: Arc::clone(root_plan),
-            pending_deletes: None,
-            deleted: None,
-            estimated_rows: total,
-        })]
+        Ok((
+            vec![FrontierSlot::Unresolved(PlanSegment {
+                global_range: 0..total,
+                source_range: 0..total,
+                source_id: root_src,
+                plan: Arc::clone(root_plan),
+                pending_deletes: None,
+                deleted: None,
+                estimated_rows: total,
+            })],
+            None,
+        ))
     }
 
     fn lookup_plan_source(&self, plan: &Plan) -> Option<Arc<str>> {
@@ -470,7 +501,7 @@ impl Splitter {
     ) -> VortexResult<()> {
         let blueprint = request.map(|req| &req.blueprint);
         let has_filters = blueprint.is_some_and(|bp| !bp.conjuncts.is_empty());
-        // Loop synchronously to flatten `Concat`s and peel `Deleted` / `Zoned` wrappers
+        // Loop synchronously to flatten row sequences and peel `Deleted` / `Zoned` wrappers
         // until every slot is either an active async task or `Ready`.
         loop {
             let total_est: u64 = slots.iter().map(Self::slot_estimated_rows).sum();
@@ -486,7 +517,9 @@ impl Splitter {
             let mut changed = false;
             let mut next = Vec::with_capacity(slots.len());
 
-            for slot in std::mem::take(slots) {
+            let mut pending = std::mem::take(slots).into_iter();
+            while let Some(slot) = pending.next() {
+                let current_count = next.len() + 1 + pending.len();
                 let FrontierSlot::Unresolved(mut seg) = slot else {
                     next.push(slot);
                     continue;
@@ -561,9 +594,9 @@ impl Splitter {
                                     }
                                 }
                             };
-                            if seg.has_deletes() {
-                                base.spec.needs.row_address = true;
-                            }
+                            // Split ranges always address the original physical file, even
+                            // when this query has no delete vector.
+                            base.spec.needs.row_address = true;
                             let task = NodeTask::new(
                                 Arc::clone(lazy),
                                 base,
@@ -602,7 +635,7 @@ impl Splitter {
                                 );
                             }
                             PreloadedDeletes::Lazy => {
-                                // Push `DeleteSource` inward past `Lazy`/`Zoned`/`Concat` so data
+                                // Push `DeleteSource` inward past `Lazy`/`Zoned`/`RowSequence` so data
                                 // min/max pruning runs BEFORE any delete-file I/O (`DESIGN.md` §0.8 / `R7`)!
                                 seg.plan = Arc::clone(data);
                                 seg.pending_deletes = Some(Arc::clone(deletes));
@@ -638,9 +671,9 @@ impl Splitter {
                                 &mut next,
                                 &mut changed,
                             );
-                        } else if Self::should_descend_concat(
+                        } else if Self::should_descend_sequence(
                             data,
-                            slots.len() + next.len(),
+                            current_count,
                             target_splits,
                             seg.estimated_rows,
                             ideal_split_rows,
@@ -659,67 +692,59 @@ impl Splitter {
                             );
                         }
                     }
-                    Plan::Sequence(seq) => {
-                        if seg.pending_deletes.is_none()
-                            && (slots.len() + next.len() < target_splits
-                                || seg.estimated_rows > ideal_split_rows)
+                    Plan::RowSequence(seq) => {
+                        if let RowSequence::OnDemand(_) = seq
+                            && (lazy_policy == LazyExpansion::MinimalHierarchy
+                                || !seq.may_open_files())
+                            && !has_filters
+                            && !seg.has_deletes()
+                            && seq.region_count() > target_splits
                         {
-                            changed = true;
-                            for i in 0..seq.region_count() {
-                                let child = seq.materialize(i, None)?;
-                                let count = Self::require_extent(&child)?;
-                                // A pruned child still occupies its declared physical range.
-                                Self::push_child(
-                                    &seg,
-                                    child,
-                                    count,
-                                    RowSpan::new(seq.child_row_range(i)),
-                                    &mut next,
-                                )?;
+                            // Cut a large virtual sequence at physical child boundaries. The
+                            // resulting windows still resolve their descriptors on demand.
+                            let runs =
+                                usize::try_from(seg.estimated_rows.div_ceil(ideal_split_rows))
+                                    .unwrap_or(target_splits);
+                            let global = RowSpan::new(seg.global_range);
+                            let source = RowSpan::new(seg.source_range);
+                            for (plan, rows) in seg.plan.split_runs(runs, None) {
+                                if rows.is_empty() {
+                                    continue;
+                                }
+                                next.push(FrontierSlot::Ready(PlanSegment {
+                                    global_range: global.to_parent(rows.clone()),
+                                    source_range: source.to_parent(rows.clone()),
+                                    estimated_rows: rows.end - rows.start,
+                                    source_id: seg.source_id.clone(),
+                                    plan,
+                                    pending_deletes: None,
+                                    deleted: None,
+                                }));
                             }
-                        } else {
-                            Self::finalize_or_fetch_deletes(
-                                seg,
-                                scheduler,
-                                &mut next,
-                                &mut changed,
-                            );
-                        }
-                    }
-                    Plan::Concat(children) => {
-                        if seg.pending_deletes.is_none()
-                            && Self::should_descend_concat(
-                                &seg.plan,
-                                slots.len() + next.len(),
-                                target_splits,
-                                seg.estimated_rows,
-                                ideal_split_rows,
-                                has_filters,
-                                !can_stop_lazy,
-                            )
+                        } else if seg.pending_deletes.is_none()
+                            && (seg.has_deletes() && matches!(seq, RowSequence::OnDemand(_))
+                                || Self::should_descend_sequence(
+                                    &seg.plan,
+                                    current_count,
+                                    target_splits,
+                                    seg.estimated_rows,
+                                    ideal_split_rows,
+                                    has_filters,
+                                    !can_stop_lazy,
+                                ))
                         {
                             changed = true;
-                            let mut start = 0u64;
-                            for child in children {
-                                let count = child.row_count();
-                                let end = start.saturating_add(count);
-                                Self::push_child(
-                                    &seg,
-                                    Arc::clone(child),
-                                    count,
-                                    RowSpan::new(start..end),
-                                    &mut next,
-                                )?;
-                                start = end;
+                            let mut live = RowSet::from_range(0..seq.row_count());
+                            if let Some(deleted) = &seg.deleted {
+                                live = live.difference(deleted);
                             }
-                        } else if seg.pending_deletes.is_some()
-                            && Self::contains_unresolved_inner(&seg.plan, has_filters, true)
-                        {
-                            changed = true;
-                            let inner_plan = Arc::clone(&seg.plan);
-                            Self::finalize_or_fetch_deletes_plan(
-                                seg, inner_plan, scheduler, &mut next,
-                            );
+                            for part in seq.selected(&live) {
+                                let part = part?;
+                                let child = part.materialize(None)?;
+                                if !child.is_proven_empty() {
+                                    Self::push_child(&seg, child, &part, &mut next);
+                                }
+                            }
                         } else {
                             Self::finalize_or_fetch_deletes(
                                 seg,
@@ -778,7 +803,7 @@ impl Splitter {
         next.push(FrontierSlot::FetchingDeletes { seg, data, task });
     }
 
-    fn should_descend_concat(
+    fn should_descend_sequence(
         plan: &Plan,
         current_count: usize,
         target_splits: usize,
@@ -790,42 +815,24 @@ impl Splitter {
         if Self::contains_unresolved_inner(plan, has_filters, expand_lazy) {
             return true;
         }
-        if let Plan::Sequence(seq) = plan {
-            if seq.is_empty() {
-                return false;
-            }
-            if seq.region_count() == 1 {
-                return seq.materialize(0, None).ok().is_some_and(|c| {
-                    Self::should_descend_concat(
-                        &c,
-                        current_count,
-                        target_splits,
-                        seg_rows,
-                        ideal_split_rows,
-                        has_filters,
-                        expand_lazy,
-                    )
-                });
-            }
-            return current_count < target_splits || seg_rows > ideal_split_rows;
+        let Plan::RowSequence(seq) = plan else {
+            return false;
+        };
+        // Look through stored singletons without opening deferred descriptors.
+        if let RowSequence::Stored(children) = seq
+            && let [only] = &children[..]
+        {
+            return Self::should_descend_sequence(
+                only,
+                current_count,
+                target_splits,
+                seg_rows,
+                ideal_split_rows,
+                has_filters,
+                expand_lazy,
+            );
         }
-        if let Plan::Concat(children) = plan {
-            if children.len() <= 1 {
-                return children.first().is_some_and(|c| {
-                    Self::should_descend_concat(
-                        c,
-                        current_count,
-                        target_splits,
-                        seg_rows,
-                        ideal_split_rows,
-                        has_filters,
-                        expand_lazy,
-                    )
-                });
-            }
-            return current_count < target_splits || seg_rows > ideal_split_rows;
-        }
-        false
+        seq.region_count() > 0 && (current_count < target_splits || seg_rows > ideal_split_rows)
     }
 
     fn contains_unresolved_inner(plan: &Plan, has_filters: bool, expand_lazy: bool) -> bool {
@@ -835,9 +842,12 @@ impl Splitter {
             Plan::Indexed { data, .. } => {
                 has_filters || Self::contains_unresolved_inner(data, has_filters, expand_lazy)
             }
-            Plan::Concat(children) => children
+            Plan::RowSequence(RowSequence::Stored(children)) => children
                 .iter()
                 .any(|c| Self::contains_unresolved_inner(c, has_filters, expand_lazy)),
+            Plan::RowSequence(RowSequence::OnDemand(source)) => {
+                has_filters || (expand_lazy && source.may_open_files())
+            }
             _ => false,
         }
     }
@@ -845,38 +855,27 @@ impl Splitter {
     fn push_child(
         parent: &PlanSegment,
         child: Arc<Plan>,
-        count: u64,
-        span: RowSpan,
+        part: &SelectedPartition<'_>,
         out: &mut Vec<FrontierSlot>,
-    ) -> VortexResult<()> {
-        if count == 0 {
-            return Ok(());
-        }
-        if parent.deleted.is_some() && span.row_count() != count {
-            vortex_bail!("sequence child changed physical row count under positional deletes");
-        }
-        let deleted = parent
-            .deleted
-            .as_ref()
-            .map(|d| span.local_selection(d))
-            .filter(|d| !d.is_empty());
-        let estimated_rows = count.saturating_sub(deleted.as_ref().map_or(0, RowSet::len));
-        if estimated_rows > 0 {
-            out.push(FrontierSlot::Unresolved(PlanSegment {
-                global_range: RowSpan::new(parent.global_range.clone()).to_parent(span.rows()),
-                source_range: if parent.source_id.is_some() {
-                    RowSpan::new(parent.source_range.clone()).to_parent(span.rows())
-                } else {
-                    0..count
-                },
-                source_id: parent.source_id.clone(),
-                plan: child,
-                pending_deletes: None,
-                deleted,
-                estimated_rows,
-            }));
-        }
-        Ok(())
+    ) {
+        let span = part.span;
+        let count = span.row_count();
+        let estimated_rows = part.rows.len();
+        let deleted =
+            (estimated_rows < count).then(|| RowSet::from_range(0..count).difference(&part.rows));
+        out.push(FrontierSlot::Unresolved(PlanSegment {
+            global_range: RowSpan::new(parent.global_range.clone()).to_parent(span.rows()),
+            source_range: if parent.source_id.is_some() {
+                RowSpan::new(parent.source_range.clone()).to_parent(span.rows())
+            } else {
+                0..count
+            },
+            source_id: parent.source_id.clone(),
+            plan: child,
+            pending_deletes: None,
+            deleted,
+            estimated_rows,
+        }));
     }
 
     fn finish_lazy_segment(
@@ -892,13 +891,10 @@ impl Splitter {
             stats.pruned_rows = stats.pruned_rows.saturating_add(orig_rows);
             return Ok(None);
         }
-        if seg.has_deletes() && new_rows != orig_rows {
+        if new_rows != orig_rows {
             vortex_bail!(
-                "lazy expansion changed physical row count under positional deletes from {orig_rows} to {new_rows}"
+                "lazy expansion changed physical row count from {orig_rows} to {new_rows}"
             );
-        }
-        if new_rows < orig_rows {
-            stats.pruned_rows = stats.pruned_rows.saturating_add(orig_rows - new_rows);
         }
         if seg.source_id.is_none()
             && let Some(obj_id) = WindowedPlan::discover_single_object(&expanded)
@@ -906,8 +902,6 @@ impl Splitter {
         {
             seg.source_id = Some(spec.identity.location);
         }
-        seg.global_range = RowSpan::new(seg.global_range).to_parent(0..new_rows);
-        seg.source_range = 0..new_rows;
         seg.plan = expanded;
         seg.estimated_rows = new_rows.saturating_sub(seg.deleted.as_ref().map_or(0, RowSet::len));
         Ok(Some(seg))
@@ -919,18 +913,18 @@ impl Splitter {
         runs_opt: Option<Vec<Range<u64>>>,
         next_slots: &mut Vec<FrontierSlot>,
         stats: &mut SplitterStats,
-    ) {
+    ) -> VortexResult<()> {
         let full_rows = data.row_count();
         let Some(runs) = runs_opt else {
             // All zones survived!
             seg.plan = data;
             next_slots.push(FrontierSlot::Unresolved(seg));
-            return;
+            return Ok(());
         };
         if runs.is_empty() {
             stats.segments_pruned += 1;
             stats.pruned_rows = stats.pruned_rows.saturating_add(full_rows);
-            return;
+            return Ok(());
         }
         let live_total: u64 = runs.iter().map(|r| r.end.saturating_sub(r.start)).sum();
         stats.pruned_rows = stats
@@ -951,14 +945,14 @@ impl Splitter {
                 seg.plan = data;
                 next_slots.push(FrontierSlot::Unresolved(seg));
             }
-            return;
+            return Ok(());
         }
 
         let global = RowSpan::new(seg.global_range);
         let source = RowSpan::new(seg.source_range);
         for r in runs {
             let span = RowSpan::new(r.clone());
-            let sliced_plan = WindowedPlan::slice(&data, r.clone());
+            let sliced_plan = WindowedPlan::slice(&data, r.clone())?;
             let sliced_pending_del = seg.pending_deletes.as_ref().map(|source| {
                 Arc::new(WindowedDeleteSource::new(Arc::clone(source), r.clone()))
                     as Arc<dyn DeleteSource>
@@ -983,6 +977,7 @@ impl Splitter {
                 }));
             }
         }
+        Ok(())
     }
 
     fn finish_deleted_segment(
@@ -1032,10 +1027,10 @@ impl Splitter {
         }
     }
 
-    fn partition_segments(&self, segments: Vec<PlanSegment>) -> Vec<Split> {
+    fn partition_segments(&self, segments: Vec<PlanSegment>) -> VortexResult<Vec<Split>> {
         let mut remaining_rows: u64 = segments.iter().map(|s| s.estimated_rows).sum();
         if remaining_rows == 0 || segments.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let target_k = usize::try_from((self.target_splits as u64).min(remaining_rows))
             .unwrap_or(self.target_splits)
@@ -1069,8 +1064,8 @@ impl Splitter {
                 }
 
                 let needed = want - bucket_rows;
-                if needed > 0 && self.can_sub_slice(&seg) {
-                    let (left, right) = Self::split_segment_at_live_rows(seg, needed);
+                if needed > 0 && self.can_sub_slice(&seg, needed)? {
+                    let (left, right) = Self::split_segment_at_live_rows(seg, needed)?;
                     bucket_rows += left.estimated_rows;
                     bucket.push(left);
                     if right.estimated_rows > 0 {
@@ -1099,7 +1094,7 @@ impl Splitter {
 
             if !bucket.is_empty() {
                 remaining_rows = remaining_rows.saturating_sub(bucket_rows);
-                splits.push(self.build_split_from_bucket(bucket, bucket_rows));
+                splits.push(Self::build_split_from_bucket(bucket, bucket_rows)?);
             }
         }
 
@@ -1108,17 +1103,20 @@ impl Splitter {
             let tail_segs: Vec<PlanSegment> = queue.into_iter().collect();
             let tail_rows: u64 = tail_segs.iter().map(|s| s.estimated_rows).sum();
             if splits.len() < self.target_splits {
-                splits.push(self.build_split_from_bucket(tail_segs, tail_rows));
+                splits.push(Self::build_split_from_bucket(tail_segs, tail_rows)?);
             } else if let Some(last) = splits.last_mut() {
-                let tail_split = self.build_split_from_bucket(tail_segs, tail_rows);
+                let tail_split = Self::build_split_from_bucket(tail_segs, tail_rows)?;
                 last.row_range = last.row_range.start..tail_split.row_range.end;
                 last.estimated_rows += tail_split.estimated_rows;
-                let dtype = WindowedPlan::dtype(&last.plan);
-                last.plan = Plan::concat(dtype, vec![Arc::clone(&last.plan), tail_split.plan]);
+                let dtype = last.plan.dtype().clone();
+                last.plan = Plan::try_from_partitions(
+                    dtype,
+                    vec![Arc::clone(&last.plan), tail_split.plan],
+                )?;
             }
         }
 
-        splits
+        Ok(splits)
     }
 
     fn has_opaque_window(plan: &Plan) -> bool {
@@ -1128,28 +1126,51 @@ impl Splitter {
                 Self::has_opaque_window(data)
             }
             Plan::Dict { codes, .. } => Self::has_opaque_window(codes),
-            Plan::Concat(children) => children.iter().any(|child| Self::has_opaque_window(child)),
+            Plan::RowSequence(RowSequence::Stored(children)) => {
+                children.iter().any(|child| Self::has_opaque_window(child))
+            }
             Plan::List {
                 offsets, validity, ..
             } => {
                 Self::has_opaque_window(offsets)
                     || validity.as_deref().is_some_and(Self::has_opaque_window)
             }
-            Plan::Empty { .. } | Plan::Struct { .. } | Plan::Leaf(_) | Plan::Sequence(_) => false,
+            Plan::Empty { .. }
+            | Plan::Struct { .. }
+            | Plan::Leaf(_)
+            | Plan::RowSequence(RowSequence::OnDemand(_)) => false,
         }
     }
 
-    fn can_sub_slice(&self, seg: &PlanSegment) -> bool {
+    fn can_sub_slice(&self, seg: &PlanSegment, needed: u64) -> VortexResult<bool> {
         if Self::has_opaque_window(&seg.plan) {
-            return false;
+            return Ok(false);
         }
         if !self.respect_seek_granularity {
-            return true;
+            return Ok(true);
         }
-        WindowedPlan::seek_granularity(&seg.plan) == SeekGranularity::Row
+        if let Plan::RowSequence(seq @ RowSequence::OnDemand(_)) = seg.plan.as_ref()
+            && seg.deleted.is_none()
+        {
+            // An earlier source can leave a partially filled bucket. Cutting
+            // at a child boundary is always legal. Only inspect the descriptor
+            // containing the cut when the bucket would divide a child.
+            let Some(index) = seq.child_index_at_row(needed) else {
+                vortex_bail!("no partition covers split boundary {needed}");
+            };
+            if seq.partition_span(index)?.rows().start == needed {
+                return Ok(true);
+            }
+            let child = seq.materialize(index, None)?;
+            return Ok(WindowedPlan::seek_granularity(&child) == SeekGranularity::Row);
+        }
+        Ok(WindowedPlan::seek_granularity(&seg.plan) == SeekGranularity::Row)
     }
 
-    fn split_segment_at_live_rows(seg: PlanSegment, live_take: u64) -> (PlanSegment, PlanSegment) {
+    fn split_segment_at_live_rows(
+        seg: PlanSegment,
+        live_take: u64,
+    ) -> VortexResult<(PlanSegment, PlanSegment)> {
         let total_phys = seg.plan.row_count();
         let cut = match &seg.deleted {
             None => live_take.min(total_phys),
@@ -1158,30 +1179,33 @@ impl Splitter {
 
         let global = RowSpan::new(seg.global_range);
         let source = RowSpan::new(seg.source_range);
-        let slice = |span: RowSpan| {
+        let slice = |span: RowSpan| -> VortexResult<PlanSegment> {
             let deleted = seg
                 .deleted
                 .as_ref()
                 .map(|rows| span.local_selection(rows))
                 .filter(|rows| !rows.is_empty());
-            PlanSegment {
+            Ok(PlanSegment {
                 global_range: global.to_parent(span.rows()),
                 source_range: source.to_parent(span.rows()),
                 source_id: seg.source_id.clone(),
-                plan: WindowedPlan::slice(&seg.plan, span.rows()),
+                plan: WindowedPlan::slice(&seg.plan, span.rows())?,
                 pending_deletes: None,
                 estimated_rows: span
                     .row_count()
                     .saturating_sub(deleted.as_ref().map_or(0, RowSet::len)),
                 deleted,
-            }
+            })
         };
-        let left = slice(RowSpan::new(0..cut));
-        let right = slice(RowSpan::new(cut..total_phys));
-        (left, right)
+        let left = slice(RowSpan::new(0..cut))?;
+        let right = slice(RowSpan::new(cut..total_phys))?;
+        Ok((left, right))
     }
 
-    fn build_split_from_bucket(&self, bucket: Vec<PlanSegment>, estimated_rows: u64) -> Split {
+    fn build_split_from_bucket(
+        bucket: Vec<PlanSegment>,
+        estimated_rows: u64,
+    ) -> VortexResult<Split> {
         let g_start = bucket.first().map_or(0, |s| s.global_range.start);
         let g_end = bucket.last().map_or(g_start, |s| s.global_range.end);
 
@@ -1205,15 +1229,15 @@ impl Splitter {
         } else {
             let dtype = children
                 .first()
-                .map_or(vortex_array::dtype::DType::Null, |p| WindowedPlan::dtype(p));
-            Plan::concat(dtype, children)
+                .map_or(vortex_array::dtype::DType::Null, |p| p.dtype().clone());
+            Plan::try_from_partitions(dtype, children)?
         };
 
-        Split {
+        Ok(Split {
             row_range: g_start..g_end,
             estimated_rows,
             plan,
-        }
+        })
     }
 }
 

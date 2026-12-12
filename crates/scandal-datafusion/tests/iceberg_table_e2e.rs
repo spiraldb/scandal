@@ -19,6 +19,8 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::ZoneStats;
 use scandal::plan::{FieldId, Plan, SortOrder};
 #[cfg(feature = "probe")]
@@ -105,8 +107,22 @@ fn write_vortex(batch: &RecordBatch) -> VortexResult<Bytes> {
     Ok(Bytes::copy_from_slice(frozen.as_slice()))
 }
 
+fn write_parquet(batch: &RecordBatch) -> VortexResult<Bytes> {
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(ZONE_ROWS))
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props))
+        .map_err(|e| vortex_err!("{e}"))?;
+    writer.write(batch).map_err(|e| vortex_err!("{e}"))?;
+    writer.close().map_err(|e| vortex_err!("{e}"))?;
+    Ok(Bytes::from(bytes))
+}
+
 /// The table's files, written to one store, their deletion vectors, and their live rows.
 struct Fixture {
+    format: IcebergDataFormat,
     store: Arc<dyn ObjectStore>,
     objects: Vec<ScandalObjectEntry>,
     deletes: Vec<Option<IcebergPuffinLocation>>,
@@ -115,13 +131,20 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> VortexResult<Self> {
+        Self::in_format(IcebergDataFormat::Vortex).await
+    }
+
+    async fn in_format(format: IcebergDataFormat) -> VortexResult<Self> {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let mut objects = Vec::new();
         let mut batches = Vec::new();
         for file in 0..FILES {
             let batch = file_batch(file)?;
-            let bytes = write_vortex(&batch)?;
-            let path = ObjectPath::from(format!("t/data/{file}.vortex"));
+            let (bytes, extension) = match format {
+                IcebergDataFormat::Vortex => (write_vortex(&batch)?, "vortex"),
+                IcebergDataFormat::Parquet => (write_parquet(&batch)?, "parquet"),
+            };
+            let path = ObjectPath::from(format!("t/data/{file}.{extension}"));
             let len = bytes.len() as u64;
             store
                 .put(&path, bytes.into())
@@ -131,6 +154,7 @@ impl Fixture {
             batches.push(batch);
         }
         Ok(Self {
+            format,
             store,
             objects,
             deletes: vec![None; batches.len()],
@@ -160,7 +184,7 @@ impl Fixture {
     /// The files as a directory.
     async fn directory(&self, config: ScandalTableConfig) -> VortexResult<ScandalTableProvider> {
         ScandalTableProvider::try_from_object_store(
-            ScandalFormat::Vortex,
+            ScandalFormat::from(self.format),
             Arc::clone(&self.store),
             self.objects.clone(),
             config,
@@ -198,11 +222,8 @@ impl Fixture {
                             bounds(min, max)
                         })
                 };
-                let mut entry = IcebergPartitionEntry::new(
-                    IcebergDataFormat::Vortex,
-                    object.clone(),
-                    ROWS as u64,
-                );
+                let mut entry =
+                    IcebergPartitionEntry::new(self.format, object.clone(), ROWS as u64);
                 for i in 0..2 {
                     if let Some(stats) = column(i) {
                         entry = entry.with_column_bounds(FieldId(i), stats);
@@ -560,6 +581,47 @@ async fn deletion_vectors_apply_to_row_addressed_features() -> VortexResult<()> 
     );
     let actual = planned.rows().await?;
     vortex_ensure!(actual == expected, "{actual:?} != {expected:?}");
+    Ok(())
+}
+
+/// Deferred row groups must see the deletion vector in their local coordinates.
+/// Include deleted keys both inside and outside the build set to exercise both joins.
+#[cfg(feature = "probe")]
+#[tokio::test(flavor = "multi_thread")]
+async fn sorted_probes_apply_deletes_across_parquet_row_groups() -> VortexResult<()> {
+    let fixture = Fixture::in_format(IcebergDataFormat::Parquet)
+        .await?
+        .with_deletes(1, &[0, 1_023, 1_024, 4_001, 8_191])
+        .await?;
+    let dim = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("b", DataType::Int64, false)])),
+        vec![Arc::new(Int64Array::from(vec![
+            3,
+            ROWS,
+            ROWS + 1_024,
+            ROWS + 4_000,
+            ROWS + 8_191,
+        ]))],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+    for sql in [
+        "SELECT k, p0 FROM t WHERE k IN (SELECT b FROM dim) ORDER BY k",
+        "SELECT k FROM t WHERE k NOT IN (SELECT b FROM dim) ORDER BY k",
+    ] {
+        let expected = fixture.oracle(sql, Some(&dim)).await?;
+        let config = ScandalTableConfig::new().with_sort_order("k", SortOrder::ascending_sql());
+        let planned = Planned::new(fixture.iceberg(config).await?, sql, Some(&dim)).await?;
+        vortex_ensure!(
+            planned.nodes::<ScandalSortedProbeExec>().len() == 1,
+            "{sql}: expected a sorted probe:\n{}",
+            planned.display()
+        );
+        let actual = planned.rows().await?;
+        vortex_ensure!(
+            actual == expected,
+            "{sql}: live rows differ from DataFusion"
+        );
+    }
     Ok(())
 }
 

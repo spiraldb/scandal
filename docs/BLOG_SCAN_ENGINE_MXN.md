@@ -9,7 +9,7 @@ Architectural notes for a deep-dive on why scan execution should be factored out
 Query engines ($M$: DuckDB, DataFusion, ClickHouse, Spark/Trino, Postgres, CUDA) and table/file formats ($N$: Vortex, Parquet, ORC, Iceberg, custom proprietary formats) face an $M \times N$ integration tax. Re-implementing S3 range coalescing, late materialization, dynamic conjunct ordering, zone/Bloom pruning, dictionary pushdown, `OrderBuffer` + `LIMIT`, memory budgets, and work-stealing $M \times N$ times guarantees that most combinations miss critical optimizations.
 
 `vortex-scandal` collapses $M \times N \to M + N$:
-- **7 plain `dyn`-compatible format traits** (`LeafNode`, `LazyNode`, `PlanSequence`, `EvidenceSource`, `FieldTable`, `NestedNode`, `DeleteSource`) lowering into a **concrete `enum Plan`** (zero manual VTables).
+- **7 plain `dyn`-compatible format traits** (`LeafNode`, `LazyNode`, `PartitionSource`, `EvidenceSource`, `FieldTable`, `NestedNode`, `DeleteSource`) lowering into a **concrete `enum Plan`** (zero manual VTables).
 - **3 finite physical-order access patterns** (`Scan`, `Probe` [`Sorted`, formerly `SemiJoin`, and `Random`], `Merge`) + **`Splitter`** sharing ~85% of the core.
 
 ---
@@ -49,7 +49,7 @@ This lets every host engine embed `scandal` natively:
 - **`scandal-vortex`** beats `vortex-v1`, `vortex-v2` (`scan_file()`), and `parquet-rs` across NVMe and `s3_50ms`, reaching **`1.76B rows/s` (`5.70 ms`, `~105 GB/s` DRAM write bandwidth)** on 10M-row `clickbench_10m` with **`0.0%` frontier wait** and **`0.2%–2.6%` NVMe I/O wait** (`1–8T`), plus **`54.35 ms` 1-GET** S3 on `wide_1k`.
 - **`scandal-parquet`** sweeps `parquet-rs` **12/12** across NVMe and `s3_50ms`, achieving **`35.3×` fewer S3 GETs (`106 -> 3`)** and **`8.22×` faster NVMe** on `clickbench_like`, **`10.29×` 1T->16T scaling (`10.62 ms` = `941.6M rows/s`, `12.10×` faster than `parquet-rs`)** on 10M-row `cb10m_proj`, and **`10.19×` 1T->16T scaling (`16.65 ms`, `14.89×` faster than `parquet-rs`)** on 10M-row `cb10m_like` at `98.4%` CPU / `0.0%` frontier wait.
 
-- **Single-Query Mixed-Format Proof (`S7`)**: Verified in `tests/mixed_format_s7.rs` — ONE `scandal::Scan` over a `Plan::Concat` uniting a real Vortex file + a real Parquet file + an Iceberg `Plan::Deleted` (`PosDeleteSource`) child + an ORC `Plan::Zoned(OrcRowIndexZoneSource)` child, plus cross-engine `SumAccumulator` policy divergence (`DuckDB`, `Spark ANSI`, `ClickHouse`).
+- **Single-Query Mixed-Format Proof (`S7`)**: Verified in `tests/mixed_format_s7.rs` — ONE `scandal::Scan` over a `Plan::RowSequence` uniting a real Vortex file + a real Parquet file + an Iceberg `Plan::Deleted` (`PosDeleteSource`) child + an ORC `Plan::Zoned(OrcRowIndexZoneSource)` child, plus cross-engine `SumAccumulator` policy divergence (`DuckDB`, `Spark ANSI`, `ClickHouse`).
 - **Rung-2 Fault Blast Radius (`S8`)**: Over real loopback TCP/HTTP/1.1 `Range:` with `reset_peer_every_n=7`, `IoIntent::Announce` + `CoalesceConfig::object_store()` + 1-RTT `Suffix` open cut exposed network round-trips, yielding **`10.7×–16×` fewer total retries** (`53×` fewer on `clickbench_like`) and **`3.69×–5.17×` faster** wall time than `parquet-rs` / `vortex-v1`.
 - **Driver 2 (`SemiJoin`) Sorted-File E2E**: Verified in `tests/semi_join_e2e.rs` — probes `vortex.alp` (`-0.0` patches), `vortex.fsst` (sparse scalar pivot + `BoundedMax`), `vortex.runend` descending, `vortex.dict`, and `FoR`/`BitPacked` directly, skipping up to **`81.3%` of zones**, **`4.25×` GETs**, and **`5.85×` bytes** vs a full scan, with 2-run overlapping `KeyOrdered` support.
 - **Driver 3 (`Merge` LSM Compaction / MoR) E2E**: Verified in `tests/merge_e2e.rs` — `6/10` 0-decode `PassthroughZone`s, **`2.75×` fewer GETs (`12` vs `33`)** and **`6.56×` fewer bytes (`111.6 KB` vs `731.9 KB`)** under `LastWriteWins` late payload skipping, plus `KeepAll` and `Combine(SumNumeric / LatestNonNull)`.
@@ -74,7 +74,7 @@ This lets every host engine embed `scandal` natively:
   - **Zero-Tax Adapter Proof**: `SyncPullScanner` **`+0.4%` (`+8 ps/row` at `522M rows/s`)**, `RecordBatchStream` **`+0.7%–+4.6%`** vs raw `Scan`.
   - **6M-Row Mid-Scan `DynamicFilter` HashJoin Pushdown**: **`16.5×` NVMe / `70×` fewer bytes** (`98.9%` Vortex zones pruned mid-flight), **`4.98×` NVMe / `1.78×` S3 (`6.45×` fewer bytes)** on Parquet.
   - **`LIMIT 100` Early-Cancel**: **`35.6×` NVMe / `222×` fewer bytes** (`0 B` leaked permits).
-  - **ORC 1-RTT (`2.0×` fewer S3 GETs) + 4-Format `Plan::Concat([Vortex, Parquet, Iceberg+DV, ORC])` through ONE `RecordBatchStream`**: **`2.97 ms` (`335.9M rows/s`) NVMe** and **`8` total S3 GETs (`2` GETs/format)**.
+  - **ORC 1-RTT (`2.0×` fewer S3 GETs) + 4-Format `Plan::RowSequence([Vortex, Parquet, Iceberg+DV, ORC])` through ONE `RecordBatchStream`**: **`2.97 ms` (`335.9M rows/s`) NVMe** and **`8` total S3 GETs (`2` GETs/format)**.
 
 ---
 

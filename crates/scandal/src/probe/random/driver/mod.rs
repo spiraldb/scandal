@@ -1,6 +1,7 @@
 //! Driver 4 (`Probe`): Sans-IO random / streaming point-lookup driver over `Plan` (`_row_id` &
 //! composite/scalar keys), backed by [`S3FifoCache`] and tight `CoalesceConfig::point_probe()` I/O.
 
+mod chunks;
 mod decode;
 mod key_match;
 mod prereqs;
@@ -16,7 +17,7 @@ use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::{DType, FieldNames};
+use vortex_array::dtype::FieldNames;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::BitBufferMut;
@@ -37,7 +38,8 @@ use crate::plan::{
 use crate::scan::worker::WORKER_SESSION;
 use crate::sync::Waiter;
 
-use self::decode::{collect_tiered_reads, extract_plan_dtype, flatten_plan_chunks};
+use self::chunks::FileEntry;
+use self::decode::collect_tiered_reads;
 use self::key_match::{expand_row_set_ordinals, prune_chunk_zones_for_keys, shift_row_set_left};
 use self::prereqs::PrereqWake;
 use super::batch::{
@@ -79,14 +81,6 @@ pub(super) struct ChunkDesc {
     /// Memoized chunk-invariant `(ReadTarget, CacheTier)` list when every leaf in the projected chunk
     /// has chunk-level `reads()`.
     pub(super) cached_chunk_reads: Option<CachedChunkReadList>,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct FileEntry {
-    pub(super) global_row_start: u64,
-    pub(super) row_count: u64,
-    pub(super) dtype: Option<DType>,
-    pub(super) chunks: Vec<ChunkDesc>,
 }
 
 /// Specification of logical key columns for `ProbeWave::Keys`.
@@ -201,7 +195,7 @@ pub(super) enum WaveExecState {
 /// Driver 4: Sans-IO random / streaming point-lookup driver (`_row_id` & composite/scalar keys).
 #[derive(Debug)]
 pub struct Probe {
-    pub(super) files: Vec<FileEntry>,
+    files: Vec<FileEntry>,
     pub(super) total_rows: u64,
     pub(super) proj_cols: ColMask,
     pub(super) key_schema: Option<KeySchema>,
@@ -244,24 +238,19 @@ impl Probe {
         let mut files = Vec::with_capacity(file_plans.len());
         let mut global_cursor = 0_u64;
         let mut exec = WaveExecState::Idle;
-        for fp in file_plans {
-            let row_count = fp.row_count();
-            let dtype = extract_plan_dtype(&fp).cloned();
-            let mut chunks = Vec::new();
-            if let Err(err) =
-                flatten_plan_chunks(&fp, 0, &mut Vec::new(), &mut Vec::new(), &mut chunks)
-            {
-                // Opening is infallible at the API boundary. Never serve a partial sequence.
-                exec = WaveExecState::OpenFailed(err);
+        for plan in file_plans {
+            let Some(row_count) = plan.row_domain().exact_count() else {
+                exec = WaveExecState::OpenFailed(vortex_err!(
+                    "point probes require exact physical row counts"
+                ));
                 break;
-            }
-            files.push(FileEntry {
-                global_row_start: global_cursor,
-                row_count,
-                dtype,
-                chunks,
-            });
-            global_cursor = global_cursor.saturating_add(row_count);
+            };
+            let Some(end) = global_cursor.checked_add(row_count) else {
+                exec = WaveExecState::OpenFailed(vortex_err!("probe file offsets overflow u64"));
+                break;
+            };
+            files.push(FileEntry::new(plan, global_cursor, row_count));
+            global_cursor = end;
         }
 
         let io_scope = scheduler.scope();
@@ -393,6 +382,10 @@ impl Probe {
                             found: Mask::new_false(0),
                             wave_len: 0,
                         }));
+                    }
+                    if let Err(err) = self.resolve_wave_chunks(&wave) {
+                        self.exec = WaveExecState::OpenFailed(err.clone());
+                        return Err(err);
                     }
                     if let Some(next_state) = self.prepare_wave_prereqs(wave)? {
                         self.exec = next_state;
@@ -666,47 +659,6 @@ impl Probe {
         }
     }
 
-    pub(super) fn resolve_row_address(&self, addr: RowAddress) -> Option<(usize, usize, u64)> {
-        let (fi, file_row) = if addr.is_global() {
-            if addr.local_row >= self.total_rows {
-                return None;
-            }
-            let pos = self.files.partition_point(|f| {
-                f.global_row_start.saturating_add(f.row_count) <= addr.local_row
-            });
-            let f = self.files.get(pos)?;
-            if addr.local_row < f.global_row_start
-                || addr.local_row >= f.global_row_start.saturating_add(f.row_count)
-            {
-                return None;
-            }
-            (pos, addr.local_row - f.global_row_start)
-        } else {
-            let fi = usize::try_from(addr.file_idx).ok()?;
-            let f = self.files.get(fi)?;
-            if addr.local_row >= f.row_count {
-                return None;
-            }
-            (fi, addr.local_row)
-        };
-
-        let chunks = &self.files[fi].chunks;
-        let ci = chunks.partition_point(|c| c.local_range.end <= file_row);
-        let chunk = chunks.get(ci)?;
-        if !chunk.local_range.contains(&file_row) {
-            return None;
-        }
-        let chunk_local = file_row - chunk.local_range.start;
-        if let Some(del) = &chunk.resolved_deleted
-            && !RowSet::from_indices(vec![chunk_local])
-                .intersect(del)
-                .is_empty()
-        {
-            return None;
-        }
-        Some((fi, ci, chunk_local))
-    }
-
     pub(super) fn start_row_id_wave(&mut self, wave: ProbeWave) -> VortexResult<WaveExecState> {
         let ProbeWave::RowIds(addrs) = wave else {
             vortex_bail!("expected ProbeWave::RowIds");
@@ -776,7 +728,7 @@ impl Probe {
         let mut reqs: Vec<(IoRequest, CacheTier)> = Vec::new();
 
         for fi in 0..self.files.len() {
-            for ci in 0..self.files[fi].chunks.len() {
+            for ci in self.files[fi].physical_order() {
                 let chunk = &self.files[fi].chunks[ci];
                 let chunk_rows = chunk
                     .local_range

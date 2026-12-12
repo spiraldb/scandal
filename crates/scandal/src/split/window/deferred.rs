@@ -73,7 +73,7 @@ impl LazyNode for Window<dyn LazyNode> {
             if !expanded.has_exact_row_count() || expanded.row_count() != self.inner.row_count() {
                 vortex_bail!("lazy window lost its physical row coordinates");
             }
-            let data = WindowedPlan::slice(&expanded, self.rows.clone());
+            let data = WindowedPlan::slice(&expanded, self.rows.clone())?;
             // A request-level mask belongs to the slice, not to the parent file.
             Ok(match &request.deletes {
                 Some(deletes) => Arc::new(Plan::Deleted {

@@ -12,7 +12,7 @@
 //! 3. **Suite 3 — `LIMIT 100` & `LIMIT 10_000` Early-Cancel** (`lineitem_sf1`, `6,000,000` rows, NVMe & `s3_50ms`):
 //!    `RecordBatchStream` + `ScanBuilder::with_row_limit`, proving early I/O cancellation, `cancelled_early == true`,
 //!    and **`0 B` leaked `SegmentBudget` permits** (`budget.in_use_bytes() == 0`).
-//! 4. **Suite 4 — ORC 1-RTT Coalescing (`S7`) + 4-Format Heterogeneous `Plan::Concat([Vortex, Parquet, Iceberg, ORC])`
+//! 4. **Suite 4 — ORC 1-RTT Coalescing (`S7`) + 4-Format Heterogeneous `Plan::RowSequence([Vortex, Parquet, Iceberg, ORC])`
 //!    Unified `RecordBatchStream`** on NVMe & `s3_50ms`.
 //!
 //! Supports `--only zero_tax`, `--only dyn_filter`, `--only limit`, `--only s7_orc`, `--iters N`.
@@ -1259,7 +1259,7 @@ async fn open_vortex_zoned_plan_sans_io(
         Plan::Indexed { data, .. } => data,
         _ => &raw_plan,
     };
-    if let Plan::Concat(children) = base.as_ref() {
+    if let Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) = base.as_ref() {
         let mut zoned_children = Vec::with_capacity(children.len());
         let mut row_pos = 0u64;
         for child in children {
@@ -1296,7 +1296,10 @@ async fn open_vortex_zoned_plan_sans_io(
             }));
             row_pos = c_end;
         }
-        return Ok(Plan::try_concat(children.dtype().clone(), zoned_children)?);
+        return Ok(Plan::try_from_partitions(
+            children.dtype().clone(),
+            zoned_children,
+        )?);
     }
 
     Ok(raw_plan)
@@ -1858,7 +1861,7 @@ fn run_orc_and_s7_mixed_suite(
     }
 
     println!(
-        "\n--- Part 4B: 4-Format `Plan::Concat([Vortex, Parquet, Iceberg+DV, ORC])` (`997,500` Live Rows) ---"
+        "\n--- Part 4B: 4-Format `Plan::RowSequence([Vortex, Parquet, Iceberg+DV, ORC])` (`997,500` Live Rows) ---"
     );
     println!(
         "{:<34} | {:<9} | {:>8} | {:>9} | {:>5} | {:>10}",
@@ -2064,7 +2067,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
             }))));
         }
 
-        let plan = Plan::try_concat(orc_dtype.clone(), children)?;
+        let plan = Plan::try_from_partitions(orc_dtype.clone(), children)?;
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
             ScanRequest::new(Arc::clone(&bp)),
@@ -2328,9 +2331,9 @@ async fn bench_four_format_unified_stream(
                 block_cache: Arc::clone(&orc_cache),
             }))));
         }
-        let orc_plan = Plan::try_concat(orc_dtype.clone(), orc_morsels)?;
+        let orc_plan = Plan::try_from_partitions(orc_dtype.clone(), orc_morsels)?;
 
-        let unified_root = Plan::try_concat(
+        let unified_root = Plan::try_from_partitions(
             orc_dtype.clone(),
             vec![vx_plan, pq_plan, ice_plan, orc_plan],
         )?;
@@ -2549,7 +2552,7 @@ fn attach_dv_to_plan(plan: &Arc<Plan>, dv: &RowSet) -> Arc<Plan> {
         Plan::Indexed { data, .. } => data,
         _ => plan,
     };
-    if let Plan::Concat(children) = base.as_ref() {
+    if let Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) = base.as_ref() {
         let mut out_children = Vec::with_capacity(children.len());
         let mut offset = 0u64;
         for child in children {
@@ -2570,7 +2573,7 @@ fn attach_dv_to_plan(plan: &Arc<Plan>, dv: &RowSet) -> Arc<Plan> {
                 }));
             }
         }
-        return Plan::concat(children.dtype().clone(), out_children);
+        return Plan::from_partitions(children.dtype().clone(), out_children);
     }
     Arc::new(Plan::Deleted {
         data: Arc::clone(base),
@@ -2669,7 +2672,7 @@ fn collect_leaf_requests(
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_leaf_requests(data, cols, out)?;
         }
-        Plan::Concat(children) => {
+        Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {
             for c in children {
                 collect_leaf_requests(c, cols, out)?;
             }

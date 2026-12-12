@@ -2155,7 +2155,7 @@ fn attach_dv_per_morsel(plan: &Arc<Plan>, dv: &RowSet) -> Arc<Plan> {
         Plan::Indexed { data, .. } => data,
         _ => plan,
     };
-    if let Plan::Concat(children) = base.as_ref() {
+    if let Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) = base.as_ref() {
         let mut out_children = Vec::with_capacity(children.len());
         let mut offset = 0u64;
         for child in children {
@@ -2176,7 +2176,7 @@ fn attach_dv_per_morsel(plan: &Arc<Plan>, dv: &RowSet) -> Arc<Plan> {
                 }));
             }
         }
-        return Plan::concat(children.dtype().clone(), out_children);
+        return Plan::from_partitions(children.dtype().clone(), out_children);
     }
     Arc::new(Plan::Deleted {
         data: Arc::clone(base),
@@ -2296,7 +2296,7 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
             }));
         }
 
-        let root_plan = Plan::try_concat(dt.clone(), children)?;
+        let root_plan = Plan::try_from_partitions(dt.clone(), children)?;
 
         // Drive `Splitter` with `Blueprint(l_shipdate >= 10400)`: prunes 9 of 10 data files BEFORE touching DVs!
         let mut splitter = Scan::splitter(root_plan, 4)
@@ -2325,7 +2325,7 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
 
         // Scan surviving splits!
         let split_plans: Vec<Arc<Plan>> = splits.into_iter().map(|s| s.plan).collect();
-        let surv_root = Plan::try_concat(dt.clone(), split_plans)?;
+        let surv_root = Plan::try_from_partitions(dt.clone(), split_plans)?;
         let field = build_arrow_target_field_fast(vx_session, &dt, &[0, 1, 2])?;
         let scan = Arc::new(Scan::open_with_scheduler(
             surv_root,
@@ -2789,7 +2789,7 @@ fn collect_announce_reads(
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }
-        Plan::Concat(children) => {
+        Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {
             for c in children {
                 collect_announce_reads(c, cols, out)?;
             }

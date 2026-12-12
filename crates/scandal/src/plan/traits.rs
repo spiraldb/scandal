@@ -35,6 +35,7 @@ pub use vortex_array::scalar_fn::{
 use vortex_array::{ArrayRef, Columnar, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
+use super::RowSpan;
 use crate::compile::evidence::ZoneFacts;
 use crate::format::{PlanPart, ScanRequest, ZoneAnswers, ZoneGrain};
 pub use vortex_expr::{
@@ -165,20 +166,7 @@ impl ConjunctSatisfaction {
             Self::All => Self::All,
             Self::AllAtGen(g) => Self::AllAtGen(*g),
             Self::Partial(sat) => {
-                let clipped = sat.intersect(&RowSet::from_range(offset..end));
-                if clipped.is_empty() {
-                    return Self::None;
-                }
-                let shifted = if offset == 0 {
-                    clipped
-                } else {
-                    let runs: Vec<Range<u64>> = clipped
-                        .to_runs_vec()
-                        .into_iter()
-                        .map(|r| (r.start - offset)..(r.end - offset))
-                        .collect();
-                    RowSet::from_ranges(runs)
-                };
+                let shifted = RowSpan::new(offset..end).local_selection(sat);
                 let relevant = shifted.intersect(local_live);
                 if relevant.is_empty() {
                     Self::None
@@ -2021,14 +2009,11 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     }
 }
 
-/// Synchronous, random-access sequence of child [`Plan`]s materialized on demand as workers claim
-/// indices from a `Cursor`.
-///
-/// Unlike [`LazyNode`] (which is for I/O-bearing metadata/footer expansion), `PlanSequence` backs
-/// already-in-memory multi-window layouts (such as large `StructLayout`s) in $O(1)$ at `open()`
-/// with zero upfront `Vec<Arc<Plan>>` allocation, zero batch/threshold magic constants, full
-/// `N`-worker bisect-on-steal parallelism, and late runtime [`super::ScanQuery`] pushdown.
-pub trait PlanSequence: Send + Sync + fmt::Debug + 'static {
+/// A format directory with addressable physical partitions. Accessors
+/// describe resident metadata. Materialization constructs a descriptor
+/// synchronously and can return a [`LazyNode`] for subsequent I/O.
+/// The declared physical span is independent of any query's pruning.
+pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
     /// Can materializing a child introduce a new file to open? The conservative
     /// default reserves discovery capacity before materialization. Formats
     /// exposing only chunks of an open file can split those chunks directly.

@@ -43,7 +43,7 @@ impl Blueprint {
     ///
     /// Used both to refresh zone-pruning proofs (`falsify_proof`) when `dyn_gen` advances and to
     /// populate live concrete predicates in [`crate::plan::ScanQuery::filters`] for `LazyNode` /
-    /// `PlanSequence` expansion.
+    /// `PartitionSource` expansion.
     #[must_use]
     pub fn snapshot_dynamic_expr(expr: &BoundExpression) -> BoundExpression {
         if DynamicExprUpdates::new(expr).is_none() {

@@ -57,8 +57,8 @@ pub(crate) use self::project::{
 };
 pub(crate) use self::rows::{
     col_mask_contains_path, dtype_contains_list, masks_for_plan, narrow_active_rows,
-    peel_dict_plan, resolve_path_in_plan, resolve_path_in_struct_ref, slice_and_shift_rows,
-    step_list_element_masks, subset_positional_mask,
+    peel_dict_plan, resolve_path_in_plan, resolve_path_in_struct_ref, step_list_element_masks,
+    subset_positional_mask,
 };
 
 /// Result of one non-blocking planning step (`Worker::poll()`).

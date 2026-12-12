@@ -12,7 +12,7 @@ use crate::plan::{Field, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, Ro
 
 use super::{
     LeaseRuntime, LeaseState, PlanPath, PlanStep, ResolvedListOffsets, decode_plan_at_plan_path,
-    dtype_contains_list, slice_and_shift_rows, step_list_element_masks,
+    dtype_contains_list, step_list_element_masks,
 };
 
 #[expect(clippy::too_many_arguments)]
@@ -90,88 +90,22 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
             }
             Ok(resolved_any)
         }
-        Plan::Sequence(seq) => {
-            let Some(bounds) = rows.bounds() else {
-                return Ok(false);
-            };
+        Plan::RowSequence(seq) => {
             let mut resolved_any = false;
-            let start_idx = seq
-                .child_index_at_row(bounds.start)
-                .unwrap_or(seq.region_count());
-            for i in start_idx..seq.region_count() {
-                let cr = seq.child_row_range(i);
-                if cr.start >= bounds.end {
-                    break;
-                }
-                let shifted = slice_and_shift_rows(rows, &bounds, cr.start, cr.end);
-                if !shifted.is_empty() {
-                    let child = seq.materialize(i, None)?;
-                    let child_plan_path = plan_path.push(PlanStep::Child(i));
-                    if resolve_ready_lists_at_plan_path(
-                        state,
-                        runtime,
-                        &child,
-                        &shifted,
-                        masks,
-                        &child_plan_path,
-                        is_root,
-                        bufs,
-                        exec_ctx,
-                    )? {
-                        resolved_any = true;
-                    }
-                }
-            }
-            Ok(resolved_any)
-        }
-        Plan::Concat(children) => {
-            if children.len() == 1 {
-                let child_plan_path = plan_path.push(PlanStep::Child(0));
-                return resolve_ready_lists_at_plan_path(
+            for part in seq.selected(rows) {
+                let part = part?;
+                let child = part.materialize(None)?;
+                resolved_any |= resolve_ready_lists_at_plan_path(
                     state,
                     runtime,
-                    &children[0],
-                    rows,
+                    &child,
+                    &part.rows,
                     masks,
-                    &child_plan_path,
+                    &plan_path.push(PlanStep::Child(part.index)),
                     is_root,
                     bufs,
                     exec_ctx,
-                );
-            }
-            let Some(bounds) = rows.bounds() else {
-                return Ok(false);
-            };
-            let mut offset = 0_u64;
-            let mut resolved_any = false;
-            for (i, child) in children.iter().enumerate() {
-                let child_len = child.row_count();
-                let end = offset.saturating_add(child_len);
-                if end <= bounds.start {
-                    offset = end;
-                    continue;
-                }
-                if offset >= bounds.end {
-                    break;
-                }
-                let shifted = slice_and_shift_rows(rows, &bounds, offset, end);
-                if !shifted.is_empty() {
-                    let child_plan_path = plan_path.push(PlanStep::Child(i));
-                    if resolve_ready_lists_at_plan_path(
-                        state,
-                        runtime,
-                        child,
-                        &shifted,
-                        masks,
-                        &child_plan_path,
-                        is_root,
-                        bufs,
-                        exec_ctx,
-                    )? {
-                        resolved_any = true;
-                    }
-                }
-                offset = end;
+                )?;
             }
             Ok(resolved_any)
         }

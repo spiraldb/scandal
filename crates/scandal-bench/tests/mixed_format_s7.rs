@@ -1,5 +1,5 @@
 //! `S7` Mixed-Format Single-Query Proof ($M + N$):
-//! Executes ONE `scandal::Scan` over a `Plan::Concat` combining:
+//! Executes ONE `scandal::Scan` over a `Plan::RowSequence` combining:
 //!   1. A real Vortex file (`VortexFormat`)
 //!   2. A real Parquet file (`ParquetFormat`)
 //!   3. An Iceberg `Plan::Deleted` child (`PuffinDvSource`)
@@ -324,9 +324,10 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
         )),
     });
 
-    // Combine all 4 formats in ONE Plan::Concat and ONE Scan!
+    // Combine all 4 formats in ONE Plan::RowSequence and ONE Scan!
     let bp = Arc::new(Blueprint::project_all(&struct_dtype, None));
-    let combined_plan = Plan::concat(struct_dtype, vec![vx_plan, pq_plan, ice_plan, orc_plan]);
+    let combined_plan =
+        Plan::from_partitions(struct_dtype, vec![vx_plan, pq_plan, ice_plan, orc_plan]);
     let scan = Scan::open_with_scheduler(
         combined_plan,
         ScanRequest::new(bp),

@@ -6,7 +6,7 @@
 //!   `_file_name`, missing `NULL`, Iceberg v3 `initial-default`) with 0-I/O `falsify` pruning
 //!   and `satisfy` filter elision.
 //! - [`RowIdLeaf`]: zero-I/O virtual lineage / Iceberg v3 `_row_id` (`base_row_id + row_ordinal`),
-//!   exact across zone pruning, `Plan::Deleted`, and `Plan::Concat` work-stealing.
+//!   exact across zone pruning, `Plan::Deleted`, and `Plan::RowSequence` work-stealing.
 //! - [`CastLeaf`] & [`RemapFieldTable`]: `O(K)` table-to-file schema evolution (field-ID remapping,
 //!   type widening `Int32 -> Int64` / `Float32 -> Float64`, missing defaults, and `_row_id` injection).
 
@@ -266,7 +266,7 @@ fn is_float_nan(s: &Scalar) -> bool {
 ///
 /// Because `Plan::Indexed`, `Plan::Deleted`, and late-materialization filters preserve uncompacted
 /// file-local `[0..row_count)` row ordinals inside `RowSet`, `RowIdLeaf` produces exact row
-/// lineage across zone pruning, deletion vectors, and `Plan::Concat` work-stealing.
+/// lineage across zone pruning, deletion vectors, and `Plan::RowSequence` work-stealing.
 #[derive(Clone, Debug)]
 pub struct RowIdLeaf {
     base_row_id: u64,
@@ -435,7 +435,7 @@ impl CastLeaf {
     /// - Returns `Arc::clone(plan)` unchanged when a [`Plan::Leaf`] already matches `target_dtype`.
     /// - Pushes the cast onto `values` inside [`Plan::Dict`] (casting $D$ dictionary entries
     ///   instead of $N$ row codes!).
-    /// - Preserves [`Plan::Indexed`], [`Plan::Deleted`], and [`Plan::Concat`] wrappers transparently.
+    /// - Preserves [`Plan::Indexed`], [`Plan::Deleted`], and [`Plan::RowSequence`] wrappers transparently.
     pub fn wrap_plan(plan: &Arc<Plan>, target_dtype: DType) -> VortexResult<Arc<Plan>> {
         match plan.as_ref() {
             Plan::Leaf(leaf) => {
@@ -471,14 +471,18 @@ impl CastLeaf {
                 data: Self::wrap_plan(data, target_dtype)?,
                 deletes: Arc::clone(deletes),
             })),
-            Plan::Concat(children) => {
+            Plan::RowSequence(crate::plan::RowSequence::Stored(children)) => {
                 let mut new_children = Vec::with_capacity(children.len());
                 for c in children {
                     new_children.push(Self::wrap_plan(c, target_dtype.clone())?);
                 }
-                Plan::try_concat(target_dtype, new_children)
+                Plan::try_from_partitions(target_dtype, new_children)
             }
-            Plan::Sequence(seq) if seq.dtype() == &target_dtype => Ok(Arc::clone(plan)),
+            Plan::RowSequence(crate::plan::RowSequence::OnDemand(seq))
+                if seq.dtype() == &target_dtype =>
+            {
+                Ok(Arc::clone(plan))
+            }
             Plan::Struct { fields, .. } if fields.dtype() == &target_dtype => Ok(Arc::clone(plan)),
             Plan::List { dtype, .. } if dtype == &target_dtype => Ok(Arc::clone(plan)),
             Plan::Nested(node) if node.dtype() == &target_dtype => Ok(Arc::clone(plan)),

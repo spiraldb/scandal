@@ -371,7 +371,7 @@ impl V3FileScan {
     }
 }
 
-/// One multi-file table scan backed by a single `scandal` [`Scan`] over `Plan::Concat` of
+/// One multi-file table scan backed by a single `scandal` [`Scan`] over `Plan::RowSequence` of
 /// lazy per-file nodes, reading metadata and data through DuckDB's [`DuckDbIo`].
 pub(crate) struct V3TableScan {
     scan: Arc<Scan>,
@@ -805,7 +805,7 @@ mod tests {
         );
         assert!(
             saw_positive_mid_scan,
-            "progress must advance above 0% after lazy files expand into Plan::Sequence"
+            "progress must advance above 0% after lazy files expand into Plan::RowSequence"
         );
         assert!((table_scan.progress() - 100.0).abs() < f64::EPSILON);
         // Only the next snapshot sees the file opened by this execution.
@@ -931,7 +931,7 @@ mod tests {
             "peer threads stay gated at 1 until Plan::Lazy expands"
         );
 
-        // Step w0 once to expand `Plan::Lazy` into a multi-chunk `Plan::Sequence`.
+        // Step w0 once to expand `Plan::Lazy` into a multi-chunk `Plan::RowSequence`.
         match lazy_v3.next_array(&mut w0, Waiting::Block) {
             Polled::Blocked(IoWait::Reads(mut tasks)) => {
                 for task in &mut tasks {

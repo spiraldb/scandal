@@ -1,0 +1,113 @@
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use futures::FutureExt;
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::listview::ListViewArrayExt;
+use vortex_array::arrays::{ListViewArray, PrimitiveArray};
+use vortex_array::dtype::{DType, FieldMask, Nullability, PType};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
+
+use scandal::SegmentBudget;
+use scandal::io::{IoLimits, IoScheduler};
+use scandal::kernel::{LateMatCostGate, LateMaterializationMode, RowSet};
+use scandal::plan::{IoCx, NestedNode, PartitionSource, Plan, RowIdLeaf, ScanQuery};
+
+use super::VortexListViewNestedNode;
+
+static ELEMENT_DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
+
+#[derive(Debug, Default)]
+struct SparseElements {
+    lookups: AtomicUsize,
+    prune_first: bool,
+}
+
+impl PartitionSource for SparseElements {
+    fn region_count(&self) -> usize {
+        4096
+    }
+
+    fn row_count(&self) -> u64 {
+        self.region_count() as u64 * 4
+    }
+
+    fn dtype(&self) -> &DType {
+        &ELEMENT_DTYPE
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        let start = idx as u64 * 4;
+        start..start + 4
+    }
+
+    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        match idx {
+            1023 if self.prune_first => Ok(Arc::new(Plan::Empty {
+                dtype: self.dtype().clone(),
+            })),
+            1023 | 1024 => Ok(RowIdLeaf::new(idx as u64 * 4, 4).into_plan()),
+            _ => vortex_bail!("resolved unrelated element partition {idx}"),
+        }
+    }
+}
+
+fn read_boundary(
+    source: Arc<SparseElements>,
+    mode: LateMaterializationMode,
+    budget: Option<SegmentBudget>,
+) -> VortexResult<Vec<u64>> {
+    let session = crate::tests::make_vortex_session();
+    let mut ctx = session.create_execution_ctx();
+    let node = VortexListViewNestedNode {
+        row_count: 1,
+        dtype: DType::List(Arc::new(source.dtype().clone()), Nullability::NonNullable),
+        elements: Plan::from_partition_source(source),
+        offsets: RowIdLeaf::new(4095, 1).into_plan(),
+        sizes: RowIdLeaf::new(2, 1).into_plan(),
+        validity: None,
+        session: session.clone(),
+    };
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), budget));
+    let scope = scheduler.scope();
+    let mut io_session = scope.session();
+    let mut io = IoCx::new(&scope, &mut io_session);
+    io.set_late_mat_gate(LateMatCostGate::new().with_mode(mode));
+    let result = node
+        .execute(&RowSet::from_range(0..1), &[FieldMask::All], &mut io)
+        .now_or_never()
+        .ok_or_else(|| vortex_err!("row ID elements unexpectedly blocked"))??;
+    let list = result.execute::<ListViewArray>(&mut ctx)?;
+    let values = list
+        .list_elements_at(0, &mut ctx)?
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    Ok(values.as_slice::<u64>().to_vec())
+}
+
+#[test]
+fn deferred_elements_seek_directly_to_the_view() -> VortexResult<()> {
+    for (mode, budget) in [
+        (LateMaterializationMode::AlwaysLate, None),
+        (
+            LateMaterializationMode::Adaptive,
+            Some(SegmentBudget::new(0)),
+        ),
+    ] {
+        let source = Arc::new(SparseElements::default());
+        assert_eq!(read_boundary(source.clone(), mode, budget)?, [4095, 4096]);
+        assert!(source.lookups.load(Ordering::Relaxed) < 100);
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_elements_cannot_shift_the_next_partition_into_their_place() {
+    let source = Arc::new(SparseElements {
+        prune_first: true,
+        ..Default::default()
+    });
+    let result = read_boundary(source, LateMaterializationMode::AlwaysLate, None);
+    assert!(result.is_err());
+}

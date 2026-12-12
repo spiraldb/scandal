@@ -1,11 +1,13 @@
-//! Coarse lock-amortized `Frontier` (`Scout` back / pruned `Lease` front) with `ConcatRun` bisect-on-steal.
+//! Coarse lock-amortized `Frontier` (`Scout` back / pruned `Lease` front) with `PartitionRun` bisect-on-steal.
 
 mod admission;
 mod discovery;
 pub(crate) use discovery::DiscoveryClaim;
 mod prefix;
+mod run;
 pub(crate) use admission::{LazyScoutPermit, RegionContext};
 pub(crate) use prefix::PrefixWork;
+pub use run::PartitionRun;
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -15,21 +17,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 
-use vortex_array::dtype::DType;
-use vortex_error::{VortexResult, vortex_err};
-
-use crate::kernel::Cursor;
-use crate::plan::{
-    Concat, ConjunctSatisfaction, EvidenceSource, Plan, PlanSequence, RowSet, ScanQuery,
-    SeekGranularity,
-};
+use crate::plan::{ConjunctSatisfaction, EvidenceSource, Plan, RowSet, SeekGranularity};
 use crate::sync::{WaitQueue, Waiter};
 
 /// Inline-allocated per-conjunct satisfaction vector (`0` heap allocs for `<= 8` conjuncts on `None`/`All`).
 pub type SatisfactionVec = SmallVec<[ConjunctSatisfaction; 8]>;
 
 /// Retained outer [`EvidenceSource`] anchored at its global `base_row_offset` so descendant
-/// [`Scout`]s, [`ConcatRun`]s, and [`Lease`]s can re-evaluate dynamic conjunct zone proofs
+/// [`Scout`]s, [`PartitionRun`]s, and [`Lease`]s can re-evaluate dynamic conjunct zone proofs
 /// whenever dynamic filter versions advance mid-scan (`P1-11`).
 #[derive(Clone, Debug)]
 pub(crate) struct RetainedEvidence {
@@ -101,293 +96,12 @@ pub enum FrontierWork {
     Scout(Scout),
 }
 
-/// Visiting a concat changes only the ordinal mapping. Even a priority
-/// permutation shares the original physical child table and offsets.
-#[derive(Clone, Debug)]
-enum VisitOrder {
-    Forward,
-    Reverse,
-    Priority(Arc<[usize]>),
-}
-
-impl VisitOrder {
-    fn index(&self, len: usize, ordinal: usize) -> usize {
-        match self {
-            Self::Forward => ordinal,
-            Self::Reverse => len - 1 - ordinal,
-            Self::Priority(indices) => indices[ordinal],
-        }
-    }
-}
-
-/// Backing child source for a [`ConcatRun`].
-#[derive(Clone, Debug)]
-enum RunSource {
-    Eager {
-        base_offset: u64,
-        children: Concat,
-        order: VisitOrder,
-    },
-    Sequence {
-        base_offset: u64,
-        sequence: Arc<dyn PlanSequence>,
-        selection: Option<Arc<SequenceSelection>>,
-    },
-}
-
-/// Selection in the original sequence's row coordinates, shared across stolen cursors.
-#[derive(Debug)]
-pub(crate) struct SequenceSelection {
-    /// Global start of the first retained child, computed outside the frontier lock.
-    first_start: u64,
-    pub(crate) live_rows: RowSet,
-    pub(crate) has_opaque_deletes: bool,
-}
-
-/// Shared multi-child run with a bisectable execution cursor.
-#[derive(Debug)]
-pub struct ConcatRun {
-    pub cursor: Cursor,
-    pub initial_len: usize,
-    /// At least one child may need a discovery grant before expansion.
-    pub is_lazy_parent: bool,
-    source: RunSource,
-    pub owned: AtomicBool,
-    pub(crate) satisfaction: SatisfactionVec,
-    retained_evidence: RegionContext,
-    grant: Option<Arc<Mutex<admission::RunGrant>>>,
-}
-
-impl ConcatRun {
-    /// Root, resident and newly discovered partitions all use the same
-    /// translation from physical ordinals to traversal order.
-    pub(super) fn for_plan(
-        start: u64,
-        plan: &Plan,
-        reverse: bool,
-        priority: Option<&super::PriorityOrder>,
-    ) -> Option<Self> {
-        match plan {
-            Plan::Concat(children) if children.len() > 1 => Some(Self::from_concat(
-                start,
-                children,
-                reverse,
-                priority,
-                SeekGranularity::Row,
-            )),
-            Plan::Sequence(seq) if seq.region_count() > 1 => {
-                let sequence: Arc<dyn PlanSequence> = if reverse {
-                    Arc::new(super::driver::ReversedPlanSequence::new(Arc::clone(seq)))
-                } else {
-                    Arc::clone(seq)
-                };
-                Some(Self::from_sequence(start, sequence, SeekGranularity::Row))
-            }
-            _ => None,
-        }
-    }
-
-    /// Bind traversal order without copying children or rebuilding their offsets.
-    #[must_use]
-    pub fn from_concat(
-        base_offset: u64,
-        children: &Concat,
-        reverse: bool,
-        priority: Option<&super::PriorityOrder>,
-        seek_granularity: SeekGranularity,
-    ) -> Self {
-        let order = if reverse {
-            VisitOrder::Reverse
-        } else if let Some(indices) = priority.and_then(|p| p.order_concat_children(children)) {
-            VisitOrder::Priority(indices)
-        } else {
-            VisitOrder::Forward
-        };
-        Self {
-            cursor: Cursor::new(0, children.len(), seek_granularity),
-            initial_len: children.len(),
-            is_lazy_parent: children.unopened_files() > 0,
-            source: RunSource::Eager {
-                base_offset,
-                children: children.clone(),
-                order,
-            },
-            owned: AtomicBool::new(false),
-            satisfaction: SatisfactionVec::new(),
-            retained_evidence: RegionContext::default(),
-            grant: None,
-        }
-    }
-
-    /// Creates a new `ConcatRun` over a lazy synchronous [`PlanSequence`] with zero upfront child
-    /// or range allocation.
-    #[must_use]
-    pub fn from_sequence(
-        base_offset: u64,
-        sequence: Arc<dyn PlanSequence>,
-        seek_granularity: SeekGranularity,
-    ) -> Self {
-        let count = sequence.region_count();
-        Self {
-            cursor: Cursor::new(0, count, seek_granularity),
-            initial_len: count,
-            is_lazy_parent: sequence.may_open_files(),
-            source: RunSource::Sequence {
-                base_offset,
-                sequence,
-                selection: None,
-            },
-            owned: AtomicBool::new(false),
-            satisfaction: SatisfactionVec::new(),
-            retained_evidence: RegionContext::default(),
-            grant: None,
-        }
-    }
-
-    /// Restrict the cursor before granting or publishing work. Keep the original
-    /// child ordinals so splitting, materialization and proof slicing agree.
-    /// Return whole-child coverage in traversal order for ordered gap retirement.
-    pub(crate) fn with_selection(
-        mut self,
-        live_rows: RowSet,
-        has_opaque_deletes: bool,
-        reverse: bool,
-    ) -> VortexResult<(Self, Range<u64>)> {
-        let RunSource::Sequence {
-            base_offset,
-            sequence,
-            selection,
-        } = &mut self.source
-        else {
-            return Err(vortex_err!("expected a virtual sequence"));
-        };
-        let total = sequence.row_count();
-        let Some(mut bounds) = live_rows.bounds() else {
-            return Err(vortex_err!("expected a nonempty sequence selection"));
-        };
-        if bounds.end > total {
-            return Err(vortex_err!("selection exceeds sequence extent"));
-        }
-        if reverse {
-            bounds = total - bounds.end..total - bounds.start;
-        }
-        let locate = |row| {
-            sequence
-                .child_index_at_row(row)
-                .ok_or_else(|| vortex_err!("no sequence child covers row {row}"))
-        };
-        let mut covered = 0..total;
-        if bounds != covered {
-            let first = locate(bounds.start)?;
-            let last = if bounds.end - bounds.start == 1 {
-                first
-            } else {
-                locate(bounds.end - 1)?
-            };
-            self.cursor = Cursor::new(first, last + 1, self.cursor.granularity());
-            covered = sequence.child_row_range(first).start..sequence.child_row_range(last).end;
-        }
-        let covered =
-            base_offset.saturating_add(covered.start)..base_offset.saturating_add(covered.end);
-        *selection = Some(Arc::new(SequenceSelection {
-            first_start: covered.start,
-            live_rows,
-            has_opaque_deletes,
-        }));
-        Ok((self, covered))
-    }
-
-    /// Map a reverse scan's reflected child range back to physical row coordinates
-    /// before slicing both the selection and its ancestor predicate proofs.
-    pub(crate) fn child_selection(
-        &self,
-        idx: usize,
-        reverse: bool,
-    ) -> Option<(Range<u64>, &SequenceSelection)> {
-        let RunSource::Sequence {
-            sequence,
-            selection: Some(selection),
-            ..
-        } = &self.source
-        else {
-            return None;
-        };
-        let mut range = sequence.child_row_range(idx);
-        if reverse {
-            let rows = sequence.row_count();
-            range = rows - range.end..rows - range.start;
-        }
-        Some((range, selection))
-    }
-
-    #[must_use]
-    pub(crate) fn with_satisfaction(mut self, satisfaction: SatisfactionVec) -> Self {
-        self.satisfaction = satisfaction;
-        self
-    }
-
-    /// Returns the global row range for child `idx`, or `None` if out of bounds.
-    #[must_use]
-    pub fn row_range(&self, idx: usize) -> Option<Range<u64>> {
-        if idx >= self.initial_len {
-            return None;
-        }
-        let (base, range) = match &self.source {
-            RunSource::Eager {
-                base_offset,
-                children,
-                order,
-            } => {
-                let mut range = children.scheduling_range(order.index(children.len(), idx));
-                if matches!(order, VisitOrder::Reverse) {
-                    let rows = children.domain().estimate();
-                    range = rows - range.end..rows - range.start;
-                }
-                (*base_offset, range)
-            }
-            RunSource::Sequence {
-                base_offset,
-                sequence,
-                ..
-            } => (*base_offset, sequence.child_row_range(idx)),
-        };
-        Some(base.saturating_add(range.start)..base.saturating_add(range.end))
-    }
-
-    /// Returns the `DType` if this run is backed by a [`PlanSequence`].
-    #[must_use]
-    pub fn sequence_dtype(&self) -> Option<&DType> {
-        match &self.source {
-            RunSource::Eager { .. } => None,
-            RunSource::Sequence { sequence, .. } => Some(sequence.dtype()),
-        }
-    }
-
-    /// Materializes `(row_range, plan)` for child `idx`, forwarding `query` to [`PlanSequence`].
-    pub fn materialize_child(
-        &self,
-        idx: usize,
-        query: Option<&ScanQuery>,
-    ) -> VortexResult<Option<(Range<u64>, Arc<Plan>)>> {
-        let Some(range) = self.row_range(idx) else {
-            return Ok(None);
-        };
-        let child = match &self.source {
-            RunSource::Eager {
-                children, order, ..
-            } => Arc::clone(&children[order.index(children.len(), idx)]),
-            RunSource::Sequence { sequence, .. } => sequence.materialize(idx, query)?,
-        };
-        Ok(Some((range, child)))
-    }
-}
-
 #[derive(Debug, Default)]
 struct FrontierState {
     prefix: prefix::PrefixQueue,
     discovery: discovery::Discovery,
     queue: VecDeque<(FrontierWork, SatisfactionVec, RegionContext)>,
-    runs: Vec<Arc<ConcatRun>>,
+    runs: Vec<Arc<PartitionRun>>,
     active_scouts: usize,
     closed: bool,
     returned: Vec<super::worker::Handoff>,
@@ -407,7 +121,7 @@ impl FrontierState {
     }
 }
 
-/// Coarse lock-amortized `Frontier` (`Lease`s at front, `Scout`s at back, `ConcatRun`s for bisect-on-steal).
+/// Coarse lock-amortized `Frontier` (`Lease`s at front, `Scout`s at back, `PartitionRun`s for bisect-on-steal).
 ///
 /// `queue`, `runs`, and `active_scouts` live inside a single coarse [`Mutex`] (touched once per
 /// chunk/scout), making `pop_with_satisfaction`, `push_*`, `finish_scout`, and `is_exhausted`
@@ -505,8 +219,8 @@ impl Frontier {
         let _ = self.waiters.notify_one();
     }
 
-    /// Registers a multi-child `ConcatRun` for `Cursor::claim_next` + `try_split` stealing.
-    pub fn push_concat_run(&self, run: Arc<ConcatRun>) {
+    /// Registers a multi-child `PartitionRun` for `Cursor::claim_next` + `try_split` stealing.
+    pub fn push_partition_run(&self, run: Arc<PartitionRun>) {
         let mut state = self.state.lock();
         if state.closed {
             return;
@@ -573,14 +287,14 @@ impl Frontier {
         self.pop_front_if(|_, _| true)
     }
 
-    /// Claims an unowned `ConcatRun` first, or bisect-steals the owned `ConcatRun` with the
+    /// Claims an unowned `PartitionRun` first, or bisect-steals the owned `PartitionRun` with the
     /// maximum remaining items (`>= 2`), strictly preferring outer `is_lazy_parent` file runs
     /// over already-open intra-file chunk runs so multi-file scans preserve per-worker file
     /// locality (`GroupValuesBytesView`) until the end-of-table tail!
     /// Unordered discovery has a separate queue and never participates in stealing.
-    /// Returns `(ConcatRun, was_stolen)`.
+    /// Returns `(PartitionRun, was_stolen)`.
     #[must_use]
-    pub fn steal_run(&self) -> Option<(Arc<ConcatRun>, bool)> {
+    pub fn steal_run(&self) -> Option<(Arc<PartitionRun>, bool)> {
         let mut state = self.state.lock();
         state.runs.retain(|r| r.cursor.remaining() > 0);
         Self::try_steal_tier(&mut state.runs, true)
@@ -588,9 +302,9 @@ impl Frontier {
     }
 
     fn try_steal_tier(
-        runs: &mut Vec<Arc<ConcatRun>>,
+        runs: &mut Vec<Arc<PartitionRun>>,
         lazy_tier: bool,
-    ) -> Option<(Arc<ConcatRun>, bool)> {
+    ) -> Option<(Arc<PartitionRun>, bool)> {
         for run in runs.iter() {
             if run.is_lazy_parent == lazy_tier
                 && run.cursor.remaining() > 0
@@ -620,16 +334,7 @@ impl Frontier {
             };
             let run = Arc::clone(&runs[idx]);
             if let Some(stolen_cursor) = run.cursor.try_split() {
-                let stolen_run = Arc::new(ConcatRun {
-                    cursor: stolen_cursor,
-                    initial_len: run.initial_len,
-                    is_lazy_parent: run.is_lazy_parent,
-                    source: run.source.clone(),
-                    owned: AtomicBool::new(true),
-                    satisfaction: run.satisfaction.clone(),
-                    retained_evidence: run.retained_evidence.clone(),
-                    grant: run.grant.clone(),
-                });
+                let stolen_run = Arc::new(run.split(stolen_cursor));
                 runs.push(Arc::clone(&stolen_run));
                 return Some((stolen_run, true));
             }
@@ -777,21 +482,15 @@ mod tests {
     use vortex_array::dtype::{DType, Nullability, PType};
     use vortex_error::VortexResult;
 
-    use super::{ConcatRun, DiscoveryClaim, Frontier};
-    use crate::plan::{IoCx, LazyNode, Plan, SeekGranularity};
+    use super::{DiscoveryClaim, Frontier, PartitionRun};
+    use crate::plan::{IoCx, LazyNode, Plan, RowSet, SeekGranularity};
 
-    fn run(children: Vec<Arc<Plan>>, granularity: SeekGranularity) -> Arc<ConcatRun> {
-        let plan = Plan::concat(children[0].dtype().clone(), children);
-        let Plan::Concat(children) = plan.as_ref() else {
+    fn run(children: Vec<Arc<Plan>>, granularity: SeekGranularity) -> Arc<PartitionRun> {
+        let plan = Plan::from_partitions(children[0].dtype().clone(), children);
+        let Plan::RowSequence(sequence) = plan.as_ref() else {
             panic!("expected partitions")
         };
-        Arc::new(ConcatRun::from_concat(
-            0,
-            children,
-            false,
-            None,
-            granularity,
-        ))
+        Arc::new(PartitionRun::from_sequence(0, sequence, false, granularity))
     }
 
     #[derive(Debug)]
@@ -828,12 +527,15 @@ mod tests {
             crate::plan::ConstantLeaf::new(vortex_array::scalar::Scalar::from(0_i32), rows)
                 .into_plan()
         });
-        let plan = Plan::concat(children[0].dtype().clone(), Vec::from(children));
-        let Plan::Concat(children) = plan.as_ref() else {
+        let plan = Plan::from_partitions(children[0].dtype().clone(), Vec::from(children));
+        let Plan::RowSequence(sequence) = plan.as_ref() else {
             panic!("expected partitions")
         };
-        let forward = ConcatRun::from_concat(11, children, false, None, SeekGranularity::Row);
-        let reverse = ConcatRun::from_concat(11, children, true, None, SeekGranularity::Row);
+        let forward = PartitionRun::from_sequence(11, sequence, false, SeekGranularity::Row);
+        let reverse = PartitionRun::from_sequence(11, sequence, true, SeekGranularity::Row);
+        let crate::plan::RowSequence::Stored(children) = sequence else {
+            panic!("expected stored partitions")
+        };
         assert_eq!(Arc::strong_count(&children[2]), 1);
         assert_eq!(forward.row_range(2), Some(13..18));
         for (index, expected) in [11..16, 16..16, 16..18].into_iter().enumerate() {
@@ -841,6 +543,36 @@ mod tests {
             assert_eq!(range, expected);
             assert!(Arc::ptr_eq(&child, &children[2 - index]));
         }
+    }
+
+    #[test]
+    fn reverse_sparse_steal_keeps_proofs_physical_and_retires_only_the_gap() {
+        let children = [3, 10, 0, 50, 5, 7].map(|rows| {
+            crate::plan::ConstantLeaf::new(vortex_array::scalar::Scalar::from(0_i32), rows)
+                .into_plan()
+        });
+        let plan = Plan::from_partitions(children[0].dtype().clone(), Vec::from(children));
+        let (run, covered) = PartitionRun::for_plan(100, &plan, true, None)
+            .unwrap()
+            .with_selection(RowSet::from_indices(vec![4, 66]), true)
+            .unwrap();
+        // The retained physical children are 3..13 and 63..68 in a 75-row parent.
+        assert_eq!(covered, 107..172);
+        let tail = run.split(run.cursor.try_split().unwrap());
+        let first = run.cursor.claim_next().unwrap();
+        let last = tail.cursor.claim_next().unwrap();
+        assert_eq!(run.row_range(first), Some(107..112));
+        assert_eq!(run.gap_after(first), Some(112..162));
+        assert_eq!(tail.row_range(last), Some(162..172));
+        assert_eq!(tail.gap_after(last), None);
+        assert_eq!(
+            run.child_selection(first).unwrap(),
+            Some((63..68, RowSet::from_range(3..4), true))
+        );
+        assert_eq!(
+            tail.child_selection(last).unwrap(),
+            Some((3..13, RowSet::from_range(1..2), true))
+        );
     }
 
     #[test]
@@ -852,13 +584,13 @@ mod tests {
             })
             .collect();
         let frontier = Frontier::new();
-        frontier.push_concat_run(run(children, SeekGranularity::Row));
+        frontier.push_partition_run(run(children, SeekGranularity::Row));
 
         let mut runs = Vec::with_capacity(18);
         for i in 0..18 {
             let (run, stolen) = frontier.steal_run().expect("run available");
             assert_eq!(stolen, i > 0);
-            assert_eq!(run.initial_len, 100);
+            assert_eq!(run.visit_count, 100);
             runs.push(run);
         }
 
@@ -911,7 +643,7 @@ mod tests {
         let chunk = crate::plan::ConstantLeaf::new(vortex_array::scalar::Scalar::from(0_i32), 1)
             .into_plan();
         let frontier = Frontier::new();
-        frontier.push_concat_run(run(vec![chunk; 4], SeekGranularity::RowGroup));
+        frontier.push_partition_run(run(vec![chunk; 4], SeekGranularity::RowGroup));
         let (owner, _) = frontier.steal_run().expect("owner");
         assert_eq!(owner.cursor.claim_next(), Some(0));
         let (peer, shared) = frontier.steal_run().expect("peer");

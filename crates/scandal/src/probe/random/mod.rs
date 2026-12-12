@@ -14,6 +14,8 @@ pub type RandomProbe = Probe;
 
 #[cfg(test)]
 mod tests {
+    mod sparse;
+
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::{Wake, Waker};
@@ -283,18 +285,27 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let plan = Arc::new(Plan::Indexed {
-            data: Plan::concat(schema, chunks),
+            data: Plan::from_partitions(schema, chunks),
             evidence: Arc::new(ProbeZones(ZoneBounds::Ragged(Arc::from([0..2, 3..4])))),
         });
         let mut probe = Probe::new(plan).with_key_schema(KeySchema::single(FieldId(0)));
+        // Discover the second chunk first. A key wave must fill the gap
+        // without displacing that chunk's local evidence.
         probe
-            .push_wave(ProbeWave::from_scalar_keys([30_i64]))
+            .push_wave(ProbeWave::from_row_ids(vec![RowAddress::global(3)]))
+            .expect("push point");
+        assert!(matches!(
+            probe.step().expect("point"),
+            PointProbeProgress::Batch(_)
+        ));
+        probe
+            .push_wave(ProbeWave::from_scalar_keys([30_i64, 10_i64]))
             .expect("push");
         probe.finish();
         let PointProbeProgress::Batch(batch) = probe.step().expect("step") else {
             panic!("expected Batch");
         };
-        assert_eq!(batch.request_indices, vec![0]);
+        assert_eq!(batch.request_indices, vec![0, 1]);
     }
 
     #[test]
@@ -309,7 +320,7 @@ mod tests {
             dtype: prim_dtype.clone(),
             values: vec![50, 60, 70, 80],
         })));
-        let concat = Plan::concat(prim_dtype.clone(), vec![c0, c1]);
+        let concat = Plan::from_partitions(prim_dtype.clone(), vec![c0, c1]);
 
         // 1. Pure `initial_mask() -> Some(deleted_rows)`: delete row 1 (`20`) and row 6 (`70`).
         let init_calls = Arc::new(AtomicUsize::new(0));

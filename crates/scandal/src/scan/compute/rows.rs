@@ -1,4 +1,3 @@
-use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_array::dtype::{DType, FieldPath};
@@ -45,27 +44,6 @@ pub(crate) fn dtype_contains_list(dtype: &DType) -> bool {
         DType::Struct(sf, _) => sf.fields().any(|f| dtype_contains_list(&f)),
         DType::Extension(ext) => dtype_contains_list(ext.storage_dtype()),
         _ => false,
-    }
-}
-
-#[inline]
-pub(crate) fn slice_and_shift_rows(
-    rows: &RowSet,
-    bounds: &Range<u64>,
-    offset: u64,
-    end: u64,
-) -> RowSet {
-    let can_shift_directly = bounds.start >= offset
-        && bounds.end <= end
-        && !matches!(rows, RowSet::Bitmap { base, .. } if *base < offset);
-    if can_shift_directly {
-        return rows.shifted_back(offset);
-    }
-    let local_rows = rows.intersect(&RowSet::from_range(offset..end));
-    if local_rows.is_empty() {
-        RowSet::Empty
-    } else {
-        local_rows.shifted_back(offset)
     }
 }
 

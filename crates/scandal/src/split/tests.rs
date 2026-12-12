@@ -1,5 +1,6 @@
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::WindowedPlan;
 use crate::io::{IoLimits, IoScheduler};
@@ -17,8 +18,8 @@ use crate::compile::Blueprint;
 use crate::format::ScanRequest;
 use crate::kernel::RowSet;
 use crate::plan::{
-    DeleteSource, IoCx, LazyNode, Plan, PlanSequence, PreloadedDeletes, PruneDecision, RowIdLeaf,
-    ScanQuery,
+    DeleteSource, IoCx, LazyNode, PartitionSource, Plan, PreloadedDeletes, PruneDecision,
+    RowIdLeaf, ScanQuery,
 };
 
 static DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
@@ -27,7 +28,7 @@ static DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
 #[derive(Debug)]
 struct Groups;
 
-impl PlanSequence for Groups {
+impl PartitionSource for Groups {
     fn region_count(&self) -> usize {
         2
     }
@@ -53,6 +54,7 @@ impl PlanSequence for Groups {
 
 #[derive(Debug)]
 enum File {
+    Estimated,
     Predicate,
     QueryAware,
     Compacted,
@@ -64,7 +66,7 @@ impl LazyNode for File {
         5
     }
     fn has_exact_row_count(&self) -> bool {
-        true
+        !matches!(self, Self::Estimated)
     }
     fn dtype(&self) -> &DType {
         &DTYPE
@@ -94,9 +96,9 @@ impl LazyNode for File {
                     if request.needs.row_address
                         && !request.query_for(&DTYPE).compaction_allowed() =>
                 {
-                    Ok(Arc::new(Plan::Sequence(Arc::new(Groups))))
+                    Ok(Plan::from_partition_source(Arc::new(Groups)))
                 }
-                Self::QueryAware | Self::Compacted => Groups.materialize(1, None),
+                Self::Estimated | Self::QueryAware | Self::Compacted => Groups.materialize(1, None),
                 Self::Pruned => Groups.materialize(0, None),
             }
         })
@@ -145,21 +147,95 @@ fn preloaded() -> Arc<dyn DeleteSource> {
     Arc::new(ResolvedDeleteSource::new(RowSet::from_range(4..5)))
 }
 
-fn split(data: Plan, deletes: Arc<dyn DeleteSource>) -> VortexResult<SplitProgress> {
-    let plan = Plan::Deleted {
-        data: Arc::new(data),
-        deletes,
-    };
+fn split(data: Arc<Plan>, deletes: Arc<dyn DeleteSource>) -> VortexResult<SplitProgress> {
+    let plan = Plan::Deleted { data, deletes };
     Splitter::new(Arc::new(plan), 2).step()
+}
+
+#[derive(Debug, Default)]
+struct SparseGroups(AtomicUsize);
+
+impl PartitionSource for SparseGroups {
+    fn may_open_files(&self) -> bool {
+        false
+    }
+
+    fn region_count(&self) -> usize {
+        1024
+    }
+
+    fn row_count(&self) -> u64 {
+        2048
+    }
+
+    fn dtype(&self) -> &DType {
+        &DTYPE
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        let start = idx as u64 * 2;
+        start..start + 2
+    }
+
+    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        if idx != 1023 {
+            vortex_bail!("unavailable partition {idx}");
+        }
+        Ok(RowIdLeaf::new(2046, 2).into_plan())
+    }
+}
+
+#[test]
+fn balancing_virtual_runs_does_not_open_children() -> VortexResult<()> {
+    let groups = Arc::new(SparseGroups::default());
+    let plan = Plan::from_partition_source(groups.clone());
+    for target in [1, 4] {
+        let SplitProgress::Done(parts) = Splitter::new(Arc::clone(&plan), target).step()? else {
+            vortex_bail!("unexpected I/O");
+        };
+        assert_eq!(parts.len(), target);
+        let width = 2048 / target as u64;
+        for (i, part) in parts.iter().enumerate() {
+            let start = i as u64 * width;
+            assert_eq!(part.row_range, start..start + width);
+            assert_eq!(part.plan.row_count(), width);
+        }
+        assert_eq!(groups.0.load(Ordering::Relaxed), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn split_opens_only_live_partitions_and_propagates_required_errors() -> VortexResult<()> {
+    let groups = Arc::new(SparseGroups::default());
+    let data = Plan::from_partition_source(groups.clone());
+    let deletes = Arc::new(ResolvedDeleteSource::new(RowSet::from_range(0..2046)));
+    let SplitProgress::Done(parts) = split(data, deletes)? else {
+        vortex_bail!("unexpected I/O");
+    };
+    assert_eq!(groups.0.load(Ordering::Relaxed), 1);
+    assert_eq!(parts.first().map(|p| p.row_range.start), Some(2046));
+    assert_eq!(parts.last().map(|p| p.row_range.end), Some(2048));
+
+    let data = Plan::from_partition_source(groups);
+    let Err(err) = split(data, preloaded()) else {
+        vortex_bail!("missing error for a required partition");
+    };
+    assert!(err.to_string().contains("unavailable partition 0"));
+    Ok(())
 }
 
 #[test]
 fn pruned_group_preserves_physical_offsets_for_positional_deletes() -> VortexResult<()> {
     for (data, deletes) in [
-        (Plan::Sequence(Arc::new(Groups)), preloaded()),
-        (Plan::Lazy(Arc::new(File::QueryAware)), preloaded()),
+        (Plan::from_partition_source(Arc::new(Groups)), preloaded()),
         (
-            Plan::Lazy(Arc::new(File::QueryAware)),
+            Arc::new(Plan::Lazy(Arc::new(File::QueryAware))),
+            preloaded(),
+        ),
+        (
+            Arc::new(Plan::Lazy(Arc::new(File::QueryAware))),
             Arc::new(Deferred) as Arc<dyn DeleteSource>,
         ),
     ] {
@@ -183,13 +259,51 @@ fn pruned_group_preserves_physical_offsets_for_positional_deletes() -> VortexRes
 }
 
 #[test]
+fn distributed_ranges_require_stable_file_positions_even_without_deletes() -> VortexResult<()> {
+    for bound in [false, true] {
+        let split = |file| {
+            let mut splitter = Splitter::new(Arc::new(Plan::Lazy(Arc::new(file))), 2);
+            if bound {
+                splitter = splitter.with_blueprint(Arc::new(Blueprint::project_all(&DTYPE, None)));
+            }
+            splitter.step()
+        };
+        let SplitProgress::Done(parts) = split(File::QueryAware)? else {
+            vortex_bail!("unexpected I/O");
+        };
+        assert_eq!(parts.first().map(|p| p.row_range.start), Some(3));
+        assert_eq!(parts.last().map(|p| p.row_range.end), Some(5));
+        assert!(split(File::Compacted).is_err());
+        assert!(matches!(split(File::Pruned)?, SplitProgress::Done(parts) if parts.is_empty()));
+    }
+    Ok(())
+}
+
+#[test]
+fn estimated_prefix_cannot_address_an_exact_child() -> VortexResult<()> {
+    let plan = Plan::try_from_partitions(
+        DTYPE.clone(),
+        vec![
+            Arc::new(Plan::Lazy(Arc::new(File::Estimated))),
+            RowIdLeaf::new(5, 2).into_plan(),
+        ],
+    )?;
+    assert!(WindowedPlan::slice(&plan, 5..7).is_err());
+    assert!(Splitter::new(plan, 2).step().is_err());
+    Ok(())
+}
+
+#[test]
 fn lazy_expansion_under_deletes_allows_only_whole_file_pruning() -> VortexResult<()> {
     for deletes in [preloaded(), Arc::new(Deferred) as Arc<dyn DeleteSource>] {
-        let Err(err) = split(Plan::Lazy(Arc::new(File::Compacted)), Arc::clone(&deletes)) else {
+        let Err(err) = split(
+            Arc::new(Plan::Lazy(Arc::new(File::Compacted))),
+            Arc::clone(&deletes),
+        ) else {
             vortex_bail!("accepted partially compacted file under positional deletes");
         };
         assert!(err.to_string().contains("changed physical row count"));
-        let result = split(Plan::Lazy(Arc::new(File::Pruned)), deletes)?;
+        let result = split(Arc::new(Plan::Lazy(Arc::new(File::Pruned))), deletes)?;
         assert!(matches!(result, SplitProgress::Done(splits) if splits.is_empty()));
     }
     Ok(())
@@ -222,7 +336,7 @@ async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexRes
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
     let nested = Arc::new(Plan::Nested(Arc::new(Groups)));
-    let window = WindowedPlan::slice(&nested, 1..4);
+    let window = WindowedPlan::slice(&nested, 1..4)?;
     let Plan::Nested(node) = window.as_ref() else {
         vortex_bail!("expected nested window")
     };
@@ -230,7 +344,7 @@ async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexRes
     assert_eq!(node.execute(&rows, &[], &mut io).await?.len(), 2);
 
     let lazy = Arc::new(Plan::Lazy(Arc::new(File::QueryAware)));
-    let window = WindowedPlan::slice(&lazy, 3..5);
+    let window = WindowedPlan::slice(&lazy, 3..5)?;
     let Plan::Lazy(node) = window.as_ref() else {
         vortex_bail!("expected lazy window")
     };

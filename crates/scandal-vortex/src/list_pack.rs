@@ -19,7 +19,7 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use scandal::io::{IoRequest, MemoryPlacement, Priority, ReadBatchBuilder, ReadTarget};
-use scandal::kernel::{ObjectLatencyProfile, RowSet};
+use scandal::kernel::{LateMaterializationMode, ObjectLatencyProfile, RowSet};
 use scandal::morsel::{CanonicalSlots, ColumnCache};
 use scandal::plan::{EvalCx, Field, FieldMask, FieldMaskOps, IoCx, NestedNode, Plan, ReadBuffers};
 
@@ -283,7 +283,13 @@ impl NestedNode for VortexListViewNestedNode {
                 collect_subplan_leaf_reads(val_plan, &rows, &all_masks, false, &mut wave1_reqs)?;
             }
             let total_elems = self.elements.row_count();
-            if total_elems > 0 {
+            // Costing all elements would itself resolve every on-demand partition.
+            // Wait for offsets when the gate cannot authorize any speculation.
+            let headroom = scheduler.prefetch_headroom_bytes() as u64;
+            if total_elems > 0
+                && late_mat_gate.mode != LateMaterializationMode::AlwaysLate
+                && headroom > 0
+            {
                 let all_elem_rows = RowSet::from_range(0..total_elems);
                 let mut elem_reqs = Vec::new();
                 collect_subplan_leaf_reads(
@@ -320,7 +326,6 @@ impl NestedNode for VortexListViewNestedNode {
                     let profile = scheduler
                         .latency_profile(obj_id)
                         .unwrap_or_else(ObjectLatencyProfile::in_memory);
-                    let headroom = scheduler.prefetch_headroom_bytes() as u64;
                     let single_seg =
                         is_single_segment_subplan(&self.elements, &all_elem_rows, &elem_masks);
                     if late_mat_gate
@@ -401,7 +406,6 @@ impl NestedNode for VortexListViewNestedNode {
                 }
             };
 
-            let total_elems = self.elements.row_count();
             let mut raw_ranges: Vec<Range<u64>> = Vec::new();
             for i in 0..n {
                 if !valid_mask.value(i) {
@@ -626,22 +630,6 @@ fn encode_unsigned_or_signed_indices(values: &[u64], orig_dtype: &DType) -> Vort
     }
 }
 
-fn shift_row_set(rows: &RowSet, start: u64, end: u64) -> RowSet {
-    let clipped = rows.intersect(&RowSet::from_range(start..end));
-    if clipped.is_empty() {
-        return RowSet::empty();
-    }
-    if start == 0 {
-        return clipped;
-    }
-    let shifted: Vec<Range<u64>> = clipped
-        .to_runs_vec()
-        .into_iter()
-        .map(|r| (r.start - start)..(r.end - start))
-        .collect();
-    RowSet::from_ranges(shifted)
-}
-
 async fn fetch_leaf_buffers(reqs: &[IoRequest], io: &mut IoCx<'_>) -> VortexResult<ReadBuffers> {
     if reqs.is_empty() {
         return Ok(ReadBuffers::empty());
@@ -770,38 +758,17 @@ fn collect_subplan_leaf_reads(
             let all_vals = RowSet::from_range(0..values.row_count());
             collect_subplan_leaf_reads(values, &all_vals, masks, speculate_list_elements, out)
         }
-        Plan::Concat(children) => {
-            let mut cur = 0_u64;
-            for child in children {
-                let c_end = cur.saturating_add(child.row_count());
-                let sub_rows = shift_row_set(&clipped, cur, c_end);
-                if !sub_rows.is_empty() {
-                    collect_subplan_leaf_reads(
-                        child,
-                        &sub_rows,
-                        masks,
-                        speculate_list_elements,
-                        out,
-                    )?;
-                }
-                cur = c_end;
-            }
-            Ok(())
-        }
-        Plan::Sequence(seq) => {
-            for idx in 0..seq.region_count() {
-                let range = seq.child_row_range(idx);
-                let sub_rows = shift_row_set(&clipped, range.start, range.end);
-                if !sub_rows.is_empty() {
-                    let child = seq.materialize(idx, None)?;
-                    collect_subplan_leaf_reads(
-                        &child,
-                        &sub_rows,
-                        masks,
-                        speculate_list_elements,
-                        out,
-                    )?;
-                }
+        Plan::RowSequence(sequence) => {
+            for part in sequence.selected(&clipped) {
+                let part = part?;
+                let child = part.materialize(None)?;
+                collect_subplan_leaf_reads(
+                    &child,
+                    part.rows(),
+                    masks,
+                    speculate_list_elements,
+                    out,
+                )?;
             }
             Ok(())
         }
@@ -895,19 +862,13 @@ fn is_single_segment_subplan(plan: &Plan, rows: &RowSet, masks: &[FieldMask]) ->
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             is_single_segment_subplan(data, rows, masks)
         }
-        Plan::Concat(children) => {
-            children.len() <= 1
-                && children
-                    .first()
-                    .is_none_or(|c| is_single_segment_subplan(c, rows, masks))
-        }
-        Plan::Sequence(seq) => {
-            seq.is_empty()
-                || (seq.region_count() == 1
-                    && seq
-                        .materialize(0, None)
-                        .is_ok_and(|c| is_single_segment_subplan(&c, rows, masks)))
-        }
+        Plan::RowSequence(sequence) => match sequence.region_count() {
+            0 => true,
+            1 => sequence
+                .materialize(0, None)
+                .is_ok_and(|child| is_single_segment_subplan(&child, rows, masks)),
+            _ => false,
+        },
         Plan::Dict { codes, values, .. } => {
             let val_rows = RowSet::from_range(0..values.row_count());
             is_single_segment_subplan(codes, rows, &[FieldMask::All])
@@ -1028,39 +989,30 @@ fn execute_subplan_with_bufs<'a>(
                         .await?;
                 DictArray::try_new(codes_arr, vals_arr).map(IntoArray::into_array)
             }
-            Plan::Concat(children) => {
+            Plan::RowSequence(sequence) => {
                 let mut chunks = Vec::new();
-                let mut cur = 0_u64;
-                for child in children {
-                    let c_rows = child.row_count();
-                    let c_end = cur.saturating_add(c_rows);
-                    let sub_rows = shift_row_set(&clipped, cur, c_end);
-                    if !sub_rows.is_empty() {
-                        chunks.push(
-                            execute_subplan_with_bufs(
-                                child, &sub_rows, masks, session, preloaded, io,
-                            )
-                            .await?,
-                        );
-                    }
-                    cur = c_end;
-                }
-                concat_chunk_arrays(chunks, &projected_dt, session)
-            }
-            Plan::Sequence(seq) => {
-                let mut chunks = Vec::new();
-                for idx in 0..seq.region_count() {
-                    let range = seq.child_row_range(idx);
-                    let sub_rows = shift_row_set(&clipped, range.start, range.end);
-                    if !sub_rows.is_empty() {
-                        let child = seq.materialize(idx, None)?;
-                        chunks.push(
-                            execute_subplan_with_bufs(
-                                &child, &sub_rows, masks, session, preloaded, io,
-                            )
-                            .await?,
-                        );
-                    }
+                for part in sequence.selected(&clipped) {
+                    let part = part?;
+                    let child = part.materialize(None)?;
+                    let chunk = execute_subplan_with_bufs(
+                        &child,
+                        part.rows(),
+                        masks,
+                        session,
+                        preloaded,
+                        io,
+                    )
+                    .await?;
+                    // Offsets address physical elements. A short chunk would silently
+                    // shift every subsequent view into the wrong rows.
+                    vortex_ensure!(
+                        chunk.len() as u64 == part.rows().len(),
+                        "list partition {} decoded {} rows for {} positions",
+                        part.index(),
+                        chunk.len(),
+                        part.rows().len()
+                    );
+                    chunks.push(chunk);
                 }
                 concat_chunk_arrays(chunks, &projected_dt, session)
             }
@@ -1636,3 +1588,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod sparse_tests;

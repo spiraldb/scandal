@@ -35,7 +35,7 @@ use scandal::compile::Blueprint;
 use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
     AggRequest, ColMask, CompareOperator, EvidenceSource, FieldId, FieldMask, FloatOrder, IoCx,
-    Plan, RowSet, ScalarCompareMode, SeekGranularity, ZoneMask, bound,
+    Plan, RowSequence, RowSet, ScalarCompareMode, SeekGranularity, ZoneMask, bound,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -1036,12 +1036,12 @@ fn parquet_cache_identity_distinct_across_row_groups_windows_and_versions() -> V
 
     fn collect_window_plans(plan: &Arc<Plan>, out: &mut Vec<Arc<Plan>>) -> VortexResult<()> {
         match plan.as_ref() {
-            Plan::Concat(children) => {
+            Plan::RowSequence(RowSequence::Stored(children)) => {
                 for child in children {
                     collect_window_plans(child, out)?;
                 }
             }
-            Plan::Sequence(seq) => {
+            Plan::RowSequence(RowSequence::OnDemand(seq)) => {
                 for idx in 0..seq.region_count() {
                     let child = seq.materialize(idx, None)?;
                     collect_window_plans(&child, out)?;

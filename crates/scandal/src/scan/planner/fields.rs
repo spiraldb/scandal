@@ -7,7 +7,7 @@ use vortex_error::VortexResult;
 
 use crate::compile::Blueprint;
 use crate::compile::blueprint::ResidualConjuncts;
-use crate::plan::{ColMask, ConjunctSatisfaction, Emit, FieldMaskOps, Plan, RowSet};
+use crate::plan::{ColMask, ConjunctSatisfaction, Emit, FieldMaskOps, Plan, RowSequence, RowSet};
 use crate::scan::compute::{dtype_contains_list, peel_dict_plan, resolve_path_in_plan};
 
 /// A shortcut may decline at execution time. The fallback always reads `columns`.
@@ -128,8 +128,10 @@ fn plan_contains_list_or_lazy(plan: &Plan) -> bool {
         Plan::Dict { codes, values, .. } => {
             plan_contains_list_or_lazy(codes) || plan_contains_list_or_lazy(values)
         }
-        Plan::Concat(children) => children.iter().any(|c| plan_contains_list_or_lazy(c)),
-        Plan::Sequence(seq) => dtype_contains_list(seq.dtype()),
+        Plan::RowSequence(RowSequence::Stored(children)) => {
+            children.iter().any(|c| plan_contains_list_or_lazy(c))
+        }
+        Plan::RowSequence(RowSequence::OnDemand(seq)) => dtype_contains_list(seq.dtype()),
         Plan::Struct { .. } => true,
     }
 }

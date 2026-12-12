@@ -820,7 +820,7 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
 
 // ============================================================================
 // `#541` & `#542` Correctness Regressions:
-// 1. Multi-child `Plan::Concat`, bare `Plan::Leaf`, and `Plan::Nested` NEVER skip filter conjuncts!
+// 1. Multi-child `Plan::RowSequence`, bare `Plan::Leaf`, and `Plan::Nested` NEVER skip filter conjuncts!
 // 2. Async `DeleteSource::fetch_deleted` (`Poll::Pending` -> `Progress::Blocked`) excludes deleted
 //    rows, and failing / 0-I/O `DeleteSource` fails closed with `Err` and emits 0 rows!
 // 3. `ZoneStats::bind_stat_array` for `IsConstant` preserves 3VL `None` (`NULL`) when unknown!
@@ -953,8 +953,8 @@ impl scandal::plan::NestedNode for AsyncStructNestedNode {
 fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> VortexResult<()> {
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
 
-    // 1. Multi-child `Plan::Concat` wrapped in `Plan::Deleted` (enters `start_lease` directly as a
-    //    `Lease` whose `.plan` IS a 2-child `Plan::Concat`!) with `WHERE x > 15`:
+    // 1. Multi-child `Plan::RowSequence` wrapped in `Plan::Deleted` (enters `start_lease` directly as a
+    //    `Lease` whose `.plan` IS a 2-child `Plan::RowSequence`!) with `WHERE x > 15`:
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj = sched.register(ObjectSpec::new(
         ObjectIdentity::named("mem://concat_lease"),
@@ -1007,8 +1007,8 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
             cols: vec![c1_x, c1_p],
         }),
     });
-    let concat_plan = Plan::concat(struct_dt.clone(), vec![ch0, ch1]);
-    // Wrapping in `Plan::Deleted` forces `expand_scout_step` to push a single `Lease` holding `Plan::Concat`!
+    let concat_plan = Plan::from_partitions(struct_dt.clone(), vec![ch0, ch1]);
+    // Wrapping in `Plan::Deleted` forces `expand_scout_step` to push a single `Lease` holding `Plan::RowSequence`!
     let wrapped_concat = Arc::new(Plan::Deleted {
         data: concat_plan,
         deletes: Arc::new(scandal::split::ResolvedDeleteSource::new(RowSet::empty())),
@@ -1040,7 +1040,7 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
     assert_eq!(
         got_concat,
         vec![200, 300],
-        "Multi-child Plan::Concat inside a Lease MUST NOT skip filter conjuncts!"
+        "Multi-child Plan::RowSequence inside a Lease MUST NOT skip filter conjuncts!"
     );
 
     // 2. Bare `Plan::Leaf` (both primitive root AND `DType::Struct` root with 2-column predicate `x > y`):

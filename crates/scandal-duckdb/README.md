@@ -19,7 +19,7 @@ the upstream fixes that would let it become a plain dependency again. Upstream f
 
 `initialize` registers every function. The `scandal_*` functions share one C++ table function
 (`cpp/table_scan.cpp`) that carries a Rust `TableFormat`. DuckDB globs the files. Bind reads the
-first file's metadata for the schema. Each query then scans one `Plan::Concat` holding a lazy plan
+first file's metadata for the schema. Each query then scans one `Plan::RowSequence` holding a lazy plan
 per file, so files open on DuckDB's async pool as workers reach them, and workers steal chunks
 across files. Use `WHERE` and `LIMIT` to filter and limit: DuckDB pushes them down. `http://` and
 `s3://` paths go through DuckDB's `FileSystem`, so they need `httpfs`.

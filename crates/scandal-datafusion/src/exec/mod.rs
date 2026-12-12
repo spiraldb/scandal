@@ -27,7 +27,7 @@ use scandal::compile::Blueprint;
 use scandal::format::{
     OrderedScanHint, PrunedZones, ScanNeeds, ScanRequest, ScanTuning, ZoneOrderHint,
 };
-use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan};
+use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan, RowSequence};
 use scandal::scan::{OrderMode, ScanAdmission};
 
 use vortex_array::dtype::DType;
@@ -851,6 +851,7 @@ impl ScandalExec {
                     nulls_first: options.nulls_first,
                 }),
                 row_address: with_row_addr,
+                preload_deletes: false,
             })
             .with_tuning(ScanTuning {
                 expected_workers: workers,
@@ -875,7 +876,10 @@ impl ScandalExec {
             && !one_zone
             && !with_row_addr
             && layout.dtype() == &schema_fallback_dtype
-            && (matches!(self.table.plan().as_ref(), Plan::Concat(_)) || workers <= footer_budget)
+            && (matches!(
+                self.table.plan().as_ref(),
+                Plan::RowSequence(RowSequence::Stored(_))
+            ) || workers <= footer_budget)
         {
             // Unopened files may estimate zero rows. Only expansion knows what survives.
             return Ok(OpenedPlan {
@@ -943,7 +947,7 @@ impl ScandalExec {
             } else {
                 live_file_plans
             };
-            Plan::try_concat(dtype, children).map_err(vortex_to_df_err)?
+            Plan::try_from_partitions(dtype, children).map_err(vortex_to_df_err)?
         };
 
         // A file can expose a different physical type from the table schema.

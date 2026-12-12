@@ -623,7 +623,9 @@ async fn bench_scandal_vortex(
 
 fn plan_parallelism(plan: &scandal::Plan) -> usize {
     match plan {
-        scandal::Plan::Concat(children) => children.len().max(1),
+        scandal::Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {
+            children.len().max(1)
+        }
         scandal::Plan::Indexed { data, .. } | scandal::Plan::Deleted { data, .. } => {
             plan_parallelism(data)
         }

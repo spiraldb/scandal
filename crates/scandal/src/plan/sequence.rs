@@ -1,0 +1,246 @@
+//! A horizontal layout has one physical coordinate system. Storage of
+//! descriptors, resolution of file metadata and visit order are independent.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use vortex_array::dtype::DType;
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
+
+use super::{PartitionList, PartitionSource, Plan, RowDomain, RowSet, RowSpan, ScanQuery};
+
+/// Consecutive physical row partitions. Both representations may contain
+/// lazy children. Use the sequence methods for position-dependent work.
+#[derive(Clone, Debug)]
+pub enum RowSequence {
+    /// The parent already holds the child descriptors.
+    Stored(PartitionList),
+    /// The format supplies each child descriptor on demand.
+    OnDemand(Arc<dyn PartitionSource>),
+}
+
+impl Plan {
+    /// Describe a sequence without constructing any of its children.
+    #[must_use]
+    pub fn from_partition_source(source: Arc<dyn PartitionSource>) -> Arc<Self> {
+        Arc::new(Self::RowSequence(RowSequence::OnDemand(source)))
+    }
+}
+
+impl RowSequence {
+    #[must_use]
+    pub fn region_count(&self) -> usize {
+        match self {
+            Self::Stored(children) => children.region_count(),
+            Self::OnDemand(source) => source.region_count(),
+        }
+    }
+
+    #[must_use]
+    pub fn domain(&self) -> RowDomain {
+        match self {
+            Self::Stored(children) => children.domain(),
+            Self::OnDemand(source) => RowDomain::Exact(source.row_count()),
+        }
+    }
+
+    /// Estimate for costing. Use [Self::partition_span] for addresses.
+    #[must_use]
+    pub fn row_count(&self) -> u64 {
+        self.domain().estimate()
+    }
+
+    #[must_use]
+    pub fn dtype(&self) -> &DType {
+        match self {
+            Self::Stored(children) => children.dtype(),
+            Self::OnDemand(source) => source.dtype(),
+        }
+    }
+
+    #[must_use]
+    pub fn may_open_files(&self) -> bool {
+        match self {
+            Self::Stored(children) => children.unopened_files() != 0,
+            Self::OnDemand(source) => source.may_open_files(),
+        }
+    }
+
+    /// Scheduling can use estimates even before a file's footer arrives.
+    pub(crate) fn scheduling_range(&self, index: usize) -> Range<u64> {
+        match self {
+            Self::Stored(children) => children.scheduling_range(index),
+            Self::OnDemand(source) => source.child_row_range(index),
+        }
+    }
+
+    /// The physical span survives pruning, even if the resolved child is empty.
+    pub fn partition_span(&self, index: usize) -> VortexResult<RowSpan> {
+        let total = self
+            .domain()
+            .exact_count()
+            .ok_or_else(|| vortex_err!("physical partition boundaries are still unknown"))?;
+        if index >= self.region_count() {
+            vortex_bail!("partition {index} is outside the sequence");
+        }
+        let range = self.scheduling_range(index);
+        if range.start > range.end
+            || range.end > total
+            || (index == 0 && range.start != 0)
+            || (index + 1 == self.region_count() && range.end != total)
+        {
+            vortex_bail!("invalid span {range:?} for partition {index} of {total} rows");
+        }
+        // Stored ends are built together. A format supplies independent
+        // ranges, so check both seams without enumerating other partitions.
+        if let Self::OnDemand(source) = self
+            && ((index > 0 && source.child_row_range(index - 1).end != range.start)
+                || (index + 1 < source.region_count()
+                    && source.child_row_range(index + 1).start != range.end))
+        {
+            vortex_bail!("non-contiguous span {range:?} at partition {index}");
+        }
+        Ok(RowSpan::new(range))
+    }
+
+    /// Find a partition by its physical position without opening any children.
+    #[must_use]
+    pub fn child_index_at_row(&self, row: u64) -> Option<usize> {
+        match self {
+            Self::Stored(children) => children.locate(row).map(|(index, _)| index),
+            Self::OnDemand(source) => source.child_index_at_row(row),
+        }
+    }
+
+    /// Resolve a child for positional work. An unopened directory cannot
+    /// supply child-local offsets until its internal boundaries are known.
+    pub fn materialize(&self, index: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        let child = self.discover(index, query)?;
+        if !child.has_exact_row_count() {
+            vortex_bail!("partition {index} still has an unknown physical extent");
+        }
+        Ok(child)
+    }
+
+    /// Discovery can continue through a directory of unopened files.
+    /// Pruning can remove a whole partition, but a nonempty child must retain
+    /// its declared coordinates. Partial selection belongs in a row mask.
+    pub(crate) fn discover(
+        &self,
+        index: usize,
+        query: Option<&ScanQuery>,
+    ) -> VortexResult<Arc<Plan>> {
+        match self {
+            Self::Stored(children) => children
+                .get(index)
+                .cloned()
+                .ok_or_else(|| vortex_err!("partition {index} is outside the sequence")),
+            Self::OnDemand(source) => {
+                let span = self.partition_span(index)?;
+                let child = source.materialize(index, query)?;
+                if child.dtype() != source.dtype() {
+                    vortex_bail!(
+                        "partition {index} has type {}, expected {}",
+                        child.dtype(),
+                        source.dtype()
+                    );
+                }
+                if let RowDomain::Exact(count) = child.row_domain()
+                    && count != 0
+                    && count != span.row_count()
+                {
+                    vortex_bail!(
+                        "partition {index} declares {} rows but resolved to {:?}",
+                        span.row_count(),
+                        child.row_domain()
+                    );
+                }
+                Ok(child)
+            }
+        }
+    }
+
+    /// Iterate only partitions touched by a selection, in physical order.
+    /// Advance directly for contiguous work. Seek across sparse gaps without
+    /// visiting descriptors between the hits. No child is opened here.
+    pub fn selected<'a>(
+        &'a self,
+        rows: &'a RowSet,
+    ) -> impl Iterator<Item = VortexResult<SelectedPartition<'a>>> {
+        let mut next = rows.first_at_or_after(0);
+        let mut adjacent = 0;
+        std::iter::from_fn(move || {
+            let row = next.take()?;
+            let result = self.select_partition(rows, row, adjacent);
+            if let Ok(part) = &result {
+                adjacent = part.index + 1;
+                next = rows.first_at_or_after(part.span.rows().end);
+            }
+            Some(result)
+        })
+    }
+
+    fn select_partition<'a>(
+        &'a self,
+        rows: &RowSet,
+        row: u64,
+        adjacent: usize,
+    ) -> VortexResult<SelectedPartition<'a>> {
+        let (index, span) = if adjacent < self.region_count()
+            && let span = self.partition_span(adjacent)?
+            && span.rows().contains(&row)
+        {
+            (adjacent, span)
+        } else {
+            let index = self
+                .child_index_at_row(row)
+                .ok_or_else(|| vortex_err!("no partition covers physical row {row}"))?;
+            let span = self.partition_span(index)?;
+            if index < adjacent || !span.rows().contains(&row) {
+                vortex_bail!("invalid partition lookup for physical row {row}");
+            }
+            (index, span)
+        };
+        Ok(SelectedPartition {
+            parent: self,
+            index,
+            span,
+            rows: span.local_selection(rows),
+        })
+    }
+}
+
+/// A selection tied to its original physical partition. Resolving the plan is
+/// separate so costing and scheduling can stop at any descriptor.
+#[derive(Debug)]
+pub struct SelectedPartition<'a> {
+    parent: &'a RowSequence,
+    pub(crate) index: usize,
+    pub(crate) span: RowSpan,
+    /// Child-local ordinals, before applying child-local deletes.
+    pub(crate) rows: RowSet,
+}
+
+impl SelectedPartition<'_> {
+    /// Physical ordinal within the sequence.
+    #[must_use]
+    pub const fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Parent coordinates before pruning and deletes.
+    #[must_use]
+    pub const fn span(&self) -> RowSpan {
+        self.span
+    }
+
+    /// Rows to read in child-local coordinates.
+    #[must_use]
+    pub const fn rows(&self) -> &RowSet {
+        &self.rows
+    }
+
+    pub fn materialize(&self, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        self.parent.materialize(self.index, query)
+    }
+}

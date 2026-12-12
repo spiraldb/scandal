@@ -5,18 +5,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::{VortexResult, vortex_bail};
+use vortex_mask::Mask;
 
 use crate::io::IoRequest;
-use crate::plan::{EvalCx, LeafNode, Plan, PlanSequence, ReadBuffers, RowSet, ScanQuery};
-use crate::scan::driver::ReversedPlanSequence;
-use crate::split::{Splitter, WindowedPlan};
+use crate::plan::{EvalCx, LeafNode, PartitionSource, Plan, ReadBuffers, RowSet, ScanQuery};
+use crate::plan::{RowSequence, SeekGranularity};
+use crate::scan::PartitionRun;
+use crate::split::{LazyExpansion, SplitProgress, Splitter, WindowedPlan};
 
 #[derive(Debug, Default)]
 struct UnevenSequence {
     probes: AtomicUsize,
 }
 
-impl PlanSequence for UnevenSequence {
+impl PartitionSource for UnevenSequence {
     fn region_count(&self) -> usize {
         1_000_000
     }
@@ -44,14 +46,19 @@ impl PlanSequence for UnevenSequence {
 #[test]
 fn reverse_lookup_probes_only_requested_ranges() {
     let source = Arc::new(UnevenSequence::default());
-    let reversed = ReversedPlanSequence::new(Arc::<UnevenSequence>::clone(&source));
+    let reversed = PartitionRun::from_sequence(
+        0,
+        &RowSequence::OnDemand(Arc::<UnevenSequence>::clone(&source)),
+        true,
+        SeekGranularity::Row,
+    );
     assert_eq!(source.probes.load(Ordering::Relaxed), 0);
-    assert_eq!(reversed.child_row_range(0), 0..5);
-    assert_eq!(reversed.child_row_range(1), 5..5);
-    assert_eq!(reversed.child_row_range(2), 5..7);
-    assert_eq!(reversed.child_row_range(999_999), 1_999_999..2_000_000);
+    assert_eq!(reversed.row_range(0), Some(0..5));
+    assert_eq!(reversed.row_range(1), Some(5..5));
+    assert_eq!(reversed.row_range(2), Some(5..7));
+    assert_eq!(reversed.row_range(999_999), Some(1_999_999..2_000_000));
     assert_eq!(source.probes.load(Ordering::Relaxed), 4);
-    assert_eq!(reversed.child_index_at_row(1_000_005), Some(500_002));
+    assert_eq!(source.child_index_at_row(999_994), Some(499_997));
     assert!(source.probes.load(Ordering::Relaxed) <= 25);
 }
 
@@ -94,7 +101,7 @@ impl CountingSequence {
     }
 }
 
-impl PlanSequence for CountingSequence {
+impl PartitionSource for CountingSequence {
     fn region_count(&self) -> usize {
         self.rows.len()
     }
@@ -134,7 +141,7 @@ fn assert_partition(runs: &[super::PlanRun], total: u64, parts: usize) {
 
 #[test]
 fn concat_splits_into_balanced_child_groups() {
-    let plan = Plan::concat(
+    let plan = Plan::from_partitions(
         DTYPE.clone(),
         CHILD_ROWS
             .iter()
@@ -155,13 +162,13 @@ fn sequence_slices_without_materializing_children() {
         rows: CHILD_ROWS.to_vec(),
         materialized: AtomicUsize::new(0),
     });
-    let plan = Arc::new(Plan::Sequence(Arc::clone(&seq) as Arc<dyn PlanSequence>));
+    let plan = Plan::from_partition_source(Arc::clone(&seq) as Arc<dyn PartitionSource>);
     let runs = plan.split_runs(3, None);
     assert_partition(&runs, 1000, 3);
     assert_eq!(seq.materialized.load(Ordering::Relaxed), 0);
     // Each slice is rebased to row 0 and materializes the right child of the original.
     for (run, range) in &runs {
-        let Plan::Sequence(slice) = run.as_ref() else {
+        let Plan::RowSequence(RowSequence::OnDemand(slice)) = run.as_ref() else {
             panic!("a sequence splits into sequences");
         };
         let mut next = 0;
@@ -186,7 +193,7 @@ fn sequence_slices_without_materializing_children() {
 #[test]
 fn weights_spread_costly_children_across_runs() {
     let seq = Arc::new(UnevenSequence::default());
-    let plan = Arc::new(Plan::Sequence(Arc::<UnevenSequence>::clone(&seq)));
+    let plan = Plan::from_partition_source(Arc::<UnevenSequence>::clone(&seq));
     let runs = plan.split_runs(2, Some(&[80..83, 160..163]));
     assert_partition(&runs, 2_000_000, 2);
     assert_eq!(runs[0].1, 0..83);
@@ -196,7 +203,7 @@ fn weights_spread_costly_children_across_runs() {
 #[derive(Debug)]
 struct BrokenSequence;
 
-impl PlanSequence for BrokenSequence {
+impl PartitionSource for BrokenSequence {
     fn region_count(&self) -> usize {
         2
     }
@@ -224,13 +231,19 @@ impl PlanSequence for BrokenSequence {
 
 #[test]
 fn sequence_errors_survive_splitting_and_windowing() -> VortexResult<()> {
-    let plan = Arc::new(Plan::Sequence(Arc::new(BrokenSequence)));
-    assert!(
-        matches!(Splitter::new(Arc::clone(&plan), 2).step(), Err(error) if error.to_string().contains("failed second child"))
-    );
+    let plan = Plan::from_partition_source(Arc::new(BrokenSequence));
+    for target in [1, 2] {
+        assert!(
+            matches!(Splitter::new(Arc::clone(&plan), target).step(), Err(error) if error.to_string().contains("failed second child"))
+        );
+    }
+    let deferred = Splitter::new(Arc::clone(&plan), 1)
+        .with_lazy_expansion(LazyExpansion::MinimalHierarchy)
+        .step()?;
+    assert!(matches!(deferred, SplitProgress::Done(parts) if parts.len() == 1));
 
-    let window = WindowedPlan::slice(&plan, 2..8);
-    let Plan::Sequence(seq) = window.as_ref() else {
+    let window = WindowedPlan::slice(&plan, 2..8)?;
+    let Plan::RowSequence(RowSequence::OnDemand(seq)) = window.as_ref() else {
         vortex_bail!("expected a sequence window");
     };
     assert_eq!(seq.materialize(0, None)?.row_count(), 3);
@@ -239,4 +252,112 @@ fn sequence_errors_survive_splitting_and_windowing() -> VortexResult<()> {
         matches!(seq.materialize(1, None), Err(error) if error.to_string().contains("failed second child"))
     );
     Ok(())
+}
+
+#[test]
+fn every_selection_encoding_preserves_ragged_partition_coordinates() -> VortexResult<()> {
+    let sizes = vec![0, 3, 0, 0, 2, 4, 0];
+    let stored = Plan::try_from_partitions(
+        DTYPE.clone(),
+        sizes
+            .iter()
+            .map(|&size| Arc::new(Plan::Leaf(Arc::new(ShapeLeaf(size)))))
+            .collect(),
+    )?;
+    let Plan::RowSequence(stored) = stored.as_ref() else {
+        vortex_bail!("expected row partitions");
+    };
+    let source = Arc::new(CountingSequence {
+        rows: sizes.clone(),
+        materialized: AtomicUsize::new(0),
+    });
+    let virtual_seq = RowSequence::OnDemand(Arc::<CountingSequence>::clone(&source));
+    // All subsets, including points on either side of repeated ends.
+    for bits in 0..512_u32 {
+        let points: Vec<u64> = (0..9).filter(|&row| bits & (1 << row) != 0).collect();
+        let encodings = [
+            RowSet::from_indices(points.clone()),
+            RowSet::from_ranges(points.iter().map(|&r| r..r + 1)),
+            RowSet::Indices(Arc::from(points.clone())),
+            RowSet::Bitmap {
+                base: 0,
+                mask: Mask::from_iter((0..9).map(|i| bits & (1 << i) != 0)),
+            },
+            RowSet::Roaring(Arc::new(points.iter().copied().collect())),
+        ];
+        let mut expected = Vec::new();
+        let mut start = 0;
+        for (index, &size) in sizes.iter().enumerate() {
+            let span = start..start + size;
+            for &point in &points {
+                if span.contains(&point) {
+                    expected.push((index, span.clone(), point - start));
+                }
+            }
+            start += size;
+        }
+        for seq in [stored, &virtual_seq] {
+            for rows in &encodings {
+                let mut actual = Vec::new();
+                for part in seq.selected(rows) {
+                    let part = part?;
+                    for local in part.rows.to_runs_vec().into_iter().flatten() {
+                        actual.push((part.index, part.span.rows(), local));
+                    }
+                }
+                assert_eq!(actual, expected, "selection {rows:?}");
+            }
+        }
+    }
+    assert_eq!(source.materialized.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
+fn sparse_partitions_seek_across_empty_gaps_without_building_children() -> VortexResult<()> {
+    let source = Arc::new(UnevenSequence::default());
+    let sequence = RowSequence::OnDemand(Arc::<UnevenSequence>::clone(&source));
+    let rows = RowSet::from_ranges([0..1, 1_999_996..2_000_000]);
+    let indices = sequence
+        .selected(&rows)
+        .map(|p| p.map(|p| p.index))
+        .collect::<VortexResult<Vec<_>>>()?;
+    assert_eq!(indices, [0, 999_999]);
+    assert!(source.probes.load(Ordering::Relaxed) <= 30);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct BadBoundary(u64);
+
+impl PartitionSource for BadBoundary {
+    fn region_count(&self) -> usize {
+        2
+    }
+    fn row_count(&self) -> u64 {
+        5
+    }
+    fn dtype(&self) -> &DType {
+        &DTYPE
+    }
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        if idx == 0 { 0..self.0 } else { 3..5 }
+    }
+    fn materialize(&self, _: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        Ok(Arc::new(Plan::Empty {
+            dtype: DTYPE.clone(),
+        }))
+    }
+}
+
+#[test]
+fn gaps_and_overlaps_fail_even_when_the_child_is_pruned() {
+    for end in [2, 4] {
+        let seq = RowSequence::OnDemand(Arc::new(BadBoundary(end)));
+        for idx in [0, 1] {
+            assert!(seq.materialize(idx, None).is_err());
+        }
+        let sparse = RowSet::from_range(4..5);
+        assert!(seq.selected(&sparse).next().unwrap().is_err());
+    }
 }

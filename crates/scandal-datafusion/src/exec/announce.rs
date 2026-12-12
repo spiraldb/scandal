@@ -9,7 +9,7 @@ use rustc_hash::FxHashSet;
 use scandal::io::{IoIntent, IoRequest, IoScheduler, IoScope};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, ColMask, Field, FieldId, FieldMask,
-    FieldMaskOps, IoCx, NumericalAggregateOpts, Plan, RowSet, ZoneMask,
+    FieldMaskOps, IoCx, NumericalAggregateOpts, Plan, RowSequence, RowSet, ZoneMask,
 };
 use scandal_tokio::SharedIoPump;
 use vortex_array::aggregate_fn::fns::{max::Max, min::Min, null_count::NullCount};
@@ -103,7 +103,7 @@ fn collect_piece_targets(
             }
             Ok(())
         }
-        Plan::Sequence(seq) => {
+        Plan::RowSequence(seq @ RowSequence::OnDemand(_)) => {
             for i in 0..seq.region_count() {
                 collect_generic_plan_targets_masks(&seq.materialize(i, None)?, masks, out)?;
             }
@@ -155,7 +155,10 @@ fn collect_piece_targets(
             collect_generic_plan_targets_masks(data, masks, out)
         }
         // `for_each_piece` hands over no concatenation; the others read nothing up front.
-        Plan::Concat(_) | Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(()),
+        Plan::RowSequence(RowSequence::Stored(_))
+        | Plan::Nested(_)
+        | Plan::Lazy(_)
+        | Plan::Empty { .. } => Ok(()),
     }
 }
 
@@ -240,7 +243,7 @@ fn topk_bound_from_scalar(sc: &Scalar) -> Option<TopKZoneBound> {
 pub(super) fn topk_units(plan: &Arc<Plan>) -> VortexResult<Vec<Arc<Plan>>> {
     fn collect(plan: &Arc<Plan>, units: &mut Vec<Arc<Plan>>) -> VortexResult<()> {
         plan.for_each_piece(|piece, _| {
-            if let Plan::Sequence(sequence) = piece.as_ref() {
+            if let Plan::RowSequence(sequence @ RowSequence::OnDemand(_)) = piece.as_ref() {
                 for i in 0..sequence.region_count() {
                     collect(&sequence.materialize(i, None)?, units)?;
                 }
@@ -412,5 +415,5 @@ pub(super) async fn reorder_plan_zones_for_topk(
     });
 
     let sorted_children: Vec<Arc<Plan>> = keyed.into_iter().map(|(_, _, _, u)| u).collect();
-    Plan::try_concat(root_dtype, sorted_children)
+    Plan::try_from_partitions(root_dtype, sorted_children)
 }

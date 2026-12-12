@@ -777,7 +777,7 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
     let tbl1 = StaticStructTable::new(&["k", "val"], vec![z1_k, z1_v]);
     let tbl2 = StaticStructTable::new(&["k", "val"], vec![z2_k, z2_v]);
 
-    let zoned_data = Plan::concat(
+    let zoned_data = Plan::from_partitions(
         schema_dt.clone(),
         vec![
             Arc::new(Plan::Struct {
@@ -938,8 +938,9 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
         ]
     );
 
-    // Part B: Unfiltered `Concat([zoned_plan, lazy_plan])` -> `LazyNode::summarize` folds in 0 expands & 0 I/O!
-    let full_unfiltered = Plan::concat(schema_dt.clone(), vec![Arc::clone(&zoned_plan), lazy_plan]);
+    // Part B: Unfiltered `PartitionList([zoned_plan, lazy_plan])` -> `LazyNode::summarize` folds in 0 expands & 0 I/O!
+    let full_unfiltered =
+        Plan::from_partitions(schema_dt.clone(), vec![Arc::clone(&zoned_plan), lazy_plan]);
     let bp_unfiltered = Arc::new(Blueprint::compile_aggregates(None, aggs.clone()));
     let scan_unfiltered = Scan::open_with_scheduler(
         full_unfiltered,
@@ -1091,7 +1092,7 @@ fn expression_aggregate_decodes_only_referenced_paths_with_zero_payload_io() -> 
         build_morsel(obj_m1, [6, 7, 8, 9], [5, 15, 25, 35], [5, 6, 7, 8]);
 
     let root_dtype = m0.dtype().clone();
-    let concat_plan = Plan::concat(root_dtype.clone(), vec![m0, m1]);
+    let concat_plan = Plan::from_partitions(root_dtype.clone(), vec![m0, m1]);
 
     // Expression 1: `a * (100 - b)`
     let expr_net = numeric(
@@ -1275,7 +1276,7 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
     });
 
     let zoned_part = Arc::new(Plan::Indexed {
-        data: Plan::concat(
+        data: Plan::from_partitions(
             schema_dt.clone(),
             vec![
                 Arc::new(Plan::Struct {
@@ -1315,7 +1316,7 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
         sum_sq: lazy_sq,
     })));
 
-    let root = Plan::concat(schema_dt.clone(), vec![zoned_part, lazy_part]);
+    let root = Plan::from_partitions(schema_dt.clone(), vec![zoned_part, lazy_part]);
 
     let reqs = vec![
         AggRequest::top_field(&schema_dt, FieldId(0), XorHash.bind(AggregateEmptyOptions))?,

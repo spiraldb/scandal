@@ -5,13 +5,28 @@ use super::*;
 use crate::scan::planner::expansion::ZoneDemand;
 
 impl Worker {
-    pub(super) fn partition_run(&self, start: u64, plan: &Plan) -> Option<ConcatRun> {
+    pub(super) fn partition_run(&self, start: u64, plan: &Plan) -> Option<PartitionRun> {
         let priority = if self.output.order_buffer().is_none() {
             self.priority_order.as_ref()
         } else {
             None
         };
-        ConcatRun::for_plan(start, plan, self.output.is_reverse_rows(), priority)
+        PartitionRun::for_plan(start, plan, self.output.is_reverse_rows(), priority)
+    }
+
+    /// An estimate can drive discovery, but cannot place rows in an
+    /// ordered output or rebase an ancestor's evidence. Whole-partition
+    /// pruning retires the original range even when no rows remain.
+    pub(super) fn check_scout_domain(
+        &self,
+        plan: &Plan,
+        range: &Range<u64>,
+        context: &RegionContext,
+    ) -> VortexResult<()> {
+        if self.planner.request.needs.row_address || !context.evidence.is_empty() {
+            plan.check_extent(range.end - range.start)?;
+        }
+        Ok(())
     }
 
     pub(super) fn expand_scout(
@@ -21,6 +36,8 @@ impl Worker {
         retained_evidence: RegionContext,
         is_lookahead: bool,
     ) -> VortexResult<()> {
+        self.check_scout_domain(&scout.plan, &scout.row_range, &retained_evidence)
+            .inspect_err(|_| self.frontier.finish_scout())?;
         self.ensure_satisfaction_len(&mut satisfaction);
         self.revalidate_satisfaction(&mut satisfaction);
         if !scout.row_range.is_empty() && scout.plan.is_proven_empty() {
@@ -44,7 +61,7 @@ impl Worker {
         }
 
         if let Some(run) = self.partition_run(scout.row_range.start, &scout.plan) {
-            self.adopt_concat_run(Arc::new(
+            self.adopt_partition_run(Arc::new(
                 run.with_satisfaction(satisfaction)
                     .with_retained_evidence(retained_evidence),
             ));
@@ -58,51 +75,22 @@ impl Worker {
                 self.frontier.finish_scout();
                 Ok(())
             }
-            Plan::Concat(children) => {
-                if children.is_empty() {
-                    // Materialization can prune an entire declared sequence range.
+            Plan::RowSequence(seq) => {
+                // Multi-child sequences were published as runs above.
+                if seq.region_count() == 0 {
                     self.output.mark_pruned(scout.row_range);
                 } else {
-                    let mut offset = scout.row_range.start;
-                    for child in children {
-                        let len = child.row_count();
-                        let end = offset.saturating_add(len);
-                        self.frontier.push_scout_with_context(
-                            Scout {
-                                row_range: offset..end,
-                                plan: Arc::clone(child),
-                            },
-                            satisfaction.clone(),
-                            retained_evidence.clone(),
-                        );
-                        offset = end;
-                    }
-                }
-                self.frontier.finish_scout();
-                Ok(())
-            }
-            Plan::Sequence(seq) => {
-                if seq.is_empty() {
-                    self.output.mark_pruned(scout.row_range);
-                } else {
-                    let runtime_query = self.planner.sequence_query(
+                    let query = self.planner.sequence_query(
                         seq.dtype(),
                         &satisfaction,
                         !retained_evidence.evidence.is_empty(),
                     );
-                    let child = match seq.materialize(0, runtime_query.as_deref()) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            self.frontier.finish_scout();
-                            return Err(e);
-                        }
-                    };
-                    let r = seq.child_row_range(0);
-                    let start = scout.row_range.start.saturating_add(r.start);
-                    let end = scout.row_range.start.saturating_add(r.end);
+                    let child = seq
+                        .discover(0, query.as_deref())
+                        .inspect_err(|_| self.frontier.finish_scout())?;
                     self.frontier.push_scout_with_context(
                         Scout {
-                            row_range: start..end,
+                            row_range: scout.row_range,
                             plan: child,
                         },
                         satisfaction,
@@ -210,7 +198,7 @@ impl Worker {
                         return Ok(());
                     }
                     self.frontier.finish_scout();
-                    if matches!(data.as_ref(), Plan::Concat(_) | Plan::Sequence(_)) {
+                    if matches!(data.as_ref(), Plan::RowSequence(_)) {
                         self.push_sliced_leases_with_deletes(
                             scout.row_range,
                             data,

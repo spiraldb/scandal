@@ -19,7 +19,7 @@ pub use driver::{
     EvidencePolicy, OrderMode, PriorityOrder, Progress, Scan, ScanAdmission, ScanBuilder,
     ScanOptions, ScanPlan,
 };
-pub use frontier::{ConcatRun, Frontier, FrontierWork, Lease, SatisfactionVec, Scout};
+pub use frontier::{Frontier, FrontierWork, Lease, PartitionRun, SatisfactionVec, Scout};
 pub use worker::{Worker, WorkerDependencies, WorkerStats};
 
 #[cfg(test)]
@@ -197,7 +197,7 @@ mod tests {
 
         let s0 = make_struct(obj, 100);
         let s1 = make_struct(obj, 100);
-        let real_plan = Plan::concat(struct_dtype, vec![s0, s1]);
+        let real_plan = Plan::from_partitions(struct_dtype, vec![s0, s1]);
         let scan = Scan::open(real_plan, ScanRequest::new(bp), OrderMode::RowOrdered);
         let _obj = scan.scheduler().register(ObjectSpec::new(
             ObjectIdentity::named("mem://test2.bin"),
@@ -360,7 +360,7 @@ mod tests {
                 })))
             })
             .collect();
-        let plan = Plan::concat(i32_dtype.clone(), children);
+        let plan = Plan::from_partitions(i32_dtype.clone(), children);
         let bp = Arc::new(Blueprint::project_all(&i32_dtype, None));
         let scan =
             Scan::open_with_scheduler(plan, ScanRequest::new(bp), scheduler, OrderMode::RowOrdered);
@@ -665,7 +665,7 @@ mod tests {
                 })))
             })
             .collect();
-        let plan = Plan::concat(dtype.clone(), children);
+        let plan = Plan::from_partitions(dtype.clone(), children);
         let bp = Arc::new(Blueprint::project_all(&dtype, None));
         let scan = Scan::builder_with_scheduler(
             plan,
@@ -968,7 +968,7 @@ mod tests {
         };
 
         let children = vec![make_child(0), make_child(80)];
-        let concat = Plan::concat(full_dtype.clone(), children);
+        let concat = Plan::from_partitions(full_dtype.clone(), children);
         let plan = Arc::new(Plan::Indexed {
             data: concat,
             evidence: Arc::new(KeepAllZones { len: 20 }),

@@ -65,7 +65,7 @@ fn deferred_expansions_see_the_request_and_credit_their_pruning() -> VortexResul
             seen: Arc::clone(&seen),
         })))
     };
-    let plan = Plan::concat(dtype.clone(), vec![file(3, 0), file(1, 2)]);
+    let plan = Plan::from_partitions(dtype.clone(), vec![file(3, 0), file(1, 2)]);
     let needs = ScanNeeds {
         finest_zones: vec![FieldId(0)],
         ..ScanNeeds::default()

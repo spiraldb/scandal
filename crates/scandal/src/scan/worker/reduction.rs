@@ -132,7 +132,7 @@ impl Worker {
         // Reverse-scan multi-zone `Plan::Indexed`: emit zones back-to-front with exact
         //    reversed `OrderBuffer` ranges while keeping `data` and `live_rs` in original coords.
         if self.output.is_reverse_rows() && bounds.len() > 1 {
-            if matches!(data.as_ref(), Plan::Concat(_) | Plan::Sequence(_)) {
+            if matches!(data.as_ref(), Plan::RowSequence(_)) {
                 self.push_sliced_leases(
                     row_range,
                     &data,
@@ -203,8 +203,7 @@ impl Worker {
 
 fn plan_has_multi_child_split(plan: &Plan) -> bool {
     match plan {
-        Plan::Concat(children) => children.len() > 1,
-        Plan::Sequence(seq) => seq.region_count() > 1,
+        Plan::RowSequence(seq) => seq.region_count() > 1,
         Plan::Lazy(_) => true,
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => plan_has_multi_child_split(data),
         _ => false,

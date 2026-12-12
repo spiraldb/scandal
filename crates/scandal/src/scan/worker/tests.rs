@@ -43,7 +43,7 @@ use crate::plan::{
     AggRequest, AggregateFnRef, Chunking, ColMask, CompareOperator, DeleteSource,
     DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvalCx,
     EvidenceCost, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable,
-    IndexEvidence, IoCx, LazyNode, LeafNode, Plan, PlanSequence, ReadBuffers, RowSet,
+    IndexEvidence, IoCx, LazyNode, LeafNode, PartitionSource, Plan, ReadBuffers, RowSet,
     ScalarFnExprExt, ScalarFnVTable, ScanQuery, SeekGranularity, ShareId, UnnestNullHandling,
     UnnestSpec, ZoneBounds, ZoneMask, and, cast, col, dynamic, eq, get_item, gt, gt_eq, is_null,
     lit, lt, lt_eq, not_eq, or, pack, root,
@@ -226,7 +226,7 @@ fn shared_dict_values_cached_across_morsels_and_invalidated_on_dynamic_update() 
             }),
         }));
     }
-    let concat = Plan::concat(st_dt.clone(), morsels);
+    let concat = Plan::from_partitions(st_dt.clone(), morsels);
 
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let pred = eq(col("shipmode"), lit("AIR")).bind(&st_dt)?;
@@ -514,7 +514,7 @@ fn ephemeral_lazy_dicts_with_colliding_share_id_never_aba_and_bound_cache_size()
             })))
         })
         .collect();
-    let root = Plan::concat(st_dt.clone(), children);
+    let root = Plan::from_partitions(st_dt.clone(), children);
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let pred = eq(col("shipmode"), lit("AIR")).bind(&st_dt)?;
     let bp = Arc::new(Blueprint::compile(
@@ -618,7 +618,7 @@ impl LazyNode for IoBlockingLazy {
                 })
             };
             if self.split {
-                Ok(Plan::concat(
+                Ok(Plan::from_partitions(
                     dtype.clone(),
                     vec![group(vec![10]), group(vec![20])],
                 ))
@@ -805,7 +805,7 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
             })
         })
         .collect();
-    let root = Plan::concat(st_dt.clone(), children);
+    let root = Plan::from_partitions(st_dt.clone(), children);
     let bp = Arc::new(Blueprint::compile(
         &st_dt,
         None,
@@ -1140,7 +1140,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
                         }),
                     }));
                 }
-                Ok(Plan::concat(dtype, children))
+                Ok(Plan::from_partitions(dtype, children))
             })
         }
     }
@@ -1175,7 +1175,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
         dtype: st_dt.clone(),
         chunks: vec![(4096, vec![5, 6])],
     })));
-    let root = Plan::concat(st_dt.clone(), vec![file0, file1]);
+    let root = Plan::from_partitions(st_dt.clone(), vec![file0, file1]);
     let bp = Arc::new(Blueprint::compile(
         &st_dt,
         None,
@@ -1362,7 +1362,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
             }),
         })
     };
-    let root = Plan::concat(
+    let root = Plan::from_partitions(
         st_dt.clone(),
         vec![
             make_chunk(0, 1_000_000, 100),
@@ -1587,7 +1587,7 @@ fn idle_peer_steals_coalesced_lookahead_chunks_from_worker_deque_and_wakes_on_dr
             })
         })
         .collect();
-    let root = Plan::concat(st_dt.clone(), children);
+    let root = Plan::from_partitions(st_dt.clone(), children);
     let bp = Arc::new(Blueprint::compile(
         &st_dt,
         None,
@@ -2065,7 +2065,7 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
             }),
         }));
     }
-    let root_plan = Plan::concat(st_dt.clone(), morsels);
+    let root_plan = Plan::from_partitions(st_dt.clone(), morsels);
 
     // ClickBench Q27 shape: `WHERE url != ''` + `SELECT cid, cast(byte_length(url) as i64?)`.
     let filter_expr = not_eq(col("url"), lit("")).bind(&st_dt)?;
@@ -2403,7 +2403,7 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_lazy_scan_query(
         })))
     };
 
-    let root_plan = Plan::concat(
+    let root_plan = Plan::from_partitions(
         st_dt.clone(),
         vec![
             make_lazy_file(0),
@@ -2596,7 +2596,7 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
             }),
         }));
     }
-    let root_plan = Plan::concat(st_dt.clone(), chunks);
+    let root_plan = Plan::from_partitions(st_dt.clone(), chunks);
 
     let dyn_rhs: Arc<Mutex<Option<ScalarValue>>> =
         Arc::new(Mutex::new(Some(ScalarValue::from(100_i64))));
@@ -2697,7 +2697,7 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
                 })
             })
             .collect();
-        Plan::concat(st_dt.clone(), children)
+        Plan::from_partitions(st_dt.clone(), children)
     };
 
     // Soundness guard (OFF by default!): `Blueprint::compile` without `.with_skip_unselective_dynamic(true)`
@@ -2892,7 +2892,7 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
             }),
         }));
     }
-    let dict_concat = Plan::concat(dict_st_dt.clone(), dict_morsels);
+    let dict_concat = Plan::from_partitions(dict_st_dt.clone(), dict_morsels);
     let lazy_rhs: Arc<Mutex<Option<ScalarValue>>> = Arc::new(Mutex::new(None));
     let lazy_rhs_r = Arc::clone(&lazy_rhs);
     let lazy_pred = dynamic(
@@ -3853,7 +3853,7 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
     };
 
     let build_concat = || {
-        Plan::concat(
+        Plan::from_partitions(
             root_dt.clone(),
             vec![
                 make_morsel(&[100, 100], &[0, 0, 0], &[]),
@@ -4402,7 +4402,7 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
             }),
         }));
     }
-    let concat_plan = Plan::concat(root_dt.clone(), morsels);
+    let concat_plan = Plan::from_partitions(root_dt.clone(), morsels);
 
     let url_expr = || get_item("url", get_item("b", col("a")));
     let filter_expr = not_eq(url_expr(), lit("")).bind(&root_dt)?;
@@ -5262,7 +5262,7 @@ fn reverse_row_idx_preserves_physical_positions_across_uneven_files() -> VortexR
             }),
         })
     };
-    let file = |children: Vec<Arc<Plan>>| Plan::concat(dtype.clone(), children);
+    let file = |children: Vec<Arc<Plan>>| Plan::from_partitions(dtype.clone(), children);
     // Zone-local delivery spans must not shift the plan-relative survivors.
     let indexed = Arc::new(Plan::Indexed {
         data: chunk(vec![1, 0, 0, 0, 0, 1, 0, 0]),
@@ -5667,7 +5667,7 @@ fn wave1_unnest_paginates_high_fanout_and_preserves_parent_row_idx() -> VortexRe
         ],
     );
     let chunk1 = make_chunk(vec![12, 13], vec![0, 0, 3], vec![30, 31, 32]);
-    let plan = Plan::concat(dt.clone(), vec![chunk0, chunk1]);
+    let plan = Plan::from_partitions(dt.clone(), vec![chunk0, chunk1]);
 
     // `post_filter`: drop `vals == 13`, and project `(rid = row_idx(), v = vals)`!
     let post_filter = and(
@@ -5900,14 +5900,14 @@ fn wave1_outer_plan_indexed_prunes_remaining_chunks_on_mid_scan_dynamic_advance(
             }),
         }));
     }
-    let concat = Plan::concat(dt.clone(), children);
+    let concat = Plan::from_partitions(dt.clone(), children);
     let outer_indexed = Arc::new(Plan::Indexed {
         data: concat,
         evidence: Arc::new(FixedI64ZoneSource { zones }),
     });
 
     // Dynamic filter starts unrestricted (`mode = 0 -> lit(true)` at `dyn_gen == 0`), so outer
-    // `Scout` expands `Plan::Indexed -> Plan::Concat` with 0 zones pruned initially!
+    // `Scout` expands `Plan::Indexed -> Plan::RowSequence` with 0 zones pruned initially!
     let source = Arc::new(EvolvingDynamicSource {
         generation: AtomicU64::new(0),
         mode: Mutex::new(0),
@@ -6005,7 +6005,7 @@ fn wave1_scan_cancel_purges_slots_dict_cache_order_buffer_and_io_scope() -> Vort
             cols: vec![dict],
         }),
     });
-    let plan = Plan::concat(dt.clone(), vec![chunk0, chunk1]);
+    let plan = Plan::from_partitions(dt.clone(), vec![chunk0, chunk1]);
     let bp = Arc::new(Blueprint::compile_emit(
         None,
         Emit::Project(root().bind(&dt)?),
@@ -6113,7 +6113,7 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
             cols: vec![a1, b1],
         }),
     });
-    let plan = Plan::concat(dt.clone(), vec![chunk0, chunk1]);
+    let plan = Plan::from_partitions(dt.clone(), vec![chunk0, chunk1]);
     let pred = eq(get_item("a", root()), lit(1_i32)).bind(&dt)?;
     let proj = get_item("b", root()).bind(&dt)?;
     let bp = Arc::new(Blueprint::compile_emit(Some(pred), Emit::Project(proj)));
@@ -6176,7 +6176,7 @@ fn sole_poller_can_use_last_granted_file_while_other_footers_stall() -> VortexRe
             })))
         })
         .collect();
-    let root = Plan::concat(dtype.clone(), children);
+    let root = Plan::from_partitions(dtype.clone(), children);
     let request = ScanRequest::new(Arc::new(Blueprint::project_all(
         &dtype,
         Some(gt_eq(col("x"), lit(20_i64)).bind(&dtype)?),
@@ -6254,7 +6254,7 @@ fn lazy_footer_admission_is_shared_and_refills_across_workers() -> VortexResult<
         })
         .collect();
     let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
-    let root = Plan::concat(dtype, children);
+    let root = Plan::from_partitions(dtype, children);
     let scan =
         Scan::builder_with_scheduler(root, request, Arc::clone(&scheduler), OrderMode::Unordered)
             .with_options(
@@ -6350,7 +6350,7 @@ fn saturated_discovery_cannot_hide_a_ready_child_behind_another_file() -> Vortex
             })))],
         }),
     });
-    let plan = Plan::concat(dtype.clone(), vec![lazy(0), lazy(1), eager]);
+    let plan = Plan::from_partitions(dtype.clone(), vec![lazy(0), lazy(1), eager]);
     let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
     let scan =
         Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::Unordered)
@@ -6416,7 +6416,7 @@ fn file_grant_survives_until_last_descendant_compute_is_published() -> VortexRes
         })
         .collect();
     let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
-    let root = Plan::concat(dtype, children);
+    let root = Plan::from_partitions(dtype, children);
     let scan =
         Scan::builder_with_scheduler(root, request, Arc::clone(&scheduler), OrderMode::Unordered)
             .with_options(crate::scan::ScanOptions::new().with_max_scan_lazy_scouts(1))
@@ -6479,175 +6479,5 @@ fn file_grant_survives_until_last_descendant_compute_is_published() -> VortexRes
     Ok(())
 }
 
-#[derive(Debug)]
-struct VirtualManifest {
-    dtype: DType,
-    first_directory: Arc<Plan>,
-    materializations: AtomicUsize,
-}
-
-impl PlanSequence for VirtualManifest {
-    fn region_count(&self) -> usize {
-        1_000_000
-    }
-    fn row_count(&self) -> u64 {
-        1_000_000
-    }
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        idx as u64..idx as u64 + 1
-    }
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
-        self.materializations.fetch_add(1, Ordering::Relaxed);
-        if idx != 0 {
-            return Err(vortex_error::vortex_err!(
-                "read past the first directory before opening a file"
-            ));
-        }
-        Ok(Arc::clone(&self.first_directory))
-    }
-}
-
-#[test]
-fn discovery_opens_a_file_before_enumerating_sibling_directories() -> VortexResult<()> {
-    let dtype = DType::Struct(
-        StructFields::new(
-            FieldNames::from(["x"]),
-            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
-        ),
-        Nullability::NonNullable,
-    );
-    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    let file = |i| {
-        Arc::new(Plan::Lazy(Arc::new(IoBlockingLazy {
-            split: false,
-            object: scheduler.register(ObjectSpec::nvme(format!("mem://manifest/{i}"), Some(16))),
-            dtype: dtype.clone(),
-        })))
-    };
-    let manifest = Arc::new(VirtualManifest {
-        dtype: dtype.clone(),
-        first_directory: Plan::concat(dtype.clone(), vec![file(0), file(1)]),
-        materializations: AtomicUsize::new(0),
-    });
-    let scan = Scan::builder_with_scheduler(
-        Arc::new(Plan::Sequence(manifest.clone())),
-        ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
-        Arc::clone(&scheduler),
-        OrderMode::WorkerOrdered,
-    )
-    .with_row_limit(1)
-    .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
-    .start();
-    let mut first = scan.worker();
-    let mut second = scan.worker();
-    assert!(matches!(first.step()?, Progress::Blocked(_)));
-    assert!(matches!(second.step()?, Progress::Blocked(_)));
-    let mut reads = vec![];
-    assert_eq!(scheduler.take_reads(4, &mut reads), 1);
-    assert_eq!(manifest.materializations.load(Ordering::Relaxed), 1);
-    assert_eq!(scan.admission().active_file_count, 1);
-    scan.cancel();
-    scheduler.complete(
-        reads[0].id,
-        Ok(ReadResult::new(
-            BufferHandle::new_host(ByteBuffer::zeroed(16)),
-            None,
-        )),
-    );
-    Ok(())
-}
-
-#[cfg(target_pointer_width = "64")]
-#[derive(Debug)]
-struct SparseTail {
-    dtype: DType,
-    probes: AtomicUsize,
-    files: bool,
-}
-
-#[cfg(target_pointer_width = "64")]
-impl PlanSequence for SparseTail {
-    fn may_open_files(&self) -> bool {
-        self.files
-    }
-
-    fn region_count(&self) -> usize {
-        (1_usize << 32) + 1
-    }
-
-    fn row_count(&self) -> u64 {
-        self.region_count() as u64
-    }
-
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn child_row_range(&self, index: usize) -> Range<u64> {
-        assert!(
-            self.probes.fetch_add(1, Ordering::Relaxed) < 100,
-            "walked skipped children"
-        );
-        index as u64..index as u64 + 1
-    }
-
-    fn materialize(&self, index: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
-        let (value, _, _, _) = TrackingLeaf::new(
-            PrimitiveArray::from_iter([i64::try_from(index).unwrap()]).into_array(),
-        );
-        Ok(Arc::new(Plan::Struct {
-            row_count: 1,
-            fields: Arc::new(VecFieldTable {
-                dtype: self.dtype.clone(),
-                cols: vec![value],
-            }),
-        }))
-    }
-}
-
-#[cfg(target_pointer_width = "64")]
-#[test]
-fn singleton_survivor_seeks_directly_to_virtual_tail() -> VortexResult<()> {
-    let last = 1_u64 << 32;
-    for (order, files, survivor) in [
-        (OrderMode::Unordered, false, last),
-        (OrderMode::Unordered, true, last),
-        (OrderMode::RowOrdered, true, last),
-        (OrderMode::Reverse, true, 0),
-        (OrderMode::Reverse, false, last),
-    ] {
-        let dtype = DType::Struct(
-            StructFields::new(
-                FieldNames::from(["x"]),
-                vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
-            ),
-            Nullability::NonNullable,
-        );
-        let data = Arc::new(Plan::Sequence(Arc::new(SparseTail {
-            dtype: dtype.clone(),
-            probes: AtomicUsize::new(0),
-            files,
-        })));
-        let deleted = RowSet::from_ranges([0..survivor, survivor + 1..last + 1]);
-        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let scan = Scan::builder_with_scheduler(
-            Arc::new(Plan::Deleted {
-                data,
-                deletes: Arc::new(StaticDeleteSource(deleted)),
-            }),
-            ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
-            Arc::clone(&scheduler),
-            order,
-        )
-        .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
-        .start();
-        assert_eq!(
-            drain_scan_i64(&scan, &scheduler)?,
-            vec![i64::try_from(survivor).unwrap()]
-        );
-    }
-    Ok(())
-}
+mod partitions;
+mod ranked;

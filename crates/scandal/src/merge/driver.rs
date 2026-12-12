@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use vortex_array::arrays::{BoolArray, ChunkedArray};
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::{DType, FieldNames};
+use vortex_array::dtype::FieldNames;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 
@@ -168,7 +168,7 @@ impl<K: MergeKey> Merge<K> {
         let run_states = runs
             .into_iter()
             .map(|(plan, opt_spans)| {
-                let zones = MergePlanIo::build_run_zones(&plan, opt_spans);
+                let zones = MergePlanIo::build_run_zones(&plan, opt_spans)?;
                 let preloaded_deleted = MergePlanIo::extract_preloaded_deletes(&plan)?;
                 Ok(RunState {
                     plan,
@@ -321,7 +321,7 @@ impl<K: MergeKey> Merge<K> {
                         && let Some(run) = self.runs.get_mut(run_idx)
                     {
                         self.zone_heads = None;
-                        run.zones = MergePlanIo::build_run_zones(&run.plan, Some(spans));
+                        run.zones = MergePlanIo::build_run_zones(&run.plan, Some(spans))?;
                     }
                 }
                 self.state = MergeState::Active;
@@ -787,9 +787,7 @@ impl<K: MergeKey> Merge<K> {
         let Some(first_run) = self.runs.first() else {
             return (ColMask::from_indices(Vec::new()), false);
         };
-        let Some(root_dt) = MergePlanIo::plan_dtype(&first_run.plan) else {
-            return (ColMask::from_indices(Vec::new()), false);
-        };
+        let root_dt = first_run.plan.dtype();
         let Some(sf) = root_dt.as_struct_fields_opt() else {
             return (ColMask::from_indices(Vec::new()), false);
         };
@@ -812,10 +810,7 @@ impl<K: MergeKey> Merge<K> {
         bufs: &ReadBuffers,
     ) -> VortexResult<ArrayRef> {
         let k = self.runs.len();
-        let root_dt = MergePlanIo::plan_dtype(&self.runs[0].plan)
-            .cloned()
-            .unwrap_or(DType::Null);
-
+        let root_dt = self.runs[0].plan.dtype().clone();
         let Some(sf) = root_dt.as_struct_fields_opt() else {
             let col_dtypes = vec![root_dt];
             let stream_col_chunks: Vec<Vec<Vec<ArrayRef>>> = winning_key_chunks

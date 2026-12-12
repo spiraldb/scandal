@@ -3,7 +3,7 @@
 //!    Vortex AND Parquet zones in **0 extra leaf I/O**, while tightening Zone 1's active chunk filter.
 //! 2. `LIMIT 100` (`with_row_limit(100)` and early stream/scanner `Drop`) stops cleanly with bounded
 //!    I/O, `cancelled_early == true`, and **0 leaked `SegmentBudget` permits** (`in_use_bytes() == 0`).
-//! 3. A single heterogeneous `Plan::Concat([Vortex, Parquet])` streams **bit-identical** Arrow
+//! 3. A single heterogeneous `Plan::RowSequence([Vortex, Parquet])` streams **bit-identical** Arrow
 //!    `RecordBatch`es through both async `RecordBatchStream` (over `ObjectStoreDriver`) and sync
 //!    `SyncPullScanner` (over `MemoryObjectDriver`).
 
@@ -821,7 +821,8 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
         )
         .await?;
 
-        let async_concat = Plan::try_concat(tbl_dt.clone(), vec![async_vx_plan, async_pq_plan])?;
+        let async_concat =
+            Plan::try_from_partitions(tbl_dt.clone(), vec![async_vx_plan, async_pq_plan])?;
         let async_scan = Arc::new(Scan::open_with_scheduler(
             async_concat,
             ScanRequest::new(Arc::clone(&bp)),
@@ -854,7 +855,8 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
 
         let sync_vx_plan = open_vortex_plan_sync(&session, &sync_sched, &mem_driver, sync_vx_id)?;
         let sync_pq_plan = open_parquet_plan_sync(&session, &sync_sched, &mem_driver, sync_pq_id)?;
-        let sync_concat = Plan::try_concat(tbl_dt.clone(), vec![sync_vx_plan, sync_pq_plan])?;
+        let sync_concat =
+            Plan::try_from_partitions(tbl_dt.clone(), vec![sync_vx_plan, sync_pq_plan])?;
         let sync_scan = Arc::new(Scan::open_with_scheduler(
             sync_concat,
             ScanRequest::new(bp),

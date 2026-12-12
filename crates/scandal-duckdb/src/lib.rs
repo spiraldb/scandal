@@ -10,7 +10,7 @@
 //!   C++ filter, aggregate, and unnest pushdown. [`ScanEngineMode`] selects its scan executor;
 //!   `v1`/`v2` keep the stock Vortex scans as baselines next to ScanDAL (`v3`, `v3+opt`).
 //! - `scandal_vortex` / `scandal_parquet` / `scandal_duckdb(path, table)` (and `vortex_table_scan`,
-//!   an alias of `scandal_vortex`): one ScanDAL `Plan::Concat` of lazily opened files per scan,
+//!   an alias of `scandal_vortex`): one ScanDAL `Plan::RowSequence` of lazily opened files per scan,
 //!   across Vortex, Parquet and `.duckdb` storage, read through DuckDB's `FileSystem` with native
 //!   filter and projection pushdown. [`initialize`] registers every function.
 

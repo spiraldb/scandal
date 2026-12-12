@@ -33,7 +33,7 @@ use vortex_uuid::initialize as init_uuid;
 use scandal::ScanQuery;
 use scandal::compile::CompiledConjunct;
 use scandal::io::{ByteRead, IoScheduler, ObjectId, ObjectIdentity, PhysicalRead, ReadResult};
-use scandal::plan::{ColMask, DeleteSource, FieldId, IoCx, Plan, PlanSequence, RowSet};
+use scandal::plan::{ColMask, DeleteSource, FieldId, IoCx, PartitionSource, Plan, RowSet};
 
 use crate::bloom::ParquetBloomStore;
 use crate::chunk::{ParquetRowGroupFieldTable, ParquetRowGroupShared, SharedRowGroupDictCache};
@@ -492,7 +492,7 @@ impl ParquetPlanBuilder {
                 let rg_rows = u64::try_from(metadata.row_group(rg_idx).num_rows()).unwrap_or(0);
                 total_rows = total_rows.saturating_add(rg_rows);
             }
-            return Ok(Arc::new(Plan::Sequence(Arc::new(
+            return Ok(Plan::from_partition_source(Arc::new(
                 ParquetRowGroupSequence {
                     builder: self,
                     metadata,
@@ -506,7 +506,7 @@ impl ParquetPlanBuilder {
                     projected_leaves,
                     next_share_id: Arc::new(AtomicU64::new(1)),
                 },
-            ))));
+            )));
         }
 
         let mut live_per_rg = Vec::with_capacity(rg_indices.len());
@@ -663,7 +663,7 @@ impl ParquetPlanBuilder {
             return Ok(only);
         }
 
-        Plan::try_concat(shared_schema_map.vortex_dtype().clone(), rg_plans)
+        Plan::try_from_partitions(shared_schema_map.vortex_dtype().clone(), rg_plans)
     }
 
     /// Partitions a seekable RowGroup (`OffsetIndex` present) into parallel morsel windows over
@@ -852,7 +852,7 @@ impl ParquetPlanBuilder {
     }
 }
 
-/// On-demand synchronous [`PlanSequence`] over surviving RowGroups of a Parquet file.
+/// On-demand synchronous [`PartitionSource`] over surviving RowGroups of a Parquet file.
 ///
 /// Materializes per-RowGroup `ColumnIndex` page pruning, `OffsetIndex` window splitting, and
 /// `ParquetRowGroupShared` / `ParquetZoneSource` construction lazily when a worker claims `idx`.
@@ -891,7 +891,7 @@ impl DeleteSource for StaticLiveRowsDeleteSource {
     }
 }
 
-impl PlanSequence for ParquetRowGroupSequence {
+impl PartitionSource for ParquetRowGroupSequence {
     fn may_open_files(&self) -> bool {
         false
     }
@@ -1056,7 +1056,7 @@ impl PlanSequence for ParquetRowGroupSequence {
         {
             only
         } else {
-            Plan::try_concat(self.schema_map.vortex_dtype().clone(), win_plans)?
+            Plan::try_from_partitions(self.schema_map.vortex_dtype().clone(), win_plans)?
         };
         if let Some(live) = partial_live_opt {
             return Ok(Arc::new(Plan::Deleted {

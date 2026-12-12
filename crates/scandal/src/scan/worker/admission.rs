@@ -1,9 +1,8 @@
 //! Apply frontier claims to the existing worker state machine.
 
 use super::{LeaseState, Worker};
-use crate::plan::RowSet;
 use crate::scan::frontier::{
-    ConcatRun, DiscoveryClaim, FrontierWork, LazyScoutPermit, Lease, PrefixWork, Scout,
+    DiscoveryClaim, FrontierWork, LazyScoutPermit, Lease, PartitionRun, PrefixWork, Scout,
 };
 use std::sync::Arc;
 use vortex_error::VortexResult;
@@ -50,7 +49,7 @@ impl Worker {
 
     pub(super) fn claim_from_run(
         &mut self,
-        run: &Arc<ConcatRun>,
+        run: &Arc<PartitionRun>,
         admitted: usize,
         is_lookahead: bool,
     ) -> VortexResult<bool> {
@@ -77,7 +76,7 @@ impl Worker {
 
     fn start_claimed_child(
         &mut self,
-        run: &ConcatRun,
+        run: &PartitionRun,
         claimed: Option<usize>,
         is_lookahead: bool,
         permit: Option<LazyScoutPermit>,
@@ -89,12 +88,15 @@ impl Worker {
             let mut run_ev = run.child_context(permit);
             let mut restricted = !run_ev.evidence.is_empty();
             let mut selected = None;
-            if let Some((range, selection)) = run.child_selection(i, self.output.is_reverse_rows())
+            if self.output.order_buffer().is_some()
+                && let Some(gap) = run.gap_after(i)
             {
-                let rows = selection
-                    .live_rows
-                    .intersect(&RowSet::from_range(range.clone()))
-                    .shifted_back(range.start);
+                self.output.mark_pruned(gap);
+            }
+            if let Some((range, rows, opaque)) = run
+                .child_selection(i)
+                .inspect_err(|_| self.frontier.finish_scout())?
+            {
                 if rows.is_empty() {
                     if let Some(global) = run.row_range(i) {
                         self.output.mark_pruned(global);
@@ -106,7 +108,7 @@ impl Worker {
                 for proof in &mut run_sat {
                     *proof = proof.slice_to_window(range.start, range.end, &rows);
                 }
-                selected = Some((rows, selection.has_opaque_deletes));
+                selected = Some((rows, opaque));
             }
             self.revalidate_satisfaction(&mut run_sat);
             let runtime_query = run

@@ -96,7 +96,7 @@ fn lazy(node: impl LazyNode) -> Arc<Plan> {
 }
 
 fn concat(children: Vec<Arc<Plan>>) -> Arc<Plan> {
-    Plan::concat(int(), children)
+    Plan::from_partitions(int(), children)
 }
 
 /// Parts keep each piece's place in the table's rows however much the request pruned: a
@@ -182,8 +182,8 @@ fn sparse_addresses_match_flattened_rows_across_empty_boundaries() -> VortexResu
         crate::plan::ConstantLeaf::new(vortex_array::scalar::Scalar::from(1_i64), n).into_plan()
     };
     let shape = [0, 4, 0, 0, 1, 2, 0, 5, 0];
-    let root = Plan::try_concat(int(), shape.into_iter().map(leaf).collect())?;
-    let Plan::Concat(children) = root.as_ref() else {
+    let root = Plan::try_from_partitions(int(), shape.into_iter().map(leaf).collect())?;
+    let Plan::RowSequence(children) = root.as_ref() else {
         unreachable!()
     };
     let oracle: Vec<_> = shape
@@ -192,15 +192,15 @@ fn sparse_addresses_match_flattened_rows_across_empty_boundaries() -> VortexResu
         .flat_map(|(index, n)| std::iter::repeat_n(index, n as usize))
         .collect();
     for (row, &index) in oracle.iter().enumerate() {
-        assert_eq!(children.locate(row as u64).map(|(i, _)| i), Some(index));
+        assert_eq!(children.child_index_at_row(row as u64), Some(index));
     }
-    assert!(children.locate(oracle.len() as u64).is_none());
-    let parts = children.locate_rows(&[11, 0, 7, 4, 4]).unwrap_or_default();
+    assert!(children.child_index_at_row(oracle.len() as u64).is_none());
+    let parts = children.locate_rows(&[11, 0, 7, 4, 4])?;
     assert_eq!(
         parts.into_iter().map(|p| p.rows).collect::<Vec<_>>(),
         [0..4, 4..5, 7..12]
     );
-    assert!(Plan::try_concat(int(), vec![leaf(u64::MAX), leaf(1)]).is_err());
-    assert!(Plan::try_concat(DType::Null, vec![leaf(1)]).is_err());
+    assert!(Plan::try_from_partitions(int(), vec![leaf(u64::MAX), leaf(1)]).is_err());
+    assert!(Plan::try_from_partitions(DType::Null, vec![leaf(1)]).is_err());
     Ok(())
 }

@@ -40,7 +40,7 @@ impl IcebergTable {
             .iter()
             .map(|file| Arc::new(Plan::Lazy(Arc::clone(file) as Arc<dyn LazyNode>)))
             .collect();
-        let plan = Plan::concat(dtype.clone(), children);
+        let plan = Plan::from_partitions(dtype.clone(), children);
         Self {
             dtype,
             files: plan,
@@ -110,10 +110,10 @@ impl LazyNode for IcebergTable {
     }
 
     fn locate_rows(&self, rows: &[u64]) -> Option<Vec<PlanPart>> {
-        let Plan::Concat(children) = self.files.as_ref() else {
+        let Plan::RowSequence(children) = self.files.as_ref() else {
             return None;
         };
-        children.locate_rows(rows)
+        children.locate_rows(rows).ok()
     }
 
     fn expand_parts<'a>(

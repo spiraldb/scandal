@@ -11,8 +11,7 @@ use crate::plan::{ColMask, EvalCx, FieldMask, FieldMaskOps, Plan, ReadBuffers, R
 
 use super::fields::ProjectedFields;
 use super::{
-    LeaseRuntime, LeaseState, PlanPath, PlanStep, masks_for_plan, slice_and_shift_rows,
-    step_list_element_masks,
+    LeaseRuntime, LeaseState, PlanPath, PlanStep, masks_for_plan, step_list_element_masks,
 };
 
 pub(crate) fn decode_column_plan(
@@ -242,118 +241,62 @@ pub(crate) fn decode_plan_at_plan_path(
             allow_canonicalize,
             exec_ctx,
         ),
-        Plan::Sequence(seq) => {
-            let Some(bounds) = rows.bounds() else {
-                let out_dtype = FieldMaskOps::project_dtype(seq.dtype(), masks);
-                return Canonical::try_empty(&out_dtype).map(IntoArray::into_array);
-            };
+        Plan::RowSequence(seq) => {
+            let single = seq.region_count() == 1;
+            // Root slots are keyed by local rows, which can coincide in adjacent partitions.
+            let isolate_slots = is_root && !single;
             let mut chunks = Vec::new();
-            let start_idx = seq
-                .child_index_at_row(bounds.start)
-                .unwrap_or(seq.region_count());
-            for i in start_idx..seq.region_count() {
-                let cr = seq.child_row_range(i);
-                if cr.start >= bounds.end {
-                    break;
+            for part in seq.selected(rows) {
+                let part = part?;
+                let child = part.materialize(None)?;
+                if child.is_proven_empty() {
+                    vortex_bail!(
+                        "cannot decode selected rows of pruned partition {}",
+                        part.index
+                    );
                 }
-                let shifted = slice_and_shift_rows(rows, &bounds, cr.start, cr.end);
-                if !shifted.is_empty() {
-                    if is_root {
-                        state.col_cache.clear();
-                    }
-                    let child = seq.materialize(i, None)?;
-                    let child_plan_path = plan_path.push(PlanStep::Child(i));
-                    chunks.push(decode_plan_at_plan_path(
-                        state,
-                        runtime,
-                        &child,
-                        &shifted,
-                        bufs,
-                        masks,
-                        &child_plan_path,
-                        cur_path,
-                        allow_canonicalize,
-                        exec_ctx,
-                    )?);
-                    if is_root {
-                        state.col_cache.clear();
-                    }
+                if isolate_slots {
+                    state.col_cache.clear();
                 }
-            }
-            if chunks.len() == 1 {
-                return Ok(chunks.remove(0));
-            }
-            let out_dtype = match chunks.first() {
-                Some(first) => first.dtype().clone(),
-                None => FieldMaskOps::project_dtype(seq.dtype(), masks),
-            };
-            Ok(ChunkedArray::try_new(chunks, out_dtype)?.into_array())
-        }
-        Plan::Concat(children) => {
-            let dtype = children.dtype();
-            if children.len() == 1 {
-                let child_plan_path = plan_path.push(PlanStep::Child(0));
-                return decode_plan_at_plan_path(
+                let chunk = decode_plan_at_plan_path(
                     state,
                     runtime,
-                    &children[0],
-                    rows,
+                    &child,
+                    &part.rows,
                     bufs,
                     masks,
-                    &child_plan_path,
+                    &plan_path.push(PlanStep::Child(part.index)),
                     cur_path,
                     allow_canonicalize,
                     exec_ctx,
-                );
-            }
-            let Some(bounds) = rows.bounds() else {
-                let out_dtype = FieldMaskOps::project_dtype(dtype, masks);
-                return Canonical::try_empty(&out_dtype).map(IntoArray::into_array);
-            };
-            let mut chunks = Vec::new();
-            let mut offset = 0_u64;
-            for (i, child) in children.iter().enumerate() {
-                let child_len = child.row_count();
-                let end = offset.saturating_add(child_len);
-                if end <= bounds.start {
-                    offset = end;
-                    continue;
+                )?;
+                if chunk.len() as u64 != part.rows.len() {
+                    vortex_bail!(
+                        "partition {} decoded {} rows for {} selected positions",
+                        part.index,
+                        chunk.len(),
+                        part.rows.len()
+                    );
                 }
-                if offset >= bounds.end {
-                    break;
+                if single {
+                    return Ok(chunk);
                 }
-                let shifted = slice_and_shift_rows(rows, &bounds, offset, end);
-                if !shifted.is_empty() {
-                    if is_root {
-                        state.col_cache.clear();
-                    }
-                    let child_plan_path = plan_path.push(PlanStep::Child(i));
-                    chunks.push(decode_plan_at_plan_path(
-                        state,
-                        runtime,
-                        child,
-                        &shifted,
-                        bufs,
-                        masks,
-                        &child_plan_path,
-                        cur_path,
-                        allow_canonicalize,
-                        exec_ctx,
-                    )?);
-                    if is_root {
-                        state.col_cache.clear();
-                    }
+                if isolate_slots {
+                    state.col_cache.clear();
                 }
-                offset = end;
+                chunks.push(chunk);
             }
-            if chunks.len() == 1 {
-                return Ok(chunks.remove(0));
+            match chunks.as_slice() {
+                [] => {
+                    let dtype = FieldMaskOps::project_dtype(seq.dtype(), masks);
+                    Canonical::try_empty(&dtype).map(IntoArray::into_array)
+                }
+                [_] => Ok(chunks.remove(0)),
+                [first, ..] => {
+                    let dtype = first.dtype().clone();
+                    Ok(ChunkedArray::try_new(chunks, dtype)?.into_array())
+                }
             }
-            let out_dtype = match chunks.first() {
-                Some(first) => first.dtype().clone(),
-                None => FieldMaskOps::project_dtype(dtype, masks),
-            };
-            Ok(ChunkedArray::try_new(chunks, out_dtype)?.into_array())
         }
         Plan::Dict {
             codes,

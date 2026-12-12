@@ -1028,7 +1028,7 @@ async fn run_direct_segment_budget_suite(
                     }
                 }
 
-                let root_plan = Plan::try_concat(li_dtype.clone(), child_plans)?;
+                let root_plan = Plan::try_from_partitions(li_dtype.clone(), child_plans)?;
 
                 let scan = Arc::new(
                     Scan::builder_with_scheduler(

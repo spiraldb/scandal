@@ -42,7 +42,7 @@ use super::compute::{
     DecodedOutput, LeaseRuntime, LeaseState, PlanPath, apply_bound_with_row_idx,
     decode_plan_at_plan_path, decode_plan_with_masks, eval_expr_with_dict_pushdown,
     execute_projected_array, expr_contains_row_idx, narrow_active_rows, resolve_path_in_struct_ref,
-    slice_and_shift_rows, subset_positional_mask,
+    subset_positional_mask,
 };
 
 /// Resolved `Plan::List` target at `UnnestSpec::list_path` inside a lease's root `Plan`.
@@ -262,7 +262,7 @@ pub(crate) struct UnnestFinalPlan {
 /// Attempts to resolve `list_path` inside `plan` to a direct [`Plan::List`] node (traversing
 /// `Plan::Struct` hops and peeling `Plan::Indexed` / `Plan::Deleted` wrappers).
 ///
-/// Returns `Ok(None)` when `list_path` resolves to `Plan::Leaf`, `Plan::Concat`, `Plan::Sequence`,
+/// Returns `Ok(None)` when `list_path` resolves to `Plan::Leaf`, `Plan::RowSequence`,
 /// or `Plan::Nested`, which cleanly take the array-level fallback path.
 pub(crate) fn try_resolve_unnest_list_target(
     plan: &Arc<Plan>,
@@ -331,7 +331,9 @@ fn plan_contains_deleted(plan: &Plan) -> bool {
         Plan::Dict { codes, values, .. } => {
             plan_contains_deleted(codes) || plan_contains_deleted(values)
         }
-        Plan::Concat(children) => children.iter().any(|c| plan_contains_deleted(c)),
+        Plan::RowSequence(crate::plan::RowSequence::Stored(children)) => {
+            children.iter().any(|c| plan_contains_deleted(c))
+        }
         Plan::List {
             offsets,
             elements,
@@ -637,7 +639,7 @@ impl ElementZones {
 }
 
 /// Tries to prune dead element zones synchronously (`0` waits) across `Plan::Indexed`,
-/// `Plan::Struct`, `Plan::Sequence`, and `Plan::Concat` inside `elem_plan`.
+/// `Plan::Struct`, and `Plan::RowSequence` inside `elem_plan`.
 ///
 /// Returns `None` if an `EvidenceSource` requires async stats-segment I/O (`Poll::Pending`).
 pub(crate) fn try_prune_elem_zones_sync(
@@ -737,80 +739,39 @@ pub(crate) fn try_prune_elem_zones_sync(
             }
             Some(Ok((cur_rows, pruned_zones)))
         }
-        Plan::Sequence(seq) => {
-            let Some(bounds) = elem_rows.bounds() else {
-                return Some(Ok((RowSet::empty(), 0)));
-            };
-            let mut acc_rows = RowSet::empty();
-            let mut total_pruned = 0_u64;
-            let start_idx = seq
-                .child_index_at_row(bounds.start)
-                .unwrap_or(seq.region_count());
-            for i in start_idx..seq.region_count() {
-                let cr = seq.child_row_range(i);
-                if cr.start >= bounds.end {
-                    break;
-                }
-                let shifted = slice_and_shift_rows(elem_rows, &bounds, cr.start, cr.end);
-                if !shifted.is_empty() {
-                    let child = match seq.materialize(i, None) {
-                        Ok(c) => c,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    let (surv, pruned) = match try_prune_elem_zones_sync(
-                        &child,
-                        &shifted,
-                        elem_conjuncts,
-                        io,
-                        exec_ctx,
-                    )? {
-                        Ok(v) => v,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    total_pruned += pruned;
-                    if !surv.is_empty() {
-                        acc_rows = acc_rows.union(&surv.shifted_forward(cr.start));
-                    }
-                }
-            }
-            Some(Ok((acc_rows, total_pruned)))
-        }
-        Plan::Concat(children) => {
-            let Some(bounds) = elem_rows.bounds() else {
-                return Some(Ok((RowSet::empty(), 0)));
-            };
-            let mut acc_rows = RowSet::empty();
-            let mut total_pruned = 0_u64;
-            let mut offset = 0_u64;
-            for child in children {
-                let end = offset.saturating_add(child.row_count());
-                if end <= bounds.start {
-                    offset = end;
+        Plan::RowSequence(seq) => {
+            let mut survivors = Vec::new();
+            let mut total_pruned = 0;
+            for part in seq.selected(elem_rows) {
+                let part = match part {
+                    Ok(part) => part,
+                    Err(err) => return Some(Err(err)),
+                };
+                let child = match part.materialize(None) {
+                    Ok(child) => child,
+                    Err(err) => return Some(Err(err)),
+                };
+                if child.is_proven_empty() {
                     continue;
                 }
-                if offset >= bounds.end {
-                    break;
-                }
-                let shifted = slice_and_shift_rows(elem_rows, &bounds, offset, end);
-                if !shifted.is_empty() {
-                    let (surv, pruned) = match try_prune_elem_zones_sync(
-                        child,
-                        &shifted,
-                        elem_conjuncts,
-                        io,
-                        exec_ctx,
-                    )? {
-                        Ok(v) => v,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    total_pruned += pruned;
-                    if !surv.is_empty() {
-                        acc_rows = acc_rows.union(&surv.shifted_forward(offset));
-                    }
-                }
-                offset = end;
+                let (rows, pruned) = match try_prune_elem_zones_sync(
+                    &child,
+                    &part.rows,
+                    elem_conjuncts,
+                    io,
+                    exec_ctx,
+                )? {
+                    Ok(result) => result,
+                    Err(err) => return Some(Err(err)),
+                };
+                total_pruned += pruned;
+                survivors.extend(
+                    rows.to_runs_vec()
+                        .into_iter()
+                        .map(|range| part.span.to_parent(range)),
+                );
             }
-            Some(Ok((acc_rows, total_pruned)))
+            Some(Ok((RowSet::from_ranges(survivors), total_pruned)))
         }
         _ => Some(Ok((elem_rows.clone(), 0))),
     }
@@ -909,63 +870,26 @@ pub(crate) fn prune_elem_zones_async<'a>(
                 }
                 Ok((cur_rows, pruned_zones))
             }
-            Plan::Sequence(seq) => {
-                let Some(bounds) = elem_rows.bounds() else {
-                    return Ok((RowSet::empty(), 0));
-                };
-                let mut acc_rows = RowSet::empty();
-                let mut total_pruned = 0_u64;
-                let start_idx = seq
-                    .child_index_at_row(bounds.start)
-                    .unwrap_or(seq.region_count());
-                for i in start_idx..seq.region_count() {
-                    let cr = seq.child_row_range(i);
-                    if cr.start >= bounds.end {
-                        break;
-                    }
-                    let shifted = slice_and_shift_rows(&elem_rows, &bounds, cr.start, cr.end);
-                    if !shifted.is_empty() {
-                        let child = seq.materialize(i, None)?;
-                        let (surv, pruned) =
-                            prune_elem_zones_async(&child, shifted, elem_conjuncts, io, exec_ctx)
-                                .await?;
-                        total_pruned += pruned;
-                        if !surv.is_empty() {
-                            acc_rows = acc_rows.union(&surv.shifted_forward(cr.start));
-                        }
-                    }
-                }
-                Ok((acc_rows, total_pruned))
-            }
-            Plan::Concat(children) => {
-                let Some(bounds) = elem_rows.bounds() else {
-                    return Ok((RowSet::empty(), 0));
-                };
-                let mut acc_rows = RowSet::empty();
-                let mut total_pruned = 0_u64;
-                let mut offset = 0_u64;
-                for child in children {
-                    let end = offset.saturating_add(child.row_count());
-                    if end <= bounds.start {
-                        offset = end;
+            Plan::RowSequence(seq) => {
+                let mut survivors = Vec::new();
+                let mut total_pruned = 0;
+                for part in seq.selected(&elem_rows) {
+                    let part = part?;
+                    let child = part.materialize(None)?;
+                    if child.is_proven_empty() {
                         continue;
                     }
-                    if offset >= bounds.end {
-                        break;
-                    }
-                    let shifted = slice_and_shift_rows(&elem_rows, &bounds, offset, end);
-                    if !shifted.is_empty() {
-                        let (surv, pruned) =
-                            prune_elem_zones_async(child, shifted, elem_conjuncts, io, exec_ctx)
-                                .await?;
-                        total_pruned += pruned;
-                        if !surv.is_empty() {
-                            acc_rows = acc_rows.union(&surv.shifted_forward(offset));
-                        }
-                    }
-                    offset = end;
+                    let (rows, pruned) =
+                        prune_elem_zones_async(&child, part.rows, elem_conjuncts, io, exec_ctx)
+                            .await?;
+                    total_pruned += pruned;
+                    survivors.extend(
+                        rows.to_runs_vec()
+                            .into_iter()
+                            .map(|range| part.span.to_parent(range)),
+                    );
                 }
-                Ok((acc_rows, total_pruned))
+                Ok((RowSet::from_ranges(survivors), total_pruned))
             }
             _ => Ok((elem_rows, 0)),
         }

@@ -355,7 +355,7 @@ where
         .start(),
     );
 
-    // Pre-split root `Plan::Concat` onto `Frontier` so all `workers` pop RowGroups concurrently!
+    // Pre-split root `Plan::RowSequence` onto `Frontier` so all `workers` pop RowGroups concurrently!
     {
         let mut seed_worker = scan.worker();
         let _ = seed_worker.step()?;

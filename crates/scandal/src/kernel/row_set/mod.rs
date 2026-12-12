@@ -5,9 +5,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use roaring::RoaringTreemap;
+use smallvec::SmallVec;
 use vortex_buffer::{BitBuffer, BitBufferMut, BufferMut};
 use vortex_mask::{AllOr, Mask};
 
+mod bitmap;
 mod shift;
 
 /// Adaptive subset of ordinal row space `[0..N)`.
@@ -341,6 +343,106 @@ impl RowSet {
                 }
             }
         }
+    }
+
+    /// Seek to the next selected ordinal without expanding runs or bitmaps.
+    #[must_use]
+    pub(crate) fn first_at_or_after(&self, row: u64) -> Option<u64> {
+        match self {
+            Self::Empty => None,
+            Self::Range(range) => {
+                (row < range.end && !range.is_empty()).then_some(row.max(range.start))
+            }
+            Self::Runs(runs) => runs
+                .get(runs.partition_point(|r| r.end <= row))
+                .map(|r| row.max(r.start)),
+            Self::Indices(indices) => indices.get(indices.partition_point(|&i| i < row)).copied(),
+            Self::Bitmap { base, mask } => {
+                let offset = usize::try_from(row.saturating_sub(*base)).ok()?;
+                if offset >= mask.len() {
+                    return None;
+                }
+                let delta = match mask.bit_buffer() {
+                    AllOr::None => return None,
+                    AllOr::All => 0,
+                    AllOr::Some(bits) => bits.slice(offset..mask.len()).set_indices().next()?,
+                };
+                base.checked_add(u64::try_from(offset + delta).ok()?)
+            }
+            Self::Roaring(bitmap) => {
+                let mut iter = bitmap.iter();
+                iter.advance_to(row);
+                iter.next()
+            }
+        }
+    }
+
+    /// Visit ordered candidate spans without turning dense selections into points.
+    /// These spans are a cover. Consumers must still intersect each claim with
+    /// the original selection. Fragmented windows may include unselected rows.
+    pub(crate) fn try_visit_candidate_spans<E>(
+        &self,
+        mut visit: impl FnMut(Range<u64>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::Runs(runs) => {
+                for run in runs.iter() {
+                    visit(run.clone())?;
+                }
+            }
+            Self::Indices(rows) => {
+                for &row in rows.iter() {
+                    visit(row..row.saturating_add(1))?;
+                }
+            }
+            Self::Roaring(rows) => {
+                for (hi, bitmap) in rows.bitmaps() {
+                    let base = u64::from(hi) << 32;
+                    let Some(last) = bitmap.max() else { continue };
+                    let mut it = bitmap.iter();
+                    let mut pending = SmallVec::<[Range<u64>; 32]>::new();
+                    let mut window_end = 0;
+                    while let Some(run) = it.next_range() {
+                        let start = *run.start();
+                        let end = *run.end();
+                        // A checkerboard must not build a descriptor for every bit.
+                        // A 4K-bit window costs as much as 32 pairs of u64s.
+                        // Fold that many fragments into a single candidate span.
+                        if pending.is_empty() || start > window_end {
+                            for span in pending.drain(..) {
+                                visit(span)?;
+                            }
+                            window_end = (start | 4095).min(last);
+                        }
+                        let lo = base | u64::from(start);
+                        let hi = base | u64::from(end);
+                        pending.push(lo..hi.saturating_add(1));
+                        if pending.len() == 32 {
+                            let through = window_end.max(end);
+                            let hi = base | u64::from(through);
+                            visit(pending[0].start..hi.saturating_add(1))?;
+                            pending.clear();
+                            if through == last {
+                                break;
+                            }
+                            it.advance_to(through + 1);
+                        }
+                    }
+                    for span in pending {
+                        visit(span)?;
+                    }
+                }
+            }
+            Self::Bitmap { base, mask } if self.needs_candidate_spans() => {
+                Self::visit_bitmap_spans(*base, mask, visit)?;
+            }
+            Self::Empty | Self::Range(_) | Self::Bitmap { .. } => {
+                if let Some(bounds) = self.bounds() {
+                    visit(bounds)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns the bounding `[min..max + 1)` span if non-empty and representable as `Range<u64>`.
@@ -702,16 +804,16 @@ impl RowSet {
                 Self::from_mask(*base, mask.clone().bitand_not(&rhs_mask))
             }
             (Self::Range(r), Self::Bitmap { base, mask }) => {
-                if r.end - r.start <= Self::MAX_BITMAP_SPAN
-                    && let Some(rhs_mask) = (Self::Bitmap {
-                        base: *base,
-                        mask: mask.clone(),
-                    })
-                    .slice_to_mask(r.clone())
-                {
-                    return Self::from_mask(r.start, !&rhs_mask);
+                if r.end - r.start <= Self::MAX_BITMAP_SPAN {
+                    return match other.slice_to_mask(r.clone()) {
+                        Some(rhs) => Self::from_mask(r.start, !&rhs),
+                        None => self.clone(),
+                    };
                 }
-                Self::from_roaring(&self.to_roaring() - &other.to_roaring())
+                Self::subtract_bitmap(std::slice::from_ref(r), *base, mask)
+            }
+            (Self::Runs(runs), Self::Bitmap { base, mask }) => {
+                Self::subtract_bitmap(runs, *base, mask)
             }
             (Self::Range(r), Self::Indices(idx)) => {
                 let s = idx.partition_point(|&x| x < r.start);
@@ -813,7 +915,7 @@ impl RowSet {
         }
     }
 
-    fn intersect_range(&self, range: Range<u64>) -> Self {
+    pub(crate) fn intersect_range(&self, range: Range<u64>) -> Self {
         if range.start >= range.end {
             return Self::Empty;
         }
@@ -1561,6 +1663,16 @@ mod tests {
     fn assert_matches_oracle(rs: &RowSet, oracle: &BTreeSet<u64>, universe: u64) {
         assert_eq!(rs.len(), u64::try_from(oracle.len()).unwrap_or(0));
         assert_eq!(rs.is_empty(), oracle.is_empty());
+        let mut end = 0;
+        let mut covered = 0;
+        rs.try_visit_candidate_spans(|span| {
+            assert!(end <= span.start && !span.is_empty() && span.end <= universe);
+            end = span.end;
+            covered += oracle.range(span).count();
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert_eq!(covered, oracle.len());
         for chunk_start in (0..universe).step_by(257) {
             let chunk_end = (chunk_start + 257).min(universe);
             let mask = rs.slice_to_mask(chunk_start..chunk_end);
@@ -1634,6 +1746,14 @@ mod tests {
         }
         alt.insert(8_191);
         let alt_rs = RowSet::from_roaring(alt);
+        let mut spans = Vec::new();
+        alt_rs
+            .try_visit_candidate_spans(|span| {
+                spans.push(span);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(spans, [0..4_096, 4_096..8_192]);
         let alt_mask = alt_rs.slice_to_mask(0..8_192);
         assert!(alt_mask.is_some());
         if let Some(m) = alt_mask {

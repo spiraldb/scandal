@@ -75,7 +75,7 @@ impl OrcFile {
                 dtype: self.dtype.clone(),
             }),
             1 => children.swap_remove(0),
-            _ => Plan::concat(self.dtype.clone(), children),
+            _ => Plan::from_partitions(self.dtype.clone(), children),
         };
         let plan = if retained.is_empty() {
             plan

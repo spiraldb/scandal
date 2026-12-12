@@ -557,7 +557,7 @@ async fn verify_and_bench_rung2_http_fault_recovery() -> BenchResult {
         .collect();
 
     let bp = Arc::new(Blueprint::project_all(&struct_dt, None));
-    let plan = Plan::try_concat(struct_dt, children)?;
+    let plan = Plan::try_from_partitions(struct_dt, children)?;
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
         ScanRequest::new(bp),
@@ -1385,7 +1385,9 @@ async fn exec_store_read(
 
 fn count_plan_morsels(plan: &Plan) -> usize {
     match plan {
-        Plan::Concat(children) => children.iter().map(|c| count_plan_morsels(c)).sum(),
+        Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {
+            children.iter().map(|c| count_plan_morsels(c)).sum()
+        }
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => count_plan_morsels(data),
         _ => 1,
     }
@@ -1411,7 +1413,7 @@ fn collect_announce_reads(
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }
-        Plan::Concat(children) => {
+        Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {
             for c in children {
                 collect_announce_reads(c, cols, out)?;
             }

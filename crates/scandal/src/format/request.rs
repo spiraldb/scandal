@@ -13,13 +13,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vortex_array::dtype::DType;
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_bail};
 use vortex_expr::bound::and;
 
 use super::IndexProbeCounters;
 use crate::compile::blueprint::ResidualConjuncts;
 use crate::compile::{Blueprint, CompiledConjunct};
-use crate::plan::{AggRequest, DeleteSource, FieldId, LazyNode, ScanQuery};
+use crate::plan::{AggRequest, DeleteSource, FieldId, IoCx, LazyNode, ScanQuery};
 
 /// Query semantics that survive a restart. The compiled expression tree owns
 /// every filter, output expression and projection dependency. A table type
@@ -306,6 +306,27 @@ impl ScanRequest {
         self
     }
 
+    /// Bind a table's delete source before expanding the underlying file. Synchronous
+    /// consumers need the full mask before even deferred chunks take their slices.
+    pub async fn bind_file_deletes(
+        &self,
+        deletes: Arc<dyn DeleteSource>,
+        row_count: u64,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<Self> {
+        if self.deletes.is_some() {
+            vortex_bail!(
+                "combine external and table file deletes in the same physical domain before expansion"
+            );
+        }
+        let deletes = if self.needs.preload_deletes {
+            deletes.preload(row_count, io).await?
+        } else {
+            deletes
+        };
+        Ok(self.clone().with_deletes(deletes))
+    }
+
     /// Deletes `deletes`, in file row ordinals, from the planned file.
     #[must_use]
     pub fn with_deletes(mut self, deletes: Arc<dyn DeleteSource>) -> Self {
@@ -359,6 +380,9 @@ pub struct ScanNeeds {
     /// Emit each row's address in the file; implies no open-time pruning, because addresses must
     /// cover the whole file.
     pub row_address: bool,
+    /// The consumer applies deletes synchronously. Resolve file deletes before
+    /// chunking, including for partitions that will be materialized on demand.
+    pub preload_deletes: bool,
     /// Columns whose dynamic filters (join keys, top-k thresholds) tighten during the scan; the
     /// plan must keep per-zone evidence for them even when the open-time conjuncts need none.
     pub dynamic_zone_cols: Vec<FieldId>,

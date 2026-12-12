@@ -47,7 +47,7 @@ use scandal::io::{
     CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadBatchStep,
 };
 use scandal::kernel::{SortDirection, SortOrder, ZoneKeySpan};
-use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan};
+use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, RowSequence};
 use scandal::probe::{
     MatchMode, PointProbeProgress, Probe, ProbeBatch, ProbeWave, RowAddress, SortedProbe,
     SortedProbeOrderMode, SortedProbeProgress,
@@ -1027,7 +1027,7 @@ fn build_suite3_sorted_queries() -> Vec<SortedQuerySpec> {
 type ZoneSpanList = Vec<(Range<u64>, ZoneKeySpan<i64>)>;
 type SortedShard<'a> = (Arc<Plan>, ZoneSpanList, &'a [i64]);
 
-/// Partitions a top-level `Plan::Concat` (and its aligned `(Range<u64>, ZoneKeySpan<i64>)` spans)
+/// Partitions a top-level `Plan::RowSequence` (and its aligned `(Range<u64>, ZoneKeySpan<i64>)` spans)
 /// into `num_shards` disjoint row/zone shards so BOTH `MatchMode::Include` and `MatchMode::Exclude`
 /// execute in parallel across `8` workers with zero duplicate exclusions!
 fn partition_sorted_plan_and_keys<'a>(
@@ -1036,7 +1036,7 @@ fn partition_sorted_plan_and_keys<'a>(
     keys: &'a [i64],
     num_shards: usize,
 ) -> Vec<SortedShard<'a>> {
-    let Plan::Concat(children) = plan.as_ref() else {
+    let Plan::RowSequence(RowSequence::Stored(children)) = plan.as_ref() else {
         return vec![(Arc::clone(plan), spans.to_vec(), keys)];
     };
     let Some(ends) = children.ends() else {
@@ -1084,7 +1084,7 @@ fn partition_sorted_plan_and_keys<'a>(
             keys[key_lo_idx..].partition_point(|&k| k <= boundary_key) + key_lo_idx
         };
 
-        let sub_plan = Plan::concat(children.dtype().clone(), sub_children);
+        let sub_plan = Plan::from_partitions(children.dtype().clone(), sub_children);
         shards.push((sub_plan, sub_spans, &keys[key_lo_idx..key_hi_idx]));
 
         child_idx = end_child;

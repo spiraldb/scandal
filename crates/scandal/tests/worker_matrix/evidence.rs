@@ -16,8 +16,8 @@ use scandal::format::ScanRequest;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::plan::{
     BoundExpression, EvalCx, EvidenceCost, EvidenceSource, FieldId, FieldMask, FieldTable,
-    IndexEvidence, IoCx, LeafNode, Plan, PlanSequence, ReadBuffers, RowIdLeaf, RowSet, ScanQuery,
-    ZoneBounds, col, gt, lit, root,
+    IndexEvidence, IoCx, LeafNode, PartitionSource, Plan, ReadBuffers, RowIdLeaf, RowSet,
+    ScanQuery, ZoneBounds, col, gt, lit, root,
 };
 use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, Step, Worker};
 use scandal::split::ResolvedDeleteSource;
@@ -104,7 +104,7 @@ impl EvidenceSource for PositiveIndex {
 #[derive(Debug)]
 struct Manifest(Arc<Plan>);
 
-impl PlanSequence for Manifest {
+impl PartitionSource for Manifest {
     fn region_count(&self) -> usize {
         1_000_000
     }
@@ -221,9 +221,9 @@ fn run_trace(
 
 fn with_fallback(first: Arc<Plan>, manifest: bool) -> Arc<Plan> {
     if manifest {
-        Arc::new(Plan::Sequence(Arc::new(Manifest(first))))
+        Plan::from_partition_source(Arc::new(Manifest(first)))
     } else {
-        Plan::concat(ID.clone(), vec![first, RowIdLeaf::new(1, 1).into_plan()])
+        Plan::from_partitions(ID.clone(), vec![first, RowIdLeaf::new(1, 1).into_plan()])
     }
 }
 

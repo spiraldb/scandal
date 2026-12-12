@@ -3,8 +3,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
+
 use crate::kernel::{KeyRun, NullsOrder, ProbeKey, SortOrder, ZoneGallop, ZoneKeySpan};
-use crate::plan::{DeleteSource, Plan, PreloadedDeletes, RowSet};
+use crate::plan::{Plan, PreloadedDeletes, RowSet, RowSpan};
 
 /// Persistent cursor tracking the current zone index and global `seek_hint` across `SortedProbe` steps.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -47,17 +49,17 @@ pub struct SortedFileState<K> {
 
 impl<K: ProbeKey> SortedFileState<K> {
     /// Decomposes `plan` into sorted chunk plans, attaching optional `(row_range, ZoneKeySpan<K>)`s.
-    #[must_use]
     pub fn from_plan(
         plan: &Arc<Plan>,
         zone_spans: Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>,
         order: SortOrder,
-    ) -> Self {
+    ) -> VortexResult<Self> {
+        let file = plan
+            .row_domain()
+            .span()
+            .ok_or_else(|| vortex_err!("sorted probes require exact physical row counts"))?;
         let mut chunks = Vec::new();
-        let mut offset = 0u64;
-        let mut inherited_deletes = Vec::new();
-        flatten_sorted_chunks(plan, &mut offset, &mut inherited_deletes, &mut chunks);
-        let total_rows = offset;
+        flatten_sorted_chunks(plan, file, None, &mut chunks)?;
 
         if let Some(spans) = zone_spans {
             attach_spans_to_chunks(&mut chunks, &spans, order);
@@ -66,14 +68,14 @@ impl<K: ProbeKey> SortedFileState<K> {
         let dense_spans: Option<Vec<ZoneKeySpan<K>>> =
             chunks.iter().map(|c| c.span.clone()).collect();
         let n = chunks.len();
-        Self {
+        Ok(Self {
             chunks,
             dense_spans,
             gallop: ZoneGallop::new(),
             cursor: FileCursor::new(),
-            total_rows,
+            total_rows: file.row_count(),
             probed_zone_flags: vec![false; n],
-        }
+        })
     }
 
     /// Replaces the zone spans on this sorted file once asynchronously loaded via `IoScheduler`.
@@ -204,96 +206,59 @@ impl<K: ProbeKey> SortedFileState<K> {
     }
 }
 
+/// `file_span` stays in file coordinates even when a partition is pruned.
+/// `visible` is local to this node and absent on the no-deletes fast path.
 fn flatten_sorted_chunks<K>(
     plan: &Arc<Plan>,
-    offset: &mut u64,
-    inherited_deletes: &mut Vec<(Arc<dyn DeleteSource>, u64)>,
+    file_span: RowSpan,
+    visible: Option<RowSet>,
     out: &mut Vec<SortedChunkPlan<K>>,
-) {
+) -> VortexResult<()> {
     match plan.as_ref() {
+        Plan::Empty { .. } => {}
         Plan::Indexed { data, .. } => {
-            flatten_sorted_chunks(data, offset, inherited_deletes, out);
+            flatten_sorted_chunks(data, file_span, visible, out)?;
         }
         Plan::Deleted { data, deletes } => {
-            let src_base = *offset;
-            inherited_deletes.push((Arc::clone(deletes), src_base));
-            flatten_sorted_chunks(data, offset, inherited_deletes, out);
-            inherited_deletes.pop();
-        }
-        Plan::Sequence(seq) => {
-            for i in 0..seq.region_count() {
-                if let Ok(child) = seq.materialize(i, None) {
-                    flatten_sorted_chunks(&child, offset, inherited_deletes, out);
+            let surviving = match deletes.preloaded() {
+                PreloadedDeletes::Excluded(mask) => visible
+                    .unwrap_or_else(|| RowSet::from_range(0..file_span.row_count()))
+                    .difference(mask),
+                PreloadedDeletes::Included(keep) => {
+                    visible.map_or_else(|| keep.clone(), |rows| rows.intersect(keep))
                 }
+                PreloadedDeletes::Lazy => {
+                    vortex_bail!("sorted probes require preloaded deletes")
+                }
+            };
+            flatten_sorted_chunks(data, file_span, Some(surviving), out)?;
+        }
+        Plan::RowSequence(seq) => {
+            for i in 0..seq.region_count() {
+                let span = seq.partition_span(i)?;
+                let child = seq.materialize(i, None)?;
+                if child.is_proven_empty() {
+                    continue;
+                }
+                let child_file_span = RowSpan::new(file_span.to_parent(span.rows()));
+                let child_visible = visible.as_ref().map(|rows| span.local_selection(rows));
+                flatten_sorted_chunks(&child, child_file_span, child_visible, out)?;
             }
         }
-        Plan::Concat(children) => {
-            for child in children {
-                flatten_sorted_chunks(child, offset, inherited_deletes, out);
-            }
+        _ if file_span.row_count() > 0 => {
+            let preloaded_deleted = visible.map_or_else(RowSet::empty, |rows| {
+                RowSet::from_range(0..file_span.row_count()).difference(&rows)
+            });
+            out.push(SortedChunkPlan {
+                row_range: file_span.rows(),
+                plan: Arc::clone(plan),
+                span: None,
+                preloaded_deleted,
+            });
         }
-        _ => {
-            let rows = plan.row_count();
-            if rows > 0 {
-                let start = *offset;
-                let end = start.saturating_add(rows);
-                *offset = end;
-                let preloaded_deleted =
-                    compute_chunk_preloaded_deletes(start, rows, inherited_deletes);
-                out.push(SortedChunkPlan {
-                    row_range: start..end,
-                    plan: Arc::clone(plan),
-                    span: None,
-                    preloaded_deleted,
-                });
-            }
-        }
+        _ => {}
     }
-}
-
-fn compute_chunk_preloaded_deletes(
-    chunk_start: u64,
-    chunk_rows: u64,
-    inherited_deletes: &[(Arc<dyn DeleteSource>, u64)],
-) -> RowSet {
-    if inherited_deletes.is_empty() || chunk_rows == 0 {
-        return RowSet::empty();
-    }
-    let full_local = RowSet::from_range(0..chunk_rows);
-    let mut surviving = full_local.clone();
-    for (del_src, src_base) in inherited_deletes {
-        let delta = chunk_start.saturating_sub(*src_base);
-        let win = RowSet::from_range(delta..delta.saturating_add(chunk_rows));
-        match del_src.preloaded() {
-            PreloadedDeletes::Excluded(mask) => {
-                let clipped = mask.intersect(&win);
-                let local_del = shift_left(&clipped, delta);
-                surviving = surviving.difference(&local_del);
-            }
-            PreloadedDeletes::Included(keep) => {
-                let clipped = keep.intersect(&win);
-                let local_keep = shift_left(&clipped, delta);
-                surviving = surviving.intersect(&local_keep);
-            }
-            PreloadedDeletes::Lazy => {}
-        }
-        if surviving.is_empty() {
-            break;
-        }
-    }
-    full_local.difference(&surviving)
-}
-
-fn shift_left(rows: &RowSet, delta: u64) -> RowSet {
-    if delta == 0 || rows.is_empty() {
-        return rows.clone();
-    }
-    let runs: Vec<Range<u64>> = rows
-        .to_runs_vec()
-        .into_iter()
-        .map(|r| (r.start - delta)..(r.end - delta))
-        .collect();
-    RowSet::from_sorted_disjoint_runs(runs)
+    Ok(())
 }
 
 fn attach_spans_to_chunks<K: ProbeKey>(
@@ -302,6 +267,7 @@ fn attach_spans_to_chunks<K: ProbeKey>(
     order: SortOrder,
 ) {
     for chunk in chunks {
+        chunk.span = None;
         let start_idx = spans.partition_point(|(r, _)| r.end <= chunk.row_range.start);
         let mut merged: Option<ZoneKeySpan<K>> = None;
         let mut covered_all = chunk.row_range.start < chunk.row_range.end;

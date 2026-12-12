@@ -3,7 +3,9 @@ use std::sync::Arc;
 use scandal::compile::Blueprint;
 use scandal::format::ScanRequest;
 use scandal::io::{IoLimits, IoScheduler};
-use scandal::plan::{ConstantLeaf, IoCx, LazyNode, Plan, PreloadedDeletes, RowSet, bound};
+use scandal::plan::{
+    ConstantLeaf, IoCx, LazyNode, Plan, PreloadedDeletes, RowSequence, RowSet, bound,
+};
 use scandal::split::WindowedPlan;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
@@ -32,7 +34,7 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
         files.to_vec(),
     ));
     let plan = Arc::new(Plan::Lazy(Arc::clone(&snapshot) as Arc<dyn LazyNode>));
-    let second = WindowedPlan::slice(&plan, 4..8);
+    let second = WindowedPlan::slice(&plan, 4..8)?;
     let Plan::Lazy(window) = second.as_ref() else {
         vortex_bail!("expected a deferred snapshot window");
     };
@@ -41,7 +43,7 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
         let filter = bound::eq(bound::root(dtype.clone()), bound::lit(key));
         let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))));
         let compact = snapshot.expand(&request, &mut io).await?;
-        let Plan::Concat(children) = compact.as_ref() else {
+        let Plan::RowSequence(RowSequence::Stored(children)) = compact.as_ref() else {
             vortex_bail!("expected a concatenation of surviving files");
         };
         assert_eq!(children.len(), 1);

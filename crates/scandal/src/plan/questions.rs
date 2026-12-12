@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use vortex_array::scalar::Scalar;
 
-use super::{AggRequest, EvidenceSource, FieldId, LazyNode, Plan, ValueBound, ZoneMask};
+use super::{
+    AggRequest, EvidenceSource, FieldId, LazyNode, Plan, RowSequence, ValueBound, ZoneMask,
+};
 use crate::format::{ZoneAnswers, ZoneGrain};
 
 /// A borrowed view of the capabilities at this node. Constructing the view
@@ -34,7 +36,7 @@ impl Plan {
                 data,
                 source: evidence.as_ref(),
             },
-            Self::Concat(children) => EvidenceView::Partitions(children),
+            Self::RowSequence(RowSequence::Stored(children)) => EvidenceView::Partitions(children),
             Self::Deleted { data, .. } => EvidenceView::Restricted(data),
             Self::Empty { .. } => EvidenceView::Empty,
             _ => EvidenceView::Unavailable,

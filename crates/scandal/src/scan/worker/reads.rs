@@ -20,6 +20,10 @@ impl Worker {
         {
             return Ok(());
         }
+        let headroom_bytes = self.scheduler.prefetch_headroom_bytes() as u64;
+        if headroom_bytes == 0 {
+            return Ok(());
+        }
         let mut candidates = Vec::new();
         state.collect_speculative_list_candidates(
             &self.planner.request.blueprint,
@@ -31,7 +35,6 @@ impl Worker {
         if candidates.is_empty() {
             return Ok(());
         }
-        let headroom_bytes = self.scheduler.prefetch_headroom_bytes() as u64;
         let pipelined_morsels = self.estimate_pipelined_wave_morsels();
         let mut used_headroom = 0_u64;
         let mut reads = ReadDependencies::new(missing);
