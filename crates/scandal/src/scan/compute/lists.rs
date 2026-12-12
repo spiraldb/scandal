@@ -68,7 +68,7 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
                 };
                 let is_full_child = child_masks.iter().any(FieldMask::matches_all);
                 if is_root && is_full_child {
-                    let slot = runtime.blueprint.slot_for_field_id(FieldId(idx));
+                    let slot = runtime.bindings.blueprint.slot_for_field_id(FieldId(idx));
                     if state.col_cache.has(slot, rows) {
                         continue;
                     }
@@ -245,7 +245,7 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
             let mut offset_reqs = Vec::new();
             let offsets_path = plan_path.push(PlanStep::ListOffsets);
             state.collect_reads_at_plan_path(
-                &runtime.blueprint,
+                &runtime.bindings.blueprint,
                 offsets,
                 &offsets_rows,
                 &[FieldMask::All],
@@ -257,7 +257,7 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
                 let val_rows = RowSet::from_range(lo..hi);
                 let val_path = plan_path.push(PlanStep::ListValidity);
                 state.collect_reads_at_plan_path(
-                    &runtime.blueprint,
+                    &runtime.bindings.blueprint,
                     val_plan,
                     &val_rows,
                     &[FieldMask::All],

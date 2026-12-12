@@ -31,7 +31,7 @@ impl ComputeWork {
     /// Executes this pure-CPU work unit (zero I/O, zero blocking) and returns a [`ComputeResult`]
     /// to pass back to [`crate::scan::Worker::complete`].
     pub fn execute(self) -> VortexResult<ComputeResult> {
-        let mut ctx = ExecutionCtx::new(self.inner.runtime.session.clone());
+        let mut ctx = ExecutionCtx::new(self.inner.runtime.bindings.session.clone());
         self.execute_with(&mut ctx)
     }
 
@@ -60,7 +60,7 @@ impl ComputeWork {
                 use_full_span,
                 kv_store_meta,
             } => {
-                let bp = Arc::clone(&runtime.blueprint);
+                let bp = Arc::clone(&runtime.bindings.blueprint);
                 let c_idx = order[step];
                 let conjunct = &bp.conjuncts[c_idx];
                 if !is_partial
@@ -210,10 +210,11 @@ impl ComputeWork {
                 share_id,
                 gen_before,
             } => {
-                let bp = Arc::clone(&runtime.blueprint);
+                let bp = Arc::clone(&runtime.bindings.blueprint);
                 let c_idx = order[step];
                 let values_key = DictValuesKey::from_values_plan(&values_plan);
                 let cached_hit = runtime
+                    .bindings
                     .dict_filter_cache
                     .get(&(share_id, values_key.clone(), c_idx), gen_before);
                 let cached = if let Some(hit) = cached_hit {
@@ -240,7 +241,7 @@ impl ComputeWork {
                         val_mask,
                         dyn_gen: gen_before,
                     };
-                    runtime.dict_filter_cache.insert(
+                    runtime.bindings.dict_filter_cache.insert(
                         (share_id, values_key, c_idx),
                         gen_before,
                         cached.clone(),
@@ -388,7 +389,7 @@ impl ComputeWork {
                 cached,
                 kv_store_meta,
             } => {
-                let bp = Arc::clone(&runtime.blueprint);
+                let bp = Arc::clone(&runtime.bindings.blueprint);
                 let c_idx = order[step];
                 let root_dtype = plan_dtype(&state.lease.plan).cloned();
                 let survived = apply_dict_codes_filter(
@@ -500,7 +501,7 @@ impl ComputeWork {
                 filter_fields,
                 col_needs_full,
             } => {
-                let bp = Arc::clone(&runtime.blueprint);
+                let bp = Arc::clone(&runtime.bindings.blueprint);
                 for ((id, child, child_masks), read_full) in
                     filter_fields.iter().zip(col_needs_full)
                 {
@@ -610,7 +611,7 @@ impl ComputeWork {
                 }
             }
             ComputeKind::UnnestResolveOffsets { target } => {
-                let Some(spec) = runtime.blueprint.unnest_spec().cloned() else {
+                let Some(spec) = runtime.bindings.blueprint.unnest_spec().cloned() else {
                     vortex_bail!("Internal error: UnnestResolveOffsets on non-Unnest Blueprint");
                 };
                 let offsets_plan =
@@ -642,7 +643,7 @@ impl ComputeWork {
                 elem_rows,
                 rem_offsets,
             } => {
-                if let Some(cu) = runtime.blueprint.compiled_unnest() {
+                if let Some(cu) = runtime.bindings.blueprint.compiled_unnest() {
                     let _ = resolve_ready_lists(
                         &mut state,
                         &runtime,
@@ -669,7 +670,7 @@ impl ComputeWork {
                 elem_rows,
                 rem_offsets,
             } => {
-                let Some(cu) = runtime.blueprint.compiled_unnest().cloned() else {
+                let Some(cu) = runtime.bindings.blueprint.compiled_unnest().cloned() else {
                     vortex_bail!("Internal error: UnnestEvalElemFilter on non-Unnest Blueprint");
                 };
                 let final_opt = eval_unnest_elem_filter(
@@ -702,7 +703,7 @@ impl ComputeWork {
                     let output = flush_terminal_unnest_output(
                         &mut state,
                         DecodedOutput::Empty,
-                        runtime.reverse_row_count.is_some(),
+                        runtime.bindings.reverse_row_count.is_some(),
                     )?;
                     let row_range = state.lease.row_range.clone();
                     let span_guard = state.span_guard.take();
@@ -718,7 +719,7 @@ impl ComputeWork {
                 }
             }
             ComputeKind::ResolveUnnestProjectLists { target, final_plan } => {
-                if let Some(cu) = runtime.blueprint.compiled_unnest() {
+                if let Some(cu) = runtime.bindings.blueprint.compiled_unnest() {
                     let root_plan = Arc::clone(&state.lease.plan);
                     if !cu.masks.parent_masks.is_empty()
                         && !final_plan.surviving_parent_rows.is_empty()
@@ -767,7 +768,7 @@ impl ComputeWork {
                 if let Some(next_offsets) = rem_offsets {
                     state.pending_result_cache = None;
                     let next_uncompleted_parent = next_offsets.next_parent_offset(
-                        runtime.reverse_row_count.is_some(),
+                        runtime.bindings.reverse_row_count.is_some(),
                         state.lease.row_range.end - state.lease.row_range.start,
                     );
                     state.nested_cache.clear();
@@ -783,7 +784,7 @@ impl ComputeWork {
                     let output = flush_terminal_unnest_output(
                         &mut state,
                         decoded,
-                        runtime.reverse_row_count.is_some(),
+                        runtime.bindings.reverse_row_count.is_some(),
                     )?;
                     let row_range = state.lease.row_range.clone();
                     let span_guard = state.span_guard.take();
@@ -1293,7 +1294,7 @@ fn run_sync_filter_loop(
                 crate::compile::DictPushdownEligibility::Eligible(_)
             )
             && let Some((target_path, _)) = &next_conjunct.single_path_expr
-            && let Some(cached) = runtime.dict_filter_cache.get(
+            && let Some(cached) = runtime.bindings.dict_filter_cache.get(
                 &(*share_id, DictValuesKey::from_values_plan(values), next_c),
                 0,
             )

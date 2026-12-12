@@ -47,17 +47,17 @@ pub(crate) fn execute_decode_lease(
     let plan = Arc::clone(&state.lease.plan);
     let live_rows_orig = state.lease.live_rows.clone();
 
-    if runtime.blueprint.is_aggregate() {
-        let agg_cols = runtime.blueprint.masks.agg_cols.clone();
+    if runtime.bindings.blueprint.is_aggregate() {
+        let agg_cols = runtime.bindings.blueprint.masks.agg_cols.clone();
         if !residual && agg_cols.is_empty() {
             return Ok(DecodedOutput::AggregateRows(live_rows_orig.len()));
         }
         let needed = if residual {
-            runtime.blueprint.masks.total_cols.clone()
+            runtime.bindings.blueprint.masks.total_cols.clone()
         } else {
             agg_cols.clone()
         };
-        let slot0 = runtime.blueprint.slot_for_field_id(FieldId(0));
+        let slot0 = runtime.bindings.blueprint.slot_for_field_id(FieldId(0));
         let mut agg_arr = if !residual
             && (peel_dict_plan(&plan).is_some() || matches!(plan.as_ref(), Plan::Leaf(_)))
             && let Some(cached) = state.col_cache.get_or_materialize(slot0, &live_rows_orig)?
@@ -94,9 +94,9 @@ pub(crate) fn execute_decode_lease(
         return Ok(DecodedOutput::AggregateBatch(agg_arr));
     }
 
-    let slot0 = runtime.blueprint.slot_for_field_id(FieldId(0));
+    let slot0 = runtime.bindings.blueprint.slot_for_field_id(FieldId(0));
     let mut decoded = if !residual
-        && runtime.blueprint.masks.project_cols.is_empty()
+        && runtime.bindings.blueprint.masks.project_cols.is_empty()
         && !matches!(plan.as_ref(), Plan::Struct { .. })
     {
         let row_len = usize::try_from(live_rows_orig.len()).unwrap_or(0);
@@ -113,7 +113,7 @@ pub(crate) fn execute_decode_lease(
     {
         cached
     } else if residual {
-        let needed = runtime.blueprint.masks.total_cols.clone();
+        let needed = runtime.bindings.blueprint.masks.total_cols.clone();
         decode_plan_with_cols(
             state,
             runtime,
@@ -124,7 +124,7 @@ pub(crate) fn execute_decode_lease(
             exec_ctx,
         )?
     } else {
-        let proj = runtime.blueprint.masks.project_cols.clone();
+        let proj = runtime.bindings.blueprint.masks.project_cols.clone();
         decode_plan_with_cols(
             state,
             runtime,
@@ -150,7 +150,7 @@ pub(crate) fn execute_decode_lease(
         return Ok(DecodedOutput::Empty);
     }
 
-    match runtime.blueprint.emit.clone() {
+    match runtime.bindings.blueprint.emit.clone() {
         Emit::Project(proj_expr) => {
             let arr = if is_direct_projection(&proj_expr, decoded.dtype()) {
                 decoded
@@ -164,7 +164,7 @@ pub(crate) fn execute_decode_lease(
                 }
                 let row_ids_arr = PrimitiveArray::from_iter(row_ids).into_array();
                 let rebound = rebind_bound_expr(&proj_expr, decoded.dtype())?;
-                let applied = if runtime.blueprint.has_dict_projection_pushdown() {
+                let applied = if runtime.bindings.blueprint.has_dict_projection_pushdown() {
                     eval_expr_with_dict_pushdown(
                         &rebound,
                         &decoded,
@@ -176,7 +176,7 @@ pub(crate) fn execute_decode_lease(
                     apply_bound_with_row_idx(&rebound, &decoded, &row_ids_arr)?
                 };
                 execute_projected_array(applied, exec_ctx)?
-            } else if runtime.blueprint.has_dict_projection_pushdown() {
+            } else if runtime.bindings.blueprint.has_dict_projection_pushdown() {
                 let rebound = rebind_bound_expr(&proj_expr, decoded.dtype())?;
                 let applied =
                     eval_expr_with_dict_pushdown(&rebound, &decoded, None, runtime, exec_ctx)?;
@@ -445,13 +445,14 @@ pub(crate) fn eval_expr_with_dict_pushdown(
         && let Some(dict) = target_arr.as_opt::<Dict>()
         && Blueprint::is_dict_pushable_col_expr(&col_expr, dict.codes().dtype().is_nullable())
     {
-        let mut eval_values =
-            runtime
-                .canonical_slots
-                .eval_or_insert_with(dict.values(), &col_expr, |raw_vals| {
-                    let applied = apply_bound_rebound(raw_vals.clone(), &col_expr)?;
-                    execute_projected_array(applied, exec_ctx)
-                })?;
+        let mut eval_values = runtime.bindings.canonical_slots.eval_or_insert_with(
+            dict.values(),
+            &col_expr,
+            |raw_vals| {
+                let applied = apply_bound_rebound(raw_vals.clone(), &col_expr)?;
+                execute_projected_array(applied, exec_ctx)
+            },
+        )?;
         if node.dtype().is_nullable()
             && !eval_values.dtype().is_nullable()
             && !dict.codes().dtype().is_nullable()

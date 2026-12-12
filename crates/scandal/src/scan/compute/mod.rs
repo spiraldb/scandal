@@ -195,14 +195,19 @@ impl fmt::Debug for ComputeResult {
     }
 }
 
-/// Immutable shared handles carried by a `Send` [`ComputeWork`].
+/// Per-dispatch snapshot. Dynamic generations must follow the work even when stolen.
 #[derive(Clone)]
 pub(crate) struct LeaseRuntime {
+    pub(crate) bindings: Arc<LeaseBindings>,
+    pub(crate) conjunct_dyn_gens: Option<Arc<[Option<u64>]>>,
+}
+
+/// Clone one handle per dispatch, keeping immutable bindings separate from live generations.
+pub(crate) struct LeaseBindings {
     pub(crate) blueprint: Arc<Blueprint>,
     pub(crate) canonical_slots: Arc<CanonicalSlots>,
     pub(crate) ewma: Arc<ConjunctEwmaTable>,
     pub(crate) dict_filter_cache: SharedDictFilterCache,
-    pub(crate) conjunct_dyn_gens: Option<Arc<[Option<u64>]>>,
     pub(crate) row_idx_offset: u64,
     pub(crate) reverse_row_count: Option<u64>,
     pub(crate) session: VortexSession,
@@ -214,14 +219,18 @@ impl LeaseRuntime {
     pub(crate) fn row_idx_base(&self, lease: &Lease) -> u64 {
         let span = RowSpan::new(lease.row_range.clone());
         let physical = self
+            .bindings
             .reverse_row_count
             .map_or(span, |total| span.reversed(total));
-        self.row_idx_offset.saturating_add(physical.rows().start)
+        self.bindings
+            .row_idx_offset
+            .saturating_add(physical.rows().start)
     }
 
     #[inline]
     pub(crate) fn has_unsatisfied_conjuncts(&self, sat: &[ConjunctSatisfaction]) -> bool {
-        self.blueprint
+        self.bindings
+            .blueprint
             .residuals(sat)
             .snapshot(self.conjunct_dyn_gens.as_deref().unwrap_or_default())
             .any_remaining()
@@ -234,11 +243,12 @@ impl LeaseRuntime {
 
     #[inline]
     pub(crate) fn record_conjunct_ewma(&self, c_idx: usize, cost_ns: u64, sel_ppm: u64) {
-        self.ewma.record(c_idx, 0, cost_ns, sel_ppm);
+        self.bindings.ewma.record(c_idx, 0, cost_ns, sel_ppm);
         if let Some(gens) = &self.conjunct_dyn_gens
             && let Some(Some(dyn_gen)) = gens.get(c_idx)
         {
-            self.ewma
+            self.bindings
+                .ewma
                 .record_dynamic_selectivity(c_idx, *dyn_gen, sel_ppm);
         }
     }

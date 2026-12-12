@@ -112,7 +112,7 @@ pub(crate) fn decode_plan_at_plan_path(
     match plan {
         Plan::Empty { dtype } => Ok(vortex_array::Canonical::empty(dtype).into_array()),
         Plan::Leaf(leaf) => {
-            let mut cx = EvalCx::new(&runtime.canonical_slots, &mut state.col_cache);
+            let mut cx = EvalCx::new(&runtime.bindings.canonical_slots, &mut state.col_cache);
             leaf.decode(rows, bufs, &mut cx)
         }
         Plan::Struct { fields, .. } => {
@@ -129,13 +129,13 @@ pub(crate) fn decode_plan_at_plan_path(
                     let child_masks = FieldMaskOps::step(masks, &Field::Name(name.clone()));
                     let child_path = cur_path.map(|p| p.clone().push(Field::Name(name.clone())));
                     let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                    let top_slot = runtime.blueprint.slot_for_field_id(FieldId(idx));
+                    let top_slot = runtime.bindings.blueprint.slot_for_field_id(FieldId(idx));
                     let cached_slot = if is_root {
                         Some(top_slot)
                     } else {
                         child_path
                             .as_ref()
-                            .and_then(|cp| runtime.blueprint.slot_for_path(cp))
+                            .and_then(|cp| runtime.bindings.blueprint.slot_for_path(cp))
                     };
                     names.push(name);
                     if is_full_child
@@ -180,13 +180,13 @@ pub(crate) fn decode_plan_at_plan_path(
                         let child_path =
                             cur_path.map(|p| p.clone().push(Field::Name(name.clone())));
                         let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                        let top_slot = runtime.blueprint.slot_for_field_id(FieldId(idx));
+                        let top_slot = runtime.bindings.blueprint.slot_for_field_id(FieldId(idx));
                         let cached_slot = if is_root {
                             Some(top_slot)
                         } else {
                             child_path
                                 .as_ref()
-                                .and_then(|cp| runtime.blueprint.slot_for_path(cp))
+                                .and_then(|cp| runtime.bindings.blueprint.slot_for_path(cp))
                         };
                         if is_full_child
                             && let Some(slot) = cached_slot
@@ -237,7 +237,8 @@ pub(crate) fn decode_plan_at_plan_path(
                         }
                         let is_full_child = child_masks.iter().any(FieldMask::matches_all);
                         if is_root && is_full_child {
-                            let top_slot = runtime.blueprint.slot_for_field_id(FieldId(idx));
+                            let top_slot =
+                                runtime.bindings.blueprint.slot_for_field_id(FieldId(idx));
                             state
                                 .col_cache
                                 .insert(top_slot, rows.clone(), col_arr.clone());
@@ -261,13 +262,13 @@ pub(crate) fn decode_plan_at_plan_path(
                         let child_path =
                             cur_path.map(|p| p.clone().push(Field::Name(name.clone())));
                         let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                        let top_slot = runtime.blueprint.slot_for_field_id(FieldId(idx));
+                        let top_slot = runtime.bindings.blueprint.slot_for_field_id(FieldId(idx));
                         let cached_slot = if is_root {
                             Some(top_slot)
                         } else {
                             child_path
                                 .as_ref()
-                                .and_then(|cp| runtime.blueprint.slot_for_path(cp))
+                                .and_then(|cp| runtime.bindings.blueprint.slot_for_path(cp))
                         };
                         if is_full_child
                             && let Some(slot) = cached_slot
@@ -481,6 +482,7 @@ pub(crate) fn decode_plan_at_plan_path(
             let values_path = plan_path.push(PlanStep::DictValues);
             let mut values_arr = if masks.iter().any(FieldMask::matches_all) {
                 runtime
+                    .bindings
                     .canonical_slots
                     .get_or_decode_values(*share_id, values, || {
                         let val_rows = RowSet::from_range(0..values.row_count());
@@ -513,20 +515,22 @@ pub(crate) fn decode_plan_at_plan_path(
                 )?
             };
             let canon_this_dict = allow_canonicalize
-                && cur_path.is_none_or(|p| runtime.blueprint.should_canonicalize_dict_path(p));
+                && cur_path
+                    .is_none_or(|p| runtime.bindings.blueprint.should_canonicalize_dict_path(p));
             if canon_this_dict
                 && masks.iter().any(FieldMask::matches_all)
                 && !values_arr.is_canonical()
                 && !CanonicalSlots::should_sparse_take(codes_arr.len(), values_arr.len())
             {
-                values_arr =
-                    runtime
-                        .canonical_slots
-                        .get_or_insert_with(*share_id, &values_arr, |v| {
-                            v.clone()
-                                .execute::<Canonical>(exec_ctx)
-                                .map(IntoArray::into_array)
-                        })?;
+                values_arr = runtime.bindings.canonical_slots.get_or_insert_with(
+                    *share_id,
+                    &values_arr,
+                    |v| {
+                        v.clone()
+                            .execute::<Canonical>(exec_ctx)
+                            .map(IntoArray::into_array)
+                    },
+                )?;
             }
             let mut dict_arr = DictArray::try_new(codes_arr, values_arr)?;
             if *all_values_referenced && dict_arr.len() as u64 == codes.row_count() {

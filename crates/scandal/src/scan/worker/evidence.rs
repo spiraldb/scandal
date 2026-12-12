@@ -1720,8 +1720,10 @@ impl Worker {
             if active_rows.is_empty() {
                 if is_dyn {
                     let cur_gen = self.conjunct_dyn_gen(c_idx);
-                    self.ewma.record(c_idx, 0, 100, 0);
-                    self.ewma.record_dynamic_selectivity(c_idx, cur_gen, 0);
+                    self.bindings.ewma.record(c_idx, 0, 100, 0);
+                    self.bindings
+                        .ewma
+                        .record_dynamic_selectivity(c_idx, cur_gen, 0);
                 }
                 return false;
             }

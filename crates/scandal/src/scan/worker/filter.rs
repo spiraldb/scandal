@@ -13,7 +13,8 @@ impl Worker {
     ) -> Option<CachedDictFilter> {
         let values_key = DictValuesKey::from_values_plan(values_plan);
         let cur_gen = self.conjunct_dyn_gen(c_idx);
-        self.dict_filter_cache
+        self.bindings
+            .dict_filter_cache
             .get(&(share_id, values_key, c_idx), cur_gen)
     }
 
@@ -26,7 +27,8 @@ impl Worker {
         cached: CachedDictFilter,
     ) {
         let values_key = DictValuesKey::from_values_plan(values_plan);
-        self.dict_filter_cache
+        self.bindings
+            .dict_filter_cache
             .insert((share_id, values_key, c_idx), dyn_gen, cached);
     }
 
@@ -43,7 +45,7 @@ impl Worker {
         state: LeaseState,
         is_lookahead: bool,
     ) -> VortexResult<()> {
-        let order = self.ewma.ordered_conjuncts_with_priors(
+        let order = self.bindings.ewma.ordered_conjuncts_with_priors(
             self.planner.request.blueprint.conjuncts.len(),
             0,
             &self.planner.request.blueprint.conjunct_priors,
@@ -113,8 +115,10 @@ impl Worker {
                     .is_some_and(|b| b.value() != Some(true))
                 {
                     let cur_gen = self.conjunct_dyn_gen(c_idx);
-                    self.ewma.record(c_idx, 0, 100, 0);
-                    self.ewma.record_dynamic_selectivity(c_idx, cur_gen, 0);
+                    self.bindings.ewma.record(c_idx, 0, 100, 0);
+                    self.bindings
+                        .ewma
+                        .record_dynamic_selectivity(c_idx, cur_gen, 0);
                     return Ok(());
                 }
             }
@@ -204,8 +208,10 @@ impl Worker {
                     .is_some_and(|b| b.value() != Some(true))
                 {
                     let cur_gen = self.conjunct_dyn_gen(c_idx);
-                    self.ewma.record(c_idx, 0, 100, 0);
-                    self.ewma.record_dynamic_selectivity(c_idx, cur_gen, 0);
+                    self.bindings.ewma.record(c_idx, 0, 100, 0);
+                    self.bindings
+                        .ewma
+                        .record_dynamic_selectivity(c_idx, cur_gen, 0);
                     return Ok(());
                 }
             }
@@ -848,9 +854,10 @@ impl Worker {
             .and_then(Option::as_ref)
             .is_some();
         if cached.val_mask.true_count() == 0 {
-            self.ewma.record(c_idx, 0, 1_000, 0);
+            self.bindings.ewma.record(c_idx, 0, 1_000, 0);
             if is_dyn {
-                self.ewma
+                self.bindings
+                    .ewma
                     .record_dynamic_selectivity(c_idx, cached.dyn_gen, 0);
             }
             return Ok(());
@@ -872,9 +879,10 @@ impl Worker {
             && ancestor_validities.is_empty()
             && !still_needed
         {
-            self.ewma.record(c_idx, 0, 1_000, 1_000_000);
+            self.bindings.ewma.record(c_idx, 0, 1_000, 1_000_000);
             if is_dyn {
-                self.ewma
+                self.bindings
+                    .ewma
                     .record_dynamic_selectivity(c_idx, cached.dyn_gen, 1_000_000);
             }
             if let Some(slot) = state.satisfaction.get_mut(c_idx) {
@@ -1147,7 +1155,7 @@ impl Worker {
             {
                 continue;
             }
-            observed_ppms.push(self.ewma.selectivity_ppm(c_idx, 0));
+            observed_ppms.push(self.bindings.ewma.selectivity_ppm(c_idx, 0));
         }
         let decode_cols = self
             .planner
