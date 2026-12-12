@@ -184,6 +184,10 @@ impl EvidenceSource for DuckDbRowGroupEvidence {
         self.bounds.clone()
     }
 
+    fn index_cost(&self, _predicate: &BoundExpression) -> Option<EvidenceCost> {
+        None
+    }
+
     fn evidence_cost(&self) -> EvidenceCost {
         if self.object_id.is_none() {
             return EvidenceCost::InMemory;

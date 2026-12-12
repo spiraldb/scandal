@@ -13,13 +13,14 @@ use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt as _};
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
 use vortex_array::scalar::Scalar;
-use vortex_array::stats::{Precision, Stat};
+use vortex_array::stats::Precision;
 use vortex_error::VortexResult;
 use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::zoned::Zoned;
 
 use super::VortexFileNode;
-use super::zone_stats::{proven_sorted, scalar_to_u64};
+use super::zone_stats::proven_sorted;
+use crate::stats::VortexFileZoneSource;
 
 impl VortexFileNode {
     /// Answers `requests` over their shared column zone-table-wise: straight from the column's
@@ -30,9 +31,16 @@ impl VortexFileNode {
         &self,
         requests: &[AggRequest],
     ) -> VortexResult<Option<ZoneAnswers>> {
-        let Some(col) = AggRequest::shared_top_field(requests) else {
+        let Some(col) = requests.first().and_then(|r| self.physical_field(r)) else {
             return Ok(None);
         };
+        if !requests
+            .iter()
+            .skip(1)
+            .all(|r| self.physical_field(r) == Some(col))
+        {
+            return Ok(None);
+        }
         let Some(dtype) = self.column_dtype(col) else {
             return Ok(None);
         };
@@ -115,29 +123,12 @@ impl VortexFileNode {
     }
 
     /// The column's whole-file bounds and counts from the footer's statistics.
-    fn file_zone_stats(&self, col: FieldId) -> Option<ZoneStats> {
-        let stats = self.file_stats(col)?;
-        let exact = |stat: Stat| match stats.get(&stat.aggregate_fn()?) {
-            Precision::Exact(s) => Some(s),
-            _ => None,
-        };
-        let lo = exact(Stat::Min).filter(|s| !s.is_null());
-        let hi = exact(Stat::Max).filter(|s| !s.is_null());
-        let dtype = self.column_dtype(col)?;
-        let count = |stat: Stat, applies: bool| {
-            if applies {
-                exact(stat).and_then(|s| scalar_to_u64(&s))
-            } else {
-                Some(0)
-            }
-        };
-        Some(ZoneStats {
-            min: lo.as_ref().map(ZoneStats::widen_min_zero),
-            max: hi.as_ref().map(ZoneStats::widen_max_zero),
-            null_count: count(Stat::NullCount, dtype.is_nullable()),
-            nan_count: count(Stat::NaNCount, dtype.is_float()),
-            is_exact: lo.is_some() && hi.is_some(),
-        })
+    pub(super) fn file_zone_stats(&self, col: FieldId) -> Option<ZoneStats> {
+        let root = self.footer.layout().dtype();
+        if root.is_struct() && root.is_nullable() {
+            return None;
+        }
+        VortexFileZoneSource::physical_column_stats(self.file_stats(col)?, &self.column_dtype(col)?)
     }
 
     /// One exact whole-file statistic of column `col`.

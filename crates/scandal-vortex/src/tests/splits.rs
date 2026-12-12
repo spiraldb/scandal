@@ -16,6 +16,7 @@ use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
 use scandal::plan::{ColMask, Field, FieldId, FieldMask, Lambda, Plan, list_transform};
 
 use crate::query_plan::global_next_share_id;
+use crate::splits::compute_struct_morsel_windows;
 use crate::{
     DEFAULT_MAX_MORSEL_ROWS, DEFAULT_MIN_MORSEL_ROWS, DEFAULT_VORTEX_MORSEL_ROWS,
     UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
@@ -288,6 +289,27 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
         other => vortex_bail!("expected 2-window Plan::Sequence, got {other:?}"),
     }
 
+    // A fine-grained target can be smaller than the normal list split floor.
+    let list_dt = DType::List(Arc::new(i32_dt.clone()), Nullability::NonNullable);
+    let list = ListLayout::new(
+        list_dt.clone(),
+        make_synthetic_col_layout(&i32_dt, &[512]),
+        make_synthetic_col_layout(&u32_dt, &[129]),
+        None,
+    )
+    .into_layout();
+    let root = StructLayout::new(
+        128,
+        DType::struct_([("vals", list_dt)], Nullability::NonNullable),
+        vec![list],
+    )
+    .into_layout();
+    let cuts = compute_struct_morsel_windows(&root, 64, None, None, &VortexSharedState::new())?;
+    assert_eq!(
+        cuts.into_iter().flatten().collect::<Vec<_>>(),
+        (0..128).collect::<Vec<_>>()
+    );
+
     // Also verify `Chunked<List>` with 1:1 fanout preserves 131,072-row chunks instead of
     // forcing `max_fanout = 64` (2,048-row sub-splits).
     let make_128k_list = || {
@@ -371,5 +393,73 @@ fn sub_2m_tables_preserve_natural_chunks_and_narrow_active_columns() -> VortexRe
     let orders_windows = VortexPlanBuilder::natural_chunk_windows(&orders_like)?;
     assert_eq!(orders_windows.as_ref().map(Vec::len), Some(23));
 
+    Ok(())
+}
+
+/// A pruned slice must share the file split index and translate between file and local
+/// ordinals, including when both ends cut through a chunk.
+#[test]
+fn pruned_struct_reuses_splits_and_clips_only_boundary_chunks() -> VortexResult<()> {
+    let layout = make_synthetic_struct_layout(&[&[8192; 1024]]);
+    let session = make_vortex_session();
+    let scheduler = IoScheduler::new(IoLimits::unlimited(), None);
+    let registry = VortexLowererRegistry::with_builtins();
+    let cx = VortexLowerCx::new(
+        &registry,
+        Arc::new(UnreachableSegmentSource),
+        Arc::from([]),
+        &session,
+        scheduler.register(ObjectSpec::nvme("vx-clipped", None)),
+        global_next_share_id(),
+    );
+    let start = 1000 * 8192;
+    for target in [None, Some(8192)] {
+        let view = cx
+            .with_row_window(Some(start + 5..start + 2 * 8192 + 7))
+            .with_target_morsel_rows(target);
+        let plan = view.lower(&layout)?;
+        let Plan::Sequence(seq) = plan.as_ref() else {
+            vortex_bail!("expected a sequence, got {plan:?}");
+        };
+        let index =
+            cx.shared_state()
+                .get_or_try_morsel_windows(&layout, None, None, target, || {
+                    vortex_bail!("split index was not cached")
+                })?;
+        // Cache, sequence and this local handle all reference the same file index.
+        assert_eq!(Arc::strong_count(&index), 3);
+        assert_eq!(seq.len(), 3);
+        assert_eq!(seq.row_count(), 16_386);
+        for (idx, expected) in [0..8187, 8187..16_379, 16_379..16_386]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(seq.child_row_range(idx), expected);
+            assert_eq!(
+                seq.materialize(idx, None)?.row_count(),
+                expected.end - expected.start
+            );
+        }
+        assert!(seq.materialize(3, None).is_err());
+        let single = view
+            .with_row_window(Some(start..start + 8192))
+            .lower(&layout)?;
+        assert!(matches!(
+            single.as_ref(),
+            Plan::Struct {
+                row_count: 8192,
+                ..
+            }
+        ));
+        let empty = view
+            .with_row_window(Some(start + 1..start + 1))
+            .lower(&layout)?;
+        assert_eq!(empty.row_count(), 0);
+    }
+    // A larger target changes the partition even with the same layout and shared state.
+    let large = cx
+        .with_target_morsel_rows(Some(layout.row_count()))
+        .lower(&layout)?;
+    assert!(matches!(large.as_ref(), Plan::Struct { .. }));
     Ok(())
 }

@@ -18,6 +18,7 @@ use crate::plan::{
     ReadBuffers, RowSet, ShareId,
 };
 use crate::scan::frontier::{Lease, SatisfactionVec};
+use crate::scan::unnest::UnnestResume;
 use crate::sync::SpanGuard;
 
 use super::{dtype_contains_list, masks_for_plan, slice_and_shift_rows, step_list_element_masks};
@@ -246,6 +247,7 @@ pub(crate) struct LeaseState {
     pub(crate) nested_cache: Vec<(NestedCacheKey, ArrayRef)>,
     pub(crate) list_resolved: FxHashMap<PlanPath, Vec<(RowSet, ResolvedListOffsets)>>,
     pub(crate) evaluated_col_evidence: FxHashSet<(usize, FieldPath, u64)>,
+    pub(crate) unnest_resume: Option<UnnestResume>,
     pub(crate) pending_unnest_subpages: Vec<ArrayRef>,
     /// Tracks whether this lease has already been credited in `fused_single_rtt_morsels` or
     /// `late_mat_morsels` once it reached row-level filter I/O scheduling.
@@ -271,6 +273,7 @@ impl LeaseState {
             nested_cache: Vec::new(),
             list_resolved: FxHashMap::default(),
             evaluated_col_evidence: FxHashSet::default(),
+            unnest_resume: None,
             pending_unnest_subpages: Vec::new(),
             late_mat_recorded: false,
             wave1_fused_filters: false,

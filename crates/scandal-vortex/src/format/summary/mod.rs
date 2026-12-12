@@ -1,61 +1,56 @@
 //! Whole-file aggregates answered from the footer: row count, and a top-level column's `Min`,
-//! `Max` and `NullCount` from the footer's exact whole-file statistics.
+//! `Max`, `NullCount` and conservative `ValueBound` requests.
 
 #[cfg(test)]
 mod tests;
 
-use scandal::compile::ZoneStats;
-use scandal::plan::{AggRequest, FieldId};
+use scandal::format::FileZone;
+use scandal::plan::{AggRequest, Field, FieldId, ValueBound};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::scalar::Scalar;
-use vortex_array::stats::{Precision, Stat};
 
 use super::VortexFileNode;
-use super::zone_stats::scalar_to_u64;
 
 impl VortexFileNode {
-    /// Answers `request` exactly from the footer, or `None` when its statistics cannot.
+    /// A bound is a legitimate answer only when the request explicitly asks for one.
     pub(super) fn summarize_from_footer(&self, request: &AggRequest) -> Option<Scalar> {
+        let rows = self.footer.layout().row_count();
         if request.is_row_count() {
-            return request.try_satisfy_from_zone_stats(
-                None,
-                self.footer.layout().row_count(),
-                None,
-            );
+            return request.try_satisfy_from_zone_stats(None, rows, None);
         }
         let func = &request.func;
-        if !(func.is::<Min>() || func.is::<Max>() || func.is::<NullCount>()) {
+        if !(func.is::<Min>()
+            || func.is::<Max>()
+            || func.is::<NullCount>()
+            || func.is::<ValueBound>())
+        {
             return None;
         }
-        let stats = self.exact_file_stats(request.top_field_id()?, request)?;
-        request.try_satisfy_from_zone_stats(Some(&stats), self.footer.layout().row_count(), None)
+        let col = self.physical_field(request)?;
+        let dtype = self.column_dtype(col)?;
+        FileZone {
+            rows,
+            stats: self.file_zone_stats(col)?,
+            sorted_descending: None,
+        }
+        .answer(request, &dtype)
     }
 
-    /// Column `col`'s exact whole-file statistics; inexact values are left out.
-    fn exact_file_stats(&self, col: FieldId, request: &AggRequest) -> Option<ZoneStats> {
-        let stats = self.file_stats(col)?;
-        let exact = |stat: Stat| match stats.get(&stat.aggregate_fn()?) {
-            Precision::Exact(s) => Some(s),
-            _ => None,
-        };
-        let dtype = request.input_dtype();
-        let count = |stat: Stat, applies: bool| {
-            if applies {
-                exact(stat).and_then(|s| scalar_to_u64(&s))
-            } else {
-                Some(0)
+    pub(super) fn physical_field(&self, request: &AggRequest) -> Option<FieldId> {
+        let root = self.footer.layout().dtype();
+        let col = match request.pure_field_path()?.parts() {
+            [] if !root.is_struct() => FieldId(0),
+            [Field::Name(name)] if !root.is_nullable() => {
+                FieldId(root.as_struct_fields_opt()?.find(name)?)
             }
+            _ => return None,
         };
-        let lo = exact(Stat::Min).filter(|s| !s.is_null());
-        let hi = exact(Stat::Max).filter(|s| !s.is_null());
-        Some(ZoneStats {
-            is_exact: lo.is_some() && hi.is_some(),
-            min: lo,
-            max: hi,
-            null_count: count(Stat::NullCount, dtype.is_nullable()),
-            nan_count: count(Stat::NaNCount, dtype.is_float()),
-        })
+        let dtype = self.column_dtype(col)?;
+        if request.input_dtype() != dtype {
+            return None;
+        }
+        Some(col)
     }
 }

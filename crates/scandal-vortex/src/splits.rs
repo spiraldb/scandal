@@ -418,7 +418,7 @@ pub(crate) fn compute_struct_morsel_windows(
     }
 
     let target_rows = if max_fanout > 1 {
-        (base_target_rows / max_fanout).clamp(256, base_target_rows)
+        (base_target_rows / max_fanout).clamp(256.min(base_target_rows), base_target_rows)
     } else {
         base_target_rows
     };

@@ -50,25 +50,27 @@ impl MergePlanIo {
         }
     }
 
-    pub(crate) fn extract_preloaded_deletes(plan: &Plan) -> RowSet {
+    pub(crate) fn extract_preloaded_deletes(plan: &Plan) -> VortexResult<RowSet> {
         let total = plan.row_count();
         if total == 0 {
-            return RowSet::empty();
+            return Ok(RowSet::empty());
         }
         let full = RowSet::from_range(0..total);
-        let surv = Self::surviving_preloaded_rows(plan, 0..total);
-        full.difference(&surv)
+        let surv = Self::surviving_preloaded_rows(plan, 0..total)?;
+        Ok(full.difference(&surv))
     }
 
-    fn surviving_preloaded_rows(plan: &Plan, domain: Range<u64>) -> RowSet {
-        match plan {
-            Plan::Indexed { data, .. } => Self::surviving_preloaded_rows(data, domain),
+    fn surviving_preloaded_rows(plan: &Plan, domain: Range<u64>) -> VortexResult<RowSet> {
+        Ok(match plan {
+            Plan::Indexed { data, .. } => Self::surviving_preloaded_rows(data, domain)?,
             Plan::Deleted { data, deletes } => {
-                let inner = Self::surviving_preloaded_rows(data, domain);
+                let inner = Self::surviving_preloaded_rows(data, domain)?;
                 match deletes.preloaded() {
                     PreloadedDeletes::Excluded(mask) => inner.difference(mask),
                     PreloadedDeletes::Included(keep) => inner.intersect(keep),
-                    PreloadedDeletes::Lazy => inner,
+                    PreloadedDeletes::Lazy => {
+                        vortex_bail!("Merge requires preloaded deletes before resolving winners")
+                    }
                 }
             }
             Plan::Sequence(seq) => {
@@ -79,13 +81,16 @@ impl MergePlanIo {
                     if len == 0 {
                         continue;
                     }
-                    if let Ok(child) = seq.materialize(i, None) {
-                        let c_surv = Self::surviving_preloaded_rows(&child, 0..len);
-                        for r in c_surv.to_runs_vec() {
-                            out.push((r.start + cr.start)..(r.end + cr.start));
-                        }
-                    } else {
-                        out.push(cr);
+                    let child = seq.materialize(i, None)?;
+                    if child.is_proven_empty() {
+                        continue;
+                    }
+                    if child.row_domain().exact_count() != Some(len) {
+                        vortex_bail!("Merge child {i} does not cover its declared row span");
+                    }
+                    let c_surv = Self::surviving_preloaded_rows(&child, 0..len)?;
+                    for r in c_surv.to_runs_vec() {
+                        out.push((r.start + cr.start)..(r.end + cr.start));
                     }
                 }
                 RowSet::from_ranges(out)
@@ -96,7 +101,7 @@ impl MergePlanIo {
                 for child in children {
                     let len = child.row_count();
                     if len > 0 {
-                        let c_surv = Self::surviving_preloaded_rows(child, 0..len);
+                        let c_surv = Self::surviving_preloaded_rows(child, 0..len)?;
                         for r in c_surv.to_runs_vec() {
                             out.push((r.start + off)..(r.end + off));
                         }
@@ -106,7 +111,7 @@ impl MergePlanIo {
                 RowSet::from_ranges(out)
             }
             _ => RowSet::from_range(domain),
-        }
+        })
     }
 
     pub(crate) fn build_run_zones<K: Clone>(
@@ -117,14 +122,14 @@ impl MergePlanIo {
         if total_rows == 0 {
             return Vec::new();
         }
+        // Metadata is optional. Only a complete partition can replace the run's
+        // natural ranges without dropping rows or emitting them twice.
         if let Some(spans) = explicit_spans
-            && !spans.is_empty()
+            && spans.iter().try_fold(0, |next, (r, _)| {
+                (r.start == next && r.start < r.end).then_some(r.end)
+            }) == Some(total_rows)
         {
-            return spans
-                .into_iter()
-                .filter(|(r, _)| r.start < r.end)
-                .map(|(r, sp)| (r, Some(sp)))
-                .collect();
+            return spans.into_iter().map(|(r, sp)| (r, Some(sp))).collect();
         }
 
         let mut ranges = Vec::new();

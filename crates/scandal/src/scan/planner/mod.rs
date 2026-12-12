@@ -222,6 +222,8 @@ pub(super) struct EvidencePlan {
     pub(super) strength: ProofStrength,
     pub(super) index: Option<IndexProbe>,
     pub(super) deferred_bytes: Option<usize>,
+    /// The zone table is shared by all selected proofs on this source.
+    pub(super) zone_bytes: usize,
 }
 
 impl EvidenceBinding {
@@ -239,6 +241,7 @@ impl EvidenceBinding {
             satisfy: self.satisfy,
             strength: self.strength,
             index,
+            zone_bytes: 0,
             deferred_bytes: match action {
                 IndexAction::Defer { estimated_bytes } => Some(estimated_bytes),
                 _ => None,

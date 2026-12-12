@@ -1,25 +1,18 @@
-//! Per-zone statistics decoded from a column's `ZonedLayout` stats table, and the evidence source
-//! that serves them for one window of a file.
+//! Per-zone statistics decoded from a column's `ZonedLayout` stats table.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
-use scandal::plan::{
-    AggRequest, AggregateFnRef, EvidenceSource, Field, FieldId, FieldMaskOps, IoCx, ZoneBounds,
-    ZoneMask,
-};
+use scandal::plan::FieldId;
 use vortex_array::aggregate_fn::AggregateFnVTableExt as _;
 use vortex_array::aggregate_fn::fns::bounded_max::BOUNDED_MAX_BOUND;
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
-use vortex_array::aggregate_fn::fns::{sum::Sum, sum_v2::SumV2};
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
-use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::{DecimalValue, PValue, Scalar};
 use vortex_array::stats::Stat;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
@@ -77,8 +70,8 @@ impl VortexZoneStatEntry {
         }
         let zone_stats = self.zone_stats.project_to_subrange(rows, parent_rows);
         Self {
-            min: self.min.clone(),
-            max: self.max.clone(),
+            min: self.min.clone().filter(|_| zone_stats.is_exact),
+            max: self.max.clone().filter(|_| zone_stats.is_exact),
             sum: None,
             null_count: zone_stats.null_count,
             has_nan: self.has_nan,
@@ -109,15 +102,27 @@ impl VortexZoneStatEntry {
         }
         let min = union_bound(zones.iter().map(|z| z.min.as_ref()), Ordering::Less);
         let max = union_bound(zones.iter().map(|z| z.max.as_ref()), Ordering::Greater);
-        let min_widened = min.as_ref().map(ZoneStats::widen_min_zero);
-        let max_widened = max.as_ref().map(ZoneStats::widen_max_zero);
-        let float_zero_widened = min_widened != min || max_widened != max;
+        // Preserve conservative bounds from slices and byte-bounded zones. Validate
+        // each upper bound before union: a truncated prefix equal to its lower
+        // bound must not become credible just because a sibling has a lower min.
+        let min_widened = union_bound(
+            zones.iter().map(|z| z.zone_stats.min.as_ref()),
+            Ordering::Less,
+        );
+        let max_widened = union_bound(
+            zones.iter().map(|z| {
+                let _ = z.zone_stats.upper_bound()?;
+                z.zone_stats.max.as_ref()
+            }),
+            Ordering::Greater,
+        );
+        let bounds_changed = min_widened != min || max_widened != max;
         let zone_stats = ZoneStats {
             min: min_widened,
             max: max_widened,
             null_count,
             nan_count: (!any_nan).then_some(0),
-            is_exact: all_exact && !float_zero_widened && min.is_some() && max.is_some(),
+            is_exact: all_exact && !bounds_changed && min.is_some() && max.is_some(),
         };
         Some(Self {
             min,
@@ -389,94 +394,5 @@ pub(super) fn scalar_to_u64(s: &Scalar) -> Option<u64> {
         PValue::I32(v) => u64::try_from(v).ok(),
         PValue::I64(v) => u64::try_from(v).ok(),
         _ => None,
-    }
-}
-
-/// Zone statistics for one window of a file: zone `z` of the window is zone `zone_offset + z` of
-/// each column's entries.
-#[derive(Clone, Debug)]
-pub(crate) struct VortexWindowZoneStats {
-    pub(crate) bounds: ZoneBounds,
-    pub(crate) zone_offset: usize,
-    pub(crate) struct_dtype: DType,
-    pub(crate) cols: Arc<FxHashMap<FieldId, Arc<[VortexZoneStatEntry]>>>,
-}
-
-impl VortexWindowZoneStats {
-    fn entry(&self, col: FieldId, zone: usize) -> Option<&VortexZoneStatEntry> {
-        self.cols.get(&col)?.get(self.zone_offset + zone)
-    }
-}
-
-impl EvidenceSource for VortexWindowZoneStats {
-    fn zone_bounds(&self) -> ZoneBounds {
-        self.bounds.clone()
-    }
-
-    fn bind_zone_stat(
-        &self,
-        input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        let col_idx = FieldMaskOps::pure_field_path(input).and_then(|fp| match fp.parts() {
-            [Field::Name(name)] => self
-                .struct_dtype
-                .as_struct_fields_opt()
-                .and_then(|sf| sf.find(name)),
-            [] if !self.struct_dtype.is_struct() => Some(0),
-            _ => None,
-        });
-        let Some(col) = col_idx.map(FieldId).filter(|c| self.cols.contains_key(c)) else {
-            return Box::pin(async { Ok(None) });
-        };
-        let zones: Vec<Option<ZoneStats>> = (0..self.bounds.len())
-            .map(|z| self.entry(col, z).map(|e| e.zone_stats.clone()))
-            .collect();
-        let res = ZoneStats::bind_stat_array(&zones, &self.bounds, input.dtype(), agg, stat_dtype);
-        Box::pin(async move { res })
-    }
-
-    fn eval_aggregate(
-        &self,
-        req: &AggRequest,
-        live_zones: &ZoneMask,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-        let col = req.top_field_id();
-        let col_dt = req.input.as_ref().map(BoundExpression::dtype);
-        let out = (0..self.bounds.len())
-            .map(|z| {
-                if !live_zones.live.get(z).copied().unwrap_or(false) {
-                    return None;
-                }
-                let zone_rows = self
-                    .bounds
-                    .range(z)
-                    .map_or(0, |r| r.end.saturating_sub(r.start));
-                if req.is_row_count() {
-                    return req.try_satisfy_from_zone_stats(None, zone_rows, None);
-                }
-                let e = self.entry(col?, z)?;
-                let from_stats =
-                    || req.try_satisfy_from_zone_stats(Some(&e.zone_stats), zone_rows, col_dt);
-                match &e.sum {
-                    Some(s) if !e.has_nan && e.null_count != Some(zone_rows) => {
-                        if req.func.is::<Sum>() {
-                            Some(s.clone())
-                        } else if req.func.is::<SumV2>()
-                            && (e.null_count.is_some_and(|nc| nc < zone_rows) || e.min.is_some())
-                        {
-                            SumV2::partial_from_sum(s.clone(), false).ok()
-                        } else {
-                            from_stats()
-                        }
-                    }
-                    _ => from_stats(),
-                }
-            })
-            .collect();
-        Box::pin(async move { Ok(out) })
     }
 }

@@ -13,11 +13,10 @@ use crate::scan::group_by::{
     build_zone_folded_group_batch, finalize_zone_agg_partials, try_fold_constant_zone_group,
 };
 use crate::scan::planner::expansion::ZoneDemand;
+use crate::scan::planner::fields::FieldDemand;
 use crate::scan::planner::fold::ZoneFold;
 
-use crate::scan::planner::{
-    EvidenceBinding, EvidenceScope, IndexAction, IndexProbe, ProofStrength,
-};
+use crate::scan::planner::{EvidenceBinding, EvidenceScope, IndexProbe, ProofStrength};
 
 impl IndexProbe {
     fn probe<'a>(
@@ -362,8 +361,12 @@ impl Worker {
             }
             Plan::Indexed { data, evidence } => {
                 let bounds = evidence.zone_bounds();
-                let nzones = bounds.len();
                 let total_rows = data.row_count();
+                let nzones = if bounds.covers(total_rows) {
+                    bounds.len()
+                } else {
+                    0
+                };
                 let demand = ZoneDemand::choose(
                     total_rows,
                     nzones,
@@ -447,19 +450,13 @@ impl Worker {
                     return res;
                 }
 
-                let est_bytes = if let ZoneDemand::Fetch { estimated_bytes } = demand {
-                    estimated_bytes
-                } else {
-                    self.estimate_scout_index_bytes(evidence.as_ref())
-                };
-                let task = self.spawn_evidence_task(
+                let (task, est_bytes) = self.spawn_evidence_task(
                     Arc::clone(evidence),
                     data,
                     &bounds,
                     0..total_rows,
                     &live_rows,
                     &satisfaction,
-                    None,
                 );
                 let pending = PendingEvidence::Scout {
                     row_range: scout.row_range,
@@ -769,7 +766,10 @@ impl Worker {
         match ZoneFold::choose(
             &self.planner.request.blueprint.emit,
             self.output.order_buffer().is_some(),
-            || data.preserves_physical_rows(),
+            || {
+                data.preserves_physical_rows()
+                    && evidence.zone_stat_cost() == EvidenceCost::InMemory
+            },
             &resolved.index_per_conjunct,
             &zone_live,
             self.planner.residuals(&satisfaction),
@@ -973,10 +973,22 @@ impl Worker {
                     IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
                 let waker = Waker::noop();
                 let mut cx = Context::from_waker(waker);
-                let req = po.agg_request();
-                let mut fut = evidence.eval_aggregate(&req, &live_mask, &mut io_cx);
-                let poll_res = fut.as_mut().poll(&mut cx);
-                drop(fut);
+                let bound = po.bound_request();
+                let resident = evidence
+                    .resident_zone_facts(bound.input.as_ref())
+                    .ok()
+                    .flatten()
+                    .filter(|facts| facts.matches_bounds(bounds));
+                let poll_res = if let Some(facts) = resident {
+                    Poll::Ready(Ok(facts.partials(&bound, &live_mask)))
+                } else if evidence.zone_stat_cost() == EvidenceCost::InMemory {
+                    // A legacy source may only implement exact Min / Max.
+                    let req = po.agg_request();
+                    let mut fut = evidence.eval_aggregate(&req, &live_mask, &mut io_cx);
+                    fut.as_mut().poll(&mut cx)
+                } else {
+                    Poll::Pending
+                };
                 if let Poll::Ready(Ok(vals)) = poll_res
                     && vals.len() == nzones
                     && surviving_zones
@@ -1085,7 +1097,7 @@ impl Worker {
 }
 
 pub(super) struct DeferredPath {
-    c_idx: usize,
+    pub(super) c_idx: usize,
     source: Arc<dyn EvidenceSource>,
     bounds: ZoneBounds,
     rows: Range<u64>,
@@ -1144,32 +1156,39 @@ impl Worker {
             return Ok(None);
         };
         let bounds = evidence.zone_bounds();
-        if bounds.is_empty() {
+        if bounds.is_empty() || !bounds.covers(data.row_count()) {
             return Ok(None);
         }
         let zones = evidence.zone_stat_cost();
-        let mut inline = None;
+        // Consume completed proofs before pricing the index. A synchronous
+        // source can still yield, in which case the task owns both proofs.
+        let mut zones_done = false;
         if zones == EvidenceCost::InMemory {
             let mut result = ResolvedEvidence::empty(
                 bounds.len(),
                 self.planner.request.blueprint.conjuncts.len(),
             );
-            match self.try_zone_proofs(c_idx, &binding, evidence.as_ref(), &bounds, &mut result)? {
-                Some(true) => {
-                    self.apply_column_evidence(
-                        c_idx,
-                        &bounds,
-                        result,
-                        active_rows,
-                        &mut state.satisfaction,
-                    );
+            if self
+                .try_zone_proofs(c_idx, &binding, evidence.as_ref(), &bounds, &mut result)?
+                .is_some()
+            {
+                if !self.apply_column_evidence(
+                    c_idx,
+                    &bounds,
+                    result,
+                    active_rows,
+                    &mut state.satisfaction,
+                ) {
                     return Ok(None);
                 }
-                Some(false) => inline = Some(result),
-                None => {}
+                FieldDemand::promote_partial(&mut state.satisfaction, c_idx, active_rows);
+                if self.planner.residuals(&state.satisfaction).covers(c_idx) {
+                    return Ok(None);
+                }
+                zones_done = true;
             }
         }
-        let Some(plan) = binding.plan_path(
+        let Some(mut plan) = binding.plan_path(
             zones,
             |predicate| evidence.index_cost(predicate),
             || self.opportunity(data, Some(&state.lease.plan), active_rows, &ColMask::all()),
@@ -1177,18 +1196,20 @@ impl Worker {
             return Ok(None);
         };
         let rows = 0..data.row_count();
-        if let Some(mut result) = inline
-            && let Some(index) = self.try_probe_now(evidence.as_ref(), &plan, rows.clone())?
-        {
-            result.index_per_conjunct[c_idx] = index;
-            self.apply_column_evidence(
-                c_idx,
-                &bounds,
-                result,
-                active_rows,
-                &mut state.satisfaction,
-            );
-            return Ok(None);
+        if zones_done {
+            if let Some(index) = self.try_probe_now(evidence.as_ref(), &plan, rows.clone())? {
+                self.apply_column_index(
+                    c_idx,
+                    &bounds,
+                    &index,
+                    active_rows,
+                    &mut state.satisfaction,
+                );
+                return Ok(None);
+            }
+            // Only the probe is outstanding. Its row range remains in leaf coordinates.
+            plan.falsify = None;
+            plan.satisfy = None;
         }
         Ok(Some(DeferredPath {
             c_idx,
@@ -1252,8 +1273,10 @@ impl Worker {
             Some((cost, index)) => (Some(cost), Some(index)),
             None => (source.index_cost(&binding.predicate), None),
         };
-        let action = self.index_action(cost, data, None, live_rows, &binding.columns);
-        binding.evaluate(action, prepared)
+        let columns = binding.columns.clone();
+        binding.plan_acquisition(source.zone_stat_cost(), cost, prepared, || {
+            self.opportunity(data, None, live_rows, &columns)
+        })
     }
 
     /// None means a proof yielded. Otherwise report whether every zone was falsified.
@@ -1363,8 +1386,7 @@ impl Worker {
         Some(Ok(result))
     }
 
-    #[expect(clippy::too_many_arguments)]
-    pub(super) fn spawn_evidence_task(
+    fn spawn_evidence_task(
         &mut self,
         evidence: Arc<dyn EvidenceSource>,
         data: &Plan,
@@ -1372,18 +1394,30 @@ impl Worker {
         row_range: Range<u64>,
         live_rows: &RowSet,
         satisfaction: &[ConjunctSatisfaction],
-        only_conjunct: Option<(usize, bool)>,
-    ) -> PinnedNodeFuture<dyn EvidenceSource, EvidenceTaskArgs, VortexResult<ResolvedEvidence>>
-    {
+    ) -> (
+        PinnedNodeFuture<dyn EvidenceSource, EvidenceTaskArgs, VortexResult<ResolvedEvidence>>,
+        usize,
+    ) {
         self.refresh_all_dynamic_proofs();
-        let conj_specs = (0..self.planner.request.blueprint.conjuncts.len())
+        let mut shared = 0;
+        let mut probes = 0usize;
+        let specs = (0..self.planner.request.blueprint.conjuncts.len())
             .map(|idx| {
-                let binding = self.evidence_binding(idx, only_conjunct, satisfaction)?;
-                Some(self.plan_index(idx, binding, &evidence, data, live_rows))
+                let binding = self.evidence_binding(idx, None, satisfaction)?;
+                let plan = self.plan_index(idx, binding, &evidence, data, live_rows);
+                shared = shared.max(plan.zone_bytes);
+                probes = probes.saturating_add(
+                    plan.deferred_bytes
+                        .unwrap_or_default()
+                        .saturating_sub(plan.zone_bytes),
+                );
+                Some(plan)
             })
             .collect();
-
-        self.evidence_task(evidence, bounds, row_range, conj_specs)
+        (
+            self.evidence_task(evidence, bounds, row_range, specs),
+            shared.saturating_add(probes),
+        )
     }
 
     fn evidence_task(
@@ -1604,37 +1638,6 @@ impl Worker {
         }
     }
 
-    fn estimate_scout_index_bytes(&mut self, evidence: &dyn EvidenceSource) -> usize {
-        self.refresh_all_dynamic_proofs();
-        let mut total = 0usize;
-        for (c_idx, conj) in self.planner.request.blueprint.conjuncts.iter().enumerate() {
-            let eval_expr = self
-                .planner
-                .proofs
-                .get(c_idx)
-                .and_then(Option::as_ref)
-                .map_or(&conj.eval, |dp| &dp.snap_eval);
-            if let Some(EvidenceCost::IoIndex { estimated_bytes }) = evidence.index_cost(eval_expr)
-            {
-                total = total.saturating_add(estimated_bytes);
-            }
-        }
-        total
-    }
-
-    fn index_action(
-        &self,
-        cost: Option<EvidenceCost>,
-        data: &Plan,
-        fallback_plan: Option<&Plan>,
-        live_rows: &RowSet,
-        filter_cols: &ColMask,
-    ) -> IndexAction {
-        IndexAction::choose(cost, || {
-            self.opportunity(data, fallback_plan, live_rows, filter_cols)
-        })
-    }
-
     pub(super) fn leaf_row_elem_bytes(data: &Plan, filter_cols: &ColMask) -> u64 {
         match data {
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
@@ -1699,9 +1702,7 @@ impl Worker {
         for (z, &falsified) in resolved.falsified_zones.iter().enumerate().take(nzones) {
             if falsified
                 && let Some(r) = bounds.range(z)
-                && !active_rows
-                    .intersect(&RowSet::from_range(r.clone()))
-                    .is_empty()
+                && active_rows.overlaps_range(r.clone())
             {
                 falsified_ranges.push(r);
                 if is_dyn || resolved.falsified_dynamic.get(z).copied().unwrap_or(false) {
@@ -1726,69 +1727,10 @@ impl Worker {
             }
         }
 
-        if let Some(idx_ev) = resolved.index_per_conjunct.get(c_idx) {
-            match idx_ev {
-                IndexEvidence::Unknown => {}
-                IndexEvidence::Candidates(cand) => {
-                    let before = active_rows.clone();
-                    *active_rows = active_rows.intersect(cand);
-                    if *active_rows != before {
-                        let mut newly_dead = 0_u64;
-                        for z in 0..nzones {
-                            if let Some(r) = bounds.range(z) {
-                                let rs = RowSet::from_range(r);
-                                if !before.intersect(&rs).is_empty()
-                                    && active_rows.intersect(&rs).is_empty()
-                                {
-                                    newly_dead += 1;
-                                }
-                            }
-                        }
-                        if newly_dead > 0 {
-                            if is_dyn {
-                                self.stats.zones_pruned_dynamic += newly_dead;
-                            } else {
-                                self.stats.zones_pruned_static += newly_dead;
-                            }
-                            self.flush_telemetry();
-                        }
-                    }
-                    if active_rows.is_empty() {
-                        return false;
-                    }
-                }
-                IndexEvidence::Exact(exact) => {
-                    let before = active_rows.clone();
-                    *active_rows = active_rows.intersect(exact);
-                    if *active_rows != before {
-                        let mut newly_dead = 0_u64;
-                        for z in 0..nzones {
-                            if let Some(r) = bounds.range(z) {
-                                let rs = RowSet::from_range(r);
-                                if !before.intersect(&rs).is_empty()
-                                    && active_rows.intersect(&rs).is_empty()
-                                {
-                                    newly_dead += 1;
-                                }
-                            }
-                        }
-                        if newly_dead > 0 {
-                            if is_dyn {
-                                self.stats.zones_pruned_dynamic += newly_dead;
-                            } else {
-                                self.stats.zones_pruned_static += newly_dead;
-                            }
-                            self.flush_telemetry();
-                        }
-                    }
-                    if active_rows.is_empty() {
-                        return false;
-                    }
-                    if let Some(slot) = satisfaction.get_mut(c_idx) {
-                        *slot = ConjunctSatisfaction::All;
-                    }
-                    return true;
-                }
+        if let Some(index) = resolved.index_per_conjunct.get(c_idx) {
+            self.apply_column_index(c_idx, bounds, index, active_rows, satisfaction);
+            if active_rows.is_empty() || matches!(index, IndexEvidence::Exact(_)) {
+                return !active_rows.is_empty();
             }
         }
 
@@ -1808,6 +1750,46 @@ impl Worker {
             }
         }
         true
+    }
+
+    fn apply_column_index(
+        &mut self,
+        c_idx: usize,
+        bounds: &ZoneBounds,
+        index: &IndexEvidence,
+        active_rows: &mut RowSet,
+        satisfaction: &mut SatisfactionVec,
+    ) {
+        let rows = match index {
+            IndexEvidence::Unknown => return,
+            IndexEvidence::Candidates(rows) | IndexEvidence::Exact(rows) => rows,
+        };
+        let survivors = active_rows.intersect(rows);
+        if survivors.len() < active_rows.len() {
+            let mut newly_dead = 0_u64;
+            for z in 0..bounds.len() {
+                if let Some(r) = bounds.range(z)
+                    && active_rows.overlaps_range(r.clone())
+                    && !survivors.overlaps_range(r)
+                {
+                    newly_dead += 1;
+                }
+            }
+            if newly_dead > 0 {
+                if self.planner.updates.get(c_idx).is_some_and(Option::is_some) {
+                    self.stats.zones_pruned_dynamic += newly_dead;
+                } else {
+                    self.stats.zones_pruned_static += newly_dead;
+                }
+                self.flush_telemetry();
+            }
+            *active_rows = survivors;
+        }
+        if matches!(index, IndexEvidence::Exact(_))
+            && let Some(slot) = satisfaction.get_mut(c_idx)
+        {
+            *slot = ConjunctSatisfaction::All;
+        }
     }
 
     pub(super) fn push_sliced_leases(
@@ -2039,7 +2021,10 @@ impl Worker {
     ) -> VortexResult<bool> {
         let bounds = evidence.zone_bounds();
         let nzones = bounds.len();
-        if nzones == 0 {
+        if nzones == 0
+            || !bounds.covers(data.row_count())
+            || evidence.zone_stat_cost() != EvidenceCost::InMemory
+        {
             state.lease.plan = Arc::clone(data);
             return Ok(true);
         }

@@ -35,6 +35,7 @@ pub use vortex_array::scalar_fn::{
 use vortex_array::{ArrayRef, Columnar, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
+use crate::compile::evidence::ZoneFacts;
 use crate::format::{PlanPart, ScanRequest, ZoneAnswers, ZoneGrain};
 pub use vortex_expr::{
     ArrayExprExt, Expression, Lambda, ScalarFnExprExt, and, and_collect, bound, cast, checked_add,
@@ -1043,6 +1044,28 @@ pub enum ZoneBounds {
 }
 
 impl ZoneBounds {
+    /// Whether the zones form a disjoint partition of exactly this domain.
+    /// Reject invalid metadata before using it to discard or fold rows.
+    #[must_use]
+    pub fn covers(&self, row_count: u64) -> bool {
+        match self {
+            Self::Fixed {
+                zone_len,
+                row_count: rows,
+            } => *zone_len > 0 && *rows == row_count,
+            Self::Ragged(ranges) => {
+                let mut cursor = 0;
+                for range in ranges.iter() {
+                    if range.start != cursor || range.is_empty() {
+                        return false;
+                    }
+                    cursor = range.end;
+                }
+                cursor == row_count
+            }
+        }
+    }
+
     /// Returns the number of zones.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -1342,6 +1365,28 @@ impl AggRequest {
         let _ = self.pure_field_path()?;
         let st = stats?;
         let dt = col_dtype.or_else(|| self.input.as_ref().map(BoundExpression::dtype))?;
+
+        // A directional bound is its own aggregate. Its state can never
+        // satisfy Min or Max, even if its scalar has the same physical type.
+        if let Some(opts) = self.func.as_opt::<super::ValueBound>() {
+            let bound = if opts.upper {
+                st.upper_bound()?.into_scalar()
+            } else {
+                st.min.clone()?
+            };
+            if bound.is_null()
+                || !bound.dtype().eq_ignore_nullability(dt)
+                || crate::compile::ZoneStats::is_nan_scalar(&bound)
+            {
+                return None;
+            }
+            let value = if opts.upper {
+                crate::compile::ZoneStats::widen_max_zero(&bound)
+            } else {
+                crate::compile::ZoneStats::widen_min_zero(&bound)
+            };
+            return Some(value.into_nullable());
+        }
 
         if let Some(opts) = self.func.as_opt::<Count>() {
             let nc = st.null_count?;
@@ -1975,16 +2020,40 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
     /// Supports both fixed Vortex `zone_len` and ragged Parquet `ColumnIndex` page spans.
     fn zone_bounds(&self) -> ZoneBounds;
 
+    /// Resident statistics for this exact layout snapshot, physical row mapping
+    /// and input (None requests physical row counts). Never cache query masks,
+    /// dynamic expressions or proofs here. A window or new zone partition must
+    /// project its own facts, even if the number of zones did not change.
+    /// Formats with asynchronous acquisition can still override the batch APIs.
+    fn resident_zone_facts(
+        &self,
+        _input: Option<&BoundExpression>,
+    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+        Ok(None)
+    }
+
     /// Binds an abstract `StatFn(input, agg)` request to an `N_zones`-length `ArrayRef`
     /// (`Ok(None)` when this statistic is unavailable, which safely binds to typed `NULL`).
     fn bind_zone_stat<'a>(
         &'a self,
-        _input: &'a BoundExpression,
-        _agg: &'a AggregateFnRef,
-        _stat_dtype: &'a DType,
+        input: &'a BoundExpression,
+        agg: &'a AggregateFnRef,
+        stat_dtype: &'a DType,
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(async move {
+            let Some(facts) = self.resident_zone_facts(Some(input))? else {
+                return Ok(None);
+            };
+            if !facts.matches_bounds(&self.zone_bounds()) {
+                return Ok(None);
+            }
+            facts.bind(ZoneStatRequest {
+                input,
+                agg,
+                stat_dtype,
+            })
+        })
     }
 
     /// Batched variant of [`Self::bind_zone_stat`] that resolves all stat requests for a proof
@@ -2034,12 +2103,19 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
     /// Evaluates 0-I/O per-zone partial aggregate scalars over `live_zones` (`None` triggers per-zone leaf fallback).
     fn eval_aggregate<'a>(
         &'a self,
-        _req: &'a AggRequest,
+        req: &'a AggRequest,
         live_zones: &'a ZoneMask,
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        let n = live_zones.live.len();
-        Box::pin(async move { Ok(vec![None; n]) })
+        Box::pin(async move {
+            let Some(facts) = self.resident_zone_facts(req.input.as_ref())? else {
+                return Ok(vec![None; live_zones.live.len()]);
+            };
+            if !facts.matches_bounds(&self.zone_bounds()) {
+                return Ok(vec![None; live_zones.live.len()]);
+            }
+            Ok(facts.partials(req, live_zones))
+        })
     }
 
     /// Batched variant of [`Self::eval_aggregate`] that evaluates multiple aggregate requests over
@@ -2078,14 +2154,14 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
     /// Per-predicate cost model for secondary-index lookup ([`Self::eval_index`]).
     ///
     /// Returning `None` indicates that no secondary index is applicable to `predicate` (skipping
-    /// `eval_index` cleanly); returning `Some(cost)` feeds the two-factor I/O ROI gate.
+    /// `eval_index` cleanly); returning `Some(cost)` feeds the scheduler alongside current resource grants.
     /// Defaults to `Some(self.evidence_cost())` for backwards compatibility.
     fn index_cost(&self, _predicate: &BoundExpression) -> Option<EvidenceCost> {
         Some(self.evidence_cost())
     }
 
     /// Optional secondary-index lookup (`Bloom`, `Roaring` bitmap, `Tantivy` inverted index, etc.)
-    /// gated by `Worker`'s two-factor ROI check (`idx_bytes / est_leaf_bytes <= 0.20` and `>= 1 MiB` on S3).
+    /// scheduled alongside the filter data using the current backend profile.
     fn eval_index<'a>(
         &'a self,
         _conjunct: &'a BoundExpression,

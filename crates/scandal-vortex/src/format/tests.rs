@@ -1,8 +1,16 @@
 use std::sync::Arc;
 
+use super::window::VortexWindowZoneStats;
 use scandal::compile::ZoneStats;
-use scandal::plan::FieldId;
+use scandal::plan::{
+    AggRequest, AggregateFnVTableExt, EvidenceSource, FieldId, NumericalAggregateOpts, ValueBound,
+    ValueBoundOptions, ZoneBounds, ZoneMask,
+};
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
+use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
+use vortex_error::VortexResult;
 
 use super::VortexZoneStatEntry;
 use super::plan::window_zone_stats;
@@ -146,4 +154,75 @@ fn sliced_windows_project_each_source_zone_before_union() {
     let sliced_tail = &columns[&FieldId(1)][3];
     assert_eq!(sliced_tail.sum, None);
     assert!(!sliced_tail.zone_stats.is_exact);
+}
+
+#[test]
+fn window_facts_separate_offsets_bounds_and_complete_partials() -> VortexResult<()> {
+    let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let mut full = i64_zone(1, 7, 0);
+    full.sum = Some(Scalar::from(8_i64));
+    let sliced = full.project_to_subrange(1, 2);
+    let entries: Arc<[VortexZoneStatEntry]> = Arc::from([full, sliced]);
+    let cols = Arc::new([(FieldId(0), entries)].into_iter().collect());
+    let window = |zone_offset, row_count| VortexWindowZoneStats {
+        projected: Default::default(),
+        bounds: ZoneBounds::Fixed {
+            zone_len: 2,
+            row_count,
+        },
+        zone_offset,
+        struct_dtype: dtype.clone(),
+        cols: Arc::clone(&cols),
+    };
+    let all = window(0, 3);
+    let tail = window(1, 1);
+    let max = AggRequest::root(dtype.clone(), Max.bind(NumericalAggregateOpts::default()));
+    let upper = AggRequest::root(
+        dtype.clone(),
+        ValueBound.bind(ValueBoundOptions { upper: true }),
+    );
+    let sum = AggRequest::root(dtype.clone(), SumV2.bind(NumericalAggregateOpts::default()));
+    let max_facts = all.resident_zone_facts(max.input.as_ref())?.unwrap();
+    let bound_facts = all.resident_zone_facts(upper.input.as_ref())?.unwrap();
+    assert!(Arc::ptr_eq(&max_facts, &bound_facts));
+    let both = ZoneMask {
+        live: vec![true, true],
+    };
+    let one = ZoneMask { live: vec![true] };
+    let extrema = max_facts.partials(&max, &both);
+    assert_eq!(extrema, [Some(Scalar::from(7_i64).into_nullable()), None]);
+    let bounds = bound_facts.partials(&upper, &both);
+    assert_eq!(bounds[0], bounds[1]);
+    assert!(bounds[0].is_some());
+    assert_eq!(tail.aggregate(&upper, &one)?[0], bounds[1]);
+    assert_eq!(tail.aggregate(&max, &one)?, [None]);
+    assert_eq!(
+        all.aggregate(&sum, &both)?,
+        [
+            Some(SumV2::partial_from_sum(Scalar::from(8_i64), false)?),
+            None
+        ]
+    );
+    let masked = ZoneMask {
+        live: vec![false, true],
+    };
+    assert_eq!(all.aggregate(&sum, &masked)?, [None, None]);
+    assert!(
+        window(1, 3)
+            .resident_zone_facts(max.input.as_ref())?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn union_never_promotes_a_truncated_prefix_to_an_upper_bound() {
+    let mut truncated = zone(None, None, 0);
+    truncated.zone_stats.min = Some(Scalar::from("prefix"));
+    truncated.zone_stats.max = Some(Scalar::from("prefix"));
+    let other = zone(Some(Scalar::from("a")), Some(Scalar::from("b")), 0);
+    let merged = VortexZoneStatEntry::union(&[truncated, other]).unwrap();
+    assert_eq!(merged.zone_stats.min, Some(Scalar::from("a")));
+    assert!(merged.zone_stats.upper_bound().is_none());
+    assert!(!merged.zone_stats.is_exact);
 }

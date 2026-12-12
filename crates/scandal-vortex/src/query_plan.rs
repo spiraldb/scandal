@@ -29,13 +29,12 @@ use scandal::io::{
 use scandal::kernel::RowSet;
 use scandal::plan::{
     AggRequest, DeleteSource, DynamicExprUpdates, Emit, EvidenceSource, Field, FieldId, FieldMask,
-    FieldMaskOps, IoCx, LazyNode, Plan, PlanSequence, ScanQuery,
+    FieldMaskOps, IoCx, LazyNode, Plan, PlanSequence, ScanQuery, ValueBound, ValueBoundOptions,
+    ZoneMask,
 };
 use scandal::scan::PriorityOrder;
 use vortex_array::VortexSessionExecute as _;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::expr::{BoundExpression, ExactBoundExpr};
@@ -639,16 +638,14 @@ impl VortexQueryPlan {
             return Self::build_table_plan(files, dtype);
         }
         if let Some(po) = priority {
-            let func = if po.descending {
-                Max.bind(NumericalAggregateOpts::default())
-            } else {
-                Min.bind(NumericalAggregateOpts::default())
-            };
+            let func = ValueBound.bind(ValueBoundOptions {
+                upper: po.descending,
+            });
             let req = AggRequest::expr(po.expr.clone(), func);
             let mut scored: Vec<(Option<Scalar>, Arc<VortexLazyTableFile>)> = files
                 .into_iter()
                 .map(|f| {
-                    let stat = f.summarize_cached_stats(&req);
+                    let stat = f.cached_priority_bound(&req);
                     (stat, f)
                 })
                 .collect();
@@ -1245,16 +1242,28 @@ impl VortexLazyTableFile {
         if self.row_range.is_some() || !matches!(self.selection, Selection::All) {
             return None;
         }
+        self.cached_source()?.eval_aggregate_sync(req)
+    }
+
+    /// Physical file bounds remain valid for a subset. Only use these to order
+    /// work, never to discharge filters or answer exact aggregates on a slice.
+    fn cached_priority_bound(&self, req: &AggRequest) -> Option<Scalar> {
+        let _ = req.func.as_opt::<ValueBound>()?;
+        let source = self.cached_source()?;
+        let facts = source.resident_zone_facts(req.input.as_ref()).ok()??;
+        facts.partials(req, &ZoneMask { live: vec![true] }).pop()?
+    }
+
+    fn cached_source(&self) -> Option<VortexFileZoneSource> {
         let footer = self.cached_footer.as_ref()?;
         if footer.dtype() != &self.dtype {
             return None;
         }
-        let source = VortexFileZoneSource::new(
+        Some(VortexFileZoneSource::new(
             footer.row_count(),
             footer.statistics().cloned().map(Arc::new),
             self.dtype.clone(),
-        );
-        source.eval_aggregate_sync(req)
+        ))
     }
 
     fn lower_opened_footer(
@@ -1956,8 +1965,15 @@ mod tests {
                 lazy_files.push(Arc::new(lazy));
             }
 
-            let plan =
-                VortexQueryPlan::build_ordered_table_plan_with_priority(lazy_files, root_dt, None);
+            // Supply files worst-first so monotone claims require actual footer ranking.
+            lazy_files.reverse();
+            let priority =
+                scandal::scan::PriorityOrder::ascending(col("event_time").bind(&root_dt)?);
+            let plan = VortexQueryPlan::build_ordered_table_plan_with_priority(
+                lazy_files,
+                root_dt,
+                Some(&priority),
+            );
             let scan = Scan::open_with_scheduler(
                 plan,
                 scandal::format::ScanRequest::new(bp),

@@ -12,7 +12,7 @@ use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, Plan, ZoneBounds};
 use vortex_error::VortexResult;
 use vortex_layout::segments::SegmentSource;
 
-use super::zone_stats::VortexWindowZoneStats;
+use super::window::VortexWindowZoneStats;
 use super::{VortexFileNode, VortexScanParams, VortexZoneStatEntry};
 use crate::builder::EmptyVortexLeaf;
 use crate::stats::{VortexFileZoneSource, VortexZonePruner};
@@ -221,8 +221,9 @@ impl VortexFileNode {
             };
             let evidence = match &uniform_cols {
                 Some(cols) if whole_zones => VortexWindowZoneStats {
+                    projected: Default::default(),
                     bounds: fixed,
-                    zone_offset: usize::try_from(pos / base_zl).unwrap_or(0),
+                    zone_offset: usize::try_from(pos / base_zl).unwrap_or(usize::MAX),
                     struct_dtype: root.dtype().clone(),
                     cols: Arc::clone(cols),
                 },
@@ -230,6 +231,7 @@ impl VortexFileNode {
                     let (sub_ranges, cols) =
                         window_zone_stats(&decoded, pos, end, base_zl, root.row_count());
                     VortexWindowZoneStats {
+                        projected: Default::default(),
                         bounds: if zone_aligned {
                             fixed
                         } else {

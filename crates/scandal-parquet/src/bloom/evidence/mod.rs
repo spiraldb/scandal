@@ -14,6 +14,7 @@ use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
 use scandal::compile::MembershipClause;
+use scandal::compile::evidence::ZoneFacts;
 use scandal::format::IndexProbeCounters;
 use scandal::io::ObjectId;
 use scandal::plan::{
@@ -200,6 +201,13 @@ struct BloomEvidence {
 impl EvidenceSource for BloomEvidence {
     fn zone_bounds(&self) -> ZoneBounds {
         self.inner.zone_bounds()
+    }
+
+    fn resident_zone_facts(
+        &self,
+        input: Option<&BoundExpression>,
+    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+        self.inner.resident_zone_facts(input)
     }
 
     fn bind_zone_stat<'a>(

@@ -27,6 +27,7 @@ pub use combinators::{
 pub use domain::{RowDomain, RowSpan};
 pub use is_sorted_desc::IsSortedDescending;
 pub use query::ScanQuery;
+pub use questions::EvidenceView;
 pub use runs::PlanRun;
 pub use traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,

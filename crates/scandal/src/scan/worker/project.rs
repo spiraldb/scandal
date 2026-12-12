@@ -425,9 +425,7 @@ impl Worker {
                         else {
                             vortex_bail!("PendingNode variant mismatch");
                         };
-                        if state.pending_unnest_subpages.is_empty()
-                            && self.revalidate_satisfaction(&mut state.satisfaction)
-                        {
+                        if self.revalidate_satisfaction(&mut state.satisfaction) {
                             self.rerun_invalidated_dynamic_filter(state, &carried_bufs)?;
                             return Ok(true);
                         }
@@ -500,6 +498,7 @@ impl Worker {
                     Poll::Ready(Err(e)) => return Err(e),
                     Poll::Ready(Ok(matched)) => {
                         let PendingNode::NestedFilter {
+                            generation,
                             mut state,
                             order,
                             step,
@@ -524,7 +523,8 @@ impl Worker {
                         self.ewma
                             .record(c_idx, next_active.len(), active_rows.len().max(1), 0);
                         if c_idx < state.satisfaction.len() {
-                            state.satisfaction[c_idx] = ConjunctSatisfaction::All;
+                            state.satisfaction[c_idx] =
+                                ConjunctSatisfaction::satisfied_for(generation);
                         }
                         if next_active.is_empty() {
                             let _ = state.span_guard.take();
@@ -577,9 +577,7 @@ impl Worker {
                         else {
                             vortex_bail!("PendingNode variant mismatch");
                         };
-                        if state.pending_unnest_subpages.is_empty()
-                            && self.revalidate_satisfaction(&mut state.satisfaction)
-                        {
+                        if self.revalidate_satisfaction(&mut state.satisfaction) {
                             self.rerun_invalidated_dynamic_filter(state, &carried_bufs)?;
                             return Ok(true);
                         }
@@ -889,6 +887,27 @@ impl Worker {
         Ok(())
     }
 
+    // A later generation may require residual filtering on decoded parents.
+    // Array-level UNNEST cannot resume a partly emitted physical list, so use
+    // the array path from the outset for these dynamic parent predicates.
+    fn needs_nested_parent_decode(&self, plan: &Plan) -> bool {
+        self.planner.has_any_dynamic_conjunct()
+            && self
+                .planner
+                .request
+                .blueprint
+                .conjuncts
+                .iter()
+                .zip(self.planner.updates.iter())
+                .any(|(conj, updates)| {
+                    updates.is_some()
+                        && Self::contains_nested_plan_masked(
+                            plan,
+                            &masks_for_plan(plan, &conj.filter_cols),
+                        )
+                })
+    }
+
     pub(super) fn start_project_phase(
         &mut self,
         mut state: LeaseState,
@@ -932,7 +951,8 @@ impl Worker {
                 }
             }
             Projection::Unnest => {
-                if let Some(spec) = self.planner.request.blueprint.unnest_spec()
+                if !self.needs_nested_parent_decode(&state.lease.plan)
+                    && let Some(spec) = self.planner.request.blueprint.unnest_spec()
                     && let Some(target) = super::unnest::try_resolve_unnest_list_target(
                         &state.lease.plan,
                         &spec.list_path,

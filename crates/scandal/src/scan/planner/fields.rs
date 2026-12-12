@@ -7,7 +7,7 @@ use vortex_error::VortexResult;
 
 use crate::compile::Blueprint;
 use crate::compile::blueprint::ResidualConjuncts;
-use crate::plan::{ColMask, Emit, FieldMaskOps, Plan};
+use crate::plan::{ColMask, ConjunctSatisfaction, Emit, FieldMaskOps, Plan, RowSet};
 use crate::scan::compute::{dtype_contains_list, peel_dict_plan, resolve_path_in_plan};
 
 /// A shortcut may decline at execution time. The fallback always reads `columns`.
@@ -26,6 +26,21 @@ pub(in crate::scan) struct FieldDemand {
 }
 
 impl FieldDemand {
+    /// A sibling predicate or index may have removed the last unproven row.
+    /// Only static proofs can be partial. Leave versioned proofs untouched.
+    pub(in crate::scan) fn promote_partial(
+        proofs: &mut [ConjunctSatisfaction],
+        idx: usize,
+        active: &RowSet,
+    ) {
+        if let Some(ConjunctSatisfaction::Partial(rows)) = proofs.get(idx)
+            && rows.len() >= active.len()
+            && active.difference(rows).is_empty()
+        {
+            proofs[idx] = ConjunctSatisfaction::All;
+        }
+    }
+
     pub(in crate::scan) fn filter_first(plan: &Plan, residual: bool) -> bool {
         residual
             && (matches!(plan, Plan::Struct { .. } | Plan::Leaf(_) | Plan::Nested(_))
@@ -127,6 +142,34 @@ mod tests {
     use super::{FieldDemand, Projection};
     use crate::compile::Blueprint;
     use crate::plan::{AggRequest, ConjunctSatisfaction, Emit, RowSet, col, eq, lit};
+
+    #[test]
+    fn surviving_proofs_match_row_by_row_evaluation() {
+        // Sparse evidence, sibling exclusions, and survivors beyond the proof.
+        for known in 0..64_u64 {
+            for live in 1..64_u64 {
+                let rows = |bits: u64| {
+                    RowSet::from_indices(
+                        (0..6_u64)
+                            .filter(|&i| bits & (1_u64 << i) != 0)
+                            .map(|i| 3 * i + 9)
+                            .collect(),
+                    )
+                };
+                let active = rows(live);
+                let mut proofs = [
+                    ConjunctSatisfaction::Partial(rows(known)),
+                    ConjunctSatisfaction::AllAtGen(8),
+                ];
+                for idx in 0..=2 {
+                    FieldDemand::promote_partial(&mut proofs, idx, &active);
+                }
+                assert_eq!(proofs[0].is_all(), live & !known == 0);
+                assert_eq!(proofs[0].unsatisfied_rows(&active), rows(live & !known));
+                assert_eq!(proofs[1], ConjunctSatisfaction::AllAtGen(8));
+            }
+        }
+    }
 
     #[test]
     fn partial_proof_keeps_filter_input_even_for_count_star() -> VortexResult<()> {

@@ -1,30 +1,63 @@
 //! Price the same path predicate that will run, including its dynamic snapshot.
 
+use std::sync::Arc;
+
 use vortex_array::expr::BoundExpression;
 
 use super::{EvidenceBinding, EvidencePlan, IndexAction};
-use crate::plan::EvidenceCost;
+use crate::plan::{EvidenceCost, PreparedIndex};
+use crate::scan::EvidencePolicy;
 use crate::scan::scheduling::Opportunity;
 
 impl EvidenceBinding {
-    /// An I/O-backed zone map only rides along with an approved probe. Keep
-    /// inline zone results even if the secondary index was declined.
+    /// Zone statistics and index probes are independent alternatives. For
+    /// two cold inputs, start with the cheaper one. A true tie goes to the
+    /// index, which can also establish an exact row selection.
+    pub(in crate::scan) fn plan_acquisition(
+        mut self,
+        zones: EvidenceCost,
+        index: Option<EvidenceCost>,
+        prepared: Option<Arc<dyn PreparedIndex>>,
+        opportunity: impl FnOnce() -> Opportunity,
+    ) -> EvidencePlan {
+        let offer = std::cell::LazyCell::new(opportunity);
+        let price = || *offer;
+        let mut action = IndexAction::choose(index, price);
+        let mut zone_bytes = None;
+        if let EvidenceCost::IoIndex { estimated_bytes } = zones {
+            let needed = self.falsify.is_some() || self.satisfy.is_some();
+            let wait = offer.policy == EvidencePolicy::AlwaysWait;
+            let cheaper_index = !wait
+                && (action == IndexAction::Probe
+                    || matches!(action, IndexAction::Defer { estimated_bytes: bytes } if bytes <= estimated_bytes));
+            if !needed || cheaper_index || !IndexAction::choose(Some(zones), price).should_probe() {
+                self.falsify = None;
+                self.satisfy = None;
+            } else {
+                zone_bytes = Some(estimated_bytes);
+                if !wait && matches!(action, IndexAction::Defer { .. }) {
+                    action = IndexAction::Skip(super::IndexSkip::Bypassed);
+                }
+            }
+        }
+        let mut plan = self.evaluate(action, prepared);
+        if let Some(bytes) = zone_bytes {
+            plan.zone_bytes = bytes;
+            plan.deferred_bytes =
+                Some(bytes.saturating_add(plan.deferred_bytes.unwrap_or_default()));
+        }
+        plan
+    }
+
     pub(in crate::scan) fn plan_path(
         self,
         zones: EvidenceCost,
         index_cost: impl FnOnce(&BoundExpression) -> Option<EvidenceCost>,
         opportunity: impl FnOnce() -> Opportunity,
     ) -> Option<EvidencePlan> {
-        let action = IndexAction::choose(index_cost(&self.predicate), opportunity);
-        if zones != EvidenceCost::InMemory && !action.should_probe() {
-            return None;
-        }
-        let mut plan = self.evaluate(action, None);
-        if let EvidenceCost::IoIndex { estimated_bytes } = zones {
-            // The zone estimate already accounts for the source's deferred read.
-            plan.deferred_bytes = Some(estimated_bytes);
-        }
-        Some(plan)
+        let index = index_cost(&self.predicate);
+        let plan = self.plan_acquisition(zones, index, None, opportunity);
+        (plan.index.is_some() || plan.falsify.is_some() || plan.satisfy.is_some()).then_some(plan)
     }
 }
 
@@ -76,7 +109,19 @@ mod tests {
         assert!(inline.falsify.is_some());
         assert!(inline.index.is_none());
         assert_eq!(inline.deferred_bytes, None);
-        for (zones, bytes) in [(deferred, 64), (EvidenceCost::InMemory, 16)] {
+        let binding = EvidenceScope::Path {
+            conjunct: 0,
+            nullable_parent: false,
+        }
+        .bind(0, conjunct, None, &[])
+        .unwrap();
+        let only_map = binding
+            .plan_path(deferred, |_| None, || Opportunity::test(4096, false))
+            .unwrap();
+        assert!(only_map.index.is_none());
+        assert!(only_map.falsify.is_some());
+        assert_eq!(only_map.deferred_bytes, Some(64));
+        for (zones, bytes) in [(deferred, 16), (EvidenceCost::InMemory, 16)] {
             let approved = plan(zones, false).unwrap();
             assert_eq!(approved.deferred_bytes, Some(bytes));
             assert!(

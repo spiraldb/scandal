@@ -23,11 +23,12 @@ use vortex_layout::layouts::zoned::zone_map::ZoneMap;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
+use scandal::compile::evidence::ZoneFacts;
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::io::{ByteRead, ObjectId, ReadBatch, ReadTarget};
 use scandal::plan::{
-    AggRequest, DynamicExprUpdates, EvidenceCost, EvidenceSource, FieldMaskOps, IoCx, ZoneBounds,
-    ZoneMask,
+    AggRequest, DynamicExprUpdates, EvidenceCost, EvidenceSource, Field, FieldMaskOps, IoCx,
+    ZoneBounds, ZoneMask,
 };
 
 use crate::registry::VortexSharedState;
@@ -270,6 +271,11 @@ impl EvidenceSource for VortexZoneSource {
             zone_len: self.zone_len,
             row_count: self.row_count,
         }
+    }
+
+    // This source offers a statistics table, never a separate row index.
+    fn index_cost(&self, _predicate: &BoundExpression) -> Option<EvidenceCost> {
+        None
     }
 
     fn evidence_cost(&self) -> EvidenceCost {
@@ -634,8 +640,32 @@ impl VortexFileZoneSource {
     }
 
     fn lookup_path_stats(&self, path: &FieldPath) -> Option<(&AggregateStats, &DType)> {
-        let fs = self.file_stats.as_ref()?;
-        fs.get_by_path(path)
+        // A non-null child of a nullable struct still has logical nulls.
+        // File statistics on its physical values cannot describe that mapping.
+        let mut current = self.dtype.clone();
+        for part in path.parts() {
+            if current.is_nullable() {
+                return None;
+            }
+            let Field::Name(name) = part else { return None };
+            let fields = current.as_struct_fields_opt()?;
+            current = fields.field_by_index(fields.find(name)?)?;
+        }
+        let (stats, dtype) = self.file_stats.as_ref()?.get_by_path(path)?;
+        (dtype == &current).then_some((stats, dtype))
+    }
+
+    /// The same sanitized physical column is used for pruning, ranking and
+    /// exact aggregate fallback. A non-nullable column needs no stored count.
+    pub(crate) fn physical_column_stats(
+        stats: &AggregateStats,
+        dtype: &DType,
+    ) -> Option<ZoneStats> {
+        let mut facts = zone_stats_from_aggregate_stats(stats, dtype)?;
+        if !dtype.is_nullable() {
+            facts.null_count = Some(0);
+        }
+        Some(facts)
     }
 
     fn satisfy_from_file_stats(&self, req: &AggRequest) -> Option<Scalar> {
@@ -661,7 +691,7 @@ impl VortexFileZoneSource {
             }
         }
 
-        let z_stats = zone_stats_from_aggregate_stats(agg_stats, col_dtype);
+        let z_stats = Self::physical_column_stats(agg_stats, col_dtype);
 
         // 2. Bridge recorded `vortex.sum` + `vortex.null_count` into `SumV2` partial scalar!
         if let Some(sum_v2_opts) = req.func.as_opt::<SumV2>()
@@ -708,7 +738,7 @@ impl VortexFileZoneSource {
             return Ok(None);
         };
         let bounds = self.zone_bounds();
-        let zs = zone_stats_from_aggregate_stats(agg_stats, col_dtype);
+        let zs = Self::physical_column_stats(agg_stats, col_dtype);
         if let Some(arr) = ZoneStats::bind_stat_array(&[zs], &bounds, col_dtype, agg, stat_dtype)? {
             return Ok(Some(arr));
         }
@@ -735,6 +765,36 @@ impl EvidenceSource for VortexFileZoneSource {
             zone_len: self.row_count.max(1),
             row_count: self.row_count,
         }
+    }
+
+    fn resident_zone_facts(
+        &self,
+        input: Option<&BoundExpression>,
+    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+        let Some(input) = input else {
+            return Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))));
+        };
+        let Some(path) = FieldMaskOps::pure_field_path(input) else {
+            return Ok(None);
+        };
+        if self.row_count == 0
+            || path.parts().len() > 1
+            || (!path.parts().is_empty() && self.dtype.is_nullable())
+        {
+            return Ok(None);
+        }
+        let Some((stats, dtype)) = self.lookup_path_stats(&path) else {
+            return Ok(None);
+        };
+        if input.dtype() != dtype {
+            return Ok(None);
+        }
+        let zones = vec![Self::physical_column_stats(stats, dtype)];
+        Ok(Some(Arc::new(ZoneFacts::column(
+            self.zone_bounds(),
+            input.clone(),
+            zones,
+        )?)))
     }
 
     fn bind_zone_stat<'a>(
