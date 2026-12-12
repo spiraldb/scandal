@@ -547,14 +547,11 @@ impl ScanRuntime {
         lease
     }
 
-    /// Evicts all entries from the native block [`S3FifoCache`], optional page [`S3FifoCache`],
-    /// and shared [`SegmentBudget`] LRU cache (shrinking all accounted bytes back to `0 B`),
-    /// returning total bytes reclaimed across all caches.
+    /// Returns the bytes reclaimed from the runtime's block cache.
+    /// Active scan scopes own their retained segments independently.
     pub fn clear_caches(&self) -> usize {
-        let mut reclaimed = 0usize;
-        if let Some(bc) = &self.block_cache {
-            reclaimed = reclaimed.saturating_add(bc.clear_reclaimed());
-        }
-        reclaimed.saturating_add(self.budget.clear_cache())
+        self.block_cache
+            .as_ref()
+            .map_or(0, |cache| cache.clear_reclaimed())
     }
 }

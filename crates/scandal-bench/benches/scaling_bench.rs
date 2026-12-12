@@ -37,13 +37,13 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::prelude::SessionConfig;
 use futures::future::BoxFuture;
 use object_store::local::LocalFileSystem;
-use scandal::budget::{CacheTier, PinnedKind, S3FifoCache, SegmentBudget};
+use scandal::budget::{BudgetIntent, CacheTier, PinnedKind, S3FifoCache, SegmentBudget};
 use scandal::compile::Blueprint;
 use scandal::format::{FileFormat, ScanRequest};
 use scandal::host::HostIoDriver;
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoScheduler, MemoryPlacement, ObjectIdentity, ObjectSpec,
-    PhysicalRead, Priority, ReadResult, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead, Priority,
+    ReadResult, ReadTarget,
 };
 use scandal::plan::{IoCx, LazyNode, Plan};
 use scandal::scan::{BenchStealPool, OrderMode};
@@ -788,9 +788,7 @@ fn run_contention_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
             bench_threads(t, |_tid, stop| {
                 let mut ops = 0_u64;
                 while !stop.load(Ordering::Relaxed) {
-                    if budget.try_reserve_for(64 * 1024, MemoryPlacement::Host) {
-                        budget.release_for(64 * 1024, MemoryPlacement::Host);
-                    }
+                    drop(budget.try_acquire(64 * 1024, BudgetIntent::BackgroundDemand));
                     ops += 1;
                 }
                 ops

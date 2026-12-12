@@ -1,6 +1,6 @@
 //! Per-object `Demand` state machine, priority seed rings, and bidirectional range coalescing.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -22,7 +22,6 @@ use crate::io::types::{
 use super::reservation::ReadReservation;
 
 pub(super) type DemandKey = (ByteRead, MemoryPlacement);
-pub(super) type WantedRangeItem = (MemoryPlacement, u64, u32, Alignment);
 pub(super) type SessionDeliveries = SmallVec<[(SessionId, Arc<SessionInbox>, Vec<Completion>); 2]>;
 pub(super) type BatchSlotCompletion = (BatchSlotId, SharedVortexResult<BufferHandle>);
 pub(super) type BatchDeliveries = SmallVec<[(usize, ReadBatch, Vec<BatchSlotCompletion>); 2]>;
@@ -135,14 +134,13 @@ impl CoalescedSlab {
 pub(super) struct Demand {
     /// Set under the demand lock before draining, including for flushes that pinned the old shard.
     pub(super) retired: bool,
+    pub(super) held_host_count: usize,
     pub(super) in_flight_count: usize,
     pub(super) next_read_seq: u32,
     pub(super) entries: HashMap<DemandKey, DemandEntry, FxBuildHasher>,
-    /// Ordered positional ranges `(placement, offset, len, align)` currently in `EntryState::Wanted`
-    /// for $O(\log M)$ placement-isolated neighbor coalescing!
-    pub(super) wanted_ranges: Vec<WantedRangeItem>,
-    pub(super) wanted_sorted: bool,
-    /// Priority-ordered seed queues `[Pioneer, Demand, Prefetch]` using ring buffers (0 BTreeMap allocs!).
+    /// Only coalescing objects index positional reads. Membership changes
+    /// on commit, cancellation and rejection never scan unrelated ranges.
+    pub(super) wanted_ranges: BTreeMap<(MemoryPlacement, u64, u32), Alignment>,
     pub(super) seeds: [VecDeque<(u64, DemandKey)>; 3],
     /// Number of consecutive times the current head seed was bypassed by a smaller read.
     pub(super) head_bypass_count: usize,
@@ -159,11 +157,11 @@ impl Demand {
     pub(super) fn new() -> Self {
         Self {
             retired: false,
+            held_host_count: 0,
             in_flight_count: 0,
             next_read_seq: 1,
             entries: HashMap::with_hasher(FxBuildHasher),
-            wanted_ranges: Vec::new(),
-            wanted_sorted: true,
+            wanted_ranges: BTreeMap::new(),
             seeds: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             head_bypass_count: 0,
             in_flight: HashMap::with_hasher(FxBuildHasher),
@@ -172,50 +170,29 @@ impl Demand {
     }
 
     #[inline]
+    pub(super) fn has_host_cache(&self) -> bool {
+        self.held_host_count != 0 || !self.gap_slabs.is_empty()
+    }
+
     pub(super) fn has_seeds(&self) -> bool {
         !self.seeds[0].is_empty() || !self.seeds[1].is_empty() || !self.seeds[2].is_empty()
     }
 
     #[inline]
     pub(super) fn peek_seed(&mut self) -> Option<(Priority, u64, DemandKey)> {
-        while let Some(&(seq, k)) = self.seeds[0].front() {
-            if let Some(e) = self.entries.get(&k)
-                && matches!(
-                    e.state,
-                    EntryState::Wanted {
-                        seed_key: Some((Priority::Pioneer, s))
-                    } if s == seq
-                )
-            {
-                return Some((Priority::Pioneer, seq, k));
+        for priority in [Priority::Pioneer, Priority::Demand, Priority::Prefetch] {
+            let queue = &mut self.seeds[priority as usize];
+            while let Some(&(sequence, key)) = queue.front() {
+                if self.entries.get(&key).is_some_and(|entry| {
+                    matches!(
+                        entry.state, EntryState::Wanted { seed_key: Some(token) }
+                            if token == (priority, sequence)
+                    )
+                }) {
+                    return Some((priority, sequence, key));
+                }
+                queue.pop_front();
             }
-            let _ = self.seeds[0].pop_front();
-        }
-        while let Some(&(seq, k)) = self.seeds[1].front() {
-            if let Some(e) = self.entries.get(&k)
-                && matches!(
-                    e.state,
-                    EntryState::Wanted {
-                        seed_key: Some((Priority::Demand, s))
-                    } if s == seq
-                )
-            {
-                return Some((Priority::Demand, seq, k));
-            }
-            let _ = self.seeds[1].pop_front();
-        }
-        while let Some(&(seq, k)) = self.seeds[2].front() {
-            if let Some(e) = self.entries.get(&k)
-                && matches!(
-                    e.state,
-                    EntryState::Wanted {
-                        seed_key: Some((Priority::Prefetch, s))
-                    } if s == seq
-                )
-            {
-                return Some((Priority::Prefetch, seq, k));
-            }
-            let _ = self.seeds[2].pop_front();
         }
         None
     }
@@ -308,21 +285,9 @@ impl Demand {
         let _ = self.seeds[prio as usize].remove(idx);
     }
 
-    pub(super) fn ensure_wanted_sorted(&mut self) {
-        if !self.wanted_sorted {
-            self.wanted_ranges
-                .sort_unstable_by_key(|&(plc, off, len, _)| (plc, off, len));
-            self.wanted_ranges.dedup_by(|a, b| {
-                if a.0 == b.0 && a.1 == b.1 && a.2 == b.2 {
-                    if a.3 > b.3 {
-                        b.3 = a.3;
-                    }
-                    true
-                } else {
-                    false
-                }
-            });
-            self.wanted_sorted = true;
+    pub(super) fn remove_wanted(&mut self, (read, placement): DemandKey) {
+        if let ByteRead::Range { offset, len, .. } = read {
+            self.wanted_ranges.remove(&(placement, offset, len));
         }
     }
 
@@ -332,7 +297,7 @@ impl Demand {
     /// Strictly non-mutating on `entries` and `wanted_ranges`: callers MUST invoke
     /// [`Self::commit_coalesced_members`] only after budget reservation succeeds!
     pub(super) fn plan_coalesced_range(
-        &mut self,
+        &self,
         seed_placement: MemoryPlacement,
         seed_offset: u64,
         seed_len: u32,
@@ -340,8 +305,6 @@ impl Demand {
         cfg: Option<CoalesceConfig>,
         session_filter: Option<SessionId>,
     ) -> (ByteRead, Vec<DemandKey>) {
-        self.ensure_wanted_sorted();
-
         let mut start = seed_offset;
         let mut end = seed_offset.saturating_add(u64::from(seed_len));
         let mut max_align = seed_align;
@@ -356,16 +319,9 @@ impl Demand {
         };
 
         if u64::from(seed_len) < config.max_size {
-            let plc_lo = self
-                .wanted_ranges
-                .partition_point(|&(plc, _, _, _)| plc < seed_placement);
-            let plc_hi = self
-                .wanted_ranges
-                .partition_point(|&(plc, _, _, _)| plc <= seed_placement);
-            let plc_slice = &self.wanted_ranges[plc_lo..plc_hi];
-            let seed_pos =
-                plc_slice.partition_point(|&(_, off, len, _)| (off, len) < (seed_offset, 0));
-
+            let first = (seed_placement, 0, 0);
+            let pivot = (seed_placement, seed_offset, 0);
+            let last = (seed_placement, u64::MAX, u32::MAX);
             let mut skipped_right: Vec<(u64, u32, Alignment)> = Vec::new();
             let mut skipped_left: Vec<(u64, u32, Alignment)> = Vec::new();
 
@@ -375,9 +331,13 @@ impl Demand {
             let mut left_cov_start = seed_start;
 
             // Grow right across offsets >= seed_offset within `seed_placement`.
-            for &(_, off, len, align) in &plc_slice[seed_pos..] {
+            for (&(_, off, len), &align) in self.wanted_ranges.range(pivot..=last) {
                 if off == seed_offset && len == seed_len {
                     continue;
+                }
+                let gap = off.saturating_sub(end);
+                if gap > config.distance {
+                    break;
                 }
                 if let Some(sid) = session_filter {
                     let key = (ByteRead::range_aligned(off, len, align), seed_placement);
@@ -388,10 +348,6 @@ impl Demand {
                     {
                         continue;
                     }
-                }
-                let gap = off.saturating_sub(end);
-                if gap > config.distance {
-                    break;
                 }
                 let mut cand_align = max_align.max(align);
                 let cand_right = off.saturating_add(u64::from(len));
@@ -436,7 +392,7 @@ impl Demand {
             }
 
             // Grow left across offsets < seed_offset in reverse order within `seed_placement`.
-            for &(_, off, len, align) in plc_slice[..seed_pos].iter().rev() {
+            for (&(_, off, len), &align) in self.wanted_ranges.range(first..pivot).rev() {
                 if let Some(sid) = session_filter {
                     let key = (ByteRead::range_aligned(off, len, align), seed_placement);
                     if !self
@@ -511,18 +467,19 @@ impl Demand {
             }
         }
         if !self.wanted_ranges.is_empty() {
-            let entries_ref = &self.entries;
-            self.wanted_ranges.retain(|&(plc, off, len, _)| {
-                entries_ref
-                    .get(&(ByteRead::range(off, len), plc))
-                    .is_some_and(|e| matches!(e.state, EntryState::Wanted { .. }))
-            });
+            for &member in members {
+                self.remove_wanted(member);
+            }
         }
     }
 
     /// Evicts retained `gap_slabs` (first) and `EntryState::Held` Host slices up to `target_bytes`.
     /// Returns `(total_freed_bytes, freed_gap_slab_bytes)`.
-    pub(super) fn evict_held_host_bytes(&mut self, target_bytes: usize) -> (usize, usize) {
+    pub(super) fn evict_held_host_bytes(
+        &mut self,
+        target_bytes: usize,
+        retired: &mut DeferredCacheDrops,
+    ) -> (usize, usize) {
         if target_bytes == 0 {
             return (0, 0);
         }
@@ -532,7 +489,7 @@ impl Demand {
                 break;
             };
             freed_slabs = freed_slabs.saturating_add(slab.buffer.len());
-            drop(slab);
+            retired.slab(slab);
         }
         let mut freed = freed_slabs;
         if freed >= target_bytes {
@@ -552,12 +509,12 @@ impl Demand {
             }
         }
         for key in held_keys {
-            if let Some(removed) = self.entries.remove(&key)
-                && let EntryState::Held { buffer, _permit } = removed.state
-            {
+            let removed = self.entries.remove(&key);
+            if let Some(EntryState::Held { buffer, .. }) = removed.as_ref().map(|e| &e.state) {
+                self.held_host_count -= 1;
                 freed = freed.saturating_add(buffer.len());
-                drop(_permit);
             }
+            retired.entry(removed);
         }
         (freed, freed_slabs)
     }
