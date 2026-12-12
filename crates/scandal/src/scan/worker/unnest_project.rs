@@ -19,31 +19,6 @@ impl Worker {
         let Some(cu) = self.planner.request.blueprint.compiled_unnest().cloned() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
-        if state.has_ready_unresolved_lists(
-            &self.planner.request.blueprint,
-            &target.elements,
-            &elem_rows,
-            &cu.masks.elem_filter_masks,
-            false,
-            bufs,
-        )? {
-            let est_bytes = bufs.total_bytes();
-            let work = ComputeWork::new(
-                true,
-                self.lease_runtime(),
-                state,
-                bufs.clone(),
-                ComputeKind::ResolveUnnestElemFilterLists {
-                    target,
-                    offsets_plan,
-                    elem_rows,
-                    rem_offsets,
-                },
-            );
-            self.push_ready_compute(work, est_bytes);
-            return Ok(());
-        }
-
         let mut reqs = Vec::new();
         state.collect_reads_with_masks(
             &self.planner.request.blueprint,
@@ -53,10 +28,7 @@ impl Worker {
             false,
             &mut reqs,
         )?;
-        let missing: Vec<_> = reqs
-            .into_iter()
-            .filter(|r| !bufs.satisfies_request(r))
-            .collect();
+        let (carried, missing) = bufs.prepare_reads(reqs);
         if !missing.is_empty() {
             return self.submit_io(
                 state,
@@ -67,24 +39,35 @@ impl Worker {
                     elem_rows,
                 },
                 missing,
-                bufs.clone(),
+                carried,
                 is_lookahead,
             );
         }
 
-        let est_bytes = bufs.total_bytes();
-        let work = ComputeWork::new(
-            true,
-            self.lease_runtime(),
-            state,
-            bufs.clone(),
+        let kind = if state.has_ready_unresolved_lists(
+            &self.planner.request.blueprint,
+            &target.elements,
+            &elem_rows,
+            &cu.masks.elem_filter_masks,
+            false,
+            &carried,
+        )? {
+            ComputeKind::ResolveUnnestElemFilterLists {
+                target,
+                offsets_plan,
+                elem_rows,
+                rem_offsets,
+            }
+        } else {
             ComputeKind::UnnestEvalElemFilter {
                 target,
                 offsets_plan,
                 elem_rows,
                 rem_offsets,
-            },
-        );
+            }
+        };
+        let est_bytes = carried.total_bytes();
+        let work = ComputeWork::new(true, self.lease_runtime(), state, carried, kind);
         self.push_ready_compute(work, est_bytes);
         Ok(())
     }
@@ -157,16 +140,23 @@ impl Worker {
                 &cu,
                 &mut reqs,
             )?;
-            let missing: Vec<_> = reqs
-                .into_iter()
-                .filter(|r| !bufs.satisfies_request(r))
-                .collect();
-            if !missing.is_empty() {
-                return self.submit_io(
+            if !reqs.is_empty() {
+                let (carried, missing) = bufs.prepare_reads(reqs);
+                if !missing.is_empty() {
+                    return self.submit_io(
+                        state,
+                        LeasePhase::UnnestProject { target, final_plan },
+                        missing,
+                        carried,
+                        is_lookahead,
+                    );
+                }
+                return self.finish_unnest_project_io(
                     state,
-                    LeasePhase::UnnestProject { target, final_plan },
-                    missing,
-                    bufs.clone(),
+                    target,
+                    final_plan,
+                    &carried,
+                    false,
                     is_lookahead,
                 );
             }

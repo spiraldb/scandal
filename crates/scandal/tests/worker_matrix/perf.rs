@@ -241,11 +241,12 @@ impl Path {
             let request = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, filter.clone())));
 
             if prefix {
-                Scan::open(root, request, OrderMode::RowOrdered).with_row_limit(LIMIT)
+                Scan::builder(root, request, OrderMode::RowOrdered).with_row_limit(LIMIT)
             } else {
-                Scan::open(root, request, OrderMode::Unordered)
+                Scan::builder(root, request, OrderMode::Unordered)
             }
             .with_expected_workers(workers)
+            .start()
         });
         let tasks: Vec<_> = (0..workers)
             .map(|_| scan.as_ref().map(Scan::worker))

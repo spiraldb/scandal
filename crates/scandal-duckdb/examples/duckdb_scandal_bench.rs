@@ -405,13 +405,14 @@ fn run_direct_scandal_vs_duckdb(
         debug_assert_eq!(oid, obj_id);
         let drv = LocalFileDriver::new();
         drv.insert(oid, Arc::clone(&file), file_len);
-        let scan = Scan::open_with_scheduler(
+        let scan = Scan::builder_with_scheduler(
             Arc::clone(&li_plan),
             ScanRequest::new(Arc::clone(&bp_range)),
             Arc::clone(&sched),
             OrderMode::Unordered,
         )
-        .with_session(session.clone());
+        .with_session(session.clone())
+        .start();
         let mut w = scan.worker();
         let mut total = 0_i64;
         loop {
@@ -461,13 +462,14 @@ fn run_direct_scandal_vs_duckdb(
         ));
         let drv = LocalFileDriver::new();
         drv.insert(oid, Arc::clone(&file), file_len);
-        let scan = Scan::open_with_scheduler(
+        let scan = Scan::builder_with_scheduler(
             Arc::clone(&li_plan),
             ScanRequest::new(Arc::clone(&bp_wide)),
             Arc::clone(&sched),
             OrderMode::Unordered,
         )
-        .with_session(session.clone());
+        .with_session(session.clone())
+        .start();
         let mut w = scan.worker();
         let mut exec_ctx = ExecutionCtx::new(session.clone());
         let mut sum = 0_i64;

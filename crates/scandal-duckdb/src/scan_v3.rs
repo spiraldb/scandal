@@ -197,14 +197,15 @@ impl V3FileScan {
         let scout_expanded = !has_lazy && (plan.starts_fanned_out() || initial_unit_hint <= 1);
 
         let scan = Arc::new(
-            Scan::open_with_scheduler(
+            Scan::builder_with_scheduler(
                 plan,
                 request,
                 Arc::clone(io.scheduler()),
                 OrderMode::Unordered,
             )
             .with_session(SESSION.clone())
-            .with_expected_workers(expected_workers),
+            .with_expected_workers(expected_workers)
+            .start(),
         );
         Ok(Self {
             scan,
@@ -225,14 +226,15 @@ impl V3FileScan {
     /// A scan of `plan`, which has no rows.
     fn finished(plan: Arc<Plan>, request: &ScanRequest, io: DuckDbIo) -> Self {
         let scan = Arc::new(
-            Scan::open_with_scheduler(
+            Scan::builder_with_scheduler(
                 plan,
                 request.clone(),
                 Arc::clone(io.scheduler()),
                 OrderMode::Unordered,
             )
             .with_session(SESSION.clone())
-            .with_expected_workers(1),
+            .with_expected_workers(1)
+            .start(),
         );
         Self {
             scan,
@@ -417,10 +419,12 @@ impl V3TableScan {
             }
         }
         let scan = Arc::new(
-            plan.start_with_keep_opened(Arc::clone(io.scheduler()), cache)
+            plan.builder(Arc::clone(io.scheduler()))
+                .with_keep_opened(cache)
                 .with_options(options)
                 .with_session(SESSION.clone())
-                .with_expected_workers(expected_workers.max(1)),
+                .with_expected_workers(expected_workers.max(1))
+                .start(),
         );
         Ok(Self {
             scan,
@@ -894,14 +898,15 @@ mod tests {
         let lazy_plan = Arc::new(Plan::Lazy(lazy_node));
         assert!(lazy_plan.has_lazy_nodes());
         let scan = Arc::new(
-            Scan::open_with_scheduler(
+            Scan::builder_with_scheduler(
                 lazy_plan,
                 request,
                 Arc::clone(lazy_io.scheduler()),
                 OrderMode::Unordered,
             )
             .with_session(SESSION.clone())
-            .with_expected_workers(4),
+            .with_expected_workers(4)
+            .start(),
         );
         let lazy_v3 = V3FileScan {
             scan,

@@ -524,16 +524,11 @@ impl Splitter {
                                 stats.pruned_rows.saturating_add(seg.estimated_rows);
                             continue;
                         }
-                        let restrict = |query: crate::plan::ScanQuery| {
-                            if seg.has_deletes() {
-                                query.with_row_restriction()
-                            } else {
-                                query
-                            }
-                        };
-                        let bound =
-                            request.map(|req| (req, restrict(req.expansion_query(lazy.dtype()))));
-                        if let Some((_, query)) = &bound
+                        let bound = request.map(|req| {
+                            crate::format::Expansion::snapshot(req, lazy.dtype())
+                                .residual(&req.blueprint.residuals(&[]), seg.has_deletes())
+                        });
+                        if let Some(query) = &bound
                             && lazy.prune(query) == crate::plan::PruneDecision::Prune
                         {
                             changed = true;
@@ -547,19 +542,23 @@ impl Splitter {
                         } else {
                             changed = true;
                             stats.lazy_expansions += 1;
-                            let (mut base, query) = match bound {
-                                Some((req, query)) => (req.clone(), query),
+                            let mut base = match bound {
+                                Some(region) => region.into_request().after_file_expansion(),
                                 None => {
+                                    // An empty projection still produces rows. An
+                                    // empty pruning-only query means no work.
                                     let Ok(bp) =
                                         Blueprint::compile(lazy.dtype(), None, expand_cols.clone())
                                     else {
                                         next.push(FrontierSlot::Ready(seg));
                                         continue;
                                     };
-                                    let query = crate::plan::ScanQuery::from_field_masks(
-                                        expand_cols.to_field_masks(lazy.dtype()),
-                                    );
-                                    (ScanRequest::new(Arc::new(bp)), restrict(query))
+                                    let request = ScanRequest::new(Arc::new(bp));
+                                    if seg.has_deletes() {
+                                        request.for_window(lazy.dtype())
+                                    } else {
+                                        request
+                                    }
                                 }
                             };
                             if seg.has_deletes() {
@@ -567,7 +566,7 @@ impl Splitter {
                             }
                             let task = NodeTask::new(
                                 Arc::clone(lazy),
-                                base.below(Arc::new(query)),
+                                base,
                                 scheduler,
                                 |node, q, io_cx| node.expand(q, io_cx),
                             );

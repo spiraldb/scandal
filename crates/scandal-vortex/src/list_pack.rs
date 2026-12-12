@@ -1471,13 +1471,14 @@ mod tests {
 
         // 2. Full `Scan` round-trip over all 5 rows.
         let bp = Arc::new(Blueprint::project_all(&list_dtype, None));
-        let scan = Scan::open_with_scheduler(
+        let scan = Scan::builder_with_scheduler(
             plan,
             scandal::format::ScanRequest::new(bp),
             sched,
             OrderMode::RowOrdered,
         )
-        .with_session(session.clone());
+        .with_session(session.clone())
+        .start();
         let mut worker = scan.worker();
         let mut batches = Vec::new();
         loop {
@@ -1590,14 +1591,15 @@ mod tests {
                 );
                 let plan = registry.lower(&lv_layout, &lower_cx)?;
                 let bp = Arc::new(Blueprint::project_all(&list_dtype, None));
-                let scan = Scan::open_with_scheduler(
+                let scan = Scan::builder_with_scheduler(
                     plan,
                     scandal::format::ScanRequest::new(bp),
                     Arc::clone(&sched),
                     OrderMode::RowOrdered,
                 )
                 .with_session(session.clone())
-                .with_options(scandal::ScanOptions::new().with_late_materialization_mode(mode));
+                .with_late_materialization_mode(mode)
+                .start();
                 let mut worker = scan.worker();
                 let mut waves = 0usize;
                 let mut total_rows = 0usize;

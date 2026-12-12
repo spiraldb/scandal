@@ -22,11 +22,9 @@ use crate::cache::{
     CanonicalFingerprint, PlanCacheIdentity, ScanKvCache, decode_aggregate_partials, decode_array,
     decode_row_set,
 };
-use crate::plan::{
-    BoundExpression, ConjunctSatisfaction, LazyNode, Plan, ReadBuffers, RowSet, ScanQuery,
-};
+use crate::plan::{BoundExpression, ConjunctSatisfaction, LazyNode, Plan, ReadBuffers, RowSet};
 use crate::scan::ScanAggState;
-use crate::scan::compute::{LeaseState, PendingResultCacheMeta, plan_dtype};
+use crate::scan::compute::{LeaseState, PendingResultCacheMeta};
 use crate::scan::frontier::{RegionContext, SatisfactionVec};
 use crate::split::WindowedPlan;
 
@@ -60,7 +58,7 @@ pub(super) enum KvLookupContinuation {
     ScoutLazyResult {
         row_range: Range<u64>,
         lazy: Arc<dyn LazyNode>,
-        query: Arc<ScanQuery>,
+        query: crate::format::Region,
         satisfaction: SatisfactionVec,
         retained_evidence: RegionContext,
         meta: PendingResultCacheMeta,
@@ -314,15 +312,12 @@ impl Worker {
         else {
             return Ok(false);
         };
-        let fallback_dt = plan_dtype(&state.lease.plan)
-            .cloned()
-            .unwrap_or_else(|| state.lease.plan.dtype().clone());
         let root_dt = self
             .planner
             .request
             .blueprint
             .root_dtype()
-            .unwrap_or(&fallback_dt);
+            .unwrap_or_else(|| state.lease.plan.dtype());
         let Some(key) = CanonicalFingerprint::scan_result_key(
             &plan_id,
             &unsatisfied,
@@ -398,15 +393,12 @@ impl Worker {
             return None;
         }
         let base_plan_id = Self::raw_plan_identity_without_deletes(&state.lease.plan)?;
-        let fallback_dt = plan_dtype(&state.lease.plan)
-            .cloned()
-            .unwrap_or_else(|| state.lease.plan.dtype().clone());
         let root_dt = self
             .planner
             .request
             .blueprint
             .root_dtype()
-            .unwrap_or(&fallback_dt);
+            .unwrap_or_else(|| state.lease.plan.dtype());
         let pred_key = CanonicalFingerprint::conjunct_key(
             &base_plan_id,
             &self.planner.request.blueprint.conjuncts[c_idx].eval,
@@ -461,15 +453,12 @@ impl Worker {
         let Some(base_plan_id) = Self::raw_plan_identity_without_deletes(&state.lease.plan) else {
             return Ok(false);
         };
-        let fallback_dt = plan_dtype(&state.lease.plan)
-            .cloned()
-            .unwrap_or_else(|| state.lease.plan.dtype().clone());
         let root_dt = self
             .planner
             .request
             .blueprint
             .root_dtype()
-            .unwrap_or(&fallback_dt);
+            .unwrap_or_else(|| state.lease.plan.dtype());
         let Some(pred_key) = CanonicalFingerprint::conjunct_key(
             &base_plan_id,
             &self.planner.request.blueprint.conjuncts[c_idx].eval,

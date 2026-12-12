@@ -302,13 +302,14 @@ async fn run_aggregate_scan_s3(
 ) -> VortexResult<(Vec<Scalar>, u64)> {
     let reqs = blueprint.aggregates().to_vec();
     let scan = Arc::new(
-        Scan::open_with_scheduler(
+        Scan::builder_with_scheduler(
             plan,
             ScanRequest::new(blueprint),
             scheduler,
             OrderMode::Unordered,
         )
-        .with_session(DuckDbSession::new()),
+        .with_session(DuckDbSession::new())
+        .start(),
     );
 
     let mut handles = Vec::with_capacity(workers);
@@ -344,13 +345,14 @@ where
     M: FnMut(&mut Acc, Acc),
 {
     let scan = Arc::new(
-        Scan::open_with_scheduler(
+        Scan::builder_with_scheduler(
             plan,
             ScanRequest::new(blueprint),
             scheduler,
             OrderMode::Unordered,
         )
-        .with_session(DuckDbSession::new()),
+        .with_session(DuckDbSession::new())
+        .start(),
     );
 
     // Pre-split root `Plan::Concat` onto `Frontier` so all `workers` pop RowGroups concurrently!

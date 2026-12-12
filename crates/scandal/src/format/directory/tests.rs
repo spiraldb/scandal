@@ -8,7 +8,7 @@ use vortex_error::VortexResult;
 
 use super::{Directory, KeepOpened};
 use crate::compile::Blueprint;
-use crate::format::{FileFormat, ScanRequest};
+use crate::format::{FileFormat, ScanRequest, ScanTuning};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::plan::{IoCx, LazyNode, Plan, RowSet};
 use crate::scan::{OrderMode, Progress};
@@ -24,6 +24,7 @@ struct StubFormat {
 
 #[derive(Debug)]
 struct StubFile {
+    workers: AtomicUsize,
     reusable: bool,
     dtype: DType,
     rows: u64,
@@ -48,9 +49,11 @@ impl LazyNode for StubFile {
 
     fn expand<'a>(
         &'a self,
-        _request: &'a ScanRequest,
+        request: &'a ScanRequest,
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        self.workers
+            .store(request.tuning.expected_workers, Ordering::Relaxed);
         let plan = Arc::new(Plan::Empty {
             dtype: self.dtype.clone(),
         });
@@ -74,6 +77,7 @@ impl FileFormat for StubFormat {
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         self.opened.fetch_add(1, Ordering::Relaxed);
         let file: Arc<dyn LazyNode> = Arc::new(StubFile {
+            workers: AtomicUsize::new(0),
             reusable: true,
             dtype: self.dtype.clone(),
             rows: self.rows,
@@ -112,11 +116,21 @@ fn direct_and_reusable_roots_validate_schema_extent_and_lifetime() -> VortexResu
     let dtype = int(Nullability::NonNullable);
     let opened = |dtype, rows, reusable| {
         Arc::new(StubFile {
+            workers: AtomicUsize::new(0),
             dtype,
             rows,
             reusable,
         }) as Arc<dyn LazyNode>
     };
+    let layout = Directory::new(dtype.clone())
+        .opened(opened(dtype.clone(), 1, true))
+        .into_layout()?;
+    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let child = request.for_file(&dtype, true);
+    assert!(!child.allows_open_pruning());
+    assert!(layout.plan(child, OrderMode::Unordered).is_err());
+    layout.plan(request, OrderMode::Unordered)?;
+
     let transient = || Directory::new(dtype.clone()).opened(opened(dtype.clone(), 1, false));
     assert!(transient().into_layout().is_err());
     transient().into_plan()?;
@@ -145,6 +159,46 @@ fn direct_and_reusable_roots_validate_schema_extent_and_lifetime() -> VortexResu
 }
 
 #[test]
+fn lazy_partitioning_uses_each_executions_worker_count() -> VortexResult<()> {
+    let dtype = int(Nullability::NonNullable);
+    let file = Arc::new(StubFile {
+        reusable: true,
+        dtype: dtype.clone(),
+        rows: 10,
+        workers: AtomicUsize::new(0),
+    });
+    let layout = Directory::new(dtype.clone())
+        .opened(file.clone())
+        .into_layout()?;
+    let request =
+        ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))).with_tuning(ScanTuning {
+            expected_workers: 3,
+            ..Default::default()
+        });
+    let plan = layout.plan(request, OrderMode::Unordered)?;
+    for workers in [Some(8), None, Some(0)] {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let builder = plan.builder(scheduler);
+        let scan = match workers {
+            Some(n) => builder
+                .map_options(|opts| opts.with_expected_workers(n))
+                .start(),
+            None => builder.start(),
+        };
+        let mut worker = scan.worker();
+        for _ in 0..32 {
+            if !matches!(worker.step()?, Progress::Yield) {
+                break;
+            }
+        }
+        let expected = workers.unwrap_or(3).max(1);
+        assert_eq!(scan.expected_workers(), expected);
+        assert_eq!(file.workers.swap(0, Ordering::Relaxed), expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn layout_releases_each_execution_cache_independently() -> VortexResult<()> {
     let dtype = int(Nullability::NonNullable);
     let format = Arc::new(StubFormat {
@@ -162,7 +216,10 @@ fn layout_releases_each_execution_cache_independently() -> VortexResult<()> {
         let kept = Arc::new(CountKept::default());
         let weak = Arc::downgrade(&kept);
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let scan = plan.start_with_keep_opened(scheduler, Arc::clone(&kept) as Arc<dyn KeepOpened>);
+        let scan = plan
+            .builder(scheduler)
+            .with_keep_opened(Arc::clone(&kept) as Arc<dyn KeepOpened>)
+            .start();
         let mut worker = scan.worker();
         let mut progress = worker.step()?;
         for _ in 0..32 {
@@ -193,6 +250,7 @@ fn unopened_files_open_on_expand_and_are_kept() -> VortexResult<()> {
     });
     let kept = Arc::new(CountKept::default());
     let opened: Arc<dyn LazyNode> = Arc::new(StubFile {
+        workers: AtomicUsize::new(0),
         reusable: true,
         dtype: dtype.clone(),
         rows: 10,
@@ -251,6 +309,7 @@ fn splitting_distinguishes_empty_from_unopened_files() -> VortexResult<()> {
             let mut directory = Directory::new(dtype.clone()).with_unopened_rows(estimate);
             if let Some(rows) = prefix {
                 directory = directory.opened(Arc::new(StubFile {
+                    workers: AtomicUsize::new(0),
                     reusable: true,
                     dtype: dtype.clone(),
                     rows,

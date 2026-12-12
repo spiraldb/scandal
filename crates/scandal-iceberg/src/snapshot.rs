@@ -339,7 +339,7 @@ impl IcebergSnapshotNode {
         // Phase 2: Prune data files via file-level min/max stats before attaching DeleteSource.
         let mut surviving = Vec::new();
         for f in &self.files {
-            if prune && self.is_pruned_by_query_filters(f, &query.filters, io) {
+            if prune && self.is_pruned_by_query_filters(f, query.filters(), io) {
                 continue;
             }
 

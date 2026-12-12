@@ -37,7 +37,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashSet;
 use scandal::compile::Blueprint;
 use scandal::plan::{Emit, FieldId, FieldPath, UnnestNullHandling, UnnestSpec};
-use scandal::scan::{OrderMode, Scan, ScanOptions};
+use scandal::scan::OrderMode;
 use tokio::sync::OnceCell;
 use vortex_array::dtype::DType;
 use vortex_datafusion::convert::{DefaultExpressionConverter, ExpressionConverter};
@@ -45,12 +45,9 @@ use vortex_expr::{Expression, and_collect};
 
 use super::rule::PostUnnestTransform;
 use crate::exec::{
-    GlobalScanCounters, OpenedPlan, ScandalExec, ScandalExecTelemetry, SharedScanState,
-    reconcile_column_array,
+    GlobalScanCounters, ScandalExec, ScandalExecTelemetry, SharedScanState, reconcile_column_array,
 };
-use crate::expr::{
-    PushedPredicate, extract_dynamic_field_ids, extract_open_time_dynamic_pruning, is_infallible,
-};
+use crate::expr::{PushedPredicate, extract_open_time_dynamic_pruning, is_infallible};
 use crate::provider::vortex_to_df_err;
 
 struct UnnestExecutionRun {
@@ -276,39 +273,26 @@ impl ScandalUnnestExec {
     }
 
     async fn init_shared_state(&self) -> DFResult<SharedScanState> {
-        let dyn_field_ids = extract_dynamic_field_ids(
-            self.source.dynamic_filters(),
-            self.source.projection(),
-            self.source.table_schema().as_ref(),
-        );
         let open_dyn = extract_open_time_dynamic_pruning(self.source.dynamic_filters());
 
-        let OpenedPlan {
-            root,
-            request,
-            scheduler,
-            pump,
-            ..
-        } = self
+        let opened = self
             .source
-            .open_plan_for_custom_blueprint(&dyn_field_ids, &[], false, &open_dyn, |dt, preds| {
-                self.compile_blueprint_for_dtype(dt, preds)
-            })
+            .open_plan_for_custom_blueprint(
+                &[],
+                &[],
+                self.out_partitions,
+                &open_dyn,
+                |dt, preds| self.compile_blueprint_for_dtype(dt, preds),
+            )
             .await?;
 
-        let mut scan_options = ScanOptions::new().with_expected_workers(self.out_partitions);
-        if let Some(kv) = self.source.kv_cache() {
-            scan_options = scan_options.with_kv_cache(Arc::clone(kv));
-        }
-        let scan = Scan::open_with_scheduler(root, request, scheduler, OrderMode::Unordered)
-            .with_options(scan_options)
-            .with_session(self.source.vortex_session().clone());
-        let scan = Arc::new(scan);
-
+        let scan = opened
+            .scan_builder(&self.source, OrderMode::Unordered)?
+            .start();
         Ok(SharedScanState {
-            scan: Mutex::new(Some(scan)),
+            scan: Mutex::new(Some(Arc::new(scan))),
             final_telemetry: Mutex::new(None),
-            pump,
+            pump: opened.pump,
             announce_scope: Mutex::new(None),
         })
     }

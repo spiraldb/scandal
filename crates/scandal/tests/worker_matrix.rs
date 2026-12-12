@@ -212,23 +212,24 @@ impl Host {
     fn check(self, plan: Arc<Plan>, limit: Option<u64>) {
         let expected = limit.unwrap_or_else(|| plan.row_count());
         let blueprint = Arc::new(Blueprint::project_all(plan.dtype(), None));
-        let scan = Scan::open(plan, ScanRequest::new(blueprint), OrderMode::RowOrdered);
-        let (scan, roles) = if let Some(limit) = limit {
+        let builder = Scan::builder(plan, ScanRequest::new(blueprint), OrderMode::RowOrdered);
+        let (builder, roles) = if let Some(limit) = limit {
             (
-                scan.with_row_limit(limit).with_expected_workers(4),
+                builder.with_row_limit(limit).with_expected_workers(4),
                 (0..4).map(|_| Rendezvous::Solo).collect(),
             )
         } else {
             let (claimed_tx, claimed_rx) = oneshot::channel();
             let (registered_tx, registered_rx) = oneshot::channel();
             (
-                scan.with_expected_workers(2),
+                builder.with_expected_workers(2),
                 vec![
                     Rendezvous::Producer(claimed_tx, registered_rx),
                     Rendezvous::Peer(claimed_rx, registered_tx),
                 ],
             )
         };
+        let scan = builder.start();
         let mut ctx = ExecutionCtx::new(scan.session().clone());
         let mut ids = Vec::new();
         for batch in self.run(&scan, roles) {
@@ -270,8 +271,9 @@ fn ordered_limit_skips_deleted_children_without_opening_the_tail() {
         )),
     });
     let blueprint = Arc::new(Blueprint::project_all(plan.dtype(), None));
-    let scan = Scan::open(plan, ScanRequest::new(blueprint), OrderMode::RowOrdered)
-        .with_row_limit(CHILD_ROWS);
+    let scan = Scan::builder(plan, ScanRequest::new(blueprint), OrderMode::RowOrdered)
+        .with_row_limit(CHILD_ROWS)
+        .start();
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     let mut ids = Vec::new();
     for batch in Host::Fixed.run(&scan, vec![Rendezvous::Solo]) {
@@ -292,9 +294,10 @@ fn empty_concat_retires_its_declared_span_and_reopens_the_limit_window() {
         let sequence: Arc<dyn PlanSequence> = Arc::<MillionChildren>::clone(&children);
         let plan = Arc::new(Plan::Sequence(sequence));
         let blueprint = Arc::new(Blueprint::project_all(plan.dtype(), None));
-        let scan = Scan::open(plan, ScanRequest::new(blueprint), OrderMode::RowOrdered)
+        let scan = Scan::builder(plan, ScanRequest::new(blueprint), OrderMode::RowOrdered)
             .with_expected_workers(2)
-            .with_row_limit(1);
+            .with_row_limit(1)
+            .start();
         let mut ctx = ExecutionCtx::new(scan.session().clone());
         let batches = host.run(&scan, vec![Rendezvous::Solo, Rendezvous::Solo]);
         assert_eq!(batches.len(), 1);
@@ -406,7 +409,7 @@ fn file_grants_follow_pending_data_on_both_hosts() -> VortexResult<()> {
                 .then(|| eq(root(), lit(1_u64)).bind(&ID))
                 .transpose()?;
             let request = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, filter)));
-            let mut scan = Scan::open_with_scheduler(
+            let mut builder = Scan::builder_with_scheduler(
                 plan,
                 request,
                 Arc::clone(&scheduler),
@@ -418,8 +421,9 @@ fn file_grants_follow_pending_data_on_both_hosts() -> VortexResult<()> {
                     .with_max_scan_lazy_scouts(2),
             );
             if limited {
-                scan = scan.with_row_limit(1);
+                builder = builder.with_row_limit(1);
             }
+            let scan = builder.start();
 
             // Poll every peer before allowing either page to complete. A grant
             // released at expansion would let a peer open the in-memory tail.

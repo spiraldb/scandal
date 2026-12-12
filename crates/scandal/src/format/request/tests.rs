@@ -4,7 +4,7 @@ use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_error::VortexResult;
 use vortex_expr::bound::{col, lit};
 
-use super::{ScanNeeds, ScanRequest, ScanTuning};
+use super::{Expansion, ScanNeeds, ScanRequest, ScanTuning};
 use crate::compile::Blueprint;
 use crate::plan::{
     AggRequest, ColMask, ConjunctSatisfaction, Emit, FieldId, FieldMask, FieldPath, RowSet,
@@ -22,11 +22,9 @@ fn only_file_relative_deletes_allow_pruning_whole_zones() {
             ..ScanTuning::default()
         });
     let base = request.query_for(&dtype);
-    let file = request
-        .with_region(Arc::clone(&base))
-        .with_deletes(Arc::new(ResolvedDeleteSource::new(RowSet::from_range(
-            2..4,
-        ))));
+    let file = request.with_deletes(Arc::new(ResolvedDeleteSource::new(RowSet::from_range(
+        2..4,
+    ))));
     let query = file.query_for(&dtype);
     assert!(file.allows_open_pruning());
     assert!(query.has_opaque_filters && !query.compaction_allowed());
@@ -34,15 +32,19 @@ fn only_file_relative_deletes_allow_pruning_whole_zones() {
     assert!(base.compaction_allowed());
 
     // The parent retains the mask. Its child cannot renumber any rows.
-    let mut refreshed = base.as_ref().clone().with_filters(Vec::new());
-    refreshed.inherit_restrictions(&query);
-    assert!(refreshed.filters.is_empty());
-    let child = file.below(Arc::new(refreshed));
+    let child = Expansion::snapshot(&file, &dtype)
+        .residual(
+            &file.blueprint.residuals(&[ConjunctSatisfaction::All]),
+            true,
+        )
+        .into_request()
+        .after_file_expansion();
+    assert!(child.open_conjuncts().is_empty());
     assert!(child.deletes.is_none());
     assert!(child.query_for(&dtype).has_opaque_filters);
     assert!(!child.allows_open_pruning());
 
-    let addressed = file.below(base).with_needs(ScanNeeds {
+    let addressed = file.after_file_expansion().with_needs(ScanNeeds {
         row_address: true,
         ..ScanNeeds::default()
     });
@@ -74,8 +76,8 @@ fn whole_node_summary_requires_proof_for_every_row() {
             .is_some()
     );
 
-    let query = request.query_for(&DType::Null);
-    let resolved = request.clone().with_region(Arc::clone(&query));
+    let base = Expansion::snapshot(&request, &DType::Null);
+    let resolved = base.residual(&bp.residuals(&[]), false).into_request();
     assert!(
         resolved
             .summary_requests(bp.residuals(&all), false)
@@ -86,10 +88,7 @@ fn whole_node_summary_requires_proof_for_every_row() {
             .summary_requests(bp.residuals(&partial), false)
             .is_none()
     );
-    let restricted = Arc::unwrap_or_clone(query)
-        .with_filters(Vec::new())
-        .with_row_restriction();
-    let child = request.below(Arc::new(restricted));
+    let child = base.residual(&bp.residuals(&all), true).into_request();
     assert!(child.summary_requests(bp.residuals(&all), false).is_none());
 }
 
@@ -106,10 +105,16 @@ fn table_projection_and_direct_expansion_share_compiled_dependencies() -> Vortex
     };
     let table = schema(["a", "b"]);
     let file = schema(["b", "a"]);
+    let rows_only = ScanRequest::from_query(&table, ScanQuery::from_field_masks(vec![]))?;
+    assert!(rows_only.query_for(&table).field_masks().is_empty());
+    assert!(rows_only.blueprint().masks().total_cols.is_empty());
     let bp = Blueprint::compile(&table, None, ColMask::from_indices(vec![FieldId(1)]))?;
     let request = ScanRequest::new(Arc::new(bp)).with_table_dtype(table.clone());
     let expected = vec![FieldMask::Exact(FieldPath::from_name("b"))];
     assert_eq!(request.query_for(&file).field_masks, expected);
+    let replacement = Blueprint::compile(&file, None, ColMask::from_indices(vec![FieldId(0)]))?;
+    let rebound = request.with_blueprint(Arc::new(replacement));
+    assert_eq!(rebound.query_for(&file).field_masks, expected);
 
     let query = ScanQuery::new(
         vec![],

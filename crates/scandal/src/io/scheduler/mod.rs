@@ -284,9 +284,21 @@ impl IoScheduler {
     }
 
     /// Registers an [`ObjectSpec`] (deduplicating by `ObjectIdentity`) and returns its [`ObjectId`].
-    pub fn register(&self, mut spec: ObjectSpec) -> ObjectId {
+    pub fn register(&self, spec: ObjectSpec) -> ObjectId {
+        let default = ObjectLatencyProfile::infer_from_coalesce(spec.coalesce);
+        self.register_with_default_latency(spec, default)
+    }
+
+    /// Seeds a new object's latency from its backend independently of coalescing.
+    /// Repeated registrations retain live transfer observations. An explicit
+    /// [`ObjectSpec::with_latency_profile`] still overrides either value.
+    pub fn register_with_default_latency(
+        &self,
+        mut spec: ObjectSpec,
+        default: ObjectLatencyProfile,
+    ) -> ObjectId {
         let explicit_profile = spec.identity.decode_latency_hint();
-        let profile = spec.latency_profile();
+        let profile = explicit_profile.unwrap_or(default);
         spec.identity = spec.identity.without_latency_hint();
         if let Some(id) = self
             .registry

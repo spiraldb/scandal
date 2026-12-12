@@ -5,41 +5,13 @@ use super::*;
 use crate::scan::planner::expansion::ZoneDemand;
 
 impl Worker {
-    /// Direct and asynchronously opened partitions have identical ordering
-    /// and scheduling semantics once their physical children are known.
     pub(super) fn partition_run(&self, start: u64, plan: &Plan) -> Option<ConcatRun> {
-        let reverse = self.output.is_reverse_rows();
-        match plan {
-            Plan::Concat(children) if children.len() > 1 => {
-                let priority = if self.output.order_buffer().is_none() {
-                    self.priority_order.as_ref()
-                } else {
-                    None
-                };
-                Some(ConcatRun::from_concat(
-                    start,
-                    children,
-                    reverse,
-                    priority,
-                    SeekGranularity::Row,
-                ))
-            }
-            Plan::Sequence(seq) if seq.region_count() > 1 => {
-                let sequence: Arc<dyn crate::plan::PlanSequence> = if reverse {
-                    Arc::new(crate::scan::driver::ReversedPlanSequence::new(Arc::clone(
-                        seq,
-                    )))
-                } else {
-                    Arc::clone(seq)
-                };
-                Some(ConcatRun::from_sequence(
-                    start,
-                    sequence,
-                    SeekGranularity::Row,
-                ))
-            }
-            _ => None,
-        }
+        let priority = if self.output.order_buffer().is_none() {
+            self.priority_order.as_ref()
+        } else {
+            None
+        };
+        ConcatRun::for_plan(start, plan, self.output.is_reverse_rows(), priority)
     }
 
     pub(super) fn expand_scout(

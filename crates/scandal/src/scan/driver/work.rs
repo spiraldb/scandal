@@ -8,18 +8,23 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use vortex_session::VortexSession;
 
-use crate::cache::ScanKvCache;
 use crate::format::ScanRequest;
 use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{IoScheduler, IoScope};
-use crate::kernel::LateMatCostGate;
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
-use crate::plan::Chunking;
 use crate::scan::frontier::Frontier;
 use crate::scan::steal::StealPool;
 use crate::scan::worker::SharedDictFilterCache;
 
-use super::{OutputControl, Scan};
+use super::{OutputControl, ScanOptions};
+
+#[derive(Debug, Default)]
+pub(super) struct WorkConfig {
+    pub(super) options: ScanOptions,
+    pub(super) session: Option<VortexSession>,
+    pub(super) canonical_slots: Option<Arc<CanonicalSlots>>,
+    pub(super) ewma: Option<Arc<ConjunctEwmaTable>>,
+}
 
 pub(in crate::scan) struct Work {
     pub(in crate::scan) binding_error: Option<&'static str>,
@@ -34,14 +39,8 @@ pub(in crate::scan) struct Work {
     pub(in crate::scan) telemetry: Arc<SharedScanTelemetry>,
     pub(in crate::scan) cancelled: Arc<AtomicBool>,
     pub(in crate::scan) active_workers: Arc<AtomicUsize>,
-    pub(in crate::scan) expected_workers: usize,
+    pub(in crate::scan) options: ScanOptions,
     pub(in crate::scan) output: OutputControl,
-    pub(in crate::scan) row_idx_offset: u64,
-    pub(in crate::scan) chunking: Chunking,
-    pub(in crate::scan) evidence_policy: super::EvidencePolicy,
-    pub(in crate::scan) late_mat_gate: LateMatCostGate,
-    pub(in crate::scan) kv_cache: Option<Arc<ScanKvCache>>,
-    pub(in crate::scan) max_concurrent_lazy_scouts: usize,
     pub(in crate::scan) request: Arc<ScanRequest>,
 }
 
@@ -52,28 +51,43 @@ impl Work {
         scheduler: Arc<IoScheduler>,
         output: OutputControl,
     ) -> Self {
+        Self::configured(
+            frontier,
+            request,
+            scheduler,
+            output,
+            WorkConfig::default(),
+            None,
+        )
+    }
+
+    pub(super) fn configured(
+        frontier: Arc<Frontier>,
+        request: Arc<ScanRequest>,
+        scheduler: Arc<IoScheduler>,
+        output: OutputControl,
+        config: WorkConfig,
+        binding_error: Option<&'static str>,
+    ) -> Self {
         let io_scope = Arc::new(scheduler.scope());
+        let options = config.options;
         Self {
-            binding_error: None,
+            binding_error,
             frontier,
             steal_pool: StealPool::new(),
             scheduler,
             io_scope,
-            session: crate::scan::worker::WORKER_SESSION.clone(),
-            canonical_slots: Arc::new(CanonicalSlots::new()),
+            session: config
+                .session
+                .unwrap_or_else(|| crate::scan::worker::WORKER_SESSION.clone()),
+            canonical_slots: config.canonical_slots.unwrap_or_default(),
             dict_filter_cache: Arc::new(crate::scan::compute::ShardedDictFilterCache::new()),
-            ewma: Arc::new(ConjunctEwmaTable::new()),
+            ewma: config.ewma.unwrap_or_default(),
             telemetry: Arc::new(SharedScanTelemetry::new()),
             cancelled: Arc::new(AtomicBool::new(false)),
             active_workers: Arc::new(AtomicUsize::new(0)),
-            expected_workers: 1,
+            options,
             output,
-            row_idx_offset: 0,
-            chunking: Scan::DEFAULT_CHUNKING,
-            late_mat_gate: LateMatCostGate::new(),
-            evidence_policy: super::EvidencePolicy::Adaptive,
-            kv_cache: None,
-            max_concurrent_lazy_scouts: 1,
             request,
         }
     }

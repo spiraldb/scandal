@@ -38,7 +38,6 @@ use scandal::plan::{
 };
 use scandal::{
     CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Scan,
-    ScanOptions,
 };
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::compat::PartitionStream;
@@ -253,17 +252,17 @@ async fn run_scan_once(
         Arc::clone(&drv) as Arc<dyn scandal::host::HostIoDriver>,
     );
 
-    let mut scan = Scan::open_with_scheduler(
+    let mut builder = Scan::builder_with_scheduler(
         Arc::clone(plan),
         ScanRequest::new(Arc::clone(bp)),
         Arc::clone(&sched),
         OrderMode::Unordered,
     )
-    .with_session(vx_session.clone())
-    .with_options(ScanOptions::new());
+    .with_session(vx_session.clone());
     if let Some(kv_cache) = kv {
-        scan = scan.with_kv_cache(Arc::clone(kv_cache));
+        builder = builder.with_kv_cache(Arc::clone(kv_cache));
     }
+    let scan = builder.start();
 
     let rows = if bp.is_aggregate() {
         let mut agg_state = pump.drive_aggregate(Arc::new(scan)).await?;

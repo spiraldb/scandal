@@ -227,8 +227,8 @@ mod tests {
                 request.record_pruned(0, 1);
                 let query = &*request.query_for(self.dtype());
                 self.saw_filters
-                    .store(query.filters.len(), Ordering::Relaxed);
-                if query.has_opaque_filters {
+                    .store(query.filters().len(), Ordering::Relaxed);
+                if query.has_opaque_filters() {
                     self.saw_opaque.fetch_add(1, Ordering::Relaxed);
                 }
                 let rows = self.rows;

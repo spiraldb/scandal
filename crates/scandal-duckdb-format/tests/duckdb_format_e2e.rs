@@ -96,13 +96,14 @@ fn execute_scan_parallel<D: HostIoDriver>(
     order_mode: OrderMode,
 ) -> VortexResult<Vec<vortex_array::ArrayRef>> {
     let session = DuckDbSession::new();
-    let scan = Scan::open_with_scheduler(
+    let scan = Scan::builder_with_scheduler(
         plan,
         ScanRequest::new(blueprint),
         Arc::clone(&scheduler),
         order_mode,
     )
-    .with_session(session);
+    .with_session(session)
+    .start();
 
     std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(num_workers);
@@ -788,13 +789,14 @@ fn duckdb_v152_zero_io_zone_pruning_projection_and_aggregate_folding() -> Vortex
         )?,
     ];
     let bp_agg = Arc::new(Blueprint::compile_aggregates(None, agg_reqs));
-    let scan_agg = Scan::open_with_scheduler(
+    let scan_agg = Scan::builder_with_scheduler(
         plan_agg,
         ScanRequest::new(bp_agg),
         Arc::clone(&sched),
         OrderMode::Unordered,
     )
-    .with_session(DuckDbSession::new());
+    .with_session(DuckDbSession::new())
+    .start();
     let mut agg_worker = scan_agg.worker();
     loop {
         match agg_worker.step()? {
@@ -1465,13 +1467,14 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         None,
         vec![AggRequest::row_count()],
     ));
-    let scan_cnt = Scan::open_with_scheduler(
+    let scan_cnt = Scan::builder_with_scheduler(
         lazy_cnt_plan,
         ScanRequest::new(bp_cnt),
         Arc::clone(&lazy_sched),
         OrderMode::Unordered,
     )
-    .with_session(DuckDbSession::new());
+    .with_session(DuckDbSession::new())
+    .start();
     let mut cnt_worker = scan_cnt.worker();
     loop {
         match cnt_worker.step()? {
@@ -1561,13 +1564,14 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         None,
         vec![AggRequest::row_count()],
     ));
-    let scan_tbl_cnt = Scan::open_with_scheduler(
+    let scan_tbl_cnt = Scan::builder_with_scheduler(
         Arc::clone(&unopened_plan),
         ScanRequest::new(bp_tbl_cnt),
         Arc::clone(&tbl_sched),
         OrderMode::Unordered,
     )
-    .with_session(DuckDbSession::new());
+    .with_session(DuckDbSession::new())
+    .start();
     let mut tbl_w = scan_tbl_cnt.worker();
     loop {
         match tbl_w.step()? {
@@ -1605,13 +1609,14 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
             )?,
         ],
     ));
-    let scan_tbl_mm = Scan::open_with_scheduler(
+    let scan_tbl_mm = Scan::builder_with_scheduler(
         Arc::clone(&unopened_plan),
         ScanRequest::new(bp_tbl_minmax),
         Arc::clone(&tbl_sched),
         OrderMode::Unordered,
     )
-    .with_session(DuckDbSession::new());
+    .with_session(DuckDbSession::new())
+    .start();
     let mut tbl_mm_w = scan_tbl_mm.worker();
     loop {
         match tbl_mm_w.step()? {
@@ -1692,13 +1697,14 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
             Max.bind(NumericalAggregateOpts::default()),
         )?],
     ));
-    let sf_scan = Scan::open_with_scheduler(
+    let sf_scan = Scan::builder_with_scheduler(
         sf_plan,
         ScanRequest::new(sf_bp_mm),
         Arc::clone(&sf_sched),
         OrderMode::Unordered,
     )
-    .with_session(DuckDbSession::new());
+    .with_session(DuckDbSession::new())
+    .start();
     let mut sf_w = sf_scan.worker();
     loop {
         match sf_w.step()? {

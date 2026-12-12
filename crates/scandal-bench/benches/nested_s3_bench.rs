@@ -33,9 +33,7 @@ use scandal::compile::Blueprint;
 use scandal::format::{FileFormat, ScanRequest};
 use scandal::kernel::LateMaterializationMode;
 use scandal::plan::{LazyNode, Plan, col, lit, lt};
-use scandal::{
-    ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, OrderMode, Scan, ScanOptions,
-};
+use scandal::{ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, OrderMode, Scan};
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::compat::PartitionStream;
 use scandal_parquet::{ParquetFormat, ParquetSession};
@@ -309,14 +307,15 @@ async fn bench_scandal_vortex(
             ColMask::from_indices(vec![FieldId(1)]),
         )?);
         let scan = Arc::new(
-            Scan::open_with_scheduler(
+            Scan::builder_with_scheduler(
                 plan,
                 ScanRequest::new(bp),
                 Arc::clone(&sched),
                 OrderMode::Unordered,
             )
             .with_session(session.clone())
-            .with_options(ScanOptions::new().with_late_materialization_mode(late_mat_mode)),
+            .with_late_materialization_mode(late_mat_mode)
+            .start(),
         );
         let mut stream = PartitionStream::new(scan, Arc::clone(&pump));
         let mut rows = 0usize;
@@ -394,13 +393,14 @@ async fn bench_scandal_parquet(
             ColMask::from_indices(vec![FieldId(1)]),
         )?);
         let scan = Arc::new(
-            Scan::open_with_scheduler(
+            Scan::builder_with_scheduler(
                 plan,
                 ScanRequest::new(bp),
                 Arc::clone(&sched),
                 OrderMode::Unordered,
             )
-            .with_session(pq_session.clone()),
+            .with_session(pq_session.clone())
+            .start(),
         );
         let mut stream = PartitionStream::new(scan, Arc::clone(&pump));
         let mut rows = 0usize;

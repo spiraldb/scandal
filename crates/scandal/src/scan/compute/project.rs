@@ -33,7 +33,6 @@ use crate::scan::unnest::execute_unnest_on_decoded_batch;
 use super::decode::decode_plan_with_cols;
 use super::{
     DecodedOutput, LeaseRuntime, LeaseState, apply_residual_filters_to_decoded, peel_dict_plan,
-    plan_dtype,
 };
 
 pub(crate) fn execute_decode_lease(
@@ -43,7 +42,6 @@ pub(crate) fn execute_decode_lease(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<DecodedOutput> {
     let residual = runtime.needs_residual_filter(state);
-    let root_dtype = plan_dtype(&state.lease.plan).cloned();
     let plan = Arc::clone(&state.lease.plan);
     let live_rows_orig = state.lease.live_rows.clone();
 
@@ -91,7 +89,6 @@ pub(crate) fn execute_decode_lease(
                 runtime,
                 &mut agg_arr,
                 &mut live_rows_orig.clone(),
-                root_dtype.as_ref(),
                 exec_ctx,
             )?
         {
@@ -154,7 +151,6 @@ pub(crate) fn execute_decode_lease(
             runtime,
             &mut decoded,
             &mut live_rows,
-            root_dtype.as_ref(),
             exec_ctx,
         )?
     {

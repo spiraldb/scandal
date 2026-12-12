@@ -163,6 +163,9 @@ impl DeviceBuffer for MockDeviceBuffer {
         if self.align.is_aligned_to(alignment) {
             return Ok(self);
         }
+        if alignment > Alignment::new(64) {
+            vortex_bail!("simulated device cannot realign beyond 64 bytes");
+        }
         // Re-align purely inside simulated device VRAM (zero host copies!).
         Ok(Self::new(
             self.device,
@@ -597,6 +600,83 @@ mod tests {
         assert_eq!(budget.device_in_use_bytes(DeviceId(0)), 0);
         assert_eq!(budget.in_use_bytes(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn weak_device_buffer_requires_an_aligned_fetch_without_host_copy() -> VortexResult<()> {
+        let copies = Arc::new(AtomicUsize::new(0));
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let obj = scheduler.register(ObjectSpec::nvme("device-alignment.bin", Some(8)));
+        let scope = scheduler.scope();
+        let mut session = scheduler.session(&scope);
+        let device = DeviceId(0);
+        let placement = MemoryPlacement::Device(device);
+        let weak = ReadTarget::new(obj, ByteRead::range(0, 8));
+        let strong = IoRequest::new(IoRequestId(0), weak, IoIntent::Fetch(Priority::Demand))
+            .with_placement(placement)
+            .with_alignment(Alignment::of::<u64>());
+        let handle = BufferHandle::new_device(MockDeviceBuffer::new(
+            device,
+            vec![42; 8],
+            Alignment::of::<u8>(),
+            Arc::clone(&copies),
+        ));
+        let mut carried =
+            ReadBuffers::from_placed_entries(vec![((weak, placement), handle.clone())]);
+        assert!(carried.get_request(&strong).is_none());
+        assert!(!carried.satisfies_request(&strong));
+        assert!(!carried.ensure_subrange_entry(&strong));
+
+        session.submit_placed(weak, IoIntent::Prefetch, placement);
+        scheduler.flush(&mut session, Some(&scope));
+        let mut reads = Vec::new();
+        assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+        scheduler.complete(reads[0].id, Ok(ReadResult::new(handle, None)));
+        session.submit_placed(strong.target, strong.intent, placement);
+        scheduler.flush(&mut session, Some(&scope));
+        let mut done = Vec::new();
+        assert_eq!(session.poll_completions(&mut done), 1);
+        let buffer = done[0].result.as_ref().map_err(|e| vortex_err!("{e}"))?;
+        assert!(buffer.is_on_device());
+        assert!(buffer.is_aligned_to(strong.alignment()));
+        assert_eq!(copies.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_device_upgrade_only_fails_its_waiter() {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let object = scheduler.register(ObjectSpec::nvme("device-upgrade.bin", Some(8)));
+        let scope = scheduler.scope();
+        let mut session = scheduler.session(&scope);
+        let placement = MemoryPlacement::Device(DeviceId(0));
+        let demand = IoIntent::Fetch(Priority::Demand);
+        let weak = ReadTarget::new(object, ByteRead::range(0, 8));
+        let strong = ReadTarget::new(object, ByteRead::range_aligned(0, 8, Alignment::new(128)));
+        let id = session.submit_placed(weak, demand, placement);
+        scheduler.flush(&mut session, Some(&scope));
+        let mut reads = Vec::new();
+        assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+        session.submit_placed(strong, IoIntent::Announce, placement);
+        session.submit_placed(strong, demand, placement);
+        scheduler.flush(&mut session, Some(&scope));
+        let copies = Arc::new(AtomicUsize::new(0));
+        let bytes = MockDeviceBuffer::new(
+            DeviceId(0),
+            vec![1; 8],
+            Alignment::of::<u8>(),
+            Arc::clone(&copies),
+        );
+        scheduler.complete(
+            reads[0].id,
+            Ok(ReadResult::new(BufferHandle::new_device(bytes), None)),
+        );
+        let mut done = Vec::new();
+        assert_eq!(session.poll_completions(&mut done), 2);
+        for completion in done {
+            assert_eq!(completion.result.is_ok(), completion.request_id == id);
+        }
+        assert_eq!(copies.load(Ordering::Acquire), 0);
     }
 
     #[test]

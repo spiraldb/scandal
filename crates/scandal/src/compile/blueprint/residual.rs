@@ -1,10 +1,6 @@
 //! Residual filter planning for a single scope of surviving rows.
 
-use std::sync::Arc;
-
-use vortex_array::expr::BoundExpression;
-
-use crate::plan::{ConjunctSatisfaction, DynamicExprUpdates, ScanQuery};
+use crate::plan::{ConjunctSatisfaction, DynamicExprUpdates};
 
 impl super::Blueprint {
     pub(crate) fn residuals<'a>(
@@ -68,68 +64,8 @@ impl<'a> ResidualConjuncts<'a> {
         self.remaining().next().is_some()
     }
 
-    /// Reuse the cached query unless ancestor proofs or row restrictions require a change.
-    /// The caller supplies fresh dynamic snapshots only for filters that survive pruning.
-    pub(crate) fn lazy_query(
-        &self,
-        base: Arc<ScanQuery>,
-        has_row_restriction: bool,
-        snapshot: impl FnMut(usize) -> BoundExpression,
-    ) -> Arc<ScanQuery> {
-        let any_satisfied = self.satisfaction.iter().any(ConjunctSatisfaction::is_all);
-        if !any_satisfied
-            && (!has_row_restriction || (base.has_opaque_filters && !base.compaction_allowed()))
-        {
-            return base;
-        }
-
-        let mut query = base.as_ref().clone();
-        if any_satisfied {
-            let slots: Arc<[usize]> = self.remaining().collect();
-            query.filters = slots.iter().copied().map(snapshot).collect();
-            query.residual_slots = Some(slots);
-        }
-        if has_row_restriction {
-            // Preserve row coordinates for the enclosing delete or index selection.
-            query = query.with_row_restriction();
-        }
-        Arc::new(query)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use vortex_expr::bound::lit;
-
-    use super::ResidualConjuncts;
-    use crate::plan::{ConjunctSatisfaction, RowSet, ScanQuery};
-
-    #[test]
-    fn ancestor_proofs_prune_filters_without_losing_row_coordinates() {
-        let base = Arc::new(ScanQuery::new(vec![lit(true); 3], None, vec![]));
-        let proofs = [
-            ConjunctSatisfaction::AllAtGen(7),
-            ConjunctSatisfaction::Partial(RowSet::from_range(0..2)),
-        ];
-        let mut requested = Vec::new();
-        let query = ResidualConjuncts::new(3, &proofs)
-            .snapshot(&[Some(7)])
-            .lazy_query(Arc::clone(&base), true, |idx| {
-                requested.push(idx);
-                lit(idx == 2)
-            });
-
-        assert_eq!(requested, [1, 2]);
-        assert_eq!(query.filters, [lit(false), lit(true)]);
-        assert!(query.has_opaque_filters);
-        assert!(!query.compaction_allowed());
-        assert!(base.compaction_allowed());
-
-        let reused = ResidualConjuncts::new(2, &[]).lazy_query(Arc::clone(&query), true, |_| {
-            unreachable!("an already restricted query needs no new snapshots")
-        });
-        assert!(Arc::ptr_eq(&query, &reused));
+    /// Whether a residual region differs from the full predicate set.
+    pub(crate) fn has_discharged(&self) -> bool {
+        (0..self.satisfaction.len().min(self.count)).any(|idx| self.covers(idx))
     }
 }

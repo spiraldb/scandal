@@ -4,7 +4,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use vortex_array::ArrayRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
@@ -17,11 +17,11 @@ use vortex_session::VortexSession;
 
 use crate::cache::ScanKvCache;
 use crate::compile::Blueprint;
-use crate::format::{PrunedZones, ScanRequest};
+use crate::format::ScanRequest;
 use crate::host::HostScanTelemetry;
-use crate::io::{IoAdmission, IoIntent, IoLimits, IoRequest, IoScheduler};
-use crate::kernel::{LateMatCostGate, LateMaterializationMode};
-use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
+use crate::io::{IoAdmission, IoIntent, IoRequest, IoScheduler};
+use crate::kernel::LateMatCostGate;
+use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{
     AggRequest, BoundExpression, Chunking, EvidenceView, NumericalAggregateOpts, Plan,
     PlanSequence, RowSpan, ScanQuery, ValueBound, ValueBoundOptions,
@@ -31,8 +31,12 @@ use crate::sync::{OrderBuffer, RowLimit, Waiter};
 
 use super::worker::Worker;
 
+mod builder;
+mod options;
 mod plan;
 mod work;
+pub use builder::ScanBuilder;
+pub use options::{EvidencePolicy, ScanOptions};
 pub use plan::ScanPlan;
 use plan::ScanShape;
 pub(super) use work::Work;
@@ -160,154 +164,6 @@ impl PriorityOrder {
         let desc = self.descending;
         scored.sort_by(|a, b| Self::compare_scalars(a.0.as_ref(), b.0.as_ref(), desc));
         Some(scored.into_iter().map(|(_, index)| index).collect())
-    }
-}
-
-/// Controls for optional zone maps and I/O-backed secondary indexes.
-/// Resident proofs and all residual predicates remain active in every mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum EvidencePolicy {
-    /// Use available work, latency and memory grants to choose or overlap reads.
-    #[default]
-    Adaptive,
-    /// Wait for applicable zone maps and indexes before reading data.
-    AlwaysWait,
-    /// Bypass optional zone and index reads.
-    AlwaysRead,
-}
-
-/// Declarative sans-IO execution options for [`Scan`].
-#[derive(Clone, Debug)]
-pub struct ScanOptions {
-    /// Emitted batch chunking contract (`Aligned { max_rows: 65_536 }` default).
-    pub chunking: Chunking,
-    /// Expected number of concurrent [`Worker`]s joining this scan (`1` default).
-    pub expected_workers: usize,
-    /// Global row-index base offset added to `vortex.row_idx` projections (`0` default).
-    pub row_idx_offset: u64,
-    /// Sans-IO adaptive 1-RTT vs. 2-RTT late-materialization cost gate.
-    pub late_mat_gate: LateMatCostGate,
-    /// Scheduling policy for optional secondary indexes.
-    pub evidence_policy: EvidencePolicy,
-    /// Optional shared sans-IO KV cache (`None` default, zero overhead when disabled).
-    pub kv_cache: Option<Arc<ScanKvCache>>,
-    /// Maximum number of concurrent `Plan::Lazy` scouts per worker (`1` default).
-    ///
-    /// Increasing this value allows high-RTT object stores to overlap metadata opens across
-    /// multiple lazy files/partitions simultaneously.
-    pub max_concurrent_lazy_scouts: usize,
-    /// Scan-wide limit on active lazy files in concat runs.
-    /// A grant covers cache lookup, expansion and all descendant work. Defaults to unlimited.
-    pub max_scan_lazy_scouts: usize,
-}
-
-impl PartialEq for ScanOptions {
-    fn eq(&self, other: &Self) -> bool {
-        self.chunking == other.chunking
-            && self.expected_workers == other.expected_workers
-            && self.row_idx_offset == other.row_idx_offset
-            && self.evidence_policy == other.evidence_policy
-            && self.late_mat_gate == other.late_mat_gate
-            && match (&self.kv_cache, &other.kv_cache) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            }
-            && self.max_concurrent_lazy_scouts == other.max_concurrent_lazy_scouts
-            && self.max_scan_lazy_scouts == other.max_scan_lazy_scouts
-    }
-}
-
-impl Eq for ScanOptions {}
-
-impl Default for ScanOptions {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ScanOptions {
-    /// Set the policy for optional I/O-backed secondary indexes.
-    #[must_use]
-    pub const fn with_evidence_policy(mut self, policy: EvidencePolicy) -> Self {
-        self.evidence_policy = policy;
-        self
-    }
-
-    /// Constructs default [`ScanOptions`].
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            chunking: Scan::DEFAULT_CHUNKING,
-            expected_workers: 1,
-            row_idx_offset: 0,
-            late_mat_gate: LateMatCostGate::new(),
-            evidence_policy: EvidencePolicy::Adaptive,
-            kv_cache: None,
-            max_concurrent_lazy_scouts: 1,
-            max_scan_lazy_scouts: usize::MAX,
-        }
-    }
-
-    /// Overrides the emitted batch [`Chunking`] contract.
-    #[must_use]
-    pub const fn with_chunking(mut self, chunking: Chunking) -> Self {
-        self.chunking = chunking;
-        self
-    }
-
-    /// Hints the expected number of concurrent workers joining the scan.
-    #[must_use]
-    pub const fn with_expected_workers(mut self, expected_workers: usize) -> Self {
-        self.expected_workers = if expected_workers == 0 {
-            1
-        } else {
-            expected_workers
-        };
-        self
-    }
-
-    /// Sets the global row-index base offset added to `vortex.row_idx` projections.
-    #[must_use]
-    pub const fn with_row_idx_offset(mut self, offset: u64) -> Self {
-        self.row_idx_offset = offset;
-        self
-    }
-
-    /// Configures the [`LateMatCostGate`] governing 1-RTT fusion vs. 2-RTT late materialization.
-    #[must_use]
-    pub const fn with_late_mat_gate(mut self, gate: LateMatCostGate) -> Self {
-        self.late_mat_gate = gate;
-        self
-    }
-
-    /// Sets the [`LateMaterializationMode`] (`Adaptive`, `AlwaysLate`, or `AlwaysFuseSingleRtt`).
-    #[must_use]
-    pub const fn with_late_materialization_mode(mut self, mode: LateMaterializationMode) -> Self {
-        self.late_mat_gate = self.late_mat_gate.with_mode(mode);
-        self
-    }
-
-    /// Attaches a shared [`ScanKvCache`] for Tier-1 (`PredicateBitmap`) and Tier-2
-    /// (`ScanResult` / `AggregatePartial`) caching.
-    #[must_use]
-    pub fn with_kv_cache(mut self, kv_cache: Arc<ScanKvCache>) -> Self {
-        self.kv_cache = Some(kv_cache);
-        self
-    }
-
-    /// Sets the maximum number of concurrent `Plan::Lazy` scouts per worker (`>= 1`, default `1`).
-    #[must_use]
-    pub const fn with_max_concurrent_lazy_scouts(mut self, max_scouts: usize) -> Self {
-        self.max_concurrent_lazy_scouts = if max_scouts == 0 { 1 } else { max_scouts };
-        self
-    }
-
-    /// Bounds active lazy files across workers in concat runs (minimum one).
-    #[must_use]
-    pub const fn with_max_scan_lazy_scouts(mut self, max_scouts: usize) -> Self {
-        self.max_scan_lazy_scouts = if max_scouts == 0 { 1 } else { max_scouts };
-        self
     }
 }
 
@@ -496,7 +352,6 @@ pub struct ScanAdmission {
 pub struct Scan {
     shape: ScanShape,
     work: Work,
-    started: AtomicBool,
 }
 
 impl fmt::Debug for Scan {
@@ -504,9 +359,9 @@ impl fmt::Debug for Scan {
         f.debug_struct("Scan")
             .field("order_mode", &self.shape.order_mode)
             .field("requested_limit", &self.shape.requested_limit)
-            .field("expected_workers", &self.work.expected_workers)
-            .field("row_idx_offset", &self.work.row_idx_offset)
-            .field("chunking", &self.work.chunking)
+            .field("expected_workers", &self.work.options.expected_workers)
+            .field("row_idx_offset", &self.work.options.row_idx_offset)
+            .field("chunking", &self.work.options.chunking)
             .finish_non_exhaustive()
     }
 }
@@ -514,6 +369,7 @@ impl fmt::Debug for Scan {
 impl Scan {
     /// Default emitted batch chunking (`Aligned { max_rows: 65_536 }`).
     pub const DEFAULT_CHUNKING: Chunking = Chunking::Aligned { max_rows: 65_536 };
+
     /// Opens a `Scan` of `plan` for `request` with a default `IoScheduler`.
     #[must_use]
     pub fn open(
@@ -521,12 +377,7 @@ impl Scan {
         request: impl Into<Arc<ScanRequest>>,
         order_mode: OrderMode,
     ) -> Self {
-        Self::open_with_scheduler(
-            plan,
-            request,
-            Arc::new(IoScheduler::new(IoLimits::default(), None)),
-            order_mode,
-        )
+        Self::builder(plan, request, order_mode).start()
     }
 
     /// Opens a `Scan` of `plan` for `request` using an existing `IoScheduler`.
@@ -544,261 +395,37 @@ impl Scan {
         scheduler: Arc<IoScheduler>,
         order_mode: OrderMode,
     ) -> Self {
-        let mut request = request.into();
-        let failure = Arc::make_mut(&mut request)
-            .bind_root(&plan, order_mode)
-            .err();
-        let mut scan = Self::bind(ScanShape::new(plan, order_mode), request, scheduler);
-        scan.work.binding_error = failure;
-        scan
-    }
-
-    fn bind(shape: ScanShape, mut request: Arc<ScanRequest>, scheduler: Arc<IoScheduler>) -> Self {
-        if request.pruned.is_none() {
-            Arc::make_mut(&mut request).pruned = Some(Arc::new(PrunedZones::default()));
-        }
-        let reduction = request.blueprint.is_reduction();
-        let frontier = shape.frontier(reduction);
-        let rows = shape.root.row_count();
-        let output = Self::build_output_control(&shape, reduction, &scheduler, false);
-        let work = Work::new(frontier, request, scheduler, output);
-        if !reduction && shape.requested_limit == Some(0) && rows > 0 {
-            work.telemetry.mark_cancelled_early();
-        }
-        Self {
-            shape,
-            work,
-            started: AtomicBool::new(false),
-        }
-    }
-
-    fn build_output_control(
-        shape: &ScanShape,
-        is_reduction: bool,
-        scheduler: &IoScheduler,
-        file_cap: bool,
-    ) -> OutputControl {
-        let total_rows = shape.root.row_count();
-        let order_mode = shape.order_mode;
-        let requested_limit = shape.requested_limit;
-        if is_reduction {
-            return OutputControl::Unordered {
-                limit: None,
-                remaining: None,
-            };
-        }
-        if order_mode.requires_order_buffer() {
-            let buffer = OrderBuffer::new(total_rows, requested_limit);
-            // Reordering is optional. Respect small host grants, while the
-            // earliest required span remains eligible even at zero headroom.
-            if (requested_limit.is_some() || file_cap)
-                && let Some(budget) = scheduler.budget()
-            {
-                buffer.set_reorder_ceiling_bytes(
-                    buffer.reorder_ceiling_bytes().min(budget.capacity_bytes()),
-                );
-            }
-            OutputControl::RowOrdered {
-                buffer: Arc::new(buffer),
-                reverse_row_count: (order_mode == OrderMode::Reverse).then_some(total_rows),
-            }
-        } else {
-            match requested_limit {
-                Some(limit) => OutputControl::Unordered {
-                    limit: Some(Arc::new(RowLimit::bounded(limit))),
-                    remaining: Some(Arc::new(AtomicU64::new(limit))),
-                },
-                None => OutputControl::Unordered {
-                    limit: None,
-                    remaining: None,
-                },
-            }
-        }
-    }
-
-    fn require_configurable(&mut self) {
-        assert!(
-            !*self.started.get_mut(),
-            "configure the query before attaching workers"
-        );
-    }
-
-    fn rebuild_frontier(&mut self) {
-        let frontier = self
-            .shape
-            .frontier(self.work.request.blueprint.is_reduction());
-        frontier.set_lazy_scout_limit(self.work.frontier.lazy_scout_limit());
-        self.work.frontier = frontier;
-    }
-
-    fn rebuild_output_control(&mut self) {
-        let is_reduction = self.work.request.blueprint.is_reduction();
-        self.work.output = Self::build_output_control(
-            &self.shape,
-            is_reduction,
-            &self.work.scheduler,
-            self.work.frontier.lazy_scout_limit() != usize::MAX,
-        );
-        if !is_reduction && self.shape.requested_limit == Some(0) && self.shape.root.row_count() > 0
-        {
-            self.work.telemetry.mark_cancelled_early();
-        }
-    }
-
-    /// Attaches an advisory [`PriorityOrder`] scheduling hint (best-first file/zone ordering for
-    /// [`OrderMode::Unordered`] Top-K scans). Ignored when `order_mode != OrderMode::Unordered`.
-    #[must_use]
-    pub fn with_priority_order(mut self, order: PriorityOrder) -> Self {
-        if *self.started.get_mut() || self.shape.order_mode != OrderMode::Unordered {
-            return self;
-        }
-        self.shape.priority_order = Some(order);
-        self.rebuild_frontier();
-        self
-    }
-
-    /// Configures a contiguous `RowLimit` for this `Scan`.
-    ///
-    /// Reductions ignore this limit so they see the full input.
-    ///
-    /// # Panics
-    /// Panics if a worker has already attached to this execution.
-    #[must_use]
-    pub fn with_row_limit(mut self, limit: u64) -> Self {
-        self.require_configurable();
-        self.shape.requested_limit = Some(limit);
-        self.rebuild_output_control();
-        self
-    }
-
-    /// Overrides the [`VortexSession`] used by scan workers and Arrow host streams.
-    ///
-    /// # Panics
-    /// Panics if a worker has already attached to this execution.
-    #[must_use]
-    pub fn with_session(mut self, session: VortexSession) -> Self {
-        self.require_configurable();
-        self.work.session = session;
-        self
-    }
-
-    /// Attaches an external shared [`CanonicalSlots`] cache (e.g. shared across partitions of a
-    /// single file in DataFusion so dictionary values are canonicalized once per file).
-    #[must_use]
-    pub fn with_canonical_slots(mut self, slots: Arc<CanonicalSlots>) -> Self {
-        self.work.canonical_slots = slots;
-        self
-    }
-
-    /// Sets the global row-index base offset added to `vortex.row_idx` projections (e.g. when
-    /// scanning a sub-range `[start..end)` of a file).
-    ///
-    /// # Panics
-    /// Panics if a worker has already attached to this execution.
-    #[must_use]
-    pub fn with_row_idx_offset(mut self, offset: u64) -> Self {
-        self.require_configurable();
-        self.work.row_idx_offset = offset;
-        self
-    }
-
-    /// Applies a declarative [`ScanOptions`] bundle to this [`Scan`].
-    ///
-    /// # Panics
-    /// Panics if a worker has already attached to this execution.
-    #[must_use]
-    pub fn with_options(mut self, options: ScanOptions) -> Self {
-        self.require_configurable();
-        self.work.chunking = options.chunking;
-        self.work.expected_workers = options.expected_workers.max(1);
-        self.work.row_idx_offset = options.row_idx_offset;
-        self.work.evidence_policy = options.evidence_policy;
-        self.work.late_mat_gate = options.late_mat_gate;
-        self.work.kv_cache = options.kv_cache;
-        self.work.max_concurrent_lazy_scouts = options.max_concurrent_lazy_scouts.max(1);
-        self.work
-            .frontier
-            .set_lazy_scout_limit(options.max_scan_lazy_scouts.max(1));
-        if self.work.output.order_buffer().is_some() {
-            self.rebuild_output_control();
-        }
-        self
+        Self::builder_with_scheduler(plan, request, scheduler, order_mode).start()
     }
 
     /// Returns the active [`ScanOptions`] configured on this [`Scan`].
     #[must_use]
     pub fn options(&self) -> ScanOptions {
-        ScanOptions {
-            chunking: self.work.chunking,
-            expected_workers: self.work.expected_workers,
-            row_idx_offset: self.work.row_idx_offset,
-            late_mat_gate: self.work.late_mat_gate,
-            evidence_policy: self.work.evidence_policy,
-            kv_cache: self.work.kv_cache.clone(),
-            max_concurrent_lazy_scouts: self.work.max_concurrent_lazy_scouts,
-            max_scan_lazy_scouts: self.work.frontier.lazy_scout_limit(),
-        }
-    }
-
-    /// Attaches a shared [`ScanKvCache`] to this [`Scan`].
-    #[must_use]
-    pub fn with_kv_cache(mut self, kv_cache: Arc<ScanKvCache>) -> Self {
-        self.work.kv_cache = Some(kv_cache);
-        self
+        self.work.options.clone()
     }
 
     /// Returns the optional [`ScanKvCache`] attached to this [`Scan`].
     #[must_use]
     pub const fn kv_cache(&self) -> Option<&Arc<ScanKvCache>> {
-        self.work.kv_cache.as_ref()
-    }
-
-    /// Configures the sans-IO [`LateMatCostGate`] governing 1-RTT fusion vs. 2-RTT late materialization.
-    #[must_use]
-    pub const fn with_late_mat_gate(mut self, gate: LateMatCostGate) -> Self {
-        self.work.late_mat_gate = gate;
-        self
-    }
-
-    /// Configures the [`LateMaterializationMode`] (`Adaptive`, `AlwaysLate`, or `AlwaysFuseSingleRtt`).
-    #[must_use]
-    pub const fn with_late_materialization_mode(mut self, mode: LateMaterializationMode) -> Self {
-        self.work.late_mat_gate = self.work.late_mat_gate.with_mode(mode);
-        self
+        self.work.options.kv_cache.as_ref()
     }
 
     /// Returns the configured [`LateMatCostGate`].
     #[must_use]
     pub const fn late_mat_gate(&self) -> LateMatCostGate {
-        self.work.late_mat_gate
-    }
-
-    /// Configures output batch [`Chunking`] (used to bound fan-out batch sizes under [`crate::plan::Emit::Unnest`]).
-    #[must_use]
-    pub const fn with_chunking(mut self, chunking: Chunking) -> Self {
-        self.work.chunking = chunking;
-        self
+        self.work.options.late_mat_gate
     }
 
     /// Returns the configured [`Chunking`] contract.
     #[must_use]
     pub const fn chunking(&self) -> Chunking {
-        self.work.chunking
-    }
-
-    /// Hints the expected number of concurrent workers joining this [`Scan`] so the first worker
-    /// partitions budget headroom and unclaimed chunks fairly before sibling workers arrive.
-    #[must_use]
-    /// Overrides the expected concurrent worker count for this scan.
-    pub fn with_expected_workers(mut self, expected_workers: usize) -> Self {
-        self.work.expected_workers = expected_workers.max(1);
-        self
+        self.work.options.chunking
     }
 
     /// Returns the expected concurrent worker count for this scan.
     #[must_use]
     pub const fn expected_workers(&self) -> usize {
-        self.work.expected_workers
+        self.work.options.expected_workers
     }
 
     /// Returns the scan's requested row limit, if any.
@@ -824,14 +451,6 @@ impl Scan {
         self.shape.priority_order.is_some()
     }
 
-    /// Shares an existing [`ConjunctEwmaTable`] across scans (e.g. across partitioned file scans
-    /// or repeated query executions).
-    #[must_use]
-    pub fn with_ewma(mut self, ewma: Arc<ConjunctEwmaTable>) -> Self {
-        self.work.ewma = ewma;
-        self
-    }
-
     /// Returns the scan's shared [`ConjunctEwmaTable`].
     #[must_use]
     pub fn ewma(&self) -> &Arc<ConjunctEwmaTable> {
@@ -853,7 +472,6 @@ impl Scan {
     /// Spawns a new `Worker` sharing this scan's `Frontier`, `IoScheduler`, `DynamicFilter`, and `CanonicalSlots`.
     #[must_use]
     pub fn worker(&self) -> Worker {
-        self.started.store(true, Ordering::Relaxed);
         Worker::bind(
             &self.work,
             self.shape.priority_order.clone(),

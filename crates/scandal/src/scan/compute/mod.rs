@@ -57,8 +57,8 @@ pub(crate) use self::project::{
 };
 pub(crate) use self::rows::{
     col_mask_contains_path, dtype_contains_list, masks_for_plan, narrow_active_rows,
-    peel_dict_plan, plan_dtype, resolve_path_in_plan, resolve_path_in_struct_ref,
-    slice_and_shift_rows, step_list_element_masks, subset_positional_mask,
+    peel_dict_plan, resolve_path_in_plan, resolve_path_in_struct_ref, slice_and_shift_rows,
+    step_list_element_masks, subset_positional_mask,
 };
 
 /// Result of one non-blocking planning step (`Worker::poll()`).
@@ -264,7 +264,6 @@ pub(crate) enum ComputeKind {
         eval_rows: RowSet,
         is_partial: bool,
         is_struct_root: bool,
-        root_dtype: Option<DType>,
         root_validity_plan: Option<Arc<Plan>>,
         filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>,
         col_needs_full: Vec<bool>,

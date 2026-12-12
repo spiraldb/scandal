@@ -1,0 +1,157 @@
+//! Per-execution scan options shared by direct and reusable scans.
+
+use std::sync::Arc;
+
+use crate::cache::ScanKvCache;
+use crate::kernel::{LateMatCostGate, LateMaterializationMode};
+use crate::plan::Chunking;
+
+use super::Scan;
+
+/// Controls for optional zone maps and I/O-backed secondary indexes.
+/// Resident proofs and all residual predicates remain active in every mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EvidencePolicy {
+    /// Use available work, latency and memory grants to choose or overlap reads.
+    #[default]
+    Adaptive,
+    /// Wait for applicable zone maps and indexes before reading data.
+    AlwaysWait,
+    /// Bypass optional zone and index reads.
+    AlwaysRead,
+}
+
+/// Declarative sans-IO execution options for [`Scan`].
+#[derive(Clone, Debug)]
+pub struct ScanOptions {
+    /// Emitted batch chunking contract (`Aligned { max_rows: 65_536 }` default).
+    pub chunking: Chunking,
+    /// Expected number of concurrent [`Worker`](crate::scan::Worker)s joining this scan (`1` default).
+    pub expected_workers: usize,
+    /// Global row-index base offset added to `vortex.row_idx` projections (`0` default).
+    pub row_idx_offset: u64,
+    /// Sans-IO adaptive 1-RTT vs. 2-RTT late-materialization cost gate.
+    pub late_mat_gate: LateMatCostGate,
+    /// Scheduling policy for optional secondary indexes.
+    pub evidence_policy: EvidencePolicy,
+    /// Optional shared sans-IO KV cache (`None` default, zero overhead when disabled).
+    pub kv_cache: Option<Arc<ScanKvCache>>,
+    /// Maximum number of concurrent `Plan::Lazy` scouts per worker (`1` default).
+    ///
+    /// Increasing this value allows high-RTT object stores to overlap metadata opens across
+    /// multiple lazy files/partitions simultaneously.
+    pub max_concurrent_lazy_scouts: usize,
+    /// Scan-wide limit on active lazy files in concat runs.
+    /// A grant covers cache lookup, expansion and all descendant work. Defaults to unlimited.
+    pub max_scan_lazy_scouts: usize,
+}
+
+impl PartialEq for ScanOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.chunking == other.chunking
+            && self.expected_workers == other.expected_workers
+            && self.row_idx_offset == other.row_idx_offset
+            && self.evidence_policy == other.evidence_policy
+            && self.late_mat_gate == other.late_mat_gate
+            && match (&self.kv_cache, &other.kv_cache) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+            && self.max_concurrent_lazy_scouts == other.max_concurrent_lazy_scouts
+            && self.max_scan_lazy_scouts == other.max_scan_lazy_scouts
+    }
+}
+
+impl Eq for ScanOptions {}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScanOptions {
+    /// Set the policy for optional I/O-backed secondary indexes.
+    #[must_use]
+    pub const fn with_evidence_policy(mut self, policy: EvidencePolicy) -> Self {
+        self.evidence_policy = policy;
+        self
+    }
+
+    /// Constructs default [`ScanOptions`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            chunking: Scan::DEFAULT_CHUNKING,
+            expected_workers: 1,
+            row_idx_offset: 0,
+            late_mat_gate: LateMatCostGate::new(),
+            evidence_policy: EvidencePolicy::Adaptive,
+            kv_cache: None,
+            max_concurrent_lazy_scouts: 1,
+            max_scan_lazy_scouts: usize::MAX,
+        }
+    }
+
+    /// Overrides the emitted batch [`Chunking`] contract.
+    #[must_use]
+    pub const fn with_chunking(mut self, chunking: Chunking) -> Self {
+        self.chunking = chunking;
+        self
+    }
+
+    /// Hints the expected number of concurrent workers joining the scan.
+    #[must_use]
+    pub const fn with_expected_workers(mut self, expected_workers: usize) -> Self {
+        self.expected_workers = if expected_workers == 0 {
+            1
+        } else {
+            expected_workers
+        };
+        self
+    }
+
+    /// Sets the global row-index base offset added to `vortex.row_idx` projections.
+    #[must_use]
+    pub const fn with_row_idx_offset(mut self, offset: u64) -> Self {
+        self.row_idx_offset = offset;
+        self
+    }
+
+    /// Configures the [`LateMatCostGate`] governing 1-RTT fusion vs. 2-RTT late materialization.
+    #[must_use]
+    pub const fn with_late_mat_gate(mut self, gate: LateMatCostGate) -> Self {
+        self.late_mat_gate = gate;
+        self
+    }
+
+    /// Sets the [`LateMaterializationMode`] (`Adaptive`, `AlwaysLate`, or `AlwaysFuseSingleRtt`).
+    #[must_use]
+    pub const fn with_late_materialization_mode(mut self, mode: LateMaterializationMode) -> Self {
+        self.late_mat_gate = self.late_mat_gate.with_mode(mode);
+        self
+    }
+
+    /// Attaches a shared [`ScanKvCache`] for Tier-1 (`PredicateBitmap`) and Tier-2
+    /// (`ScanResult` / `AggregatePartial`) caching.
+    #[must_use]
+    pub fn with_kv_cache(mut self, kv_cache: Arc<ScanKvCache>) -> Self {
+        self.kv_cache = Some(kv_cache);
+        self
+    }
+
+    /// Sets the maximum number of concurrent `Plan::Lazy` scouts per worker (`>= 1`, default `1`).
+    #[must_use]
+    pub const fn with_max_concurrent_lazy_scouts(mut self, max_scouts: usize) -> Self {
+        self.max_concurrent_lazy_scouts = if max_scouts == 0 { 1 } else { max_scouts };
+        self
+    }
+
+    /// Bounds active lazy files across workers in concat runs (minimum one).
+    #[must_use]
+    pub const fn with_max_scan_lazy_scouts(mut self, max_scouts: usize) -> Self {
+        self.max_scan_lazy_scouts = if max_scouts == 0 { 1 } else { max_scouts };
+        self
+    }
+}

@@ -24,7 +24,7 @@ use futures::{Stream, TryStreamExt};
 use parking_lot::Mutex;
 use scandal::compile::Blueprint;
 use scandal::plan::{Emit, FieldId};
-use scandal::scan::{OrderMode, Scan, ScanOptions};
+use scandal::scan::OrderMode;
 use tokio::sync::OnceCell;
 use vortex_array::dtype::DType;
 use vortex_arrow::ArrowSessionExt;
@@ -33,8 +33,8 @@ use vortex_expr::Expression;
 use self::partial::convert_raw_group_by_record_batch;
 use crate::agg_exec::ScandalAggExpr;
 use crate::exec::{
-    ExecStreamTicket, GlobalScanCounters, OpenedPlan, ScandalExec, ScandalExecTelemetry,
-    SharedScanState, StreamSlotTracker, build_plan_properties,
+    ExecStreamTicket, GlobalScanCounters, ScandalExec, ScandalExecTelemetry, SharedScanState,
+    StreamSlotTracker, build_plan_properties,
 };
 use crate::expr::{OpenTimeDynamicPruning, PushedPredicate};
 use crate::provider::vortex_to_df_err;
@@ -210,37 +210,24 @@ impl ScandalGroupByExec {
 
         let extra_dict_cols: Vec<FieldId> = self.key_col.into_iter().collect();
 
-        let OpenedPlan {
-            root,
-            request,
-            scheduler,
-            pump,
-            ..
-        } = self
+        let opened = self
             .source
             .open_plan_for_custom_blueprint(
                 &zone_cols,
                 &extra_dict_cols,
-                false,
+                self.output_partitions,
                 &OpenTimeDynamicPruning::default(),
                 |dt, preds| self.compile_blueprint_for_dtype(dt, preds),
             )
             .await?;
 
-        let mut scan_options = ScanOptions::new().with_expected_workers(self.output_partitions);
-        if let Some(kv) = self.source.kv_cache() {
-            scan_options = scan_options.with_kv_cache(Arc::clone(kv));
-        }
-        let scan = Arc::new(
-            Scan::open_with_scheduler(root, request, scheduler, OrderMode::Unordered)
-                .with_options(scan_options)
-                .with_session(self.source.vortex_session().clone()),
-        );
-
+        let scan = opened
+            .scan_builder(&self.source, OrderMode::Unordered)?
+            .start();
         Ok(SharedScanState {
-            scan: Mutex::new(Some(scan)),
+            scan: Mutex::new(Some(Arc::new(scan))),
             final_telemetry: Mutex::new(None),
-            pump,
+            pump: opened.pump,
             announce_scope: Mutex::new(None),
         })
     }

@@ -16,7 +16,8 @@ pub mod worker;
 pub use agg::{ScanAggSlot, ScanAggState};
 pub use compute::{ComputeResult, ComputeWork, DriveStep, InlineExecutor, Step, WorkerExecutor};
 pub use driver::{
-    EvidencePolicy, OrderMode, PriorityOrder, Progress, Scan, ScanAdmission, ScanOptions, ScanPlan,
+    EvidencePolicy, OrderMode, PriorityOrder, Progress, Scan, ScanAdmission, ScanBuilder,
+    ScanOptions, ScanPlan,
 };
 pub use frontier::{ConcatRun, Frontier, FrontierWork, Lease, SatisfactionVec, Scout};
 pub use worker::{Worker, WorkerDependencies, WorkerStats};
@@ -666,9 +667,14 @@ mod tests {
             .collect();
         let plan = Plan::concat(dtype.clone(), children);
         let bp = Arc::new(Blueprint::project_all(&dtype, None));
-        let scan =
-            Scan::open_with_scheduler(plan, ScanRequest::new(bp), scheduler, OrderMode::RowOrdered)
-                .with_row_limit(100);
+        let scan = Scan::builder_with_scheduler(
+            plan,
+            ScanRequest::new(bp),
+            scheduler,
+            OrderMode::RowOrdered,
+        )
+        .with_row_limit(100)
+        .start();
         let mut workers: Vec<crate::scan::Worker> = (0..4).map(|_| scan.worker()).collect();
         let mut phys_reads = Vec::new();
         let mut total_rows = 0usize;

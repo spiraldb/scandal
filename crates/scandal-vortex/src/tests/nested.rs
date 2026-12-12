@@ -318,14 +318,15 @@ fn multi_morsel_nested_list_scan_survives_transient_cache_eviction() -> VortexRe
             Arc::clone(&shared_state),
         )?;
 
-        let scan = Scan::open_with_scheduler(
+        let scan = Scan::builder_with_scheduler(
             plan,
             ScanRequest::new(Arc::clone(qplan.blueprint())),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )
         .with_session(session.clone())
-        .with_expected_workers(4);
+        .with_expected_workers(4)
+        .start();
 
         let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
         let mut done = [false; 4];
@@ -488,13 +489,14 @@ fn vortex_file_unnest_prunes_element_zones_and_preserves_run_end_parents() -> Vo
             Arc::clone(&shared_state),
         )?;
 
-        let scan = Scan::open_with_scheduler(
+        let scan = Scan::builder_with_scheduler(
             plan,
             ScanRequest::new(Arc::clone(qplan.blueprint())),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         )
-        .with_session(session.clone());
+        .with_session(session.clone())
+        .start();
 
         let mut worker = scan.worker();
         let mut batches = Vec::new();
@@ -699,13 +701,14 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
 
         // 2. Drive end-to-end `Scan` with `coalesce: None` and verify dead zones of `a.b` are
         //    pruned via `VortexZoneSource` with ZERO physical reads on dead leaf segments!
-        let scan = Scan::open_with_scheduler(
+        let scan = Scan::builder_with_scheduler(
             plan,
             ScanRequest::new(Arc::clone(qplan.blueprint())),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         )
-        .with_session(session.clone());
+        .with_session(session.clone())
+        .start();
         let mut worker = scan.worker();
         let mut read_ranges = Vec::new();
         let mut batches = Vec::new();
@@ -930,13 +933,14 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
 
         // 2. Drive end-to-end 4-morsel `Scan` and verify the shared `items.elements.x` segment
         //    is physically read ONLY ONCE across all 4 sibling parent morsels!
-        let scan = Scan::open_with_scheduler(
+        let scan = Scan::builder_with_scheduler(
             plan,
             ScanRequest::new(Arc::clone(qplan.blueprint())),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         )
-        .with_session(session.clone());
+        .with_session(session.clone())
+        .start();
         let mut worker = scan.worker();
         let mut elem_phys_reads = 0usize;
         let mut total_rows = 0usize;

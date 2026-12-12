@@ -10,9 +10,9 @@ use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_expr::bound::lit as bound_lit;
 use vortex_session::VortexSession;
 
+use crate::compile::EvidenceEvaluator;
 use crate::compile::blueprint::ResidualConjuncts;
-use crate::compile::{Blueprint, EvidenceEvaluator};
-use crate::format::ScanRequest;
+use crate::format::{Expansion, Region, ScanRequest};
 use crate::plan::{
     ConjunctSatisfaction, DynamicExprUpdates, EvidenceCost, EvidenceSource, PinnedArcKey,
     PreparedIndex, ScanQuery,
@@ -30,7 +30,7 @@ pub(in crate::scan) struct Planner {
     pub(in crate::scan) request: Arc<ScanRequest>,
     pub(in crate::scan) updates: Arc<[Option<DynamicExprUpdates>]>,
     pub(in crate::scan) proofs: Vec<Option<CachedDynamicProofs>>,
-    cached_lazy_query: Option<(DType, Vec<Option<u64>>, Arc<ScanQuery>)>,
+    cached_lazy_query: Option<(DType, Vec<Option<u64>>, Expansion)>,
     /// Prepared static indexes live only for this cursor.
     prepared_indexes: FxHashMap<PreparedKey, Option<Prepared>>,
 }
@@ -168,7 +168,7 @@ impl Planner {
         match ChildQuery::choose(proofs, restricted, || self.has_any_dynamic_conjunct()) {
             ChildQuery::Inherit => None,
             ChildQuery::Rebind { restricted } => {
-                Some(self.lazy_scan_query(dtype, proofs, restricted))
+                Some(self.lazy_scan_query(dtype, proofs, restricted).into_view())
             }
         }
     }
@@ -178,7 +178,7 @@ impl Planner {
         lazy_dtype: &DType,
         satisfaction: &[ConjunctSatisfaction],
         has_row_restriction: bool,
-    ) -> Arc<crate::plan::ScanQuery> {
+    ) -> Region {
         let has_row_restriction = has_row_restriction
             || satisfaction
                 .iter()
@@ -193,20 +193,18 @@ impl Planner {
             .blueprint
             .residuals(satisfaction)
             .snapshot(&cur_gens);
-        let base = if let Some((cached_dt, cached_gens, cached_q)) = &self.cached_lazy_query
-            && cached_dt == lazy_dtype
-            && cached_gens == &cur_gens
-        {
-            Arc::clone(cached_q)
-        } else {
-            let built = Arc::new(self.request.expansion_query(lazy_dtype));
-            self.cached_lazy_query =
-                Some((lazy_dtype.clone(), cur_gens.clone(), Arc::clone(&built)));
-            built
-        };
-        let blueprint = &self.request.blueprint;
-        residuals.lazy_query(base, has_row_restriction, |idx| {
-            Blueprint::snapshot_dynamic_expr(&blueprint.conjuncts[idx].eval)
-        })
+        let (dtype, generations, base) = self.cached_lazy_query.get_or_insert_with(|| {
+            (
+                lazy_dtype.clone(),
+                cur_gens.clone(),
+                Expansion::snapshot(&self.request, lazy_dtype),
+            )
+        });
+        if dtype != lazy_dtype || *generations != cur_gens {
+            *dtype = lazy_dtype.clone();
+            generations.clone_from(&cur_gens);
+            *base = Expansion::snapshot(&self.request, lazy_dtype);
+        }
+        base.residual(&residuals, has_row_restriction)
     }
 }

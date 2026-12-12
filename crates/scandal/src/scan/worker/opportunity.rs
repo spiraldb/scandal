@@ -236,8 +236,8 @@ impl Worker {
                 Self::leaf_row_elem_bytes(data, filter_cols)
             }
             Plan::Dict { codes, .. } => Self::dtype_elem_bytes(&WindowedPlan::dtype(codes)),
-            _ => match plan_dtype(data) {
-                Some(DType::Struct(sf, _)) => {
+            _ => match data.dtype() {
+                DType::Struct(sf, _) => {
                     let masks = filter_cols.to_field_masks(data.dtype());
                     let indices = FieldMaskOps::resolve_struct_indices(data.dtype(), &masks);
                     indices
@@ -247,8 +247,7 @@ impl Worker {
                         .sum::<u64>()
                         .max(1)
                 }
-                Some(dt) => Self::dtype_elem_bytes(dt),
-                None => 4,
+                dt => Self::dtype_elem_bytes(dt),
             },
         }
     }

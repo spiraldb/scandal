@@ -148,13 +148,14 @@ impl Fixture {
         blueprint: Arc<Blueprint>,
     ) -> VortexResult<Vec<Row>> {
         let session = DuckDbSession::new();
-        let scan = Scan::open_with_scheduler(
+        let scan = Scan::builder_with_scheduler(
             plan,
             ScanRequest::new(blueprint),
             Arc::clone(&self.scheduler),
             OrderMode::RowOrdered,
         )
-        .with_session(session.clone());
+        .with_session(session.clone())
+        .start();
         let mut worker = scan.worker();
         let mut batches = Vec::new();
         loop {

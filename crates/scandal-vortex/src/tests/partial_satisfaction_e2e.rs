@@ -238,13 +238,14 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
     let interior_filter_ranges = &filter_zone_ranges[0..9];
     let boundary_filter_range = &filter_zone_ranges[9];
 
-    let scan1 = Scan::open_with_scheduler(
+    let scan1 = Scan::builder_with_scheduler(
         plan1,
         ScanRequest::new(bp_unproj),
         Arc::clone(&sched1),
         OrderMode::RowOrdered,
     )
-    .with_session(session.clone());
+    .with_session(session.clone())
+    .start();
     let mut worker1 = scan1.worker();
     let mut scan1_read_ranges: Vec<Range<u64>> = Vec::new();
     let mut scan1_batches = Vec::new();
@@ -348,13 +349,14 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
         }
     };
 
-    let scan2 = Scan::open_with_scheduler(
+    let scan2 = Scan::builder_with_scheduler(
         plan2,
         ScanRequest::new(bp_proj),
         Arc::clone(&sched2),
         OrderMode::RowOrdered,
     )
-    .with_session(session.clone());
+    .with_session(session.clone())
+    .start();
     let mut worker2 = scan2.worker();
     let mut scan2_read_ranges: Vec<Range<u64>> = Vec::new();
     let mut scan2_batches = Vec::new();
@@ -537,13 +539,14 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
         }
     };
 
-    let scan = Scan::open_with_scheduler(
+    let scan = Scan::builder_with_scheduler(
         plan,
         ScanRequest::new(bp),
         Arc::clone(&sched),
         OrderMode::RowOrdered,
     )
-    .with_session(session.clone());
+    .with_session(session.clone())
+    .start();
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     loop {

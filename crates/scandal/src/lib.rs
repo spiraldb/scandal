@@ -126,8 +126,8 @@ pub use probe::{
 };
 pub use scan::{
     ComputeResult, ComputeWork, DriveStep, Frontier, FrontierWork, InlineExecutor, Lease,
-    OrderMode, PriorityOrder, Progress, Scan, ScanOptions, ScanPlan, Scout, Step, Worker,
-    WorkerExecutor, WorkerStats,
+    OrderMode, PriorityOrder, Progress, Scan, ScanBuilder, ScanOptions, ScanPlan, Scout, Step,
+    Worker, WorkerExecutor, WorkerStats,
 };
 pub use session::{ScanV3Session, ScanV3SessionExt};
 pub use split::{Split, SplitProgress, SplitState, Splitter};

@@ -296,6 +296,56 @@ fn object_store_overlapping_skipped_right_never_truncates_physical_read() {
 }
 
 #[test]
+fn stronger_fetch_after_announcement_realigns_cached_ranges_and_suffixes() {
+    let alignment = Alignment::of::<u64>();
+    for retained in [false, true] {
+        for read in [
+            ByteRead::range_aligned(8, 8, alignment),
+            ByteRead::suffix(8),
+        ] {
+            let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+            let obj = sched.register(ObjectSpec::nvme("alignment.bin", Some(16)));
+            let scope = sched.scope();
+            let mut session = sched.session(&scope);
+            let weak = ReadTarget::new(obj, ByteRead::range(8, 8));
+            // Shared host reads use gap slabs. Prefetch exercises Held directly.
+            let batch = if retained {
+                let mut builder = ReadBatchBuilder::with_capacity(1);
+                builder.add_fetch_retained(weak, true);
+                Some(builder.submit_into(&mut session, Priority::Demand))
+            } else {
+                let _ = session.submit(weak, IoIntent::Prefetch);
+                None
+            };
+            sched.flush(&mut session, Some(&scope));
+            let mut phys = Vec::new();
+            assert_eq!(sched.take_reads(1, &mut phys), 1);
+            let bytes = ByteBuffer::copy_from_aligned([42; 9], alignment);
+            let parent = BufferHandle::new_host(bytes.slice_unaligned(1..));
+            assert!(!parent.is_ptr_aligned(alignment));
+            sched.complete(phys[0].id, Ok(ReadResult::new(parent, None)));
+            assert!(batch.is_none_or(|batch| batch.is_ready()));
+
+            let strong = ReadTarget::new(obj, read);
+            if !retained {
+                let _ = session.submit(strong, IoIntent::Announce);
+                sched.flush(&mut session, Some(&scope));
+            }
+            let _ = session.submit(strong, IoIntent::Fetch(Priority::Demand));
+            sched.flush(&mut session, Some(&scope));
+            let mut done = Vec::new();
+            assert_eq!(session.poll_completions(&mut done), 1);
+            let handle = done[0].result.as_ref().unwrap_or_else(|_| unreachable!());
+            assert!(handle.is_aligned_to(alignment));
+            assert!(handle.is_ptr_aligned(alignment));
+            assert_eq!(handle.as_host().as_slice(), &[42; 8]);
+            phys.clear();
+            assert_eq!(sched.take_reads(1, &mut phys), 0);
+        }
+    }
+}
+
+#[test]
 fn shared_scope_retains_multi_morsel_segment_across_sibling_sessions_in_zero_extra_reads() {
     let budget = SegmentBudget::new(4 * 1024 * 1024);
     let sched = Arc::new(IoScheduler::new(IoLimits::nvme(), Some(budget.clone())));

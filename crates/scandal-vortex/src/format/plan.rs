@@ -351,7 +351,7 @@ impl VortexFileNode {
         }
         let root = self.footer.layout();
         let active_cols = params.scan_query.as_ref().map(|q| {
-            let ids = FieldMaskOps::resolve_struct_indices(root.dtype(), &q.field_masks);
+            let ids = FieldMaskOps::resolve_struct_indices(root.dtype(), q.field_masks());
             ColMask::from_indices(ids.into_iter().map(FieldId).collect())
         });
         VortexPlanBuilder::natural_chunk_windows_for_cols(root, active_cols.as_ref())

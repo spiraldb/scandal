@@ -134,7 +134,9 @@ impl PlanSequence for VortexStructSequence {
         let win = win.start.max(self.rows.start)..win.end.min(self.rows.end);
         let win_rows = win.end - win.start;
         let exhaustive = self.exhaustive_morsel_split
-            && scan_query.as_deref().is_none_or(|q| !q.has_opaque_filters);
+            && scan_query
+                .as_deref()
+                .is_none_or(|q| !q.has_opaque_filters());
         let table = VortexFieldTable::with_window(
             Arc::clone(&self.layout),
             self.registry.clone(),
@@ -211,7 +213,7 @@ impl VortexLayoutLowerer for StructLowerer {
             .is_none_or(|w| w.start == 0 && w.end >= full_rows);
         let exhaustive_morsel_split = covers_full_struct;
 
-        let field_masks = cx.scan_query().map(|q| q.field_masks.as_slice());
+        let field_masks = cx.scan_query().map(|q| q.field_masks());
         let target = cx.target_morsel_rows();
         let windows = cx.shared_state().get_or_try_morsel_windows(
             layout,
@@ -357,7 +359,7 @@ impl VortexLayoutLowerer for ChunkedLowerer {
                         if sub_win.is_some()
                             && !cx.is_exhaustive_morsel_split()
                             && let Some(sq) = cx.scan_query()
-                            && !sq.has_opaque_filters
+                            && !sq.has_opaque_filters()
                         {
                             sub_cx = sub_cx.with_scan_query(Some(Arc::new(
                                 sq.clone().with_has_opaque_filters(true),
@@ -396,7 +398,7 @@ impl VortexLayoutLowerer for ChunkedLowerer {
                 if sub_win.is_some()
                     && !cx.is_exhaustive_morsel_split()
                     && let Some(sq) = cx.scan_query()
-                    && !sq.has_opaque_filters
+                    && !sq.has_opaque_filters()
                 {
                     sub_cx = sub_cx
                         .with_scan_query(Some(Arc::new(sq.clone().with_has_opaque_filters(true))));

@@ -736,13 +736,14 @@ fn configurable_max_concurrent_lazy_scouts_overlaps_lazy_opens() -> VortexResult
     // Configured: max_concurrent_lazy_scouts == 4 -> first wave overlaps multiple lazy opens.
     let sched_parallel = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let bp2 = Arc::new(Blueprint::compile(&i32_dt, None, ColMask::all())?);
-    let scan_parallel = Scan::open_with_scheduler(
+    let scan_parallel = Scan::builder_with_scheduler(
         make_plan(&sched_parallel),
         ScanRequest::new(bp2),
         Arc::clone(&sched_parallel),
         OrderMode::RowOrdered,
     )
-    .with_options(ScanOptions::new().with_max_concurrent_lazy_scouts(4));
+    .with_options(ScanOptions::new().with_max_concurrent_lazy_scouts(4))
+    .start();
     let (batches, _, waves_parallel) = drive_scan_sync(&scan_parallel, &sched_parallel, &backing)?;
     assert!(
         waves_parallel[0] > 1,

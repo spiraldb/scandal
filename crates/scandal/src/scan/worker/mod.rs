@@ -86,7 +86,7 @@ use super::compute::{
     CachedDictFilter, ComputeKind, ComputeOutcome, ComputeResult, ComputeWork, DecodedOutput,
     DictValuesKey, DriveStep, LeaseBindings, LeaseRuntime, LeaseState, NestedCacheKey,
     PendingNestedNode, PlanPath, Step, WorkerExecutor, col_mask_contains_path, masks_for_plan,
-    peel_dict_plan, plan_dtype, resolve_path_in_plan, step_list_element_masks,
+    peel_dict_plan, resolve_path_in_plan, step_list_element_masks,
 };
 use super::driver::{OutputControl, PriorityOrder, Progress, Work};
 use super::frontier::{
@@ -564,13 +564,13 @@ impl Worker {
                 canonical_slots: Arc::clone(&work.canonical_slots),
                 ewma: Arc::clone(&work.ewma),
                 dict_filter_cache: Arc::clone(&work.dict_filter_cache),
-                row_idx_offset: work.row_idx_offset,
+                row_idx_offset: work.options.row_idx_offset,
                 reverse_row_count: work.output.reverse_row_count(),
                 session: session.clone(),
             }),
             output: work.output.clone(),
             active_workers: Arc::clone(&work.active_workers),
-            expected_workers: work.expected_workers.max(1),
+            expected_workers: work.options.expected_workers,
             telemetry: Arc::clone(&work.telemetry),
             flushed_telemetry: HostScanTelemetry::default(),
             cancelled: Arc::clone(&work.cancelled),
@@ -585,11 +585,11 @@ impl Worker {
             exec_ctx,
             session,
             priority_order,
-            chunking: work.chunking,
-            late_mat_gate: work.late_mat_gate,
-            evidence_policy: work.evidence_policy,
-            kv_cache: work.kv_cache.clone(),
-            max_concurrent_lazy_scouts: work.max_concurrent_lazy_scouts.max(1),
+            chunking: work.options.chunking,
+            late_mat_gate: work.options.late_mat_gate,
+            evidence_policy: work.options.evidence_policy,
+            kv_cache: work.options.kv_cache.clone(),
+            max_concurrent_lazy_scouts: work.options.max_concurrent_lazy_scouts,
         }
     }
 

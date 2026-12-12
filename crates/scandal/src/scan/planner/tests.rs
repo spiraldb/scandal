@@ -5,6 +5,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
+use vortex_expr::bound::and;
 
 use super::fields::{FieldDemand, Projection};
 use super::{EvidenceScope, Planner};
@@ -99,7 +100,12 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
     let partial = [ConjunctSatisfaction::Partial(RowSet::from_range(3..6))];
     let positioned = planner.sequence_query(&dtype, &partial, false).unwrap();
     assert!(!positioned.compaction_allowed());
-    assert!(!planner.request.below(positioned).allows_open_pruning());
+    assert!(
+        !planner
+            .lazy_scan_query(&dtype, &partial, false)
+            .into_request()
+            .allows_open_pruning()
+    );
     let before = planner.proofs[0].clone().expect("dynamic comparison");
     let sat = [ConjunctSatisfaction::AllAtGen(before.dyn_gen)];
     assert!(
@@ -109,7 +115,7 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
     );
     let satisfied = planner.lazy_scan_query(&dtype, &sat, false);
     assert!(satisfied.filters.is_empty());
-    let child = planner.request.below(satisfied);
+    let child = satisfied.into_request();
     assert!(child.open_conjuncts().is_empty());
     assert!(!child.has_open_dynamic_conjuncts());
 
@@ -147,7 +153,7 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
     assert_eq!(changes, [(0, after.dyn_gen)]);
     assert_eq!(rebound.filters, std::slice::from_ref(&after.snap_eval));
     assert_ne!(before.snap_eval, after.snap_eval);
-    let child = planner.request.below(rebound);
+    let child = planner.lazy_scan_query(&dtype, &sat, false).into_request();
     assert_eq!(child.open_conjuncts()[0].eval, after.snap_eval);
     assert!(child.open_conjuncts()[0].satisfy_proof.is_none());
     assert!(child.static_conjuncts().is_empty());
@@ -193,4 +199,57 @@ fn io_probes_require_both_sufficient_savings_and_remote_read_size() {
             estimated_bytes: 20
         }
     );
+}
+
+#[test]
+fn equal_length_residuals_retain_their_compiled_slots_across_updates() -> VortexResult<()> {
+    let dtype = schema();
+    let cutoff = Arc::new(AtomicI64::new(20));
+    let current = Arc::clone(&cutoff);
+    let live = dynamic(
+        CompareOperator::Lt,
+        move || Scalar::from(current.load(Ordering::Relaxed)).into_value(),
+        DType::Primitive(PType::I64, Nullability::NonNullable),
+        true,
+        col("k"),
+    )
+    .bind(&dtype)?;
+    let fixed = lt(col("k"), lit(42_i64)).bind(&dtype)?;
+    let bp = Arc::new(Blueprint::project_all(
+        &dtype,
+        Some(and(live, fixed.clone())),
+    ));
+    let session = EvidenceEvaluator::default_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let mut planner = Planner::new(
+        Arc::new(ScanRequest::new(Arc::clone(&bp))),
+        session,
+        &mut ctx,
+    );
+    let slot = bp.dyn_updates().iter().position(Option::is_some).unwrap();
+    let generation = planner.current_dyn_gens_vec()[slot].unwrap();
+    let mut static_only = [ConjunctSatisfaction::None, ConjunctSatisfaction::None];
+    static_only[slot] = ConjunctSatisfaction::AllAtGen(generation);
+    let mut live_only = [ConjunctSatisfaction::None, ConjunctSatisfaction::None];
+    live_only[1 - slot] = ConjunctSatisfaction::All;
+    let a = planner.lazy_scan_query(&dtype, &static_only, false);
+    let b = planner.lazy_scan_query(&dtype, &live_only, true);
+    assert_eq!(a.filters(), std::slice::from_ref(&fixed));
+    let previous = b.filters()[0].clone();
+    assert_ne!(previous, fixed);
+    // A cache lookup can delay expansion past the next dynamic update.
+    cutoff.store(8, Ordering::Relaxed);
+    let refreshed = planner.lazy_scan_query(&dtype, &static_only, false);
+    assert_eq!(refreshed.filters().len(), 2);
+    assert_ne!(refreshed.filters()[slot], previous);
+    let a = a.into_request();
+    let b = b.into_request();
+    assert_eq!(a.static_conjuncts()[0].eval, fixed);
+    assert!(!a.has_open_dynamic_conjuncts());
+    assert!(b.static_conjuncts().is_empty());
+    assert!(!b.allows_open_pruning());
+    assert_eq!(b.open_conjuncts()[0].eval, previous);
+    assert_eq!(b.query_for(&dtype).filters(), &[previous]);
+    assert!(b.open_conjuncts()[0].satisfy_proof.is_none());
+    Ok(())
 }

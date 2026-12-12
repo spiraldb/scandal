@@ -720,14 +720,15 @@ fn streaming_table_limit_opens_only_the_admitted_file() -> VortexResult<()> {
         })
         .collect();
     let table = IcebergTable::new(dtype.clone(), files);
-    let scan = Scan::open_with_scheduler(
+    let scan = Scan::builder_with_scheduler(
         Arc::new(Plan::Lazy(Arc::new(table))),
         ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
         Arc::clone(&store.scheduler),
         OrderMode::Unordered,
     )
     .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
-    .with_row_limit(1);
+    .with_row_limit(1)
+    .start();
     let mut worker = scan.worker();
     let mut rows = 0;
     loop {

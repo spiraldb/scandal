@@ -21,20 +21,17 @@ impl Worker {
             &state.lease.live_rows,
             &mut reqs,
         )?;
-        let missing: Vec<_> = reqs
-            .into_iter()
-            .filter(|r| !bufs.satisfies_request(r))
-            .collect();
+        let (carried, missing) = bufs.prepare_reads(reqs);
         if !missing.is_empty() {
             return self.submit_io(
                 state,
                 LeasePhase::UnnestOffsets { target },
                 missing,
-                bufs.clone(),
+                carried,
                 is_lookahead,
             );
         }
-        self.finish_unnest_offsets_io(state, target, bufs.clone())
+        self.finish_unnest_offsets_io(state, target, carried)
     }
 
     pub(super) fn finish_unnest_offsets_io(

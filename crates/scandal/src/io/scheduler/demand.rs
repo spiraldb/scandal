@@ -28,7 +28,7 @@ pub(super) type BatchDeliveries = SmallVec<[(usize, ReadBatch, Vec<BatchSlotComp
 pub(super) type ImmediateHit = (
     IoRequestId,
     Option<(ReadBatch, BatchSlotId)>,
-    SharedVortexResult<BufferHandle>,
+    SharedVortexResult<(BufferHandle, Alignment)>,
 );
 
 /// Explicit lifecycle state of a logical [`ByteRead`] entry inside an `ObjectShard` (`AGENTS.md` #3).
@@ -45,6 +45,8 @@ pub(super) enum EntryState {
 }
 
 pub(super) struct FetchWaiter {
+    /// A device might be unable to satisfy a stronger sibling or hint.
+    pub(super) alignment: Alignment,
     pub(super) session_id: SessionId,
     pub(super) scope_id: ScopeId,
     pub(super) request_id: IoRequestId,

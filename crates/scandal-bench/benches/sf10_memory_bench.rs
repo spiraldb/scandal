@@ -1031,13 +1031,14 @@ async fn run_direct_segment_budget_suite(
                 let root_plan = Plan::try_concat(li_dtype.clone(), child_plans)?;
 
                 let scan = Arc::new(
-                    Scan::open_with_scheduler(
+                    Scan::builder_with_scheduler(
                         root_plan,
                         ScanRequest::new(blueprint),
                         Arc::clone(&scheduler),
                         OrderMode::Unordered,
                     )
-                    .with_session(vx_session.clone()),
+                    .with_session(vx_session.clone())
+                    .start(),
                 );
 
                 let sampler = MemorySampler::start(

@@ -5,6 +5,7 @@ use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::catalog::TableProvider as _;
 use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, DynamicFilterPhysicalExpr, col as physical_col, lit as physical_lit,
 };
@@ -14,17 +15,20 @@ use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 use object_store::memory::InMemory;
 use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ArrowWriter;
+use scandal::io::CoalesceConfig;
+use scandal::kernel::ObjectLatencyProfile;
 use scandal::plan::FieldId;
+use vortex_expr::{get_item, root};
 
 use super::ScandalExec;
 use crate::{
-    ScandalAggExec, ScandalAggExpr, ScandalFormat, ScandalObjectEntry, ScandalTableConfig,
-    ScandalTableProvider,
+    ScandalAggExec, ScandalAggExpr, ScandalFormat, ScandalGroupByExec, ScandalObjectEntry,
+    ScandalTableConfig, ScandalTableProvider,
 };
 
 #[tokio::test]
-async fn exact_lazy_directory_opens_files_only_in_workers() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn static_and_live_filters_share_the_lazy_directory_budget()
+-> Result<(), Box<dyn std::error::Error>> {
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -58,22 +62,51 @@ async fn exact_lazy_directory_opens_files_only_in_workers() -> Result<(), Box<dy
         .downcast_ref::<ScandalExec>()
         .ok_or("expected ScandalExec")?;
 
-    // No object exists yet. Planning parts would already have failed on the first footer.
-    {
-        let state = exec.init_shared_state().await?;
+    let id = physical_col("id", exec.table_schema())?;
+    let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::clone(&id)],
+        Arc::new(BinaryExpr::new(
+            Arc::clone(&id),
+            Operator::Lt,
+            physical_lit(4_i64),
+        )),
+    ));
+    let live = Arc::new(exec.clone_with_table_filters(
+        exec.pushed_predicates().to_vec(),
+        vec![Arc::clone(&dynamic) as Arc<dyn PhysicalExpr>],
+    ));
+
+    // No object exists yet. Initialize the actual cells collect() will use so
+    // the live predicate changes after binding but before any footer arrives.
+    for source in [exec, live.as_ref()] {
+        let cell = Arc::clone(&source.shared_state.lock());
+        let state = cell.get_or_try_init(|| source.init_shared_state()).await?;
         let guard = state.scan.lock();
         let scan = guard.as_ref().ok_or("missing scan")?;
-        assert!(Arc::ptr_eq(scan.plan(), exec.table().plan()));
-        // Two partitions must still defer file opens when they share one footer slot.
-        assert_eq!(exec.output_partitions, 2);
+        assert!(Arc::ptr_eq(scan.plan(), source.table().plan()));
+        assert_eq!(source.output_partitions, 2);
         assert_eq!(scan.options().max_scan_lazy_scouts, 1);
+        assert_eq!(scan.options().max_concurrent_lazy_scouts, 1);
         assert!(state.announce_scope.lock().is_none());
     }
+    dynamic.update(Arc::new(BinaryExpr::new(
+        id,
+        Operator::Lt,
+        physical_lit(3_i64),
+    )))?;
     for entry in &entries {
         store.put(&entry.path, bytes.clone().into()).await?;
     }
     let batches = collect(plan, ctx.task_ctx()).await?;
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+    let batches = collect(live, ctx.task_ctx()).await?;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    for batch in batches {
+        assert_eq!(
+            batch.column(0).as_ref(),
+            &Int64Array::from(vec![2_i64; batch.num_rows()])
+        );
+    }
 
     let wrong = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
     let provider = ScandalTableProvider::try_from_lazy_files(
@@ -95,26 +128,35 @@ async fn exact_lazy_directory_opens_files_only_in_workers() -> Result<(), Box<dy
 }
 
 #[tokio::test]
-async fn aggregate_keeps_dynamic_and_static_filters_in_partial_zone()
+async fn lazy_reductions_keep_dynamic_and_static_filters_in_partial_zones()
 -> Result<(), Box<dyn std::error::Error>> {
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
         vec![Arc::new(Int64Array::from(vec![1_i64, 2, 3]))],
     )?;
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("ids.parquet");
-    let mut writer =
-        ArrowWriter::try_new(std::fs::File::create(&path)?, Arc::clone(&schema), None)?;
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, Arc::clone(&schema), None)?;
     writer.write(&batch)?;
     writer.close()?;
-
-    let provider = ScandalTableProvider::try_from_local_path(
+    let size = u64::try_from(bytes.len())?;
+    let store = Arc::new(InMemory::new());
+    let entries = [
+        ScandalObjectEntry::with_size("a.parquet", size),
+        ScandalObjectEntry::with_size("b.parquet", size),
+    ];
+    for entry in &entries {
+        store.put(&entry.path, bytes.clone().into()).await?;
+    }
+    let provider = ScandalTableProvider::try_from_lazy_files(
         ScandalFormat::Parquet,
-        path,
-        ScandalTableConfig::new(),
-    )
-    .await?;
+        Arc::clone(&schema),
+        store,
+        entries,
+        ScandalTableConfig::new()
+            .with_exact_lazy_schema(true)
+            .with_lazy_footer_concurrency(1),
+    )?;
     let ctx = SessionContext::new();
     let plan = provider
         .scan(&ctx.state(), None, &[col("id").gt(lit(1_i64))], None)
@@ -130,9 +172,10 @@ async fn aggregate_keeps_dynamic_and_static_filters_in_partial_zone()
         vec![Arc::clone(&id)],
         Arc::new(BinaryExpr::new(id, Operator::Lt, physical_lit(3_i64))),
     ));
-    let source = exec.clone_with_table_filters(exec.pushed_predicates().to_vec(), vec![dynamic]);
+    let source =
+        Arc::new(exec.clone_with_table_filters(exec.pushed_predicates().to_vec(), vec![dynamic]));
     let aggregate = ScandalAggExec::new(
-        Arc::new(source),
+        Arc::clone(&source),
         AggregateMode::Single,
         vec![ScandalAggExpr::CountStar],
         Arc::new(Schema::new(vec![Field::new(
@@ -146,8 +189,36 @@ async fn aggregate_keeps_dynamic_and_static_filters_in_partial_zone()
     assert_eq!(batches.len(), 1);
     assert_eq!(
         batches[0].column(0).as_ref(),
-        &Int64Array::from(vec![1_i64])
+        &Int64Array::from(vec![2_i64])
     );
+
+    let grouped = ScandalGroupByExec::new(
+        source,
+        get_item("id", root()),
+        Some(FieldId(0)),
+        Arc::from([FieldId(0)]),
+        vec![ScandalAggExpr::CountStar],
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("count", DataType::Int64, false),
+        ])),
+        2,
+    );
+    let batches = collect(Arc::new(grouped), ctx.task_ctx()).await?;
+    let mut total = 0_i64;
+    for batch in batches {
+        assert_eq!(
+            batch.column(0).as_ref(),
+            &Int64Array::from(vec![2_i64; batch.num_rows()])
+        );
+        let counts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or("expected counts")?;
+        total += counts.values().iter().sum::<i64>();
+    }
+    assert_eq!(total, 2);
     Ok(())
 }
 
@@ -231,4 +302,52 @@ impl scandal::plan::PlanSequence for BrokenSequence {
 fn topk_cannot_sort_only_the_successfully_materialized_children() {
     let root = Arc::new(scandal::plan::Plan::Sequence(Arc::new(BrokenSequence)));
     assert!(super::announce::topk_units(&root).is_err());
+}
+
+#[tokio::test]
+async fn coalescing_gap_does_not_replan_the_scan() -> Result<(), Box<dyn std::error::Error>> {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(vec![1_i64, 2, 3]))],
+    )?;
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, schema, None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let entry = ScandalObjectEntry::with_size("same.parquet", bytes.len() as u64);
+    store.put(&entry.path, bytes.into()).await?;
+    let ctx = SessionContext::new();
+    let mut observations = Vec::new();
+    for distance in [255 * 1024, 256 * 1024] {
+        let provider = ScandalTableProvider::try_from_object_store(
+            ScandalFormat::Parquet,
+            Arc::clone(&store),
+            [entry.clone()],
+            ScandalTableConfig::new()
+                .with_coalesce(CoalesceConfig::new(distance, 16 * 1024 * 1024)),
+        )
+        .await?;
+        let plan = provider.scan(&ctx.state(), None, &[], None).await?;
+        let exec = (plan.as_ref() as &dyn Any)
+            .downcast_ref::<ScandalExec>()
+            .ok_or("expected ScandalExec")?;
+        let opened = exec.open_plan_with_zone_cols(&[]).await?;
+        assert_eq!(
+            opened.scheduler.object_rtt_ns_hint(),
+            ObjectLatencyProfile::object_store().rtt_ns,
+        );
+        let cell = Arc::clone(&exec.shared_state.lock());
+        let state = cell.get_or_try_init(|| exec.init_shared_state()).await?;
+        observations.push((
+            opened.request.tuning.coarse_morsels,
+            opened.parts.len(),
+            state.announce_scope.lock().is_some(),
+        ));
+        let batches = collect(plan, ctx.task_ctx()).await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+    }
+    assert_eq!(observations[0], observations[1]);
+    Ok(())
 }

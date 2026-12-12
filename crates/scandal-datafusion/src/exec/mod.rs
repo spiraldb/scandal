@@ -25,14 +25,14 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use futures::TryStreamExt;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
+use scandal::ScanKvCache;
 use scandal::compile::Blueprint;
 use scandal::format::{
     OrderedScanHint, PrunedZones, ScanNeeds, ScanRequest, ScanTuning, ZoneOrderHint,
 };
 use scandal::io::{IoIntent, IoLimits, IoScheduler};
 use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan};
-use scandal::scan::{OrderMode, Scan, ScanAdmission};
-use scandal::{ScanKvCache, ScanOptions};
+use scandal::scan::{OrderMode, ScanAdmission};
 use scandal_tokio::SharedIoPump;
 use tokio::sync::OnceCell;
 use vortex_array::dtype::DType;
@@ -54,6 +54,7 @@ use crate::provider::{
 mod announce;
 pub mod arrow_stream;
 mod open_file;
+mod opened_plan;
 mod shared;
 mod stream;
 #[cfg(test)]
@@ -61,6 +62,7 @@ mod tests;
 
 use announce::*;
 use open_file::FilePlanner;
+use opened_plan::{OpenedPlan, ScanInput};
 pub use shared::ScandalExecTelemetry;
 pub(crate) use shared::{ExecStreamTicket, GlobalScanCounters, SharedScanState, StreamSlotTracker};
 pub(crate) use stream::reconcile_batch;
@@ -87,35 +89,6 @@ impl OrderedScanSpec {
 /// Compiles a scan's blueprint for rows of a type, filtered by pushed predicates.
 type CompileBlueprint<'a> =
     dyn Fn(&DType, &[PushedPredicate]) -> DFResult<Arc<Blueprint>> + Send + Sync + 'a;
-
-/// Only a regular stream can consume a directory whose parts have no row offsets yet.
-enum PlanConsumer<'a> {
-    Stream,
-    Custom(&'a CompileBlueprint<'a>),
-}
-
-/// The table planned for one scan: the plans of its parts in its row domain, the plan the scan
-/// runs over them, and the request both were planned for.
-pub(crate) struct OpenedPlan {
-    /// The plan the scan runs. For per-type aggregates only its schema is used.
-    pub(crate) root: Arc<Plan>,
-    /// The plans of the table's parts that kept rows, in row order.
-    pub(crate) parts: Vec<Arc<Plan>>,
-    /// The request the parts were planned for, which the scan runs: its blueprint, needs, tuning and
-    /// pruned-zone counter.
-    pub(crate) request: Arc<ScanRequest>,
-    /// Inputs to the custom compiler, including live predicates. Only needed
-    /// while rebinding a heterogeneous table's remaining physical types.
-    pub(crate) predicates: Vec<PushedPredicate>,
-    /// The columns the plan opened.
-    pub(crate) open_cols: ColMask,
-    pub(crate) scheduler: Arc<IoScheduler>,
-    pub(crate) pump: Arc<SharedIoPump>,
-    /// Whether reads coalesce over cloud-sized gaps.
-    pub(crate) is_cloud_coalesced: bool,
-    /// Scan-wide footer budget when stream workers open the directory themselves.
-    lazy_footer_budget: Option<usize>,
-}
 
 #[derive(Debug)]
 pub struct ScandalExec {
@@ -721,14 +694,13 @@ impl ScandalExec {
     pub(crate) async fn open_plan_with_zone_cols(
         &self,
         extra_zone_cols: &[FieldId],
-        one_zone_per_morsel: bool,
     ) -> DFResult<OpenedPlan> {
         self.open_plan_with_zone_cols_and_dyn_pruning(
             extra_zone_cols,
             &[],
-            one_zone_per_morsel,
+            self.output_partitions,
             &OpenTimeDynamicPruning::default(),
-            PlanConsumer::Stream,
+            None,
         )
         .await
     }
@@ -739,7 +711,7 @@ impl ScandalExec {
         &self,
         extra_zone_cols: &[FieldId],
         extra_dict_cols: &[FieldId],
-        one_zone_per_morsel: bool,
+        workers: usize,
         open_dyn: &OpenTimeDynamicPruning,
         compile_bp: F,
     ) -> DFResult<OpenedPlan>
@@ -749,9 +721,9 @@ impl ScandalExec {
         self.open_plan_with_zone_cols_and_dyn_pruning(
             extra_zone_cols,
             extra_dict_cols,
-            one_zone_per_morsel,
+            workers,
             open_dyn,
-            PlanConsumer::Custom(&compile_bp),
+            Some(&compile_bp),
         )
         .await
     }
@@ -760,15 +732,16 @@ impl ScandalExec {
         &self,
         extra_zone_cols: &[FieldId],
         extra_dict_cols: &[FieldId],
-        one_zone_per_morsel: bool,
+        workers: usize,
         open_dyn: &OpenTimeDynamicPruning,
-        consumer: PlanConsumer<'_>,
+        custom_compile_bp: Option<&CompileBlueprint<'_>>,
     ) -> DFResult<OpenedPlan> {
-        let custom_compile_bp = match consumer {
-            PlanConsumer::Custom(compile) => Some(compile),
-            PlanConsumer::Stream => None,
-        };
-        let mut zone_cols = extra_zone_cols.to_vec();
+        let mut zone_cols = extract_dynamic_field_ids(
+            &self.dynamic_filters,
+            &self.projection,
+            self.table_schema.as_ref(),
+        );
+        zone_cols.extend_from_slice(extra_zone_cols);
         if let Some((sort_col, _)) = self.zone_sort_order
             && !zone_cols.contains(&sort_col)
         {
@@ -797,7 +770,7 @@ impl ScandalExec {
         let index_probes = runtime_bloom_opt
             .as_ref()
             .map_or_else(Default::default, |rb| rb.index_probes());
-        let one_zone = one_zone_per_morsel || is_ordered_scan || has_runtime_bloom;
+        let one_zone = is_ordered_scan || has_runtime_bloom;
 
         let base_table_dtype = self
             .vortex_session
@@ -891,7 +864,9 @@ impl ScandalExec {
         } else {
             self.config.effective_coalesce(&self.storage)
         };
-        let is_cloud_coalesced = coalesce.is_some_and(|c| c.distance >= 256 * 1024);
+        // Coalescing controls which address gaps the host can bridge. Use
+        // the same backend classification as scheduler limits for defaults.
+        let local = self.storage.is_local();
         let rt_opt = self.config.runtime.clone();
         let _rt_guard = rt_opt.as_ref().map(|rt| rt.acquire_io_guard());
 
@@ -900,7 +875,7 @@ impl ScandalExec {
         } else {
             let effective_limits = if let Some(limits) = self.config.io_limits {
                 limits
-            } else if self.storage.is_local() {
+            } else if local {
                 IoLimits::unlimited()
             } else {
                 let nfiles = self.storage.num_files().max(1);
@@ -935,15 +910,13 @@ impl ScandalExec {
             };
             pruned.record(0, pruned_est);
             return Ok(OpenedPlan {
-                root: empty_plan,
-                lazy_footer_budget: None,
+                input: ScanInput::Direct(empty_plan),
                 parts: Vec::new(),
                 predicates: all_preds,
                 request: Arc::new(ScanRequest::new(blueprint).with_pruned(pruned)),
                 open_cols,
                 scheduler,
                 pump,
-                is_cloud_coalesced,
             });
         }
 
@@ -967,11 +940,11 @@ impl ScandalExec {
                 row_address: with_row_addr,
             })
             .with_tuning(ScanTuning {
-                expected_workers: self.output_partitions,
+                expected_workers: workers,
                 target_morsel_rows: self.config.target_morsel_rows,
-                coarse_morsels: is_cloud_coalesced,
+                coarse_morsels: !local,
                 random_access: false,
-                zone_aggregation: one_zone_per_morsel,
+                zone_aggregation: false,
                 dict_cols: extra_dict_cols.to_vec(),
             });
         if has_runtime_bloom {
@@ -996,30 +969,28 @@ impl ScandalExec {
         // Exact lazy directories build a concat of direct lazy file nodes for multiple
         // files. Only those runs share admission across partitions.
         let footer_budget = self.config.lazy_footer_concurrency.max(1);
-        if matches!(consumer, PlanConsumer::Stream)
-            && self.lazy_files
-            && self.dynamic_filters.is_empty()
-            && self.table.lazy_layout().is_some()
+        if self.lazy_files
+            && let Some(layout) = self.table.lazy_layout()
             && !self.table.may_have_deletes()
             && self.order_mode == OrderMode::Unordered
             && self.zone_sort_order.is_none()
             && !one_zone
             && !with_row_addr
-            && self.table.plan().dtype() == &schema_fallback_dtype
-            && (matches!(self.table.plan().as_ref(), Plan::Concat(_))
-                || self.output_partitions <= footer_budget)
+            && layout.dtype() == &schema_fallback_dtype
+            && (matches!(self.table.plan().as_ref(), Plan::Concat(_)) || workers <= footer_budget)
         {
             // Unopened files may estimate zero rows. Only expansion knows what survives.
             return Ok(OpenedPlan {
-                root: Arc::clone(self.table.plan()),
+                input: ScanInput::Directory {
+                    layout: layout.clone(),
+                    footer_budget,
+                },
                 parts: Vec::new(),
                 predicates: all_preds,
                 request: file_request,
                 open_cols,
                 scheduler,
                 pump,
-                is_cloud_coalesced,
-                lazy_footer_budget: Some(footer_budget),
             });
         }
         let planner = Arc::new(
@@ -1071,10 +1042,7 @@ impl ScandalExec {
             let children = if is_ordered_scan {
                 flatten_multi_file_morsels(live_file_plans, false)
             } else if !one_zone {
-                flatten_multi_file_morsels(
-                    live_file_plans,
-                    is_cloud_coalesced && self.limit.is_none(),
-                )
+                flatten_multi_file_morsels(live_file_plans, !local && self.limit.is_none())
             } else {
                 live_file_plans
             };
@@ -1103,79 +1071,64 @@ impl ScandalExec {
         }
 
         Ok(OpenedPlan {
-            root: root_plan,
+            input: ScanInput::Direct(root_plan),
             predicates: all_preds,
-            lazy_footer_budget: None,
             parts,
             request,
             open_cols,
             scheduler,
             pump,
-            is_cloud_coalesced,
         })
     }
 
     async fn init_shared_state(&self) -> DFResult<SharedScanState> {
-        let dyn_field_ids = extract_dynamic_field_ids(
-            &self.dynamic_filters,
-            &self.projection,
-            self.table_schema.as_ref(),
-        );
         let open_dyn = extract_open_time_dynamic_pruning(&self.dynamic_filters);
-        let OpenedPlan {
-            root: root_plan,
-            request,
-            open_cols,
-            scheduler,
-            pump,
-            is_cloud_coalesced,
-            lazy_footer_budget,
-            ..
-        } = self
+        let opened = self
             .open_plan_with_zone_cols_and_dyn_pruning(
-                &dyn_field_ids,
                 &[],
-                false,
+                &[],
+                self.output_partitions,
                 &open_dyn,
-                PlanConsumer::Stream,
+                None,
             )
             .await?;
-
-        let should_announce = lazy_footer_budget.is_none()
-            && is_cloud_coalesced
+        let root_plan = opened.input.root();
+        let scheduler = &opened.scheduler;
+        let open_cols = &opened.open_cols;
+        let should_announce = matches!(opened.input, ScanInput::Direct(_))
+            && !self.storage.is_local()
             && self.limit.is_none()
             && self.zone_sort_order.is_none()
             && self.runtime_bloom.is_none()
             && self.config.vortex_bloom_index.is_none()
             && self.order_mode == OrderMode::Unordered;
         let should_cloud_prefetch_all = should_announce
-            && is_cloud_coalesced
             && !open_dyn.has_unresolved
-            && request.blueprint().conjuncts().is_empty()
+            && opened.request.blueprint().conjuncts().is_empty()
             && self.config.runtime.is_none()
             && self.config.segment_budget_bytes.is_none();
         let announce_scope = if should_announce {
             let scope = scheduler.scope();
             let mut announce_session = scheduler.session(&scope);
             let _ = announce_generic_plan_reads(
-                &root_plan,
-                &open_cols,
-                &scheduler,
+                root_plan,
+                open_cols,
+                scheduler,
                 &mut announce_session,
                 &scope,
             );
             if should_cloud_prefetch_all {
                 let staged = stage_generic_plan_reads(
-                    &root_plan,
-                    &open_cols,
+                    root_plan,
+                    open_cols,
                     IoIntent::Prefetch,
-                    &scheduler,
+                    scheduler,
                     &mut announce_session,
                     &scope,
                 )
                 .unwrap_or(0);
                 if staged > 0 {
-                    pump.kick();
+                    opened.pump.kick();
                 }
             }
             Some(scope)
@@ -1183,52 +1136,25 @@ impl ScandalExec {
             None
         };
 
-        let expected_workers = self.output_partitions.max(1);
-        let mut scan_options = ScanOptions::new();
-        if let Some(budget) = lazy_footer_budget {
-            // An executor can start partitions late. Let the workers that are
-            // actually polling borrow idle slots from the same scan-wide pool.
-            scan_options = scan_options
-                .with_max_concurrent_lazy_scouts(budget)
-                .with_max_scan_lazy_scouts(budget);
-        }
-        if let Some(kv) = self.kv_cache.as_ref() {
-            scan_options = scan_options.with_kv_cache(Arc::clone(kv));
-        }
-        // Runtime bloom counters are owned by a particular join. Keep those
-        // execution bindings on the direct path together with expanded parts.
-        let mut scan = if lazy_footer_budget.is_some()
-            && request.index_probes.is_none()
-            && let Some(layout) = self.table.lazy_layout()
-        {
-            layout
-                .plan(request, self.order_mode)
-                .map_err(vortex_to_df_err)?
-                .start(Arc::clone(&scheduler))
-        } else {
-            Scan::open_with_scheduler(root_plan, request, Arc::clone(&scheduler), self.order_mode)
-        }
-        .with_options(scan_options)
-        .with_session(self.vortex_session.clone())
-        .with_expected_workers(expected_workers);
+        let mut builder = opened.scan_builder(self, self.order_mode)?;
         if self
             .ordered_sort_spec
             .as_ref()
             .is_some_and(|s| s.verify_intra_zone)
         {
-            scan = scan.with_chunking(scandal::plan::Chunking::Aligned {
+            builder = builder.with_chunking(scandal::plan::Chunking::Aligned {
                 max_rows: usize::MAX,
             });
         }
         if let Some(lim) = self.limit {
-            scan = scan.with_row_limit(u64::try_from(lim).unwrap_or(u64::MAX));
+            builder = builder.with_row_limit(u64::try_from(lim).unwrap_or(u64::MAX));
         }
-        let scan = Arc::new(scan);
+        let scan = Arc::new(builder.start());
 
         Ok(SharedScanState {
             scan: Mutex::new(Some(scan)),
             final_telemetry: Mutex::new(None),
-            pump,
+            pump: opened.pump,
             announce_scope: Mutex::new(announce_scope),
         })
     }

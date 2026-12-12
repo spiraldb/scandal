@@ -212,7 +212,7 @@ impl IoScheduler {
                                         immediate_hits.push((
                                             req.request_id,
                                             batch_opt.take(),
-                                            Ok(buf_clone),
+                                            Ok((buf_clone, req_align)),
                                         ));
                                     } else if !entry.retainers.contains(&scope_id) {
                                         entry.retainers.push(scope_id);
@@ -229,6 +229,7 @@ impl IoScheduler {
                                             }
                                         };
                                         entry.fetches.push(FetchWaiter {
+                                            alignment: req_align,
                                             session_id,
                                             scope_id,
                                             request_id: req.request_id,
@@ -249,6 +250,7 @@ impl IoScheduler {
                                             }
                                         };
                                         entry.fetches.push(FetchWaiter {
+                                            alignment: req_align,
                                             session_id,
                                             scope_id,
                                             request_id: req.request_id,
@@ -307,7 +309,7 @@ impl IoScheduler {
                                     immediate_hits.push((
                                         req.request_id,
                                         batch_opt.take(),
-                                        Ok(sliced),
+                                        Ok((sliced, alignment)),
                                     ));
                                     continue;
                                 }
@@ -333,6 +335,7 @@ impl IoScheduler {
                                     None => CompletionSink::Inbox(Arc::clone(&session.inbox)),
                                 };
                                 fetches.push(FetchWaiter {
+                                    alignment: req_align,
                                     session_id,
                                     scope_id,
                                     request_id: req.request_id,
@@ -380,6 +383,11 @@ impl IoScheduler {
             session.flushing.clear();
 
             for (req_id, batch_slot, res) in immediate_hits {
+                // Announcements can raise the demand's alignment without changing
+                // its held handle. Check the actual handle, and copy only after
+                // releasing the shard lock.
+                let res =
+                    res.and_then(|(buffer, alignment)| Self::aligned_handle(buffer, alignment));
                 session.deliver_immediate(req_id, batch_slot, res);
             }
         }

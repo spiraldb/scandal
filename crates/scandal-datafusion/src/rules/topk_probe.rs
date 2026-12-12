@@ -1077,17 +1077,8 @@ impl PlanSequence for RowAddressSequence {
 
     fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
         let r = self.inner.child_row_range(idx);
-        let stripped_query = query.map(|q| {
-            let filtered_masks: Vec<FieldMask> = q
-                .field_masks
-                .iter()
-                .filter(|m| !mask_targets_virtual_row_addr(m))
-                .cloned()
-                .collect();
-            let mut copy = q.clone();
-            copy.field_masks = filtered_masks;
-            copy
-        });
+        let stripped_query =
+            query.map(|q| q.clone().without_virtual_field_mask(ROW_ADDR_ROW_IDX_COL));
         let child = self.inner.materialize(idx, stripped_query.as_ref())?;
         wrap_plan_with_row_address(child, self.base_row + r.start)
     }

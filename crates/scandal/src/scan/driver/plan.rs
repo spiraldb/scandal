@@ -5,24 +5,25 @@ use std::sync::Arc;
 
 use vortex_error::{VortexResult, vortex_bail};
 
-use crate::format::{IndexProbeCounters, KeepOpened, Layout, ScanRequest, ScanSpec};
+use crate::format::{Layout, ScanRequest, ScanSpec};
 use crate::io::IoScheduler;
-use crate::plan::{Emit, Plan, PlanSequence, RowDomain, SeekGranularity};
+use crate::plan::{Emit, Plan, RowDomain};
 use crate::scan::compute::expr_contains_row_idx;
 use crate::scan::frontier::{ConcatRun, Frontier, Scout};
 
-use super::{OrderMode, PriorityOrder, ReversedPlanSequence, Scan};
+use super::builder::RequestSource;
+use super::{OrderMode, PriorityOrder, Scan, ScanBuilder};
 
 /// A query over one immutable physical snapshot. Clones share expressions
 /// (including live dynamic inputs) and metadata. Execution state is allocated
-/// only by [`Self::start`]. Construct a new plan for independent dynamic inputs.
+/// at start. Construct a new plan for independent dynamic inputs.
 ///
 /// The request's counters are execution bindings. Enabling probes here requests
 /// fresh counters for each start, readable through [`Scan::index_probes`].
 #[derive(Clone, Debug)]
 pub struct ScanPlan {
     shape: ScanShape,
-    spec: ScanSpec,
+    spec: Arc<ScanSpec>,
     probe_indexes: bool,
 }
 
@@ -53,6 +54,9 @@ impl Emit {
 impl ScanRequest {
     /// Establish the same positional contract for reusable and direct roots.
     pub(super) fn bind_root(&mut self, root: &Plan, order: OrderMode) -> Result<(), &'static str> {
+        if self.is_region() {
+            return Err("cannot start a root scan from a narrowed format view");
+        }
         if let Some((_, aggs)) = self.blueprint.group_by()
             && aggs.iter().any(|req| req.partial_dtype().is_none())
         {
@@ -95,7 +99,7 @@ impl Layout {
         let probe_indexes = request.index_probes.is_some();
         Ok(ScanPlan {
             shape: ScanShape::new(Arc::clone(self.root()), order_mode),
-            spec: request.spec,
+            spec: Arc::new(request.spec),
             probe_indexes,
         })
     }
@@ -124,29 +128,22 @@ impl ScanPlan {
         self
     }
 
+    /// Configure one execution without capturing dynamic inputs or opening files.
+    pub fn builder(&self, scheduler: Arc<IoScheduler>) -> ScanBuilder {
+        ScanBuilder::new(
+            self.shape.clone(),
+            RequestSource::Reusable {
+                spec: Arc::clone(&self.spec),
+                probe_indexes: self.probe_indexes,
+            },
+            scheduler,
+        )
+    }
+
     /// Start one execution against the host's scheduler.
     #[must_use]
     pub fn start(&self, scheduler: Arc<IoScheduler>) -> Scan {
-        self.bind(scheduler, None)
-    }
-
-    /// Cache opened file metadata in this host for the lifetime of this execution.
-    #[must_use]
-    pub fn start_with_keep_opened(
-        &self,
-        scheduler: Arc<IoScheduler>,
-        keep: Arc<dyn KeepOpened>,
-    ) -> Scan {
-        self.bind(scheduler, Some(keep))
-    }
-
-    fn bind(&self, scheduler: Arc<IoScheduler>, keep: Option<Arc<dyn KeepOpened>>) -> Scan {
-        let mut request = self.spec.clone().bind();
-        request.keep_opened = keep;
-        request.index_probes = self
-            .probe_indexes
-            .then(|| Arc::new(IndexProbeCounters::default()));
-        Scan::bind(self.shape.clone(), Arc::new(request), scheduler)
+        self.builder(scheduler).start()
     }
 }
 
@@ -164,44 +161,21 @@ impl ScanShape {
         let plan = &self.root;
         let reverse_rows = self.order_mode == OrderMode::Reverse && !reduction;
         let frontier = Arc::new(Frontier::new());
-        let publish = |run: Arc<ConcatRun>| {
+        if plan.is_proven_empty() {
+            return frontier;
+        }
+        if let Some(run) = ConcatRun::for_plan(0, plan, reverse_rows, self.priority_order.as_ref())
+        {
             if (reduction || !self.order_mode.requires_order_buffer()) && run.needs_admission() {
-                frontier.push_discovery(run);
+                frontier.push_discovery(Arc::new(run));
             } else {
-                frontier.push_concat_run(run);
+                frontier.push_concat_run(Arc::new(run));
             }
-        };
-        let rows = plan.row_count();
-        if !plan.is_proven_empty() {
-            if let Plan::Sequence(seq) = plan.as_ref()
-                && seq.region_count() > 1
-            {
-                let eff_seq: Arc<dyn PlanSequence> = if reverse_rows {
-                    Arc::new(ReversedPlanSequence::new(Arc::clone(seq)))
-                } else {
-                    Arc::clone(seq)
-                };
-                publish(Arc::new(ConcatRun::from_sequence(
-                    0,
-                    eff_seq,
-                    SeekGranularity::Row,
-                )));
-            } else if let Plan::Concat(children) = plan.as_ref()
-                && children.len() > 1
-            {
-                publish(Arc::new(ConcatRun::from_concat(
-                    0,
-                    children,
-                    reverse_rows,
-                    self.priority_order.as_ref(),
-                    SeekGranularity::Row,
-                )));
-            } else {
-                frontier.push_scout(Scout {
-                    row_range: 0..rows,
-                    plan: Arc::clone(plan),
-                });
-            }
+        } else {
+            frontier.push_scout(Scout {
+                row_range: 0..plan.row_count(),
+                plan: Arc::clone(plan),
+            });
         }
         frontier
     }

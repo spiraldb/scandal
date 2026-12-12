@@ -201,13 +201,14 @@ fn replay(seed: u64, cancel: bool) -> VortexResult<()> {
     let predicate = lt(col("score"), lit(threshold)).bind(plan.dtype())?;
     let projection = ColMask::from_indices(vec![FieldId(1)]);
     let blueprint = Blueprint::compile(plan.dtype(), Some(predicate), projection)?;
-    let scan = Scan::open_with_scheduler(
+    let scan = Scan::builder_with_scheduler(
         plan,
         ScanRequest::new(Arc::new(blueprint)),
         Arc::clone(&scheduler),
         order,
     )
-    .with_options(ScanOptions::new().with_expected_workers(workers));
+    .with_options(ScanOptions::new().with_expected_workers(workers))
+    .start();
     let mut active: Vec<_> = (0..workers).map(|_| scan.worker()).collect();
     let mut pending = Vec::new();
     let mut actual = Vec::new();

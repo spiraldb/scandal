@@ -753,13 +753,14 @@ async fn bench_full_scan_single_pass(
 
     let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask)?);
     let scan = Arc::new(
-        Scan::open_with_scheduler(
+        Scan::builder_with_scheduler(
             plan,
             ScanRequest::new(bp),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )
-        .with_session(session.clone()),
+        .with_session(session.clone())
+        .start(),
     );
 
     let num_workers = 8usize;

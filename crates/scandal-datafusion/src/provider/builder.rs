@@ -14,6 +14,7 @@ use object_store::ObjectStoreExt;
 use rustc_hash::FxHashMap;
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{CoalesceConfig, IoScheduler, ObjectId, ObjectSpec};
+use scandal::kernel::ObjectLatencyProfile;
 use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId,
@@ -40,12 +41,10 @@ pub(crate) fn register_storage_objects(
             let mut specs = Vec::with_capacity(files.len());
             for entry in files.iter() {
                 let identity = local_file_object_identity(&entry.path);
-                let obj_id = scheduler.register(ObjectSpec::new(
-                    identity.clone(),
-                    128,
-                    coalesce,
-                    Some(entry.len),
-                ));
+                let obj_id = scheduler.register_with_default_latency(
+                    ObjectSpec::new(identity.clone(), 128, coalesce, Some(entry.len)),
+                    ObjectLatencyProfile::nvme(),
+                );
                 driver.insert(obj_id, Arc::clone(&entry.file), entry.len);
                 specs.push((obj_id, Some(entry.len), identity));
             }
@@ -61,12 +60,10 @@ pub(crate) fn register_storage_objects(
             let driver = ObjectStoreDriver::new(Arc::clone(store), rt_handle);
             let mut register = |entry: &ScandalObjectEntry| {
                 let identity = entry.object_identity();
-                let obj_id = scheduler.register(ObjectSpec::new(
-                    identity.clone(),
-                    128,
-                    coalesce,
-                    entry.size,
-                ));
+                let obj_id = scheduler.register_with_default_latency(
+                    ObjectSpec::new(identity.clone(), 128, coalesce, entry.size),
+                    ObjectLatencyProfile::object_store(),
+                );
                 driver.register_path(obj_id, entry.path.clone());
                 (obj_id, entry.size, identity)
             };
