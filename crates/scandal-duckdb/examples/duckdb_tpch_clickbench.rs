@@ -1,10 +1,16 @@
 //! 6-Way DuckDB v2.0 TPC-H (SF=1, 22q) & ClickBench (10M rows, 9q) Sweep (NVMe):
 //! 1. `duckdb-pq`      : Native DuckDB `read_parquet`
-//! 2. `scandal-pq`     : `scandal_parquet` (`ScanEngineMode::V3`, no opt rules)
-//! 3. `scandal-pq+opt` : `scandal_parquet` (`ScanEngineMode::V3Opt`, with opt rules)
+//! 2. `scandal-pq`     : `scandal_parquet` (`ScanEngineMode::V3`)
+//! 3. `scandal-pq+opt` : `scandal_parquet` (`ScanEngineMode::V3Opt`)
 //! 4. `vortex-v1`      : `read_vortex` (`ScanEngineMode::V1`, upstream baseline)
-//! 5. `scandal-vx`     : `read_vortex` (`ScanEngineMode::V3`, no opt rules)
-//! 6. `scandal-vx+opt` : `read_vortex` (`ScanEngineMode::V3Opt`, with opt rules)
+//! 5. `scandal-vx`     : `read_vortex` (`ScanEngineMode::V3`)
+//! 6. `scandal-vx+opt` : `read_vortex` (`ScanEngineMode::V3Opt`)
+//!
+//! V3Opt also enables UNNEST pushdown. These queries have no UNNEST, so the two
+//! Scandal modes provide a repeatability control. Both can push aggregates.
+//! Use `--query Q1,Q6,CB-Q23` to select queries by their printed labels.
+//! Each sample times DuckDB through materialization. We check every result
+//! against the native Parquet warmup after stopping the timer.
 
 #![allow(clippy::use_debug, reason = "benchmark harness prints debug output")]
 #![allow(clippy::print_stdout, reason = "benchmark harness prints results")]
@@ -14,7 +20,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use scandal_duckdb::{ConnectionRef, Database, ExtractedValue as Cell, ScanEngineMode};
+use scandal_duckdb::{Database, ExtractedValue as Cell, QueryResult, ScanEngineMode};
 use vortex_error::{VortexResult, vortex_bail};
 
 const TPCH_TABLES: [&str; 8] = [
@@ -461,15 +467,14 @@ fn clickbench_queries() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-struct Warmup {
+struct Answer {
     columns: u64,
     rows: u64,
     cells: Vec<Cell>,
 }
 
-impl Warmup {
-    fn collect(conn: &ConnectionRef, sql: &str, qid: &str, engine: &str) -> VortexResult<Self> {
-        let result = conn.query(sql)?;
+impl Answer {
+    fn collect(result: QueryResult, qid: &str, engine: &str) -> VortexResult<Self> {
         let columns = result.column_count();
         let mut cells = Vec::new();
         let mut rows = 0;
@@ -565,34 +570,6 @@ fn close(a: f64, b: f64, tolerance: f64) -> bool {
         || (a.is_finite() && b.is_finite() && (a - b).abs() <= tolerance * a.abs().max(1.0))
 }
 
-fn run_query_rows(conn: &ConnectionRef, sql: &str) -> VortexResult<u64> {
-    let result = conn.query(sql)?;
-    let mut rows = 0u64;
-    for chunk in result {
-        rows += chunk.len();
-    }
-    Ok(rows)
-}
-
-fn bench_query(
-    conn: &ConnectionRef,
-    sql: &str,
-    iters: usize,
-    warmup_rows: u64,
-) -> VortexResult<Vec<f64>> {
-    let mut samples = Vec::with_capacity(iters);
-    for _ in 0..iters {
-        let start = Instant::now();
-        let rows = run_query_rows(conn, sql)?;
-        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-        if rows != warmup_rows {
-            vortex_bail!("non-deterministic row count: {rows} vs {warmup_rows}");
-        }
-        samples.push(elapsed_ms);
-    }
-    Ok(samples)
-}
-
 fn run_suite(
     suite_name: &str,
     tables: &[(&str, PathBuf, PathBuf)],
@@ -600,7 +577,10 @@ fn run_suite(
     threads: usize,
     iters: usize,
 ) -> VortexResult<()> {
-    println!("\n=== DuckDB v2.0 {suite_name} (threads={threads}, iters={iters}, med ms) ===");
+    let count = queries.len();
+    println!(
+        "\n=== DuckDB v2.0 {suite_name} ({count}q) (threads={threads}, iters={iters}, med ms) ==="
+    );
     println!(
         "{:<7} | {:>9} | {:>10} | {:>14} | {:>9} | {:>10} | {:>14} | {:>7} | {:>7}",
         "query", "dk-pq", "sc-pq", "sc-pq+opt", "vx-v1", "sc-vx", "sc-vx+opt", "dk/pq+", "v1/vx+"
@@ -630,19 +610,29 @@ fn run_suite(
         let mut native = None;
         for (idx, (engine, _db, conn)) in dbs.iter().enumerate() {
             scandal_duckdb::set_scan_mode(engine.mode());
-            let warmup = Warmup::collect(conn, sql, qid, engine.label())?;
-            let rows = warmup.rows;
+            let label = engine.label();
+            let warmup = Answer::collect(conn.query(sql)?, qid, label)?;
             if *engine == Engine::DuckDbPq {
                 native = Some(warmup);
             } else if let Some(expected) = &native {
-                expected.verify(&warmup, qid, engine.label())?;
-            } else {
+                expected.verify(&warmup, qid, label)?;
+            }
+            let Some(expected) = &native else {
                 vortex_bail!("native DuckDB must run first");
+            };
+
+            let mut samples = Vec::with_capacity(iters);
+            for iteration in 1..=iters {
+                let start = Instant::now();
+                // duckdb_query returns the complete materialized result.
+                let result = conn.query(sql)?;
+                let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                let sample = format!("{label} iteration {iteration}");
+                let actual = Answer::collect(result, qid, &sample)?;
+                expected.verify(&actual, qid, &sample)?;
+                samples.push(elapsed_ms);
             }
-            let mut samples = bench_query(conn, sql, iters, rows)?;
-            if std::env::var_os("SCANDAL_RAW_SAMPLES").is_some() {
-                eprintln!("{qid} {} samples_ms={samples:?}", engine.label());
-            }
+            eprintln!("{qid} {label} samples_ms={samples:?}");
             samples.sort_by(f64::total_cmp);
             let med_ms = samples[samples.len() / 2];
             times[idx] = med_ms;
@@ -663,7 +653,7 @@ fn run_suite(
         );
     }
 
-    let count = queries.len() as f64;
+    let count = count as f64;
     let gms: Vec<f64> = log_sums.iter().map(|ls| (ls / count).exp()).collect();
     println!("{}", "-".repeat(107));
     println!(
@@ -697,6 +687,7 @@ fn main() -> VortexResult<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut threads = 16usize;
     let mut iters = 3usize;
+    let mut selected = Vec::new();
     let mut suite = "all".to_owned();
     let mut data_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -708,11 +699,15 @@ fn main() -> VortexResult<()> {
     while idx < args.len() {
         match args[idx].as_str() {
             "--threads" if idx + 1 < args.len() => {
-                threads = args[idx + 1].parse().unwrap_or(16);
+                threads = args[idx + 1].parse().unwrap_or(0);
                 idx += 2;
             }
             "--iters" if idx + 1 < args.len() => {
-                iters = args[idx + 1].parse().unwrap_or(3);
+                iters = args[idx + 1].parse().unwrap_or(0);
+                idx += 2;
+            }
+            "--query" if idx + 1 < args.len() => {
+                selected.extend(args[idx + 1].split(','));
                 idx += 2;
             }
             "--suite" if idx + 1 < args.len() => {
@@ -723,18 +718,31 @@ fn main() -> VortexResult<()> {
                 data_dir = PathBuf::from(&args[idx + 1]);
                 idx += 2;
             }
-            _ => idx += 1,
+            arg => vortex_bail!("unknown argument or missing value for {arg}"),
         }
     }
 
     if !matches!(suite.as_str(), "all" | "tpch" | "clickbench") {
         vortex_bail!("unknown suite {suite}");
     }
+    if threads == 0 {
+        vortex_bail!("--threads must be positive");
+    }
     if iters == 0 {
         vortex_bail!("--iters must be positive");
     }
 
-    if suite == "all" || suite == "tpch" {
+    let mut tpch = tpch_queries();
+    let mut clickbench = clickbench_queries();
+    tpch.retain(|(id, _)| suite != "clickbench" && (selected.is_empty() || selected.contains(id)));
+    clickbench.retain(|(id, _)| suite != "tpch" && (selected.is_empty() || selected.contains(id)));
+    for id in selected {
+        if !tpch.iter().chain(&clickbench).any(|(qid, _)| *qid == id) {
+            vortex_bail!("unknown query {id} for suite {suite}");
+        }
+    }
+
+    if !tpch.is_empty() {
         let tpch_root = data_dir.join("tpchgen_sf1");
         let tables: Vec<(&str, PathBuf, PathBuf)> = TPCH_TABLES
             .iter()
@@ -746,19 +754,17 @@ fn main() -> VortexResult<()> {
                 )
             })
             .collect();
-        let queries = tpch_queries();
-        run_suite("TPC-H SF=1 (22q)", &tables, &queries, threads, iters)?;
+        run_suite("TPC-H SF=1", &tables, &tpch, threads, iters)?;
     }
 
-    if suite == "all" || suite == "clickbench" {
+    if !clickbench.is_empty() {
         let cb_root = data_dir.join("clickbench_sql_10000000");
         let tables = vec![(
             "hits",
             cb_root.join("parquet").join("hits.parquet"),
             cb_root.join("vortex").join("hits.vortex"),
         )];
-        let queries = clickbench_queries();
-        run_suite("ClickBench 10M (9q)", &tables, &queries, threads, iters)?;
+        run_suite("ClickBench 10M", &tables, &clickbench, threads, iters)?;
     }
 
     Ok(())

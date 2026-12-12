@@ -1,4 +1,6 @@
-# Scan qualification
+# Earlier scan qualification
+
+For the current measurements see [Scandal and Vortex v1](V1.md). This report preserves an earlier run with different data sizes, worker settings and simulated storage. To reproduce its commands and read its historical taxi CSVs, use the harness and scripts from [a95b38c](https://github.com/spiraldb/scandal/tree/a95b38c).
 
 **Keep broad rollout on hold.** Scandal reduced elapsed time on several workloads, especially when requests were expensive. It still lost individual queries, and the gains depended on both the host and file format. This is a local development experiment. The results do not establish the release targets or production readiness.
 

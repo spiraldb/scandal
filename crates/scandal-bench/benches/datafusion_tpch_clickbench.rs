@@ -1,10 +1,10 @@
-//! Wave 6 Track C — Real DataFusion 56 SQL TPC-H (`SF=0.1` / `SF=1.0`) & ClickBench (`hits`)
-//! 4-Way Head-to-Head Benchmark.
+//! DataFusion 56 SQL TPC-H (`SF=0.1` / `SF=1.0`) & ClickBench (`hits`)
+//! Native and Scandal readers, with and without Scandal optimizer rules.
 //!
 //! Compares on identical Parquet (Zstd-3 + PageIndex) and Vortex (`8,192`-row blocks) files:
 //! 1. `df-parquet`: DataFusion 56 native `ParquetExec` (`enable_page_index`, `pruning`,
 //!    `pushdown_filters`, `reorder_filters`, `schema_force_view_types`).
-//! 2. `vortex-datafusion`: Upstream `vortex-datafusion` (`abf3b3aaf`, `predicate_pushdown = true`).
+//! 2. `vortex-datafusion`: Upstream `vortex-datafusion` with the v1 scan.
 //! 3. `scandal-df-parquet`: `crates/scandal-datafusion` over Parquet.
 //! 4. `scandal-df-vortex`: `crates/scandal-datafusion` over Vortex.
 //!
@@ -12,10 +12,11 @@
 //! - `--sf <0.1|1.0>` (default `1.0`)
 //! - `--cb-rows <N>` (default `1000000` when `sf >= 0.5`, else `100000`; supports `10000000` `10M`-row scale)
 //! - `--iters <N>` (default `3`)
-//! - `--partitions <P>` (default `16`)
+//! - `--partitions <P>` sets both Tokio workers and target partitions (default `16`)
 //! - `--only <tpch|clickbench|Q1,Q2,...>`
 //! - `--query <Q1..Q22,CB-Q0,CB-Q1,CB-Q20,CB-Q23,CB-Q29>`
 //! - `--store <nvme|s3|all>` (default `all`)
+//! - `--cached-head` removes modeled HEAD latency in the first-batch simulator
 //! - `--first-batch` runs a separate latency benchmark. Each query starts with a fresh engine
 //!   after table registration. Its first run doubles as warmup for `--iters` warm runs. File
 //!   system caches are retained. Plan completion, first nonempty SQL output batch (`NA` for
@@ -54,12 +55,12 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::physical_plan::{ExecutionPlan, collect, execute_stream};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use futures::stream::{BoxStream, FuturesUnordered, StreamExt};
+use futures::stream::{BoxStream, StreamExt};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use parking_lot::RwLock;
 use scandal_bench::tpch_gen::{SqlBenchDatasets, SqlDatasetGen, TableFiles, tpch_queries};
@@ -69,7 +70,7 @@ use scandal_datafusion::{
     SessionStateBuilderExt,
 };
 use vortex::VortexSessionDefault;
-use vortex_datafusion::{VortexFormat, VortexFormatFactory};
+use vortex_datafusion::{VortexFormat, VortexFormatFactory, VortexTableOptions};
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 
@@ -90,6 +91,7 @@ struct CliArgs {
     query_filter: Option<Vec<String>>,
     store_mode: StoreFilter,
     first_batch: bool,
+    cached_head: bool,
     baseline_only: bool,
     vx_only: bool,
     engine_filter: Option<Vec<String>>,
@@ -115,6 +117,7 @@ impl CliArgs {
         let mut query_filter: Option<Vec<String>> = None;
         let mut store_mode = StoreFilter::All;
         let mut first_batch = false;
+        let mut cached_head = false;
         let mut baseline_only = false;
         let mut vx_only = false;
         let mut engine_filter: Option<Vec<String>> = None;
@@ -168,6 +171,10 @@ impl CliArgs {
                     };
                     i += 2;
                 }
+                "--cached-head" => {
+                    cached_head = true;
+                    i += 1;
+                }
                 "--first-batch" => {
                     first_batch = true;
                     i += 1;
@@ -198,6 +205,9 @@ impl CliArgs {
             }
         }
 
+        if cached_head && !first_batch {
+            return Err("--cached-head requires --first-batch".into());
+        }
         let cb_rows = cb_rows_opt.unwrap_or(if sf < 0.5 { 100_000 } else { 1_000_000 });
         Ok(Self {
             sf,
@@ -208,6 +218,7 @@ impl CliArgs {
             query_filter,
             store_mode,
             first_batch,
+            cached_head,
             baseline_only,
             vx_only,
             engine_filter,
@@ -493,32 +504,14 @@ impl BenchS3Store {
         *self.active.write() = fast;
     }
 
-    async fn reset_steady_state(&self, sample_path: &ObjPath, sample_size: u64) -> BenchResult {
-        let fresh = Arc::new(ThrottledObjectStore::new(
-            Arc::clone(&self.backing),
-            S3_TTFB,
-            S3_BW_BYTES_PER_SEC,
-        ));
-        let drain_bytes = S3_BW_BYTES_PER_SEC.saturating_sub(S3_BDP_BYTES);
-        let chunk = sample_size.clamp(1, S3_BDP_BYTES);
-        let full_chunks = drain_bytes / chunk;
-        let rem = drain_bytes % chunk;
-
-        let mut futs = FuturesUnordered::new();
-        for len in (0..full_chunks)
-            .map(|_| chunk)
-            .chain((rem > 0).then_some(rem))
-        {
-            let th_c = Arc::clone(&fresh);
-            let p_c = sample_path.clone();
-            futs.push(async move { th_c.get_range(&p_c, 0..len).await });
-        }
-        while let Some(res) = futs.next().await {
-            let _ = res?;
-        }
-        fresh.reset_metrics();
-        *self.active.write() = fresh;
-        Ok(())
+    fn reset_steady_state(&self, head_latency: Duration) {
+        // No priming reads. Use exactly one bandwidth-delay product of
+        // burst credit and a separate bandwidth budget for each sample.
+        let store =
+            ThrottledObjectStore::new(Arc::clone(&self.backing), S3_TTFB, S3_BW_BYTES_PER_SEC)
+                .with_burst_bytes(S3_BDP_BYTES)
+                .with_head_latency(head_latency);
+        *self.active.write() = Arc::new(store);
     }
 }
 
@@ -592,7 +585,6 @@ struct EngineContext {
     variant: EngineVariant,
     ctx: SessionContext,
     throttled_s3: Option<Arc<BenchS3Store>>,
-    s3_prime_target: Option<(ObjPath, u64)>,
 }
 
 fn main() -> BenchResult {
@@ -608,7 +600,7 @@ fn main() -> BenchResult {
     let abs_cache_dir = std::fs::canonicalize(&cache_dir)?;
 
     println!(
-        "=== Wave 6: DataFusion 56 SQL TPC-H (SF={:.1}) & ClickBench ({} rows) Benchmark ===",
+        "=== DataFusion 56 / Vortex v1 SQL TPC-H (SF={:.1}) & ClickBench ({} rows) Benchmark ===",
         args.sf, args.cb_rows
     );
     let t_gen = Instant::now();
@@ -627,7 +619,7 @@ fn main() -> BenchResult {
     print_dataset_sizes(&datasets)?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(args.partitions.max(16))
+        .worker_threads(args.partitions)
         .enable_all()
         .build()?;
 
@@ -1009,26 +1001,7 @@ async fn build_engine_context(
         None
     };
 
-    let mut s3_prime_target: Option<(ObjPath, u64)> = None;
-
     for t in tables {
-        let (sample_path, sample_ext) = match variant {
-            EngineVariant::DfParquet
-            | EngineVariant::ScandalParquet
-            | EngineVariant::ScandalParquetOpt => (&t.parquet_path, "parquet"),
-            EngineVariant::VortexDf
-            | EngineVariant::ScandalVortex
-            | EngineVariant::ScandalVortexOpt => (&t.vortex_path, "vortex"),
-        };
-        if backend == StorageBackend::S350ms {
-            for (fpath, flen) in collect_data_files(sample_path, sample_ext)? {
-                if s3_prime_target.as_ref().is_none_or(|(_, cur)| flen > *cur) {
-                    let obj_p = rel_object_path(&fpath, abs_cache_dir)?;
-                    s3_prime_target = Some((obj_p, flen));
-                }
-            }
-        }
-
         match variant {
             EngineVariant::DfParquet => {
                 let url_str = table_url_string(&t.parquet_path, abs_cache_dir, backend)?;
@@ -1050,7 +1023,9 @@ async fn build_engine_context(
             EngineVariant::VortexDf => {
                 let url_str = table_url_string(&t.vortex_path, abs_cache_dir, backend)?;
                 let table_url = ListingTableUrl::parse(&url_str)?;
-                let format = Arc::new(VortexFormat::new(vx_session.clone()));
+                let mut options = VortexTableOptions::default();
+                options.scan_v2 = false;
+                let format = Arc::new(VortexFormat::new_with_options(vx_session.clone(), options));
                 let opts = ListingOptions::new(format);
                 let lcfg = ListingTableConfig::new(table_url)
                     .with_listing_options(opts)
@@ -1081,7 +1056,6 @@ async fn build_engine_context(
         variant,
         ctx,
         throttled_s3,
-        s3_prime_target,
     })
 }
 
@@ -1219,15 +1193,19 @@ impl EngineContext {
     ) -> BenchResult {
         let engine = self.variant.label();
         for iteration in 0..=args.iters {
-            if let (Some(s3), Some((path, len))) = (&self.throttled_s3, &self.s3_prime_target) {
-                s3.reset_steady_state(path, *len).await?;
+            if let Some(s3) = &self.throttled_s3 {
+                s3.reset_steady_state(if args.cached_head {
+                    Duration::ZERO
+                } else {
+                    S3_TTFB
+                });
             }
 
             let start = Instant::now();
             let df = self.ctx.sql(query.sql).await?;
             let plan = df.create_physical_plan().await?;
             let plan_ms = start.elapsed().as_secs_f64() * 1_000.0;
-            let mut stream = execute_stream(plan, self.ctx.task_ctx())?;
+            let mut stream = execute_stream(Arc::clone(&plan), self.ctx.task_ctx())?;
             let mut first = None;
             let mut batches = Vec::new();
             while let Some(batch) = stream.next().await {
@@ -1239,6 +1217,15 @@ impl EngineContext {
             }
             let final_ms = start.elapsed().as_secs_f64() * 1_000.0;
 
+            let io = self.throttled_s3.as_ref().map(|s3| s3.metrics());
+            if iteration == args.iters && std::env::var_os("SCANDAL_BENCH_PHASES").is_some() {
+                eprintln!(
+                    "{} {engine}\n{}",
+                    query.id,
+                    datafusion::physical_plan::displayable(plan.as_ref()).indent(false)
+                );
+                print_partition_rows(plan.as_ref(), 0);
+            }
             // Compare the measured output itself, outside the timed region.
             let merged = if batches.is_empty() {
                 RecordBatch::new_empty(stream.schema())
@@ -1263,9 +1250,15 @@ impl EngineContext {
             } else {
                 "warm"
             };
+            let physical = io.map_or_else(String::new, |m| {
+                format!(
+                    " gets={} heads={} bytes={} peak={} cached_head={}",
+                    m.gets, m.heads, m.bytes, m.max_in_flight, args.cached_head
+                )
+            });
             println!(
                 "latency store={} query={} engine={engine} state={state} iter={iteration} \
-                 plan_ms={plan_ms:.3} first_ms={first_ms} final_ms={final_ms:.3} rows={rows}",
+                 plan_ms={plan_ms:.3} first_ms={first_ms} final_ms={final_ms:.3} rows={rows}{physical}",
                 backend.label(),
                 query.id,
             );
@@ -1294,10 +1287,8 @@ async fn execute_query_bench(
     let mut last_scandal = ScandalPlanMetrics::default();
 
     for _ in 0..iters {
-        if let (Some(s3), Some((prime_path, prime_len))) =
-            (eng.throttled_s3.as_ref(), eng.s3_prime_target.as_ref())
-        {
-            s3.reset_steady_state(prime_path, *prime_len).await?;
+        if let Some(s3) = &eng.throttled_s3 {
+            s3.reset_steady_state(S3_TTFB);
         }
         let t0 = Instant::now();
         let df = eng.ctx.sql(sql).await?;
@@ -1526,7 +1517,14 @@ fn verify_batches_parity(
                 continue;
             }
 
-            if let (Some(ei), Some(ai)) = (
+            if let (Some(exact), Some(observed)) = (
+                decimal(exp_col.as_ref(), row),
+                decimal(act_col.as_ref(), row),
+            ) {
+                if exact != observed {
+                    return Err(format!("[{qid}] {engine_label} decimal mismatch at {col_name} row {row}: {exact:?} vs {observed:?}").into());
+                }
+            } else if let (Some(ei), Some(ai)) = (
                 as_i128(exp_col.as_ref(), row),
                 as_i128(act_col.as_ref(), row),
             ) {
@@ -1541,7 +1539,12 @@ fn verify_batches_parity(
             {
                 let diff = (ef - af).abs();
                 let scale = ef.abs().max(af.abs()).max(1.0);
-                if diff > 1e-4 && (diff / scale) > 1e-6 {
+                if ef != af
+                    && !(ef.is_nan() && af.is_nan())
+                    && (!ef.is_finite()
+                        || !af.is_finite()
+                        || (diff > 1e-4 && (diff / scale) > 1e-6))
+                {
                     return Err(format!(
                         "[{qid}] {engine_label} float mismatch at col '{col_name}' row {row}: expected {ef:.6}, got {af:.6} (rel={:.2e})",
                         diff / scale
@@ -1643,6 +1646,21 @@ fn as_i128(col: &dyn Array, row: usize) -> Option<i128> {
     }
 }
 
+/// Compare coefficients at the declared scale without rounding through f64.
+fn decimal(col: &dyn Array, row: usize) -> Option<(i128, i8)> {
+    match col.data_type() {
+        DataType::Decimal64(_, scale) => Some((
+            i128::from(col.as_any().downcast_ref::<Decimal64Array>()?.value(row)),
+            *scale,
+        )),
+        DataType::Decimal128(_, scale) => Some((
+            col.as_any().downcast_ref::<Decimal128Array>()?.value(row),
+            *scale,
+        )),
+        _ => None,
+    }
+}
+
 fn as_f64(col: &dyn Array, row: usize) -> Option<f64> {
     match col.data_type() {
         DataType::Float32 => col
@@ -1653,14 +1671,6 @@ fn as_f64(col: &dyn Array, row: usize) -> Option<f64> {
             .as_any()
             .downcast_ref::<Float64Array>()
             .map(|a| a.value(row)),
-        DataType::Decimal64(_, scale) => col
-            .as_any()
-            .downcast_ref::<Decimal64Array>()
-            .map(|a| (a.value(row) as f64) / 10_f64.powi(i32::from(*scale))),
-        DataType::Decimal128(_, scale) => col
-            .as_any()
-            .downcast_ref::<Decimal128Array>()
-            .map(|a| (a.value(row) as f64) / 10_f64.powi(i32::from(*scale))),
         _ => None,
     }
 }

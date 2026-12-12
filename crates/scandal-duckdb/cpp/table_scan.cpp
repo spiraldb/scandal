@@ -22,6 +22,7 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/capi/capi_internal.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
@@ -210,6 +211,7 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
         .projection_ids_count = prunes_columns ? input.projection_ids.size() : 0,
         .filters = reinterpret_cast<duckdb_vx_table_filter_set>(input.filters.get()),
         .client_context = reinterpret_cast<duckdb_client_context>(&context),
+        .max_threads = static_cast<size_t>(TaskScheduler::GetScheduler(context).NumberOfThreads()),
     };
 
     duckdb_vx_error error = nullptr;

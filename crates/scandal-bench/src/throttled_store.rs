@@ -17,6 +17,7 @@ use parking_lot::Mutex;
 /// Snapshot of `ThrottledObjectStore` metrics.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThrottledMetrics {
+    pub heads: u64,
     pub gets: u64,
     pub bytes: u64,
     pub max_in_flight: u64,
@@ -60,7 +61,9 @@ impl TokenBucket {
 pub struct ThrottledObjectStore {
     inner: Arc<dyn ObjectStore>,
     ttfb: Duration,
+    head_latency: Duration,
     bucket: Mutex<TokenBucket>,
+    heads: AtomicU64,
     gets: AtomicU64,
     bytes: AtomicU64,
     in_flight: AtomicU64,
@@ -89,7 +92,9 @@ impl ThrottledObjectStore {
         Self {
             inner,
             ttfb,
+            head_latency: ttfb,
             bucket: Mutex::new(TokenBucket::new(bytes_per_sec)),
+            heads: AtomicU64::new(0),
             gets: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
@@ -97,10 +102,30 @@ impl ThrottledObjectStore {
         }
     }
 
+    /// Model cached object sizes independently of GET latency. HEAD still
+    /// reaches the backing store and counts towards the request total.
+    #[must_use]
+    pub fn with_head_latency(mut self, latency: Duration) -> Self {
+        self.head_latency = latency;
+        self
+    }
+
+    /// Cap the initial and refill burst for a sustained-throughput experiment.
+    /// Each new query starts with this many bytes of credit, independent of
+    /// the time spent registering tables or warming caches.
+    #[must_use]
+    pub fn with_burst_bytes(mut self, bytes: u64) -> Self {
+        let bucket = self.bucket.get_mut();
+        bucket.capacity = bytes as f64;
+        bucket.tokens = bucket.capacity;
+        self
+    }
+
     /// Returns a snapshot of recorded metrics.
     #[must_use]
     pub fn metrics(&self) -> ThrottledMetrics {
         ThrottledMetrics {
+            heads: self.heads.load(Ordering::Relaxed),
             gets: self.gets.load(Ordering::Relaxed),
             bytes: self.bytes.load(Ordering::Relaxed),
             max_in_flight: self.max_in_flight.load(Ordering::Relaxed),
@@ -109,6 +134,7 @@ impl ThrottledObjectStore {
 
     /// Resets all recorded metrics to zero.
     pub fn reset_metrics(&self) {
+        self.heads.store(0, Ordering::Relaxed);
         self.gets.store(0, Ordering::Relaxed);
         self.bytes.store(0, Ordering::Relaxed);
         self.max_in_flight.store(0, Ordering::Relaxed);
@@ -125,14 +151,15 @@ impl ThrottledObjectStore {
         }
     }
 
-    async fn throttle(&self, gets: u64, bytes: u64) {
-        if gets > 0 {
-            self.gets.fetch_add(gets, Ordering::Relaxed);
-        }
-        self.bytes.fetch_add(bytes, Ordering::Relaxed);
-        let bw_wait = self.bucket.lock().take(bytes);
-        let ttfb_wait = if gets > 0 { self.ttfb } else { Duration::ZERO };
-        let total_wait = ttfb_wait.saturating_add(bw_wait);
+    async fn throttle(&self, head: bool, bytes: u64) {
+        let total_wait = if head {
+            self.heads.fetch_add(1, Ordering::Relaxed);
+            self.head_latency
+        } else {
+            self.gets.fetch_add(1, Ordering::Relaxed);
+            self.bytes.fetch_add(bytes, Ordering::Relaxed);
+            self.ttfb.saturating_add(self.bucket.lock().take(bytes))
+        };
         if !total_wait.is_zero() {
             tokio::time::sleep(total_wait).await;
         }
@@ -180,7 +207,7 @@ impl ObjectStore for ThrottledObjectStore {
             result.range = 0..0;
             result.payload = GetResultPayload::Stream(Box::pin(futures::stream::empty()));
         }
-        self.throttle(1, result.range.end.saturating_sub(result.range.start))
+        self.throttle(head, result.range.end.saturating_sub(result.range.start))
             .await;
         if matches!(result.payload, GetResultPayload::File(..)) {
             // Expose only the requested bytes. ObjectStoreReadAt can retain
@@ -281,10 +308,35 @@ mod tests {
             .await?;
         assert_eq!(result.meta.size, 8192);
         assert!(result.bytes().await?.is_empty());
-        assert_eq!(store.metrics().gets, 1);
+        assert_eq!(store.metrics().heads, 1);
+        assert_eq!(store.metrics().gets, 0);
         assert_eq!(store.metrics().bytes, 0);
         assert_eq!(store.get_range(&path, 4..12).await?.len(), 8);
+        assert_eq!(store.metrics().gets, 1);
         assert_eq!(store.metrics().bytes, 8);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_metadata_does_not_remove_get_latency()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mem = Arc::new(InMemory::new());
+        let path = Path::from("object");
+        mem.put(&path, vec![1; 16].into()).await?;
+        let store = ThrottledObjectStore::new(mem, Duration::from_secs(60), 1024)
+            .with_head_latency(Duration::ZERO)
+            .with_burst_bytes(8);
+        let meta = tokio::time::timeout(Duration::from_secs(1), store.head(&path)).await??;
+        assert_eq!(meta.size, 16);
+        let get = store.get_range(&path, 0..8);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), get)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.metrics().heads, 1);
+        assert_eq!(store.metrics().bytes, 8);
+        assert_eq!(store.metrics().max_in_flight, 1);
         Ok(())
     }
 

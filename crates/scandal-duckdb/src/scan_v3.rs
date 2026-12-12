@@ -256,8 +256,8 @@ impl V3FileScan {
     ///
     /// When a filter or aggregate wraps the file's multi-chunk plan in `Plan::Indexed` or
     /// `Plan::Deleted`, `Scan::unclaimed_work()` starts at `1` (the unexpanded root scout) and
-    /// drops to `0` while Thread 0 reads zone maps. Peer DuckDB threads up to `initial_unit_hint`
-    /// are allowed to join while `!scan.is_exhausted()` so `reader_try_initialize_scan` never
+    /// drops to `0` while Thread 0 reads zone maps. Allow up to `min(initial_unit_hint, max_workers)`
+    /// workers to join while `!scan.is_exhausted()` so `reader_try_initialize_scan` never
     /// prematurely retires the file; single-morsel non-lazy files (`initial_unit_hint == 1`)
     /// remain capped at 1 worker, while `Plan::Lazy` plans lift their cap to `max_workers` as soon
     /// as expansion exposes more than 1 unclaimed work unit. Once expanded, extra threads stop
@@ -276,9 +276,9 @@ impl V3FileScan {
 
         let expanded = self.scout_expanded.load(Ordering::Acquire);
         let worker_cap = if self.has_lazy && expanded {
-            self.max_workers.max(self.initial_unit_hint)
+            self.max_workers
         } else {
-            self.initial_unit_hint
+            self.initial_unit_hint.min(self.max_workers)
         };
 
         let mut joined = self.joined_workers.load(Ordering::Acquire);
@@ -635,23 +635,33 @@ mod tests {
         let filter = optimize_and_bind(lt(col("b"), lit(250i64)), &dtype).unwrap();
         let projection =
             optimize_and_bind(pack([("a", col("a"))], dtype.nullability()), &dtype).unwrap();
-        let request = request(Some(filter), projection, 4);
-
-        let v3_scan = V3FileScan::try_new(
-            vortex_file_node(
+        let multi_scan = |workers| {
+            V3FileScan::try_new(
+                vortex_file_node(
+                    &multi_path,
+                    multi_file.footer(),
+                    &*multi_file.scan_file().segments,
+                )
+                .unwrap(),
                 &multi_path,
-                multi_file.footer(),
-                &*multi_file.scan_file().segments,
+                test_duckdb_io(workers),
+                request(Some(filter.clone()), projection.clone(), workers),
+                FileRows::All,
+                workers,
             )
-            .unwrap(),
-            &multi_path,
-            test_duckdb_io(4),
-            request.clone(),
-            FileRows::All,
-            4,
-        )
-        .unwrap();
+            .unwrap()
+        };
 
+        // A wide plan must respect DuckDB's worker limit even before the first scout runs.
+        {
+            let limited = multi_scan(2);
+            assert!(limited.initial_unit_hint > 2);
+            let _first = limited.try_join_worker().unwrap();
+            let _second = limited.try_join_worker().unwrap();
+            assert!(limited.try_join_worker().is_none());
+        }
+
+        let v3_scan = multi_scan(4);
         // Simulate DuckDB's `reader_try_initialize_scan` burst under the global lock before
         // Thread 0 steps its root `Plan::Indexed` zone-map scout (`unclaimed_work() == 1`).
         let mut handles: Vec<_> = (0..4)
@@ -718,7 +728,7 @@ mod tests {
             .unwrap(),
             &tiny_path,
             test_duckdb_io(4),
-            request,
+            request(Some(filter), projection, 4),
             FileRows::All,
             4,
         )

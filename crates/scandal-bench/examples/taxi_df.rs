@@ -1,4 +1,4 @@
-//! Compare five DataFusion providers on the public Vortex November 2023 NYC taxi fixtures.
+//! Compare four DataFusion providers on the public Vortex November 2023 NYC taxi fixtures.
 //!
 //! cargo +ohm run --profile samply -p scandal-bench --features taxi-s3 --example taxi_df -- 4 s3 selective
 //!
@@ -135,7 +135,7 @@ impl Engine {
             } else {
                 let session = VortexSession::default().with_tokio();
                 let mut options = VortexTableOptions::default();
-                options.scan_v2 = label == "vortex-datafusion-v2";
+                options.scan_v2 = false;
                 ListingOptions::new(Arc::new(VortexFormat::new_with_options(session, options)))
             };
             let config = ListingTableConfig::new(url)
@@ -182,7 +182,7 @@ impl Engine {
     }
 }
 
-#[tokio::main]
+#[tokio::main(worker_threads = 8)]
 async fn main() -> BenchResult<()> {
     let mut args = env::args().skip(1);
     let usage = "usage: taxi_df positive-rounds s3|mirror-directory [selective|dense|limit]";
@@ -213,7 +213,6 @@ async fn main() -> BenchResult<()> {
         ("df-parquet", ScandalFormat::Parquet, false),
         ("scandal-df-parquet+opt", ScandalFormat::Parquet, true),
         ("vortex-datafusion-v1", ScandalFormat::Vortex, false),
-        ("vortex-datafusion-v2", ScandalFormat::Vortex, false),
         ("scandal-df-vortex+opt", ScandalFormat::Vortex, true),
     ] {
         engines.push(Engine::open(&source, label, format, scandal).await?);
