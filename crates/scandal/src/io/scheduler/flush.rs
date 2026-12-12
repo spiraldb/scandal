@@ -67,6 +67,7 @@ impl IoScheduler {
                         for read in std::iter::once(resolved).chain(original) {
                             let stripe = shard.sub_shard_for_read(read);
                             let mut demand = shard.sub_shards[stripe].demand.lock();
+                            let had_cache = demand.has_host_cache();
                             let (released, freed_host, lost_consumers) =
                                 Self::release_scope_on_entry(
                                     &mut demand,
@@ -75,6 +76,12 @@ impl IoScheduler {
                                     &mut withdrawn,
                                     &mut deferred,
                                 );
+                            self.cache_transition(
+                                shard,
+                                stripe,
+                                had_cache,
+                                demand.has_host_cache(),
+                            );
                             orphaned |= lost_consumers;
                             any_released |= released;
                             released_held_bytes = released_held_bytes.saturating_add(freed_host);
@@ -152,6 +159,7 @@ impl IoScheduler {
                 let mut shard_has_seeds = false;
                 {
                     let mut demand = live_demand;
+                    let had_cache = demand.has_host_cache();
                     // Publish interest under the demand lock. A concurrent scope
                     // clear either drains this insertion or leaves it tracked
                     // for a later clear, including runs in different stripes.
@@ -159,9 +167,6 @@ impl IoScheduler {
                     let run_len = run_end - run_start;
                     let has_coalesce = shard.spec.coalesce.is_some();
                     demand.entries.reserve(run_len);
-                    if has_coalesce {
-                        demand.wanted_ranges.reserve(run_len);
-                    }
 
                     for (req_ref, batch_opt) in session.flushing[run_start..run_end].iter_mut() {
                         let req = *req_ref;
@@ -179,9 +184,9 @@ impl IoScheduler {
 
                         let Demand {
                             in_flight_count,
+                            held_host_count,
                             entries,
                             wanted_ranges,
-                            wanted_sorted,
                             seeds,
                             gap_slabs,
                             ..
@@ -194,8 +199,7 @@ impl IoScheduler {
                                     && let ByteRead::Range { offset, len, .. } = norm_read
                                     && matches!(entry.state, EntryState::Wanted { .. })
                                 {
-                                    *wanted_sorted = false;
-                                    wanted_ranges.push((placement, offset, len, entry.alignment));
+                                    wanted_ranges.insert((placement, offset, len), entry.alignment);
                                 }
                             }
 
@@ -213,6 +217,7 @@ impl IoScheduler {
                                                     && entry.retainers[0] == scope_id));
                                         if should_evict_held {
                                             if placement == MemoryPlacement::Host {
+                                                *held_host_count -= 1;
                                                 self.held_host_bytes
                                                     .0
                                                     .fetch_sub(buf_clone.len(), Ordering::Relaxed);
@@ -348,13 +353,7 @@ impl IoScheduler {
                             }
 
                             if has_coalesce && let ByteRead::Range { offset, len, .. } = norm_read {
-                                if let Some(&(last_plc, last_off, last_len, _)) =
-                                    wanted_ranges.last()
-                                    && (placement, offset, len) < (last_plc, last_off, last_len)
-                                {
-                                    *wanted_sorted = false;
-                                }
-                                wanted_ranges.push((placement, offset, len, req_align));
+                                wanted_ranges.insert((placement, offset, len), req_align);
                             }
 
                             entries.insert(
@@ -369,6 +368,7 @@ impl IoScheduler {
                             );
                         }
                     }
+                    self.cache_transition(shard, sub_idx, had_cache, demand.has_host_cache());
                     shard.update_seed_masks(
                         sub_idx,
                         demand.has_seeds(),

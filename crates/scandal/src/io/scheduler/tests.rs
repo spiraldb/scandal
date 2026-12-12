@@ -1,10 +1,14 @@
 //! Unit tests for [`IoScheduler`].
 
+use crate::budget::HostMemoryAccountant;
+use parking_lot::Mutex;
+use std::fmt;
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{RawWaker, RawWakerVTable, Waker};
 use std::thread;
+use vortex_error::VortexResult;
 
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
@@ -21,6 +25,33 @@ use super::IoScheduler;
 
 mod cancellation;
 mod gap_slabs;
+
+#[derive(Default)]
+pub(in crate::io::scheduler) struct Host {
+    pub(in crate::io::scheduler) on_grant: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(in crate::io::scheduler) charged: AtomicUsize,
+}
+
+impl fmt::Debug for Host {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Host").finish_non_exhaustive()
+    }
+}
+
+impl HostMemoryAccountant for Host {
+    fn try_grow(&self, bytes: usize) -> VortexResult<()> {
+        self.charged.fetch_add(bytes, Ordering::Relaxed);
+        let callback = self.on_grant.lock().take();
+        if let Some(callback) = callback {
+            callback();
+        }
+        Ok(())
+    }
+
+    fn shrink(&self, bytes: usize) {
+        self.charged.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
 
 struct CountWaker;
 
@@ -125,8 +156,10 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
 
     let completed = sched.admission();
     assert_eq!(completed.submitted_bytes, 0);
-    // Nine detached announcements and the coalesced gap slab have separate permits.
-    assert_eq!(completed.retained_bytes, 9 * 4096 + phys[0].read.len());
+    // Sparse announcements keep their detached slices without pinning the
+    // parent slab as well.
+    assert_eq!(completed.retained_bytes, 9 * 4096);
+    assert_eq!(budget.cached_bytes(), completed.retained_bytes);
 
     let mut completions = Vec::new();
     assert_eq!(session.poll_completions(&mut completions), 1);
@@ -668,10 +701,8 @@ fn concurrent_shard_publication_preserves_neighbors_and_pinned_readers() {
     assert_eq!(old.map(|s| s.id), Some(ObjectId(16)));
     assert!(scheduler.registration(ObjectId(16)).is_none());
     assert!(scheduler.registration(ObjectId(u32::MAX)).is_none());
-    let live: Vec<_> = scheduler
-        .shards
-        .iter()
-        .filter_map(|slot| slot.load().as_ref().map(|s| s.id.0))
+    let live: Vec<_> = (1..=129)
+        .filter_map(|i| scheduler.shard(ObjectId(i)).map(|s| s.id.0))
         .collect();
     let expected: Vec<_> = (1..=129)
         .filter(|&i| i != 16 && (i <= 32 || i % 2 != 0))

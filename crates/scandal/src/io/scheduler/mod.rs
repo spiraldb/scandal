@@ -5,12 +5,13 @@ mod completion;
 mod demand;
 mod dispatch;
 mod flush;
+mod reclaim;
 mod reservation;
 mod shards;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -170,6 +171,7 @@ pub struct IoScheduler {
     budget: Option<SegmentBudget>,
     registry: RwLock<Registry>,
     shards: ShardIndex,
+    cached_stripes: Mutex<BTreeSet<(ObjectId, usize)>>,
     retired_reads: Mutex<HashMap<PhysicalReadId, ReadReservation, FxBuildHasher>>,
     formable: [PaddedFormable; NUM_SUB_SHARDS],
     pioneer_formable: PaddedFormable,
@@ -223,6 +225,7 @@ impl IoScheduler {
                 next_id: 1,
             }),
             shards: ShardIndex::default(),
+            cached_stripes: Mutex::default(),
             retired_reads: Mutex::new(HashMap::with_hasher(FxBuildHasher)),
             formable: std::array::from_fn(|_| PaddedFormable(Mutex::new(VecDeque::new()))),
             pioneer_formable: PaddedFormable(Mutex::new(VecDeque::new())),
@@ -506,6 +509,8 @@ impl IoScheduler {
         for (sub_idx, sub) in shard.sub_shards.iter().enumerate() {
             let mut demand = sub.demand.lock();
             demand.retired = true;
+            self.cache_transition(&shard, sub_idx, demand.has_host_cache(), false);
+            demand.held_host_count = 0;
             removed_seeds |= demand.has_seeds();
             let slabs = std::mem::take(&mut demand.gap_slabs);
             let entries = std::mem::take(&mut demand.entries);
