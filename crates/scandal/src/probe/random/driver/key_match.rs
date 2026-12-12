@@ -12,7 +12,8 @@ use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::kernel::{SortDirection, SortOrder};
-use crate::plan::{FieldId, FieldMaskOps, KeySlice, LeafNode, Plan, ReadBuffers, RowSet};
+use crate::plan::{FieldId, KeySlice, Plan, ReadBuffers, RowSet};
+use crate::probe::projection::{Projections, find_col_leaf, logical_keys};
 use crate::probe::random::batch::CompositeKey;
 
 use super::{ChunkDesc, KeyChunkTask, MatchedKeyChunk, Probe};
@@ -23,7 +24,7 @@ impl Probe {
     pub(super) fn evaluate_key_tasks(
         &mut self,
         tasks: &[KeyChunkTask],
-        bufs: &ReadBuffers,
+        wave: &mut Projections,
     ) -> VortexResult<Vec<MatchedKeyChunk>> {
         let Some(ks) = self.key_schema.clone() else {
             vortex_bail!("missing KeySchema");
@@ -43,28 +44,33 @@ impl Probe {
             let primary_col = ks.key_cols[0];
 
             let mut narrowed_rows = task.candidate_rows.clone();
-            if let Some(sort_order) = ks.primary_sort
+            if ks.key_cols.len() == 1
+                && narrowed_rows.len() == chunk_rows
+                && let Some(sort_order) = ks.primary_sort
                 && let Some(leaf_hits) = try_probe_sorted_primary_leaf(
                     &chunk_plan,
                     primary_col,
                     &task.candidates,
                     sort_order,
-                    bufs,
+                    wave.buffers(),
                 )?
             {
                 let bounded = leaf_hits.intersect(&RowSet::from_range(0..chunk_rows));
-                narrowed_rows = narrowed_rows.intersect(&bounded);
-                if narrowed_rows.is_empty() {
+                if bounded.is_empty() {
                     continue;
+                }
+                if wave.narrow(task.projection, &bounded)? {
+                    narrowed_rows = bounded;
                 }
             }
 
-            self.col_cache.clear();
-            let decoded_key_cols =
-                self.decode_selected_columns(&chunk_plan, &narrowed_rows, &ks.key_cols, bufs)?;
-            if decoded_key_cols.is_empty() {
-                continue;
-            }
+            let batch = wave.decode(task.projection, &self.canonical_slots, &mut self.exec_ctx)?;
+            let decoded_key_cols = logical_keys(
+                batch,
+                &chunk_plan,
+                ks.key_cols.iter().copied(),
+                &mut self.exec_ctx,
+            )?;
 
             let local_ordinals = expand_row_set_ordinals(&narrowed_rows);
             if local_ordinals.is_empty() {
@@ -93,7 +99,7 @@ impl Probe {
             matched_chunks.push(MatchedKeyChunk {
                 file_idx: task.file_idx,
                 chunk_idx: task.chunk_idx,
-                unique_local_rows: unique_rows,
+                unique_local_rows: RowSet::from_sorted_unique_indices(unique_rows),
                 req_mappings: matches_in_chunk,
             });
         }
@@ -248,22 +254,6 @@ fn try_probe_sorted_primary_leaf(
     match leaf.probe_sorted(&key_slice, &order, bufs) {
         Some(res) => res.map(Some),
         None => Ok(None),
-    }
-}
-
-fn find_col_leaf(plan: &Plan, col: FieldId) -> VortexResult<Option<Arc<dyn LeafNode>>> {
-    match plan {
-        Plan::Leaf(l) => Ok(Some(Arc::clone(l))),
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => find_col_leaf(data, col),
-        Plan::Struct { fields, .. } => {
-            let masks = FieldMaskOps::from_field_indices(fields.dtype(), &[col.0]);
-            let mut v = fields.fields(&masks)?;
-            let Some((_, child)) = v.pop() else {
-                return Ok(None);
-            };
-            find_col_leaf(&child, FieldId(0))
-        }
-        _ => Ok(None),
     }
 }
 

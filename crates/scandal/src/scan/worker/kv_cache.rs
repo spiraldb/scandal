@@ -637,6 +637,7 @@ impl Worker {
                         let keep_mask =
                             crate::scan::compute::subset_positional_mask(&active_rows, &next_rows);
                         state
+                            .selection
                             .col_cache
                             .narrow_rows(&active_rows, &next_rows, &keep_mask);
                     }

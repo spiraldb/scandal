@@ -66,11 +66,16 @@ pub(crate) fn should_use_full_span(
     let mut has_full_cached = false;
     let all_cols_ok = filter_fields.iter().all(|(id, child, _)| {
         let slot = bp.slot_for_field_id(*id);
-        if state.col_cache.get_full(slot, morsel_rows).is_some() {
+        if state
+            .selection
+            .col_cache
+            .get_full(slot, morsel_rows)
+            .is_some()
+        {
             has_full_cached = true;
             true
         } else {
-            !state.col_cache.has(slot, active_rows) && plan_is_rowgroup_granular(child)
+            !state.selection.col_cache.has(slot, active_rows) && plan_is_rowgroup_granular(child)
         }
     });
     if !all_cols_ok {
@@ -139,7 +144,7 @@ pub(crate) fn cache_remaining_filter_cols(
 ) {
     for (id, full_arr) in full_decoded_cols {
         let slot = bp.slot_for_field_id(id);
-        if state.col_cache.has(slot, target_rows) {
+        if state.selection.col_cache.has(slot, target_rows) {
             continue;
         }
         let in_decode = decode_cols.contains_in_dtype(id, state.lease.plan.dtype());
@@ -155,9 +160,12 @@ pub(crate) fn cache_remaining_filter_cols(
             Some(mask) => {
                 let arr_len = full_arr.len() as u64;
                 if prev_rows.len() == arr_len && prev_rows.bounds() == Some(0..arr_len) {
-                    state.col_cache.insert_full(slot, arr_len, full_arr);
+                    state
+                        .selection
+                        .col_cache
+                        .insert_full(slot, arr_len, full_arr);
                 } else {
-                    state.col_cache.insert_narrowed(
+                    state.selection.col_cache.insert_narrowed(
                         slot,
                         prev_rows.clone(),
                         full_arr,
@@ -167,7 +175,10 @@ pub(crate) fn cache_remaining_filter_cols(
                 }
             }
             None => {
-                state.col_cache.insert(slot, target_rows.clone(), full_arr);
+                state
+                    .selection
+                    .col_cache
+                    .insert(slot, target_rows.clone(), full_arr);
             }
         }
     }
@@ -394,7 +405,7 @@ pub(crate) fn apply_dict_codes_filter(
     if surv < len {
         let prev_rows = active_rows.clone();
         *active_rows = narrow_active_rows(&prev_rows, &mask, surv);
-        if !state.col_cache.is_empty() {
+        if !state.selection.col_cache.is_empty() {
             let live_slots = compute_live_slots(
                 bp,
                 &decode_cols,
@@ -403,6 +414,7 @@ pub(crate) fn apply_dict_codes_filter(
                 root_dtype,
             );
             state
+                .selection
                 .col_cache
                 .narrow_rows_live(&prev_rows, active_rows, &mask, |slot| {
                     live_slots.get(slot.0).copied().unwrap_or(false)
@@ -429,10 +441,11 @@ pub(crate) fn apply_dict_codes_filter(
             let dict_len = full_dict.len() as u64;
             if prev_rows.len() == dict_len && prev_rows.bounds() == Some(0..dict_len) {
                 state
+                    .selection
                     .col_cache
                     .insert_full(target_slot, dict_len, full_dict);
             } else {
-                state.col_cache.insert_narrowed(
+                state.selection.col_cache.insert_narrowed(
                     target_slot,
                     prev_rows,
                     full_dict,
@@ -460,6 +473,7 @@ pub(crate) fn apply_dict_codes_filter(
         }
         let full_dict = DictArray::try_new(codes_arr, values_arr)?.into_array();
         state
+            .selection
             .col_cache
             .insert(target_slot, active_rows.clone(), full_dict);
     }

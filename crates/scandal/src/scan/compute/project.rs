@@ -55,7 +55,7 @@ fn decode_aggregate_columns(
     }
     let plan = Arc::clone(&state.lease.plan);
     if (peel_dict_plan(&plan).is_some() || matches!(plan.as_ref(), Plan::Leaf(_)))
-        && let Some(cached) = state.col_cache.get_or_materialize(
+        && let Some(cached) = state.selection.col_cache.get_or_materialize(
             runtime.bindings.blueprint.slot_for_field_id(FieldId(0)),
             rows,
         )?
@@ -171,7 +171,10 @@ pub(crate) fn execute_decode_lease(
         .into_array()
     } else if !residual
         && (peel_dict_plan(&plan).is_some() || matches!(plan.as_ref(), Plan::Leaf(_)))
-        && let Some(cached) = state.col_cache.get_or_materialize(slot0, &live_rows_orig)?
+        && let Some(cached) = state
+            .selection
+            .col_cache
+            .get_or_materialize(slot0, &live_rows_orig)?
     {
         cached
     } else if residual {

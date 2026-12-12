@@ -178,13 +178,9 @@ fn pruned_column_cannot_supply_positional_rows() -> VortexResult<()> {
         })),
     ])
     .into_plan();
-    for (key, payload, reason) in [
-        (
-            Arc::clone(&pruned),
-            leaf(&[10, 11, 12, 13]),
-            "pruned key partition",
-        ),
-        (leaf(&[0, 1, 2, 3]), pruned, "selected payload rows"),
+    for (key, payload) in [
+        (Arc::clone(&pruned), leaf(&[10, 11, 12, 13])),
+        (leaf(&[0, 1, 2, 3]), pruned),
     ] {
         let plan = Arc::new(Plan::Struct {
             row_count: 4,
@@ -213,7 +209,7 @@ fn pruned_column_cannot_supply_positional_rows() -> VortexResult<()> {
             probe.finish_keys();
             let err = drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())
                 .expect_err("a pruned column cannot preserve positional alignment");
-            assert!(err.to_string().contains(reason), "{err}");
+            assert!(err.to_string().contains("pruned partition 1"), "{err}");
         }
     }
     Ok(())

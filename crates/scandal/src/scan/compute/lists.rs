@@ -3,6 +3,8 @@ use vortex_array::dtype::Nullability;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 
+use super::decode::{DecodeBindings, decode_selection};
+use super::{SelectionInputs, SelectionState};
 use crate::compile::Blueprint;
 use crate::io::IoRequest;
 use crate::plan::{
@@ -13,8 +15,7 @@ mod resolve;
 pub(crate) use resolve::ResolvedList;
 
 use super::{
-    LeaseRuntime, LeaseState, PlanPath, PlanStep, decode_plan_at_plan_path, dtype_contains_list,
-    step_list_element_masks,
+    LeaseRuntime, LeaseState, PlanPath, PlanStep, dtype_contains_list, step_list_element_masks,
 };
 
 #[expect(clippy::too_many_arguments)]
@@ -50,16 +51,39 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
     bufs: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
+    resolve_lists(
+        &mut state.selection,
+        DecodeBindings::scan(runtime),
+        plan,
+        rows,
+        masks,
+        plan_path,
+        is_root,
+        bufs,
+        exec_ctx,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(super) fn resolve_lists(
+    state: &mut SelectionState,
+    runtime: DecodeBindings<'_>,
+    plan: &Plan,
+    rows: &RowSet,
+    masks: &[FieldMask],
+    plan_path: &PlanPath,
+    is_root: bool,
+    bufs: &ReadBuffers,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
     if masks.is_empty() || rows.is_empty() || !dtype_contains_list(plan.dtype()) {
         return Ok(false);
     }
     match plan {
         Plan::Leaf(_) | Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(false),
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
-            resolve_ready_lists_at_plan_path(
-                state, runtime, data, rows, masks, plan_path, is_root, bufs, exec_ctx,
-            )
-        }
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => resolve_lists(
+            state, runtime, data, rows, masks, plan_path, is_root, bufs, exec_ctx,
+        ),
         Plan::Struct { fields, .. } => {
             let sf_opt = fields.dtype().as_struct_fields_opt();
             let mut resolved_any = false;
@@ -69,14 +93,17 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
                     None => vec![FieldMask::All],
                 };
                 let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                if is_root && is_full_child {
-                    let slot = runtime.bindings.blueprint.slot_for_field_id(FieldId(idx));
+                if is_root
+                    && is_full_child
+                    && let Some(bp) = runtime.blueprint
+                {
+                    let slot = bp.slot_for_field_id(FieldId(idx));
                     if state.col_cache.has(slot, rows) {
                         continue;
                     }
                 }
                 let next_plan_path = plan_path.push(PlanStep::Field(idx));
-                if resolve_ready_lists_at_plan_path(
+                if resolve_lists(
                     state,
                     runtime,
                     &child,
@@ -97,7 +124,7 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
             for part in seq.selected(rows) {
                 let part = part?;
                 let child = part.materialize(None)?;
-                resolved_any |= resolve_ready_lists_at_plan_path(
+                resolved_any |= resolve_lists(
                     state,
                     runtime,
                     &child,
@@ -113,7 +140,7 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
         }
         Plan::Dict { codes, values, .. } => {
             let codes_path = plan_path.push(PlanStep::DictCodes);
-            let mut resolved_any = resolve_ready_lists_at_plan_path(
+            let mut resolved_any = resolve_lists(
                 state,
                 runtime,
                 codes,
@@ -126,7 +153,7 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
             )?;
             let val_rows = values.dictionary_value_rows()?;
             let values_path = plan_path.push(PlanStep::DictValues);
-            if resolve_ready_lists_at_plan_path(
+            if resolve_lists(
                 state,
                 runtime,
                 values,
@@ -155,7 +182,7 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
                 let elem_rows = existing.elem_rows.clone();
                 let elem_masks = step_list_element_masks(masks);
                 let elem_path = plan_path.push(PlanStep::ListElements);
-                return resolve_ready_lists_at_plan_path(
+                return resolve_lists(
                     state,
                     runtime,
                     elements,
@@ -170,11 +197,11 @@ pub(crate) fn resolve_ready_lists_at_plan_path(
 
             let selected = mapping.select(rows, *row_count)?;
             let inputs = ListMetadata::new(mapping, &selected, validity.as_deref());
-            if !inputs.ready(state, &runtime.bindings.blueprint, plan_path, bufs)? {
+            if !inputs.ready(state, runtime.blueprint, plan_path, bufs)? {
                 return Ok(false);
             }
             let mut decode = |&(step, plan, rows): &Column<'_>| {
-                decode_plan_at_plan_path(
+                decode_selection(
                     state,
                     runtime,
                     plan,
@@ -241,13 +268,13 @@ impl<'a> ListMetadata<'a> {
 
     pub(super) fn collect(
         &self,
-        state: &LeaseState,
-        blueprint: &Blueprint,
+        state: &SelectionState,
+        blueprint: Option<&Blueprint>,
         path: &PlanPath,
-        out: &mut Vec<IoRequest>,
+        out: &mut impl SelectionInputs,
     ) -> VortexResult<()> {
         for &(step, plan, rows) in self.indices.columns().chain(self.validity.iter()) {
-            state.collect_reads_at_plan_path(
+            state.collect_inputs(
                 blueprint,
                 plan,
                 rows,
@@ -260,45 +287,22 @@ impl<'a> ListMetadata<'a> {
         Ok(())
     }
 
-    pub(super) fn collect_nested(
-        &self,
-        state: &LeaseState,
-        blueprint: &Blueprint,
-        path: &PlanPath,
-        out: &mut Vec<super::PendingNestedNode>,
-    ) -> VortexResult<()> {
-        for &(step, plan, rows) in self.indices.columns().chain(self.validity.iter()) {
-            if super::ReadGoal::Collect.needs_stage(plan, &[FieldMask::All]) {
-                state.collect_uncached_nested_at_plan_path(
-                    blueprint,
-                    plan,
-                    rows,
-                    &[FieldMask::All],
-                    &path.push(step),
-                    false,
-                    out,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn ready(
         &self,
-        state: &LeaseState,
-        blueprint: &Blueprint,
+        state: &SelectionState,
+        blueprint: Option<&Blueprint>,
         path: &PlanPath,
         bufs: &ReadBuffers,
     ) -> VortexResult<bool> {
         if self.indices.offsets().2.is_empty() {
             return Ok(false);
         }
-        let mut nested = Vec::new();
-        self.collect_nested(state, blueprint, path, &mut nested)?;
+        let mut nested = Vec::<super::PendingNestedNode>::new();
+        self.collect(state, blueprint, path, &mut nested)?;
         if !nested.is_empty() {
             return Ok(false);
         }
-        let mut requests = Vec::new();
+        let mut requests = Vec::<IoRequest>::new();
         self.collect(state, blueprint, path, &mut requests)?;
         Ok(requests.iter().all(|r| bufs.get_request(r).is_some()))
     }

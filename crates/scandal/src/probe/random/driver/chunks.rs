@@ -172,8 +172,6 @@ impl FileEntry {
                             .collect(),
                         cached_col_bounds: FxHashMap::default(),
                         resolved_deleted: None,
-                        cached_proj_struct: None,
-                        cached_chunk_reads: None,
                     });
                     index
                 });

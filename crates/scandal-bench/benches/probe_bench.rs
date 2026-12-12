@@ -5,7 +5,7 @@
 //!    - 10 streaming waves × `1,000` unsorted `_row_id`s over `6,000,000`-row `lineitem_sf1_orderkey`
 //!      (Vortex & Parquet, `733` blocks/pages of `8,192` rows, Waves 4 & 8 inject cold 1-hit scan bursts).
 //!    - Compares **`Probe::Random + S3FifoCache` (with `CacheTier::Pinned` Dict/Index tier)** vs
-//!      **`Uncached Probe::Random`** (`S3FifoCache(0, 0)`) vs **Full `Scan` (`8T`)**, asserting exact
+//!      **`Uncached Probe::Random`** (`S3FifoCache(0, 0)`) vs **Full `Scan` (one pass extrapolated)**, asserting exact
 //!      row-by-row value parity and reporting p50/p99 warm wave latency, cache hit rate, GETs, and bytes!
 //! 2. **Suite 2 — `ProbeRouter` Cluster Affinity Simulation (`1`, `4`, `16` Reader Nodes, `s3_50ms`)**:
 //!    - Real `Probe` reader nodes (`1`, `4`, `16`), each with fixed `1.5 MiB` `S3FifoCache` capacity,
@@ -15,7 +15,7 @@
 //!      reassembly parity, aggregate cluster cache scaling, S3 GET reduction, and max node load factor!
 //! 3. **Suite 3 — `Probe::Sorted` `MatchMode::Include` vs `MatchMode::Exclude` (`NVMe` & `s3_50ms`)**:
 //!    - `6,000,000`-row sorted `lineitem_sf1_orderkey` (Vortex & Parquet) at `0.01%`, `1.00%`, and `10.0%`
-//!      key selectivity (`8T` range-sharded workers), asserting exact anti-join complement parity
+//!      key selectivity (up to 8 range-sharded workers), asserting exact anti-join complement parity
 //!      (`include_rows + exclude_rows == 6_000_000` & `include_sum + exclude_sum == TOTAL_SHIPDATE_SUM`)
 //!      and `0` key-probe I/O on all skipped disjoint zones in `MatchMode::Exclude`!
 //!
@@ -66,6 +66,7 @@ use vortex_file::{WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 
+const CHUNK_ROWS: usize = 600_000;
 const TOTAL_ROWS: u64 = 6_000_000;
 const BLOCK_ROWS: u64 = 8_192;
 const NUM_BLOCKS: usize = 733; // ceil(6_000_000 / 8_192)
@@ -106,6 +107,10 @@ fn expected_shipdate(row: u64) -> i32 {
     let g = row as i64;
     8000 + i32::try_from((g * 2500) / (TOTAL_ROWS as i64)).unwrap_or(0)
         + i32::try_from(g % 7).unwrap_or(0)
+}
+
+fn expected_discount(row: u64) -> f64 {
+    f64::from(u32::try_from((row % CHUNK_ROWS as u64) % 11).unwrap_or(0)) * 0.01
 }
 
 fn compute_total_shipdate_sum() -> i128 {
@@ -187,7 +192,6 @@ fn ensure_sorted_lineitem_sf1(
         return Ok((pq_path, vx_path));
     }
 
-    const CHUNK_ROWS: usize = 600_000;
     const NUM_CHUNKS: usize = 10;
 
     let schema = Arc::new(Schema::new(vec![
@@ -469,7 +473,13 @@ async fn open_parquet_probe_plan(
                     dtype,
                     None,
                     proj_mask.clone(),
-                )?)))
+                )?))
+                .with_tuning(ScanTuning {
+                    // Exercise the pinned tier with actual dictionary plans. A
+                    // filter-free request otherwise lowers every field eagerly.
+                    dict_cols: vec![FieldId(1), FieldId(2)],
+                    ..ScanTuning::default()
+                }))
             },
             &mut io_cx,
         )
@@ -510,10 +520,21 @@ fn verify_probe_batch_parity(
         .downcast_ref::<Int32Array>()
         .ok_or("missing Int32 l_shipdate")?;
 
+    let discount = rb
+        .column(2)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .ok_or("missing Float64 l_discount")?;
     for (pos, &req_idx) in pb.request_indices.iter().enumerate() {
+        if req_idx as usize != pos || !pb.found.value(pos) {
+            return Err(format!("missing or shuffled request {pos}").into());
+        }
         let row = wave_addrs[req_idx as usize].local_row;
         let got_k = ok_col.value(pos);
         let got_sd = sd_col.value(pos);
+        if discount.value(pos).to_bits() != expected_discount(row).to_bits() {
+            return Err(format!("discount mismatch at row {row}").into());
+        }
         if got_k != expected_orderkey(row) || got_sd != expected_shipdate(row) {
             return Err(format!(
                 "Probe parity mismatch at req {req_idx} (row {row}): got ({got_k}, {got_sd}), expected ({}, {})",
@@ -617,19 +638,13 @@ async fn bench_random_probe_mode(
             let cs_after = cache.stats();
             let is_pollution_wave = w_idx == 3 || w_idx == 7;
 
-            if w_idx == 0 {
-                if iter == 0 {
-                    verify_probe_batch_parity(&pb, addrs, session)?;
-                }
-            } else {
-                if !is_pollution_wave {
-                    warm_wave_ms.push(w_ms);
-                    warm_non_burst_hits += cs_after.hits.saturating_sub(cs_before.hits);
-                    warm_non_burst_misses += cs_after.misses.saturating_sub(cs_before.misses);
-                }
-                if iter == 0 && is_pollution_wave {
-                    verify_probe_batch_parity(&pb, addrs, session)?;
-                }
+            if iter == 0 {
+                verify_probe_batch_parity(&pb, addrs, session)?;
+            }
+            if w_idx != 0 && !is_pollution_wave {
+                warm_wave_ms.push(w_ms);
+                warm_non_burst_hits += cs_after.hits.saturating_sub(cs_before.hits);
+                warm_non_burst_misses += cs_after.misses.saturating_sub(cs_before.misses);
             }
         }
         probe.finish();
@@ -951,7 +966,7 @@ async fn run_suite1_random_probe(
                 "{:<10} | {:<8} | {:<26} | {:>8.2}ms | {:>8.2}ms | {:>8.2}ms | {:>9} | {:>6} | {:>7.2}",
                 fmt_name,
                 store_lbl,
-                "10× Full Scan (8T)",
+                "Full scan ×10 (estimate)",
                 scan_1_ms * 10.0,
                 scan_1_ms,
                 scan_1_ms,
@@ -1251,6 +1266,13 @@ async fn bench_sorted_probe_mode(
         };
 
         let shards = partition_sorted_plan_and_keys(&plan, &spans, keys, num_workers);
+        if iter == 0 {
+            eprintln!(
+                "{} {match_mode:?} actual shards = {}",
+                if is_vortex { "Vortex" } else { "Parquet" },
+                shards.len()
+            );
+        }
         let mut probes: Vec<SortedProbe<i64>> = Vec::with_capacity(shards.len());
         for (sub_plan, sub_spans, sub_keys) in shards {
             let mut sp = SortedProbe::open(
@@ -1405,7 +1427,7 @@ async fn run_suite3_sorted_include_vs_exclude(
         "SUITE 3: Probe::Sorted MatchMode::Include (Semi-Join) vs MatchMode::Exclude (Anti-Join) — 6M Rows"
     );
     println!(
-        "Key: FieldId(0) l_orderkey | Projected Payload: [l_shipdate, l_discount] | 8T Range-Sharded"
+        "Key: FieldId(0) l_orderkey | Projected Payload: [l_shipdate, l_discount] | up to 8 shards"
     );
     println!(
         "================================================================================================"

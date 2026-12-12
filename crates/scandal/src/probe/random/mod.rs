@@ -15,6 +15,8 @@ pub type RandomProbe = Probe;
 #[cfg(test)]
 mod tests {
     mod bindings;
+    mod projection;
+    mod selection;
     mod sparse;
 
     use std::sync::Arc;

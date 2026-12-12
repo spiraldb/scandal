@@ -10,10 +10,7 @@ impl ReadBuffers {
     /// Resolve every demand dependency before a possible suspension. A decoder
     /// can look up the exact target even if a wider earlier read supplied it
     /// and a different dependency required another trip through the scheduler.
-    pub(in crate::scan::worker) fn prepare_reads(
-        &self,
-        mut requests: Vec<IoRequest>,
-    ) -> (Self, ReadDependencies) {
+    pub(crate) fn prepare_reads(&self, mut requests: Vec<IoRequest>) -> (Self, ReadDependencies) {
         let mut carried = self.clone();
         requests.retain(|req| !carried.ensure_subrange_entry(req));
         (carried, ReadDependencies::new(requests))
@@ -24,7 +21,7 @@ type Key = (ReadTarget, MemoryPlacement);
 
 /// The current decoder must wait for the deduplicated prefix. Later phases
 /// may benefit from the suffix, but cannot require it until they plan demand.
-pub(in crate::scan::worker) struct ReadDependencies {
+pub(crate) struct ReadDependencies {
     requests: Vec<IoRequest>,
     required_len: usize,
     positions: Option<FxHashMap<Key, usize>>,
@@ -33,7 +30,7 @@ pub(in crate::scan::worker) struct ReadDependencies {
 impl ReadDependencies {
     const LINEAR_LIMIT: usize = 8;
 
-    pub(in crate::scan::worker) fn new(requests: Vec<IoRequest>) -> Self {
+    pub(crate) fn new(requests: Vec<IoRequest>) -> Self {
         let mut batch = Self {
             requests,
             required_len: 0,
@@ -52,24 +49,24 @@ impl ReadDependencies {
         batch
     }
 
-    pub(in crate::scan::worker) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.requests.is_empty()
     }
 
-    pub(in crate::scan::worker) fn required(&self) -> &[IoRequest] {
+    pub(crate) fn required(&self) -> &[IoRequest] {
         &self.requests[..self.required_len]
     }
 
-    pub(in crate::scan::worker) fn into_required(mut self) -> Vec<IoRequest> {
+    pub(crate) fn into_required(mut self) -> Vec<IoRequest> {
         self.requests.truncate(self.required_len);
         self.requests
     }
 
-    pub(in crate::scan::worker) fn optional(&self) -> &[IoRequest] {
+    pub(crate) fn optional(&self) -> &[IoRequest] {
         &self.requests[self.required_len..]
     }
 
-    pub(in crate::scan::worker) fn requests(&self) -> &[IoRequest] {
+    pub(crate) fn requests(&self) -> &[IoRequest] {
         &self.requests
     }
 
@@ -115,7 +112,7 @@ impl ReadDependencies {
     /// A format may append some reads before reporting an error. Drop that
     /// candidate before deduplication so it cannot upgrade any existing read.
     /// If the candidate becomes necessary, demand planning reports the error.
-    pub(in crate::scan::worker) fn collect_optional<T>(
+    pub(crate) fn collect_optional<T>(
         out: &mut Vec<T>,
         collect: impl FnOnce(&mut Vec<T>) -> VortexResult<()>,
     ) {
@@ -125,11 +122,7 @@ impl ReadDependencies {
         }
     }
 
-    pub(in crate::scan::worker) fn extend_missing(
-        &mut self,
-        requests: Vec<IoRequest>,
-        bufs: &ReadBuffers,
-    ) {
+    pub(crate) fn extend_missing(&mut self, requests: Vec<IoRequest>, bufs: &ReadBuffers) {
         for req in requests {
             if !bufs.satisfies_request(&req) && self.insert(req, self.requests.len(), false) {
                 self.requests.push(req);
@@ -138,7 +131,7 @@ impl ReadDependencies {
     }
 
     // Upgrades to existing reads survive a declined speculative wave.
-    pub(in crate::scan::worker) fn truncate(&mut self, len: usize) {
+    pub(crate) fn truncate(&mut self, len: usize) {
         assert!((self.required_len..=self.requests.len()).contains(&len));
         if let Some(index) = &mut self.positions {
             for req in &self.requests[len..] {
@@ -148,7 +141,7 @@ impl ReadDependencies {
         self.requests.truncate(len);
     }
 
-    pub(in crate::scan::worker) fn bytes(requests: &[IoRequest]) -> u64 {
+    pub(crate) fn bytes(requests: &[IoRequest]) -> u64 {
         requests
             .iter()
             .map(|r| r.target.read.len() as u64)
