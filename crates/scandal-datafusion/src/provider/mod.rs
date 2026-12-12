@@ -705,7 +705,7 @@ impl ScandalTableProvider {
         }
         let format = format
             .into()
-            .file_format(&config.session(), &config, false)?;
+            .registered_file_format(&config.session(), &config, false)?;
         let pending = vec![PendingFile::new(format); files.len()];
         let storage = ScandalStorage::LocalFiles {
             files: Arc::from(files),
@@ -751,7 +751,7 @@ impl ScandalTableProvider {
     ) -> DFResult<Self> {
         let format = format
             .into()
-            .file_format(&config.session(), &config, true)?;
+            .registered_file_format(&config.session(), &config, true)?;
         let files = objects
             .into_iter()
             .map(|object| PartitionFile::new(object.into(), Arc::clone(&format)))

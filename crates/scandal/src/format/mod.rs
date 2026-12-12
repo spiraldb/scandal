@@ -11,8 +11,9 @@
 //! The lifecycle has two phases:
 //!
 //! 1. **Open** ([`FileFormat::open`]), once per file and cacheable across queries: read the footer
-//!    through the sans-IO [`IoCx`] and keep whatever metadata later questions need, plus what
-//!    [`FileOpenOptions`] asks for. The node keeps the file's [`ObjectSpec`] but no
+//!    through the sans-IO [`IoCx`] and keep whatever metadata later questions need. How much a format reads up front
+//!    is the format's own option (`ParquetFormat::with_eager_page_indexes`, say), for hosts that
+//!    keep opened files across queries. The node keeps the file's [`ObjectSpec`] but no
 //!    [`crate::io::ObjectId`], because object ids belong to one query's scheduler.
 //! 2. **Expand** ([`LazyNode::expand`]), once per file per query: register the file on the
 //!    query's scheduler and build its row-group/page plan for a [`ScanRequest`], pruning with the
@@ -60,41 +61,4 @@ pub trait FileFormat: Send + Sync + fmt::Debug + 'static {
         object: &'a ObjectSpec,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>>;
-
-    /// Like [`Self::open`], also reading up front whatever `options` says the host will ask of
-    /// the file.
-    fn open_with<'a>(
-        &'a self,
-        object: &'a ObjectSpec,
-        options: FileOpenOptions,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
-        let _ = options;
-        self.open(object, io)
-    }
-}
-
-/// What a host will ask of every scan of a file it opens and keeps, so the format can read the
-/// metadata that answers it while it reads the footer.
-///
-/// What one scan asks goes in its [`ScanRequest`] instead: a node that is already built
-/// cannot take open-time options, so a scan that wants finest zones on a few columns asks
-/// through [`ScanHints::finest_zones`], and the file reads them while planning.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FileOpenOptions {
-    /// Read every column's finest zone metadata up front, however the format reads it cheapest
-    /// (Parquet reads all page indexes in one range), so planning reads no metadata. A host
-    /// that keeps opened files across queries asks for this; one that opens a file per query
-    /// does not.
-    pub all_finest_zones: bool,
-}
-
-impl FileOpenOptions {
-    /// Asks for every column's finest zones, read up front.
-    #[must_use]
-    pub const fn all_finest_zones() -> Self {
-        Self {
-            all_finest_zones: true,
-        }
-    }
 }

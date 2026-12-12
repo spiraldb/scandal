@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use scandal::format::Directory;
 use scandal::format::FileFormat;
-use scandal::format::FileOpenOptions;
 use scandal::format::KeepOpened;
 use scandal::io::ObjectSpec;
 use scandal::plan::AggRequest;
@@ -65,11 +64,7 @@ impl TableFiles {
                 let scope = scheduler.scope();
                 let mut session = scheduler.session(&scope);
                 let mut cx = IoCx::new(&scheduler, &mut session, Some(&scope));
-                let metadata = io.block_on(format.open_with(
-                    &file_spec(&first_path),
-                    open_options(),
-                    &mut cx,
-                ))?;
+                let metadata = io.block_on(format.open(&file_spec(&first_path), &mut cx))?;
                 opened.insert(&first_path, version, &metadata);
                 metadata
             }
@@ -123,12 +118,6 @@ impl KeepOpened for TableFiles {
         self.opened
             .insert(&path, MetadataCache::version(&path), file);
     }
-}
-
-/// What opening a table file reads up front: every column's finest zone metadata, because the
-/// opened metadata is kept for later scans, which then plan without reading metadata.
-fn open_options() -> FileOpenOptions {
-    FileOpenOptions::all_finest_zones()
 }
 
 /// The scheduler spec for a table file: object-store or local-disk read sizing.

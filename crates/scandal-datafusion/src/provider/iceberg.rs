@@ -7,7 +7,7 @@ use datafusion::common::{DataFusionError, Result as DFResult};
 use futures::future::try_join_all;
 use object_store::ObjectStore;
 use rustc_hash::FxHashMap;
-use scandal::format::{FileFormat, FileOpenOptions};
+use scandal::format::FileFormat;
 use scandal::plan::LazyNode;
 use scandal_iceberg::IcebergTable;
 use vortex_arrow::ArrowSessionExt;
@@ -66,7 +66,7 @@ impl ScandalTableProvider {
             // The first data file says what the table holds.
             None => match formats.first().zip(io.objects.first()) {
                 Some((format, &object)) => io
-                    .open(format.as_ref(), object, FileOpenOptions::default())
+                    .open(format.as_ref(), object)
                     .await?
                     .dtype()
                     .clone(),
