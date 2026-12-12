@@ -150,7 +150,9 @@ impl ParquetFileMetadata {
                 dynamic_zones_pruned: self.zone_count(&static_survivors),
             });
         }
-        let surviving_rgs = ParquetBloomStore::new(object, Arc::clone(metadata))
+        // The plan probes the same bloom filters again per page zone: share what this pass reads.
+        let bloom_store = Arc::new(ParquetBloomStore::new(object, Arc::clone(metadata)));
+        let surviving_rgs = bloom_store
             .prune_row_groups(&open_rgs, &request.open_conjuncts, &self.schema_map, io)
             .await?;
         let static_zones_pruned =
@@ -168,7 +170,9 @@ impl ParquetFileMetadata {
             .map(|&rg| u64::try_from(metadata.row_group(rg).num_rows()).unwrap_or(0))
             .sum();
         let surviving = surviving_rgs.clone();
-        let builder = builder.with_surviving_row_groups(surviving_rgs);
+        let builder = builder
+            .with_surviving_row_groups(surviving_rgs)
+            .with_bloom_store(bloom_store);
         let hints = &request.hints;
         let fold_zones =
             hints.zone_aggregation && hints.ordered.is_none() && request.index_probes.is_none();
