@@ -11,7 +11,6 @@ use vortex_error::{vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
 use super::*;
-use crate::format::ScanRequest;
 use crate::plan::{Emit, ScanQuery};
 use crate::scan::group_by::{
     build_zone_folded_group_batch, finalize_zone_agg_partials, try_fold_constant_zone_group,
@@ -23,8 +22,8 @@ impl Worker {
         &self,
         deletes: Arc<dyn DeleteSource>,
         live_rows: RowSet,
-    ) -> PinnedNodeFuture<dyn DeleteSource, RowSet, VortexResult<RowSet>> {
-        PinnedNodeFuture::new(deletes, live_rows, &self.scheduler, |del, rows, io_cx| {
+    ) -> NodeTask<VortexResult<RowSet>> {
+        NodeTask::new(deletes, live_rows, &self.scheduler, |del, rows, io_cx| {
             del.fetch_deleted(rows, io_cx)
         })
     }
@@ -39,16 +38,15 @@ impl Worker {
         &self,
         lazy: Arc<dyn LazyNode>,
         query: Arc<ScanQuery>,
-    ) -> PinnedNodeFuture<dyn LazyNode, Arc<ScanRequest>, VortexResult<Arc<Plan>>> {
+    ) -> NodeTask<VortexResult<Arc<Plan>>> {
         let request = if self.is_lazy_root(&lazy) {
             (*self.planner.request).clone().with_region(query)
         } else {
             self.planner.request.below(query)
         };
-        PinnedNodeFuture::new_in_scope(
+        NodeTask::new_in_scope(
             lazy,
-            Arc::new(request),
-            &self.scheduler,
+            request,
             Arc::clone(&self.io_scope),
             |node, q, io_cx| node.expand(q, io_cx),
         )
@@ -59,12 +57,11 @@ impl Worker {
         nested: Arc<dyn NestedNode>,
         rows: RowSet,
         masks: Vec<FieldMask>,
-    ) -> PinnedNodeFuture<dyn NestedNode, (RowSet, Vec<FieldMask>), VortexResult<ArrayRef>> {
+    ) -> NodeTask<VortexResult<ArrayRef>> {
         let gate = self.late_mat_gate;
-        PinnedNodeFuture::new_in_scope(
+        NodeTask::new_in_scope(
             nested,
             (rows, masks),
-            &self.scheduler,
             Arc::clone(&self.io_scope),
             move |node, (r, m), io_cx| {
                 io_cx.set_late_mat_gate(gate);
@@ -76,10 +73,7 @@ impl Worker {
     pub(super) fn spawn_nested_tasks(
         &self,
         uncached_nested: Vec<PendingNestedNode>,
-    ) -> Vec<(
-        NestedCacheKey,
-        PinnedNodeFuture<dyn NestedNode, (RowSet, Vec<FieldMask>), VortexResult<ArrayRef>>,
-    )> {
+    ) -> Vec<(NestedCacheKey, NodeTask<VortexResult<ArrayRef>>)> {
         uncached_nested
             .into_iter()
             .map(|(path, rows, masks, node)| {
@@ -95,19 +89,69 @@ impl Worker {
         nested: Arc<dyn NestedNode>,
         rows: RowSet,
         predicate: BoundExpression,
-    ) -> Option<PinnedNodeFuture<dyn NestedNode, (RowSet, BoundExpression), VortexResult<RowSet>>>
-    {
+    ) -> NodeTask<Option<VortexResult<RowSet>>> {
         let gate = self.late_mat_gate;
-        PinnedNodeFuture::try_new_in_scope(
+        NodeTask::new_in_scope(
             nested,
             (rows, predicate),
-            &self.scheduler,
             Arc::clone(&self.io_scope),
             move |node, (r, pred), io_cx| {
                 io_cx.set_late_mat_gate(gate);
-                node.eval_filter(r, pred, io_cx)
+                Box::pin(async move { Some(node.eval_filter(r, pred, io_cx)?.await) })
             },
         )
+    }
+
+    pub(super) fn poll_nested_filter(
+        &self,
+        task: &mut NodeTask<Option<VortexResult<RowSet>>>,
+    ) -> VortexResult<(Poll<Option<RowSet>>, bool)> {
+        let mut progressed = false;
+        let waker = Waker::from(Arc::clone(&self.wake_bridge));
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            let waiter = self.wake_queue.waiter();
+            if let Poll::Ready(outcome) = task.poll(&mut cx) {
+                return Ok((Poll::Ready(outcome.transpose()?), true));
+            }
+            let has_io = task.flushed_fetches() > 0 || self.scheduler.has_pending_io();
+            if waiter.has_advanced() {
+                progressed = true;
+                continue;
+            }
+            if !has_io {
+                vortex_bail!(
+                    "NestedNode::eval_filter returned Poll::Pending with zero I/O submitted or in flight"
+                );
+            }
+            return Ok((Poll::Pending, progressed));
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn apply_nested_filter(
+        &mut self,
+        state: &mut LeaseState,
+        c_idx: usize,
+        generation: Option<u64>,
+        active_rows: &RowSet,
+        eval_rows: &RowSet,
+        is_partial: bool,
+        matched: RowSet,
+    ) -> RowSet {
+        let matched = matched.intersect(eval_rows);
+        let next_active = if is_partial {
+            active_rows.difference(eval_rows).union(&matched)
+        } else {
+            matched
+        };
+        self.bindings
+            .ewma
+            .record(c_idx, next_active.len(), active_rows.len().max(1), 0);
+        if let Some(slot) = state.satisfaction.get_mut(c_idx) {
+            *slot = ConjunctSatisfaction::satisfied_for(generation);
+        }
+        next_active
     }
 
     pub(super) fn spawn_unnest_elem_zones_task(
@@ -115,13 +159,13 @@ impl Worker {
         elem_plan: Arc<Plan>,
         elem_rows: RowSet,
         elem_conjuncts: Vec<CompiledConjunct>,
-    ) -> PinnedNodeFuture<Plan, UnnestElemZonesTaskArgs, VortexResult<(RowSet, u64)>> {
+    ) -> NodeTask<VortexResult<(RowSet, u64)>> {
         let args = UnnestElemZonesTaskArgs {
             elem_rows,
             elem_conjuncts,
             session: self.session.clone(),
         };
-        PinnedNodeFuture::new(elem_plan, args, &self.scheduler, |plan, a, io_cx| {
+        NodeTask::new(elem_plan, args, &self.scheduler, |plan, a, io_cx| {
             Box::pin(async move {
                 let mut exec_ctx = ExecutionCtx::new(a.session.clone());
                 super::unnest::prune_elem_zones_async(
@@ -477,79 +521,61 @@ impl Worker {
                         .push(PipelineSlot::PendingNode { pending, est_bytes });
                     return Ok(progressed);
                 }
-                PendingNode::NestedFilter { task, .. } => match task.poll(&mut cx) {
-                    Poll::Pending => {
-                        if waiter.has_advanced() {
-                            progressed = true;
-                            continue;
-                        }
-                        if task.flushed_fetches() == 0
-                            && !self.scheduler.has_pending_io()
-                            && !waiter.has_advanced()
-                        {
-                            vortex_bail!(
-                                "NestedNode::eval_filter returned Poll::Pending with zero I/O submitted or in flight"
-                            );
-                        }
+                PendingNode::NestedFilter { task, .. } => {
+                    let (result, advanced) = self.poll_nested_filter(task)?;
+                    let Poll::Ready(outcome) = result else {
                         self.slots
                             .push(PipelineSlot::PendingNode { pending, est_bytes });
-                        return Ok(progressed);
-                    }
-                    Poll::Ready(Err(e)) => return Err(e),
-                    Poll::Ready(Ok(matched)) => {
-                        let PendingNode::NestedFilter {
-                            generation,
-                            mut state,
-                            order,
-                            step,
-                            active_rows,
-                            eval_rows,
-                            is_partial,
-                            carried_bufs,
-                            is_lookahead,
-                            ..
-                        } = pending
-                        else {
-                            vortex_bail!("PendingNode variant mismatch");
-                        };
-                        let c_idx = order[step];
-                        let matched = matched.intersect(&eval_rows);
-                        let next_active = if is_partial {
-                            let already_sat = active_rows.difference(&eval_rows);
-                            already_sat.union(&matched)
-                        } else {
-                            matched
-                        };
-                        self.bindings.ewma.record(
+                        return Ok(advanced);
+                    };
+                    let PendingNode::NestedFilter {
+                        generation,
+                        mut state,
+                        order,
+                        step,
+                        active_rows,
+                        eval_rows,
+                        is_partial,
+                        carried_bufs,
+                        is_lookahead,
+                        ..
+                    } = pending
+                    else {
+                        vortex_bail!("PendingNode variant mismatch");
+                    };
+                    let c_idx = order[step];
+                    let next_active = if let Some(matched) = outcome {
+                        self.apply_nested_filter(
+                            &mut state,
                             c_idx,
-                            next_active.len(),
-                            active_rows.len().max(1),
-                            0,
-                        );
-                        if c_idx < state.satisfaction.len() {
-                            state.satisfaction[c_idx] =
-                                ConjunctSatisfaction::satisfied_for(generation);
-                        }
-                        if next_active.is_empty() {
-                            let _ = state.span_guard.take();
-                            return Ok(true);
-                        }
-                        if self.revalidate_satisfaction(&mut state.satisfaction) {
-                            state.lease.live_rows = next_active;
-                            self.rerun_invalidated_dynamic_filter(state, &carried_bufs)?;
-                            return Ok(true);
-                        }
-                        self.advance_filter_step(
-                            state,
-                            order,
-                            step + 1,
-                            next_active,
-                            &carried_bufs,
-                            is_lookahead,
-                        )?;
+                            generation,
+                            &active_rows,
+                            &eval_rows,
+                            is_partial,
+                            matched,
+                        )
+                    } else {
+                        active_rows
+                    };
+                    if next_active.is_empty() {
+                        let _ = state.span_guard.take();
                         return Ok(true);
                     }
-                },
+                    if self.revalidate_satisfaction(&mut state.satisfaction) {
+                        state.lease.live_rows = next_active;
+                        self.rerun_invalidated_dynamic_filter(state, &carried_bufs)?;
+                        return Ok(true);
+                    }
+                    self.advance_filter_step(
+                        state,
+                        order,
+                        step + 1,
+                        next_active,
+                        &carried_bufs,
+                        is_lookahead,
+                    )?;
+                    return Ok(true);
+                }
                 PendingNode::UnnestElemZones { task, .. } => match task.poll(&mut cx) {
                     Poll::Pending => {
                         if waiter.has_advanced() {
@@ -682,13 +708,49 @@ impl Worker {
                     }
                 }
                 Plan::Indexed { data, evidence } => {
-                    if !self.apply_sync_lease_indexed(&mut state, data, evidence)? {
-                        if let Some(guard) = state.span_guard.take() {
-                            drop(guard);
-                        } else {
-                            self.output.mark_pruned(state.lease.row_range);
+                    state.lease.plan = Arc::clone(data);
+                    let bounds = evidence.zone_bounds();
+                    if bounds.is_empty() || !bounds.covers_plan(data) {
+                        continue;
+                    }
+                    let acquisition = self.acquire_region(
+                        evidence,
+                        data,
+                        &bounds,
+                        &state.lease.live_rows,
+                        &state.satisfaction,
+                    )?;
+                    if !self.output.is_reverse_rows()
+                        && self.planner.has_any_dynamic_conjunct()
+                        && evidence.zone_stat_cost() == EvidenceCost::InMemory
+                    {
+                        state.lease.lease_evidence.evidence.push(RetainedEvidence {
+                            source: Arc::clone(evidence),
+                            base_row_offset: state.lease.row_range.start,
+                            evaluated_dyn_gens: self.current_dyn_gens(),
+                        });
+                    }
+                    match acquisition {
+                        evidence::Acquisition::Ready(progress) => {
+                            if !self.apply_lease_evidence(&mut state, &bounds, progress) {
+                                return Ok(());
+                            }
                         }
-                        return Ok(());
+                        evidence::Acquisition::Pending {
+                            task,
+                            bytes,
+                            overlap,
+                        } => {
+                            let pending = PendingEvidence::Lease {
+                                overlap,
+                                state,
+                                bounds,
+                                is_lookahead,
+                                task,
+                            };
+                            self.poll_pending_evidence_slot(pending, bytes)?;
+                            return Ok(());
+                        }
                     }
                 }
                 Plan::Lazy(lazy) => {

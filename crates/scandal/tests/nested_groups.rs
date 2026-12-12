@@ -37,7 +37,8 @@ use scandal::io::{
 };
 use scandal::plan::{
     BoundExpression, ColMask, EvalCx, FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldTable,
-    IoCx, LazyNode, LeafNode, NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity, col, gt, lit,
+    IoCx, LazyNode, LeafNode, NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity, and_collect,
+    col, gt, lit, not_eq,
 };
 use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
 use scandal::split::WindowedPlan;
@@ -151,7 +152,7 @@ impl LeafNode for CountingLeaf {
 struct FilterableNestedNode {
     values: Vec<i32>,
     dtype: DType,
-    threshold: i32,
+    threshold: Option<i32>,
     eval_filter_calls: Arc<AtomicUsize>,
     execute_calls: Arc<AtomicUsize>,
 }
@@ -187,8 +188,9 @@ impl NestedNode for FilterableNestedNode {
         _io: &'a mut IoCx<'_>,
     ) -> Option<BoxFuture<'a, VortexResult<RowSet>>> {
         self.eval_filter_calls.fetch_add(1, Ordering::Relaxed);
+        let threshold = self.threshold?;
         let matched: Vec<Range<u64>> = row_indices(rows)
-            .filter(|&r| self.values[usize::try_from(r).unwrap()] > self.threshold)
+            .filter(|&r| self.values[usize::try_from(r).unwrap()] > threshold)
             .map(|r| r..(r + 1))
             .collect();
         Some(Box::pin(async move { Ok(RowSet::from_ranges(matched)) }))
@@ -217,6 +219,15 @@ impl FieldTable for SimpleFieldTable {
 
 #[test]
 fn nested_early_filter_avoids_decoding_sibling_columns_for_rejected_rows() -> VortexResult<()> {
+    check_nested_filter(Some(94))
+}
+
+#[test]
+fn long_unsupported_nested_conjunction_stays_in_the_residual() -> VortexResult<()> {
+    check_nested_filter(None)
+}
+
+fn check_nested_filter(threshold: Option<i32>) -> VortexResult<()> {
     let n = 100usize;
     let a_vals: Vec<i32> = (0..n as i32).collect();
     let b_vals: Vec<i32> = (0..n as i32).map(|v| v * 10).collect();
@@ -230,7 +241,7 @@ fn nested_early_filter_avoids_decoding_sibling_columns_for_rejected_rows() -> Vo
     let nested_a = Arc::new(Plan::Nested(Arc::new(FilterableNestedNode {
         values: a_vals,
         dtype: i32_dt.clone(),
-        threshold: 94, // matches 95, 96, 97, 98, 99 -> 5 rows
+        threshold,
         eval_filter_calls: Arc::clone(&eval_filter_calls),
         execute_calls: Arc::clone(&execute_calls),
     })));
@@ -253,7 +264,15 @@ fn nested_early_filter_avoids_decoding_sibling_columns_for_rejected_rows() -> Vo
         }),
     });
 
-    let pred = gt(col("a"), lit(94i32)).bind(&struct_dt)?;
+    // Use distinct exclusions so interval fusion cannot collapse the long conjunction.
+    let (predicate, expected_calls) = match threshold {
+        Some(value) => (gt(col("a"), lit(value)), 1),
+        None => (
+            and_collect((0..95i32).map(|value| not_eq(col("a"), lit(value)))).unwrap(),
+            95,
+        ),
+    };
+    let pred = predicate.bind(&struct_dt)?;
     let bp = Arc::new(Blueprint::compile(
         &struct_dt,
         Some(pred),
@@ -268,17 +287,13 @@ fn nested_early_filter_avoids_decoding_sibling_columns_for_rejected_rows() -> Vo
     );
     let (batches, _, _) = drive_scan_sync(&scan, &sched, &[])?;
 
-    assert_eq!(eval_filter_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        execute_calls.load(Ordering::Relaxed),
-        0,
-        "unprojected nested filter column must not be decoded when eval_filter handles it"
-    );
-    assert_eq!(
-        b_decoded_rows.load(Ordering::Relaxed),
-        5,
-        "projected sibling column must only decode the 5 surviving rows, not all 100"
-    );
+    assert_eq!(eval_filter_calls.load(Ordering::Relaxed), expected_calls);
+    if threshold.is_some() {
+        assert_eq!(execute_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(b_decoded_rows.load(Ordering::Relaxed), 5);
+    } else {
+        assert_eq!(execute_calls.load(Ordering::Relaxed), 1);
+    }
     let total_rows: usize = batches.iter().map(ArrayRef::len).sum();
     assert_eq!(total_rows, 5);
     Ok(())

@@ -13,11 +13,16 @@ mod tests;
 mod admission;
 mod dependencies;
 pub use dependencies::WorkerDependencies;
+mod completion;
 mod evidence;
+mod expand;
 mod filter;
 mod kv_cache;
 mod opportunity;
 mod project;
+mod reduction;
+mod retained;
+mod slicing;
 
 use self::kv_cache::ActiveKvLookup;
 use super::unnest;
@@ -53,8 +58,8 @@ use crate::format::ScanRequest;
 use crate::host::HostScanTelemetry;
 use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{
-    IoIntent, IoRequest, IoScheduler, IoScope, IoSession, MemoryPlacement, Priority, ReadBatch,
-    ReadBatchBuilder, ReadBatchStep, ReadTarget,
+    IoIntent, IoRequest, IoScheduler, IoScope, IoSession, MemoryPlacement, NodeTask, Priority,
+    ReadBatch, ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 use crate::kernel::{LateMatCostGate, ObjectLatencyProfile};
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
@@ -66,7 +71,7 @@ use crate::plan::{
 };
 use crate::scan::ScanAggState;
 use crate::scan::planner::expansion::DeleteAction;
-use crate::split::{PinnedNodeFuture, WindowedPlan};
+use crate::split::WindowedPlan;
 use crate::sync::{OrderBuffer, OrderedStep, RowLimit, WaitQueue, Waiter};
 
 pub(crate) use super::compute::SharedDictFilterCache;
@@ -83,7 +88,8 @@ use super::frontier::{
 };
 use super::steal::{StealPool, StealableSlot, WorkerDeque};
 
-use super::planner::{EvidencePlan, Planner};
+use super::planner::Planner;
+use super::planner::progress::{EvidenceProgress, RegionDecision};
 
 /// Upper bound on stealable lookahead slots queued per worker (`WorkerDeque`) so small contiguous
 /// chunks coalesce into one `PhysicalRead` while remaining stealable by idle peers (real workloads
@@ -125,26 +131,10 @@ impl Wake for WorkerWakeBridge {
 }
 
 #[derive(Debug)]
-struct ResolvedEvidence {
-    falsified_zones: Vec<bool>,
-    falsified_dynamic: Vec<bool>,
-    satisfied_per_conjunct: Vec<Option<Mask>>,
-    index_per_conjunct: Vec<IndexEvidence>,
-}
-
-#[derive(Clone, Debug)]
-struct EvidenceTaskArgs {
-    bounds: ZoneBounds,
-    row_range: Range<u64>,
-    conjuncts: Vec<Option<EvidencePlan>>,
-    session: VortexSession,
-}
-
-#[derive(Debug)]
 struct PreFilterEvidenceTask {
     c_idx: usize,
     bounds: ZoneBounds,
-    task: PinnedNodeFuture<dyn EvidenceSource, EvidenceTaskArgs, VortexResult<ResolvedEvidence>>,
+    task: NodeTask<VortexResult<EvidenceProgress>>,
 }
 
 #[derive(Debug)]
@@ -157,24 +147,31 @@ enum PendingEvidence {
         retained_evidence: RegionContext,
         overlap: opportunity::Overlap,
         bounds: ZoneBounds,
-        task:
-            PinnedNodeFuture<dyn EvidenceSource, EvidenceTaskArgs, VortexResult<ResolvedEvidence>>,
+        task: NodeTask<VortexResult<EvidenceProgress>>,
+    },
+    Lease {
+        state: LeaseState,
+        is_lookahead: bool,
+        overlap: opportunity::Overlap,
+        bounds: ZoneBounds,
+        task: NodeTask<VortexResult<EvidenceProgress>>,
     },
     Column {
         state: LeaseState,
         order: Vec<usize>,
+        is_lookahead: bool,
         step: usize,
         active_rows: RowSet,
         carried_bufs: ReadBuffers,
         bounds: ZoneBounds,
-        task:
-            PinnedNodeFuture<dyn EvidenceSource, EvidenceTaskArgs, VortexResult<ResolvedEvidence>>,
+        task: NodeTask<VortexResult<EvidenceProgress>>,
     },
     /// Parallel 1-RTT wave evaluating all ROI-approved `Plan::Indexed` columns concurrently so
     /// `IoScheduler` coalesces their zone-stat segments into one physical read before leaf I/O.
     PreFilterWave {
         state: LeaseState,
         order: Vec<usize>,
+        is_lookahead: bool,
         active_rows: RowSet,
         tasks: Vec<PreFilterEvidenceTask>,
     },
@@ -209,32 +206,29 @@ enum PendingNode {
         retained_evidence: RegionContext,
         live_rows: RowSet,
         delete_digest: Option<[u8; 32]>,
-        task: PinnedNodeFuture<dyn DeleteSource, RowSet, VortexResult<RowSet>>,
+        task: NodeTask<VortexResult<RowSet>>,
     },
     ScoutLazy {
         row_range: Range<u64>,
         satisfaction: SatisfactionVec,
         retained_evidence: RegionContext,
         lazy_cache_meta: Option<super::compute::PendingResultCacheMeta>,
-        task: PinnedNodeFuture<dyn LazyNode, Arc<ScanRequest>, VortexResult<Arc<Plan>>>,
+        task: NodeTask<VortexResult<Arc<Plan>>>,
     },
     LeaseDelete {
         state: LeaseState,
         data: Arc<Plan>,
         delete_digest: Option<[u8; 32]>,
-        task: PinnedNodeFuture<dyn DeleteSource, RowSet, VortexResult<RowSet>>,
+        task: NodeTask<VortexResult<RowSet>>,
     },
     LeaseLazy {
         state: LeaseState,
-        task: PinnedNodeFuture<dyn LazyNode, Arc<ScanRequest>, VortexResult<Arc<Plan>>>,
+        task: NodeTask<VortexResult<Arc<Plan>>>,
     },
     LeaseNested {
         state: LeaseState,
         carried_bufs: ReadBuffers,
-        tasks: Vec<(
-            NestedCacheKey,
-            PinnedNodeFuture<dyn NestedNode, (RowSet, Vec<FieldMask>), VortexResult<ArrayRef>>,
-        )>,
+        tasks: Vec<(NestedCacheKey, NodeTask<VortexResult<ArrayRef>>)>,
         continuation: LeaseNestedContinuation,
     },
     NestedFilter {
@@ -247,7 +241,7 @@ enum PendingNode {
         is_partial: bool,
         carried_bufs: ReadBuffers,
         is_lookahead: bool,
-        task: PinnedNodeFuture<dyn NestedNode, (RowSet, BoundExpression), VortexResult<RowSet>>,
+        task: NodeTask<Option<VortexResult<RowSet>>>,
     },
     UnnestElemZones {
         state: LeaseState,
@@ -255,7 +249,7 @@ enum PendingNode {
         offsets_plan: super::unnest::UnnestOffsetsPlan,
         rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
         carried_bufs: ReadBuffers,
-        task: PinnedNodeFuture<Plan, UnnestElemZonesTaskArgs, VortexResult<(RowSet, u64)>>,
+        task: NodeTask<VortexResult<(RowSet, u64)>>,
     },
 }
 

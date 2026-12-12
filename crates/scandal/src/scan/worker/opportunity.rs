@@ -160,17 +160,19 @@ impl Worker {
         let mut recheck = false;
         let mut issued = false;
         for slot in &mut self.slots {
-            let PipelineSlot::PendingEvidence {
-                pending:
-                    PendingEvidence::Scout {
-                        overlap,
-                        retained_evidence,
-                        ..
-                    },
-                ..
-            } = slot
-            else {
+            let PipelineSlot::PendingEvidence { pending, .. } = slot else {
                 continue;
+            };
+            let (overlap, retained_evidence) = match pending {
+                PendingEvidence::Scout {
+                    overlap,
+                    retained_evidence,
+                    ..
+                } => (overlap, retained_evidence),
+                PendingEvidence::Lease { overlap, state, .. } => {
+                    (overlap, &mut state.lease.lease_evidence)
+                }
+                PendingEvidence::Column { .. } | PendingEvidence::PreFilterWave { .. } => continue,
             };
             match overlap {
                 Overlap::Disabled => {}
@@ -223,6 +225,52 @@ impl Worker {
         }
         if recheck {
             self.wake_queue.notify_all();
+        }
+    }
+}
+
+impl Worker {
+    pub(super) fn leaf_row_elem_bytes(data: &Plan, filter_cols: &ColMask) -> u64 {
+        match data {
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+                Self::leaf_row_elem_bytes(data, filter_cols)
+            }
+            Plan::Dict { codes, .. } => Self::dtype_elem_bytes(&WindowedPlan::dtype(codes)),
+            _ => match plan_dtype(data) {
+                Some(DType::Struct(sf, _)) => {
+                    let masks = filter_cols.to_field_masks(data.dtype());
+                    let indices = FieldMaskOps::resolve_struct_indices(data.dtype(), &masks);
+                    indices
+                        .into_iter()
+                        .filter_map(|idx| sf.field_by_index(idx))
+                        .map(|dt| Self::dtype_elem_bytes(&dt))
+                        .sum::<u64>()
+                        .max(1)
+                }
+                Some(dt) => Self::dtype_elem_bytes(dt),
+                None => 4,
+            },
+        }
+    }
+
+    pub(super) fn dtype_elem_bytes(dt: &DType) -> u64 {
+        match dt {
+            DType::Bool(_) => 1,
+            DType::Primitive(pt, _) => u64::try_from(pt.byte_width()).unwrap_or(8),
+            DType::Utf8(_) | DType::Binary(_) => 16,
+            DType::Decimal(d, _) => {
+                if d.precision() <= 18 {
+                    8
+                } else {
+                    16
+                }
+            }
+            DType::FixedSizeBinary(sz, _) => u64::from(*sz),
+            DType::FixedSizeList(elem, sz, _) => {
+                Self::dtype_elem_bytes(elem).saturating_mul(u64::from(*sz))
+            }
+            DType::Extension(ext) => Self::dtype_elem_bytes(ext.storage_dtype()),
+            _ => 8,
         }
     }
 }

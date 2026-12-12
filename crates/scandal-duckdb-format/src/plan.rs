@@ -679,7 +679,7 @@ pub(crate) enum StagedOpenRound1 {
 }
 
 /// Synchronously stages Round-Trip 1 of [`DuckDbDatabase::open_with_options`] onto `io` (so
-/// `PinnedNodeFuture::flushed_fetches()` increments immediately with zero duplicate GETs).
+/// `NodeTask::flushed_fetches()` increments immediately with zero duplicate GETs).
 pub(crate) fn stage_open_round1_sync(
     object_id: ObjectId,
     options: DuckDbOpenOptions,

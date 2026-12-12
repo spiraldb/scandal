@@ -33,7 +33,7 @@ use scandal::format::ScanRequest;
 use scandal::format::{FileFormat, ScanNeeds, ScanTuning};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
-    ReadResult,
+    Priority, ReadResult, ReadTarget,
 };
 use scandal::kernel::RowSet;
 use scandal::plan::{
@@ -1098,28 +1098,6 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
     Ok(())
 }
 
-#[derive(Copy, Clone)]
-struct TestSendConstPtr<T>(*const T);
-// SAFETY: Used strictly inside `TwoRttLazyNode` to verify `PinnedNodeFuture` keeps `Arg` (`ColMask`)
-// heap-resident across `Splitter::step()` yields.
-unsafe impl<T: Sync> Send for TestSendConstPtr<T> {}
-impl<T> TestSendConstPtr<T> {
-    const fn get(self) -> *const T {
-        self.0
-    }
-}
-
-#[derive(Copy, Clone)]
-struct TestSendMutPtr<T>(*mut T);
-// SAFETY: Used strictly inside `TwoRttLazyNode` to verify `PinnedNodeFuture` keeps its dedicated
-// heap `IoCx` + `IoSession` alive and unaliased across `Splitter::step()` yields.
-unsafe impl<T: Send> Send for TestSendMutPtr<T> {}
-impl<T> TestSendMutPtr<T> {
-    const fn get(self) -> *mut T {
-        self.0
-    }
-}
-
 #[derive(Debug)]
 struct TwoRttLazyNode {
     object_id: ObjectId,
@@ -1145,78 +1123,22 @@ impl LazyNode for TwoRttLazyNode {
         request: &'a scandal::format::ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        let query = &*request.query_for(self.dtype());
-        let masks = &query.field_masks;
-        let mut b1 = scandal::io::ReadBatchBuilder::with_capacity(1);
-        b1.add_fetch(scandal::io::ReadTarget::new(
-            self.object_id,
-            ByteRead::range(0, 8),
-        ));
-        let batch1 = io
-            .session_mut()
-            .submit_batch(b1, scandal::io::Priority::Pioneer);
-        let sched_1 = Arc::clone(io.scheduler());
-        sched_1.flush(io.session_mut(), None);
-
-        let masks_ptr = TestSendConstPtr(masks.as_ptr());
-        let masks_len = masks.len();
-        let io_ptr = TestSendMutPtr(std::ptr::from_mut(io).cast::<IoCx<'static>>());
-
         Box::pin(async move {
-            // RTT 1: yields `Poll::Pending` -> `Splitter::step()` #1 returns `SplitProgress::Blocked`
-            // and pops the entire `step()` #1 stack frame!
-            std::future::poll_fn(|cx| match batch1.poll() {
-                scandal::io::ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                scandal::io::ReadBatchStep::Blocked(w) => {
-                    if w.register(cx.waker().clone()) {
-                        match batch1.poll() {
-                            scandal::io::ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                            scandal::io::ReadBatchStep::Blocked(_) => std::task::Poll::Pending,
-                        }
-                    } else {
-                        std::task::Poll::Pending
-                    }
-                }
-            })
-            .await
-            .map_err(|e| vortex_error::vortex_err!("{e}"))?;
+            let fetch = |offset| [ReadTarget::new(self.object_id, ByteRead::range(offset, 8))];
+            io.fetch_with_options(fetch(0), Priority::Pioneer, false)
+                .await?;
 
-            // RTT 2 AFTER `.await` #1 on `Splitter::step()` #2: directly dereferences `masks` and
-            // `io.session_mut()` from `PinnedNodeFuture`'s heap `TaskStorage` + `Box<IoCx>`!
-            let masks_ref = unsafe { std::slice::from_raw_parts(masks_ptr.get(), masks_len) };
-            let resolved =
-                scandal::plan::FieldMaskOps::resolve_struct_indices(self.dtype(), masks_ref);
+            // Both the original request and the same session must survive suspension.
+            let query = request.query_for(self.dtype());
+            let resolved = scandal::plan::FieldMaskOps::resolve_struct_indices(
+                self.dtype(),
+                &query.field_masks,
+            );
             if !resolved.contains(&self.expected_col_check.0) {
                 vortex_error::vortex_bail!("missing expected projected column after first await");
             }
-            let io_ref = unsafe { &mut *io_ptr.get() };
-            let sched_2 = Arc::clone(io_ref.scheduler());
-            let mut b2 = scandal::io::ReadBatchBuilder::with_capacity(1);
-            b2.add_fetch(scandal::io::ReadTarget::new(
-                self.object_id,
-                ByteRead::range(8, 8),
-            ));
-            let batch2 = io_ref
-                .session_mut()
-                .submit_batch(b2, scandal::io::Priority::Pioneer);
-            sched_2.flush(io_ref.session_mut(), None);
-
-            std::future::poll_fn(|cx| match batch2.poll() {
-                scandal::io::ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                scandal::io::ReadBatchStep::Blocked(w) => {
-                    if w.register(cx.waker().clone()) {
-                        match batch2.poll() {
-                            scandal::io::ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                            scandal::io::ReadBatchStep::Blocked(_) => std::task::Poll::Pending,
-                        }
-                    } else {
-                        std::task::Poll::Pending
-                    }
-                }
-            })
-            .await
-            .map_err(|e| vortex_error::vortex_err!("{e}"))?;
-
+            io.fetch_with_options(fetch(8), Priority::Pioneer, false)
+                .await?;
             Ok(Arc::clone(&self.resolved_plan))
         })
     }

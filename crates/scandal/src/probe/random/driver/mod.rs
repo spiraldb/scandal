@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::Poll;
 
 use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -26,8 +26,8 @@ use vortex_session::VortexSession;
 
 use crate::budget::{CacheTier, S3FifoCache};
 use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, IoScope, IoSession, Priority, ReadBatch,
-    ReadBatchBuilder, ReadBatchStep, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, IoScope, IoSession, NodeTask, Priority,
+    ReadBatch, ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 use crate::kernel::SortOrder;
 use crate::morsel::{CanonicalSlots, ColumnCache};
@@ -35,11 +35,11 @@ use crate::plan::{
     AggRequest, ColMask, DeleteSource, EvidenceSource, FieldId, Plan, ReadBuffers, RowSet, ZoneMask,
 };
 use crate::scan::worker::WORKER_SESSION;
-use crate::split::PinnedNodeFuture;
 use crate::sync::Waiter;
 
 use self::decode::{collect_tiered_reads, extract_plan_dtype, flatten_plan_chunks};
 use self::key_match::{expand_row_set_ordinals, prune_chunk_zones_for_keys, shift_row_set_left};
+use self::prereqs::PrereqWake;
 use super::batch::{
     CompositeKey, PointProbeProgress, PointProbeState, PointProbeStats, ProbeBatch, ProbeWave,
     RowAddress,
@@ -52,8 +52,7 @@ type CachedColBoundsMap = FxHashMap<FieldId, Vec<(Option<Scalar>, Option<Scalar>
 type CachedChunkReadList = Vec<(ReadTarget, CacheTier)>;
 type BufferedEntries = Vec<(ReadTarget, BufferHandle)>;
 type PollIoOutcome = Result<ReadBuffers, (ReadBatch, BufferedEntries, Waiter)>;
-type ZoneBoundsFuture =
-    PinnedNodeFuture<dyn EvidenceSource, (AggRequest, ZoneMask), VortexResult<Vec<Option<Scalar>>>>;
+type ZoneBoundsFuture = NodeTask<VortexResult<Vec<Option<Scalar>>>>;
 
 #[derive(Clone, Debug)]
 pub(super) struct CachedProjStruct {
@@ -163,7 +162,7 @@ pub(super) enum WaveExecState {
         chunk_idx: usize,
         del_idx: usize,
         surviving: RowSet,
-        task: PinnedNodeFuture<dyn DeleteSource, RowSet, VortexResult<RowSet>>,
+        task: NodeTask<VortexResult<RowSet>>,
     },
     ResolvingZoneBounds {
         pending_wave: ProbeWave,
@@ -210,6 +209,7 @@ pub struct Probe {
     finished_input: bool,
     state: PointProbeState,
     exec: WaveExecState,
+    prereq_wake: Arc<PrereqWake>,
     pub(super) scheduler: Arc<IoScheduler>,
     pub(super) io_scope: IoScope,
     pub(super) io_session: IoSession,
@@ -275,6 +275,7 @@ impl Probe {
             finished_input: false,
             state: PointProbeState::NeedWave,
             exec,
+            prereq_wake: Arc::default(),
             scheduler,
             io_scope,
             io_session,
@@ -407,10 +408,8 @@ impl Probe {
                     surviving,
                     mut task,
                 } => {
-                    let waiter = self.scheduler.driver_waiter();
-                    let waker = Waker::noop();
-                    let mut cx = Context::from_waker(waker);
-                    match task.poll(&mut cx) {
+                    let (progress, waiter) = self.prereq_wake.poll(&mut task);
+                    match progress {
                         Poll::Ready(Ok(del_rows_in_src)) => {
                             let chunk_rows = self.files[file_idx].chunks[chunk_idx]
                                 .local_range
@@ -468,10 +467,8 @@ impl Probe {
                     mut acc_mins,
                     mut task,
                 } => {
-                    let waiter = self.scheduler.driver_waiter();
-                    let waker = Waker::noop();
-                    let mut cx = Context::from_waker(waker);
-                    match task.poll(&mut cx) {
+                    let (progress, waiter) = self.prereq_wake.poll(&mut task);
+                    match progress {
                         Poll::Ready(Ok(summaries)) => {
                             let vals: Vec<Option<Scalar>> = (0..nzones)
                                 .map(|z| {
@@ -511,7 +508,7 @@ impl Probe {
                                 let mask = ZoneMask {
                                     live: vec![true; nzones],
                                 };
-                                let next_task = PinnedNodeFuture::new(
+                                let next_task = NodeTask::new(
                                     z_src,
                                     (req, mask),
                                     &self.scheduler,

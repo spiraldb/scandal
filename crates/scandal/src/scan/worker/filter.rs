@@ -146,6 +146,7 @@ impl Worker {
             }
             let _ = self.poll_pending_evidence_slot(
                 PendingEvidence::PreFilterWave {
+                    is_lookahead,
                     state,
                     order,
                     active_rows,
@@ -217,6 +218,7 @@ impl Worker {
             }
 
             let is_struct_root = matches!(state.lease.plan.as_ref(), Plan::Struct { .. });
+            let mut nested_filter = None;
             let (filter_fields_opt, root_validity_plan): (
                 Option<Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>>,
                 Option<Arc<Plan>>,
@@ -255,77 +257,15 @@ impl Worker {
                             && let Plan::Nested(nested_node) = resolved[0].1.as_ref()
                             && let Some((_, col_expr)) = &conjunct.single_col_expr
                         {
-                            let eval_rows = state.satisfaction.get(c_idx).map_or_else(
-                                || active_rows.clone(),
-                                |s| s.unsatisfied_rows(&active_rows),
-                            );
-                            let is_partial = eval_rows.len() < active_rows.len();
-                            let generation = self
-                                .planner
-                                .updates
-                                .get(c_idx)
-                                .and_then(Option::as_ref)
-                                .map(|updates| updates.version());
-                            if let Some(task) = self.spawn_nested_filter_task(
-                                Arc::clone(nested_node),
-                                eval_rows.clone(),
-                                col_expr.clone(),
-                            ) {
-                                let est_bytes = bufs.total_bytes();
-                                let pending = PendingNode::NestedFilter {
-                                    generation,
-                                    state,
-                                    order,
-                                    step,
-                                    active_rows,
-                                    eval_rows,
-                                    is_partial,
-                                    carried_bufs: bufs.clone(),
-                                    is_lookahead,
-                                    task,
-                                };
-                                self.poll_pending_node_slot(pending, est_bytes)?;
-                                return Ok(());
-                            }
+                            nested_filter = Some((Arc::clone(nested_node), col_expr.clone()));
                         }
                         (None, None)
                     } else {
                         (Some(resolved), val_plan)
                     }
                 }
-                Plan::Nested(nested_node) => {
-                    let eval_rows = state
-                        .satisfaction
-                        .get(c_idx)
-                        .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(&active_rows));
-                    let is_partial = eval_rows.len() < active_rows.len();
-                    let generation = self
-                        .planner
-                        .updates
-                        .get(c_idx)
-                        .and_then(Option::as_ref)
-                        .map(|updates| updates.version());
-                    if let Some(task) = self.spawn_nested_filter_task(
-                        Arc::clone(nested_node),
-                        eval_rows.clone(),
-                        conjunct.eval.clone(),
-                    ) {
-                        let est_bytes = bufs.total_bytes();
-                        let pending = PendingNode::NestedFilter {
-                            generation,
-                            state,
-                            order,
-                            step,
-                            active_rows,
-                            eval_rows,
-                            is_partial,
-                            carried_bufs: bufs.clone(),
-                            is_lookahead,
-                            task,
-                        };
-                        self.poll_pending_node_slot(pending, est_bytes)?;
-                        return Ok(());
-                    }
+                Plan::Nested(node) => {
+                    nested_filter = Some((Arc::clone(node), conjunct.eval.clone()));
                     (None, None)
                 }
                 Plan::Leaf(_) => {
@@ -355,6 +295,66 @@ impl Worker {
                 _ => (None, None),
             };
 
+            if let Some((node, predicate)) = nested_filter {
+                let eval_rows = state
+                    .satisfaction
+                    .get(c_idx)
+                    .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(&active_rows));
+                let is_partial = eval_rows.len() < active_rows.len();
+                let generation = self
+                    .planner
+                    .updates
+                    .get(c_idx)
+                    .and_then(Option::as_ref)
+                    .map(|updates| updates.version());
+                let mut task = self.spawn_nested_filter_task(node, eval_rows.clone(), predicate);
+                // Keep immediate completions in this loop, including unsupported hooks.
+                // Only a suspended filter needs to own the lease and its continuation.
+                match self.poll_nested_filter(&mut task)?.0 {
+                    Poll::Pending => {
+                        self.slots.push(PipelineSlot::PendingNode {
+                            est_bytes: bufs.total_bytes(),
+                            pending: PendingNode::NestedFilter {
+                                generation,
+                                state,
+                                order,
+                                step,
+                                active_rows,
+                                eval_rows,
+                                is_partial,
+                                carried_bufs: bufs.clone(),
+                                is_lookahead,
+                                task,
+                            },
+                        });
+                        return Ok(());
+                    }
+                    Poll::Ready(None) => {} // Leave the conjunct in the residual.
+                    Poll::Ready(Some(matched)) => {
+                        active_rows = self.apply_nested_filter(
+                            &mut state,
+                            c_idx,
+                            generation,
+                            &active_rows,
+                            &eval_rows,
+                            is_partial,
+                            matched,
+                        );
+                        if active_rows.is_empty() {
+                            let _ = state.span_guard.take();
+                            return Ok(());
+                        }
+                        if self.revalidate_satisfaction(&mut state.satisfaction) {
+                            state.lease.live_rows = active_rows;
+                            return self.rerun_invalidated_dynamic_filter(state, bufs);
+                        }
+                        if !self.resolve_dynamic_snapshots_on_lease(&mut state) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+
             if let Some(filter_fields) = filter_fields_opt {
                 // 1. Per-column / nested-path `Plan::Indexed` inspection.
                 if filter_fields.len() == 1 {
@@ -365,6 +365,7 @@ impl Worker {
                             self.spawn_path_evidence(candidate);
                         let _ = self.poll_pending_evidence_slot(
                             PendingEvidence::Column {
+                                is_lookahead,
                                 state,
                                 order,
                                 step,

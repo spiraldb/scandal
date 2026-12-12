@@ -378,7 +378,7 @@ impl LazyNode for DuckDbLazyTable {
         }
 
         // Synchronously stage Round-Trip 1 (whole-file 1-GET OR `12 KiB` header + speculative tail)
-        // directly on `io` so `PinnedNodeFuture::flushed_fetches()` > 0 with zero duplicate GETs!
+        // directly on `io` so `NodeTask::flushed_fetches()` > 0 with zero duplicate GETs!
         let staged = stage_open_round1_sync(self.object_id, self.options, io);
         let scheduler = Arc::clone(io.scheduler());
         Box::pin(async move {

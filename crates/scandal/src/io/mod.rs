@@ -1,6 +1,7 @@
 //! Owned hardened sans-IO I/O scheduler, swap-buffer session, RAII scope, and $O(1)$ `ReadBatch`.
 
 pub mod metadata_cache;
+mod node_task;
 pub mod object;
 pub mod read_batch;
 pub mod scheduler;
@@ -9,6 +10,7 @@ pub mod session;
 pub mod types;
 
 pub use metadata_cache::MetadataCache;
+pub(crate) use node_task::NodeTask;
 pub use object::{ObjectId, ObjectIdentity, ObjectSpec};
 pub use read_batch::{BatchSlotId, ReadBatch, ReadBatchBuilder, ReadBatchStep};
 pub use scheduler::{IoAdmission, IoScheduler};

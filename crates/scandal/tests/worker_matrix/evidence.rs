@@ -1,5 +1,8 @@
 //! Vary the completion order at the last opportunity to overlap a page with its index.
 
+#[path = "evidence/conjuncts.rs"]
+mod conjuncts;
+
 use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
@@ -17,6 +20,7 @@ use scandal::plan::{
     ZoneBounds, col, gt, lit, root,
 };
 use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, Step, Worker};
+use scandal::split::ResolvedDeleteSource;
 use tokio::runtime::Builder;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -215,8 +219,23 @@ fn run_trace(
     }
 }
 
+fn with_fallback(first: Arc<Plan>, manifest: bool) -> Arc<Plan> {
+    if manifest {
+        Arc::new(Plan::Sequence(Arc::new(Manifest(first))))
+    } else {
+        Plan::concat(ID.clone(), vec![first, RowIdLeaf::new(1, 1).into_plan()])
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Region {
+    Scout,
+    SelectedLease,
+}
+
 fn trial(
     host: Host,
+    region: Region,
     manifest: bool,
     policy: EvidencePolicy,
     value: u8,
@@ -239,11 +258,14 @@ fn trial(
             decodes: Arc::clone(&decodes),
         }))),
     });
-    let plan = if manifest {
-        Arc::new(Plan::Sequence(Arc::new(Manifest(first))))
-    } else {
-        Plan::concat(ID.clone(), vec![first, RowIdLeaf::new(1, 1).into_plan()])
+    let first = match region {
+        Region::Scout => first,
+        Region::SelectedLease => Arc::new(Plan::Deleted {
+            data: first,
+            deletes: Arc::new(ResolvedDeleteSource::new(RowSet::empty())),
+        }),
     };
+    let plan = with_fallback(first, manifest);
     let filter = gt(root(), lit(0_u64)).bind(&ID)?;
     let request = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, Some(filter))));
     let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&io), OrderMode::RowOrdered)
@@ -267,7 +289,7 @@ fn trial(
         Host::Tokio => "tokio",
     };
     eprintln!(
-        "{name} manifest={manifest} {policy:?} value={value} late={late} probes={} skipped={} wasted_bytes={} decodes={calls} stalls={}",
+        "{name} {region:?} manifest={manifest} {policy:?} value={value} late={late} probes={} skipped={} wasted_bytes={} decodes={calls} stalls={}",
         trace.probes,
         usize::from(trace.pages == 0),
         trace.wasted_bytes,
@@ -308,9 +330,11 @@ fn optional_evidence_at_the_payload_dispatch_boundary() -> VortexResult<()> {
             ] {
                 for value in [0, 2] {
                     for late in [false, true] {
-                        trial(host, manifest, policy, value, late, false)?;
-                        if late && policy == EvidencePolicy::Adaptive {
-                            trial(host, manifest, policy, value, late, true)?;
+                        for region in [Region::Scout, Region::SelectedLease] {
+                            trial(host, region, manifest, policy, value, late, false)?;
+                            if late && policy == EvidencePolicy::Adaptive {
+                                trial(host, region, manifest, policy, value, late, true)?;
+                            }
                         }
                     }
                 }

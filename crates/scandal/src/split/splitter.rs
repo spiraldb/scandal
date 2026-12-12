@@ -14,14 +14,14 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use crate::compile::Blueprint;
 use crate::format::ScanRequest;
-use crate::io::{IoLimits, IoScheduler};
+use crate::io::{IoLimits, IoScheduler, NodeTask};
 use crate::kernel::RowSet;
 use crate::plan::{
-    AggRequest, ColMask, DeleteSource, LazyNode, Plan, PreloadedDeletes, RowSpan, SeekGranularity,
+    AggRequest, ColMask, DeleteSource, Plan, PreloadedDeletes, RowSpan, SeekGranularity,
 };
 use crate::sync::{WaitQueue, Waiter};
 
-use super::prune::{IndexedPruneDriver, PinnedNodeFuture};
+use super::prune::IndexedPruneDriver;
 use super::window::{ResolvedDeleteSource, WindowedDeleteSource, WindowedPlan};
 
 /// A balanced, self-contained distributed partition of a `Plan` (`DESIGN.md` §1).
@@ -110,7 +110,7 @@ enum FrontierSlot {
     Unresolved(PlanSegment),
     ExpandingLazy {
         seg: PlanSegment,
-        task: PinnedNodeFuture<dyn LazyNode, ScanRequest, VortexResult<Arc<Plan>>>,
+        task: NodeTask<VortexResult<Arc<Plan>>>,
     },
     PruningIndexed {
         seg: PlanSegment,
@@ -120,7 +120,7 @@ enum FrontierSlot {
     FetchingDeletes {
         seg: PlanSegment,
         data: Arc<Plan>,
-        task: PinnedNodeFuture<dyn DeleteSource, RowSet, VortexResult<RowSet>>,
+        task: NodeTask<VortexResult<RowSet>>,
     },
     Ready(PlanSegment),
 }
@@ -565,7 +565,7 @@ impl Splitter {
                             if seg.has_deletes() {
                                 base.spec.needs.row_address = true;
                             }
-                            let task = PinnedNodeFuture::new(
+                            let task = NodeTask::new(
                                 Arc::clone(lazy),
                                 base.below(Arc::new(query)),
                                 scheduler,
@@ -773,7 +773,7 @@ impl Splitter {
             return;
         };
         let surviving = RowSet::from_range(0..data.row_count());
-        let task = PinnedNodeFuture::new(del_src, surviving, scheduler, |ds, surv, io_cx| {
+        let task = NodeTask::new(del_src, surviving, scheduler, |ds, surv, io_cx| {
             ds.fetch_deleted(surv, io_cx)
         });
         next.push(FrontierSlot::FetchingDeletes { seg, data, task });
