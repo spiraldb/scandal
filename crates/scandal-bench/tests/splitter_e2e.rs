@@ -334,15 +334,13 @@ fn open_eager_multi_file_plan(
     session: &VortexSession,
     scheduler: &Arc<IoScheduler>,
     store: &mut InMemStore,
-    specs: &[(&str, bool, u64, Bytes)],
+    specs: &[(&str, bool, Bytes)],
 ) -> VortexResult<Arc<Plan>> {
     let scope = scheduler.scope();
     let mut io_sess = scheduler.session(&scope);
     let mut children = Vec::with_capacity(specs.len());
-    let mut total_rows = 0u64;
 
-    for (name, is_vortex, rows, data) in specs {
-        total_rows += *rows;
+    for (name, is_vortex, data) in specs {
         let obj_id = scheduler.register(ObjectSpec::new(
             ObjectIdentity::named(*name),
             64,
@@ -398,11 +396,7 @@ fn open_eager_multi_file_plan(
         children.push(child);
     }
 
-    Ok(Arc::new(Plan::Concat {
-        row_count: total_rows,
-        dtype: table_dtype(),
-        children,
-    }))
+    Plan::try_concat(table_dtype(), children)
 }
 
 #[test]
@@ -452,11 +446,7 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
             session.clone(),
         )))),
     ];
-    let root_lazy_plan = Arc::new(Plan::Concat {
-        row_count: 8_000,
-        dtype: dt,
-        children: lazy_children,
-    });
+    let root_lazy_plan = Plan::try_concat(dt, lazy_children)?;
 
     let mut splitter = Scan::splitter(root_lazy_plan, 4)
         .with_scheduler(Arc::clone(&scheduler))
@@ -506,10 +496,10 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
         &unsplit_sched,
         &mut unsplit_store,
         &[
-            ("s3://lake/part-0.vortex", true, 600, vx_0),
-            ("s3://lake/part-1.parquet", false, 2_400, pq_1),
-            ("s3://lake/part-2.vortex", true, 1_500, vx_2),
-            ("s3://lake/part-3.parquet", false, 3_500, pq_3),
+            ("s3://lake/part-0.vortex", true, vx_0),
+            ("s3://lake/part-1.parquet", false, pq_1),
+            ("s3://lake/part-2.vortex", true, vx_2),
+            ("s3://lake/part-3.parquet", false, pq_3),
         ],
     )?;
     let unsplit_rows = execute_scan_rows(
@@ -562,10 +552,9 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
     let id5 = store.register_object(&scheduler, "f5.parquet", f5_pq.clone(), None);
 
     let qp = Arc::new(VortexQueryPlan::from_blueprint(Arc::clone(&bp), &dt));
-    let plan = Arc::new(Plan::Concat {
-        row_count: 6_000,
-        dtype: dt.clone(),
-        children: vec![
+    let plan = Plan::try_concat(
+        dt.clone(),
+        vec![
             Arc::new(Plan::Lazy(Arc::new(
                 VortexLazyTableFile::new(id0, dt.clone(), session.clone(), Arc::clone(&qp))
                     .with_known_row_count(1_000)
@@ -600,7 +589,7 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
                 session.clone(),
             )))),
         ],
-    });
+    )?;
 
     let mut splitter = Scan::splitter(plan, 4)
         .with_scheduler(Arc::clone(&scheduler))
@@ -668,12 +657,12 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
         &unsplit_sched,
         &mut unsplit_store,
         &[
-            ("f0.vortex", true, 1_000, f0_vx),
-            ("f1.parquet", false, 1_000, f1_pq),
-            ("f2.vortex", true, 1_000, f2_vx),
-            ("f3.parquet", false, 1_000, f3_pq),
-            ("f4.vortex", true, 1_000, f4_vx),
-            ("f5.parquet", false, 1_000, f5_pq),
+            ("f0.vortex", true, f0_vx),
+            ("f1.parquet", false, f1_pq),
+            ("f2.vortex", true, f2_vx),
+            ("f3.parquet", false, f3_pq),
+            ("f4.vortex", true, f4_vx),
+            ("f5.parquet", false, f5_pq),
         ],
     )?;
     let unsplit_rows = execute_scan_rows(
@@ -737,10 +726,9 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
     let del_quarter = RowSet::from_indices(every_4th);
 
     let qp = Arc::new(VortexQueryPlan::from_blueprint(Arc::clone(&bp), &dt));
-    let plan = Arc::new(Plan::Concat {
-        row_count: 4_000,
-        dtype: dt.clone(),
-        children: vec![
+    let plan = Plan::try_concat(
+        dt.clone(),
+        vec![
             // File 0 (`0..1000`): Pruned by `id >= 1000` -> `CountingDeleteSource` MUST NOT be called!
             Arc::new(Plan::Deleted {
                 data: Arc::new(Plan::Lazy(Arc::new(
@@ -792,7 +780,7 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
                 }),
             }),
         ],
-    });
+    )?;
 
     let mut splitter = Scan::splitter(plan, 3)
         .with_scheduler(Arc::clone(&scheduler))
@@ -863,12 +851,7 @@ impl LazyNode for CountingManifestNode {
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.expansions.fetch_add(1, Ordering::SeqCst);
-        let plan = Arc::new(Plan::Concat {
-            row_count: self.row_count,
-            dtype: self.dtype.clone(),
-            children: self.children.clone(),
-        });
-        Box::pin(async move { Ok(plan) })
+        Box::pin(async move { Plan::try_concat(self.dtype.clone(), self.children.clone()) })
     }
 }
 
@@ -986,7 +969,7 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
         &session,
         &sched,
         &mut store,
-        &[("zoned.vortex", true, 1_500, vx_bytes)],
+        &[("zoned.vortex", true, vx_bytes)],
     )?;
     let zoned_plan = Arc::new(Plan::Indexed {
         data: vx_plan_raw,
@@ -1305,21 +1288,20 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
         &session,
         &sched,
         &mut store,
-        &[("rtt-a.vortex", true, 1_000, vx_a.clone())],
+        &[("rtt-a.vortex", true, vx_a.clone())],
     )?;
     let plan_b = open_eager_multi_file_plan(
         &session,
         &sched,
         &mut store,
-        &[("rtt-b.vortex", true, 1_000, vx_b.clone())],
+        &[("rtt-b.vortex", true, vx_b.clone())],
     )?;
     let id_a = store.register_object(&sched, "meta-a.bin", vx_a, None);
     let id_b = store.register_object(&sched, "meta-b.bin", vx_b, None);
 
-    let root = Arc::new(Plan::Concat {
-        row_count: 2_000,
-        dtype: table_dtype(),
-        children: vec![
+    let root = Plan::try_concat(
+        table_dtype(),
+        vec![
             Arc::new(Plan::Lazy(Arc::new(TwoRttLazyNode {
                 object_id: id_a,
                 resolved_plan: Arc::clone(&plan_a),
@@ -1331,7 +1313,7 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
                 expected_col_check: FieldId(0),
             }))),
         ],
-    });
+    )?;
 
     let mut splitter = Scan::splitter(root, 4)
         .with_scheduler(Arc::clone(&sched))

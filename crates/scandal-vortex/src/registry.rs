@@ -1586,13 +1586,7 @@ mod tests {
     fn dict_cache_key_isolates_object_ids_and_pins_layout_arc() -> VortexResult<()> {
         let state = VortexSharedState::new();
         let dt = DType::Primitive(PType::I32, Nullability::NonNullable);
-        let dummy = || {
-            Arc::new(Plan::Concat {
-                row_count: 0,
-                dtype: dt.clone(),
-                children: Vec::new(),
-            })
-        };
+        let dummy = || Arc::new(Plan::Empty { dtype: dt.clone() });
 
         let (s1, _) = state
             .get_or_try_insert_dict(DictCacheKey::Segment(ObjectId(1), 7), || {

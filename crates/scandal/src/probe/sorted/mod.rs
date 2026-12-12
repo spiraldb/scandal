@@ -272,11 +272,7 @@ mod tests {
             }));
         }
 
-        let plan = Arc::new(Plan::Concat {
-            row_count: row_cursor,
-            dtype: struct_dt,
-            children,
-        });
+        let plan = Plan::concat(struct_dt, children);
 
         // Project ONLY payload column `FieldId(1)` so key I/O is strictly isolated to probed zones!
         let mut probe = SortedProbe::<i64>::open(

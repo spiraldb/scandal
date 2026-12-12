@@ -26,8 +26,8 @@ mod tests {
 
     use crate::io::IoRequest;
     use crate::plan::{
-        DeleteSource, EvalCx, FieldId, FieldMask, FieldTable, IoCx, LeafNode, Plan, ReadBuffers,
-        RowSet,
+        DeleteSource, EvalCx, EvidenceSource, FieldId, FieldMask, FieldTable, IoCx, LeafNode, Plan,
+        ReadBuffers, RowSet, ZoneBounds,
     };
 
     use super::{KeySchema, PointProbeProgress, Probe, ProbeWave, RandomProbe, RowAddress};
@@ -169,6 +169,59 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct ProbeZones(ZoneBounds);
+
+    impl EvidenceSource for ProbeZones {
+        fn zone_bounds(&self) -> ZoneBounds {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn key_probe_uses_chunk_local_zones_under_gapped_parent() {
+        let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let schema = DType::Struct(
+            vortex_array::dtype::StructFields::new(FieldNames::from(["k"]), vec![dtype.clone()]),
+            Nullability::NonNullable,
+        );
+        let chunks = [vec![10, 20], vec![30, 40]]
+            .into_iter()
+            .map(|values| {
+                let leaf = Arc::new(Plan::Indexed {
+                    data: Arc::new(Plan::Leaf(Arc::new(MemLeaf {
+                        dtype: dtype.clone(),
+                        values,
+                    }))),
+                    evidence: Arc::new(ProbeZones(ZoneBounds::Fixed {
+                        zone_len: 1,
+                        row_count: 2,
+                    })),
+                });
+                Arc::new(Plan::Struct {
+                    fields: Arc::new(SingleColTable {
+                        dtype: schema.clone(),
+                        leaf,
+                    }),
+                    row_count: 2,
+                })
+            })
+            .collect::<Vec<_>>();
+        let plan = Arc::new(Plan::Indexed {
+            data: Plan::concat(schema, chunks),
+            evidence: Arc::new(ProbeZones(ZoneBounds::Ragged(Arc::from([0..2, 3..4])))),
+        });
+        let mut probe = Probe::new(plan).with_key_schema(KeySchema::single(FieldId(0)));
+        probe
+            .push_wave(ProbeWave::from_scalar_keys([30_i64]))
+            .expect("push");
+        probe.finish();
+        let PointProbeProgress::Batch(batch) = probe.step().expect("step") else {
+            panic!("expected Batch");
+        };
+        assert_eq!(batch.request_indices, vec![0]);
+    }
+
     #[test]
     fn initial_mask_deletes_exclude_deleted_rows_and_compose_with_lazy_deletes() {
         let prim_dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
@@ -181,11 +234,7 @@ mod tests {
             dtype: prim_dtype.clone(),
             values: vec![50, 60, 70, 80],
         })));
-        let concat = Arc::new(Plan::Concat {
-            children: vec![c0, c1],
-            row_count: 8,
-            dtype: prim_dtype.clone(),
-        });
+        let concat = Plan::concat(prim_dtype.clone(), vec![c0, c1]);
 
         // 1. Pure `initial_mask() -> Some(deleted_rows)`: delete row 1 (`20`) and row 6 (`70`).
         let init_calls = Arc::new(AtomicUsize::new(0));

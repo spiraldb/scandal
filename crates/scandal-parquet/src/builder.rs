@@ -13,16 +13,13 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
-use vortex_array::arrays::StructArray;
 use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::DType;
 use vortex_array::dtype::session::DTypeSession;
-use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::memory::MemorySession;
 use vortex_array::optimizer::kernels::KernelSession;
 use vortex_array::scalar_fn::session::ScalarFnSession;
 use vortex_array::session::ArraySession;
-use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 use vortex_expr::initialize as init_expr;
@@ -35,13 +32,8 @@ use vortex_uuid::initialize as init_uuid;
 
 use scandal::ScanQuery;
 use scandal::compile::CompiledConjunct;
-use scandal::io::{
-    ByteRead, IoRequest, IoScheduler, ObjectId, ObjectIdentity, PhysicalRead, ReadResult,
-};
-use scandal::plan::{
-    ColMask, DeleteSource, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode,
-    Plan, PlanSequence, ReadBuffers, RowSet, SeekGranularity,
-};
+use scandal::io::{ByteRead, IoScheduler, ObjectId, ObjectIdentity, PhysicalRead, ReadResult};
+use scandal::plan::{ColMask, DeleteSource, FieldId, IoCx, Plan, PlanSequence, RowSet};
 
 use crate::bloom::ParquetBloomStore;
 use crate::chunk::{ParquetRowGroupFieldTable, ParquetRowGroupShared, SharedRowGroupDictCache};
@@ -52,66 +44,6 @@ use crate::stats::{ParquetStatsExtractor, ParquetZoneSource, RowGroupZoneCache};
 
 #[cfg(test)]
 mod tests;
-
-#[derive(Debug)]
-struct EmptyStructLeaf {
-    dtype: DType,
-}
-
-impl LeafNode for EmptyStructLeaf {
-    fn row_count(&self) -> u64 {
-        0
-    }
-
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn seekable_granularity(&self) -> SeekGranularity {
-        SeekGranularity::Row
-    }
-
-    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
-
-    fn decode(
-        &self,
-        _rows: &RowSet,
-        _bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
-    ) -> VortexResult<ArrayRef> {
-        Ok(
-            StructArray::try_new(FieldNames::default(), Vec::new(), 0, Validity::NonNullable)?
-                .into_array(),
-        )
-    }
-}
-
-#[derive(Debug)]
-struct EmptyFieldTable {
-    dtype: DType,
-}
-
-impl FieldTable for EmptyFieldTable {
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        let DType::Struct(sf, _) = &self.dtype else {
-            return Ok(Vec::new());
-        };
-        let ids = FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
-        let mut out = Vec::with_capacity(ids.len());
-        for idx in ids {
-            let dt = sf.field_by_index(idx).unwrap_or_else(|| self.dtype.clone());
-            out.push((
-                idx,
-                Arc::new(Plan::Leaf(Arc::new(EmptyStructLeaf { dtype: dt }))),
-            ));
-        }
-        Ok(out)
-    }
-}
 
 /// Builds a sans-IO `VortexSession` pre-populated with Arrow, Temporal, Parquet Variant
 /// (`arrow.parquet.variant` + `arrow.json`), and `UUID` (`arrow.uuid`) plugins (zero `Instant::now()`).
@@ -424,7 +356,7 @@ impl ParquetPlanBuilder {
     /// Configures lowering for sorted `SemiJoin` over `key_col`:
     /// - Cuts intra-RowGroup `Plan::Struct` windows on `key_col`'s exact `OffsetIndex` page
     ///   boundaries so `ZoneGallop` skips unmatched data pages in $O(K \log P)$ with zero page I/O.
-    /// - Lowers `key_col` directly to [`crate::ParquetColumnChunk`] so [`LeafNode::probe_sorted`] probes
+    /// - Lowers `key_col` directly to [`crate::ParquetColumnChunk`] so [`scandal::plan::LeafNode::probe_sorted`] probes
     ///   both `PLAIN` and `RLE_DICTIONARY` pages via `CompressedProbe`.
     #[must_use]
     pub const fn with_sorted_key_col(mut self, key_col: FieldId) -> Self {
@@ -628,7 +560,6 @@ impl ParquetPlanBuilder {
             self.compute_projected_leaves(&metadata, &schema_map, relevant_leaves.as_deref());
         let shared_schema_map = Arc::new(schema_map);
         let mut rg_plans = Vec::with_capacity(num_surviving_rgs);
-        let mut total_rows = 0u64;
 
         let file_row_offsets = self.file_row_offsets(&metadata);
         for (rg_idx, live_opt, cache_opt) in live_per_rg {
@@ -671,7 +602,6 @@ impl ParquetPlanBuilder {
                 if win_len == 0 {
                     continue;
                 }
-                total_rows = total_rows.saturating_add(win_len);
                 let first_row = file_row_offsets
                     .as_ref()
                     .map_or(0, |offsets| offsets[rg_idx] + win.start);
@@ -722,11 +652,8 @@ impl ParquetPlanBuilder {
         }
 
         if rg_plans.is_empty() {
-            return Ok(Arc::new(Plan::Struct {
-                row_count: 0,
-                fields: Arc::new(EmptyFieldTable {
-                    dtype: shared_schema_map.vortex_dtype().clone(),
-                }),
+            return Ok(Arc::new(Plan::Empty {
+                dtype: shared_schema_map.vortex_dtype().clone(),
             }));
         }
 
@@ -736,11 +663,7 @@ impl ParquetPlanBuilder {
             return Ok(only);
         }
 
-        Ok(Arc::new(Plan::Concat {
-            row_count: total_rows,
-            dtype: shared_schema_map.vortex_dtype().clone(),
-            children: rg_plans,
-        }))
+        Plan::try_concat(shared_schema_map.vortex_dtype().clone(), rg_plans)
     }
 
     /// Partitions a seekable RowGroup (`OffsetIndex` present) into parallel morsel windows over
@@ -949,41 +872,6 @@ struct ParquetRowGroupSequence {
 }
 
 #[derive(Debug)]
-struct EmptyPlanSequence {
-    dtype: DType,
-}
-
-impl PlanSequence for EmptyPlanSequence {
-    fn may_open_files(&self) -> bool {
-        false
-    }
-
-    fn len(&self) -> usize {
-        0
-    }
-
-    fn row_count(&self) -> u64 {
-        0
-    }
-
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn child_row_range(&self, _idx: usize) -> Range<u64> {
-        0..0
-    }
-
-    fn materialize(
-        &self,
-        idx: usize,
-        _runtime_query: Option<&ScanQuery>,
-    ) -> VortexResult<Arc<Plan>> {
-        Err(vortex_err!("EmptyPlanSequence index {idx} out of bounds"))
-    }
-}
-
-#[derive(Debug)]
 struct StaticLiveRowsDeleteSource {
     live: RowSet,
 }
@@ -1040,9 +928,9 @@ impl PlanSequence for ParquetRowGroupSequence {
         };
         let rg_rows = u64::try_from(self.metadata.row_group(rg_idx).num_rows()).unwrap_or(0);
         if rg_rows == 0 {
-            return Ok(Arc::new(Plan::Sequence(Arc::new(EmptyPlanSequence {
+            return Ok(Arc::new(Plan::Empty {
                 dtype: self.schema_map.vortex_dtype().clone(),
-            }))));
+            }));
         }
 
         let (partial_live_opt, cache_opt) = if self.builder.conjuncts.is_empty() {
@@ -1058,9 +946,9 @@ impl PlanSequence for ParquetRowGroupSequence {
             .with_relevant_leaves(self.relevant_leaves.clone());
             let live = zones.prune_pages_sync(&self.builder.conjuncts)?;
             if live.is_empty() {
-                return Ok(Arc::new(Plan::Sequence(Arc::new(EmptyPlanSequence {
+                return Ok(Arc::new(Plan::Empty {
                     dtype: self.schema_map.vortex_dtype().clone(),
-                }))));
+                }));
             }
             let partial = if live.len() < rg_rows {
                 Some(live)
@@ -1081,9 +969,9 @@ impl PlanSequence for ParquetRowGroupSequence {
             self.projected_leaves.as_deref(),
         );
         if windows.is_empty() {
-            return Ok(Arc::new(Plan::Sequence(Arc::new(EmptyPlanSequence {
+            return Ok(Arc::new(Plan::Empty {
                 dtype: self.schema_map.vortex_dtype().clone(),
-            }))));
+            }));
         }
 
         let effective_file_len = self.builder.file_len.unwrap_or(u64::MAX);
@@ -1105,14 +993,12 @@ impl PlanSequence for ParquetRowGroupSequence {
         let need_zones =
             !self.builder.skip_runtime_zone_index || !self.builder.dynamic_zone_cols.is_empty();
         let mut win_plans = Vec::with_capacity(windows.len());
-        let mut win_total_rows = 0u64;
 
         for win in windows {
             let win_len = win.end.saturating_sub(win.start);
             if win_len == 0 {
                 continue;
             }
-            win_total_rows = win_total_rows.saturating_add(win_len);
             let first_row = self
                 .file_row_offsets
                 .as_ref()
@@ -1161,20 +1047,16 @@ impl PlanSequence for ParquetRowGroupSequence {
         }
 
         if win_plans.is_empty() {
-            return Ok(Arc::new(Plan::Sequence(Arc::new(EmptyPlanSequence {
+            return Ok(Arc::new(Plan::Empty {
                 dtype: self.schema_map.vortex_dtype().clone(),
-            }))));
+            }));
         }
         let rg_plan = if win_plans.len() == 1
             && let Some(only) = win_plans.pop()
         {
             only
         } else {
-            Arc::new(Plan::Concat {
-                row_count: win_total_rows,
-                dtype: self.schema_map.vortex_dtype().clone(),
-                children: win_plans,
-            })
+            Plan::try_concat(self.schema_map.vortex_dtype().clone(), win_plans)?
         };
         if let Some(live) = partial_live_opt {
             return Ok(Arc::new(Plan::Deleted {

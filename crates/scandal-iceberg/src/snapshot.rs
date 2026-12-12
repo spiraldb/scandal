@@ -331,10 +331,8 @@ impl IcebergSnapshotNode {
         let deleted_file = file.for_file(&self.dtype, true);
         let prune = query.compaction_allowed();
         if prune && query.is_empty() {
-            return Ok(Arc::new(Plan::Concat {
-                row_count: 0,
+            return Ok(Arc::new(Plan::Empty {
                 dtype: self.dtype.clone(),
-                children: Vec::new(),
             }));
         }
 
@@ -386,12 +384,7 @@ impl IcebergSnapshotNode {
             surviving.push(node);
         }
 
-        let total_rows = surviving.iter().map(|p| p.row_count()).sum();
-        let data = Arc::new(Plan::Concat {
-            row_count: total_rows,
-            dtype: self.dtype.clone(),
-            children: surviving,
-        });
+        let data = Plan::try_concat(self.dtype.clone(), surviving)?;
         Ok(match &request.deletes {
             Some(deletes) => Arc::new(Plan::Deleted {
                 data,

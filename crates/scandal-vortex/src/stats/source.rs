@@ -273,12 +273,7 @@ impl EvidenceSource for VortexZoneSource {
         }
     }
 
-    // This source offers a statistics table, never a separate row index.
-    fn index_cost(&self, _predicate: &BoundExpression) -> Option<EvidenceCost> {
-        None
-    }
-
-    fn evidence_cost(&self) -> EvidenceCost {
+    fn zone_stat_cost(&self) -> EvidenceCost {
         if self.cached_stats_table.get().is_some() {
             return EvidenceCost::InMemory;
         }

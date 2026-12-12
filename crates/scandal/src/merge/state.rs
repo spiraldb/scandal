@@ -61,7 +61,7 @@ pub struct MergeStats {
     pub skipped_payload_runs: usize,
 }
 
-/// 5-arm progress result returned by `Merge::step` and `Merge::step_io`.
+/// 5-arm progress result returned by [`super::Merge::step_io`].
 #[derive(Debug)]
 pub enum MergeProgress {
     /// Entire non-overlapping zone (`has_nulls == false`) proven disjoint via `LoserTree::check_passthrough_zone`,

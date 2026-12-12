@@ -253,7 +253,7 @@ impl FieldTable for WindowedFieldTable {
             .into_iter()
             .map(|g| crate::plan::FieldGroup {
                 field_indices: g.field_indices,
-                plan: WindowedPlan::slice(&g.plan, self.window.clone()),
+                leaf: Arc::new(WindowedLeaf::new(g.leaf, self.window.clone())),
             })
             .collect())
     }
@@ -341,9 +341,8 @@ impl WindowedPlan {
                 }
             }
             Plan::Sequence(seq) => Plan::sequence_window(seq, clamped),
-            Plan::Concat {
-                dtype, children, ..
-            } => {
+            Plan::Concat(children) => {
+                let dtype = children.dtype();
                 let mut sliced_children = Vec::new();
                 let mut offset = 0u64;
                 for child in children {
@@ -366,11 +365,7 @@ impl WindowedPlan {
                 {
                     return only;
                 }
-                Arc::new(Plan::Concat {
-                    row_count: win_len,
-                    dtype: dtype.clone(),
-                    children: sliced_children,
-                })
+                Plan::concat(dtype.clone(), sliced_children)
             }
             Plan::List {
                 dtype,
@@ -423,10 +418,10 @@ impl WindowedPlan {
     #[must_use]
     pub fn dtype(plan: &Plan) -> DType {
         match plan {
-            Plan::Concat { dtype, .. }
-            | Plan::Dict { dtype, .. }
-            | Plan::List { dtype, .. }
-            | Plan::Empty { dtype } => dtype.clone(),
+            Plan::Concat(children) => children.dtype().clone(),
+            Plan::Dict { dtype, .. } | Plan::List { dtype, .. } | Plan::Empty { dtype } => {
+                dtype.clone()
+            }
             Plan::Sequence(seq) => seq.dtype().clone(),
             Plan::Struct { fields, .. } => fields.dtype().clone(),
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::dtype(data),
@@ -465,7 +460,7 @@ impl WindowedPlan {
                     SeekGranularity::Row
                 }
             }
-            Plan::Concat { children, .. } => {
+            Plan::Concat(children) => {
                 for c in children {
                     if Self::seek_granularity(c) == SeekGranularity::RowGroup {
                         return SeekGranularity::RowGroup;
@@ -567,7 +562,7 @@ impl WindowedPlan {
                 }
                 true
             }
-            Plan::Concat { children, .. } => {
+            Plan::Concat(children) => {
                 if children.is_empty() {
                     return true;
                 }
@@ -762,10 +757,9 @@ mod tests {
             dtype: i64_dt.clone(),
             rows: 1024,
         })));
-        let multi = Arc::new(Plan::Concat {
-            row_count: 2048,
-            dtype: i64_dt,
-            children: vec![
+        let multi = Plan::concat(
+            i64_dt,
+            vec![
                 Arc::new(Plan::Leaf(Arc::new(ObjectBackedTestLeaf {
                     object: obj_a,
                     dtype: DType::Primitive(PType::I64, Nullability::NonNullable),
@@ -773,7 +767,7 @@ mod tests {
                 }))),
                 other_leaf,
             ],
-        });
+        );
         assert_eq!(WindowedPlan::discover_single_object(&multi), None);
     }
 

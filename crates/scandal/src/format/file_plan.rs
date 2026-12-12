@@ -20,10 +20,6 @@ pub struct FilePlan {
     pub static_zones_pruned: u64,
     /// Zones the request's dynamic conjuncts pruned beyond what the static ones pruned.
     pub dynamic_zones_pruned: u64,
-    /// The file as expanding saw it, when expanding read zone metadata the file's node does not
-    /// keep ([`super::ScanNeeds::finest_zones`] of a file opened without them): it answers zone
-    /// questions over the planned rows with that metadata too.
-    pub zones: Option<Arc<dyn LazyNode>>,
 }
 
 impl FilePlan {
@@ -34,7 +30,6 @@ impl FilePlan {
             plan,
             static_zones_pruned: 0,
             dynamic_zones_pruned: 0,
-            zones: None,
         }
     }
 
@@ -55,23 +50,43 @@ impl FilePlan {
             plan,
             static_zones_pruned,
             dynamic_zones_pruned,
-            zones: None,
         })
     }
 
-    /// The plan the scan sees, crediting the pruned zones to `request`: the plan itself, or,
-    /// when expanding read zone metadata, a node over it that answers zone questions with that
-    /// metadata and expands to the plan without reading.
+    /// Attach the format's file metadata only when lowering retained every physical
+    /// row in file order. The format must establish that mapping from its own
+    /// selection, never infer it from the row count. The extent check also guards
+    /// against finer pruning during lowering, e.g. pages inside kept row groups.
+    #[must_use]
+    pub fn with_file_zones(
+        mut self,
+        request: &ScanRequest,
+        file: impl FnOnce() -> Arc<dyn LazyNode>,
+    ) -> Self {
+        if request.needs.finest_zones.is_empty()
+            || request.deletes.is_some()
+            || !self.plan.has_exact_row_count()
+        {
+            return self;
+        }
+        let zones = file();
+        if zones.has_exact_row_count()
+            && zones.row_count() == self.plan.row_count()
+            && zones.dtype() == self.plan.dtype()
+        {
+            self.plan = Arc::new(Plan::Lazy(Arc::new(ZonedPlan {
+                plan: self.plan,
+                zones,
+            })));
+        }
+        self
+    }
+
+    /// Credit pruning to the request once, when handing the plan to the scan.
     #[must_use]
     pub fn into_plan(self, request: &ScanRequest) -> Arc<Plan> {
         request.record_pruned(self.static_zones_pruned, self.dynamic_zones_pruned);
-        match self.zones {
-            Some(zones) => Arc::new(Plan::Lazy(Arc::new(ZonedPlan {
-                plan: self.plan,
-                zones,
-            }))),
-            None => self.plan,
-        }
+        self.plan
     }
 }
 
@@ -100,7 +115,13 @@ impl LazyNode for ZonedPlan {
     }
 
     fn zone_aggregates(&self, requests: &[AggRequest], grain: ZoneGrain) -> Option<ZoneAnswers> {
-        self.zones.zone_aggregates(requests, grain)
+        let answers = self.zones.zone_aggregates(requests, grain)?;
+        let rows = answers
+            .rows
+            .iter()
+            .copied()
+            .try_fold(0_u64, u64::checked_add)?;
+        (rows == self.row_count()).then_some(answers)
     }
 
     fn expand<'a>(

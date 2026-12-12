@@ -20,7 +20,7 @@ use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::BitBufferMut;
-use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -156,6 +156,7 @@ pub(super) struct MatchedKeyChunk {
 #[derive(Debug)]
 pub(super) enum WaveExecState {
     Idle,
+    OpenFailed(VortexError),
     ResolvingDeletes {
         pending_wave: ProbeWave,
         file_idx: usize,
@@ -242,11 +243,18 @@ impl Probe {
     ) -> Self {
         let mut files = Vec::with_capacity(file_plans.len());
         let mut global_cursor = 0_u64;
+        let mut exec = WaveExecState::Idle;
         for fp in file_plans {
             let row_count = fp.row_count();
             let dtype = extract_plan_dtype(&fp).cloned();
             let mut chunks = Vec::new();
-            flatten_plan_chunks(&fp, 0, &mut Vec::new(), &mut Vec::new(), &mut chunks);
+            if let Err(err) =
+                flatten_plan_chunks(&fp, 0, &mut Vec::new(), &mut Vec::new(), &mut chunks)
+            {
+                // Opening is infallible at the API boundary. Never serve a partial sequence.
+                exec = WaveExecState::OpenFailed(err);
+                break;
+            }
             files.push(FileEntry {
                 global_row_start: global_cursor,
                 row_count,
@@ -266,7 +274,7 @@ impl Probe {
             queued_waves: VecDeque::new(),
             finished_input: false,
             state: PointProbeState::NeedWave,
-            exec: WaveExecState::Idle,
+            exec,
             scheduler,
             io_scope,
             io_session,
@@ -361,6 +369,10 @@ impl Probe {
     pub fn step(&mut self) -> VortexResult<PointProbeProgress> {
         loop {
             match mem::replace(&mut self.exec, WaveExecState::Idle) {
+                WaveExecState::OpenFailed(err) => {
+                    self.exec = WaveExecState::OpenFailed(err.clone());
+                    return Err(err);
+                }
                 WaveExecState::Idle => {
                     let Some(wave) = self.queued_waves.pop_front() else {
                         if self.finished_input {

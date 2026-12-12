@@ -1261,12 +1261,7 @@ async fn open_vortex_zoned_plan_sans_io(
         Plan::Indexed { data, .. } => data,
         _ => &raw_plan,
     };
-    if let Plan::Concat {
-        row_count,
-        dtype,
-        children,
-    } = base.as_ref()
-    {
+    if let Plan::Concat(children) = base.as_ref() {
         let mut zoned_children = Vec::with_capacity(children.len());
         let mut row_pos = 0u64;
         for child in children {
@@ -1303,11 +1298,7 @@ async fn open_vortex_zoned_plan_sans_io(
             }));
             row_pos = c_end;
         }
-        return Ok(Arc::new(Plan::Concat {
-            row_count: *row_count,
-            dtype: dtype.clone(),
-            children: zoned_children,
-        }));
+        return Ok(Plan::try_concat(children.dtype().clone(), zoned_children)?);
     }
 
     Ok(raw_plan)
@@ -2031,7 +2022,6 @@ async fn bench_orc_1rtt_vs_multi_rtt(
         // 3. Prune 10K-row ORC strides via `OrcRowIndexZoneSource` (`shipdate >= 10_250` -> Stripe 9 survives = 100,000 rows!)
         let cache = Arc::new(OrcBlockCache::new());
         let mut children = Vec::new();
-        let mut total_surv_rows = 0u64;
         for (s_idx, d) in descs.iter().enumerate() {
             let zstats: Vec<ZoneStats> = d
                 .stride_shipdate_bounds
@@ -2064,7 +2054,6 @@ async fn bench_orc_1rtt_vs_multi_rtt(
             }
             let _ = d.data_offset;
             let _ = (d.id_col_len, d.shipdate_col_len, d.price_col_len);
-            total_surv_rows += ORC_ROWS_PER_STRIPE as u64;
             children.push(Arc::new(Plan::Leaf(Arc::new(OrcStripeStructLeaf {
                 object: obj_id,
                 stripe_idx: u32::try_from(s_idx).unwrap_or(0),
@@ -2077,11 +2066,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
             }))));
         }
 
-        let plan = Arc::new(Plan::Concat {
-            row_count: total_surv_rows,
-            dtype: orc_dtype.clone(),
-            children,
-        });
+        let plan = Plan::try_concat(orc_dtype.clone(), children)?;
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
             ScanRequest::new(Arc::clone(&bp)),
@@ -2322,7 +2307,7 @@ async fn bench_four_format_unified_stream(
             )
         };
 
-        let ice_plan = attach_dv_to_plan(&ice_raw, &dv_rows, &orc_dtype);
+        let ice_plan = attach_dv_to_plan(&ice_raw, &dv_rows);
 
         // Build 10-morsel ORC partition (`250,000` rows = `10 × 25,000`) so 8 workers steal ORC morsels too!
         let orc_cache = Arc::new(OrcBlockCache::new());
@@ -2345,17 +2330,12 @@ async fn bench_four_format_unified_stream(
                 block_cache: Arc::clone(&orc_cache),
             }))));
         }
-        let orc_plan = Arc::new(Plan::Concat {
-            row_count: orc_total,
-            dtype: orc_dtype.clone(),
-            children: orc_morsels,
-        });
+        let orc_plan = Plan::try_concat(orc_dtype.clone(), orc_morsels)?;
 
-        let unified_root = Arc::new(Plan::Concat {
-            row_count: vx_plan.row_count() + pq_plan.row_count() + ice_plan.row_count() + orc_total,
-            dtype: orc_dtype.clone(),
-            children: vec![vx_plan, pq_plan, ice_plan, orc_plan],
-        });
+        let unified_root = Plan::try_concat(
+            orc_dtype.clone(),
+            vec![vx_plan, pq_plan, ice_plan, orc_plan],
+        )?;
 
         let stage_scope = scheduler.scope();
         let mut stage_sess = scheduler.session(&stage_scope);
@@ -2566,15 +2546,14 @@ async fn ensure_s7_four_format_files(
     Ok((vx_p, pq_p, ice_p, dv_p, orc_p, exp_sum))
 }
 
-fn attach_dv_to_plan(plan: &Arc<Plan>, dv: &RowSet, dtype: &DType) -> Arc<Plan> {
+fn attach_dv_to_plan(plan: &Arc<Plan>, dv: &RowSet) -> Arc<Plan> {
     let base = match plan.as_ref() {
         Plan::Indexed { data, .. } => data,
         _ => plan,
     };
-    if let Plan::Concat { children, .. } = base.as_ref() {
+    if let Plan::Concat(children) = base.as_ref() {
         let mut out_children = Vec::with_capacity(children.len());
         let mut offset = 0u64;
-        let mut kept_rows = 0u64;
         for child in children {
             let len = child.row_count();
             let win = offset..(offset + len);
@@ -2584,7 +2563,6 @@ fn attach_dv_to_plan(plan: &Arc<Plan>, dv: &RowSet, dtype: &DType) -> Arc<Plan> 
                 Some(m) if m.all_true() => continue,
                 Some(m) => RowSet::from_mask(0, m),
             };
-            kept_rows += len;
             if local_del.is_empty() {
                 out_children.push(Arc::clone(child));
             } else {
@@ -2594,11 +2572,7 @@ fn attach_dv_to_plan(plan: &Arc<Plan>, dv: &RowSet, dtype: &DType) -> Arc<Plan> 
                 }));
             }
         }
-        return Arc::new(Plan::Concat {
-            row_count: kept_rows,
-            dtype: dtype.clone(),
-            children: out_children,
-        });
+        return Plan::concat(children.dtype().clone(), out_children);
     }
     Arc::new(Plan::Deleted {
         data: Arc::clone(base),
@@ -2697,7 +2671,7 @@ fn collect_leaf_requests(
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_leaf_requests(data, cols, out)?;
         }
-        Plan::Concat { children, .. } => {
+        Plan::Concat(children) => {
             for c in children {
                 collect_leaf_requests(c, cols, out)?;
             }

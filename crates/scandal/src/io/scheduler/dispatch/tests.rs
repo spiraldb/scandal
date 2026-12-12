@@ -31,7 +31,6 @@ fn concurrent_sub_shards_share_slots_and_refund_losing_reservations() {
         ));
         let scope = sched.scope();
         let mut session = sched.session(&scope);
-        let sid = session.id();
         for i in 0..N {
             let read = ByteRead::range((i as u64) << 22, 4096);
             let _ = session.submit(
@@ -44,12 +43,13 @@ fn concurrent_sub_shards_share_slots_and_refund_losing_reservations() {
         let start = Barrier::new(N);
         let mut outputs = [const { Vec::new() }; N];
         thread::scope(|threads| {
-            for (i, out) in outputs.iter_mut().enumerate() {
+            for out in &mut outputs {
                 let sched = &sched;
                 let start = &start;
                 threads.spawn(move || {
                     start.wait();
-                    sched.take_reads_for_session_shards(sid, &[(object, i as u8)], 1, out);
+                    // Global drains pop distinct shards and race for shared capacity.
+                    sched.take_reads(1, out);
                 });
             }
         });

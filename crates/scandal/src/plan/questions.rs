@@ -34,7 +34,7 @@ impl Plan {
                 data,
                 source: evidence.as_ref(),
             },
-            Self::Concat { children, .. } => EvidenceView::Partitions(children),
+            Self::Concat(children) => EvidenceView::Partitions(children),
             Self::Deleted { data, .. } => EvidenceView::Restricted(data),
             Self::Empty { .. } => EvidenceView::Empty,
             _ => EvidenceView::Unavailable,

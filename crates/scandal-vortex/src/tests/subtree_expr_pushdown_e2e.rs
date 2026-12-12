@@ -393,11 +393,7 @@ impl VortexLayoutLowerer for CustomZoneSummaryLowerer {
         {
             return Ok(only);
         }
-        Ok(Arc::new(Plan::Concat {
-            row_count: win.end - win.start,
-            dtype: col_dtype.clone(),
-            children,
-        }))
+        Ok(Plan::concat(col_dtype.clone(), children))
     }
 }
 

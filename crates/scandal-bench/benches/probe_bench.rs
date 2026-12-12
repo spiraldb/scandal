@@ -1035,15 +1035,12 @@ fn partition_sorted_plan_and_keys<'a>(
     keys: &'a [i64],
     num_shards: usize,
 ) -> Vec<SortedShard<'a>> {
-    let Plan::Concat {
-        children, dtype, ..
-    } = plan.as_ref()
-    else {
+    let Plan::Concat(children) = plan.as_ref() else {
         return vec![(Arc::clone(plan), spans.to_vec(), keys)];
     };
-    if children.is_empty() {
-        return Vec::new();
-    }
+    let Some(ends) = children.ends() else {
+        return vec![(Arc::clone(plan), spans.to_vec(), keys)];
+    };
     let w = num_shards.max(1).min(children.len());
     let per = children.len().div_ceil(w);
 
@@ -1055,8 +1052,7 @@ fn partition_sorted_plan_and_keys<'a>(
     while child_idx < children.len() {
         let end_child = (child_idx + per).min(children.len());
         let sub_children: Vec<Arc<Plan>> = children[child_idx..end_child].to_vec();
-        let sub_rows: u64 = sub_children.iter().map(|c| c.row_count()).sum();
-        let global_row_end = global_row_start + sub_rows;
+        let global_row_end = ends[end_child - 1];
 
         // Collect & shift spans falling inside `[global_row_start..global_row_end)`.
         let mut sub_spans = Vec::new();
@@ -1087,11 +1083,7 @@ fn partition_sorted_plan_and_keys<'a>(
             keys[key_lo_idx..].partition_point(|&k| k <= boundary_key) + key_lo_idx
         };
 
-        let sub_plan = Arc::new(Plan::Concat {
-            row_count: sub_rows,
-            dtype: dtype.clone(),
-            children: sub_children,
-        });
+        let sub_plan = Plan::concat(children.dtype().clone(), sub_children);
         shards.push((sub_plan, sub_spans, &keys[key_lo_idx..key_hi_idx]));
 
         child_idx = end_child;

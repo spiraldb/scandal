@@ -954,11 +954,7 @@ mod tests {
         let Some(struct_dt) = struct_dt_opt else {
             vortex_bail!("missing child dtype");
         };
-        let root = Arc::new(Plan::Concat {
-            row_count: 16,
-            dtype: struct_dt,
-            children,
-        });
+        let root = Plan::concat(struct_dt, children);
         let bp = Arc::new(Blueprint::compile(
             root.dtype(),
             None,
@@ -1124,11 +1120,7 @@ mod tests {
                 ))),
             ),
         });
-        let root_b = Arc::new(Plan::Concat {
-            row_count: 8,
-            dtype: struct_dt,
-            children: vec![c0, c1],
-        });
+        let root_b = Plan::concat(struct_dt, vec![c0, c1]);
         let bp_b = Arc::new(Blueprint::compile(
             root_b.dtype(),
             None,

@@ -7,10 +7,9 @@ use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::morsel::CanonicalSlots;
-use crate::plan::{
-    ColMask, EvalCx, Field, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet,
-};
+use crate::plan::{ColMask, EvalCx, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet};
 
+use super::fields::ProjectedFields;
 use super::{
     LeaseRuntime, LeaseState, PlanPath, PlanStep, masks_for_plan, slice_and_shift_rows,
     step_list_element_masks,
@@ -115,197 +114,95 @@ pub(crate) fn decode_plan_at_plan_path(
             let mut cx = EvalCx::new(&runtime.bindings.canonical_slots, &mut state.col_cache);
             leaf.decode(rows, bufs, &mut cx)
         }
-        Plan::Struct { fields, .. } => {
-            let groups = fields.field_groups(masks)?;
-            let sf_opt = fields.dtype().as_struct_fields_opt();
-            let (names, cols) = if groups.is_empty() {
-                let projected = fields.fields(masks)?;
-                let mut names = Vec::with_capacity(projected.len());
-                let mut cols = Vec::with_capacity(projected.len());
-                for (idx, child) in projected {
-                    let name = sf_opt
-                        .and_then(|sf| sf.field_name(idx).cloned())
-                        .unwrap_or_else(|| format!("c_{idx}").into());
-                    let child_masks = FieldMaskOps::step(masks, &Field::Name(name.clone()));
-                    let child_path = cur_path.map(|p| p.clone().push(Field::Name(name.clone())));
-                    let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                    let top_slot = runtime.bindings.blueprint.slot_for_field_id(FieldId(idx));
-                    let cached_slot = if is_root {
-                        Some(top_slot)
-                    } else {
-                        child_path
-                            .as_ref()
-                            .and_then(|cp| runtime.bindings.blueprint.slot_for_path(cp))
+        Plan::Struct { fields, row_count } => {
+            let projected = ProjectedFields::resolve(
+                fields.as_ref(),
+                *row_count,
+                masks,
+                cur_path,
+                &runtime.bindings.blueprint,
+            )?;
+            let mut assembled: Vec<(usize, FieldName, ArrayRef)> = Vec::new();
+            for group in &projected.groups {
+                let start = assembled.len();
+                for field in &group.fields {
+                    let Some(slot) = field.slot else { break };
+                    let Some(cached) = state.col_cache.get_or_materialize(slot, rows)? else {
+                        break;
                     };
-                    names.push(name);
-                    if is_full_child
-                        && let Some(slot) = cached_slot
-                        && let Some(cached) = state.col_cache.get_or_materialize(slot, rows)?
-                    {
-                        cols.push(cached);
-                    } else {
-                        let next_plan_path =
-                            plan_path.push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
-                        let arr = decode_plan_at_plan_path(
-                            state,
-                            runtime,
-                            &child,
-                            rows,
-                            bufs,
-                            &child_masks,
-                            &next_plan_path,
-                            child_path.as_ref(),
-                            allow_canonicalize,
-                            exec_ctx,
-                        )?;
-                        if is_root && is_full_child {
-                            state.col_cache.insert(top_slot, rows.clone(), arr.clone());
-                        }
-                        cols.push(arr);
-                    }
+                    assembled.push((field.index, field.name.clone(), cached));
                 }
-                (names, cols)
-            } else {
-                let mut assembled: Vec<(usize, FieldName, ArrayRef)> = Vec::new();
-                let mut grouped_indices = Vec::new();
-                for (g_idx, group) in groups.into_iter().enumerate() {
-                    grouped_indices.extend_from_slice(&group.field_indices);
-                    let mut cached_all = !group.field_indices.is_empty();
-                    let mut group_cached = Vec::with_capacity(group.field_indices.len());
-                    for &idx in &group.field_indices {
-                        let name = sf_opt
-                            .and_then(|sf| sf.field_name(idx).cloned())
-                            .unwrap_or_else(|| format!("c_{idx}").into());
-                        let child_masks = FieldMaskOps::step(masks, &Field::Name(name.clone()));
-                        let child_path =
-                            cur_path.map(|p| p.clone().push(Field::Name(name.clone())));
-                        let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                        let top_slot = runtime.bindings.blueprint.slot_for_field_id(FieldId(idx));
-                        let cached_slot = if is_root {
-                            Some(top_slot)
-                        } else {
-                            child_path
-                                .as_ref()
-                                .and_then(|cp| runtime.bindings.blueprint.slot_for_path(cp))
-                        };
-                        if is_full_child
-                            && let Some(slot) = cached_slot
-                            && let Some(cached) = state.col_cache.get_or_materialize(slot, rows)?
-                        {
-                            group_cached.push((idx, name, cached));
-                        } else {
-                            cached_all = false;
-                            break;
-                        }
+                if assembled.len() - start == group.fields.len() {
+                    continue;
+                }
+                assembled.truncate(start);
+                let array = decode_plan_at_plan_path(
+                    state,
+                    runtime,
+                    &group.plan,
+                    rows,
+                    bufs,
+                    &[FieldMask::All],
+                    &plan_path.push(group.step),
+                    None,
+                    allow_canonicalize,
+                    exec_ctx,
+                )?;
+                let packed = array.execute::<StructArray>(exec_ctx)?;
+                // Check the actual order as well as the declared mapping before any cache writes.
+                if packed.dtype() != group.plan.dtype()
+                    || u64::try_from(packed.len())? != rows.len()
+                {
+                    vortex_bail!(
+                        "Decoded FieldGroup does not match its declared schema or row count"
+                    );
+                }
+                for (field, col) in group.fields.iter().zip(packed.iter_unmasked_fields()) {
+                    if is_root && let Some(slot) = field.slot {
+                        state.col_cache.insert(slot, rows.clone(), col.clone());
                     }
-                    if cached_all {
-                        assembled.extend(group_cached);
-                        continue;
-                    }
-                    let group_plan_path = plan_path.push(PlanStep::Field(
-                        u32::MAX - u32::try_from(g_idx).unwrap_or(0),
-                    ));
-                    let group_arr = decode_plan_at_plan_path(
+                    assembled.push((field.index, field.name.clone(), col.clone()));
+                }
+            }
+            let count = assembled.len() + projected.singles.len();
+            let mut names = Vec::with_capacity(count);
+            let mut cols = Vec::with_capacity(count);
+            for (index, child) in &projected.singles {
+                let field = projected.field(*index)?;
+                let col = if let Some(slot) = field.slot
+                    && let Some(cached) = state.col_cache.get_or_materialize(slot, rows)?
+                {
+                    cached
+                } else {
+                    let arr = decode_plan_at_plan_path(
                         state,
                         runtime,
-                        &group.plan,
+                        child,
                         rows,
                         bufs,
-                        &[FieldMask::All],
-                        &group_plan_path,
-                        None,
+                        &field.masks,
+                        &plan_path.push(field.step()),
+                        field.path.as_ref(),
                         allow_canonicalize,
                         exec_ctx,
                     )?;
-                    let struct_arr = group_arr.execute::<StructArray>(exec_ctx)?;
-                    let group_fields: Vec<ArrayRef> =
-                        struct_arr.iter_unmasked_fields().cloned().collect();
-                    if group_fields.len() != group.field_indices.len() {
-                        vortex_bail!(
-                            "FieldGroup returned {} fields, expected {}",
-                            group_fields.len(),
-                            group.field_indices.len()
-                        );
+                    if is_root && let Some(slot) = field.slot {
+                        state.col_cache.insert(slot, rows.clone(), arr.clone());
                     }
-                    for (idx, col_arr) in group.field_indices.into_iter().zip(group_fields) {
-                        let name = sf_opt
-                            .and_then(|sf| sf.field_name(idx).cloned())
-                            .unwrap_or_else(|| format!("c_{idx}").into());
-                        let child_masks = FieldMaskOps::step(masks, &Field::Name(name.clone()));
-                        if child_masks.is_empty() {
-                            continue;
-                        }
-                        let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                        if is_root && is_full_child {
-                            let top_slot =
-                                runtime.bindings.blueprint.slot_for_field_id(FieldId(idx));
-                            state
-                                .col_cache
-                                .insert(top_slot, rows.clone(), col_arr.clone());
-                        }
-                        assembled.push((idx, name, col_arr));
-                    }
-                }
-                let all_grouped = !grouped_indices.is_empty()
-                    && FieldMaskOps::resolve_struct_indices(fields.dtype(), masks)
-                        .into_iter()
-                        .all(|idx| grouped_indices.contains(&idx));
-                if !all_grouped {
-                    for (idx, child) in fields.fields(masks)? {
-                        if grouped_indices.contains(&idx) {
-                            continue;
-                        }
-                        let name = sf_opt
-                            .and_then(|sf| sf.field_name(idx).cloned())
-                            .unwrap_or_else(|| format!("c_{idx}").into());
-                        let child_masks = FieldMaskOps::step(masks, &Field::Name(name.clone()));
-                        let child_path =
-                            cur_path.map(|p| p.clone().push(Field::Name(name.clone())));
-                        let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                        let top_slot = runtime.bindings.blueprint.slot_for_field_id(FieldId(idx));
-                        let cached_slot = if is_root {
-                            Some(top_slot)
-                        } else {
-                            child_path
-                                .as_ref()
-                                .and_then(|cp| runtime.bindings.blueprint.slot_for_path(cp))
-                        };
-                        if is_full_child
-                            && let Some(slot) = cached_slot
-                            && let Some(cached) = state.col_cache.get(slot, rows)
-                        {
-                            assembled.push((idx, name, cached.clone()));
-                        } else {
-                            let next_plan_path = plan_path
-                                .push(PlanStep::Field(u32::try_from(idx).unwrap_or(u32::MAX)));
-                            let arr = decode_plan_at_plan_path(
-                                state,
-                                runtime,
-                                &child,
-                                rows,
-                                bufs,
-                                &child_masks,
-                                &next_plan_path,
-                                child_path.as_ref(),
-                                allow_canonicalize,
-                                exec_ctx,
-                            )?;
-                            if is_root && is_full_child {
-                                state.col_cache.insert(top_slot, rows.clone(), arr.clone());
-                            }
-                            assembled.push((idx, name, arr));
-                        }
-                    }
-                }
-                assembled.sort_by_key(|(idx, _, _)| *idx);
-                let mut names = Vec::with_capacity(assembled.len());
-                let mut cols = Vec::with_capacity(assembled.len());
-                for (_, name, col) in assembled {
-                    names.push(name);
+                    arr
+                };
+                if projected.groups.is_empty() {
+                    names.push(field.name.clone());
                     cols.push(col);
+                } else {
+                    assembled.push((*index, field.name.clone(), col));
                 }
-                (names, cols)
-            };
+            }
+            assembled.sort_unstable_by_key(|(index, _, _)| *index);
+            for (_, name, col) in assembled {
+                names.push(name);
+                cols.push(col);
+            }
             let len = cols
                 .first()
                 .map_or_else(|| usize::try_from(rows.len()).unwrap_or(0), ArrayRef::len);
@@ -391,9 +288,8 @@ pub(crate) fn decode_plan_at_plan_path(
             };
             Ok(ChunkedArray::try_new(chunks, out_dtype)?.into_array())
         }
-        Plan::Concat {
-            children, dtype, ..
-        } => {
+        Plan::Concat(children) => {
+            let dtype = children.dtype();
             if children.len() == 1 {
                 let child_plan_path = plan_path.push(PlanStep::Child(0));
                 return decode_plan_at_plan_path(

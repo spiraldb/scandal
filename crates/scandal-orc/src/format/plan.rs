@@ -5,19 +5,17 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
-use scandal::format::FilePlan;
-use scandal::format::ScanRequest;
-use scandal::io::{IoRequest, ObjectId};
+use scandal::format::{FilePlan, FileZone, FileZones, ScanRequest, ZoneAnswers, ZoneGrain};
+use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, EvalCx, EvidenceSource, FieldMaskOps, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
-    ZoneBounds, ZoneMask,
+    AggRequest, EvidenceSource, FieldMaskOps, IoCx, LazyNode, Plan, ZoneBounds, ZoneMask,
 };
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_error::VortexResult;
 
 use super::OrcFile;
 use super::stream::StrideTable;
@@ -34,7 +32,7 @@ impl OrcFile {
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         let block_cache = Arc::new(OrcBlockCache::new());
         let mut children = Vec::new();
-        let mut rows = 0_u64;
+        let mut retained = Vec::new();
         let mut static_zones_pruned = 0_u64;
         let mut dynamic_zones_pruned = 0_u64;
         for (stride, window) in self.stride_windows().enumerate() {
@@ -52,7 +50,10 @@ impl OrcFile {
                 }
                 continue;
             }
-            rows += window.end - window.start;
+            let evidence = Arc::new(evidence);
+            if !request.needs.finest_zones.is_empty() {
+                retained.push(Arc::clone(&evidence));
+            }
             let table = StrideTable {
                 object,
                 file_rows: self.row_count,
@@ -66,24 +67,25 @@ impl OrcFile {
                     row_count: window.end - window.start,
                     fields: Arc::new(table),
                 }),
-                evidence: Arc::new(evidence),
+                evidence,
             }));
         }
         let plan = match children.len() {
-            0 => Arc::new(Plan::Leaf(Arc::new(EmptyLeaf {
+            0 => Arc::new(Plan::Empty {
                 dtype: self.dtype.clone(),
-            }))),
-            1 => children.swap_remove(0),
-            _ => Arc::new(Plan::Concat {
-                row_count: rows,
-                dtype: self.dtype.clone(),
-                children,
             }),
+            1 => children.swap_remove(0),
+            _ => Plan::concat(self.dtype.clone(), children),
+        };
+        let plan = if retained.is_empty() {
+            plan
+        } else {
+            Arc::new(Plan::Lazy(Arc::new(PlannedStrides { plan, retained })))
         };
         FilePlan {
             static_zones_pruned,
             dynamic_zones_pruned,
-            ..FilePlan::new(plan)
+            plan,
         }
     }
 
@@ -98,6 +100,55 @@ impl OrcFile {
                 .map(|z| z.stats(stride).cloned())
                 .collect(),
         }
+    }
+}
+
+/// The very same stride evidence as the surviving children, in scan order.
+/// Strides are both the finest and the reorderable units in ORC.
+#[derive(Debug)]
+struct PlannedStrides {
+    plan: Arc<Plan>,
+    retained: Vec<Arc<StrideEvidence>>,
+}
+
+impl LazyNode for PlannedStrides {
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+
+    fn row_count(&self) -> u64 {
+        self.plan.row_count()
+    }
+
+    fn dtype(&self) -> &DType {
+        self.plan.dtype()
+    }
+
+    fn zone_aggregates(&self, requests: &[AggRequest], _grain: ZoneGrain) -> Option<ZoneAnswers> {
+        let col = AggRequest::shared_physical_field(requests, self.dtype())?;
+        let dtype = requests.first()?.input_dtype();
+        let zones = self
+            .retained
+            .iter()
+            .map(|stride| {
+                Some(FileZone {
+                    rows: stride.rows,
+                    stats: stride.columns.get(col.0)?.clone()?,
+                    sorted_descending: None,
+                })
+            })
+            .collect::<Option<_>>()?;
+        FileZones { zones, fine: false }
+            .answer(requests, &dtype)
+            .ok()
+    }
+
+    fn expand<'a>(
+        &'a self,
+        _request: &'a ScanRequest,
+        _io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        Box::pin(async move { Ok(Arc::clone(&self.plan)) })
     }
 }
 
@@ -180,32 +231,5 @@ impl EvidenceSource for StrideEvidence {
                 .and_then(|stats| req.try_satisfy_from_zone_stats(Some(stats), self.rows, dtype))
         };
         Box::pin(async move { Ok(vec![answer]) })
-    }
-}
-
-/// The plan of a file, or of every stride pruned away: no rows.
-#[derive(Debug)]
-struct EmptyLeaf {
-    dtype: DType,
-}
-
-impl LeafNode for EmptyLeaf {
-    fn row_count(&self) -> u64 {
-        0
-    }
-
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
-
-    fn decode(
-        &self,
-        _rows: &RowSet,
-        _bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
-    ) -> VortexResult<ArrayRef> {
-        vortex_bail!("ORC EmptyLeaf has no rows to decode")
     }
 }

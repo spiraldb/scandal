@@ -289,15 +289,20 @@ impl DuckDbFile {
             .with_lazy_row_groups(self.lazy_row_groups);
             if !request.allows_open_pruning() {
                 // Row addresses span the whole table, so nothing is pruned at open time.
-                return Ok(FilePlan::new(builder.build()?));
+                return Ok(FilePlan::new(builder.build()?)
+                    .with_file_zones(request, || Arc::new(self.clone())));
             }
             let (surviving, static_zones_pruned, dynamic_zones_pruned) =
                 self.surviving_row_groups(object, request, io);
-            Ok(FilePlan {
+            let plan = FilePlan {
                 static_zones_pruned,
                 dynamic_zones_pruned,
-                ..FilePlan::new(builder.with_surviving_row_groups(surviving).build()?)
-            })
+                plan: builder.with_surviving_row_groups(surviving).build()?,
+            };
+            if static_zones_pruned == 0 && dynamic_zones_pruned == 0 {
+                return Ok(plan.with_file_zones(request, || Arc::new(self.clone())));
+            }
+            Ok(plan)
         }
         .boxed()
     }

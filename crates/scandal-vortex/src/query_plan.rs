@@ -370,9 +370,7 @@ impl VortexQueryPlan {
         if matches!(selection, SelectionDeletes::Empty)
             || runtime_query.as_deref().is_some_and(ScanQuery::is_empty)
         {
-            return Ok(Arc::new(Plan::Concat {
-                children: Vec::new(),
-                row_count: 0,
+            return Ok(Arc::new(Plan::Empty {
                 dtype: layout.dtype().clone(),
             }));
         }
@@ -606,19 +604,11 @@ impl VortexQueryPlan {
     /// single [`scandal::scan::Scan`].
     #[must_use]
     pub fn build_table_plan(files: Vec<Arc<VortexLazyTableFile>>, dtype: DType) -> Arc<Plan> {
-        let mut total_rows = 0u64;
         let children: Vec<Arc<Plan>> = files
             .into_iter()
-            .map(|file| {
-                total_rows = total_rows.saturating_add(file.row_count());
-                Arc::new(Plan::Lazy(file))
-            })
+            .map(|file| Arc::new(Plan::Lazy(file)))
             .collect();
-        Arc::new(Plan::Concat {
-            children,
-            row_count: total_rows,
-            dtype,
-        })
+        Plan::concat(dtype, children)
     }
 
     /// Combines lazy table files into an [`OrderMode::Unordered`] table [`Plan`] that claims files
@@ -681,11 +671,7 @@ impl VortexQueryPlan {
                 Arc::new(Plan::Lazy(node))
             })
             .collect();
-        Arc::new(Plan::Concat {
-            children,
-            row_count: slot_rows.saturating_mul(n as u64),
-            dtype,
-        })
+        Plan::concat(dtype, children)
     }
 
     /// Collects [`IoIntent::Announce`] requests for all non-empty data segments of the columns
@@ -987,10 +973,8 @@ impl PlanSequence for PrunablePlanSequence {
 
     fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
         if (self.pruner)()? {
-            return Ok(Arc::new(Plan::Concat {
-                row_count: 0,
+            return Ok(Arc::new(Plan::Empty {
                 dtype: self.inner.dtype().clone(),
-                children: Vec::new(),
             }));
         }
         self.inner.materialize(idx, query)
@@ -1086,13 +1070,7 @@ impl LazyNode for OrderedTableFileSlot {
         let idx = self.queue.next_idx.fetch_add(1, Ordering::AcqRel);
         let Some(file) = self.queue.files.get(idx) else {
             let dtype = self.dtype.clone();
-            return Box::pin(async move {
-                Ok(Arc::new(Plan::Concat {
-                    children: Vec::new(),
-                    row_count: 0,
-                    dtype,
-                }))
-            });
+            return Box::pin(async move { Ok(Arc::new(Plan::Empty { dtype })) });
         };
         file.expand(request, io)
     }
@@ -1286,9 +1264,7 @@ impl VortexLazyTableFile {
         if let Some(pruner) = &self.pruner
             && pruner()?
         {
-            return Ok(Arc::new(Plan::Concat {
-                children: Vec::new(),
-                row_count: 0,
+            return Ok(Arc::new(Plan::Empty {
                 dtype: self.dtype.clone(),
             }));
         }
@@ -1307,9 +1283,7 @@ impl VortexLazyTableFile {
         if matches!(selection, SelectionDeletes::Empty)
             || runtime_query.as_deref().is_some_and(ScanQuery::is_empty)
         {
-            return Ok(Arc::new(Plan::Concat {
-                children: Vec::new(),
-                row_count: 0,
+            return Ok(Arc::new(Plan::Empty {
                 dtype: self.dtype.clone(),
             }));
         }
@@ -1345,9 +1319,7 @@ impl VortexLazyTableFile {
                         match b.value() {
                             Some(true) => None,
                             Some(false) | None => {
-                                return Ok(Arc::new(Plan::Concat {
-                                    children: Vec::new(),
-                                    row_count: 0,
+                                return Ok(Arc::new(Plan::Empty {
                                     dtype: self.dtype.clone(),
                                 }));
                             }
@@ -1373,9 +1345,7 @@ impl VortexLazyTableFile {
                     && !mask.is_empty()
                     && mask.value(0)
                 {
-                    return Ok(Arc::new(Plan::Concat {
-                        children: Vec::new(),
-                        row_count: 0,
+                    return Ok(Arc::new(Plan::Empty {
                         dtype: self.dtype.clone(),
                     }));
                 }
@@ -1510,13 +1480,7 @@ impl LazyNode for VortexLazyTableFile {
         let query = &*request.query_for(self.dtype());
         if query.is_empty() {
             let dtype = self.dtype.clone();
-            return Box::pin(async move {
-                Ok(Arc::new(Plan::Concat {
-                    children: Vec::new(),
-                    row_count: 0,
-                    dtype,
-                }))
-            });
+            return Box::pin(async move { Ok(Arc::new(Plan::Empty { dtype })) });
         }
         self.expand_with_runtime_query(Some(Arc::new(query.clone())), io)
     }
@@ -1532,13 +1496,7 @@ impl VortexLazyTableFile {
             match pruner() {
                 Ok(true) => {
                     let dtype = self.dtype.clone();
-                    return Box::pin(async move {
-                        Ok(Arc::new(Plan::Concat {
-                            children: Vec::new(),
-                            row_count: 0,
-                            dtype,
-                        }))
-                    });
+                    return Box::pin(async move { Ok(Arc::new(Plan::Empty { dtype })) });
                 }
                 Ok(false) => {}
                 Err(err) => return Box::pin(async move { Err(err) }),
@@ -2258,7 +2216,7 @@ mod tests {
                 root_dt,
                 None,
             );
-            let Plan::Concat { children, .. } = ordered_plan.as_ref() else {
+            let Plan::Concat(children) = ordered_plan.as_ref() else {
                 vortex_error::vortex_bail!("expected Plan::Concat for ordered table plan");
             };
             // Ordered slots claim files dynamically via `next_idx.fetch_add(1)` on expand, so

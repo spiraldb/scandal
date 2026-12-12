@@ -3,9 +3,8 @@
 use std::sync::Arc;
 
 use vortex_array::dtype::DType;
-use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::plan::{LazyNode, Plan};
+use crate::plan::Plan;
 
 /// Ordered files in a snapshot, built by [`super::Directory::into_layout`].
 ///
@@ -20,49 +19,8 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub(super) fn from_files(
-        dtype: DType,
-        files: impl ExactSizeIterator<Item = Arc<dyn LazyNode>>,
-    ) -> VortexResult<Self> {
-        let file_count = files.len();
-        let mut rows = 0_u64;
-        let mut children = Vec::with_capacity(file_count);
-        for file in files {
-            if !file.is_reusable_metadata() {
-                vortex_bail!("layout requires reusable metadata, found an execution-bound node");
-            }
-            rows = rows
-                .checked_add(file.row_count())
-                .ok_or_else(|| vortex_err!("layout row count exceeds u64"))?;
-            children.push(Arc::new(Plan::Lazy(file)));
-        }
-        Ok(Self {
-            file_count,
-            root: Self::root_for(dtype, children, rows),
-        })
-    }
-
-    /// The legacy directory path also uses this shape, but can bind a host callback to
-    /// individual files. Only the metadata-only path above produces a layout.
-    pub(super) fn file_root(
-        dtype: DType,
-        files: impl Iterator<Item = Arc<dyn LazyNode>>,
-    ) -> Arc<Plan> {
-        let children: Vec<_> = files.map(|file| Arc::new(Plan::Lazy(file))).collect();
-        let rows = children.iter().map(|child| child.row_count()).sum();
-        Self::root_for(dtype, children, rows)
-    }
-
-    fn root_for(dtype: DType, mut children: Vec<Arc<Plan>>, rows: u64) -> Arc<Plan> {
-        match children.len() {
-            0 => Arc::new(Plan::Empty { dtype }),
-            1 => children.remove(0),
-            _ => Arc::new(Plan::Concat {
-                row_count: rows,
-                dtype,
-                children,
-            }),
-        }
+    pub(super) const fn from_directory(root: Arc<Plan>, file_count: usize) -> Self {
+        Self { root, file_count }
     }
 
     /// Input type exposed by the snapshot.

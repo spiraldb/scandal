@@ -76,102 +76,50 @@ Instead, ScanDAL separates **one shared columnar execution core** from a **finit
 
 ## 2. Core Plan IR, Hybrid `RowSet`, & Complete Idiomatic Rust API Sketch
 
-### 2.1 `Chunking`, `enum Plan`, & the 7 Plain Plug-In Traits
+### 2.1 Writing a format
 
-Abridged from `crates/scandal/src/plan/mod.rs` and `plan/traits.rs` (default method bodies and most docs omitted):
+The [format module](../crates/scandal/src/format/mod.rs) defines how files open.
+The [physical nodes](../crates/scandal/src/plan/mod.rs) and
+[extension traits](../crates/scandal/src/plan/traits.rs) define what a format can return.
+See the [ORC adapter](../crates/scandal-orc/src/format/mod.rs) for a small implementation.
 
-```rust
-/// Output chunk boundary contract for emitted batches.
-pub enum Chunking {
-    /// Slice `StructArray` fields to the local union of projected columns' chunk cuts within a morsel,
-    /// and sub-slice giant compressed runs (e.g., `RunEnd`) to `max_rows` before canonicalization.
-    /// Zero nested `ChunkedArray`s (prevents `vortex-cuda` crashes & preserves DuckDB `ReusableDict`).
-    Aligned { max_rows: usize },
-    /// Fixed target batch size (ideal for 5,000-column ultra-wide Arrow scans where chunk unions fragment).
-    Unaligned { target_rows: usize },
-}
+**Opening and binding.** Keep the object description and immutable metadata in the
+opened file. Register the object with the current scheduler when expanding it.
+A directory can freeze reusable metadata into a `Layout`. Bind the compiled
+query with `Layout::plan`, then start each execution with its own scheduler and,
+if needed, `start_with_keep_opened` callback. Configure shared metadata caches
+when constructing the scheduler. A host resolving different physical file schemas
+can use `Directory::accepting_other_types` with the fallible `into_plan` path.
 
-/// Concrete physical plan IR: pattern-matched directly with plain Rust `match` (zero VTable downcasts).
-pub enum Plan {
-    Concat   { row_count: u64, dtype: DType, children: Vec<Arc<Plan>> },
-    /// Random-access sequence of child plans materialized synchronously on demand by workers.
-    Sequence(Arc<dyn PlanSequence>),
-    Struct   { row_count: u64, fields: Arc<dyn FieldTable> },
-    /// Data plus zone/row-group evidence (stats, page index, Bloom filters).
-    Indexed  { data: Arc<Plan>, evidence: Arc<dyn EvidenceSource> },
-    Dict     { dtype: DType, codes: Arc<Plan>, values: Arc<Plan>, all_values_referenced: bool, share_id: ShareId },
-    Deleted  { data: Arc<Plan>, deletes: Arc<dyn DeleteSource> },
-    /// Built-in two-phase list assembly (offsets + validity wave -> elements wave -> `ListArray`).
-    List     { row_count: u64, dtype: DType, offsets: Arc<Plan>, elements: Arc<Plan>, validity: Option<Arc<Plan>> },
-    Nested(Arc<dyn NestedNode>),
-    Lazy(Arc<dyn LazyNode>),
-    Leaf(Arc<dyn LeafNode>),
-}
+**Partitions.** Build horizontal partitions with `Plan::try_concat(dtype, children)?`.
+The constructor checks physical types and overflow. It computes boundaries once
+when all child extents are known. Use `Plan::Empty` for a known empty result.
+An unopened file with an estimate of zero still requires discovery. Use
+`PlanSequence` for large virtual layouts with exact, random-access child ranges.
 
-pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
-    fn row_count(&self) -> u64;
-    fn dtype(&self) -> &DType;
-    fn seekable_granularity(&self) -> SeekGranularity;
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>);
-    fn decode(&self, rows: &RowSet, bufs: &ReadBuffers, cx: &mut EvalCx<'_>) -> VortexResult<ArrayRef>;
-    /// Optional compressed/sorted key probe returning surviving row ordinals within this leaf.
-    fn probe_sorted(&self, keys: &KeySlice<'_>, order: &SortOrder, bufs: &ReadBuffers) -> Option<VortexResult<RowSet>>;
-}
+**Addresses.** Keep original physical positions across pruning and deletes.
+Queries that require row addresses must preserve positions. The core validates
+the extent of each part and checks that sparse locators cover all requested
+ordinals. A format that cannot map file-relative deletes must return an error.
+See the [mapping tests](../crates/scandal/src/format/parts/tests.rs).
 
-pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
-    fn row_count(&self) -> u64;
-    fn dtype(&self) -> &DType;
-    fn summarize(&self, req: &AggRequest) -> Option<Scalar>;
-    fn expand(&self, masks: &[FieldMask], io: &mut IoCx<'_>) -> BoxFuture<'_, VortexResult<Arc<Plan>>>;
-    fn expand_query<'a>(&'a self, query: &'a ScanQuery, io: &'a mut IoCx<'_>) -> BoxFuture<'a, VortexResult<Arc<Plan>>>;
-}
+**Columns.** Use `FieldTable::fields` for independent columns. Use a
+`FieldGroup` for a packed leaf that returns one non-nullable struct. Its names,
+order, types and row count must match the parent mapping. The parent supplies
+validity. The core checks both the declaration and the decoded array.
 
-pub trait PlanSequence: Send + Sync + fmt::Debug + 'static {
-    fn len(&self) -> usize;
-    fn row_count(&self) -> u64;
-    fn dtype(&self) -> &DType;
-    fn child_row_range(&self, idx: usize) -> Range<u64>;
-    fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>>;
-}
+**Optional evidence.** Describe zones in the same physical coordinates as the
+data they cover. Incomplete coverage must leave the ordinary scan available.
+Only attach whole-file answers when lowering retained every row in file order.
+After pruning, derive answers from surviving partitions or decline the request.
+A source with only statistics needs no secondary-index implementation.
 
-pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
-    /// Supports both fixed Vortex `zone_len` and ragged Parquet `ColumnIndex` page spans.
-    fn zone_bounds(&self) -> ZoneBounds;
-    fn bind_zone_stat(&self, input: &BoundExpression, agg: &AggregateFnRef, stat_dtype: &DType, io: &mut IoCx<'_>)
-        -> BoxFuture<'_, VortexResult<Option<ArrayRef>>>;
-    fn eval_aggregate(&self, req: &AggRequest, live_zones: &ZoneMask, io: &mut IoCx<'_>)
-        -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>>;
-    /// Cost model feeding the ROI gate in front of `eval_index`.
-    fn evidence_cost(&self) -> EvidenceCost;
-    fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost>;
-    /// Optional secondary-index / Bloom row narrowing.
-    fn eval_index(&self, conjunct: &BoundExpression, row_range: Range<u64>, io: &mut IoCx<'_>)
-        -> BoxFuture<'_, VortexResult<IndexEvidence>>;
-    // plus cached-proof fast paths: try_cached_proof, eval_proof_cached, zone_stat_cost
-}
-
-pub trait FieldTable: Send + Sync + fmt::Debug + 'static {
-    fn dtype(&self) -> &DType;
-    /// Build ONLY projected field plans lazily (strictly O(K), never O(N) on 10,000-column tables).
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>>;
-    fn validity(&self) -> VortexResult<Option<Arc<Plan>>>;
-}
-
-pub trait NestedNode: Send + Sync + fmt::Debug + 'static {
-    fn row_count(&self) -> u64;
-    fn dtype(&self) -> &DType;
-    fn execute(&self, rows: &RowSet, masks: &[FieldMask], io: &mut IoCx<'_>) -> BoxFuture<'_, VortexResult<ArrayRef>>;
-}
-
-pub trait DeleteSource: Send + Sync + fmt::Debug + 'static {
-    /// Pre-loaded masks if already in memory (0 I/O), else lazy post-pruning fetch.
-    fn initial_mask(&self) -> Option<&RowSet>;
-    fn initial_keep(&self) -> Option<&RowSet>;
-    fn fetch_deleted(&self, surviving: &RowSet, io: &mut IoCx<'_>) -> BoxFuture<'_, VortexResult<RowSet>>;
-}
-```
-
-The original sketch also had a `RowSpace::{Dense, Sparse { stride }}` density marker for PostgreSQL TIDs (§5, `R8`). It was prototyped with an early PostgreSQL heap lowering and later removed; neither is in the tree at `f5a1577`, and `Plan::Concat` has no `row_space`.
+**Testing.** Compare projected values and physical positions with a full decode.
+Include leading and interior empty groups, a pruned prefix, sparse duplicate
+addresses, nullable parents, a delete at a group boundary and a restart with a
+different scheduler. [ORC](../crates/scandal-orc/src/format/tests/scan.rs)
+exercises both direct and deferred opens. The [host matrix](../crates/scandal/tests/worker_matrix.rs)
+exercises two scheduling models without embedding a query engine.
 
 ### 2.2 Hybrid `RowSet` Representation (Replacing Pointer-Chasing Interval Trees)
 

@@ -226,19 +226,20 @@ impl Path {
         let prefix = matches!(self, Self::MillionPrefix);
         let root = match self {
             Self::Direct => None,
-            Self::Flat => Some(Plan::Concat {
-                row_count: TOTAL,
-                dtype: ID.clone(),
-                children: (0..GROUPS)
+            Self::Flat => Some(Plan::try_concat(
+                ID.clone(),
+                (0..GROUPS)
                     .map(|i| RowIdLeaf::new(i as u64 * ROWS, ROWS).into_plan())
                     .collect(),
-            }),
-            Self::Lazy => Some(Plan::Sequence(Arc::<Groups>::clone(&groups))),
-            Self::MillionPrefix => Some(Plan::Sequence(Arc::<MillionChildren>::clone(&million))),
+            )?),
+            Self::Lazy => Some(Arc::new(Plan::Sequence(Arc::<Groups>::clone(&groups)))),
+            Self::MillionPrefix => Some(Arc::new(Plan::Sequence(Arc::<MillionChildren>::clone(
+                &million,
+            )))),
         };
         let scan = root.map(|root| {
             let request = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, filter.clone())));
-            let root = Arc::new(root);
+
             if prefix {
                 Scan::open(root, request, OrderMode::RowOrdered).with_row_limit(LIMIT)
             } else {

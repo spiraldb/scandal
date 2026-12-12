@@ -48,7 +48,7 @@ impl Plan {
             _ => self,
         };
         let children = match data.as_ref() {
-            Self::Concat { children, .. } => children.len(),
+            Self::Concat(children) => children.len(),
             Self::Sequence(seq) => seq.len(),
             _ => return whole(),
         };
@@ -56,7 +56,7 @@ impl Plan {
             return whole();
         }
         let child_rows: Vec<Range<u64>> = match data.as_ref() {
-            Self::Concat { children, .. } => children
+            Self::Concat(children) => children
                 .iter()
                 .scan(0_u64, |start, child| {
                     let range = *start..*start + child.row_count();
@@ -76,15 +76,9 @@ impl Plan {
             .map(|group| {
                 let rows = child_rows[group.start].start..child_rows[group.end - 1].end;
                 let run = match data.as_ref() {
-                    Self::Concat {
-                        children, dtype, ..
-                    } => match &children[group.clone()] {
+                    Self::Concat(children) => match &children[group.clone()] {
                         [only] => Arc::clone(only),
-                        some => Arc::new(Self::Concat {
-                            row_count: rows.end - rows.start,
-                            dtype: dtype.clone(),
-                            children: some.to_vec(),
-                        }),
+                        some => Self::concat(children.dtype().clone(), some.to_vec()),
                     },
                     Self::Sequence(seq) => Arc::new(Self::Sequence(Arc::new(SequenceSlice {
                         inner: Arc::clone(seq),

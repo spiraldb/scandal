@@ -4,15 +4,21 @@
 use std::sync::Arc;
 
 use scandal::compile::Blueprint;
-use scandal::format::{ScanNeeds, ScanRequest};
+use scandal::format::{Directory, ScanNeeds, ScanRequest, ZoneGrain};
 use scandal::plan::LazyNode;
-use scandal::plan::{ColMask, CompareOperator, FieldId, bound, col, dynamic};
+use scandal::plan::{
+    AggRequest, AggregateFnVTableExt, ColMask, CompareOperator, FieldId, NumericalAggregateOpts,
+    bound, col, dynamic,
+};
 use vortex_array::ArrayRef;
+use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_err};
+
+use crate::OrcFormat;
 
 use super::{Fixture, Nulls, ROWS, columns, exec_ctx, value};
 
@@ -88,6 +94,55 @@ fn filtered_plan_prunes_refuted_strides_and_keeps_matching_rows() -> VortexResul
     assert_eq!(plan.plan.row_count(), (ROWS - 10_000) as u64);
     assert_eq!(plan.dynamic_zones_pruned, 0);
     assert_rows(&fixture, &fixture.scan(&plan, &bp)?, |r| r >= 15_000)?;
+    Ok(())
+}
+
+#[test]
+fn expanded_zones_cover_retained_strides_in_both_open_modes() -> VortexResult<()> {
+    let fixture = Fixture::new(columns(Nulls::Half))?;
+    let file = fixture.open()?;
+    let dtype = file.dtype();
+    let minimum = AggRequest::top_field(
+        dtype,
+        FieldId(0),
+        Min.bind(NumericalAggregateOpts::default()),
+    )?;
+    let opened = Directory::new(dtype.clone())
+        .opened(Arc::clone(&file))
+        .into_layout()?;
+    let deferred = Directory::new(dtype.clone())
+        .unopened(fixture.spec()?, Arc::new(OrcFormat))
+        .into_layout()?;
+    for (lower, first) in [(15_000, 1_usize), (20_000, 2), (0, 0), (30_000, 3)] {
+        let request =
+            ScanRequest::new(blueprint(file.as_ref(), Some(lower))?).with_needs(ScanNeeds {
+                finest_zones: vec![FieldId(0)],
+                ..ScanNeeds::default()
+            });
+        for layout in [&opened, &deferred] {
+            let plan = fixture
+                .with_io(|io| fixture.block_on(layout.root().expand_files(&request, io, 1)))?;
+            let expected = &[10_000_u64, 10_000, 5_003][first..];
+            assert_eq!(plan.row_count(), expected.iter().sum::<u64>());
+            for grain in [ZoneGrain::Finest, ZoneGrain::Reorderable] {
+                let table = plan.zone_aggregates(std::slice::from_ref(&minimum), grain);
+                if expected.is_empty() {
+                    assert!(table.is_none());
+                    continue;
+                }
+                let table =
+                    table.ok_or_else(|| vortex_err!("missing retained stride statistics"))?;
+                assert_eq!(table.rows.as_slice(), expected);
+                for zone in 0..expected.len() {
+                    let min = table.column(0)?.execute_scalar(zone, &mut exec_ctx())?;
+                    assert_eq!(
+                        min.as_primitive().typed_value::<i64>(),
+                        Some(((first + zone) * 10_000) as i64)
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 

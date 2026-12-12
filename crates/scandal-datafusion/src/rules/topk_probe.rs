@@ -61,7 +61,7 @@ use scandal_tokio::SharedIoPump;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability, PType, StructFields};
-use vortex_array::{ArrayRef, Canonical, IntoArray, VortexSessionExecute};
+use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
 use vortex_error::{VortexResult, vortex_err};
 
@@ -696,6 +696,7 @@ fn try_rewrite_topk_probe(
     };
 
     if scandal.has_row_address()
+        || !scandal.table().plan().has_exact_row_count()
         || scandal.order_mode() != OrderMode::Unordered
         || scandal.is_lazy_files()
         || scandal.nested_field_masks().is_some()
@@ -993,9 +994,9 @@ pub(crate) fn wrap_plan_with_row_address(
 ) -> VortexResult<Arc<Plan>> {
     if plan.row_count() == 0 {
         // Nothing to address, so no piece to carry the extended type.
-        return Ok(Arc::new(Plan::Leaf(Arc::new(EmptyExtendedLeaf {
+        return Ok(Arc::new(Plan::Empty {
             dtype: extend_dtype_with_row_address(plan.dtype()),
-        }))));
+        }));
     }
     plan.map_pieces(|piece, at| wrap_piece_with_row_address(piece, first_row + at))
 }
@@ -1035,11 +1036,10 @@ fn wrap_piece_with_row_address(piece: Arc<Plan>, base_row: u64) -> VortexResult<
                 }),
             }))
         }
-        Plan::Leaf(leaf) if leaf.row_count() == 0 => {
-            let ext_dtype = extend_dtype_with_row_address(leaf.dtype());
-            Ok(Arc::new(Plan::Leaf(Arc::new(EmptyExtendedLeaf {
-                dtype: ext_dtype,
-            }))))
+        Plan::Leaf(_) | Plan::Empty { .. } if piece.is_proven_empty() => {
+            Ok(Arc::new(Plan::Empty {
+                dtype: extend_dtype_with_row_address(piece.dtype()),
+            }))
         }
         _ => Err(vortex_err!(
             "Unsupported root Plan variant for row-address wrapping"
@@ -1185,36 +1185,6 @@ impl LeafNode for RowIdxU64Leaf {
             }
         }
         Ok(PrimitiveArray::from_iter(vals).into_array())
-    }
-}
-
-#[derive(Debug)]
-struct EmptyExtendedLeaf {
-    dtype: DType,
-}
-
-impl LeafNode for EmptyExtendedLeaf {
-    fn row_count(&self) -> u64 {
-        0
-    }
-
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn seekable_granularity(&self) -> SeekGranularity {
-        SeekGranularity::Row
-    }
-
-    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
-
-    fn decode(
-        &self,
-        _rows: &RowSet,
-        _bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
-    ) -> VortexResult<ArrayRef> {
-        Canonical::try_empty(&self.dtype).map(IntoArray::into_array)
     }
 }
 

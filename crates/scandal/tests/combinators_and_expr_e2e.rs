@@ -90,12 +90,7 @@ fn plan_dict(codes: Arc<Plan>, values: Arc<Plan>, share_id: u64) -> Arc<Plan> {
 }
 
 fn plan_concat(children: Vec<Arc<Plan>>, dtype: DType) -> Arc<Plan> {
-    let row_count = children.iter().map(|c| c.row_count()).sum();
-    Arc::new(Plan::Concat {
-        row_count,
-        dtype,
-        children,
-    })
+    Plan::concat(dtype, children)
 }
 
 fn register_obj(scheduler: &IoScheduler, name: &'static str) -> ObjectId {

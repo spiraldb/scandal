@@ -399,12 +399,7 @@ fn build_q6_columnar_plan(
         }));
     }
 
-    let total_rows = u64::try_from(num_morsels * rows_per_morsel).unwrap_or(0);
-    let concat = Arc::new(Plan::Concat {
-        row_count: total_rows,
-        dtype: struct_dtype,
-        children,
-    });
+    let concat = Plan::concat(struct_dtype, children);
     (concat, payload_region_base, payload_decodes)
 }
 
@@ -859,11 +854,10 @@ mod tests {
                     elem_decodes_list.push(dec);
                     chunks.push(Arc::new(Plan::Leaf(leaf)));
                 }
-                Arc::new(Plan::Concat {
-                    row_count: 256,
-                    dtype: DType::Primitive(PType::I32, Nullability::NonNullable),
-                    children: chunks,
-                })
+                Plan::concat(
+                    DType::Primitive(PType::I32, Nullability::NonNullable),
+                    chunks,
+                )
             } else {
                 let (leaf, _, dec) = SyntheticSegmentLeaf::new(
                     PrimitiveArray::from_iter(elem_vals).into_array(),

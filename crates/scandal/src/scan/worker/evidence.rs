@@ -265,7 +265,7 @@ impl Worker {
                 self.frontier.finish_scout();
                 Ok(())
             }
-            Plan::Concat { children, .. } => {
+            Plan::Concat(children) => {
                 if children.is_empty() {
                     // Materialization can prune an entire declared sequence range.
                     self.output.mark_pruned(scout.row_range);
@@ -284,7 +284,7 @@ impl Worker {
                     } else {
                         ConcatRun::new(
                             scout.row_range.start,
-                            children.clone(),
+                            children.to_vec(),
                             SeekGranularity::Row,
                         )
                     };
@@ -363,7 +363,7 @@ impl Worker {
             Plan::Indexed { data, evidence } => {
                 let bounds = evidence.zone_bounds();
                 let total_rows = data.row_count();
-                let nzones = if bounds.covers(total_rows) && data.has_exact_row_count() {
+                let nzones = if bounds.covers_plan(data) {
                     bounds.len()
                 } else {
                     0
@@ -492,7 +492,7 @@ impl Worker {
                         return Ok(());
                     }
                     self.frontier.finish_scout();
-                    if matches!(data.as_ref(), Plan::Concat { .. } | Plan::Sequence(_)) {
+                    if matches!(data.as_ref(), Plan::Concat(_) | Plan::Sequence(_)) {
                         self.push_sliced_leases_with_deletes(
                             scout.row_range,
                             data,
@@ -1048,7 +1048,7 @@ impl Worker {
         // 5. Reverse-scan multi-zone `Plan::Indexed`: emit zones back-to-front with exact
         //    reversed `OrderBuffer` ranges while keeping `data` and `live_rs` in original coords.
         if self.output.is_reverse_rows() && bounds.len() > 1 {
-            if matches!(data.as_ref(), Plan::Concat { .. } | Plan::Sequence(_)) {
+            if matches!(data.as_ref(), Plan::Concat(_) | Plan::Sequence(_)) {
                 self.push_sliced_leases(
                     row_range,
                     &data,
@@ -1177,7 +1177,11 @@ impl Worker {
             return Ok(None);
         };
         let bounds = evidence.zone_bounds();
-        if bounds.is_empty() || !bounds.covers(data.row_count()) {
+        if bounds.is_empty()
+            || !bounds.covers_plan(data)
+            || !state.lease.plan.has_exact_row_count()
+            || state.lease.plan.row_count() != data.row_count()
+        {
             return Ok(None);
         }
         let zones = evidence.zone_stat_cost();
@@ -1932,19 +1936,14 @@ impl Worker {
             return Ok(());
         }
 
-        if let Plan::Concat { children, .. } = plan.as_ref() {
+        if let Plan::Concat(children) = plan.as_ref() {
             // Fast path for sparse point-row selections (`RowSet::Indices`) on multi-chunk plans:
             // binary-search cumulative chunk ends in O(K log C) instead of intersecting every chunk.
             if let RowSet::Indices(idxs) = &live_rows
                 && children.len() > 16
+                && let Some(ends) = children.ends()
                 && self.output.order_buffer().is_none()
             {
-                let mut ends = Vec::with_capacity(children.len());
-                let mut off = 0_u64;
-                for child in children {
-                    off = off.saturating_add(child.row_count());
-                    ends.push(off);
-                }
                 let mut sub_leases: Vec<(Range<u64>, Arc<Plan>, RowSet, SatisfactionVec)> =
                     Vec::new();
                 let mut pos = 0usize;
@@ -2069,7 +2068,7 @@ impl Worker {
         let bounds = evidence.zone_bounds();
         let nzones = bounds.len();
         if nzones == 0
-            || !bounds.covers(data.row_count())
+            || !bounds.covers_plan(data)
             || evidence.zone_stat_cost() != EvidenceCost::InMemory
         {
             state.lease.plan = Arc::clone(data);
@@ -2180,7 +2179,7 @@ impl Worker {
 
 fn plan_has_multi_child_split(plan: &Plan) -> bool {
     match plan {
-        Plan::Concat { children, .. } => children.len() > 1,
+        Plan::Concat(children) => children.len() > 1,
         Plan::Sequence(seq) => seq.len() > 1,
         Plan::Lazy(_) => true,
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => plan_has_multi_child_split(data),

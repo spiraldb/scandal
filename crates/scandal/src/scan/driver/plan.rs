@@ -167,7 +167,7 @@ impl ScanShape {
             }
         };
         if let Some(order) = &self.priority_order
-            && let Plan::Concat { children, .. } = plan.as_ref()
+            && let Plan::Concat(children) = plan.as_ref()
             && let Some(ordered) = order.order_concat_children(0, children)
         {
             publish(Arc::new(ConcatRun::from_ordered_children(
@@ -191,13 +191,13 @@ impl ScanShape {
                     eff_seq,
                     SeekGranularity::Row,
                 )));
-            } else if let Plan::Concat { children, .. } = plan.as_ref()
+            } else if let Plan::Concat(children) = plan.as_ref()
                 && children.len() > 1
             {
                 let eff_children = if reverse_rows {
                     children.iter().rev().cloned().collect()
                 } else {
-                    children.clone()
+                    children.to_vec()
                 };
                 publish(Arc::new(ConcatRun::new(
                     0,

@@ -94,11 +94,9 @@ mod tests {
         let mut io = IoCx::new(&sched, &mut session, Some(&scope));
 
         let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
-        let dummy_plan = Arc::new(Plan::Concat {
-            row_count: 100,
-            dtype: dtype.clone(),
-            children: Vec::new(),
-        });
+        let dummy_plan =
+            scandal::plan::ConstantLeaf::new(vortex_array::scalar::Scalar::from(0_i64), 100)
+                .into_plan();
         let pruned_calls = Arc::new(AtomicUsize::new(0));
         let pruned_del = Arc::new(PosDeleteSource::lazy_sorted(
             vec![1, 2],
@@ -234,13 +232,12 @@ mod tests {
                     self.saw_opaque.fetch_add(1, Ordering::Relaxed);
                 }
                 let rows = self.rows;
-                let dtype = self.dtype.clone();
                 Box::pin(async move {
-                    Ok(Arc::new(Plan::Concat {
-                        row_count: rows,
-                        dtype,
-                        children: Vec::new(),
-                    }))
+                    Ok(scandal::plan::ConstantLeaf::new(
+                        vortex_array::scalar::Scalar::from(0_i64),
+                        rows,
+                    )
+                    .into_plan())
                 })
             }
         }
@@ -347,11 +344,11 @@ mod tests {
                 row_count: 100,
                 min_key: None,
                 max_key: None,
-                data_plan: Arc::new(Plan::Concat {
-                    row_count: 100,
-                    dtype: dtype.clone(),
-                    children: Vec::new(),
-                }),
+                data_plan: scandal::plan::ConstantLeaf::new(
+                    vortex_array::scalar::Scalar::from(0_i64),
+                    100,
+                )
+                .into_plan(),
                 delete_source: Some(Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(
                     vec![100],
                 )))),
@@ -361,17 +358,17 @@ mod tests {
 
         // Pre-compacted `data_plan` (`50 != entry.row_count 100`) beneath positional deletes must error!
         let bad_compacted_snap = IcebergSnapshotNode::new(
-            dtype.clone(),
+            dtype,
             vec![ManifestContent::Data, ManifestContent::Deletes],
             vec![DataFileEntry {
                 row_count: 100,
                 min_key: None,
                 max_key: None,
-                data_plan: Arc::new(Plan::Concat {
-                    row_count: 50,
-                    dtype,
-                    children: Vec::new(),
-                }),
+                data_plan: scandal::plan::ConstantLeaf::new(
+                    vortex_array::scalar::Scalar::from(0_i64),
+                    50,
+                )
+                .into_plan(),
                 delete_source: Some(Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(
                     vec![1],
                 )))),
@@ -516,7 +513,7 @@ mod tests {
         );
         let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
         let exp_ok = rt.block_on(snap_identified.expand(&request, &mut io))?;
-        let Plan::Concat { children: c_ok, .. } = exp_ok.as_ref() else {
+        let Plan::Concat(c_ok) = exp_ok.as_ref() else {
             vortex_bail!("expected Plan::Concat");
         };
         assert!(c_ok[0].cache_identity().is_some());
@@ -533,11 +530,7 @@ mod tests {
             }],
         );
         let exp_unident = rt.block_on(snap_unident.expand(&request, &mut io))?;
-        let Plan::Concat {
-            children: c_unident,
-            ..
-        } = exp_unident.as_ref()
-        else {
+        let Plan::Concat(c_unident) = exp_unident.as_ref() else {
             vortex_bail!("expected Plan::Concat");
         };
         assert!(

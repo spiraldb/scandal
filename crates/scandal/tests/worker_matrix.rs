@@ -65,13 +65,12 @@ impl PlanSequence for MillionChildren {
         assert!(base < LIMIT, "materialized poisoned tail child {idx}");
         self.opened.fetch_add(1, Ordering::Relaxed);
         if self.prune_first && idx == 0 {
-            return Ok(Arc::new(Plan::Concat {
-                row_count: 0,
-                dtype: self.dtype().clone(),
-                children: vec![Arc::new(Plan::Empty {
+            return Ok(Plan::concat(
+                self.dtype().clone(),
+                vec![Arc::new(Plan::Empty {
                     dtype: self.dtype().clone(),
                 })],
-            }));
+            ));
         }
         Ok(RowIdLeaf::new(base, CHILD_ROWS).into_plan())
     }
@@ -402,11 +401,7 @@ fn file_grants_follow_pending_data_on_both_hosts() -> VortexResult<()> {
                     })))
                 })
                 .collect();
-            let plan = Arc::new(Plan::Concat {
-                row_count: 4,
-                dtype: ID.clone(),
-                children,
-            });
+            let plan = Plan::concat(ID.clone(), children);
             let filter = limited
                 .then(|| eq(root(), lit(1_u64)).bind(&ID))
                 .transpose()?;

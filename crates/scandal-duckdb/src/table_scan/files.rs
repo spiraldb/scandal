@@ -13,11 +13,11 @@ use std::sync::Arc;
 use scandal::format::Directory;
 use scandal::format::FileFormat;
 use scandal::format::KeepOpened;
+use scandal::format::Layout;
 use scandal::io::ObjectSpec;
 use scandal::plan::AggRequest;
 use scandal::plan::IoCx;
 use scandal::plan::LazyNode;
-use scandal::plan::Plan;
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
 
@@ -91,13 +91,11 @@ impl TableFiles {
         self.first_file_rows
     }
 
-    /// The table as one plan: its files at `paths`, in table order, each the node a scan
-    /// already opened (when it has the table's type) or one that opens when a worker reaches it.
-    /// Opens nothing; files opened while scanning are kept for later scans.
-    pub(crate) fn plan(self: &Arc<Self>, paths: &[Arc<str>]) -> Arc<Plan> {
-        let mut directory = Directory::new(self.dtype.clone())
-            .with_unopened_rows(self.first_file_rows)
-            .keeping_opened(Arc::clone(self) as Arc<dyn KeepOpened>);
+    /// Snapshot the currently cached files in table order. Deferred opens have no
+    /// reference to this table or its cache until the host starts an execution.
+    pub(crate) fn layout(&self, paths: &[Arc<str>]) -> VortexResult<Layout> {
+        let mut directory =
+            Directory::new(self.dtype.clone()).with_unopened_rows(self.first_file_rows);
         for path in paths {
             directory = match self
                 .opened
@@ -108,7 +106,7 @@ impl TableFiles {
                 None => directory.unopened(file_spec(path), Arc::clone(&self.format)),
             };
         }
-        directory.into_plan()
+        directory.into_layout()
     }
 }
 

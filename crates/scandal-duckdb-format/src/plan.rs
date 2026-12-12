@@ -7,13 +7,9 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
-use vortex_array::arrays::StructArray;
+use vortex_array::ArrayRef;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::builders::builder_with_capacity_in;
-use vortex_array::dtype::{DType, FieldNames};
-use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, IntoArray};
-use vortex_buffer::BufferAllocatorRef;
+use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use scandal::io::{
@@ -367,72 +363,6 @@ impl FieldTable for DuckDbFieldTable {
     }
 }
 
-#[derive(Debug)]
-struct EmptyDuckDbFieldTable {
-    dtype: DType,
-}
-
-impl FieldTable for EmptyDuckDbFieldTable {
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        let DType::Struct(sf, _) = &self.dtype else {
-            return Ok(Vec::new());
-        };
-        let ids = FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
-        let mut out = Vec::with_capacity(ids.len());
-        for idx in ids {
-            let dt = sf
-                .field_by_index(idx)
-                .ok_or_else(|| vortex_err!("Missing field {idx} on empty DuckDB table"))?;
-            out.push((
-                idx,
-                Arc::new(Plan::Leaf(Arc::new(EmptyDuckDbLeaf { dtype: dt }))),
-            ));
-        }
-        Ok(out)
-    }
-}
-
-#[derive(Debug)]
-struct EmptyDuckDbLeaf {
-    dtype: DType,
-}
-
-impl LeafNode for EmptyDuckDbLeaf {
-    fn row_count(&self) -> u64 {
-        0
-    }
-
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
-
-    fn decode(
-        &self,
-        _rows: &RowSet,
-        _bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
-    ) -> VortexResult<ArrayRef> {
-        if let DType::Struct(_, _) = &self.dtype {
-            return Ok(StructArray::try_new(
-                FieldNames::default(),
-                Vec::new(),
-                0,
-                Validity::NonNullable,
-            )?
-            .into_array());
-        }
-        let mut builder =
-            builder_with_capacity_in(&self.dtype, 0, BufferAllocatorRef::static_ref());
-        Ok(builder.finish())
-    }
-}
-
 /// Opened sans-IO handle to a `.duckdb` database file (`Catalog` + `MetadataBlockStore`).
 #[derive(Clone, Debug)]
 pub struct DuckDbDatabase {
@@ -675,21 +605,14 @@ impl DuckDbPlanBuilder {
         };
 
         if non_empty_rgs.is_empty() {
-            return Ok(Arc::new(Plan::Struct {
-                row_count: 0,
-                fields: Arc::new(EmptyDuckDbFieldTable {
-                    dtype: self.table.struct_dtype.clone(),
-                }),
+            return Ok(Arc::new(Plan::Empty {
+                dtype: self.table.struct_dtype.clone(),
             }));
         }
 
         let mut children = Vec::with_capacity(non_empty_rgs.len());
-        let mut concat_rows = 0u64;
 
         for rg_idx in non_empty_rgs {
-            let rg_rows = self.table.row_groups[rg_idx].tuple_count;
-            concat_rows = concat_rows.saturating_add(rg_rows);
-
             let rg_plan = if self.lazy_row_groups {
                 Arc::new(Plan::Lazy(Arc::new(DuckDbLazyRowGroup::new(
                     self.object_id,
@@ -707,11 +630,7 @@ impl DuckDbPlanBuilder {
             return Ok(children.remove(0));
         }
 
-        Ok(Arc::new(Plan::Concat {
-            row_count: concat_rows,
-            dtype: self.table.struct_dtype.clone(),
-            children,
-        }))
+        Plan::try_concat(self.table.struct_dtype.clone(), children)
     }
 }
 

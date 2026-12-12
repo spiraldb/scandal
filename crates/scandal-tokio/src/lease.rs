@@ -295,7 +295,6 @@ mod tests {
     use scandal::io::{
         ByteRead, IoIntent, IoLimits, IoScheduler, ObjectSpec, ReadResult, ReadTarget,
     };
-    use scandal::plan::Plan;
     use scandal::scan::{OrderMode, Scan};
 
     use super::SharedScanLease;
@@ -328,11 +327,7 @@ mod tests {
         );
         assert_eq!(budget.cached_bytes(), 4096);
 
-        let plan = Arc::new(Plan::Concat {
-            row_count: 100,
-            dtype: DType::Null,
-            children: Vec::new(),
-        });
+        let plan = scandal::plan::ConstantLeaf::null(DType::Null, 100).into_plan();
         let bp = Arc::new(Blueprint::project_all(&DType::Null, None));
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,

@@ -85,7 +85,7 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
 }
 
 fn check_windows(plan: &Plan, expected: [u64; 2]) -> VortexResult<()> {
-    let Plan::Concat { children, .. } = plan else {
+    let Plan::Concat(children) = plan else {
         vortex_bail!("expected two page windows");
     };
     assert_eq!(children.len(), 2);

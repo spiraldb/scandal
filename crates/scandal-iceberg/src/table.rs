@@ -30,8 +30,6 @@ pub struct IcebergTable {
     dtype: DType,
     files: Arc<Plan>,
     data_files: Vec<Arc<IcebergDataFile>>,
-    /// Exclusive physical end of each file, including empty files and deleted rows.
-    file_ends: Vec<u64>,
 }
 
 impl IcebergTable {
@@ -42,24 +40,11 @@ impl IcebergTable {
             .iter()
             .map(|file| Arc::new(Plan::Lazy(Arc::clone(file) as Arc<dyn LazyNode>)))
             .collect();
-        let mut row_count = 0_u64;
-        let file_ends = children
-            .iter()
-            .map(|child| {
-                row_count += child.row_count();
-                row_count
-            })
-            .collect();
-        let plan = Arc::new(Plan::Concat {
-            row_count,
-            dtype: dtype.clone(),
-            children,
-        });
+        let plan = Plan::concat(dtype.clone(), children);
         Self {
             dtype,
             files: plan,
             data_files: files,
-            file_ends,
         }
     }
 
@@ -73,10 +58,7 @@ impl IcebergTable {
     }
 
     async fn plan(&self, request: &ScanRequest, io: &mut IoCx<'_>) -> VortexResult<Arc<Plan>> {
-        Ok(PlanPart::into_plan(
-            self.parts(request, io).await?,
-            &self.dtype,
-        ))
+        PlanPart::into_plan(self.parts(request, io).await?, &self.dtype)
     }
 }
 
@@ -128,33 +110,10 @@ impl LazyNode for IcebergTable {
     }
 
     fn locate_rows(&self, rows: &[u64]) -> Option<Vec<PlanPart>> {
-        let Plan::Concat { children, .. } = self.files.as_ref() else {
+        let Plan::Concat(children) = self.files.as_ref() else {
             return None;
         };
-        let mut indices = Vec::with_capacity(rows.len());
-        for &row in rows {
-            // Equal ends belong to empty files or to the preceding file at a boundary.
-            let index = self.file_ends.partition_point(|&end| end <= row);
-            if index == self.file_ends.len() {
-                return None;
-            }
-            indices.push(index);
-        }
-        indices.sort_unstable();
-        indices.dedup();
-        Some(
-            indices
-                .into_iter()
-                .map(|index| {
-                    let end = self.file_ends[index];
-                    let plan = Arc::clone(&children[index]);
-                    PlanPart {
-                        rows: end - plan.row_count()..end,
-                        plan,
-                    }
-                })
-                .collect(),
-        )
+        children.locate_rows(rows)
     }
 
     fn expand_parts<'a>(

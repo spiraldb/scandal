@@ -13,10 +13,8 @@ pub(crate) fn plan_dtype(plan: &Plan) -> Option<&DType> {
     match plan {
         Plan::Leaf(leaf) => Some(leaf.dtype()),
         Plan::Struct { fields, .. } => Some(fields.dtype()),
-        Plan::Concat { dtype, .. }
-        | Plan::Dict { dtype, .. }
-        | Plan::List { dtype, .. }
-        | Plan::Empty { dtype } => Some(dtype),
+        Plan::Concat(children) => Some(children.dtype()),
+        Plan::Dict { dtype, .. } | Plan::List { dtype, .. } | Plan::Empty { dtype } => Some(dtype),
         Plan::Sequence(seq) => Some(seq.dtype()),
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => plan_dtype(data),
         Plan::Nested(nested) => Some(nested.dtype()),

@@ -179,10 +179,8 @@ mod tests {
         };
 
         let bp = Arc::new(Blueprint::project_all(&struct_dtype, None));
-        let dummy_plan = Arc::new(Plan::Concat {
-            row_count: 200,
+        let dummy_plan = Arc::new(Plan::Empty {
             dtype: struct_dtype.clone(),
-            children: Vec::new(),
         });
         let scan = Scan::open(
             dummy_plan,
@@ -198,11 +196,7 @@ mod tests {
 
         let s0 = make_struct(obj, 100);
         let s1 = make_struct(obj, 100);
-        let real_plan = Arc::new(Plan::Concat {
-            row_count: 200,
-            dtype: struct_dtype,
-            children: vec![s0, s1],
-        });
+        let real_plan = Plan::concat(struct_dtype, vec![s0, s1]);
         let scan = Scan::open(real_plan, ScanRequest::new(bp), OrderMode::RowOrdered);
         let _obj = scan.scheduler().register(ObjectSpec::new(
             ObjectIdentity::named("mem://test2.bin"),
@@ -365,11 +359,7 @@ mod tests {
                 })))
             })
             .collect();
-        let plan = Arc::new(Plan::Concat {
-            row_count: 320,
-            dtype: i32_dtype.clone(),
-            children,
-        });
+        let plan = Plan::concat(i32_dtype.clone(), children);
         let bp = Arc::new(Blueprint::project_all(&i32_dtype, None));
         let scan =
             Scan::open_with_scheduler(plan, ScanRequest::new(bp), scheduler, OrderMode::RowOrdered);
@@ -674,11 +664,7 @@ mod tests {
                 })))
             })
             .collect();
-        let plan = Arc::new(Plan::Concat {
-            row_count: 20_000,
-            dtype: dtype.clone(),
-            children,
-        });
+        let plan = Plan::concat(dtype.clone(), children);
         let bp = Arc::new(Blueprint::project_all(&dtype, None));
         let scan =
             Scan::open_with_scheduler(plan, ScanRequest::new(bp), scheduler, OrderMode::RowOrdered)
@@ -976,11 +962,7 @@ mod tests {
         };
 
         let children = vec![make_child(0), make_child(80)];
-        let concat = Arc::new(Plan::Concat {
-            row_count: 20,
-            dtype: full_dtype.clone(),
-            children,
-        });
+        let concat = Plan::concat(full_dtype.clone(), children);
         let plan = Arc::new(Plan::Indexed {
             data: concat,
             evidence: Arc::new(KeepAllZones { len: 20 }),

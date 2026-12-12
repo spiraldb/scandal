@@ -41,7 +41,7 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
         let filter = bound::eq(bound::root(dtype.clone()), bound::lit(key));
         let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))));
         let compact = snapshot.expand(&request, &mut io).await?;
-        let Plan::Concat { children, .. } = compact.as_ref() else {
+        let Plan::Concat(children) = compact.as_ref() else {
             vortex_bail!("expected a concatenation of surviving files");
         };
         assert_eq!(children.len(), 1);

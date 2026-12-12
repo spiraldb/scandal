@@ -135,14 +135,13 @@ fn assert_partition(runs: &[super::PlanRun], total: u64, parts: usize) {
 
 #[test]
 fn concat_splits_into_balanced_child_groups() {
-    let plan = Arc::new(Plan::Concat {
-        row_count: CHILD_ROWS.iter().sum(),
-        dtype: DTYPE.clone(),
-        children: CHILD_ROWS
+    let plan = Plan::concat(
+        DTYPE.clone(),
+        CHILD_ROWS
             .iter()
             .map(|&r| Arc::new(Plan::Leaf(Arc::new(ShapeLeaf(r)))))
             .collect(),
-    });
+    );
     for parts in 0..=8 {
         let runs = plan.split_runs(parts, rows);
         assert_partition(&runs, 1000, parts.max(1));

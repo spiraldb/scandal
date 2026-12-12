@@ -3,9 +3,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use vortex_array::dtype::DType;
-
-use crate::kernel::{LoserTree, MergeOutput, MergePolicy, NullsOrder, SortOrder, ZoneKeySpan};
+use crate::kernel::{LoserTree, MergePolicy, NullsOrder, SortOrder, ZoneKeySpan};
 use crate::plan::{Plan, RowSet};
 
 use super::key::MergeKey;
@@ -242,33 +240,6 @@ impl ZoneClusterPlanner {
         }
 
         window_ranges
-    }
-
-    pub(crate) fn empty_null_plan() -> Arc<Plan> {
-        Arc::new(Plan::Concat {
-            row_count: 0,
-            dtype: DType::Null,
-            children: Vec::new(),
-        })
-    }
-
-    pub(crate) fn merge_plain_i64_slices(runs: &[Vec<i64>], policy: MergePolicy) -> Vec<i64> {
-        let mut pos = vec![0usize; runs.len()];
-        let initial: Vec<Option<i64>> = runs.iter().map(|r| r.first().copied()).collect();
-        let mut tree = LoserTree::new(initial, policy, Ord::cmp);
-        let mut out = Vec::new();
-        while let MergeOutput::Single { key, .. }
-        | MergeOutput::LastWrite { key, .. }
-        | MergeOutput::Combined { key, .. } = tree.next_step(
-            |src| {
-                pos[src] += 1;
-                runs[src].get(pos[src]).copied()
-            },
-            Ord::cmp,
-        ) {
-            out.push(key);
-        }
-        out
     }
 }
 

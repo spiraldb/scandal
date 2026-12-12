@@ -181,7 +181,7 @@ impl File {
 /// The units a plan scans: its concatenated or sequenced children, recursively.
 fn morsels(plan: &Arc<Plan>) -> VortexResult<usize> {
     match plan.as_ref() {
-        Plan::Concat { children, .. } => children.iter().map(morsels).sum(),
+        Plan::Concat(children) => children.iter().map(morsels).sum(),
         Plan::Sequence(seq) => (0..seq.len())
             .map(|idx| morsels(&seq.materialize(idx, None)?))
             .sum(),
@@ -198,6 +198,42 @@ fn min_max(file: &ParquetFile, col: FieldId) -> VortexResult<Vec<AggRequest>> {
     .into_iter()
     .map(|func| AggRequest::top_field(file.dtype(), col, func))
     .collect()
+}
+
+#[test]
+fn expansion_exposes_page_answers_only_for_their_file_domain() -> VortexResult<()> {
+    let fixture = File::write()?;
+    for how in [Open::FooterOnly, Open::All] {
+        let (file, _) = fixture.open(how)?;
+        let questions = min_max(&file, FieldId(0))?;
+        for lower in [None, Some(GROUP_ROWS)] {
+            let dtype = file.dtype();
+            let filter = lower.map(|v| bound::gt_eq(bound::col("k", dtype.clone()), bound::lit(v)));
+            let query = Blueprint::compile(dtype, filter, ColMask::all())?;
+            let request = ScanRequest::new(Arc::new(query)).with_needs(ScanNeeds {
+                finest_zones: vec![FieldId(0)],
+                ..ScanNeeds::default()
+            });
+            let scope = fixture.scheduler.scope();
+            let mut session = fixture.scheduler.session(&scope);
+            let mut io = IoCx::new(&fixture.scheduler, &mut session, Some(&scope));
+            let (plan, _, _) = run_sans_io(
+                &fixture.scheduler,
+                &fixture.bytes,
+                file.expand(&request, &mut io),
+            )?;
+            let table = plan.zone_aggregates(&questions, ZoneGrain::Finest);
+            if lower.is_some() {
+                assert!(plan.row_count() < file.row_count());
+                assert!(table.is_none());
+            } else {
+                let table = table.ok_or_else(|| vortex_err!("missing full-file page answers"))?;
+                assert!(table.fine);
+                assert_eq!(table.rows.iter().sum::<u64>(), file.row_count());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

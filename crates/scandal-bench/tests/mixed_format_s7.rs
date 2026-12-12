@@ -326,11 +326,7 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
 
     // Combine all 4 formats in ONE Plan::Concat and ONE Scan!
     let bp = Arc::new(Blueprint::project_all(&struct_dtype, None));
-    let combined_plan = Arc::new(Plan::Concat {
-        row_count: 11,
-        dtype: struct_dtype,
-        children: vec![vx_plan, pq_plan, ice_plan, orc_plan],
-    });
+    let combined_plan = Plan::concat(struct_dtype, vec![vx_plan, pq_plan, ice_plan, orc_plan]);
     let scan = Scan::open_with_scheduler(
         combined_plan,
         ScanRequest::new(bp),

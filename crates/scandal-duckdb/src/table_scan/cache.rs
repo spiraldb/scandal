@@ -3,7 +3,7 @@
 
 //! [`MetadataCache`]: the opened metadata of a table's files, kept across scans.
 //!
-//! Each query has its own scheduler, so plans never outlive a query; metadata does. A local file's
+//! Only reusable metadata can cross queries with independent schedulers. A local file's
 //! metadata is kept across queries in a process-wide cache for as long as its length and
 //! modification time are unchanged. Remote files cannot be checked without a read, so their
 //! metadata lives only as long as the bound table (a prepared statement's executions).
@@ -101,6 +101,9 @@ impl MetadataCache {
         version: Option<FileStamp>,
         metadata: &Arc<dyn LazyNode>,
     ) {
+        if !metadata.is_reusable_metadata() {
+            return;
+        }
         if is_remote_path(path) {
             self.remote.insert(Arc::clone(path), Arc::clone(metadata));
             return;

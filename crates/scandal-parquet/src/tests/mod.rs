@@ -1036,7 +1036,7 @@ fn parquet_cache_identity_distinct_across_row_groups_windows_and_versions() -> V
 
     fn collect_window_plans(plan: &Arc<Plan>, out: &mut Vec<Arc<Plan>>) -> VortexResult<()> {
         match plan.as_ref() {
-            Plan::Concat { children, .. } => {
+            Plan::Concat(children) => {
                 for child in children {
                     collect_window_plans(child, out)?;
                 }

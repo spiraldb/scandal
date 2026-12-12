@@ -14,7 +14,6 @@ use vortex_layout::segments::SegmentSource;
 
 use super::window::VortexWindowZoneStats;
 use super::{VortexFileNode, VortexScanParams, VortexZoneStatEntry};
-use crate::builder::EmptyVortexLeaf;
 use crate::stats::{VortexFileZoneSource, VortexZonePruner};
 use crate::{
     DEFAULT_VORTEX_MORSEL_ROWS, UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry,
@@ -109,7 +108,6 @@ impl VortexFileNode {
             }
             morsels
         };
-        let rows = window_rows(&morsels);
         let children = morsels
             .into_iter()
             .map(|win| {
@@ -120,7 +118,7 @@ impl VortexFileNode {
                     .with_file_deletes(params.deletes, first_row))
             })
             .collect::<VortexResult<Vec<_>>>()?;
-        Ok((self.concat(children, rows), dyn_pruned))
+        Ok((self.concat(children)?, dyn_pruned))
     }
 
     /// Plans a scan whose morsels carry per-zone statistics of `params.dynamic_zone_cols`, so
@@ -196,7 +194,6 @@ impl VortexFileNode {
             morsels
         };
 
-        let total_rows = window_rows(&morsels);
         let mut children = Vec::with_capacity(morsels.len());
         for win in morsels {
             let (pos, end) = (win.start, win.end);
@@ -248,7 +245,7 @@ impl VortexFileNode {
                 evidence: Arc::new(evidence),
             }));
         }
-        Ok((self.concat(children, total_rows), dyn_pruned))
+        Ok((self.concat(children)?, dyn_pruned))
     }
 
     /// Prunes zones with the open-time conjuncts, counting those the dynamic ones pruned.
@@ -361,22 +358,18 @@ impl VortexFileNode {
     }
 
     fn empty_plan(&self) -> Arc<Plan> {
-        Arc::new(Plan::Leaf(Arc::new(EmptyVortexLeaf {
+        Arc::new(Plan::Empty {
             dtype: self.footer.layout().dtype().clone(),
-        })))
+        })
     }
 
-    fn concat(&self, mut children: Vec<Arc<Plan>>, row_count: u64) -> Arc<Plan> {
+    fn concat(&self, mut children: Vec<Arc<Plan>>) -> VortexResult<Arc<Plan>> {
         if children.len() == 1
             && let Some(only) = children.pop()
         {
-            return only;
+            return Ok(only);
         }
-        Arc::new(Plan::Concat {
-            row_count,
-            dtype: self.footer.layout().dtype().clone(),
-            children,
-        })
+        Plan::try_concat(self.footer.layout().dtype().clone(), children)
     }
 }
 

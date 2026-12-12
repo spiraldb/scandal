@@ -198,3 +198,37 @@ async fn metadata_aggregate_merges_partials_across_physical_types()
     );
     Ok(())
 }
+
+#[derive(Debug)]
+struct BrokenSequence;
+
+impl scandal::plan::PlanSequence for BrokenSequence {
+    fn len(&self) -> usize {
+        3
+    }
+    fn row_count(&self) -> u64 {
+        3
+    }
+    fn dtype(&self) -> &vortex_array::dtype::DType {
+        const { &vortex_array::dtype::DType::Null }
+    }
+    fn child_row_range(&self, index: usize) -> std::ops::Range<u64> {
+        index as u64..index as u64 + 1
+    }
+    fn materialize(
+        &self,
+        index: usize,
+        _: Option<&scandal::plan::ScanQuery>,
+    ) -> vortex_error::VortexResult<Arc<scandal::plan::Plan>> {
+        if index == 1 {
+            vortex_error::vortex_bail!("winner unavailable");
+        }
+        Ok(scandal::plan::ConstantLeaf::null(self.dtype().clone(), 1).into_plan())
+    }
+}
+
+#[test]
+fn topk_cannot_sort_only_the_successfully_materialized_children() {
+    let root = Arc::new(scandal::plan::Plan::Sequence(Arc::new(BrokenSequence)));
+    assert!(super::announce::topk_units(&root).is_err());
+}

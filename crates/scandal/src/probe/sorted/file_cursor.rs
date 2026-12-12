@@ -227,7 +227,7 @@ fn flatten_sorted_chunks<K>(
                 }
             }
         }
-        Plan::Concat { children, .. } => {
+        Plan::Concat(children) => {
             for child in children {
                 flatten_sorted_chunks(child, offset, inherited_deletes, out);
             }

@@ -9,12 +9,10 @@ use rustc_hash::FxHashSet;
 use scandal::io::{IoIntent, IoRequest, IoScheduler, IoScope};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, ColMask, Field, FieldId, FieldMask,
-    FieldMaskOps, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet,
-    SeekGranularity, ZoneMask,
+    FieldMaskOps, IoCx, NumericalAggregateOpts, Plan, RowSet, ZoneMask,
 };
 use scandal_tokio::SharedIoPump;
 use vortex_array::aggregate_fn::fns::{max::Max, min::Min, null_count::NullCount};
-use vortex_array::dtype::DType;
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_error::VortexResult;
 
@@ -167,37 +165,7 @@ fn collect_piece_targets(
             collect_generic_plan_targets_masks(data, masks, out)
         }
         // `for_each_piece` hands over no concatenation; the others read nothing up front.
-        Plan::Concat { .. } | Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(()),
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct EmptyVortexLeaf {
-    pub(super) dtype: DType,
-}
-
-impl LeafNode for EmptyVortexLeaf {
-    fn row_count(&self) -> u64 {
-        0
-    }
-
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn seekable_granularity(&self) -> SeekGranularity {
-        SeekGranularity::Row
-    }
-
-    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
-
-    fn decode(
-        &self,
-        _rows: &RowSet,
-        _bufs: &ReadBuffers,
-        _cx: &mut scandal::plan::EvalCx<'_>,
-    ) -> VortexResult<vortex_array::ArrayRef> {
-        vortex_array::Canonical::try_empty(&self.dtype).map(vortex_array::IntoArray::into_array)
+        Plan::Concat(_) | Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(()),
     }
 }
 
@@ -277,34 +245,36 @@ fn topk_bound_from_scalar(sc: &Scalar) -> Option<TopKZoneBound> {
     DynamicValue::from_scalar(&storage).map(TopKZoneBound::Known)
 }
 
+/// A failed materialization invalidates the entire ordering. Returning a sorted
+/// subset would silently discard possible Top-K winners.
+pub(super) fn topk_units(plan: &Arc<Plan>) -> VortexResult<Vec<Arc<Plan>>> {
+    fn collect(plan: &Arc<Plan>, units: &mut Vec<Arc<Plan>>) -> VortexResult<()> {
+        plan.for_each_piece(|piece, _| {
+            if let Plan::Sequence(sequence) = piece.as_ref() {
+                for i in 0..sequence.len() {
+                    collect(&sequence.materialize(i, None)?, units)?;
+                }
+            } else {
+                units.push(Arc::clone(piece));
+            }
+            Ok(())
+        })
+    }
+    let mut units = Vec::new();
+    collect(plan, &mut units)?;
+    Ok(units)
+}
+
 pub(super) async fn reorder_plan_zones_for_topk(
     plan: Arc<Plan>,
     sort_col: FieldId,
     opts: SortOptions,
     scheduler: &Arc<IoScheduler>,
     pump: &Arc<SharedIoPump>,
-) -> Arc<Plan> {
-    /// The plan's pieces, each sequence's children materialized in its place.
-    fn collect_leaf_plans(p: &Arc<Plan>, out: &mut Vec<Arc<Plan>>) {
-        let _ = p.for_each_piece(|piece, _| {
-            match piece.as_ref() {
-                Plan::Sequence(seq) => {
-                    for idx in 0..seq.len() {
-                        if let Ok(child) = seq.materialize(idx, None) {
-                            collect_leaf_plans(&child, out);
-                        }
-                    }
-                }
-                _ => out.push(Arc::clone(piece)),
-            }
-            Ok::<_, std::convert::Infallible>(())
-        });
-    }
-
-    let mut units = Vec::new();
-    collect_leaf_plans(&plan, &mut units);
+) -> VortexResult<Arc<Plan>> {
+    let units = topk_units(&plan)?;
     if units.len() <= 1 {
-        return plan;
+        return Ok(plan);
     }
 
     let scope = scheduler.scope();
@@ -452,5 +422,5 @@ pub(super) async fn reorder_plan_zones_for_topk(
     });
 
     let sorted_children: Vec<Arc<Plan>> = keyed.into_iter().map(|(_, _, _, u)| u).collect();
-    Plan::concat(root_dtype, sorted_children)
+    Plan::try_concat(root_dtype, sorted_children)
 }

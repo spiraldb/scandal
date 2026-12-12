@@ -7,6 +7,7 @@ pub mod traits;
 pub mod unnest;
 
 mod chunk_deletes;
+mod concat;
 mod domain;
 mod is_sorted_desc;
 mod pieces;
@@ -24,6 +25,7 @@ pub use chunk_deletes::ChunkDeletes;
 pub use combinators::{
     CastLeaf, ConstantEvidenceSource, ConstantLeaf, FieldMapping, RemapFieldTable, RowIdLeaf,
 };
+pub use concat::Concat;
 pub use domain::{RowDomain, RowSpan};
 pub use is_sorted_desc::IsSortedDescending;
 pub use query::ScanQuery;
@@ -158,11 +160,8 @@ impl Chunking {
 /// Concrete physical plan IR: pattern-matched directly with plain Rust `match` (zero VTable downcasts).
 #[derive(Clone, Debug)]
 pub enum Plan {
-    Concat {
-        row_count: u64,
-        dtype: DType,
-        children: Vec<Arc<Plan>>,
-    },
+    /// Checked, immutable horizontal partitions. See [`Plan::try_concat`].
+    Concat(Concat),
     /// Random-access sequence of child plans materialized synchronously on demand by workers.
     Sequence(Arc<dyn PlanSequence>),
     Struct {
@@ -208,9 +207,7 @@ impl Plan {
         match self {
             Self::Deleted { .. } | Self::Lazy(_) | Self::Sequence(_) => false,
             Self::Indexed { data, .. } => data.preserves_physical_rows(),
-            Self::Concat { children, .. } => {
-                children.iter().all(|child| child.preserves_physical_rows())
-            }
+            Self::Concat(children) => children.iter().all(|child| child.preserves_physical_rows()),
             Self::Struct { .. }
             | Self::Dict { .. }
             | Self::List { .. }
@@ -254,9 +251,7 @@ impl Plan {
     pub fn has_exact_row_count(&self) -> bool {
         match self {
             Self::Lazy(node) => node.has_exact_row_count(),
-            Self::Concat { children, .. } => {
-                children.iter().all(|child| child.has_exact_row_count())
-            }
+            Self::Concat(children) => children.domain().exact_count().is_some(),
             Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.has_exact_row_count(),
             Self::Dict { codes, .. } => codes.has_exact_row_count(),
             Self::Sequence(_)
@@ -272,9 +267,8 @@ impl Plan {
     #[must_use]
     pub fn row_count(&self) -> u64 {
         match self {
-            Self::Concat { row_count, .. }
-            | Self::Struct { row_count, .. }
-            | Self::List { row_count, .. } => *row_count,
+            Self::Concat(children) => children.domain().estimate(),
+            Self::Struct { row_count, .. } | Self::List { row_count, .. } => *row_count,
             Self::Sequence(seq) => seq.row_count(),
             Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.row_count(),
             Self::Dict { codes, .. } => codes.row_count(),
@@ -289,9 +283,8 @@ impl Plan {
     #[must_use]
     pub fn dtype(&self) -> &DType {
         match self {
-            Self::Concat { dtype, .. } | Self::Dict { dtype, .. } | Self::List { dtype, .. } => {
-                dtype
-            }
+            Self::Concat(children) => children.dtype(),
+            Self::Dict { dtype, .. } | Self::List { dtype, .. } => dtype,
             Self::Sequence(seq) => seq.dtype(),
             Self::Struct { fields, .. } => fields.dtype(),
             Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.dtype(),
@@ -321,7 +314,7 @@ impl Plan {
                 let del_digest = deletes.cache_digest()?;
                 Some(base.with_delete_digest(del_digest))
             }
-            Self::Concat { .. }
+            Self::Concat(_)
             | Self::Sequence(_)
             | Self::Dict { .. }
             | Self::List { .. }

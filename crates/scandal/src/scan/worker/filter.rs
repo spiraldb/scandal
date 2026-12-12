@@ -1014,7 +1014,7 @@ impl Worker {
                         .as_deref()
                         .is_some_and(|v| Self::contains_nested_plan_masked(v, &[FieldMask::All]))
             }
-            Plan::Concat { children, .. } => children
+            Plan::Concat(children) => children
                 .iter()
                 .any(|c| Self::contains_nested_plan_masked(c, masks)),
             Plan::Sequence(_) => false,
@@ -1054,7 +1054,7 @@ impl Worker {
                 Self::contains_nested_or_list_plan_masked(codes, &[FieldMask::All])
                     || Self::contains_nested_or_list_plan_masked(values, masks)
             }
-            Plan::Concat { children, .. } => children
+            Plan::Concat(children) => children
                 .iter()
                 .any(|c| Self::contains_nested_or_list_plan_masked(c, masks)),
             Plan::Struct { fields, .. } => {

@@ -8,7 +8,6 @@ use vortex_array::buffer::BufferHandle;
 use vortex_error::SharedVortexResult;
 
 use crate::budget::SegmentBudget;
-use crate::io::object::ObjectId;
 use crate::io::session::{CompletionSink, SessionId};
 use crate::io::types::{
     ByteRead, CoalesceConfig, Completion, MemoryPlacement, PhysicalRead, PhysicalReadId, Priority,
@@ -26,7 +25,7 @@ impl IoScheduler {
     /// concurrency, global `IoLimits::concurrency`, and `IoLimits::in_flight_bytes` (with Pioneer
     /// priority ordering `(Priority::{Pioneer, Demand, Prefetch}, seq)`).
     pub fn take_reads(&self, max: usize, out: &mut Vec<PhysicalRead>) -> usize {
-        self.take_reads_inner(None, None, max, out)
+        self.take_reads_inner(None, max, out)
     }
 
     /// Pulls up to `max` coalesced [`PhysicalRead`]s whose seed belongs to `session_id`.
@@ -39,29 +38,12 @@ impl IoScheduler {
         max: usize,
         out: &mut Vec<PhysicalRead>,
     ) -> usize {
-        self.take_reads_inner(Some(session_id), None, max, out)
-    }
-
-    /// Pulls up to `max` coalesced [`PhysicalRead`]s whose seed belongs to `session_id`,
-    /// probing only the `(ObjectId, sub_idx)` pairs in `dirty_shards` instead of
-    /// snapshotting all global `formable` queues.
-    pub fn take_reads_for_session_shards(
-        &self,
-        session_id: SessionId,
-        dirty_shards: &[(ObjectId, u8)],
-        max: usize,
-        out: &mut Vec<PhysicalRead>,
-    ) -> usize {
-        if dirty_shards.is_empty() {
-            return 0;
-        }
-        self.take_reads_inner(Some(session_id), Some(dirty_shards), max, out)
+        self.take_reads_inner(Some(session_id), max, out)
     }
 
     fn take_reads_inner(
         &self,
         session_filter: Option<SessionId>,
-        explicit_shards: Option<&[(ObjectId, u8)]>,
         max: usize,
         out: &mut Vec<PhysicalRead>,
     ) -> usize {
@@ -84,21 +66,12 @@ impl IoScheduler {
         // For session-scoped drains (`take_reads_for_session`), snapshot the formable shards
         // instead of popping them so a sibling worker's concurrent drain never observes a
         // transient `formable_len == 0` while its own seeds remain queued on the same shard.
-        let mut scoped_shards: SmallVec<[(Arc<super::ObjectShard>, usize); 8]> =
-            if let Some(dirty) = explicit_shards {
-                let mut v = SmallVec::with_capacity(dirty.len());
-                for &(obj_id, sub_idx) in dirty {
-                    if let Some(shard) = self.shard(obj_id) {
-                        v.push((shard, sub_idx as usize));
-                    }
-                }
-                v
-            } else if session_filter.is_some() {
-                self.snapshot_formable()
-            } else {
-                SmallVec::new()
-            };
-        let mut scoped_idx = 0usize;
+        let mut scoped_shards = if session_filter.is_some() {
+            self.snapshot_formable()
+        } else {
+            SmallVec::new()
+        }
+        .into_iter();
         let mut spins_remaining = if session_filter.is_some() {
             scoped_shards.len()
         } else {
@@ -113,14 +86,9 @@ impl IoScheduler {
             }
 
             let (shard, sub_idx) = if session_filter.is_some() {
-                if scoped_idx >= scoped_shards.len() {
+                let Some(s) = scoped_shards.next() else {
                     break;
-                }
-                let s = (
-                    Arc::clone(&scoped_shards[scoped_idx].0),
-                    scoped_shards[scoped_idx].1,
-                );
-                scoped_idx += 1;
+                };
                 s
             } else {
                 let Some(s) = self.pop_formable() else {
@@ -128,7 +96,6 @@ impl IoScheduler {
                 };
                 s
             };
-            let _ = &mut scoped_shards;
 
             let mut requeue = false;
             let mut refund = None;

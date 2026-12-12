@@ -9,12 +9,10 @@ use rustc_hash::FxHashSet;
 use scandal::format::FilePlan;
 use scandal::format::{ScanNeeds, ScanRequest};
 use scandal::io::ObjectId;
-use scandal::plan::LazyNode;
 use scandal::plan::{ColMask, FieldMask, FieldPath, IoCx};
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
-use super::page_indexes::PageIndexed;
 use super::{ParquetFile, dict_pushdown_cols};
 use crate::{ParquetBloomStore, ParquetPlanBuilder, ParquetStatsExtractor};
 
@@ -30,16 +28,16 @@ impl ParquetFile {
     ) -> VortexResult<FilePlan> {
         let object = io.scheduler().register(self.object.clone());
         let builder = self.builder(object, request, io);
-        let mut file_plan = if !request.allows_open_pruning() {
+        let (mut file_plan, zones) = if !request.allows_open_pruning() {
             // Row addresses span the whole file, so nothing is pruned at open time.
             let all: Vec<usize> = (0..self.metadata.num_row_groups()).collect();
             let indexed = self.page_indexed(object, request, &[], &all, io).await?;
             let plan = builder
                 .build_with_schema_map(Arc::clone(&indexed.metadata), indexed.schema_map.clone())?;
-            FilePlan {
-                zones: self.planned_zones(indexed),
-                ..FilePlan::new(plan)
-            }
+            (
+                FilePlan::new(plan),
+                self.file_zones(request, self.with_planned_zones(indexed)),
+            )
         } else {
             self.plan_pruned(builder, object, request, io).await?
         };
@@ -47,7 +45,12 @@ impl ParquetFile {
             file_plan.plan =
                 Arc::new(self.bloom_index(object)).attach(file_plan.plan, Arc::clone(counters));
         }
-        Ok(file_plan)
+        // Row groups are lowered in file order. Page pruning can still reduce
+        // the extent, which with_file_zones checks after lowering.
+        Ok(match zones {
+            Some(file) => file_plan.with_file_zones(request, || Arc::new(file)),
+            None => file_plan,
+        })
     }
 
     fn builder(
@@ -128,7 +131,7 @@ impl ParquetFile {
         object: ObjectId,
         request: &ScanRequest,
         io: &mut IoCx<'_>,
-    ) -> VortexResult<FilePlan> {
+    ) -> VortexResult<(FilePlan, Option<Self>)> {
         let has_open_dyn = request.has_open_dynamic_conjuncts();
         let metadata = &self.metadata;
         let static_rgs = if has_open_dyn {
@@ -152,12 +155,14 @@ impl ParquetFile {
                 .with_surviving_row_groups(Vec::new())
                 .build_with_schema_map(Arc::clone(metadata), self.schema_map.clone())?;
             let static_survivors = static_rgs.unwrap_or_default();
-            return Ok(FilePlan {
-                plan,
-                static_zones_pruned: self.zones_outside(&static_survivors),
-                dynamic_zones_pruned: self.zone_count(&static_survivors),
-                zones: None,
-            });
+            return Ok((
+                FilePlan {
+                    plan,
+                    static_zones_pruned: self.zones_outside(&static_survivors),
+                    dynamic_zones_pruned: self.zone_count(&static_survivors),
+                },
+                None,
+            ));
         }
         // The plan probes the same bloom filters again per page zone: share what this pass reads.
         let bloom_store = Arc::new(ParquetBloomStore::new(object, Arc::clone(metadata)));
@@ -193,7 +198,11 @@ impl ParquetFile {
         let (needs, tuning) = (&request.needs, &request.tuning);
         let fold_zones =
             tuning.zone_aggregation && needs.ordered.is_none() && request.index_probes.is_none();
-        let all_kept = surviving.len() == metadata.num_row_groups();
+        // A row group sequence can prune pages when materialized, even if its
+        // current extent spans the file. Only certify such a sequence when it
+        // has no deferred page predicates.
+        let complete = (fold_zones || eager.is_empty() || surviving.len() == 1)
+            && surviving.iter().copied().eq(0..metadata.num_row_groups());
         let mut zones = None;
         let plan = if fold_zones {
             if metadata.num_row_groups() > 1 {
@@ -214,7 +223,9 @@ impl ParquetFile {
                     Arc::clone(&indexed.metadata),
                     indexed.schema_map.clone(),
                 )?;
-                zones = all_kept.then(|| self.planned_zones(indexed)).flatten();
+                if complete {
+                    zones = self.with_planned_zones(indexed);
+                }
                 plan
             }
         } else {
@@ -239,7 +250,9 @@ impl ParquetFile {
                     .build_pruned_with_schema_map(metadata, schema_map, io)
                     .await?
             };
-            zones = all_kept.then(|| self.planned_zones(indexed)).flatten();
+            if complete {
+                zones = self.with_planned_zones(indexed);
+            }
             plan
         };
         if has_open_dyn
@@ -250,19 +263,28 @@ impl ParquetFile {
             dynamic_zones_pruned = dynamic_zones_pruned
                 .saturating_add((page_pruned_rows / ROWS_PER_PRUNED_ZONE).max(1));
         }
-        Ok(FilePlan {
-            plan,
-            static_zones_pruned,
-            dynamic_zones_pruned,
+        let zones = if complete {
+            self.file_zones(request, zones)
+        } else {
+            None
+        };
+        Ok((
+            FilePlan {
+                plan,
+                static_zones_pruned,
+                dynamic_zones_pruned,
+            },
             zones,
-        })
+        ))
     }
 
-    /// The file as a plan that read `indexed` for every row group saw it, when that adds the
-    /// finest zones the request asked for.
-    fn planned_zones(&self, indexed: PageIndexed) -> Option<Arc<dyn LazyNode>> {
-        self.with_planned_zones(indexed)
-            .map(|planned| Arc::new(planned) as Arc<dyn LazyNode>)
+    /// Prefer newly read page indexes, falling back to the resident ones
+    /// only for a plan of every row group in file order.
+    fn file_zones(&self, request: &ScanRequest, planned: Option<Self>) -> Option<Self> {
+        if request.needs.finest_zones.is_empty() {
+            return None;
+        }
+        Some(planned.unwrap_or_else(|| self.clone()))
     }
 
     /// Zones in the row groups `row_groups` leaves out.

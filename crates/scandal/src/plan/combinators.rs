@@ -471,20 +471,12 @@ impl CastLeaf {
                 data: Self::wrap_plan(data, target_dtype)?,
                 deletes: Arc::clone(deletes),
             })),
-            Plan::Concat {
-                row_count,
-                children,
-                ..
-            } => {
+            Plan::Concat(children) => {
                 let mut new_children = Vec::with_capacity(children.len());
                 for c in children {
                     new_children.push(Self::wrap_plan(c, target_dtype.clone())?);
                 }
-                Ok(Arc::new(Plan::Concat {
-                    row_count: *row_count,
-                    dtype: target_dtype,
-                    children: new_children,
-                }))
+                Plan::try_concat(target_dtype, new_children)
             }
             Plan::Sequence(seq) if seq.dtype() == &target_dtype => Ok(Arc::clone(plan)),
             Plan::Struct { fields, .. } if fields.dtype() == &target_dtype => Ok(Arc::clone(plan)),

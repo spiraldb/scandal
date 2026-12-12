@@ -9,14 +9,14 @@ use futures::future::BoxFuture;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail};
 
-use super::{FileFormat, FilePlan, Layout, ScanRequest};
+use super::{FileFormat, Layout, ScanRequest};
 use crate::io::ObjectSpec;
 use crate::plan::{IoCx, LazyNode, Plan};
 
 /// Keeps the files a directory opens while the scan runs, so the host can hand them to later
 /// directories already open.
 pub trait KeepOpened: Send + Sync + fmt::Debug {
-    /// `file` is the node of the file at `object`, just opened.
+    /// `file` is reusable metadata for the file at `object`, just opened.
     fn keep(&self, object: &ObjectSpec, file: &Arc<dyn LazyNode>);
 }
 
@@ -33,9 +33,8 @@ pub trait KeepOpened: Send + Sync + fmt::Debug {
 #[derive(Debug)]
 pub struct Directory {
     dtype: DType,
-    files: Vec<Entry>,
+    files: Vec<Arc<dyn LazyNode>>,
     unopened_rows: u64,
-    keep: Option<Arc<dyn KeepOpened>>,
     check_types: bool,
 }
 
@@ -47,14 +46,12 @@ impl Directory {
             dtype,
             files: Vec::new(),
             unopened_rows: 0,
-            keep: None,
             check_types: true,
         }
     }
 
-    /// Lets each file added unopened after this have a type other than the directory's: for a
-    /// host that rebinds each file's plan to its file's own type rather than trusting the
-    /// directory's.
+    /// Allow different physical schemas for opened files and subsequent deferred opens.
+    /// The host must use [`Self::into_plan`] and resolve each file against the table schema.
     #[must_use]
     pub const fn accepting_other_types(mut self) -> Self {
         self.check_types = false;
@@ -68,19 +65,11 @@ impl Directory {
         self
     }
 
-    /// For [`Self::into_plan`], hands each subsequently added unopened file to `keep`
-    /// when the scan opens it. [`Self::into_layout`] drops this host binding.
-    #[must_use]
-    pub fn keeping_opened(mut self, keep: Arc<dyn KeepOpened>) -> Self {
-        self.keep = Some(keep);
-        self
-    }
-
-    /// Adds reusable file metadata from [`FileFormat::open`]. The node must satisfy that
-    /// method's lifetime contract, including independence from the opening scheduler.
+    /// Add opened metadata or a transient file node. Only reusable metadata
+    /// from [`FileFormat::open`] can enter a [`Layout`].
     #[must_use]
     pub fn opened(mut self, file: Arc<dyn LazyNode>) -> Self {
-        self.files.push(Entry::Metadata(file));
+        self.files.push(file);
         self
     }
 
@@ -94,48 +83,41 @@ impl Directory {
             rows: self.unopened_rows,
             check_type: self.check_types,
         });
-        self.files.push(match &self.keep {
-            Some(keep) => Entry::Kept(KeptFile {
-                file,
-                keep: Arc::clone(keep),
-            }),
-            None => Entry::Metadata(file),
-        });
+        self.files.push(file);
         self
     }
 
-    /// Freezes the file list without opening any files or retaining host callbacks.
-    /// Fails if an opened node did not opt in to cross-host reuse.
+    /// Freeze a homogeneous snapshot of reusable metadata without opening files.
     pub fn into_layout(self) -> VortexResult<Layout> {
-        Layout::from_files(self.dtype, self.files.into_iter().map(Entry::metadata))
-    }
-
-    /// Builds a plan with the per-file callbacks supplied to [`Self::keeping_opened`].
-    #[must_use]
-    pub fn into_plan(self) -> Arc<Plan> {
-        Layout::file_root(self.dtype, self.files.into_iter().map(Entry::bound))
-    }
-}
-
-#[derive(Debug)]
-enum Entry {
-    Metadata(Arc<dyn LazyNode>),
-    Kept(KeptFile),
-}
-
-impl Entry {
-    fn metadata(self) -> Arc<dyn LazyNode> {
-        match self {
-            Self::Metadata(file) => file,
-            Self::Kept(bound) => bound.file,
+        if !self.check_types {
+            vortex_bail!("a directory requiring per-file schema resolution needs a direct plan");
         }
+        if self.files.iter().any(|file| !file.is_reusable_metadata()) {
+            vortex_bail!("layout requires reusable metadata, found an execution-bound node");
+        }
+        let file_count = self.files.len();
+        Ok(Layout::from_directory(self.into_plan()?, file_count))
     }
 
-    fn bound(self) -> Arc<dyn LazyNode> {
-        match self {
-            Self::Metadata(file) => file,
-            Self::Kept(bound) => Arc::new(bound),
+    /// Build a direct root, including transient nodes that cannot outlive this execution.
+    pub fn into_plan(self) -> VortexResult<Arc<Plan>> {
+        let children = self
+            .files
+            .into_iter()
+            .map(|file| Arc::new(Plan::Lazy(file)))
+            .collect();
+        let root = if self.check_types {
+            Plan::try_concat(self.dtype, children)?
+        } else {
+            Plan::try_concat_for_rebinding(self.dtype, children)?
+        };
+        // A single file owns its delete coordinates and can answer summaries directly.
+        if let Plan::Concat(files) = root.as_ref()
+            && let [file] = &files[..]
+        {
+            return Ok(Arc::clone(file));
         }
+        Ok(root)
     }
 }
 
@@ -156,7 +138,6 @@ impl UnopenedFile {
         &self,
         request: &ScanRequest,
         io: &mut IoCx<'_>,
-        keep: Option<&dyn KeepOpened>,
     ) -> VortexResult<Arc<Plan>> {
         let file = self.format.open(&self.object, io).await?;
         if self.check_type && file.dtype() != &self.dtype {
@@ -167,23 +148,17 @@ impl UnopenedFile {
                 self.dtype,
             );
         }
-        if let Some(keep) = keep {
+        if let Some(keep) = &request.keep_opened
+            && file.is_reusable_metadata()
+        {
             keep.keep(&self.object, &file);
         }
         if request.folds_from(file.as_ref()) {
             return Ok(Arc::new(Plan::Lazy(file)));
         }
-        let plan = file.expand(request, io).await?;
-        // The caller asked for finest zones, which the file it cannot see answers: unless its
-        // plan already does, the plan answers them from the file.
-        if request.needs.finest_zones.is_empty() || matches!(plan.as_ref(), Plan::Lazy(_)) {
-            return Ok(plan);
-        }
-        Ok(FilePlan {
-            zones: Some(file),
-            ..FilePlan::new(plan)
-        }
-        .into_plan(request))
+        // Only the format knows which physical rows survived expansion and in
+        // what order. A directory cannot reattach the original file's zones.
+        file.expand(request, io).await
     }
 }
 
@@ -205,35 +180,7 @@ impl LazyNode for UnopenedFile {
         request: &'a ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        self.open_and_expand(request, io, request.keep_opened.as_deref())
-            .boxed()
-    }
-}
-
-/// Compatibility binding for hosts that still pass a plan directly to the scan.
-#[derive(Debug)]
-struct KeptFile {
-    file: Arc<UnopenedFile>,
-    keep: Arc<dyn KeepOpened>,
-}
-
-impl LazyNode for KeptFile {
-    fn row_count(&self) -> u64 {
-        self.file.row_count()
-    }
-
-    fn dtype(&self) -> &DType {
-        self.file.dtype()
-    }
-
-    fn expand<'a>(
-        &'a self,
-        request: &'a ScanRequest,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        self.file
-            .open_and_expand(request, io, Some(self.keep.as_ref()))
-            .boxed()
+        self.open_and_expand(request, io).boxed()
     }
 }
 

@@ -242,11 +242,7 @@ fn trial(
     let plan = if manifest {
         Arc::new(Plan::Sequence(Arc::new(Manifest(first))))
     } else {
-        Arc::new(Plan::Concat {
-            row_count: 2,
-            dtype: ID.clone(),
-            children: vec![first, RowIdLeaf::new(1, 1).into_plan()],
-        })
+        Plan::concat(ID.clone(), vec![first, RowIdLeaf::new(1, 1).into_plan()])
     };
     let filter = gt(root(), lit(0_u64)).bind(&ID)?;
     let request = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, Some(filter))));

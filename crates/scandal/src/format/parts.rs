@@ -12,11 +12,11 @@ use std::sync::Arc;
 
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use vortex_array::dtype::DType;
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::ScanRequest;
 use crate::io::IoScheduler;
-use crate::plan::{IoCx, LazyNode, Plan};
+use crate::plan::{Concat, IoCx, LazyNode, Plan};
 
 /// The plan of one piece of a node's rows, as [`LazyNode::expand_parts`] planned it.
 #[derive(Clone, Debug)]
@@ -40,25 +40,72 @@ impl PlanPart {
 
     /// `parts` as one plan of type `dtype`: their plans concatenated in row order, those that
     /// planned no rows dropped.
-    #[must_use]
-    pub fn into_plan(parts: Vec<Self>, dtype: &DType) -> Arc<Plan> {
+    pub fn into_plan(parts: Vec<Self>, dtype: &DType) -> VortexResult<Arc<Plan>> {
         let mut children: Vec<Arc<Plan>> = parts
             .into_iter()
             .map(|part| part.plan)
             .filter(|plan| !plan.is_proven_empty())
             .collect();
         match children.len() {
-            0 => Arc::new(Plan::Empty {
+            0 => Ok(Arc::new(Plan::Empty {
                 dtype: dtype.clone(),
-            }),
-            1 => children.remove(0),
-            _ => Arc::new(Plan::Concat {
-                row_count: children.iter().map(|child| child.row_count()).sum(),
-                dtype: children[0].dtype().clone(),
-                children,
-            }),
+            })),
+            1 => Ok(children.remove(0)),
+            _ => Plan::try_concat(children[0].dtype().clone(), children),
         }
     }
+}
+
+impl Concat {
+    /// Find each requested physical partition once, in storage order. Estimates
+    /// cannot establish a mapping, even if the estimate happens to be zero.
+    pub fn locate_rows(&self, rows: &[u64]) -> Option<Vec<PlanPart>> {
+        let ends = self.ends()?;
+        let mut indices = rows
+            .iter()
+            .map(|&row| self.locate(row).map(|(i, _)| i))
+            .collect::<Option<Vec<_>>>()?;
+        indices.sort_unstable();
+        indices.dedup();
+        Some(
+            indices
+                .into_iter()
+                .map(|i| {
+                    let end = ends[i];
+                    let plan = Arc::clone(&self[i]);
+                    PlanPart {
+                        rows: end - plan.row_count()..end,
+                        plan,
+                    }
+                })
+                .collect(),
+        )
+    }
+}
+
+/// The parent assigns physical addresses. A child can only subdivide its own
+/// interval. Check before rebasing so overflowing local ordinals never escape.
+fn validate_addresses(parts: &[PlanPart], extent: u64, dense: bool) -> VortexResult<()> {
+    let mut end = 0;
+    for part in parts {
+        if part.rows.start < end
+            || (dense && part.rows.start != end)
+            || part.rows.end > extent
+            || part.rows.end.checked_sub(part.rows.start) != Some(part.plan.row_count())
+            || !part.plan.has_exact_row_count()
+        {
+            vortex_bail!(
+                "invalid row-address mapping {:?} for {} rows in domain 0..{extent}",
+                part.rows,
+                part.plan.row_count()
+            );
+        }
+        end = part.rows.end;
+    }
+    if dense && end != extent {
+        vortex_bail!("row-address mapping ends at {end}, expected {extent}");
+    }
+    Ok(())
 }
 
 impl Plan {
@@ -72,10 +119,19 @@ impl Plan {
         io: &mut IoCx<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<PlanPart>> {
+        if request.needs.row_address && !self.has_exact_row_count() {
+            vortex_bail!("row addresses require exact physical extent before expansion");
+        }
         match self.as_ref() {
-            Self::Lazy(node) => node.expand_parts(request, io).await,
+            Self::Lazy(node) => {
+                let parts = node.expand_parts(request, io).await?;
+                if request.needs.row_address {
+                    validate_addresses(&parts, self.row_count(), true)?;
+                }
+                Ok(parts)
+            }
             Self::Empty { .. } => Ok(Vec::new()),
-            Self::Concat { children, .. } => {
+            Self::Concat(children) => {
                 let scheduler = Arc::clone(io.scheduler());
                 if request.deletes.is_some() {
                     vortex_error::vortex_bail!(
@@ -97,9 +153,8 @@ impl Plan {
         }
     }
 
-    /// Expands the pieces holding `rows` in the original physical row domain. When the
-    /// node cannot locate every row exactly, or the request permits pruning, use
-    /// ordinary whole-plan expansion. File-owned deletes remain with their nodes.
+    /// Expands the pieces holding `rows` in the original physical row domain. A node without
+    /// a sparse locator expands in full. Positional requests require exact bounds. File-owned deletes remain with their nodes.
     /// Parent-relative deletes require an explicit mapping into each addressed file.
     pub async fn expand_addressed_parts(
         self: &Arc<Self>,
@@ -111,15 +166,33 @@ impl Plan {
         if request.deletes.is_some() {
             vortex_error::vortex_bail!("addressed expansion requires file-relative deletes");
         }
-        if request.needs.row_address
-            && let Self::Lazy(node) = self.as_ref()
-            && let Some(parts) = node.locate_rows(rows)
-        {
-            let placed = parts
-                .into_iter()
-                .map(|part| (part.plan, part.rows.start))
-                .collect();
-            return expand_placed(placed, request, io.scheduler(), concurrency).await;
+        if request.needs.row_address {
+            let extent = self
+                .row_domain()
+                .exact_count()
+                .ok_or_else(|| vortex_err!("addressed expansion requires exact physical extent"))?;
+            if rows.iter().any(|&row| row >= extent) {
+                vortex_bail!("requested row outside physical domain 0..{extent}");
+            }
+            let located = match self.as_ref() {
+                Self::Lazy(node) => node.locate_rows(rows),
+                Self::Concat(children) => children.locate_rows(rows),
+                _ => None,
+            };
+            if let Some(parts) = located {
+                validate_addresses(&parts, extent, false)?;
+                for &row in rows {
+                    let i = parts.partition_point(|part| part.rows.end <= row);
+                    if parts.get(i).is_none_or(|part| part.rows.start > row) {
+                        vortex_bail!("locator omitted requested physical row {row}");
+                    }
+                }
+                let placed = parts
+                    .into_iter()
+                    .map(|part| (part.plan, part.rows.start))
+                    .collect();
+                return expand_placed(placed, request, io.scheduler(), concurrency).await;
+            }
         }
         self.expand_parts(request, io, concurrency).await
     }
@@ -137,11 +210,15 @@ impl Plan {
         concurrency: usize,
     ) -> VortexResult<Arc<Self>> {
         match self.as_ref() {
-            Self::Lazy(node) => node.expand(request, io).await,
-            Self::Concat { dtype, .. } => Ok(PlanPart::into_plan(
+            Self::Lazy(_) if request.needs.row_address => PlanPart::into_plan(
                 self.expand_parts(request, io, concurrency).await?,
-                dtype,
-            )),
+                self.dtype(),
+            ),
+            Self::Lazy(node) => node.expand(request, io).await,
+            Self::Concat(children) => PlanPart::into_plan(
+                self.expand_parts(request, io, concurrency).await?,
+                children.dtype(),
+            ),
             _ => Ok(Arc::clone(self)),
         }
     }
@@ -178,13 +255,22 @@ async fn expand_child(
         }
         _ => vec![PlanPart::whole(Arc::clone(&child), child.row_count())],
     };
-    Ok(parts
+    if request.needs.row_address {
+        validate_addresses(&parts, child.row_count(), true)?;
+    }
+    parts
         .into_iter()
-        .map(|part| PlanPart {
-            rows: part.rows.start + start..part.rows.end + start,
-            plan: part.plan,
+        .map(|part| {
+            let rebase = |row: u64| {
+                row.checked_add(start)
+                    .ok_or_else(|| vortex_err!("physical address overflow"))
+            };
+            Ok(PlanPart {
+                rows: rebase(part.rows.start)?..rebase(part.rows.end)?,
+                plan: part.plan,
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// Expands `node` for `request` as one part covering all its rows.

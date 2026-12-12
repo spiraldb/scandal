@@ -1,5 +1,7 @@
+use vortex_array::dtype::DType;
+
 use crate::kernel::{SortDirection, SortOrder, ZoneKeySpan};
-use crate::plan::RowSet;
+use crate::plan::{Plan, RowSet};
 
 use super::{RunState, ZoneClusterPlanner};
 
@@ -16,7 +18,7 @@ fn run(keys: impl IntoIterator<Item = i64>) -> RunState<i64> {
         })
         .collect();
     RunState {
-        plan: ZoneClusterPlanner::empty_null_plan(),
+        plan: Plan::concat(DType::Null, Vec::new()),
         zones,
         zone_cursor: 0,
         preloaded_deleted: RowSet::empty(),

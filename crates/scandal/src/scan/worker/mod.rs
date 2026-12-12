@@ -790,11 +790,6 @@ impl Worker {
         &self.agg_state
     }
 
-    /// Returns a mutable reference to the worker's accumulated pushdown aggregate state.
-    pub fn agg_state_mut(&mut self) -> &mut crate::scan::ScanAggState {
-        &mut self.agg_state
-    }
-
     /// Takes ownership of the worker's accumulated pushdown aggregate state.
     pub fn take_agg_state(&mut self) -> crate::scan::ScanAggState {
         std::mem::take(&mut self.agg_state)

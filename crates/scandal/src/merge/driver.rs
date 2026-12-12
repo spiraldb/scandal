@@ -13,22 +13,22 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
-use vortex_array::arrays::{BoolArray, ChunkedArray, PrimitiveArray};
+use vortex_array::arrays::{BoolArray, ChunkedArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 
 use crate::io::{
-    IoLimits, IoScheduler, IoScope, IoSession, Priority, ReadBatch, ReadBatchBuilder,
-    ReadBatchStep, ReadTarget,
+    IoScheduler, IoScope, IoSession, Priority, ReadBatch, ReadBatchBuilder, ReadBatchStep,
+    ReadTarget,
 };
 use crate::kernel::{
     CompositeKeySpec, LoserTree, MergeOutput, MergePolicy, RowKey, RowKeyTable, SortOrder,
     ZoneKeySpan,
 };
 use crate::morsel::{CanonicalSlots, ColumnCache};
-use crate::plan::{ColMask, EvalCx, FieldId, Plan, ReadBuffers, RowSet};
+use crate::plan::{ColMask, FieldId, Plan, ReadBuffers, RowSet};
 
 use super::cluster::{RunState, ZoneClusterPlanner};
 use super::combine::{MergeBatchAssembler, MergeRecipePlan};
@@ -89,10 +89,6 @@ enum MergeWave<K> {
 /// resolves ties in favor of higher `stream_idx` and `Combine` folds `0 -> K - 1`.
 #[derive(Debug)]
 pub struct Merge<K = i64> {
-    sources: Vec<Arc<Plan>>,
-    legacy_zones: Vec<(usize, Range<u64>, ZoneKeySpan<i64>)>,
-    overlapping_runs: Vec<Vec<i64>>,
-
     runs: Vec<RunState<K>>,
     open_error: Option<VortexError>,
     zone_heads: Option<LoserTree<K>>,
@@ -111,151 +107,6 @@ pub struct Merge<K = i64> {
     col_cache: ColumnCache,
     exec_ctx: ExecutionCtx,
     stats: MergeStats,
-}
-
-impl Merge<i64> {
-    /// Creates a synchronous/in-memory `Merge` driver over `sources` with `policy`.
-    #[must_use]
-    pub fn new(sources: Vec<Arc<Plan>>, policy: MergePolicy) -> Self {
-        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let io_scope = scheduler.scope();
-        let io_session = scheduler.session(&io_scope);
-        let state = if sources.is_empty() {
-            MergeState::Done
-        } else {
-            MergeState::Active
-        };
-        Self {
-            sources,
-            legacy_zones: Vec::new(),
-            zone_heads: None,
-            overlapping_runs: Vec::new(),
-            runs: Vec::new(),
-            open_error: None,
-            key_col: FieldId(0),
-            composite_spec: None,
-            proj_cols: ColMask::all(),
-            order: SortOrder::ascending_sql(),
-            policy,
-            combine_mode: CombineMode::SumNumeric,
-            state,
-            wave: MergeWave::Idle,
-            scheduler,
-            io_scope,
-            io_session,
-            canonical_slots: CanonicalSlots::new(),
-            col_cache: ColumnCache::new(),
-            exec_ctx: ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone()),
-            stats: MergeStats::default(),
-        }
-    }
-
-    /// Attaches sorted zones `(source_idx, row_range, key_span)` for synchronous `step()`.
-    #[must_use]
-    pub fn with_zones(mut self, mut zones: Vec<(usize, Range<u64>, ZoneKeySpan<i64>)>) -> Self {
-        zones.sort_by_key(|(_, _, span)| match span {
-            ZoneKeySpan::Bounded { min, .. } => *min,
-            ZoneKeySpan::NullOnly => i64::MIN,
-        });
-        zones.reverse();
-        self.legacy_zones = zones;
-        self
-    }
-
-    /// Attaches overlapping sorted key streams for synchronous `step()`.
-    #[must_use]
-    pub fn with_overlapping_runs(mut self, runs: Vec<Vec<i64>>) -> Self {
-        self.overlapping_runs = runs;
-        self
-    }
-
-    /// Advances synchronous in-memory `Merge` by one step.
-    pub fn step(&mut self) -> MergeProgress {
-        match self.state {
-            MergeState::Active => {
-                if let Some((source_idx, row_range, span)) = self.legacy_zones.pop() {
-                    let src_plan = self
-                        .sources
-                        .get(source_idx)
-                        .cloned()
-                        .unwrap_or_else(ZoneClusterPlanner::empty_null_plan);
-                    if let ZoneKeySpan::Bounded {
-                        min,
-                        max,
-                        has_nulls: false,
-                    } = span
-                    {
-                        let all_other_bounded_non_null =
-                            self.legacy_zones.iter().all(|(_, _, other)| {
-                                matches!(
-                                    other,
-                                    ZoneKeySpan::Bounded {
-                                        has_nulls: false,
-                                        ..
-                                    }
-                                )
-                            });
-                        if all_other_bounded_non_null {
-                            let mut heads: Vec<Option<i64>> = vec![Some(min)];
-                            for (_, _, other) in &self.legacy_zones {
-                                if let ZoneKeySpan::Bounded { min: o_min, .. } = other {
-                                    heads.push(Some(*o_min));
-                                }
-                            }
-                            if heads.len() == 1 {
-                                return MergeProgress::PassthroughZone {
-                                    source_idx,
-                                    plan: src_plan,
-                                    row_range,
-                                };
-                            }
-                            let tree = LoserTree::new(heads, self.policy, Ord::cmp);
-                            if tree.check_passthrough_zone(&max, Ord::cmp) == Some(0) {
-                                return MergeProgress::PassthroughZone {
-                                    source_idx,
-                                    plan: src_plan,
-                                    row_range,
-                                };
-                            }
-                        }
-                    }
-
-                    let mut cluster = vec![(source_idx, row_range)];
-                    while let Some((s_idx, r_range, _)) = self.legacy_zones.pop() {
-                        cluster.push((s_idx, r_range));
-                    }
-                    let mut runs = Vec::with_capacity(cluster.len());
-                    let bufs = ReadBuffers::empty();
-                    for (s_idx, r_range) in cluster {
-                        if let Some(src) = self.sources.get(s_idx)
-                            && let Plan::Leaf(leaf) = src.as_ref()
-                        {
-                            let mut cx = EvalCx::new(&self.canonical_slots, &mut self.col_cache);
-                            if let Ok(arr) =
-                                leaf.decode(&RowSet::from_range(r_range), &bufs, &mut cx)
-                                && let Ok(prim) = arr.execute::<PrimitiveArray>(&mut self.exec_ctx)
-                            {
-                                runs.push(prim.as_slice::<i64>().to_vec());
-                            }
-                        }
-                    }
-                    let out = ZoneClusterPlanner::merge_plain_i64_slices(&runs, self.policy);
-                    return MergeProgress::Batch(PrimitiveArray::from_iter(out).into_array());
-                }
-
-                if !self.overlapping_runs.is_empty() {
-                    let runs = std::mem::take(&mut self.overlapping_runs);
-                    let out = ZoneClusterPlanner::merge_plain_i64_slices(&runs, self.policy);
-                    self.state = MergeState::Done;
-                    return MergeProgress::Batch(PrimitiveArray::from_iter(out).into_array());
-                }
-
-                self.state = MergeState::Done;
-                MergeProgress::Done
-            }
-            _ => MergeProgress::Done,
-        }
-    }
 }
 
 impl Merge<RowKey> {
@@ -315,7 +166,6 @@ impl<K: MergeKey> Merge<K> {
     ) -> Self {
         let io_scope = scheduler.scope();
         let io_session = scheduler.session(&io_scope);
-        let sources: Vec<Arc<Plan>> = runs.iter().map(|(p, _)| Arc::clone(p)).collect();
         let run_states = runs
             .into_iter()
             .map(|(plan, opt_spans)| {
@@ -335,10 +185,7 @@ impl<K: MergeKey> Merge<K> {
         };
         let has_live = open_error.is_some() || run_states.iter().any(|r| !r.zones.is_empty());
         Self {
-            sources,
-            legacy_zones: Vec::new(),
             zone_heads: None,
-            overlapping_runs: Vec::new(),
             runs: run_states,
             open_error,
             key_col,
@@ -407,14 +254,10 @@ impl<K: MergeKey> Merge<K> {
         self.state
     }
 
-    /// Returns the number of input runs $K$.
+    /// Returns the number of opened runs, or zero if opening failed.
     #[must_use]
-    pub fn num_sources(&self) -> usize {
-        if !self.runs.is_empty() {
-            self.runs.len()
-        } else {
-            self.sources.len()
-        }
+    pub const fn num_sources(&self) -> usize {
+        self.runs.len()
     }
 
     /// Snapshot of compaction telemetry (`passthrough_zones`, `superseded_rows`, `skipped_payload_runs`, I/O counts).
