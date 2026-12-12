@@ -598,8 +598,7 @@ fn try_attach_zone_sort(
         return Ok(None);
     }
     if let Some(scandal) = downcast_plan::<ScandalExec>(&cur) {
-        if scandal.zone_sort_order().is_some() || scandal.has_deletes() || scandal.limit().is_some()
-        {
+        if !scandal.can_attach_zone_sort() {
             return Ok(None);
         }
         let Some(&table_col_idx) = scandal.projection().get(projected_col_idx) else {
@@ -617,11 +616,7 @@ fn try_attach_zone_sort(
         ) {
             return Ok(None);
         }
-        let updated = scandal.clone_with_zone_sort_and_partitions(
-            target_col,
-            options,
-            scandal.output_partitions(),
-        );
+        let updated = scandal.clone_with_zone_sort_order(target_col, options);
         return Ok(Some(Arc::new(updated)));
     }
 

@@ -29,6 +29,7 @@ use crate::tests::run_sans_io;
 use crate::{ParquetMetadataLoader, ParquetSession};
 
 mod deletes;
+mod ordered;
 
 const PROBE: u64 = (1 << 63) + 10_005;
 

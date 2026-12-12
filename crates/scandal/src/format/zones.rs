@@ -48,6 +48,41 @@ pub struct ZoneAnswers {
 }
 
 impl ZoneAnswers {
+    /// Whether this table has the requested shape and partitions a known physical extent.
+    /// Zone starts are implicit prefix sums, so consuming exactly the extent with positive
+    /// lengths establishes contiguous coverage. Check each source before concatenating.
+    #[must_use]
+    pub fn covers(&self, requests: &[AggRequest], physical_rows: u64) -> bool {
+        if self.columns.len() != requests.len() {
+            return false;
+        }
+        for (column, request) in self.columns.iter().zip(requests) {
+            let dtype = match request.return_dtype() {
+                Some(dtype) => dtype.as_nullable(),
+                None => {
+                    if !column.is_empty()
+                        && !column.validity().is_ok_and(|v| v.definitely_all_null())
+                    {
+                        return false;
+                    }
+                    DType::Bool(Nullability::Nullable)
+                }
+            };
+            if column.len() != self.zone_count() || column.dtype() != &dtype {
+                return false;
+            }
+        }
+        self.rows
+            .iter()
+            .try_fold(physical_rows, |remaining, &rows| {
+                if rows == 0 {
+                    return None;
+                }
+                remaining.checked_sub(rows)
+            })
+            == Some(0)
+    }
+
     /// The number of zones.
     #[must_use]
     pub fn zone_count(&self) -> usize {

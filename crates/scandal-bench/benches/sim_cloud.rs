@@ -49,10 +49,9 @@ use scandal::plan::{
     CompareOperator, FloatOrder, ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
 use scandal::{
-    ByteRead, CanonicalSlots, CoalesceConfig, ColMask, ConjunctEwmaTable, EvalCx, FieldId,
-    FieldTable, Frontier, IoCx, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, LeafNode,
-    ObjectId, ObjectIdentity, ObjectSpec, OrderBuffer, OrderMode, Plan, Priority, Progress,
-    ReadBuffers, ReadResult, ReadTarget, RowLimit, RowSet, Scan, Scout, Worker,
+    ByteRead, CoalesceConfig, ColMask, EvalCx, FieldId, FieldTable, IoCx, IoIntent, IoLimits,
+    IoRequest, IoRequestId, IoScheduler, LeafNode, ObjectId, ObjectIdentity, ObjectSpec, OrderMode,
+    Plan, Priority, Progress, ReadBuffers, ReadResult, ReadTarget, RowSet, Scan,
 };
 use scandal_bench::open::open_planned;
 use scandal_bench::{
@@ -427,37 +426,23 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
         })
         .collect();
 
-    let frontier = Arc::new(Frontier::new());
-    for (m, child) in children.into_iter().enumerate() {
-        let start = (m as u64) * rows_per_morsel;
-        frontier.push_scout(Scout {
-            row_range: start..start + rows_per_morsel,
-            plan: child,
-        });
-    }
     let bp = Arc::new(Blueprint::project_all(&struct_dt, None));
-    let order_buf = Arc::new(OrderBuffer::new(total_rows, Some(100)));
-    let row_limit = Arc::new(RowLimit::bounded(100));
-    let mut worker = Worker::new(
-        frontier,
-        bp,
-        &sched,
-        Arc::new(CanonicalSlots::new()),
-        Arc::new(ConjunctEwmaTable::new()),
-        Some(Arc::clone(&order_buf)),
-        Some(row_limit),
-    );
-
+    let scan = Scan::builder_with_scheduler(
+        Plan::from_partitions(struct_dt, children),
+        scandal::format::ScanRequest::new(bp),
+        Arc::clone(&sched),
+        OrderMode::RowOrdered,
+    )
+    .with_row_limit(100)
+    .start();
+    let mut worker = scan.worker();
+    let mut done = false;
     let mut emitted_rows = 0u64;
     let mut phys_reads = Vec::new();
     for _ in 0..64 {
         match worker.step()? {
             Progress::Batch(arr) => {
                 emitted_rows += u64::try_from(arr.len()).unwrap_or(0);
-                if emitted_rows >= 100 {
-                    let _ = order_buf.pop_next();
-                    break;
-                }
             }
             Progress::Yield => {}
             Progress::Blocked(_) => {
@@ -476,15 +461,18 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
                     }
                 }
             }
-            Progress::Done => break,
+            Progress::Done => {
+                done = true;
+                break;
+            }
         }
     }
     let sim_m = sim.metrics();
-    if emitted_rows != 100 || sim_m.get_count != 1 || !order_buf.is_done() {
+    if emitted_rows != 100 || sim_m.get_count != 1 || !done {
         return Err(format!(
             "RowOrdered LIMIT 100 failed: rows={emitted_rows} (expected 100), gets={} (expected 1 < {morsels}), done={}",
             sim_m.get_count,
-            order_buf.is_done()
+            done
         )
         .into());
     }

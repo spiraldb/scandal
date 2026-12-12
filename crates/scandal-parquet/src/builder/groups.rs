@@ -156,11 +156,12 @@ impl RowGroups {
         let rg_rows = u64::try_from(metadata.row_group(rg_idx).num_rows())?;
         // Once a range has been published it cannot shrink. Worker evidence
         // narrows those rows without renumbering them.
-        let (partial_live_opt, rg_zone_cache) = if refined || self.builder.conjuncts.is_empty() {
+        let filters = self.builder.page_filters.as_deref().unwrap_or_default();
+        let (partial_live_opt, rg_zone_cache) = if refined || filters.is_empty() {
             (None, Default::default())
         } else {
             let zones = self.zones(rg_idx, metadata, schema);
-            let live = zones.prune_pages_sync(&self.builder.conjuncts)?;
+            let live = zones.prune_pages_sync(filters)?;
             if live.is_empty() {
                 return Ok(Arc::new(Plan::Empty {
                     dtype: schema.vortex_dtype().clone(),

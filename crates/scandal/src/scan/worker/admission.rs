@@ -10,7 +10,9 @@ use vortex_error::VortexResult;
 impl Worker {
     pub(super) fn uses_ordered_prefix(&self) -> bool {
         self.output.order_buffer().is_some()
-            && (self.output.has_row_limit() || self.frontier.lazy_scout_limit() != usize::MAX)
+            && (self.output.segments().is_some()
+                || self.output.has_row_limit()
+                || self.frontier.lazy_scout_limit() != usize::MAX)
     }
 
     pub(super) fn admit_prefix(&mut self, lookahead: bool) -> VortexResult<bool> {

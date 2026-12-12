@@ -10,7 +10,10 @@ use vortex_buffer::{BitBuffer, BitBufferMut, BufferMut};
 use vortex_mask::{AllOr, Mask};
 
 mod bitmap;
+mod segments;
 mod shift;
+
+pub(crate) use segments::SelectedSegments;
 
 /// Adaptive subset of ordinal row space `[0..N)`.
 ///

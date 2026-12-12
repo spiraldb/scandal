@@ -1694,3 +1694,6 @@ async fn unsorted_parquet_without_sbbf_skips_runtime_bloom_and_topk_preserves_pa
 
     Ok(())
 }
+
+#[path = "new_rules_e2e/sort_cases.rs"]
+mod sort_cases;

@@ -10,6 +10,9 @@ use super::{
 };
 use crate::format::{ZoneAnswers, ZoneGrain};
 
+#[cfg(test)]
+mod tests;
+
 /// A borrowed view of the capabilities at this node. Constructing the view
 /// never visits children, projects statistics, or starts an acquisition.
 /// The source owns the snapshot and mapping. A view cannot outlive either.
@@ -60,9 +63,14 @@ impl Plan {
         requests: &[AggRequest],
         grain: ZoneGrain,
     ) -> Option<ZoneAnswers> {
+        let rows = self.row_domain().exact_count()?;
         match self.evidence() {
-            EvidenceView::Footer(node) => node.zone_aggregates(requests, grain),
+            EvidenceView::Footer(node) => node
+                .zone_aggregates(requests, grain)
+                .filter(|answers| answers.covers(requests, rows)),
             EvidenceView::Partitions(children) => {
+                // A short answer and a long answer can sum to the right total while
+                // moving the file boundary. Validate recursively before concatenation.
                 let parts = children
                     .iter()
                     .filter(|child| !child.is_proven_empty())

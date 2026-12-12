@@ -7,7 +7,6 @@ use std::sync::Arc;
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
-use scandal::compile::CompiledConjunct;
 use scandal::format::ScanRequest;
 use scandal::io::{ObjectId, ObjectSpec};
 use scandal::plan::{FieldId, IoCx};
@@ -214,7 +213,6 @@ impl ParquetFile {
         &self,
         object: ObjectId,
         request: &ScanRequest,
-        conjuncts: &[CompiledConjunct],
         row_groups: &[usize],
         io: &mut IoCx<'_>,
     ) -> VortexResult<PageIndexed> {
@@ -223,7 +221,7 @@ impl ParquetFile {
             schema_map: self.schema_map.clone(),
             finest_read: Vec::new(),
         };
-        let Some(pages) = self.page_refinement(request, conjuncts, row_groups.len()) else {
+        let Some(pages) = self.page_refinement(request, row_groups.len()) else {
             return Ok(opened());
         };
         pages
@@ -236,7 +234,6 @@ impl ParquetFile {
     pub(super) fn page_refinement(
         &self,
         request: &ScanRequest,
-        conjuncts: &[CompiledConjunct],
         group_count: usize,
     ) -> Option<PageRefinement> {
         let PageIndexes::Leaves { resident, tail } = &self.page_indexes else {
@@ -259,6 +256,7 @@ impl ParquetFile {
         let finest = unread(finest);
         let cols = self.open_cols(request);
         let extra = Self::indexed_hint_cols(request);
+        let conjuncts = request.open_conjuncts();
         let scan = PageIndexScan {
             cols: &cols,
             conjuncts,

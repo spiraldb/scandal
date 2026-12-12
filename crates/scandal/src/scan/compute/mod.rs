@@ -30,6 +30,7 @@ use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
 use crate::plan::{
     ConjunctSatisfaction, FieldId, FieldMask, Plan, ReadBuffers, RowSet, RowSpan, ShareId,
 };
+use crate::scan::driver::DeliveryBatch;
 use crate::sync::{SpanGuard, Waiter};
 
 use super::frontier::Lease;
@@ -212,7 +213,19 @@ pub(crate) struct LeaseBindings {
     pub(crate) dict_filter_cache: SharedDictFilterCache,
     pub(crate) row_idx_offset: u64,
     pub(crate) reverse_row_count: Option<u64>,
+    pub(crate) segment_ends: Option<Arc<[u64]>>,
     pub(crate) session: VortexSession,
+}
+
+impl LeaseBindings {
+    /// Cached output and dense arrays no longer have physical positions.
+    /// Retain the selection only for projections spanning a delivery boundary.
+    pub(crate) fn crosses_segment(&self, range: &Range<u64>) -> bool {
+        self.segment_ends.as_ref().is_some_and(|ends| {
+            let next = ends.partition_point(|&end| end <= range.start);
+            ends.get(next).is_some_and(|&end| end < range.end)
+        })
+    }
 }
 
 impl LeaseRuntime {
@@ -340,6 +353,7 @@ pub(crate) enum ComputeKind {
 pub(crate) enum DecodedOutput {
     Empty,
     Project(ArrayRef),
+    AcrossSegments(ArrayRef, Box<RowSet>),
     AggregateRows(u64),
     AggregateBatch(ArrayRef, Option<Box<AggregateInputs>>),
 }
@@ -347,7 +361,7 @@ pub(crate) enum DecodedOutput {
 pub(crate) enum ComputeOutcome {
     Pruned {
         row_range: Range<u64>,
-        span_guard: Option<SpanGuard<ArrayRef>>,
+        span_guard: Option<SpanGuard<DeliveryBatch>>,
         kv_empty_filter: Option<PendingResultCacheMeta>,
         result_cache: Option<PendingResultCacheMeta>,
     },
@@ -412,7 +426,7 @@ pub(crate) enum ComputeOutcome {
     },
     Decoded {
         row_range: Range<u64>,
-        span_guard: Option<SpanGuard<ArrayRef>>,
+        span_guard: Option<SpanGuard<DeliveryBatch>>,
         output: DecodedOutput,
         result_cache: Option<PendingResultCacheMeta>,
     },

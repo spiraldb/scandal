@@ -77,6 +77,14 @@ impl ParquetFile {
 
     /// The direction a row group's first sorting column declares, when that column is `leaf`.
     fn declared_sort(&self, rg: usize, leaf: usize) -> Option<bool> {
+        // A numeric Parquet declaration cannot establish Vortex's total
+        // ordering of signed zeros and NaNs. Retain the bounds for planning.
+        if self
+            .column_dtype(self.schema_map().root_for_leaf(leaf)?)?
+            .is_float()
+        {
+            return None;
+        }
         let leaf = i32::try_from(leaf).ok()?;
         self.metadata()
             .row_group(rg)

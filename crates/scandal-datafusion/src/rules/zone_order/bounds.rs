@@ -52,6 +52,8 @@ pub(super) struct BoundScan {
     pub(super) inverted: bool,
     /// Some float value zone has `min <= 0 <= max`.
     pub(super) straddles_zero: bool,
+    /// Numeric equality at this boundary cannot prove signed-zero order.
+    pub(super) zero_endpoint: bool,
     /// Each value zone's `max` against the next value zone's `min` (ascending runs).
     pub(super) max_to_next_min: Relation,
     /// Each value zone's `min` against the next value zone's `max` (descending runs).
@@ -272,7 +274,10 @@ impl<T: Bound, S: Deref<Target = [T]> + Send + Sync> ZoneBounds for Columns<S> {
                 Some(Ordering::Less) => {}
                 _ => scan.inverted = true,
             }
-            scan.straddles_zero |= T::straddles_zero(lo, hi);
+            if T::straddles_zero(lo, hi) {
+                scan.straddles_zero = true;
+                scan.zero_endpoint |= T::straddles_zero(lo, lo) || T::straddles_zero(hi, hi);
+            }
             if let Some(p) = prev {
                 scan.max_to_next_min = scan
                     .max_to_next_min

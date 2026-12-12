@@ -306,6 +306,33 @@ fn reorderable_is_pages_in_a_single_row_group() -> VortexResult<()> {
 }
 
 #[test]
+fn declared_numeric_order_does_not_certify_signed_zeros() -> VortexResult<()> {
+    let batch = RecordBatch::try_from_iter([(
+        "k",
+        Arc::new(Float64Array::from(vec![-1.0, 0.0, -0.0, 1.0])) as ArrowArrayRef,
+    )])
+    .map_err(|e| vortex_err!("{e}"))?;
+    let props = WriterProperties::builder()
+        .set_sorting_columns(Some(vec![SortingColumn {
+            column_idx: 0,
+            descending: false,
+            nulls_first: false,
+        }]))
+        .build();
+    let mut out = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).map_err(pq_err)?;
+    writer.write(&batch).map_err(pq_err)?;
+    writer.close().map_err(pq_err)?;
+    let bytes = Bytes::from(out);
+    for indexed in [false, true] {
+        let (file, _, _) = read_back(bytes.clone(), 4, indexed)?;
+        let answers = ask(&file, ZoneGrain::Finest)?;
+        assert_eq!(proven(at(&answers, ASCENDING, 0).as_ref()), None);
+    }
+    Ok(())
+}
+
+#[test]
 fn declared_descending_order_answers_is_sorted_descending() -> VortexResult<()> {
     let mut k: Vec<Option<i64>> = (0..14_i64).rev().map(|v| Some(v * 3)).collect();
     k.extend([None, None]);

@@ -1,4 +1,5 @@
 use super::*;
+use crate::format::ScanRequest;
 use crate::io::{ByteRead, DeviceId, IoLimits, IoRequestId, ObjectSpec};
 use crate::plan::{FieldTable, col, gt, lit};
 use crate::scan::{OrderMode, Scan};

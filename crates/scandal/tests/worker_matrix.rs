@@ -531,6 +531,9 @@ fn ordered_handoff_wakes_a_parked_peer_without_a_limit() -> VortexResult<()> {
 #[path = "worker_matrix/evidence.rs"]
 mod evidence;
 
+#[path = "worker_matrix/segments.rs"]
+mod segments;
+
 #[path = "worker_matrix/perf.rs"]
 mod perf;
 

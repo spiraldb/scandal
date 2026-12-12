@@ -32,6 +32,9 @@ use super::worker::Worker;
 mod builder;
 mod options;
 mod plan;
+mod segments;
+pub(in crate::scan) use segments::DeliveryBatch;
+use segments::SegmentDelivery;
 mod work;
 pub use builder::ScanBuilder;
 pub use options::{EvidencePolicy, ScanOptions};
@@ -197,20 +200,28 @@ pub enum Progress {
 /// Explicit mutually-exclusive output ordering and row-limit state shared between [`Scan`] and
 /// its [`Worker`]s (eliminating impossible `RowOrdered` + `unordered_remaining` combinations).
 #[derive(Clone, Debug)]
-pub(crate) enum OutputControl {
+pub(super) enum OutputControl {
     Unordered {
         limit: Option<Arc<RowLimit>>,
         remaining: Option<Arc<AtomicU64>>,
     },
     RowOrdered {
-        buffer: Arc<OrderBuffer<ArrayRef>>,
+        buffer: Arc<OrderBuffer<DeliveryBatch>>,
+        segments: Option<Arc<SegmentDelivery>>,
         reverse_row_count: Option<u64>,
     },
 }
 
 impl OutputControl {
+    pub(super) fn segments(&self) -> Option<&Arc<SegmentDelivery>> {
+        match self {
+            Self::RowOrdered { segments, .. } => segments.as_ref(),
+            Self::Unordered { .. } => None,
+        }
+    }
+
     #[inline]
-    pub(crate) fn order_buffer(&self) -> Option<&Arc<OrderBuffer<ArrayRef>>> {
+    pub(crate) fn order_buffer(&self) -> Option<&Arc<OrderBuffer<DeliveryBatch>>> {
         match self {
             Self::RowOrdered { buffer, .. } => Some(buffer),
             Self::Unordered { .. } => None,
@@ -395,6 +406,13 @@ impl Scan {
             .any(Option::is_some)
     }
 
+    /// Each emitted batch is one complete physical segment. A host applying
+    /// a segment-local operation must preserve these batch boundaries.
+    #[must_use]
+    pub fn has_output_segments(&self) -> bool {
+        self.work.output.segments().is_some()
+    }
+
     /// Returns `true` when this scan runs with a TopK / priority ordering.
     #[must_use]
     pub const fn has_priority_order(&self) -> bool {
@@ -463,6 +481,9 @@ impl Scan {
         self.work.cancelled.store(true, Ordering::Release);
         self.work.telemetry.mark_cancelled_early();
         self.work.io_scope.clear();
+        if let Some(segments) = self.work.output.segments() {
+            segments.cancel();
+        }
         if let Some(ob) = self.work.output.order_buffer() {
             ob.cancel();
         }
@@ -478,12 +499,24 @@ impl Scan {
         self.work.cancelled.load(Ordering::Acquire)
     }
 
+    fn queued_delivery(&self) -> usize {
+        let Some(buffer) = self.work.output.order_buffer() else {
+            return 0;
+        };
+        let queued = buffer.queued_spans();
+        queued.saturating_add(usize::from(
+            self.work.output.segments().is_some_and(|s| s.has_pending()),
+        ))
+    }
+
     /// Returns `true` while the scan still has unclaimed work units (or expanding scouts /
     /// stealable lookahead slots) for additional host worker threads to claim.
     #[must_use]
     pub fn has_unclaimed_work(&self) -> bool {
         !self.is_cancelled()
-            && (self.work.frontier.has_unclaimed_work() || self.work.steal_pool.total_len() > 0)
+            && (self.work.frontier.has_unclaimed_work()
+                || self.work.steal_pool.total_len() > 0
+                || self.queued_delivery() > 0)
     }
 
     /// Returns the number of unclaimed work units currently queued on the scan frontier plus
@@ -497,6 +530,7 @@ impl Scan {
                 .frontier
                 .unclaimed_work()
                 .saturating_add(self.work.steal_pool.total_len())
+                .saturating_add(self.queued_delivery())
         }
     }
 
@@ -505,7 +539,9 @@ impl Scan {
     #[must_use]
     pub fn is_exhausted(&self) -> bool {
         self.is_cancelled()
-            || (self.work.frontier.is_exhausted() && self.work.steal_pool.total_len() == 0)
+            || (self.work.frontier.is_exhausted()
+                && self.work.steal_pool.total_len() == 0
+                && self.queued_delivery() == 0)
     }
 
     /// Reads counters on demand without adding a clock or a metrics sink to the worker.
@@ -520,7 +556,13 @@ impl Scan {
                 .work
                 .output
                 .order_buffer()
-                .map_or(0, |buffer| buffer.buffered_bytes()),
+                .map_or(0, |buffer| buffer.buffered_bytes())
+                .saturating_add(
+                    self.work
+                        .output
+                        .segments()
+                        .map_or(0, |s| s.buffered_bytes()),
+                ),
             scheduler: self.work.scheduler.admission(),
             segment_bytes: budget.map(|b| b.in_use_bytes()),
             cached_bytes: budget.map(|b| b.cached_bytes()),

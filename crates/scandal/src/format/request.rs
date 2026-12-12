@@ -191,13 +191,24 @@ impl ScanRequest {
             .is_some_and(|open| open.static_only.is_some())
     }
 
+    /// Physical cuts used downstream must survive file expansion, even when
+    /// no row address is projected.
+    #[must_use]
+    pub fn requires_positions(&self) -> bool {
+        self.needs.row_address
+            || self.preserve_positions
+            || self
+                .needs
+                .ordered
+                .is_some_and(|order| order.verify_within_zones)
+    }
+
     /// May the format discard whole zones before building the plan? File-relative
     /// deletes can be sliced onto surviving zones. An enclosing selection or row
     /// address consumer needs the complete coordinate space.
     #[must_use]
     pub fn allows_open_pruning(&self) -> bool {
-        !self.needs.row_address
-            && !self.preserve_positions
+        !self.requires_positions()
             && self
                 .region
                 .as_deref()
@@ -223,7 +234,7 @@ impl ScanRequest {
         });
         if self.deletes.is_some() && (!query.has_opaque_filters || query.compaction_allowed()) {
             query = Arc::new(Arc::unwrap_or_clone(query).with_row_restriction());
-        } else if self.needs.row_address && query.compaction_allowed() {
+        } else if self.requires_positions() && query.compaction_allowed() {
             query = Arc::new(Arc::unwrap_or_clone(query).with_compaction_allowed(false));
         }
         query
@@ -232,7 +243,7 @@ impl ScanRequest {
     fn restrict(&self, query: ScanQuery) -> ScanQuery {
         let mut query = query
             .with_has_opaque_filters(self.opaque)
-            .with_compaction_allowed(!self.preserve_positions && !self.needs.row_address);
+            .with_compaction_allowed(!self.requires_positions());
         if let Some(parent) = &self.region {
             query.inherit_restrictions(parent);
         }

@@ -194,7 +194,12 @@ fn try_eliminate_sort(
     if zone_count == 0 {
         return Ok(None);
     }
-    let order = table.order(declared_dir_opt);
+    let mut order = table.order(declared_dir_opt);
+    // A declaration of numeric order alone need not distinguish signed
+    // zeros. Vortex IsSorted uses total order and can still prove this.
+    if order.straddles_zero && declared_dir_opt.is_some() {
+        order = table.order(None);
+    }
 
     let all_intra_asc = !is_multi_key && order.all_ascending;
     let all_intra_desc = !is_multi_key && order.all_descending;
@@ -206,8 +211,9 @@ fn try_eliminate_sort(
         return Ok(None);
     }
 
-    // Reject multi-key sort with float primary key if any zone straddles `±0.0`.
-    if is_float && is_multi_key && order.straddles_zero {
+    // Bounds and sortedness use numeric comparisons. Arrow also orders
+    // signed zero, even for a single key and a numerically constant zone.
+    if order.zero_endpoint {
         return Ok(None);
     }
 
@@ -246,34 +252,22 @@ fn try_eliminate_sort(
         return Ok(None);
     };
 
-    // Guard single-batch intra-zone sort memory: if any unsorted zone exceeds 256K rows,
-    // keep DataFusion's spillable `SortExec` instead of sorting an unbounded batch in RAM.
-    if verify_intra_zone && order.max_rows > 262_144 {
+    if verify_intra_zone && !can_buffer_zone(scandal, order.max_rows) {
         return Ok(None);
     }
-    let page_granular_parquet = table.fine();
 
-    let can_push_limit_to_scan = eff_fetch.is_some()
-        && !verify_intra_zone
-        && !input.steps.iter().any(|step| step.is::<FilterExec>())
-        && !scandal.has_inexact_pushed_filter()
-        && scandal.dynamic_filters().is_empty();
-    let scan_limit = if can_push_limit_to_scan {
-        eff_fetch
-    } else {
-        None
-    };
-
-    let ordered_scandal: Arc<dyn ExecutionPlan> = Arc::new(scandal.clone_with_ordered_scan(
+    let scan_limit = eff_fetch.filter(|_| !input.steps.iter().any(|step| step.is::<FilterExec>()));
+    let ordered_scandal = scandal.clone_with_ordered_scan(
         order_mode,
         lead_col,
-        page_granular_parquet,
-        verify_intra_zone,
+        table.fine(),
+        verify_intra_zone.then(|| table.segment_rows()),
         scan_ordering,
         scan_limit,
-    ));
-
-    let mut cur = ordered_scandal;
+    );
+    // Drop the engine's limit only if the scan actually accepted it.
+    let remaining_limit = eff_fetch.filter(|&k| ordered_scandal.limit() != Some(k));
+    let mut cur: Arc<dyn ExecutionPlan> = Arc::new(ordered_scandal);
     for step in &input.steps {
         cur = Arc::clone(step).replace_children(
             vec![cur],
@@ -281,12 +275,37 @@ fn try_eliminate_sort(
         )?;
     }
     cur = input.project(cur)?;
-    if let Some(k) = eff_fetch
-        && !can_push_limit_to_scan
-    {
+    if let Some(k) = remaining_limit {
         cur = Arc::new(GlobalLimitExec::new(cur, 0, Some(k)));
     }
     Ok(Some(cur))
+}
+
+/// Leave large sorts to DataFusion's spillable operator. The estimate
+/// allows for input, output and selection indices. Variable-width fields
+/// lack a resident size bound, so a finite grant cannot justify that choice.
+fn can_buffer_zone(scan: &ScandalExec, rows: u64) -> bool {
+    if rows > 262_144 {
+        return false;
+    }
+    let budget = scan
+        .config()
+        .runtime
+        .as_ref()
+        .map(|rt| rt.budget().capacity_bytes())
+        .or(scan.config().segment_budget_bytes);
+    let mut width = size_of::<usize>() + size_of::<u32>();
+    for field in scan.schema().fields() {
+        let bytes = match field.data_type().primitive_width() {
+            Some(n) => n,
+            None if budget.is_some() => return false,
+            // Without a configured cap use a page per value as a planning
+            // estimate. This is not an upper bound on a variable-width value.
+            None => 4096,
+        };
+        width = width.saturating_add(bytes.saturating_add(1).saturating_mul(2));
+    }
+    usize::try_from(rows).is_ok_and(|rows| width.saturating_mul(rows) <= budget.unwrap_or(64 << 20))
 }
 
 fn remap_sort_ordering_to_scandal(
@@ -311,6 +330,11 @@ fn remap_sort_ordering_to_scandal(
         }
         let scan_schema = scandal.schema();
         let field = scan_schema.fields().get(col_idx)?;
+        if field.data_type().is_nested() && scandal.nested_field_masks().is_some() {
+            // A previous projection may have discarded siblings used in
+            // the whole-value comparison.
+            return None;
+        }
         exprs.push(PhysicalSortExpr {
             expr: Arc::new(Column::new(field.name(), col_idx)) as Arc<dyn PhysicalExpr>,
             options: sort_expr.options,

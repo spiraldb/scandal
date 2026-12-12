@@ -17,6 +17,7 @@ use crate::plan::{
     ColMask, Field, FieldId, FieldMask, FieldMaskOps, LeafNode, NestedNode, PinnedArcKey, Plan,
     ReadBuffers, RowSet, ShareId,
 };
+use crate::scan::driver::DeliveryBatch;
 use crate::scan::frontier::{Lease, SatisfactionVec};
 use crate::scan::unnest::UnnestResume;
 use crate::sync::SpanGuard;
@@ -242,7 +243,7 @@ pub(crate) struct LeaseState {
     pub(crate) lease: Lease,
     pub(crate) aggregate_inputs: Option<Box<super::AggregateInputs>>,
     pub(crate) satisfaction: SatisfactionVec,
-    pub(crate) span_guard: Option<SpanGuard<ArrayRef>>,
+    pub(crate) span_guard: Option<SpanGuard<DeliveryBatch>>,
     pub(crate) col_cache: ColumnCache,
     pub(crate) nested_cache: Vec<(NestedCacheKey, ArrayRef)>,
     pub(crate) list_resolved: FxHashMap<PlanPath, Vec<(RowSet, ResolvedListOffsets)>>,
