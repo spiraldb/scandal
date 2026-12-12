@@ -8,7 +8,7 @@ Vortex is a framework for storing, scanning, and computing over compressed colum
 
 ## A note on AI
 
-I have long dreamt of this system. That Vortex was an effort to build towards this system. But that without AI, a system that spans so many technical subjects, assembling them in novel ways and integrating with numerous query engines and file formats, was simply going to take a long time. Especially when I had to incrementally make progress to Vortex when I wasn’t even entirely sure of the end direction.
+I have long dreamt of this system. Vortex was an effort to build towards it. But without AI, it was simply going to take a long time to build a system that brings so many technical subjects together in novel ways and integrates with numerous query engines and file formats. I had to make progress on Vortex one step at a time, even when I wasn’t entirely sure where I was headed.
 
 The advances in AI this year have made it feasible to explore the space and build greenfield experiments at frankly absurd speed, allowing me to explore all sorts of competing architectural ideas that would previously have either taken me months, or I would have to opt for a direction without sufficient experimentation of the consequences.
 
