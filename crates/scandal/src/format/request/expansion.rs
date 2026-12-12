@@ -4,7 +4,6 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use smallvec::SmallVec;
 use vortex_array::dtype::DType;
 
 use super::{OpenPredicates, ScanRequest};
@@ -23,16 +22,7 @@ impl Expansion {
     pub(crate) fn snapshot(request: &ScanRequest, dtype: &DType) -> Self {
         let mut source = request.clone();
         source.open = OpenPredicates::snapshot(&source.blueprint);
-        let filters = source
-            .open_conjuncts()
-            .iter()
-            .map(|c| c.eval.clone())
-            .collect();
-        let query = source.restrict(ScanQuery::from_snapshots(
-            &source.blueprint,
-            source.table_dtype.as_ref().unwrap_or(dtype),
-            filters,
-        ));
+        let query = source.root_demand(dtype);
         Self {
             source: Arc::new(source),
             query: Arc::new(query),
@@ -41,22 +31,15 @@ impl Expansion {
 
     pub(crate) fn residual(&self, proofs: &ResidualConjuncts<'_>, restricted: bool) -> Region {
         let mut view = Arc::clone(&self.query);
-        let slots = proofs.has_discharged().then(|| {
-            let slots: SmallVec<[usize; 4]> = proofs.remaining().collect();
-            let snapshot = self.source.open_conjuncts();
-            Arc::make_mut(&mut view).filters = slots
-                .iter()
-                .map(|&slot| snapshot[slot].eval.clone())
-                .collect();
-            slots
-        });
-        if restricted && (!view.has_opaque_filters || view.compaction_allowed()) {
+        if proofs.has_discharged() {
+            Arc::make_mut(&mut view).retain_slots(proofs.remaining());
+        }
+        if restricted && (!view.has_opaque_filters() || view.compaction_allowed()) {
             view = Arc::new(Arc::unwrap_or_clone(view).with_row_restriction());
         }
         Region {
             source: Arc::clone(&self.source),
             view,
-            slots,
         }
     }
 }
@@ -67,7 +50,6 @@ impl Expansion {
 pub(crate) struct Region {
     source: Arc<ScanRequest>,
     view: Arc<ScanQuery>,
-    slots: Option<SmallVec<[usize; 4]>>,
 }
 
 impl Deref for Region {
@@ -85,16 +67,13 @@ impl Region {
 
     pub(crate) fn into_request(self) -> ScanRequest {
         let mut request = Arc::unwrap_or_clone(self.source);
-        request.region = Some(self.view);
-        if let Some(slots) = self.slots {
-            // Materializing a sequence needs only the view. Compile the
-            // reduced proof set only when a file actually opens.
-            request.open = Some(OpenPredicates::residual(
-                &request.blueprint,
-                request.open_conjuncts(),
-                &slots,
-            ));
+        // Only residual views need a proof subset. Keep each supplied
+        // expression paired with its original compiled identity.
+        let predicates = self.view.row_predicates();
+        if predicates.len() != request.open_conjuncts().len() {
+            request.open = Some(OpenPredicates::residual(&request, predicates));
         }
+        request.region = Some(self.view);
         request
     }
 }
@@ -118,7 +97,7 @@ impl ScanRequest {
         let query = self.query_for(dtype);
         child.region = Some(if has_deletes {
             child.open = Some(Arc::new(OpenPredicates::default()));
-            Arc::new(ScanQuery::from_field_masks(query.field_masks.clone()).with_row_restriction())
+            Arc::new(query.masked_child())
         } else {
             query
         });

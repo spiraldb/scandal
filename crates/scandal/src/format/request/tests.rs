@@ -8,7 +8,6 @@ use super::{Expansion, ScanNeeds, ScanRequest, ScanTuning};
 use crate::compile::Blueprint;
 use crate::plan::{
     AggRequest, ColMask, ConjunctSatisfaction, Emit, FieldId, FieldMask, FieldPath, RowSet,
-    ScanQuery,
 };
 use crate::split::ResolvedDeleteSource;
 
@@ -27,8 +26,8 @@ fn only_file_relative_deletes_allow_pruning_whole_zones() {
     ))));
     let query = file.query_for(&dtype);
     assert!(file.allows_open_pruning());
-    assert!(query.has_opaque_filters && !query.compaction_allowed());
-    assert_eq!(query.filters, base.filters);
+    assert!(query.has_opaque_filters() && !query.compaction_allowed());
+    assert_eq!(query.row_predicates(), base.row_predicates());
     assert!(base.compaction_allowed());
 
     // The parent retains the mask. Its child cannot renumber any rows.
@@ -41,7 +40,7 @@ fn only_file_relative_deletes_allow_pruning_whole_zones() {
         .after_file_expansion();
     assert!(child.open_conjuncts().is_empty());
     assert!(child.deletes.is_none());
-    assert!(child.query_for(&dtype).has_opaque_filters);
+    assert!(child.query_for(&dtype).has_opaque_filters());
     assert!(!child.allows_open_pruning());
 
     let addressed = file.after_file_expansion().with_needs(ScanNeeds {
@@ -51,7 +50,7 @@ fn only_file_relative_deletes_allow_pruning_whole_zones() {
     assert!(!addressed.allows_open_pruning());
     let query = addressed.query_for(&dtype);
     assert!(!query.compaction_allowed());
-    assert!(!query.has_opaque_filters);
+    assert!(!query.has_opaque_filters());
 }
 
 #[test]
@@ -105,24 +104,19 @@ fn table_projection_and_direct_expansion_share_compiled_dependencies() -> Vortex
     };
     let table = schema(["a", "b"]);
     let file = schema(["b", "a"]);
-    let rows_only = ScanRequest::from_query(&table, ScanQuery::from_field_masks(vec![]))?;
+    let rows_only = ScanRequest::new(Arc::new(Blueprint::compile_masks(&table, None, &[])?));
     assert!(rows_only.query_for(&table).field_masks().is_empty());
     assert!(rows_only.blueprint().masks().total_cols.is_empty());
     let bp = Blueprint::compile(&table, None, ColMask::from_indices(vec![FieldId(1)]))?;
     let request = ScanRequest::new(Arc::new(bp)).with_table_dtype(table.clone());
     let expected = vec![FieldMask::Exact(FieldPath::from_name("b"))];
-    assert_eq!(request.query_for(&file).field_masks, expected);
-    let replacement = Blueprint::compile(&file, None, ColMask::from_indices(vec![FieldId(0)]))?;
-    let rebound = request.with_blueprint(Arc::new(replacement));
-    assert_eq!(rebound.query_for(&file).field_masks, expected);
-
-    let query = ScanQuery::new(
-        vec![],
-        Some(Emit::Project(col("b", table.clone()))),
-        vec![FieldMask::Exact(FieldPath::from_name("a"))],
-    );
-    let direct = ScanRequest::from_query(&table, query)?;
-    assert_eq!(direct.query_for(&file).field_masks, expected);
+    assert_eq!(request.query_for(&file).field_masks(), expected);
+    let direct = ScanRequest::new(Arc::new(Blueprint::compile_emit(
+        None,
+        Emit::Project(col("b", table.clone())),
+    )))
+    .with_table_dtype(table.clone());
+    assert_eq!(direct.query_for(&file).field_masks(), expected);
     let restarted = direct.spec.clone().bind();
     assert_eq!(direct.query_for(&file), restarted.query_for(&file));
     Ok(())

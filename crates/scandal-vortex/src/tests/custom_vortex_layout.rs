@@ -644,7 +644,7 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     )?);
 
     let mut splitter = Scan::splitter(Arc::clone(&custom_plan), 4)
-        .with_blueprint(Arc::clone(&bp_split))
+        .with_request(ScanRequest::new(Arc::clone(&bp_split)))
         .with_scheduler(Arc::clone(&scheduler));
     let splits = loop {
         match splitter.step()? {

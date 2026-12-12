@@ -74,7 +74,7 @@ impl FieldDemand {
         }
 
         let columns = bp.masks.decode_cols(bp.is_aggregate()).clone();
-        let projection = match &bp.emit {
+        let projection = match bp.emit() {
             Emit::Aggregate(_) if columns.is_empty() => Projection::RowsOnly,
             Emit::Aggregate(_) => Projection::FoldAggregates,
             Emit::GroupBy { .. } => Projection::FoldGroups,
@@ -97,7 +97,7 @@ impl FieldDemand {
         if !bp.conjuncts.is_empty() || live_rows == 0 || live_rows != plan.row_count() {
             return Ok(None);
         }
-        let Emit::GroupBy { keys, aggs } = &bp.emit else {
+        let Emit::GroupBy { keys, aggs } = bp.emit() else {
             return Ok(None);
         };
         if keys.len() != 1 || !aggs.is_empty() {

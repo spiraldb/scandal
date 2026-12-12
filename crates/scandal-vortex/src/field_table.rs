@@ -189,7 +189,7 @@ impl VortexFieldTable {
         let narrowed = if self.layout.dtype().is_nullable() && !req.has_opaque_filters() {
             req.as_ref()
                 .clone()
-                .with_has_opaque_filters(true)
+                .under_parent_filter()
                 .narrow_struct_field(fname.clone(), child_dtype)
         } else {
             req.narrow_struct_field(fname.clone(), child_dtype)

@@ -31,7 +31,7 @@ use scandal::scan::{OrderMode, Progress, Scan};
 
 use crate::{
     SelectionDeletes, UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry,
-    VortexQueryPlan, VortexSharedState,
+    VortexSharedState,
 };
 
 #[derive(Clone, Debug)]
@@ -178,21 +178,25 @@ fn listview_lowering_preserves_out_of_order_overlapping_and_nullable_views() -> 
     let segment_map: Arc<[SegmentSpec]> = Arc::from(specs);
     let scan_views = |bp: Blueprint, selection| -> VortexResult<ArrayRef> {
         let bp = Arc::new(bp);
-        let plan = VortexQueryPlan::from_blueprint(Arc::clone(&bp), &list_dtype)
-            .lower_layout_with_registry(
-                &lv_layout,
-                Arc::clone(&segment_map),
-                &registry,
-                &session,
-                Arc::new(UnreachableSegmentSource),
-                ObjectId(0),
-                None,
-                selection,
-                Arc::clone(&shared_state),
-            )?;
+        let request = scandal::format::ScanRequest::new(bp);
+        let plan = VortexLowerCx::new(
+            &registry,
+            Arc::new(UnreachableSegmentSource),
+            Arc::clone(&segment_map),
+            &session,
+            ObjectId(0),
+            crate::query_plan::global_next_share_id(),
+        )
+        .lower_selected(
+            &lv_layout,
+            request.query_for(lv_layout.dtype()),
+            None,
+            selection,
+            Arc::clone(&shared_state),
+        )?;
         let scan = Scan::builder_with_scheduler(
             plan,
-            scandal::format::ScanRequest::new(bp),
+            request,
             Arc::new(IoScheduler::new(IoLimits::unlimited(), None)),
             OrderMode::RowOrdered,
         )

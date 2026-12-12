@@ -8,7 +8,8 @@ use vortex_array::ExecutionCtx;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use crate::compile::{Blueprint, EvidenceEvaluator};
+use crate::compile::EvidenceEvaluator;
+use crate::format::ScanRequest;
 use crate::io::IoScheduler;
 use crate::plan::{
     EvidenceCost, EvidenceSource, IndexEvidence, NodeTask, Plan, PreparedIndex, RowSet, ZoneBounds,
@@ -26,13 +27,13 @@ enum PrunePhase {
     },
 }
 
-/// Sans-IO state machine evaluating `Blueprint::conjuncts` against an `EvidenceSource`.
+/// Sans-IO state machine evaluating `ScanRequest::open_conjuncts` against an `EvidenceSource`.
 #[derive(Debug)]
 pub(crate) struct IndexedPruneDriver {
     evidence: Arc<dyn EvidenceSource>,
     total_rows: u64,
     bounds: ZoneBounds,
-    blueprint: Arc<Blueprint>,
+    request: Arc<ScanRequest>,
     live: Vec<bool>,
     phase: Option<PrunePhase>,
 }
@@ -41,7 +42,7 @@ impl IndexedPruneDriver {
     pub(crate) fn start(
         evidence: Arc<dyn EvidenceSource>,
         data: &Plan,
-        blueprint: Arc<Blueprint>,
+        request: Arc<ScanRequest>,
         scheduler: &Arc<IoScheduler>,
     ) -> Option<Self> {
         let bounds = evidence.zone_bounds();
@@ -54,7 +55,7 @@ impl IndexedPruneDriver {
             evidence,
             total_rows,
             bounds,
-            blueprint,
+            request,
             live: vec![true; nzones],
             phase: None,
         };
@@ -133,8 +134,8 @@ impl IndexedPruneDriver {
     }
 
     fn advance_conjunct(&mut self, mut c_idx: usize, scheduler: &Arc<IoScheduler>) {
-        while c_idx < self.blueprint.conjuncts.len() {
-            if let Some(proof) = &self.blueprint.conjuncts[c_idx].falsify_proof {
+        while c_idx < self.request.open_conjuncts().len() {
+            if let Some(proof) = &self.request.open_conjuncts()[c_idx].falsify_proof {
                 let ev = Arc::clone(&self.evidence);
                 let arg = (proof.clone(), self.bounds.clone());
                 let task = NodeTask::new(ev, arg, scheduler, |src, (pf, bnds), io_cx| {
@@ -157,7 +158,7 @@ impl IndexedPruneDriver {
     }
 
     fn maybe_start_index(&mut self, c_idx: usize, scheduler: &Arc<IoScheduler>) -> bool {
-        let Some(conj) = self.blueprint.conjuncts.get(c_idx) else {
+        let Some(conj) = self.request.open_conjuncts().get(c_idx) else {
             return false;
         };
         let prepared: Option<Arc<dyn PreparedIndex>> = match self.evidence.prepare_index(conj) {

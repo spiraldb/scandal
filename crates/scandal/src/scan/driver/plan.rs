@@ -55,7 +55,7 @@ impl Emit {
 
 impl ScanRequest {
     /// Establish the same positional contract for reusable and direct roots.
-    pub(super) fn bind_root(&mut self, root: &Plan, order: OrderMode) -> Result<(), &'static str> {
+    pub(crate) fn bind_root(&mut self, root: &Plan, order: OrderMode) -> Result<(), &'static str> {
         if self.is_region() {
             return Err("cannot start a root scan from a narrowed format view");
         }

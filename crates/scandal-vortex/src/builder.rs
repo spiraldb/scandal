@@ -15,8 +15,6 @@ use vortex_session::VortexSession;
 
 use scandal::ScanQuery;
 use scandal::budget::DetachPolicy;
-#[cfg(test)]
-use scandal::compile::Blueprint;
 use scandal::compile::CompiledConjunct;
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity, Priority, ReadTarget};
 use scandal::plan::{ColMask, Field, FieldMask, FieldMaskOps, IoCx, Plan};
@@ -224,10 +222,9 @@ impl VortexPlanBuilder {
     }
 
     #[cfg(test)]
-    /// Derives and attaches a root [`ScanQuery`] from a compiled [`Blueprint`].
     #[must_use]
-    pub fn with_blueprint(mut self, blueprint: &Blueprint, root_dtype: &DType) -> Self {
-        self.scan_query = Some(Arc::new(ScanQuery::from_blueprint(blueprint, root_dtype)));
+    pub fn with_scan_query(mut self, demand: Arc<ScanQuery>) -> Self {
+        self.scan_query = Some(demand);
         self
     }
 

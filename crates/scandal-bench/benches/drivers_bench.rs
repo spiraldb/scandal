@@ -63,8 +63,7 @@ use scandal_iceberg::{PosDeleteSource, PuffinDv};
 use scandal_parquet::{ParquetFile, ParquetSession, ParquetStatsExtractor};
 use scandal_tokio::ObjectStoreDriver;
 use scandal_vortex::{
-    VortexFileNode, VortexLazyTableFile, VortexMergeExt, VortexQueryPlan, VortexRun,
-    VortexSemiJoinZones,
+    VortexFileNode, VortexLazyTableFile, VortexMergeExt, VortexRun, VortexSemiJoinZones,
 };
 use vortex::VortexSessionDefault;
 use vortex_array::VortexSessionExecute;
@@ -2246,7 +2245,6 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
     let dt = vx_session.arrow().from_arrow_schema(schema.as_ref())?;
     let pred = gt_eq(col("l_shipdate"), lit(10_400_i32)).bind(&dt)?;
     let bp = Arc::new(Blueprint::project_all(&dt, Some(pred)));
-    let qp = Arc::new(VortexQueryPlan::from_blueprint(Arc::clone(&bp), &dt));
 
     let mut samples = Vec::with_capacity(iters);
     for iter in 0..=iters {
@@ -2279,7 +2277,7 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
             by_id_path.push((dv_id, dv_obj, dv_sz));
 
             let lazy_vx = Arc::new(Plan::Lazy(Arc::new(
-                VortexLazyTableFile::new(vx_id, dt.clone(), vx_session.clone(), Arc::clone(&qp))
+                VortexLazyTableFile::new(vx_id, dt.clone(), vx_session.clone())
                     .with_known_row_count(600_000)
                     .with_known_file_size(Some(vx_sz)),
             )));
@@ -2299,7 +2297,7 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
         // Drive `Splitter` with `Blueprint(l_shipdate >= 10400)`: prunes 9 of 10 data files BEFORE touching DVs!
         let mut splitter = Scan::splitter(root_plan, 4)
             .with_scheduler(Arc::clone(&scheduler))
-            .with_blueprint(Arc::clone(&bp));
+            .with_request(scandal::format::ScanRequest::new(Arc::clone(&bp)));
         let dummy_nvme = Arc::new(AtomicU64::new(0));
         #[cfg(unix)]
         let empty_fds: Vec<(ObjectId, Arc<File>, u64)> = Vec::new();

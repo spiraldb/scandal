@@ -28,7 +28,7 @@ use scandal::plan::{
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
-use crate::{VortexPlanBuilder, VortexQueryPlan, VortexSharedState};
+use crate::{SelectionDeletes, VortexLowerCx, VortexPlanBuilder, VortexSharedState};
 
 use super::{ObjectStoreIoPump, make_vortex_session, slice_in_memory_read};
 use scandal::format::ScanRequest;
@@ -294,8 +294,11 @@ fn multi_morsel_nested_list_scan_survives_transient_cache_eviction() -> VortexRe
             Nullability::NonNullable,
         )
         .bind(&root_dt)?;
-        let qplan =
-            VortexQueryPlan::compile_project_with_session(Some(filter), proj, &root_dt, &session);
+        let qplan = ScanRequest::new(Arc::new(Blueprint::compile_emit_with_session(
+            Some(filter),
+            Emit::Project(proj),
+            &session,
+        )));
 
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let obj_id = scheduler.register(ObjectSpec::nvme(
@@ -308,25 +311,20 @@ fn multi_morsel_nested_list_scan_survives_transient_cache_eviction() -> VortexRe
                 .with_max_morsel_rows(Some(8_192))
                 .with_decoded_segment_budget_bytes(192 * 1024),
         );
-        let plan = qplan.lower_file(
-            &vxf,
-            &session,
-            vxf.segment_source(),
-            obj_id,
-            None,
-            None,
-            Arc::clone(&shared_state),
-        )?;
+        let plan = VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
+            .lower_selected(
+                vxf.footer().layout(),
+                qplan.query_for(vxf.footer().dtype()),
+                None,
+                SelectionDeletes::KeepAll,
+                Arc::clone(&shared_state),
+            )?;
 
-        let scan = Scan::builder_with_scheduler(
-            plan,
-            ScanRequest::new(Arc::clone(qplan.blueprint())),
-            Arc::clone(&scheduler),
-            OrderMode::Unordered,
-        )
-        .with_session(session.clone())
-        .with_expected_workers(4)
-        .start();
+        let scan =
+            Scan::builder_with_scheduler(plan, qplan, Arc::clone(&scheduler), OrderMode::Unordered)
+                .with_session(session.clone())
+                .with_expected_workers(4)
+                .start();
 
         let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
         let mut done = [false; 4];
@@ -466,8 +464,11 @@ fn vortex_file_unnest_prunes_element_zones_and_preserves_run_end_parents() -> Vo
         )
         .bind(&vrow_dt)?;
         let spec = UnnestSpec::new(list_path, proj).with_element_filter(elem_filter);
-        let qplan =
-            VortexQueryPlan::compile_with_session(None, Emit::unnest(spec), &root_dt, &session);
+        let qplan = ScanRequest::new(Arc::new(Blueprint::compile_emit_with_session(
+            None,
+            Emit::unnest(spec),
+            &session,
+        )));
 
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let obj_id = scheduler.register(ObjectSpec::nvme(
@@ -479,19 +480,18 @@ fn vortex_file_unnest_prunes_element_zones_and_preserves_run_end_parents() -> Vo
                 .with_defer_canonical(true)
                 .with_max_morsel_rows(Some(1_024)),
         );
-        let plan = qplan.lower_file(
-            &vxf,
-            &session,
-            vxf.segment_source(),
-            obj_id,
-            None,
-            None,
-            Arc::clone(&shared_state),
-        )?;
+        let plan = VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
+            .lower_selected(
+                vxf.footer().layout(),
+                qplan.query_for(vxf.footer().dtype()),
+                None,
+                SelectionDeletes::KeepAll,
+                Arc::clone(&shared_state),
+            )?;
 
         let scan = Scan::builder_with_scheduler(
             plan,
-            ScanRequest::new(Arc::clone(qplan.blueprint())),
+            qplan,
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         )
@@ -590,8 +590,11 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
             Nullability::NonNullable,
         )
         .bind(&root_dt)?;
-        let qplan =
-            VortexQueryPlan::compile_project_with_session(Some(filter), proj, &root_dt, &session);
+        let qplan = ScanRequest::new(Arc::new(Blueprint::compile_emit_with_session(
+            Some(filter),
+            Emit::Project(proj),
+            &session,
+        )));
 
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let obj_id = scheduler.register(ObjectSpec::new(
@@ -601,15 +604,14 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
             Some(file_bytes.len() as u64),
         ));
         let shared_state = Arc::new(VortexSharedState::new().with_defer_canonical(true));
-        let plan = qplan.lower_file(
-            &vxf,
-            &session,
-            vxf.segment_source(),
-            obj_id,
-            None,
-            None,
-            Arc::clone(&shared_state),
-        )?;
+        let plan = VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
+            .lower_selected(
+                vxf.footer().layout(),
+                qplan.query_for(vxf.footer().dtype()),
+                None,
+                SelectionDeletes::KeepAll,
+                Arc::clone(&shared_state),
+            )?;
 
         // 1. Verify lowered Plan structure directly on window 0:
         //    `a.b` (nested child 3) MUST wrap in `Plan::Indexed` (`VortexZoneSource`), whereas
@@ -703,7 +705,7 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
         //    pruned via `VortexZoneSource` with ZERO physical reads on dead leaf segments!
         let scan = Scan::builder_with_scheduler(
             plan,
-            ScanRequest::new(Arc::clone(qplan.blueprint())),
+            qplan,
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         )
@@ -845,7 +847,11 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
             Nullability::NonNullable,
         )
         .bind(&root_dt)?;
-        let qplan = VortexQueryPlan::compile_project_with_session(None, proj, &root_dt, &session);
+        let qplan = ScanRequest::new(Arc::new(Blueprint::compile_emit_with_session(
+            None,
+            Emit::Project(proj),
+            &session,
+        )));
 
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let obj_id = scheduler.register(ObjectSpec::new(
@@ -862,15 +868,14 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
                 .with_max_morsel_rows(Some(1_024))
                 .with_decoded_segment_budget_bytes(0),
         );
-        let plan = qplan.lower_file(
-            &vxf,
-            &session,
-            vxf.segment_source(),
-            obj_id,
-            None,
-            None,
-            Arc::clone(&shared_state),
-        )?;
+        let plan = VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
+            .lower_selected(
+                vxf.footer().layout(),
+                qplan.query_for(vxf.footer().dtype()),
+                None,
+                SelectionDeletes::KeepAll,
+                Arc::clone(&shared_state),
+            )?;
 
         // 1. Direct `VortexFlatLeaf::reads` check on `items.elements.x`:
         //    partial span (`0..2_048` of `8_192`) sets `scope_retain == true`, while full span
@@ -935,7 +940,7 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
         //    is physically read ONLY ONCE across all 4 sibling parent morsels!
         let scan = Scan::builder_with_scheduler(
             plan,
-            ScanRequest::new(Arc::clone(qplan.blueprint())),
+            qplan,
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         )

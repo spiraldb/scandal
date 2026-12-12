@@ -2326,7 +2326,13 @@ impl LazyNode for QueryRecordingLazyFile {
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let query = &*request.query_for(self.dtype());
-        self.recorded_filters.lock().push(query.filters.clone());
+        self.recorded_filters.lock().push(
+            query
+                .row_predicates()
+                .iter()
+                .map(|p| p.expression.clone())
+                .collect(),
+        );
         ready(Ok(Arc::clone(&self.inner))).boxed()
     }
 }

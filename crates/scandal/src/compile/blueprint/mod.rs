@@ -85,7 +85,7 @@ pub struct Blueprint {
     /// Static prior cost (nanoseconds/row proxy) aligned 1-to-1 with `self.conjuncts`.
     pub(crate) conjunct_priors: Vec<u64>,
     pub(crate) masks: QueryMasks,
-    pub(crate) emit: Emit,
+    pub(crate) emit: Arc<Emit>,
     /// Aligned with aggregate requests, independent of interned field paths.
     partials: Box<[PartialPolicy]>,
     /// Precompiled element conjuncts and mask split when `self.emit` is [`Emit::Unnest`].
@@ -325,7 +325,7 @@ impl Blueprint {
             conjuncts,
             conjunct_priors,
             masks,
-            emit,
+            emit: Arc::new(emit),
             unnest,
             slots: Arc::from(slots_vec),
             slot_by_path,
@@ -562,7 +562,7 @@ impl Blueprint {
                 return Some(dt);
             }
         }
-        match &self.emit {
+        match self.emit() {
             Emit::Project(proj) => Self::find_expr_root_dtype(proj),
             Emit::Aggregate(reqs) => reqs
                 .iter()
@@ -586,7 +586,7 @@ impl Blueprint {
     /// modes (`Project`, `GroupBy`, `Unnest`), or `None` for [`Emit::Aggregate`].
     #[must_use]
     pub fn expected_output_dtype(&self) -> Option<DType> {
-        match &self.emit {
+        match self.emit() {
             Emit::Project(proj) => Some(proj.dtype().clone()),
             Emit::Unnest(spec) => Some(spec.projection.dtype().clone()),
             Emit::GroupBy { keys, aggs } => {
@@ -653,7 +653,7 @@ impl Blueprint {
 
     /// Normalized output expression or reduction.
     #[must_use]
-    pub const fn emit(&self) -> &Emit {
+    pub fn emit(&self) -> &Emit {
         &self.emit
     }
 
@@ -672,7 +672,7 @@ impl Blueprint {
     /// Returns a copy of this `Blueprint` re-compiled with `filter` while preserving `self.emit`.
     #[must_use]
     pub fn with_filter(&self, filter: Option<BoundExpression>) -> Self {
-        let mut compiled = Self::compile_emit(filter, self.emit.clone())
+        let mut compiled = Self::compile_emit(filter, self.emit().clone())
             .with_skip_unselective_dynamic(self.skip_unselective_dynamic);
         compiled.partials.copy_from_slice(&self.partials);
         compiled
@@ -688,36 +688,36 @@ impl Blueprint {
     /// Returns `true` iff `self.emit` is [`Emit::Aggregate`].
     #[inline]
     #[must_use]
-    pub const fn is_aggregate(&self) -> bool {
-        matches!(self.emit, Emit::Aggregate(_))
+    pub fn is_aggregate(&self) -> bool {
+        matches!(self.emit(), Emit::Aggregate(_))
     }
 
     /// Returns `true` iff `self.emit` is a reduction mode ([`Emit::Aggregate`] or [`Emit::GroupBy`]).
     #[inline]
     #[must_use]
-    pub const fn is_reduction(&self) -> bool {
+    pub fn is_reduction(&self) -> bool {
         self.emit.is_reduction()
     }
 
     /// Returns `true` iff `self.emit` is [`Emit::GroupBy`].
     #[inline]
     #[must_use]
-    pub const fn is_group_by(&self) -> bool {
-        matches!(self.emit, Emit::GroupBy { .. })
+    pub fn is_group_by(&self) -> bool {
+        matches!(self.emit(), Emit::GroupBy { .. })
     }
 
     /// Returns `true` iff `self.emit` is [`Emit::Unnest`].
     #[inline]
     #[must_use]
-    pub const fn is_unnest(&self) -> bool {
-        matches!(self.emit, Emit::Unnest(_))
+    pub fn is_unnest(&self) -> bool {
+        matches!(self.emit(), Emit::Unnest(_))
     }
 
     /// Returns the [`UnnestSpec`] when `self.emit` is [`Emit::Unnest`].
     #[inline]
     #[must_use]
     pub fn unnest_spec(&self) -> Option<&UnnestSpec> {
-        match &self.emit {
+        match self.emit() {
             Emit::Unnest(spec) => Some(spec.as_ref()),
             Emit::Project(_) | Emit::Aggregate(_) | Emit::GroupBy { .. } => None,
         }
@@ -734,15 +734,15 @@ impl Blueprint {
     /// from per-zone statistics for 0-I/O satisfied-zone folding).
     #[inline]
     #[must_use]
-    pub const fn uses_zone_aggregates(&self) -> bool {
+    pub fn uses_zone_aggregates(&self) -> bool {
         self.emit.is_reduction()
     }
 
     /// Returns the projection [`BoundExpression`] when `self.emit` is [`Emit::Project`].
     #[inline]
     #[must_use]
-    pub const fn projection(&self) -> Option<&BoundExpression> {
-        match &self.emit {
+    pub fn projection(&self) -> Option<&BoundExpression> {
+        match self.emit() {
             Emit::Project(expr) => Some(expr),
             Emit::Aggregate(_) | Emit::GroupBy { .. } | Emit::Unnest(_) => None,
         }
@@ -767,7 +767,7 @@ impl Blueprint {
     #[inline]
     #[must_use]
     pub fn group_by(&self) -> Option<(&[BoundExpression], &[AggRequest])> {
-        match &self.emit {
+        match self.emit() {
             Emit::GroupBy { keys, aggs } => Some((keys.as_slice(), aggs.as_slice())),
             Emit::Project(_) | Emit::Aggregate(_) | Emit::Unnest(_) => None,
         }
@@ -809,7 +809,7 @@ impl Blueprint {
                 cols.insert(FieldId(idx));
             }
         }
-        if let (Emit::Unnest(spec), Some(cu)) = (&self.emit, &self.unnest)
+        if let (Emit::Unnest(spec), Some(cu)) = (self.emit(), &self.unnest)
             && cu.elem_conjuncts.iter().any(|c| {
                 c.falsify_proof.is_some()
                     || c.satisfy_proof.is_some()

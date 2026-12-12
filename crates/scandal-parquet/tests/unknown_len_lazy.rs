@@ -12,9 +12,10 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::format::ScanRequest;
+use scandal::compile::Blueprint;
+use scandal::format::{ScanNeeds, ScanRequest};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::plan::{FieldMask, FieldPath, IoCx, LazyNode, Plan, ScanQuery, col, eq, gt_eq, lit};
+use scandal::plan::{FieldMask, FieldPath, IoCx, LazyNode, Plan, col, eq, gt_eq, lit};
 use scandal_parquet::{ParquetIoPump, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -69,7 +70,11 @@ fn expand(
 ) -> VortexResult<(Arc<Plan>, usize)> {
     expand_query(
         node,
-        ScanQuery::from_field_masks(vec![FieldMask::All]),
+        ScanRequest::new(Arc::new(Blueprint::compile_masks(
+            node.dtype(),
+            None,
+            &[FieldMask::All],
+        )?)),
         scheduler,
         file,
     )
@@ -77,14 +82,13 @@ fn expand(
 
 fn expand_query(
     node: &ParquetLazyFileNode,
-    query: ScanQuery,
+    request: ScanRequest,
     scheduler: &Arc<IoScheduler>,
     file: &Bytes,
 ) -> VortexResult<(Arc<Plan>, usize)> {
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
-    let request = ScanRequest::from_query(node.dtype(), query)?;
     let mut fut = node.expand(&request, &mut io);
     let mut cx = Context::from_waker(Waker::noop());
     let mut reads = 0;
@@ -164,7 +168,11 @@ fn unknown_length_file_projecting_some_columns_fits_the_table() -> VortexResult<
     let (sched, id) = scheduler_with(None);
     let node =
         ParquetLazyFileNode::with_unknown_len(id, table_dtype(PType::I32), ParquetSession::new());
-    let query = ScanQuery::from_field_masks(vec![FieldMask::Exact(FieldPath::from_name("v"))]);
+    let query = ScanRequest::new(Arc::new(Blueprint::compile_masks(
+        node.dtype(),
+        None,
+        &[FieldMask::Exact(FieldPath::from_name("v"))],
+    )?));
     let (plan, _) = expand_query(&node, query, &sched, &file)?;
     assert_eq!(plan.row_count(), ROWS as u64);
 
@@ -172,7 +180,11 @@ fn unknown_length_file_projecting_some_columns_fits_the_table() -> VortexResult<
     let (sched, id) = scheduler_with(None);
     let node =
         ParquetLazyFileNode::with_unknown_len(id, table_dtype(PType::I32), ParquetSession::new());
-    let query = ScanQuery::from_field_masks(vec![FieldMask::Exact(FieldPath::from_name("id"))]);
+    let query = ScanRequest::new(Arc::new(Blueprint::compile_masks(
+        node.dtype(),
+        None,
+        &[FieldMask::Exact(FieldPath::from_name("id"))],
+    )?));
     let err = expand_query(&node, query, &sched, &file).map(|_| ());
     assert!(
         err.as_ref()
@@ -188,14 +200,22 @@ fn lazy_file_prunes_only_when_the_request_can_compact_rows() -> VortexResult<()>
     let (sched, id) = scheduler_with(None);
     let dtype = table_dtype(PType::I64);
     let filter = gt_eq(col("id"), lit(ROWS / 2)).bind(&dtype)?;
-    let query = ScanQuery::new(vec![filter], None, vec![FieldMask::All]);
+    let query = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))));
     let node = ParquetLazyFileNode::with_unknown_len(id, dtype, ParquetSession::new());
 
     // The first row group cannot match. Dropping it would shift the second
     // group's file ordinals under an enclosing delete mask.
     let (pruned, _) = expand_query(&node, query.clone(), &sched, &file)?;
     assert_eq!(pruned.row_count(), ROWS as u64 / 2);
-    let (aligned, _) = expand_query(&node, query.with_row_restriction(), &sched, &file)?;
+    let (aligned, _) = expand_query(
+        &node,
+        query.with_needs(ScanNeeds {
+            row_address: true,
+            ..ScanNeeds::default()
+        }),
+        &sched,
+        &file,
+    )?;
     assert_eq!(aligned.row_count(), ROWS as u64);
     Ok(())
 }
@@ -220,7 +240,7 @@ fn preloaded_footer_defers_bloom_and_page_reads() -> VortexResult<()> {
     let (sched, id) = scheduler_with(Some(len));
     let dtype = table_dtype(PType::I64);
     let filter = eq(col("id"), lit(42_i64)).bind(&dtype)?;
-    let query = ScanQuery::new(vec![filter], None, vec![FieldMask::All]);
+    let query = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))));
     let node = ParquetLazyFileNode::with_preloaded_footer(
         id,
         len,

@@ -94,11 +94,7 @@ impl SchemaProjection {
 
     /// Supply the physical inputs, keeping the output and any residual
     /// predicate above the projection. Missing fields are constants.
-    pub(crate) fn input_query(
-        &self,
-        query: &ScanQuery,
-        filters: Vec<BoundExpression>,
-    ) -> ScanQuery {
+    pub(crate) fn input_query(&self, query: &ScanQuery, prune: bool) -> ScanQuery {
         let mut masks = query.field_masks().to_vec();
         if let DType::Struct(fields, _) = &self.physical {
             masks.retain(|mask| match mask {
@@ -109,10 +105,20 @@ impl SchemaProjection {
                 },
             });
         }
-        ScanQuery::from_field_masks(masks)
-            .with_filters(filters)
-            .with_has_opaque_filters(true)
-            .with_compaction_allowed(query.compaction_allowed())
+        let predicates = query
+            .row_predicates()
+            .iter()
+            .filter(|p| {
+                prune
+                    && FieldMaskOps::unchanged_inputs(&p.expression, &[&self.table, &self.physical])
+            })
+            .filter_map(|p| {
+                rebind_bound_expr_to_dtype(&p.expression, &self.physical)
+                    .ok()
+                    .map(|expr| p.rebind(expr))
+            })
+            .collect();
+        query.inputs(masks.into(), predicates)
     }
 
     pub(crate) const fn table_dtype(&self) -> &DType {
@@ -302,20 +308,7 @@ impl PartitionSource for ProjectedPartitions {
         let projection = &self.projection;
         let input = query
             .filter(|_| projection.mappings.is_some())
-            .map(|query| {
-                let filters = query
-                    .filters()
-                    .iter()
-                    .filter(|expr| {
-                        FieldMaskOps::unchanged_inputs(
-                            expr,
-                            &[&projection.table, &projection.physical],
-                        )
-                    })
-                    .filter_map(|expr| rebind_bound_expr_to_dtype(expr, &projection.physical).ok())
-                    .collect();
-                projection.input_query(query, filters)
-            });
+            .map(|query| projection.input_query(query, true));
         projection.apply(&self.source.materialize(idx, input.as_ref())?)
     }
 }

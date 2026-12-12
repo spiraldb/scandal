@@ -214,7 +214,7 @@ pub(crate) fn execute_decode_lease(
         return Ok(DecodedOutput::Empty);
     }
 
-    match runtime.bindings.blueprint.emit.clone() {
+    match runtime.bindings.blueprint.emit().clone() {
         Emit::Project(proj_expr) => {
             let arr = if is_direct_projection(&proj_expr, decoded.dtype()) {
                 decoded

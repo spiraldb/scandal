@@ -375,9 +375,8 @@ impl VortexLayoutLowerer for ChunkedLowerer {
                             && let Some(sq) = cx.scan_query()
                             && !sq.has_opaque_filters()
                         {
-                            sub_cx = sub_cx.with_scan_query(Some(Arc::new(
-                                sq.clone().with_has_opaque_filters(true),
-                            )));
+                            sub_cx = sub_cx
+                                .with_scan_query(Some(Arc::new(sq.clone().under_parent_filter())));
                         }
                         children.push(sub_cx.lower(&child_layout)?);
                     }
@@ -414,8 +413,8 @@ impl VortexLayoutLowerer for ChunkedLowerer {
                     && let Some(sq) = cx.scan_query()
                     && !sq.has_opaque_filters()
                 {
-                    sub_cx = sub_cx
-                        .with_scan_query(Some(Arc::new(sq.clone().with_has_opaque_filters(true))));
+                    sub_cx =
+                        sub_cx.with_scan_query(Some(Arc::new(sq.clone().under_parent_filter())));
                 }
                 children.push(sub_cx.lower(child)?);
             }

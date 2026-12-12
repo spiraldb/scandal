@@ -6,8 +6,7 @@ use vortex_array::dtype::DType;
 
 use super::ScanRequest;
 use crate::compile::QueryMasks;
-use crate::compile::mask::rebind_bound_expr_to_dtype;
-use crate::plan::FieldMaskOps;
+use crate::plan::{LayoutPredicate, PredicateId, ScanQuery};
 
 use crate::compile::{Blueprint, CompiledConjunct, EvidenceEvaluator};
 
@@ -18,95 +17,89 @@ pub(super) struct OpenPredicates {
 }
 
 impl OpenPredicates {
-    /// Static roots borrow compiled predicates directly. A live predicate is
-    /// captured once, before deriving either the format view or its proofs.
+    /// Build the static subset alongside the active generation. Only the
+    /// original Blueprint ordinal identifies a live predicate after narrowing.
+    fn collect(
+        bp: &Blueprint,
+        bindings: impl IntoIterator<Item = (usize, CompiledConjunct)>,
+    ) -> Self {
+        let mut all = Vec::new();
+        let mut static_only = None;
+        for (slot, bound) in bindings {
+            if bp.dyn_updates()[slot].is_some() {
+                static_only.get_or_insert_with(|| all.clone());
+            } else if let Some(kept) = &mut static_only {
+                kept.push(bound.clone());
+            }
+            all.push(bound);
+        }
+        Self { all, static_only }
+    }
+
+    /// A snapshot or schema-local rewrite can refute a region. Neither
+    /// can discharge a table predicate for a subsequent generation.
+    fn pruning_only(mut bound: CompiledConjunct) -> CompiledConjunct {
+        bound.satisfy_proof = None;
+        bound.single_col_satisfy = None;
+        bound.single_path_satisfy = None;
+        bound
+    }
+
     pub(super) fn snapshot(bp: &Blueprint) -> Option<Arc<Self>> {
         let updates = bp.dyn_updates();
         if updates.iter().all(Option::is_none) {
             return None;
         }
         let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
-        let mut static_only = Vec::new();
-        let mut all = Vec::with_capacity(bp.conjuncts.len());
-        for (slot, conjunct) in bp.conjuncts.iter().enumerate() {
-            if updates[slot].is_none() {
-                static_only.push(conjunct.clone());
-                all.push(conjunct.clone());
-                continue;
-            }
-            let expr = Blueprint::snapshot_dynamic_expr(&conjunct.eval);
-            let mut bound = Blueprint::compile_single_conjunct(
-                expr,
-                conjunct.filter_cols.clone(),
-                None,
-                &mut ctx,
-            );
-            // A snapshot may refute a zone. It cannot discharge a live predicate.
-            bound.satisfy_proof = None;
-            bound.single_col_satisfy = None;
-            bound.single_path_satisfy = None;
-            all.push(bound);
-        }
-        Some(Arc::new(Self {
-            all,
-            static_only: Some(static_only),
-        }))
+        let bindings = bp.conjuncts().iter().enumerate().map(|(slot, c)| {
+            let bound = if updates[slot].is_some() {
+                Self::pruning_only(Blueprint::compile_single_conjunct(
+                    Blueprint::snapshot_dynamic_expr(&c.eval),
+                    c.filter_cols.clone(),
+                    None,
+                    &mut ctx,
+                ))
+            } else {
+                c.clone()
+            };
+            (slot, bound)
+        });
+        Some(Arc::new(Self::collect(bp, bindings)))
     }
 
-    /// Keep each independently valid predicate, even if a sibling field
-    /// needs a cast or a default. A successful rebind alone is insufficient:
-    /// changing integer widths could change the meaning of an expression.
-    pub(super) fn for_file(request: &ScanRequest, file: &DType) -> Self {
-        if !request.allows_open_pruning() || request.open_conjuncts().is_empty() {
+    pub(super) fn for_file(request: &ScanRequest, file: &DType, inputs: &ScanQuery) -> Self {
+        if inputs.row_predicates().is_empty() {
             return Self::default();
         }
         let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
-        let mut rebind = |filters: &[CompiledConjunct]| {
-            filters
-                .iter()
-                .filter_map(|c| {
-                    if !FieldMaskOps::unchanged_inputs(&c.eval, &[file]) {
-                        return None;
-                    }
-                    let eval = rebind_bound_expr_to_dtype(&c.eval, file).ok()?;
-                    let masks = QueryMasks::referenced_field_masks(&eval);
-                    let cols = QueryMasks::masks_to_col_mask(&masks, Some(file));
-                    let mut bound = Blueprint::compile_single_conjunct(eval, cols, None, &mut ctx);
-                    // File predicates are only pruning hints. The table owns
-                    // discharge, including dependencies on live generations.
-                    bound.satisfy_proof = None;
-                    bound.single_col_satisfy = None;
-                    bound.single_path_satisfy = None;
-                    Some(bound)
-                })
-                .collect()
-        };
-        Self {
-            all: rebind(request.open_conjuncts()),
-            static_only: request
-                .has_open_dynamic_conjuncts()
-                .then(|| rebind(request.static_conjuncts())),
-        }
+        let bindings = inputs.row_predicates().iter().filter_map(|predicate| {
+            let PredicateId::Filter(slot) = predicate.id else {
+                return None;
+            };
+            let masks = QueryMasks::referenced_field_masks(&predicate.expression);
+            let cols = QueryMasks::masks_to_col_mask(&masks, Some(file));
+            let bound = Blueprint::compile_single_conjunct(
+                predicate.expression.clone(),
+                cols,
+                None,
+                &mut ctx,
+            );
+            Some((slot, Self::pruning_only(bound)))
+        });
+        Self::collect(&request.blueprint, bindings)
     }
 
-    /// Slots are ordinals in compiled order. Never recover them from an
-    /// expression, which may appear more than once or change with a generation.
-    pub(super) fn residual(
-        bp: &Blueprint,
-        snapshot: &[CompiledConjunct],
-        slots: &[usize],
-    ) -> Arc<Self> {
-        let updates = bp.dyn_updates();
-        let mut all = Vec::new();
-        let mut static_only = None;
-        for &slot in slots {
-            if updates[slot].is_some() {
-                static_only.get_or_insert_with(|| all.clone());
-            } else if let Some(kept) = &mut static_only {
-                kept.push(snapshot[slot].clone());
-            }
-            all.push(snapshot[slot].clone());
-        }
-        Arc::new(Self { all, static_only })
+    pub(super) fn residual(request: &ScanRequest, predicates: &[LayoutPredicate]) -> Arc<Self> {
+        let snapshot = request.open_conjuncts();
+        debug_assert_eq!(snapshot.len(), request.blueprint.conjuncts().len());
+        let bindings = predicates.iter().filter_map(|predicate| {
+            let PredicateId::Filter(slot) = predicate.id else {
+                return None;
+            };
+            let bound = &snapshot[slot];
+            debug_assert_eq!(bound.eval, predicate.expression);
+            Some((slot, bound.clone()))
+        });
+        Arc::new(Self::collect(&request.blueprint, bindings))
     }
 }

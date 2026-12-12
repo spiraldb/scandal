@@ -13,7 +13,7 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::arrays::StructArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
-use vortex_array::expr::{BoundExpression, ExactBoundExpr};
+use vortex_array::expr::ExactBoundExpr;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_file::SegmentSpec;
 use vortex_layout::layouts::chunked::ChunkedLayout;
@@ -23,12 +23,10 @@ use vortex_mask::Mask;
 use vortex_scan::plan::Zoned as ScanZonedPlan;
 use vortex_session::VortexSession;
 
-use scandal::compile::{EvidenceEvaluator, ZoneStats};
+use scandal::compile::ZoneStats;
 use scandal::io::ObjectId;
 use scandal::morsel::CanonicalSlots;
-use scandal::plan::{
-    DynamicExprUpdates, Emit, FieldId, FieldMask, PinnedArcKey, Plan, ScanQuery, ShareId,
-};
+use scandal::plan::{Emit, FieldId, FieldMask, PinnedArcKey, Plan, ScanQuery, ShareId};
 
 use super::leaf::FlatLowerer;
 use super::list_pack::{ListLowerer, ListViewLowerer};
@@ -647,8 +645,6 @@ pub struct VortexSharedState {
     zoned_agg_fns: RwLock<FxHashMap<usize, CachedZonedAggFnsEntry>>,
     #[allow(clippy::mutable_key_type)]
     zone_proof_cache: RwLock<FxHashMap<(ObjectId, u32, ExactBoundExpr), Mask>>,
-    #[allow(clippy::mutable_key_type)]
-    zone_prunable_filters: RwLock<FxHashMap<ExactBoundExpr, bool>>,
     decoded_segments: Arc<DecodedSegmentCache>,
     decoded_zone_stats: Arc<DecodedZoneStatsCache>,
     canonical_slots: Arc<CanonicalSlots>,
@@ -697,7 +693,6 @@ impl VortexSharedState {
             morsel_windows: RwLock::new(FxHashMap::default()),
             zoned_agg_fns: RwLock::new(FxHashMap::default()),
             zone_proof_cache: RwLock::new(FxHashMap::default()),
-            zone_prunable_filters: RwLock::new(FxHashMap::default()),
             decoded_segments: Arc::new(DecodedSegmentCache::new()),
             decoded_zone_stats: Arc::new(DecodedZoneStatsCache::new()),
             canonical_slots: Arc::new(CanonicalSlots::new()),
@@ -1039,28 +1034,6 @@ impl VortexSharedState {
             .or_insert(mask);
     }
 
-    /// Memoizes whether a narrowed filter conjunct can prune or satisfy `ZonedLayout` zones so
-    /// `EvidenceEvaluator::compile_falsify_with_session` / `compile_satisfy_with_session` runs at
-    /// most once per distinct narrowed filter expression per file instead of once per morsel.
-    #[must_use]
-    #[allow(clippy::mutable_key_type)]
-    pub fn is_zone_prunable_filter(&self, expr: &BoundExpression, session: &VortexSession) -> bool {
-        if DynamicExprUpdates::new(expr).is_some() {
-            return true;
-        }
-        let key = ExactBoundExpr(expr.clone());
-        if let Some(&cached) = self.zone_prunable_filters.read().get(&key) {
-            return cached;
-        }
-        let prunable = EvidenceEvaluator::compile_falsify_with_session(expr, session).is_some()
-            || EvidenceEvaluator::compile_satisfy_with_session(expr, session).is_some();
-        self.zone_prunable_filters
-            .write()
-            .entry(key)
-            .or_insert(prunable);
-        prunable
-    }
-
     /// Looks up a preloaded raw segment buffer by `segment_id` (falling back to single-file `preloaded_segments`).
     #[must_use]
     pub fn get_preloaded(&self, segment_id: u32) -> Option<BufferHandle> {
@@ -1330,9 +1303,9 @@ impl<'a> VortexLowerCx<'a> {
         if matches!(q.output(), Some(Emit::Aggregate(_) | Emit::GroupBy { .. })) {
             return false;
         }
-        !q.filters()
-            .iter()
-            .any(|f| self.shared_state.is_zone_prunable_filter(f, self.session))
+        // The scan planner decides which proofs to compile and evaluate.
+        // A format only needs to preserve the opportunity for a residual.
+        !q.needs_predicate_evidence()
     }
 
     /// Attaches an optional `[lo..hi)` row window and shared state for morsel-partitioned lowering.

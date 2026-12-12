@@ -260,7 +260,7 @@ impl IcebergSnapshotNode {
     fn is_pruned_by_query_filters(
         &self,
         entry: &DataFileEntry,
-        filters: &[BoundExpression],
+        filters: &[scandal::compile::CompiledConjunct],
         io: &mut IoCx<'_>,
     ) -> bool {
         if filters.is_empty() || (entry.min_key.is_none() && entry.max_key.is_none()) {
@@ -303,9 +303,9 @@ impl IcebergSnapshotNode {
         let bounds = ev.zone_bounds();
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         for filter in filters {
-            if let Some(proof) = EvidenceEvaluator::compile_falsify(filter)
+            if let Some(proof) = &filter.falsify_proof
                 && let Some(Ok(mask)) =
-                    EvidenceEvaluator::eval_proof_now(&proof, &ev, &bounds, io, &mut ctx)
+                    EvidenceEvaluator::eval_compiled_proof_now(proof, &ev, &bounds, io, &mut ctx)
                 && !mask.is_empty()
                 && mask.value(0)
             {
@@ -339,7 +339,7 @@ impl IcebergSnapshotNode {
         // Phase 2: Prune data files via file-level min/max stats before attaching DeleteSource.
         let mut surviving = Vec::new();
         for f in &self.files {
-            if prune && self.is_pruned_by_query_filters(f, query.filters(), io) {
+            if prune && self.is_pruned_by_query_filters(f, file.open_conjuncts(), io) {
                 continue;
             }
 

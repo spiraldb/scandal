@@ -17,9 +17,10 @@ use crate::format::ScanRequest;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::RowSet;
 use crate::plan::{
-    AggRequest, ColMask, DeleteSource, NodeTask, Plan, PreloadedDeletes, RowSequence, RowSpan,
+    AggRequest, DeleteSource, NodeTask, Plan, PreloadedDeletes, RowSequence, RowSpan,
     SeekGranularity, SelectedPartition,
 };
+use crate::scan::OrderMode;
 use crate::sync::{WaitQueue, Waiter};
 
 use super::prune::IndexedPruneDriver;
@@ -133,6 +134,7 @@ enum SplitterPhase {
         root_plan: Arc<Plan>,
     },
     Expanding {
+        request: Arc<ScanRequest>,
         slots: Vec<FrontierSlot>,
         source_count: Option<usize>,
     },
@@ -158,7 +160,6 @@ pub struct Splitter {
     target_splits: usize,
     scheduler: Arc<IoScheduler>,
     request: Option<Arc<ScanRequest>>,
-    cols: Option<ColMask>,
     child_sources: Vec<Arc<str>>,
     lazy_expansion: LazyExpansion,
     respect_seek_granularity: bool,
@@ -180,7 +181,6 @@ impl Splitter {
             target_splits: target_splits.max(1),
             scheduler: Arc::new(IoScheduler::new(IoLimits::default(), None)),
             request: None,
-            cols: None,
             child_sources: Vec::new(),
             lazy_expansion: LazyExpansion::ToConcretePlans,
             respect_seek_granularity: true,
@@ -198,28 +198,11 @@ impl Splitter {
         self
     }
 
-    /// Attaches a compiled [`Blueprint`] to prune dead files and zones before balancing splits.
+    /// Bind the query used for physical expansion and pruning. One snapshot
+    /// governs the entire split, including children opened after an I/O wait.
     #[must_use]
-    pub fn with_blueprint(mut self, blueprint: Arc<Blueprint>) -> Self {
-        let Some(request) = self.request.take() else {
-            return self.with_request(Arc::new(ScanRequest::new(blueprint)));
-        };
-        let request = Arc::unwrap_or_clone(request).with_blueprint(blueprint);
-        self.with_request(Arc::new(request))
-    }
-
-    /// Expands lazy nodes for `request` (without its deletes, which address the rows of the
-    /// node the request was made for), pruning with its blueprint.
-    #[must_use]
-    pub fn with_request(mut self, request: Arc<ScanRequest>) -> Self {
-        self.request = Some(request);
-        self
-    }
-
-    /// Overrides the `ColMask` passed into `LazyNode::expand` when no `Blueprint` is set.
-    #[must_use]
-    pub fn with_cols(mut self, cols: ColMask) -> Self {
-        self.cols = Some(cols);
+    pub fn with_request(mut self, request: impl Into<Arc<ScanRequest>>) -> Self {
+        self.request = Some(request.into());
         self
     }
 
@@ -295,19 +278,46 @@ impl Splitter {
                 std::mem::replace(&mut self.phase, SplitterPhase::Done)
         {
             let total = Self::require_extent(&root_plan)?;
+            let mut root = self
+                .request
+                .take()
+                .map(Arc::unwrap_or_clone)
+                .unwrap_or_else(|| {
+                    ScanRequest::new(Arc::new(Blueprint::project_all(root_plan.dtype(), None)))
+                });
+            root.spec.needs.row_address = true;
+            if let Err(message) = root.bind_root(&root_plan, OrderMode::Unordered) {
+                vortex_bail!("{message}");
+            }
             if total == 0 {
                 return Ok(SplitProgress::Done(Vec::new()));
             }
-            let (slots, source_count) = self.seed_initial_slots(&root_plan, total)?;
+            // Transfer file-relative deletes exactly once into the split's
+            // physical domain. Descending into a child cannot reapply them.
+            let plan = if let Some(deletes) = root.spec.deletes.take() {
+                Arc::new(Plan::Deleted {
+                    data: root_plan,
+                    deletes,
+                })
+            } else {
+                root_plan
+            };
+            let request = Arc::new(
+                crate::format::Expansion::snapshot(&root, plan.dtype())
+                    .residual(&root.blueprint.residuals(&[]), false)
+                    .into_request(),
+            );
+            let (slots, source_count) = self.seed_initial_slots(&plan, total, &request)?;
             self.phase = SplitterPhase::Expanding {
+                request,
                 slots,
                 source_count,
             };
         }
 
-        let expand_cols = self.cols.clone().unwrap_or_else(ColMask::all);
         loop {
             let SplitterPhase::Expanding {
+                ref request,
                 ref mut slots,
                 source_count,
             } = self.phase
@@ -324,8 +334,7 @@ impl Splitter {
                 slots,
                 self.target_splits,
                 self.lazy_expansion,
-                self.request.as_deref(),
-                &expand_cols,
+                request,
                 &self.scheduler,
                 &mut self.stats,
             )?;
@@ -443,15 +452,17 @@ impl Splitter {
         &self,
         root_plan: &Arc<Plan>,
         total: u64,
+        request: &ScanRequest,
     ) -> VortexResult<(Vec<FrontierSlot>, Option<usize>)> {
         if let Plan::RowSequence(seq) = root_plan.as_ref()
             && !self.child_sources.is_empty()
             && self.child_sources.len() == seq.region_count()
         {
             let mut out = Vec::with_capacity(seq.region_count());
+            let view = request.query_for(root_plan.dtype());
             for part in seq.selected(&RowSet::from_range(0..total)) {
                 let part = part?;
-                let child = part.materialize(None)?;
+                let child = part.materialize(Some(&view))?;
                 if child.is_proven_empty() {
                     continue;
                 }
@@ -494,13 +505,11 @@ impl Splitter {
         slots: &mut Vec<FrontierSlot>,
         target_splits: usize,
         lazy_policy: LazyExpansion,
-        request: Option<&ScanRequest>,
-        expand_cols: &ColMask,
+        request: &Arc<ScanRequest>,
         scheduler: &Arc<IoScheduler>,
         stats: &mut SplitterStats,
     ) -> VortexResult<()> {
-        let blueprint = request.map(|req| &req.blueprint);
-        let has_filters = blueprint.is_some_and(|bp| !bp.conjuncts.is_empty());
+        let has_filters = !request.open_conjuncts().is_empty();
         // Loop synchronously to flatten row sequences and peel `Deleted` / `Zoned` wrappers
         // until every slot is either an active async task or `Ready`.
         loop {
@@ -557,12 +566,13 @@ impl Splitter {
                                 stats.pruned_rows.saturating_add(seg.estimated_rows);
                             continue;
                         }
-                        let bound = request.map(|req| {
-                            crate::format::Expansion::snapshot(req, lazy.dtype())
-                                .residual(&req.blueprint.residuals(&[]), seg.has_deletes())
-                        });
-                        if let Some(query) = &bound
-                            && lazy.prune(query) == crate::plan::PruneDecision::Prune
+                        let bound = if seg.has_deletes() {
+                            Arc::new(request.for_window(lazy.dtype()))
+                        } else {
+                            Arc::clone(request)
+                        };
+                        if lazy.prune(&bound.query_for(lazy.dtype()))
+                            == crate::plan::PruneDecision::Prune
                         {
                             changed = true;
                             stats.segments_pruned += 1;
@@ -575,31 +585,9 @@ impl Splitter {
                         } else {
                             changed = true;
                             stats.lazy_expansions += 1;
-                            let mut base = match bound {
-                                Some(region) => region.into_request().after_file_expansion(),
-                                None => {
-                                    // An empty projection still produces rows. An
-                                    // empty pruning-only query means no work.
-                                    let Ok(bp) =
-                                        Blueprint::compile(lazy.dtype(), None, expand_cols.clone())
-                                    else {
-                                        next.push(FrontierSlot::Ready(seg));
-                                        continue;
-                                    };
-                                    let request = ScanRequest::new(Arc::new(bp));
-                                    if seg.has_deletes() {
-                                        request.for_window(lazy.dtype())
-                                    } else {
-                                        request
-                                    }
-                                }
-                            };
-                            // Split ranges always address the original physical file, even
-                            // when this query has no delete vector.
-                            base.spec.needs.row_address = true;
                             let task = NodeTask::new(
                                 Arc::clone(lazy),
-                                base,
+                                bound,
                                 scheduler,
                                 |node, q, io_cx| node.expand(q, io_cx),
                             );
@@ -644,12 +632,11 @@ impl Splitter {
                         }
                     }
                     Plan::Indexed { data, evidence } => {
-                        if let Some(bp) = blueprint
-                            && !bp.conjuncts.is_empty()
+                        if has_filters
                             && let Some(driver) = IndexedPruneDriver::start(
                                 Arc::clone(evidence),
                                 data,
-                                Arc::clone(bp),
+                                Arc::clone(request),
                                 scheduler,
                             )
                         {
@@ -660,7 +647,7 @@ impl Splitter {
                                 data: Arc::clone(data),
                                 driver: Box::new(driver),
                             });
-                        } else if blueprint.is_some_and(|bp| bp.is_aggregate())
+                        } else if request.blueprint.is_aggregate()
                             && seg.estimated_rows <= ideal_split_rows
                             && !Self::contains_unresolved_inner(data, false, !can_stop_lazy)
                         {
@@ -738,9 +725,16 @@ impl Splitter {
                             if let Some(deleted) = &seg.deleted {
                                 live = live.difference(deleted);
                             }
+                            let view = if seg.has_deletes() {
+                                request
+                                    .for_window(seg.plan.dtype())
+                                    .query_for(seg.plan.dtype())
+                            } else {
+                                request.query_for(seg.plan.dtype())
+                            };
                             for part in seq.selected(&live) {
                                 let part = part?;
-                                let child = part.materialize(None)?;
+                                let child = part.materialize(Some(&view))?;
                                 if !child.is_proven_empty() {
                                     Self::push_child(&seg, child, &part, &mut next);
                                 }

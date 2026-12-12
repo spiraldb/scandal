@@ -118,8 +118,7 @@ pub use passthrough_writer::{
     PassthroughWriteResult, PassthroughWriteStats, VortexPassthroughWriter,
 };
 pub use query_plan::{
-    DEFAULT_QUERY_PLAN_CACHE_CAPACITY, SelectionDeletes, VortexLazyTableFile, VortexQueryPlan,
-    VortexQueryPlanCache, builtin_lowerer_registry, selection_to_deletes,
+    SelectionDeletes, VortexLazyTableFile, builtin_lowerer_registry, selection_to_deletes,
 };
 pub use registry::{
     DEFAULT_PINNED_DECODED_BUDGET_BYTES, DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES,

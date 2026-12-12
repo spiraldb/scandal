@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Subtree-scoped [`ScanQuery`] (`filters` + `Option<Emit>` + `field_masks`).
-//!
-//! Unifies root and nested layout lowering around one vocabulary ([`BoundExpression`] filters,
-//! [`Emit`] output mode `Project | Aggregate | GroupBy`, and [`FieldMask`]s), narrowing cleanly as
-//! layout lowering steps into `Struct` fields and `List` elements.
+//! Scoped layout demand derived from a compiled Blueprint and one execution
+//! snapshot. Lowering can narrow demand but cannot create a new root binding.
 
 use std::sync::Arc;
 
 use vortex_array::aggregate_fn::fns::sum::Sum;
-use vortex_session::VortexSession;
 
-use crate::compile::evidence::{CompiledProof, EvidenceEvaluator};
+use crate::compile::CompiledConjunct;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::dtype::{DType, Field, FieldMask, FieldName, FieldNames, FieldPath, Nullability};
 use vortex_array::expr::BoundExpression;
@@ -36,57 +32,74 @@ use vortex_functions::select::Select;
 use crate::compile::Blueprint;
 use crate::plan::{AggRequest, Emit, FieldMaskOps, UnnestSpec};
 
-/// Subtree-scoped query descriptor forwarded through layout lowering at every tree depth.
-///
-/// # `List` Element Filter Semantics
-///
-/// When narrowed through [`ScanQuery::narrow_list_elements`] / [`ScanQuery::narrow_list_elements_for_layout`],
-/// element `filters` (derived from `ListContains` or `ListTransform`) represent **existential
-/// zone-pruning predicates only** (e.g. falsifying dead element zones where zero elements match, or
-/// substituting constant witness zones when `output == None`). Custom element lowerers **must
-/// never** drop or compact individual element rows out of `Plan::List::elements`, because
-/// `Plan::List::offsets` indexes into the uncompacted element coordinate space.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ScanQuery {
-    pub(crate) filters: Vec<BoundExpression>,
-    pub(crate) output: Option<Emit>,
-    pub(crate) field_masks: Vec<FieldMask>,
-    /// `true` when an ancestor filter conjunct (e.g. a sibling predicate `country = 'US'` or
-    /// cross-column predicate `a.x < b.y`), outer list window, nullable list validity, or
-    /// `ListView` layout restricts which rows of this subtree participate in the parent query
-    /// without being represented in `self.filters`.
-    pub(crate) has_opaque_filters: bool,
-    /// Pure-element zone-pruning predicate carried down `UnnestSpec::list_path` after
-    /// `narrow_struct_field` lowers `Emit::Unnest` to `Emit::Project` (`P0-6`), so
-    /// [`Self::narrow_list_elements_for_layout`] still attaches element zone evidence on
-    /// `ListLayout::elements`.
-    unnest_element_filter: Option<(FieldPath, BoundExpression)>,
-    /// `true` when an enclosing node (`Plan::Deleted`, `Plan::List::elements`, etc.) requires
-    /// uncompacted row coordinates so downstream lowerers must not drop/compact rows.
-    disallow_compaction: bool,
+/// Identity in compiled order. Never use a position in a residual slice as
+/// a Blueprint ordinal. An unnest predicate has a separate coordinate space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PredicateId {
+    Filter(usize),
+    Unnest(usize),
 }
 
-fn extract_unnest_element_filter(
-    output: &Option<Emit>,
-    snapshot_dynamic: bool,
-) -> Option<(FieldPath, BoundExpression)> {
-    let Some(Emit::Unnest(spec)) = output else {
-        return None;
-    };
-    let ef = spec.element_filter.as_ref()?;
-    let expr = if snapshot_dynamic {
-        Blueprint::snapshot_dynamic_expr(ef)
-    } else {
-        ef.clone()
-    };
-    Some((spec.list_path.clone(), expr))
+/// A local expression paired with the identity of its source obligation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutPredicate {
+    pub id: PredicateId,
+    pub expression: BoundExpression,
+}
+
+impl LayoutPredicate {
+    pub(crate) fn rebind(&self, expression: BoundExpression) -> Self {
+        Self {
+            id: self.id,
+            expression,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Coordinates {
+    Rows,
+    Positioned,
+    Elements,
+}
+
+/// A read-only view of the demand on a physical subtree. It can only be
+/// derived from an execution or narrowed from an existing view. It cannot
+/// start a scan or authorize discharging a predicate at its parent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanQuery {
+    predicates: Arc<[LayoutPredicate]>,
+    output: Option<Arc<Emit>>,
+    field_masks: Arc<[FieldMask]>,
+    has_opaque_filters: bool,
+    unnest: Option<(FieldPath, Arc<[LayoutPredicate]>)>,
+    coordinates: Coordinates,
 }
 
 impl ScanQuery {
-    /// Predicates expressed in this subtree's coordinates.
+    /// Row predicates never include a condition on a list witness.
     #[must_use]
-    pub fn filters(&self) -> &[BoundExpression] {
-        &self.filters
+    pub fn row_predicates(&self) -> &[LayoutPredicate] {
+        match self.coordinates {
+            Coordinates::Elements => &[],
+            _ => &self.predicates,
+        }
+    }
+
+    /// Evidence about a witness can reject a parent list only after covering
+    /// all of its elements. It never authorizes deleting individual elements.
+    #[must_use]
+    pub fn element_hints(&self) -> &[LayoutPredicate] {
+        match self.coordinates {
+            Coordinates::Elements => &self.predicates,
+            _ => &[],
+        }
+    }
+
+    /// Preserve evidence even for element hints that cannot select rows.
+    #[must_use]
+    pub fn needs_predicate_evidence(&self) -> bool {
+        !self.predicates.is_empty() || self.unnest.is_some()
     }
 
     /// Fields needed to evaluate this subtree.
@@ -98,7 +111,7 @@ impl ScanQuery {
     /// Output requested here, or `None` for a filter-only subtree.
     #[must_use]
     pub fn output(&self) -> Option<&Emit> {
-        self.output.as_ref()
+        self.output.as_deref()
     }
 
     /// Whether ancestor restrictions are missing from the local predicates.
@@ -111,137 +124,83 @@ impl ScanQuery {
     /// Wildcards still select all physical fields in the wrapped layout.
     #[must_use]
     pub fn without_virtual_field_mask(mut self, name: &str) -> Self {
-        self.field_masks.retain(|mask| match mask {
+        let mut masks = self.field_masks.to_vec();
+        masks.retain(|mask| match mask {
             FieldMask::All => true,
             FieldMask::Exact(path) | FieldMask::Prefix(path) => {
                 !matches!(path.parts().first(), Some(Field::Name(field)) if field.as_ref() == name)
             }
         });
+        self.field_masks = masks.into();
         self
-    }
-
-    /// Discover layout dependencies even when a dynamic predicate currently
-    /// snapshots to a literal. Execution still needs a generation-specific view.
-    #[must_use]
-    pub fn for_layout_discovery(blueprint: &Blueprint, root_dtype: &DType) -> Self {
-        let mut query = Self::from_blueprint(blueprint, root_dtype);
-        for ((filter, conjunct), updates) in query
-            .filters
-            .iter_mut()
-            .zip(blueprint.conjuncts())
-            .zip(blueprint.dyn_updates().iter())
-        {
-            if updates.is_some() && filter.is::<Literal>() {
-                *filter = conjunct.eval.clone();
-            }
-        }
-        query
-    }
-
-    /// Creates a new [`ScanQuery`] from explicit `filters`, `output`, and `field_masks`.
-    #[must_use]
-    pub fn new(
-        filters: Vec<BoundExpression>,
-        output: Option<Emit>,
-        field_masks: Vec<FieldMask>,
-    ) -> Self {
-        let unnest_element_filter = extract_unnest_element_filter(&output, false);
-        Self {
-            filters,
-            output,
-            field_masks,
-            has_opaque_filters: false,
-            unnest_element_filter,
-            disallow_compaction: false,
-        }
-    }
-
-    /// Creates a [`ScanQuery`] carrying only `field_masks` (`filters = []`, `output = None`).
-    #[must_use]
-    pub fn from_field_masks(field_masks: Vec<FieldMask>) -> Self {
-        Self {
-            filters: Vec::new(),
-            output: None,
-            field_masks,
-            has_opaque_filters: false,
-            unnest_element_filter: None,
-            disallow_compaction: false,
-        }
-    }
-
-    /// Builds the root [`ScanQuery`] from a compiled [`Blueprint`] and `root_dtype`, snapshotting
-    /// any live `DynamicComparison` or `DynamicExpression` conjuncts into their current concrete
-    /// [`BoundExpression`]s at expansion time.
-    #[must_use]
-    pub fn from_blueprint(blueprint: &Blueprint, root_dtype: &DType) -> Self {
-        Self::from_snapshots(
-            blueprint,
-            root_dtype,
-            blueprint
-                .conjuncts
-                .iter()
-                .map(|c| Blueprint::snapshot_dynamic_expr(&c.eval))
-                .collect(),
-        )
     }
 
     pub(crate) fn from_snapshots(
         blueprint: &Blueprint,
         root_dtype: &DType,
-        filters: Vec<BoundExpression>,
+        snapshot: &[CompiledConjunct],
     ) -> Self {
-        let output = Some(blueprint.emit.clone());
-        let unnest_element_filter = extract_unnest_element_filter(&output, true);
-        let field_masks = blueprint.masks.total_cols.to_field_masks(root_dtype);
+        let unnest = match (blueprint.emit(), blueprint.compiled_unnest()) {
+            (Emit::Unnest(spec), Some(compiled)) if !compiled.elem_conjuncts.is_empty() => {
+                let predicates = compiled
+                    .elem_conjuncts
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, c)| LayoutPredicate {
+                        id: PredicateId::Unnest(slot),
+                        expression: Blueprint::snapshot_dynamic_expr(&c.eval),
+                    })
+                    .collect();
+                Some((spec.list_path.clone(), predicates))
+            }
+            _ => None,
+        };
         Self {
-            filters,
-            output,
-            field_masks,
+            predicates: snapshot
+                .iter()
+                .enumerate()
+                .map(|(slot, c)| LayoutPredicate {
+                    id: PredicateId::Filter(slot),
+                    expression: c.eval.clone(),
+                })
+                .collect(),
+            output: Some(Arc::clone(&blueprint.emit)),
+            field_masks: blueprint.masks.total_cols.to_field_masks(root_dtype).into(),
             has_opaque_filters: false,
-            unnest_element_filter,
-            disallow_compaction: false,
+            unnest,
+            coordinates: Coordinates::Rows,
         }
     }
 
-    /// Replaces `self.filters`.
-    #[must_use]
-    pub fn with_filters(mut self, filters: Vec<BoundExpression>) -> Self {
-        self.filters = filters;
-        self
+    pub(crate) fn retain_slots(&mut self, slots: impl Iterator<Item = usize>) {
+        self.predicates = slots.map(|slot| self.predicates[slot].clone()).collect();
     }
 
-    /// Compiles a falsification proof for the current filter using the caller's pruning rules.
-    pub fn falsify_proof(
+    /// The parent is responsible for projection and any remaining restrictions.
+    pub(crate) fn inputs(
         &self,
-        idx: usize,
-        session: Option<&VortexSession>,
-    ) -> Option<Arc<CompiledProof>> {
-        let filter = self.filters.get(idx)?;
-        let raw = match session {
-            Some(s) => EvidenceEvaluator::compile_falsify_with_session(filter, s),
-            None => EvidenceEvaluator::compile_falsify(filter),
-        };
-        raw.and_then(|p| CompiledProof::compile(p).ok().map(Arc::new))
+        masks: Arc<[FieldMask]>,
+        predicates: Arc<[LayoutPredicate]>,
+    ) -> Self {
+        Self {
+            predicates,
+            output: None,
+            field_masks: masks,
+            has_opaque_filters: true,
+            unnest: None,
+            coordinates: self.coordinates,
+        }
     }
 
-    /// Compiles a satisfaction proof for the current filter using the caller's pruning rules.
-    pub fn satisfy_proof(
-        &self,
-        idx: usize,
-        session: Option<&VortexSession>,
-    ) -> Option<Arc<CompiledProof>> {
-        let filter = self.filters.get(idx)?;
-        let raw = match session {
-            Some(s) => EvidenceEvaluator::compile_satisfy_with_session(filter, s),
-            None => EvidenceEvaluator::compile_satisfy(filter),
-        };
-        raw.and_then(|p| CompiledProof::compile(p).ok().map(Arc::new))
+    pub(crate) fn masked_child(&self) -> Self {
+        self.inputs(Arc::clone(&self.field_masks), Arc::from([]))
+            .with_row_restriction()
     }
 
-    /// Replaces `self.has_opaque_filters`.
+    /// Some parent rows are excluded outside this subtree.
     #[must_use]
-    pub const fn with_has_opaque_filters(mut self, has_opaque_filters: bool) -> Self {
-        self.has_opaque_filters = has_opaque_filters;
+    pub const fn under_parent_filter(mut self) -> Self {
+        self.has_opaque_filters = true;
         self
     }
 
@@ -251,27 +210,31 @@ impl ScanQuery {
     #[inline]
     #[must_use]
     pub const fn compaction_allowed(&self) -> bool {
-        !self.disallow_compaction
+        matches!(self.coordinates, Coordinates::Rows)
     }
 
     /// An enclosing selection addresses physical rows and may exclude rows even
     /// when every local filter is true. Keep their positions and defer reductions.
     #[must_use]
     pub const fn with_row_restriction(self) -> Self {
-        self.with_has_opaque_filters(true)
-            .with_compaction_allowed(false)
+        self.under_parent_filter().preserve_positions()
     }
 
     /// Keep ancestor constraints when replacing filters with a fresh snapshot.
     pub fn inherit_restrictions(&mut self, parent: &Self) {
         self.has_opaque_filters |= parent.has_opaque_filters;
-        self.disallow_compaction |= parent.disallow_compaction;
+        if matches!(parent.coordinates, Coordinates::Elements) {
+            self.coordinates = Coordinates::Elements;
+        } else if !parent.compaction_allowed() && self.compaction_allowed() {
+            self.coordinates = Coordinates::Positioned;
+        }
     }
 
-    /// Sets whether downstream lowerers/adapters may compact rows.
     #[must_use]
-    pub const fn with_compaction_allowed(mut self, allowed: bool) -> Self {
-        self.disallow_compaction = !allowed;
+    pub(crate) const fn preserve_positions(mut self) -> Self {
+        if self.compaction_allowed() {
+            self.coordinates = Coordinates::Positioned;
+        }
         self
     }
 
@@ -279,7 +242,7 @@ impl ScanQuery {
     /// `has_opaque_filters` is `false`.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.filters.is_empty()
+        self.predicates.is_empty()
             && self.output.is_none()
             && self.field_masks.is_empty()
             && !self.has_opaque_filters
@@ -288,8 +251,8 @@ impl ScanQuery {
     /// Returns the narrowed projection [`BoundExpression`] when `self.output` is `Some(Emit::Project(_))`.
     #[inline]
     #[must_use]
-    pub const fn projection(&self) -> Option<&BoundExpression> {
-        match &self.output {
+    pub fn projection(&self) -> Option<&BoundExpression> {
+        match self.output() {
             Some(Emit::Project(expr)) => Some(expr),
             None | Some(Emit::Aggregate(_) | Emit::GroupBy { .. } | Emit::Unnest(_)) => None,
         }
@@ -299,7 +262,7 @@ impl ScanQuery {
     #[inline]
     #[must_use]
     pub fn aggregates(&self) -> &[AggRequest] {
-        match &self.output {
+        match self.output() {
             Some(Emit::Aggregate(reqs) | Emit::GroupBy { aggs: reqs, .. }) => reqs,
             None | Some(Emit::Project(_) | Emit::Unnest(_)) => &[],
         }
@@ -309,7 +272,7 @@ impl ScanQuery {
     #[inline]
     #[must_use]
     pub fn group_by(&self) -> Option<(&[BoundExpression], &[AggRequest])> {
-        match &self.output {
+        match self.output() {
             Some(Emit::GroupBy { keys, aggs }) => Some((keys.as_slice(), aggs.as_slice())),
             None | Some(Emit::Project(_) | Emit::Aggregate(_) | Emit::Unnest(_)) => None,
         }
@@ -319,7 +282,7 @@ impl ScanQuery {
     #[inline]
     #[must_use]
     pub fn unnest(&self) -> Option<&UnnestSpec> {
-        match &self.output {
+        match self.output() {
             Some(Emit::Unnest(spec)) => Some(spec.as_ref()),
             None | Some(Emit::Project(_) | Emit::Aggregate(_) | Emit::GroupBy { .. }) => None,
         }
@@ -342,45 +305,46 @@ impl ScanQuery {
 
         let mut filters = Vec::new();
         let mut has_opaque_filters = self.has_opaque_filters;
-        if let Some(Emit::Unnest(spec)) = &self.output
+        if let Some(Emit::Unnest(spec)) = self.output()
             && spec.list_path.parts().first() != Some(&Field::Name(name.clone()))
         {
             // Parent row multiplicity depends on unnested list lengths, so sibling columns cannot
             // push down aggregates.
             has_opaque_filters = true;
         }
-        for f in &self.filters {
+        for predicate in self.predicates.iter() {
             let mut conjuncts = Vec::new();
-            split_and_conjuncts(f, &mut conjuncts);
+            split_and_conjuncts(&predicate.expression, &mut conjuncts);
             for c in conjuncts {
                 if let Some(narrowed) = narrow_expr_to_struct_field(c, &name, field_dtype) {
-                    push_unique(&mut filters, narrowed);
+                    filters.push(predicate.rebind(narrowed));
                 } else {
                     has_opaque_filters = true;
                 }
             }
         }
 
-        let unnest_element_filter = self.unnest_element_filter.as_ref().and_then(|(path, ef)| {
-            match path.parts().split_first() {
+        let unnest = self
+            .unnest
+            .as_ref()
+            .and_then(|(path, ef)| match path.parts().split_first() {
                 Some((Field::Name(first), rest)) if *first == name => {
                     Some((FieldPath::from(rest.to_vec()), ef.clone()))
                 }
                 _ => None,
-            }
-        });
+            });
 
-        let output = self.output.as_ref().and_then(|emit| {
+        let output = self.output.as_deref().and_then(|emit| {
             narrow_emit_to_struct_field(emit, &name, field_dtype, has_opaque_filters)
         });
 
         Self {
-            filters,
-            output,
-            field_masks,
+            predicates: filters.into(),
+            output: output.map(Arc::new),
+            field_masks: field_masks.into(),
             has_opaque_filters,
-            unnest_element_filter,
-            disallow_compaction: self.disallow_compaction,
+            unnest,
+            coordinates: self.coordinates,
         }
     }
 
@@ -400,7 +364,7 @@ impl ScanQuery {
     ///
     /// Element-level aggregate/group-by pushdown is enabled ONLY when `allow_agg_pushdown` is
     /// `true` (non-nullable `vortex.list` over the full outer row range) AND zero outer or
-    /// list-level filters exist (`!self.has_opaque_filters && self.filters.is_empty()`).
+    /// list-level filters exist (`!self.has_opaque_filters && self.predicates.is_empty()`).
     #[must_use]
     pub fn narrow_list_elements_for_layout(
         &self,
@@ -412,13 +376,13 @@ impl ScanQuery {
         let mut filters = Vec::new();
         let mut has_opaque_filters = self.has_opaque_filters || !allow_agg_pushdown;
         let mut had_any_parent_filter = false;
-        for f in &self.filters {
+        for predicate in self.predicates.iter() {
             let mut conjuncts = Vec::new();
-            split_and_conjuncts(f, &mut conjuncts);
+            split_and_conjuncts(&predicate.expression, &mut conjuncts);
             for c in conjuncts {
                 had_any_parent_filter = true;
                 if let Some(narrowed) = narrow_filter_to_list_elements(c, elem_dtype) {
-                    push_unique(&mut filters, narrowed);
+                    filters.push(predicate.rebind(narrowed));
                 } else {
                     has_opaque_filters = true;
                 }
@@ -430,34 +394,15 @@ impl ScanQuery {
         if had_any_parent_filter {
             has_opaque_filters = true;
         }
-        if let Some((path, ef)) = &self.unnest_element_filter
+        if let Some((path, predicates)) = &self.unnest
             && path.is_root()
         {
             has_opaque_filters = true;
-            let mut ef_conjuncts = Vec::new();
-            split_and_conjuncts(ef, &mut ef_conjuncts);
-            for c in ef_conjuncts {
-                if c.dtype().is_boolean() {
-                    push_unique(&mut filters, c.clone());
-                }
-            }
-        } else if let Some(Emit::Unnest(spec)) = &self.output
-            && spec.list_path.is_root()
-        {
-            has_opaque_filters = true;
-            if let Some(ef) = &spec.element_filter {
-                let mut ef_conjuncts = Vec::new();
-                split_and_conjuncts(ef, &mut ef_conjuncts);
-                for c in ef_conjuncts {
-                    if c.dtype().is_boolean() {
-                        push_unique(&mut filters, c.clone());
-                    }
-                }
-            }
+            filters.extend_from_slice(predicates);
         }
         let can_push_agg = allow_agg_pushdown
             && !has_opaque_filters
-            && !matches!(self.output, Some(Emit::Unnest(_)));
+            && !matches!(self.output(), Some(Emit::Unnest(_)));
 
         let output = self
             .output
@@ -465,12 +410,12 @@ impl ScanQuery {
             .and_then(|emit| narrow_emit_to_list_elements(emit, elem_dtype, can_push_agg));
 
         Self {
-            filters,
-            output,
-            field_masks,
+            predicates: filters.into(),
+            output: output.map(Arc::new),
+            field_masks: field_masks.into(),
             has_opaque_filters,
-            unnest_element_filter: None,
-            disallow_compaction: true,
+            unnest: None,
+            coordinates: Coordinates::Elements,
         }
     }
 }
@@ -1100,26 +1045,16 @@ fn unbind_lambda_body(expr: &BoundExpression, params: &[FieldName]) -> VortexRes
 
 #[cfg(test)]
 mod tests {
-    use futures::future::{BoxFuture, ready};
-    use vortex_array::ArrayRef;
-    use vortex_array::aggregate_fn::AggregateFnRef;
-    use vortex_array::expr::BoundExpression;
-    use vortex_array::scalar::Scalar;
-    use vortex_expr::{lt, root};
-
-    use crate::compile::ZoneStats;
-    use crate::compile::evidence::EvidenceEvaluator;
-    use crate::io::{IoLimits, IoScheduler};
-    use crate::plan::{EvidenceSource, IoCx, ZoneBounds};
+    use crate::compile::Blueprint;
+    use crate::format::ScanRequest;
     use std::sync::Arc;
 
     use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
     use vortex_error::VortexResult;
 
-    use super::ScanQuery;
     use crate::plan::{
-        AggRequest, Emit, FieldMask, FieldPath, LeafNode, Plan, ShareId, UnnestNullHandling,
-        UnnestSpec, col, get_item, gt, lit, pack,
+        AggRequest, Emit, FieldPath, LeafNode, Plan, ShareId, UnnestNullHandling, UnnestSpec, col,
+        get_item, gt, lit, pack,
     };
 
     #[derive(Debug)]
@@ -1210,14 +1145,14 @@ mod tests {
         .with_element_filter(elem_filter.clone())
         .with_post_filter(post_filter)
         .with_null_handling(UnnestNullHandling::Drop);
-        let _ = root_dt;
-        let query = ScanQuery::new(Vec::new(), Some(Emit::unnest(spec)), vec![FieldMask::All]);
+        let query = ScanRequest::new(Arc::new(Blueprint::compile_emit(None, Emit::unnest(spec))))
+            .query_for(&root_dt);
         assert!(!query.output.as_ref().expect("emit").is_reduction());
 
         let narrowed = query.narrow_struct_field("nested", &nested_dt);
         // Must lower to `Emit::Project` (NOT mutilated `Emit::Unnest` dropping `post_filter`)
         // AND retain both `items` (from projection) and `gate` (from `post_filter`) while pruning `unused`!
-        let Some(Emit::Project(child_proj)) = narrowed.output.as_ref() else {
+        let Some(Emit::Project(child_proj)) = narrowed.output() else {
             panic!(
                 "expected Some(Emit::Project) on child struct, got {:?}",
                 narrowed.output
@@ -1242,7 +1177,8 @@ mod tests {
         let elem_query = narrowed
             .narrow_struct_field("items", &list_dt)
             .narrow_list_elements_for_layout(&elem_dt, true);
-        assert_eq!(elem_query.filters, vec![elem_filter]);
+        assert!(elem_query.row_predicates().is_empty());
+        assert_eq!(elem_query.element_hints()[0].expression, elem_filter);
         assert!(elem_query.has_opaque_filters);
         Ok(())
     }
@@ -1266,108 +1202,5 @@ mod tests {
         )))));
         let dict = Plan::dict(codes, values, false, ShareId(7));
         assert_eq!(dict.dtype(), &DType::Utf8(Nullability::Nullable));
-    }
-    #[derive(Debug)]
-    struct ConstantZone(DType);
-    impl EvidenceSource for ConstantZone {
-        fn zone_bounds(&self) -> ZoneBounds {
-            ZoneBounds::Fixed {
-                zone_len: 4,
-                row_count: 4,
-            }
-        }
-        fn bind_zone_stat<'a>(
-            &'a self,
-            _: &'a BoundExpression,
-            agg: &'a AggregateFnRef,
-            stat_dtype: &'a DType,
-            _: &'a mut IoCx<'_>,
-        ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
-            let stats = ZoneStats {
-                min: Some(Scalar::from(30_i32)),
-                max: Some(Scalar::from(30_i32)),
-                null_count: Some(0),
-                nan_count: Some(0),
-                is_exact: true,
-            };
-            Box::pin(ready(ZoneStats::bind_stat_array(
-                &[Some(stats)],
-                &self.zone_bounds(),
-                &self.0,
-                agg,
-                stat_dtype,
-            )))
-        }
-    }
-
-    #[test]
-    fn query_proofs_follow_direct_filter_mutation_and_cloning() -> VortexResult<()> {
-        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        let query = ScanQuery::new(
-            vec![lt(root(), lit(10_i32)).bind(&dtype)?],
-            None,
-            vec![FieldMask::All],
-        );
-        let evidence = ConstantZone(dtype.clone());
-        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let scope = scheduler.scope();
-        let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
-        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
-        let falsify = query.falsify_proof(0, None).expect("initial falsify proof");
-        let satisfy = query.satisfy_proof(0, None).expect("initial satisfy proof");
-        assert!(
-            EvidenceEvaluator::eval_compiled_proof_now(
-                &falsify,
-                &evidence,
-                &evidence.zone_bounds(),
-                &mut io,
-                &mut ctx
-            )
-            .expect("ready proof")?
-            .value(0)
-        );
-        assert!(
-            !EvidenceEvaluator::eval_compiled_proof_now(
-                &satisfy,
-                &evidence,
-                &evidence.zone_bounds(),
-                &mut io,
-                &mut ctx
-            )
-            .expect("ready proof")?
-            .value(0)
-        );
-        let mut changed = query.clone();
-        changed.filters[0] = gt(root(), lit(10_i32)).bind(&dtype)?;
-        let falsify = changed
-            .falsify_proof(0, None)
-            .expect("changed falsify proof");
-        let satisfy = changed
-            .satisfy_proof(0, None)
-            .expect("changed satisfy proof");
-        assert!(
-            !EvidenceEvaluator::eval_compiled_proof_now(
-                &falsify,
-                &evidence,
-                &evidence.zone_bounds(),
-                &mut io,
-                &mut ctx
-            )
-            .expect("ready proof")?
-            .value(0)
-        );
-        assert!(
-            EvidenceEvaluator::eval_compiled_proof_now(
-                &satisfy,
-                &evidence,
-                &evidence.zone_bounds(),
-                &mut io,
-                &mut ctx
-            )
-            .expect("ready proof")?
-            .value(0)
-        );
-        Ok(())
     }
 }
