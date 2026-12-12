@@ -1190,7 +1190,7 @@ impl LazyNode for ParquetLazyFileNode {
         } else {
             &[]
         };
-        let masks = &query.field_masks;
+        let masks = query.field_masks();
         let (cols, dynamic_zone_cols) = if masks.iter().any(scandal::plan::FieldMask::matches_all) {
             (ColMask::all(), Vec::new())
         } else {

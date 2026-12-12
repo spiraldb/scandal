@@ -386,13 +386,14 @@ async fn read_with_scandal_vortex(
 
     let gets_after_open = driver.total_gets();
     let scan = Arc::new(
-        Scan::open_with_scheduler(
+        Scan::builder_with_scheduler(
             plan,
             ScanRequest::new(bp),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         )
-        .with_session(session.clone()),
+        .with_session(session.clone())
+        .start(),
     );
     let mut w = scan.worker();
     let mut ctx = session.create_execution_ctx();

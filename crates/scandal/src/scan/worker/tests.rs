@@ -2093,14 +2093,15 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
 
     let canonical_slots = Arc::new(CanonicalSlots::new());
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    let scan = Scan::open_with_scheduler(
+    let scan = Scan::builder_with_scheduler(
         root_plan,
         ScanRequest::new(bp),
         sched,
         OrderMode::RowOrdered,
     )
     .with_session(session.clone())
-    .with_canonical_slots(Arc::clone(&canonical_slots));
+    .with_canonical_slots(Arc::clone(&canonical_slots))
+    .start();
 
     let mut worker = scan.worker();
     let mut ctx = ExecutionCtx::new(session.clone());
@@ -2186,12 +2187,13 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
         Emit::Project(null_proj),
         &session,
     ));
-    let null_scan = Scan::open(
+    let null_scan = Scan::builder(
         nullable_plan,
         ScanRequest::new(null_bp),
         OrderMode::RowOrdered,
     )
-    .with_session(session);
+    .with_session(session)
+    .start();
     let mut null_worker = null_scan.worker();
     let mut null_batches = Vec::new();
     loop {
@@ -3898,8 +3900,9 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
     // 2. `with_row_limit(3)`: early parent rows `0..4` have empty lists (`0` output rows), so
     //    parent-row speculative cutoff MUST NOT prune Morsel 2 (`row_start == 4 >= 3`)!
     for mode in [OrderMode::RowOrdered, OrderMode::Unordered] {
-        let limited_scan =
-            Scan::open(build_concat(), ScanRequest::new(Arc::clone(&bp)), mode).with_row_limit(3);
+        let limited_scan = Scan::builder(build_concat(), ScanRequest::new(Arc::clone(&bp)), mode)
+            .with_row_limit(3)
+            .start();
         let (lim_batches, _) = collect_all_batches(&limited_scan)?;
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         let mut lim_vals = Vec::new();
@@ -3917,12 +3920,13 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
 
     // 3. `with_chunking(Chunking::Aligned { max_rows: 4 })`: splits 9-row fan-out morsel into `[4, 4, 1]`
     //    with zero lazy `SliceArray` wrappers!
-    let chunked_scan = Scan::open(
+    let chunked_scan = Scan::builder(
         build_concat(),
         ScanRequest::new(Arc::clone(&bp)),
         OrderMode::RowOrdered,
     )
-    .with_chunking(Chunking::Aligned { max_rows: 4 });
+    .with_chunking(Chunking::Aligned { max_rows: 4 })
+    .start();
     let (chunked_batches, _) = collect_all_batches(&chunked_scan)?;
     let lens: Vec<usize> = chunked_batches.iter().map(ArrayRef::len).collect();
     assert_eq!(lens, vec![4, 4, 1]);
@@ -3952,9 +3956,11 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
     //    `OrderBuffer::pop_next` marks `is_done() == true` when popping the 9-row span with
     //    `row_limit_take == 6`, and `Worker::poll` MUST drain BOTH `[4, 2]` chunks from
     //    `ready_batches` before returning `Step::Done`!
-    let lim_chunked_scan = Scan::open(build_concat(), ScanRequest::new(bp), OrderMode::RowOrdered)
-        .with_row_limit(6)
-        .with_chunking(Chunking::Aligned { max_rows: 4 });
+    let lim_chunked_scan =
+        Scan::builder(build_concat(), ScanRequest::new(bp), OrderMode::RowOrdered)
+            .with_row_limit(6)
+            .with_chunking(Chunking::Aligned { max_rows: 4 })
+            .start();
     let mut first_worker = lim_chunked_scan.worker();
     let first_chunk = loop {
         match first_worker.step()? {
@@ -4423,9 +4429,10 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
     assert!(!bp.should_canonicalize_dict_path(&url_fp));
 
     let canonical_slots = Arc::new(CanonicalSlots::new());
-    let scan = Scan::open(concat_plan, ScanRequest::new(bp), OrderMode::RowOrdered)
+    let scan = Scan::builder(concat_plan, ScanRequest::new(bp), OrderMode::RowOrdered)
         .with_session(session.clone())
-        .with_canonical_slots(Arc::clone(&canonical_slots));
+        .with_canonical_slots(Arc::clone(&canonical_slots))
+        .start();
     let (batches, _) = collect_all_batches(&scan)?;
     let mut ctx = ExecutionCtx::new(session.clone());
     let mut got_lens = Vec::new();
@@ -4579,12 +4586,13 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
         Emit::Project(len_only_proj),
         &session,
     ));
-    let scan_len_null = Scan::open(
+    let scan_len_null = Scan::builder(
         build_nullable_ancestor_plan(),
         ScanRequest::new(bp_len_null),
         OrderMode::RowOrdered,
     )
-    .with_session(session);
+    .with_session(session)
+    .start();
     let (len_null_batches, _) = collect_all_batches(&scan_len_null)?;
     let len_null_st = len_null_batches[0]
         .clone()
@@ -4861,8 +4869,9 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
         ));
         // TrackingLeaf is resident. Force the optional remote probe so this
         // exercises both proof paths even when reading directly would be cheaper.
-        let scan = Scan::open(root_plan, ScanRequest::new(bp_d), OrderMode::RowOrdered)
-            .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::AlwaysWait));
+        let scan = Scan::builder(root_plan, ScanRequest::new(bp_d), OrderMode::RowOrdered)
+            .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::AlwaysWait))
+            .start();
         let (batches_d, _) = collect_all_batches(&scan)?;
         assert_eq!(
             b_rows_d.load(Ordering::Relaxed),
@@ -5269,12 +5278,13 @@ fn reverse_row_idx_preserves_physical_positions_across_uneven_files() -> VortexR
         Some(eq(col("x"), lit(1_i64)).bind(&dtype)?),
         Emit::Project(test_row_idx_expr().bind(&dtype)?),
     );
-    let scan = Scan::open(
+    let scan = Scan::builder(
         files,
         ScanRequest::new(Arc::new(blueprint)),
         OrderMode::Reverse,
     )
-    .with_row_idx_offset(1000);
+    .with_row_idx_offset(1000)
+    .start();
     let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
     let mut ids = Vec::new();
     for batch in collect_all_batches(&scan)?.0 {
@@ -5317,12 +5327,13 @@ fn row_limit_applies_to_ordered_projections_but_not_reductions() -> VortexResult
         },
     );
     let projected = grouped.with_emit(Emit::Project(col("k").bind(&dt)?));
-    let scan_gb = Scan::open(
+    let scan_gb = Scan::builder(
         Arc::clone(&plan),
         ScanRequest::new(Arc::new(grouped)),
         OrderMode::RowOrdered,
     )
-    .with_row_limit(2);
+    .with_row_limit(2)
+    .start();
     let (gb_batches, _) = collect_all_batches(&scan_gb)?;
     let gb_rows: usize = gb_batches.iter().map(ArrayRef::len).sum();
     assert_eq!(gb_rows, 4, "GroupBy must see all distinct groups");
@@ -5333,7 +5344,9 @@ fn row_limit_applies_to_ordered_projections_but_not_reductions() -> VortexResult
         (OrderMode::RowOrdered, [1, 2]),
         (OrderMode::Reverse, [4, 3]),
     ] {
-        let scan = Scan::open(Arc::clone(&plan), Arc::clone(&request), order).with_row_limit(2);
+        let scan = Scan::builder(Arc::clone(&plan), Arc::clone(&request), order)
+            .with_row_limit(2)
+            .start();
         let mut keys = Vec::new();
         for batch in collect_all_batches(&scan)?.0 {
             let array = batch.execute::<PrimitiveArray>(&mut ctx)?;
@@ -5414,6 +5427,67 @@ fn wave1_filter_step_honors_root_field_table_validity_for_eq_and_is_null() -> Vo
         null_rids.extend_from_slice(p.as_slice::<u64>());
     }
     assert_eq!(null_rids, vec![1, 3]);
+    Ok(())
+}
+
+#[test]
+fn cached_filter_conjuncts_preserve_root_validity() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+    for (nullability, expected) in [
+        (Nullability::NonNullable, vec![0_u64]),
+        (Nullability::Nullable, vec![0_u64, 2]),
+    ] {
+        let dt = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["x", "y"]),
+                vec![DType::Primitive(PType::I64, Nullability::Nullable); 2],
+            ),
+            nullability,
+        );
+        // Row 0 has two null children. Row 2 has neither, but its parent can be null.
+        let cols = [
+            [None, None, Some(5_i64), Some(9)],
+            [None, Some(2), Some(3), None],
+        ]
+        .map(|values| TrackingLeaf::new(PrimitiveArray::from_option_iter(values).into_array()).0);
+        let validity = (nullability == Nullability::Nullable).then(|| {
+            TrackingLeaf::new(BoolArray::from_iter([true, true, false, true]).into_array()).0
+        });
+        let plan = Arc::new(Plan::Struct {
+            row_count: 4,
+            fields: Arc::new(NullableVecFieldTable {
+                dtype: dt.clone(),
+                cols: cols.into(),
+                validity,
+            }),
+        });
+        // Project both fields so whichever predicate runs first populates the column cache
+        // and makes the second predicate eligible for synchronous evaluation.
+        let bp = Blueprint::compile_project(
+            Some(and(is_null(col("x")), is_null(col("y"))).bind(&dt)?),
+            pack(
+                [
+                    ("rid", test_row_idx_expr()),
+                    ("x", col("x")),
+                    ("y", col("y")),
+                ],
+                Nullability::NonNullable,
+            )
+            .bind(&dt)?,
+        );
+        assert_eq!(bp.conjuncts.len(), 2);
+        let scan = Scan::open(plan, ScanRequest::new(Arc::new(bp)), OrderMode::RowOrdered);
+        let mut rows = Vec::new();
+        for batch in collect_all_batches(&scan)?.0 {
+            let st = batch.execute::<StructArray>(&mut ctx)?;
+            let ids = st
+                .unmasked_field(0)
+                .clone()
+                .execute::<PrimitiveArray>(&mut ctx)?;
+            rows.extend_from_slice(ids.as_slice::<u64>());
+        }
+        assert_eq!(rows, expected);
+    }
     Ok(())
 }
 
@@ -5616,14 +5690,15 @@ fn wave1_unnest_paginates_high_fanout_and_preserves_parent_row_idx() -> VortexRe
         (OrderMode::Reverse, false),
         (OrderMode::Reverse, true),
     ] {
-        let scan = Scan::open(Arc::clone(&plan), ScanRequest::new(Arc::clone(&bp)), mode)
+        let builder = Scan::builder(Arc::clone(&plan), ScanRequest::new(Arc::clone(&bp)), mode)
             .with_row_idx_offset(1000)
             .with_chunking(Chunking::Aligned { max_rows: 3 });
         let scan = if limited {
-            scan.with_row_limit(4)
+            builder.with_row_limit(4)
         } else {
-            scan
-        };
+            builder
+        }
+        .start();
         let (batches, _) = collect_all_batches(&scan)?;
         let mut pairs = Vec::new();
         for b in &batches {
@@ -5755,8 +5830,9 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
             [col("tag").bind(&dt)?],
         )?;
         let bp = Blueprint::compile_emit(Some(pred), Emit::unnest(spec.clone()));
-        let scan = Scan::open(plan, ScanRequest::new(Arc::new(bp)), mode)
-            .with_chunking(Chunking::Aligned { max_rows: 2 });
+        let scan = Scan::builder(plan, ScanRequest::new(Arc::new(bp)), mode)
+            .with_chunking(Chunking::Aligned { max_rows: 2 })
+            .start();
         let mut worker = scan.worker();
         let mut values = Vec::new();
         loop {
@@ -5935,8 +6011,9 @@ fn wave1_scan_cancel_purges_slots_dict_cache_order_buffer_and_io_scope() -> Vort
         Emit::Project(root().bind(&dt)?),
     ));
     let shared_slots = Arc::new(CanonicalSlots::new());
-    let scan = Scan::open(plan, ScanRequest::new(bp), OrderMode::RowOrdered)
-        .with_canonical_slots(Arc::clone(&shared_slots));
+    let scan = Scan::builder(plan, ScanRequest::new(bp), OrderMode::RowOrdered)
+        .with_canonical_slots(Arc::clone(&shared_slots))
+        .start();
     let mut w = scan.worker();
 
     // Populate dict_filter_cache & canonical_slots on chunk 0:
@@ -6105,16 +6182,17 @@ fn sole_poller_can_use_last_granted_file_while_other_footers_stall() -> VortexRe
         Some(gt_eq(col("x"), lit(20_i64)).bind(&dtype)?),
     )));
     let scan =
-        Scan::open_with_scheduler(root, request, Arc::clone(&scheduler), OrderMode::Unordered)
+        Scan::builder_with_scheduler(root, request, Arc::clone(&scheduler), OrderMode::Unordered)
             .with_row_limit(1)
             // Only one partition is polled. It must be able to fill the
             // shared window even if three more were expected by the host.
             .with_expected_workers(4)
-            .with_options(
-                crate::scan::ScanOptions::new()
+            .map_options(|options| {
+                options
                     .with_max_concurrent_lazy_scouts(4)
-                    .with_max_scan_lazy_scouts(4),
-            );
+                    .with_max_scan_lazy_scouts(4)
+            })
+            .start();
     let mut worker = scan.worker();
     assert!(matches!(worker.step()?, Progress::Blocked(_)));
     let mut reads = Vec::new();
@@ -6178,12 +6256,13 @@ fn lazy_footer_admission_is_shared_and_refills_across_workers() -> VortexResult<
     let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
     let root = Plan::concat(dtype, children);
     let scan =
-        Scan::open_with_scheduler(root, request, Arc::clone(&scheduler), OrderMode::Unordered)
+        Scan::builder_with_scheduler(root, request, Arc::clone(&scheduler), OrderMode::Unordered)
             .with_options(
                 crate::scan::ScanOptions::new()
                     .with_max_concurrent_lazy_scouts(2)
                     .with_max_scan_lazy_scouts(4),
-            );
+            )
+            .start();
     let mut workers: Vec<_> = (0..8).map(|_| scan.worker()).collect();
     for worker in &mut workers {
         assert!(matches!(worker.step()?, Progress::Blocked(_)));
@@ -6274,10 +6353,11 @@ fn saturated_discovery_cannot_hide_a_ready_child_behind_another_file() -> Vortex
     let plan = Plan::concat(dtype.clone(), vec![lazy(0), lazy(1), eager]);
     let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
     let scan =
-        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::Unordered)
+        Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::Unordered)
             .with_options(crate::scan::ScanOptions::new().with_max_scan_lazy_scouts(1))
             .with_expected_workers(2)
-            .with_row_limit(1);
+            .with_row_limit(1)
+            .start();
     let mut first = scan.worker();
     let mut peer = scan.worker();
     let Progress::Blocked(stalled) = first.step()? else {
@@ -6338,8 +6418,9 @@ fn file_grant_survives_until_last_descendant_compute_is_published() -> VortexRes
     let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
     let root = Plan::concat(dtype, children);
     let scan =
-        Scan::open_with_scheduler(root, request, Arc::clone(&scheduler), OrderMode::Unordered)
-            .with_options(crate::scan::ScanOptions::new().with_max_scan_lazy_scouts(1));
+        Scan::builder_with_scheduler(root, request, Arc::clone(&scheduler), OrderMode::Unordered)
+            .with_options(crate::scan::ScanOptions::new().with_max_scan_lazy_scouts(1))
+            .start();
     let mut worker = scan.worker();
     let finish = |id| {
         scheduler.complete(
@@ -6451,14 +6532,15 @@ fn discovery_opens_a_file_before_enumerating_sibling_directories() -> VortexResu
         first_directory: Plan::concat(dtype.clone(), vec![file(0), file(1)]),
         materializations: AtomicUsize::new(0),
     });
-    let scan = Scan::open_with_scheduler(
+    let scan = Scan::builder_with_scheduler(
         Arc::new(Plan::Sequence(manifest.clone())),
         ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
         Arc::clone(&scheduler),
         OrderMode::WorkerOrdered,
     )
     .with_row_limit(1)
-    .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1));
+    .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+    .start();
     let mut first = scan.worker();
     let mut second = scan.worker();
     assert!(matches!(first.step()?, Progress::Blocked(_)));
@@ -6551,7 +6633,7 @@ fn singleton_survivor_seeks_directly_to_virtual_tail() -> VortexResult<()> {
         })));
         let deleted = RowSet::from_ranges([0..survivor, survivor + 1..last + 1]);
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let scan = Scan::open_with_scheduler(
+        let scan = Scan::builder_with_scheduler(
             Arc::new(Plan::Deleted {
                 data,
                 deletes: Arc::new(StaticDeleteSource(deleted)),
@@ -6560,7 +6642,8 @@ fn singleton_survivor_seeks_directly_to_virtual_tail() -> VortexResult<()> {
             Arc::clone(&scheduler),
             order,
         )
-        .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1));
+        .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+        .start();
         assert_eq!(
             drain_scan_i64(&scan, &scheduler)?,
             vec![i64::try_from(survivor).unwrap()]

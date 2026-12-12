@@ -107,8 +107,7 @@ impl LazyNode for File {
 fn last_splitter_binding_controls_lazy_pruning_and_expansion() -> VortexResult<()> {
     let file = Arc::new(Plan::Lazy(Arc::new(File::Predicate)));
     let reject = Arc::new(Blueprint::project_all(&DTYPE, Some(lit(false))));
-    let restricted = ScanQuery::from_blueprint(&reject, &DTYPE).with_row_restriction();
-    let request = Arc::new(ScanRequest::new(reject).with_region(Arc::new(restricted)));
+    let request = Arc::new(ScanRequest::new(reject).for_window(&DTYPE));
     let keep = Arc::new(Blueprint::project_all(&DTYPE, None));
 
     let mut splitter = Splitter::new(Arc::clone(&file), 1)

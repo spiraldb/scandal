@@ -1324,13 +1324,13 @@ impl<'a> VortexLowerCx<'a> {
         let Some(q) = self.scan_query.as_deref() else {
             return false;
         };
-        if self.uses_zone_aggregates && !q.field_masks.is_empty() {
+        if self.uses_zone_aggregates && !q.field_masks().is_empty() {
             return false;
         }
-        if matches!(q.output, Some(Emit::Aggregate(_) | Emit::GroupBy { .. })) {
+        if matches!(q.output(), Some(Emit::Aggregate(_) | Emit::GroupBy { .. })) {
             return false;
         }
-        !q.filters
+        !q.filters()
             .iter()
             .any(|f| self.shared_state.is_zone_prunable_filter(f, self.session))
     }

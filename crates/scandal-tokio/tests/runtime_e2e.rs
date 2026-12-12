@@ -556,7 +556,7 @@ mod runtime_suite {
             );
             async_driver.insert(obj_id, payload);
 
-            // 1. Test `Scan::with_row_limit(10)` early stop with an active `Announce` scope retaining `Held` slices!
+            // 1. Test `ScanBuilder::with_row_limit(10)` early stop with an active `Announce` scope retaining `Held` slices!
             {
                 let announce_scope = runtime.scheduler().scope();
                 let mut announce_sess = runtime.scheduler().session(&announce_scope);
@@ -577,8 +577,9 @@ mod runtime_suite {
                     SingleI64Table::build_morsel_plan(obj_id, MORSELS, ROWS_PER_MORSEL);
                 let scan = Arc::new(
                     runtime
-                        .open_scan(plan, bp, OrderMode::RowOrdered)
-                        .with_row_limit(10),
+                        .scan_builder(plan, bp, OrderMode::RowOrdered)
+                        .with_row_limit(10)
+                        .start(),
                 );
                 let vals = drive_worker_values(&runtime, scan, None).await?;
                 vortex_ensure!(

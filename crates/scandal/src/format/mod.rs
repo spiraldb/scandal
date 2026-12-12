@@ -42,6 +42,7 @@ pub use self::index::{IndexProbeCounters, IndexProbeCounts};
 pub use self::layout::Layout;
 pub use self::parts::PlanPart;
 pub(crate) use self::parts::expand_whole;
+pub(crate) use self::request::{Expansion, Region};
 pub use self::request::{
     OrderedScanHint, PrunedZones, ScanNeeds, ScanRequest, ScanSpec, ScanTuning, ZoneOrderHint,
 };

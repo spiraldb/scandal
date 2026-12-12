@@ -113,14 +113,15 @@ fn trial(host: Host, manifest: bool, resident_first: bool, value: u8) -> VortexR
             decodes: Arc::clone(&decodes),
         }))),
     });
-    let scan = Scan::open_with_scheduler(
+    let scan = Scan::builder_with_scheduler(
         with_fallback(first, manifest),
         ScanRequest::new(Arc::new(blueprint)),
         Arc::clone(&io),
         OrderMode::RowOrdered,
     )
     .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::AlwaysWait))
-    .with_row_limit(1);
+    .with_row_limit(1)
+    .start();
     let trace = run_trace(
         host,
         drive(scan.worker(), io, index, page, value, false, false),

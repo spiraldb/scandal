@@ -159,6 +159,34 @@ pub struct ConcatRun {
 }
 
 impl ConcatRun {
+    /// Root, resident and newly discovered partitions all use the same
+    /// translation from physical ordinals to traversal order.
+    pub(super) fn for_plan(
+        start: u64,
+        plan: &Plan,
+        reverse: bool,
+        priority: Option<&super::PriorityOrder>,
+    ) -> Option<Self> {
+        match plan {
+            Plan::Concat(children) if children.len() > 1 => Some(Self::from_concat(
+                start,
+                children,
+                reverse,
+                priority,
+                SeekGranularity::Row,
+            )),
+            Plan::Sequence(seq) if seq.region_count() > 1 => {
+                let sequence: Arc<dyn PlanSequence> = if reverse {
+                    Arc::new(super::driver::ReversedPlanSequence::new(Arc::clone(seq)))
+                } else {
+                    Arc::clone(seq)
+                };
+                Some(Self::from_sequence(start, sequence, SeekGranularity::Row))
+            }
+            _ => None,
+        }
+    }
+
     /// Bind traversal order without copying children or rebuilding their offsets.
     #[must_use]
     pub fn from_concat(

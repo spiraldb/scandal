@@ -65,13 +65,7 @@ impl LazyNode for Window<dyn LazyNode> {
             if !self.has_exact_row_count() {
                 vortex_bail!("cannot address a lazy window with an estimated extent");
             }
-            let query = request
-                .query_for(self.dtype())
-                .as_ref()
-                .clone()
-                .with_row_restriction();
-            let mut parent = request.below(Arc::new(query));
-            parent.spec.needs.row_address = true;
+            let parent = request.for_window(self.dtype());
             let expanded = self.inner.expand(&parent, io).await?;
             if expanded.row_count() == 0 && expanded.has_exact_row_count() {
                 return Ok(expanded);

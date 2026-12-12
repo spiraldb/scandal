@@ -145,27 +145,18 @@ impl Worker {
                 &needed_cols,
                 &mut reqs,
             )?;
-            let mut missing: Vec<_> = reqs
-                .iter()
-                .filter(|r| !bufs.satisfies_request(r))
-                .cloned()
-                .collect();
-            if !missing.is_empty() {
-                self.maybe_append_speculative_list_reads(&state, &needed_cols, bufs, &mut missing)?;
-                return self.submit_io(
-                    state,
-                    LeasePhase::Project,
-                    missing,
-                    bufs.clone(),
-                    is_lookahead,
-                );
-            }
             if !reqs.is_empty() {
-                let mut next_bufs = bufs.clone();
-                for r in &reqs {
-                    let _ = next_bufs.ensure_subrange_entry(r);
+                let (carried, mut missing) = bufs.prepare_reads(reqs);
+                if missing.is_empty() {
+                    return self.finish_project_io(state, &carried, false, is_lookahead);
                 }
-                return self.finish_project_io(state, &next_bufs, false, is_lookahead);
+                self.maybe_append_speculative_list_reads(
+                    &state,
+                    &needed_cols,
+                    &carried,
+                    &mut missing,
+                )?;
+                return self.submit_io(state, LeasePhase::Project, missing, carried, is_lookahead);
             }
         }
 
@@ -202,10 +193,7 @@ impl Worker {
             &val_rows,
             &mut reqs,
         )?;
-        let missing: Vec<_> = reqs
-            .into_iter()
-            .filter(|r| !bufs.satisfies_request(r))
-            .collect();
+        let (carried, missing) = bufs.prepare_reads(reqs);
         if !missing.is_empty() {
             return self.submit_io(
                 state,
@@ -214,11 +202,11 @@ impl Worker {
                     key_dtype,
                 },
                 missing,
-                bufs.clone(),
+                carried,
                 is_lookahead,
             );
         }
-        self.finish_distinct_dict_values_io(state, values_plan, key_dtype, bufs)
+        self.finish_distinct_dict_values_io(state, values_plan, key_dtype, &carried)
     }
 
     pub(super) fn finish_distinct_dict_values_io(

@@ -1132,7 +1132,7 @@ impl LazyNode for TwoRttLazyNode {
             let query = request.query_for(self.dtype());
             let resolved = scandal::plan::FieldMaskOps::resolve_struct_indices(
                 self.dtype(),
-                &query.field_masks,
+                query.field_masks(),
             );
             if !resolved.contains(&self.expected_col_check.0) {
                 vortex_error::vortex_bail!("missing expected projected column after first await");

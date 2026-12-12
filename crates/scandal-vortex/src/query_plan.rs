@@ -230,20 +230,7 @@ impl VortexQueryPlan {
     /// Derives layout-lowering hints from an already-compiled [`Blueprint`] and `root_dtype`.
     #[must_use]
     pub fn from_blueprint(blueprint: Arc<Blueprint>, root_dtype: &DType) -> Self {
-        let mut base_query = ScanQuery::from_blueprint(&blueprint, root_dtype);
-        // A constant snapshot has no field references. Keep its live input
-        // visible to layout lowering so later generations still have evidence.
-        for ((filter, conjunct), updates) in base_query
-            .filters
-            .iter_mut()
-            .zip(blueprint.conjuncts())
-            .zip(blueprint.dyn_updates().iter())
-        {
-            if updates.is_some() && filter.is::<Literal>() {
-                *filter = conjunct.eval.clone();
-            }
-        }
-        let scan_query = Arc::new(base_query);
+        let scan_query = Arc::new(ScanQuery::for_layout_discovery(&blueprint, root_dtype));
         let uses_zone_aggregates = blueprint.uses_zone_aggregates();
         let has_zone_filter = blueprint.conjuncts().iter().any(|c| {
             c.falsify_proof.is_some()
@@ -303,7 +290,7 @@ impl VortexQueryPlan {
         crate::natural_chunk_boundaries_with_masks(
             layout,
             self.split_cols(),
-            Some(&self.scan_query.field_masks),
+            Some(self.scan_query.field_masks()),
             shared_state,
         )
     }
@@ -1814,14 +1801,15 @@ mod tests {
                 shared_state,
             )?;
 
-            let scan = Scan::open_with_scheduler(
+            let scan = Scan::builder_with_scheduler(
                 plan,
                 scandal::format::ScanRequest::new(Arc::clone(qp_a.blueprint())),
                 Arc::clone(&scheduler),
                 OrderMode::Unordered,
             )
             .with_session(session.clone())
-            .with_expected_workers(4);
+            .with_expected_workers(4)
+            .start();
             scan.announce_reads(announces_a);
 
             let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
@@ -1945,14 +1933,15 @@ mod tests {
                 root_dt,
                 Some(&priority),
             );
-            let scan = Scan::open_with_scheduler(
+            let scan = Scan::builder_with_scheduler(
                 plan,
                 scandal::format::ScanRequest::new(bp),
                 Arc::clone(&scheduler),
                 OrderMode::Unordered,
             )
             .with_session(session.clone())
-            .with_expected_workers(4);
+            .with_expected_workers(4)
+            .start();
 
             let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
             let mut done = [false; 4];

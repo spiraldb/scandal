@@ -667,13 +667,14 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
 
         // 1. Engine-enforced `LIMIT 100` (`with_row_limit(100)`) via `SyncPullScanner`:
         let scan_lim = Arc::new(
-            Scan::open_with_scheduler(
+            Scan::builder_with_scheduler(
                 Arc::clone(&plan),
                 ScanRequest::new(Arc::clone(&bp)),
                 Arc::clone(&sched),
                 OrderMode::RowOrdered,
             )
-            .with_row_limit(100),
+            .with_row_limit(100)
+            .start(),
         );
         let mut scanner = SyncPullScanner::new(Arc::clone(&scan_lim), 1, Arc::clone(&drv) as _);
         let mut lim_batches = Vec::new();

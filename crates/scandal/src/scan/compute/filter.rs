@@ -87,10 +87,10 @@ pub(crate) fn compute_live_slots(
     decode_cols: &ColMask,
     remaining_order: &[usize],
     satisfaction: &[ConjunctSatisfaction],
-    root_dtype: Option<&DType>,
+    root_dtype: &DType,
 ) -> Vec<bool> {
     let num_root = root_dtype
-        .and_then(DType::as_struct_fields_opt)
+        .as_struct_fields_opt()
         .map_or(0, |sf| sf.nfields());
     let max_slot = bp.slots.len() + num_root + 16;
     let mut live = vec![false; max_slot];
@@ -104,23 +104,13 @@ pub(crate) fn compute_live_slots(
                 live[slot_idx] = true;
             }
         }
-        if let Some(dt) = root_dtype {
-            let fmasks = mask.to_field_masks(dt);
-            for fid in FieldMaskOps::resolve_struct_indices(dt, &fmasks) {
-                let slot = bp.slot_for_field_id(FieldId(fid)).0;
-                if slot >= live.len() {
-                    live.resize(slot + 1, false);
-                }
-                live[slot] = true;
+        let fmasks = mask.to_field_masks(root_dtype);
+        for fid in FieldMaskOps::resolve_struct_indices(root_dtype, &fmasks) {
+            let slot = bp.slot_for_field_id(FieldId(fid)).0;
+            if slot >= live.len() {
+                live.resize(slot + 1, false);
             }
-        } else if let Some(indices) = mask.indices() {
-            for &fid in indices {
-                let slot = bp.slot_for_field_id(fid).0;
-                if slot >= live.len() {
-                    live.resize(slot + 1, false);
-                }
-                live[slot] = true;
-            }
+            live[slot] = true;
         }
     };
 
@@ -139,7 +129,6 @@ pub(crate) fn cache_remaining_filter_cols(
     _runtime: &LeaseRuntime,
     bp: &Blueprint,
     decode_cols: &ColMask,
-    root_dtype: Option<&DType>,
     order: &[usize],
     step: usize,
     prev_rows: &RowSet,
@@ -152,10 +141,7 @@ pub(crate) fn cache_remaining_filter_cols(
         if state.col_cache.has(slot, target_rows) {
             continue;
         }
-        let in_decode = match root_dtype {
-            Some(dt) => decode_cols.contains_in_dtype(id, dt),
-            None => decode_cols.contains(id),
-        };
+        let in_decode = decode_cols.contains_in_dtype(id, state.lease.plan.dtype());
         let still_needed = in_decode
             || order[step + 1..].iter().any(|&next_c| {
                 state.satisfaction.get(next_c).is_none_or(|s| !s.is_all())
@@ -190,7 +176,7 @@ pub(crate) fn eval_conjunct_mask(
     conjunct: &CompiledConjunct,
     cols: &[(FieldId, ArrayRef)],
     len: usize,
-    root_dtype: Option<&DType>,
+    root_dtype: &DType,
     root_validity: Option<Validity>,
     is_struct_root: bool,
     exec_ctx: &mut ExecutionCtx,
@@ -273,7 +259,7 @@ pub(crate) fn eval_conjunct_mask(
             }
         }
         let struct_validity = root_validity.unwrap_or_else(|| {
-            if root_dtype.is_some_and(DType::is_nullable) {
+            if root_dtype.is_nullable() {
                 Validity::AllValid
             } else {
                 Validity::NonNullable
@@ -291,7 +277,7 @@ pub(crate) fn eval_conjunct_mask(
             .to_mask_fill_null_false(exec_ctx);
     }
 
-    let sf_opt = root_dtype.and_then(DType::as_struct_fields_opt);
+    let sf_opt = root_dtype.as_struct_fields_opt();
     let mut names = Vec::with_capacity(cols.len());
     let mut arrays = Vec::with_capacity(cols.len());
     for (id, arr) in cols {
@@ -302,7 +288,7 @@ pub(crate) fn eval_conjunct_mask(
         arrays.push(arr.clone());
     }
     let struct_validity = root_validity.unwrap_or_else(|| {
-        if root_dtype.is_some_and(DType::is_nullable) {
+        if root_dtype.is_nullable() {
             Validity::AllValid
         } else {
             Validity::NonNullable
@@ -352,7 +338,6 @@ pub(crate) fn apply_dict_codes_filter(
     share_id: ShareId,
     cached: CachedDictFilter,
     bufs: &ReadBuffers,
-    root_dtype: Option<&DType>,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     let codes_arr = decode_column_plan(state, runtime, codes_plan, active_rows, bufs, exec_ctx)?;
@@ -388,6 +373,7 @@ pub(crate) fn apply_dict_codes_filter(
         return Ok(false);
     }
     let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
+    let root_dtype = state.lease.plan.dtype();
     let in_decode = col_mask_contains_path(decode_cols, target_path, root_dtype);
     let still_needed = in_decode
         || order[step + 1..].iter().any(|&next_c| {
@@ -484,7 +470,6 @@ pub(crate) fn apply_residual_filters_to_decoded(
     runtime: &LeaseRuntime,
     decoded: &mut ArrayRef,
     live_rows: &mut RowSet,
-    _root_dtype: Option<&DType>,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     let mut cur_rows = live_rows.clone();

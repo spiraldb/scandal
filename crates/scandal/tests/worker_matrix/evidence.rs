@@ -268,9 +268,10 @@ fn trial(
     let plan = with_fallback(first, manifest);
     let filter = gt(root(), lit(0_u64)).bind(&ID)?;
     let request = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, Some(filter))));
-    let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&io), OrderMode::RowOrdered)
+    let scan = Scan::builder_with_scheduler(plan, request, Arc::clone(&io), OrderMode::RowOrdered)
         .with_options(ScanOptions::new().with_evidence_policy(policy))
-        .with_row_limit(1);
+        .with_row_limit(1)
+        .start();
     let task = drive(scan.worker(), io, index, page, value, late, repoll_first);
     let trace = run_trace(host, task)?;
     let mut ctx = ExecutionCtx::new(scan.session().clone());
@@ -420,13 +421,14 @@ fn negative_probe_races_only_one_resident_filter_read() -> VortexResult<()> {
                     evidence: Arc::new(PositiveIndex(index)),
                 });
                 let request = ScanRequest::new(Arc::new(blueprint));
-                let scan = Scan::open_with_scheduler(
+                let scan = Scan::builder_with_scheduler(
                     plan,
                     request,
                     Arc::clone(&io),
                     OrderMode::RowOrdered,
                 )
-                .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::Adaptive));
+                .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::Adaptive))
+                .start();
                 let task = drive(scan.worker(), io, index, page, 0, late, false);
                 let trace = run_trace(host, task)?;
                 assert!(trace.batches.is_empty());

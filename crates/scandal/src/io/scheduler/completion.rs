@@ -195,6 +195,14 @@ impl IoScheduler {
                 };
 
                 for fw in entry.fetches.drain(..) {
+                    // Host slicing aligns once for the whole group. A device can
+                    // reject an upgrade. Fail only the waiter that requires it.
+                    let delivery = match &member_result {
+                        Ok(buf) if buf.is_on_device() && !buf.is_aligned_to(fw.alignment) => {
+                            Self::aligned_handle(buf.clone(), fw.alignment)
+                        }
+                        _ => member_result.clone(),
+                    };
                     match fw.sink {
                         CompletionSink::Inbox(inbox) => {
                             if let Some((_, _, list)) = per_session_deliveries
@@ -203,13 +211,13 @@ impl IoScheduler {
                             {
                                 list.push(Completion {
                                     request_id: fw.request_id,
-                                    result: member_result.clone(),
+                                    result: delivery,
                                 });
                             } else {
                                 let mut list = Vec::with_capacity(member_count_hint);
                                 list.push(Completion {
                                     request_id: fw.request_id,
-                                    result: member_result.clone(),
+                                    result: delivery,
                                 });
                                 per_session_deliveries.push((fw.session_id, inbox, list));
                             }
@@ -220,10 +228,10 @@ impl IoScheduler {
                                 .iter_mut()
                                 .find(|(addr, _, _)| *addr == b_addr)
                             {
-                                slots.push((slot, member_result.clone()));
+                                slots.push((slot, delivery));
                             } else {
                                 let mut slots = Vec::with_capacity(member_count_hint);
-                                slots.push((slot, member_result.clone()));
+                                slots.push((slot, delivery));
                                 per_batch_deliveries.push((b_addr, batch, slots));
                             }
                         }
@@ -534,6 +542,17 @@ impl IoScheduler {
         (removed_held, freed_host_held)
     }
 
+    pub(super) fn aligned_handle(
+        buffer: BufferHandle,
+        alignment: Alignment,
+    ) -> SharedVortexResult<BufferHandle> {
+        if buffer.is_aligned_to(alignment) {
+            Ok(buffer)
+        } else {
+            buffer.ensure_aligned(alignment).map_err(Arc::new)
+        }
+    }
+
     fn slice_member(
         parent: &BufferHandle,
         phys_read: ByteRead,
@@ -542,7 +561,7 @@ impl IoScheduler {
         parent_len: usize,
         retain_detached: bool,
     ) -> SharedVortexResult<BufferHandle> {
-        match (phys_read, member) {
+        let range = match (phys_read, member) {
             (
                 ByteRead::Range {
                     offset: phys_off, ..
@@ -563,28 +582,29 @@ impl IoScheduler {
                         parent_len
                     )));
                 }
-                Ok(DetachPolicy::slice_handle(
-                    parent,
-                    rel_start..rel_end,
-                    alignment,
-                    retain_detached,
-                ))
+                rel_start..rel_end
             }
             (ByteRead::Suffix { .. }, ByteRead::Suffix { len }) => {
                 let req_len = (len as usize).min(parent_len);
-                let start = parent_len - req_len;
-                Ok(DetachPolicy::slice_handle(
-                    parent,
-                    start..parent_len,
-                    alignment,
-                    retain_detached,
-                ))
+                parent_len - req_len..parent_len
             }
-            _ => Err(Arc::new(vortex_err!(
-                "Mismatched physical {:?} vs member {:?}",
-                phys_read,
-                member
-            ))),
+            _ => {
+                return Err(Arc::new(vortex_err!(
+                    "Mismatched physical {:?} vs member {:?}",
+                    phys_read,
+                    member
+                )));
+            }
+        };
+        if let Some(host) = parent.as_host_opt() {
+            Ok(BufferHandle::new_host(DetachPolicy::slice_host(
+                host,
+                range,
+                alignment,
+                retain_detached,
+            )))
+        } else {
+            Ok(parent.slice(range))
         }
     }
 }

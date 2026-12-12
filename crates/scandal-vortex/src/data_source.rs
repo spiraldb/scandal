@@ -237,7 +237,7 @@ impl VortexV3DataSource {
                 lazy_files.push(Arc::new(lazy));
             }
             let plan = VortexQueryPlan::build_table_plan(lazy_files, self.dtype.clone());
-            let mut scan = Scan::open_with_scheduler(
+            let mut builder = Scan::builder_with_scheduler(
                 plan,
                 scandal::format::ScanRequest::new(Arc::clone(query_plan.blueprint())),
                 scheduler,
@@ -245,9 +245,9 @@ impl VortexV3DataSource {
             )
             .with_session(self.session.clone());
             if let Some(limit) = scan_request.limit {
-                scan = scan.with_row_limit(limit);
+                builder = builder.with_row_limit(limit);
             }
-            let scan = Arc::new(scan);
+            let scan = Arc::new(builder.start());
             let io_poller = SharedIoPump::new(Arc::clone(scan.scheduler()), io_driver);
             let default_parts = get_available_parallelism().unwrap_or(1).max(1);
             let worker_count = scan_request
@@ -483,7 +483,7 @@ impl Partition for VortexV3OrderedFilePartition {
             // Single worker sequentially drains chunks in file order even without upfront row count.
             OrderMode::Unordered
         };
-        let mut scan = Scan::open_with_scheduler(
+        let mut builder = Scan::builder_with_scheduler(
             plan,
             scandal::format::ScanRequest::new(Arc::clone(self.query_plan.blueprint())),
             scheduler,
@@ -491,9 +491,9 @@ impl Partition for VortexV3OrderedFilePartition {
         )
         .with_session(self.session);
         if let Some(limit) = self.limit {
-            scan = scan.with_row_limit(limit);
+            builder = builder.with_row_limit(limit);
         }
-        let scan = Arc::new(scan);
+        let scan = Arc::new(builder.start());
         let io_poller = SharedIoPump::new(Arc::clone(scan.scheduler()), io_driver);
         Ok(Box::pin(
             ScanArrayStream::new(scan, io_poller, self.output_dtype).with_cancel_on_drop(true),

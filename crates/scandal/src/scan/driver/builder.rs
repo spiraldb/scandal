@@ -1,0 +1,287 @@
+//! Execution binding. Only a finalized set of options can seed the frontier.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+use vortex_session::VortexSession;
+
+use crate::cache::ScanKvCache;
+use crate::format::{IndexProbeCounters, KeepOpened, PrunedZones, ScanRequest, ScanSpec};
+use crate::io::{IoLimits, IoScheduler};
+use crate::kernel::{LateMatCostGate, LateMaterializationMode};
+use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
+use crate::plan::{Chunking, Plan};
+use crate::sync::{OrderBuffer, RowLimit};
+
+use super::work::WorkConfig;
+use super::{OrderMode, OutputControl, PriorityOrder, Scan, ScanOptions, ScanShape, Work};
+
+/// Choose host resources and execution options before starting a scan.
+/// Each call to [`crate::ScanPlan::builder`] creates an independent builder.
+/// A started scan can attach workers but its configuration is fixed.
+///
+/// ```compile_fail,E0599
+/// use scandal::ScanBuilder;
+///
+/// fn reconfigure(builder: ScanBuilder) {
+///     let scan = builder.start();
+///     let _ = scan.with_row_limit(10);
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use = "call start to create a scan"]
+pub struct ScanBuilder {
+    shape: ScanShape,
+    source: RequestSource,
+    scheduler: Arc<IoScheduler>,
+    keep_opened: Option<Arc<dyn KeepOpened>>,
+    config: WorkConfig,
+}
+
+#[derive(Debug)]
+pub(super) enum RequestSource {
+    /// Host expansion may already have credited counters on this request.
+    Direct(Arc<ScanRequest>),
+    /// Capture dynamic inputs and allocate fresh counters at start.
+    Reusable {
+        spec: Arc<ScanSpec>,
+        probe_indexes: bool,
+    },
+}
+
+impl Scan {
+    /// Configure a direct scan with a default scheduler.
+    pub fn builder(
+        plan: Arc<Plan>,
+        request: impl Into<Arc<ScanRequest>>,
+        order_mode: OrderMode,
+    ) -> ScanBuilder {
+        Self::builder_with_scheduler(
+            plan,
+            request,
+            Arc::new(IoScheduler::new(IoLimits::default(), None)),
+            order_mode,
+        )
+    }
+
+    /// Configure a direct scan, retaining any host bindings on the request.
+    /// Invalid positional and delete bindings fail on the first worker poll.
+    pub fn builder_with_scheduler(
+        plan: Arc<Plan>,
+        request: impl Into<Arc<ScanRequest>>,
+        scheduler: Arc<IoScheduler>,
+        order_mode: OrderMode,
+    ) -> ScanBuilder {
+        ScanBuilder::new(
+            ScanShape::new(plan, order_mode),
+            RequestSource::Direct(request.into()),
+            scheduler,
+        )
+    }
+}
+
+impl ScanBuilder {
+    pub(super) fn new(
+        shape: ScanShape,
+        source: RequestSource,
+        scheduler: Arc<IoScheduler>,
+    ) -> Self {
+        let workers = match &source {
+            RequestSource::Direct(request) => request.tuning.expected_workers,
+            RequestSource::Reusable { spec, .. } => spec.tuning.expected_workers,
+        };
+        Self {
+            shape,
+            source,
+            scheduler,
+            keep_opened: None,
+            config: WorkConfig {
+                options: ScanOptions::new().with_expected_workers(workers),
+                ..WorkConfig::default()
+            },
+        }
+    }
+
+    /// Prefer promising files and zones for unordered Top-K scans.
+    pub fn with_priority_order(mut self, order: PriorityOrder) -> Self {
+        if self.shape.order_mode == OrderMode::Unordered {
+            self.shape.priority_order = Some(order);
+        }
+        self
+    }
+
+    /// Limit emitted rows. Reductions retain their full input.
+    pub const fn with_row_limit(mut self, limit: u64) -> Self {
+        self.shape.requested_limit = Some(limit);
+        self
+    }
+
+    /// Override the session used by workers and Arrow host streams.
+    pub fn with_session(mut self, session: VortexSession) -> Self {
+        self.config.session = Some(session);
+        self
+    }
+
+    /// Cache opened file metadata in the host for this execution.
+    pub fn with_keep_opened(mut self, cache: Arc<dyn KeepOpened>) -> Self {
+        self.keep_opened = Some(cache);
+        self
+    }
+
+    /// Share canonical dictionary values across file partitions.
+    pub fn with_canonical_slots(mut self, slots: Arc<CanonicalSlots>) -> Self {
+        self.config.canonical_slots = Some(slots);
+        self
+    }
+
+    /// Share learned predicate costs across scans.
+    pub fn with_ewma(mut self, ewma: Arc<ConjunctEwmaTable>) -> Self {
+        self.config.ewma = Some(ewma);
+        self
+    }
+
+    /// Replace the entire options bundle, including any earlier individual overrides.
+    pub fn with_options(mut self, options: ScanOptions) -> Self {
+        self.config.options = options;
+        self
+    }
+
+    /// Tune the options inherited from the host without replacing unrelated
+    /// settings such as caches or the expected number of workers.
+    pub fn map_options(mut self, update: impl FnOnce(ScanOptions) -> ScanOptions) -> Self {
+        self.config.options = update(self.config.options);
+        self
+    }
+
+    /// Add a global base offset to row-index projections.
+    pub const fn with_row_idx_offset(mut self, offset: u64) -> Self {
+        self.config.options.row_idx_offset = offset;
+        self
+    }
+
+    /// Share cached predicates, results and aggregate partials.
+    pub fn with_kv_cache(mut self, kv_cache: Arc<ScanKvCache>) -> Self {
+        self.config.options.kv_cache = Some(kv_cache);
+        self
+    }
+
+    /// Configure the late-materialization cost model.
+    pub const fn with_late_mat_gate(mut self, gate: LateMatCostGate) -> Self {
+        self.config.options.late_mat_gate = gate;
+        self
+    }
+
+    /// Override the late-materialization mode without changing cost parameters.
+    pub const fn with_late_materialization_mode(mut self, mode: LateMaterializationMode) -> Self {
+        self.config.options.late_mat_gate = self.config.options.late_mat_gate.with_mode(mode);
+        self
+    }
+
+    /// Configure output batch sizes.
+    pub const fn with_chunking(mut self, chunking: Chunking) -> Self {
+        self.config.options.chunking = chunking;
+        self
+    }
+
+    /// Hint how many workers will share the execution budget.
+    pub fn with_expected_workers(mut self, expected_workers: usize) -> Self {
+        self.config.options.expected_workers = expected_workers;
+        self
+    }
+
+    /// Bind this execution and seed its work exactly once.
+    #[must_use]
+    pub fn start(self) -> Scan {
+        let Self {
+            shape,
+            source,
+            scheduler,
+            keep_opened,
+            mut config,
+        } = self;
+        config.options.expected_workers = config.options.expected_workers.max(1);
+        config.options.max_concurrent_lazy_scouts =
+            config.options.max_concurrent_lazy_scouts.max(1);
+        config.options.max_scan_lazy_scouts = config.options.max_scan_lazy_scouts.max(1);
+        let (mut request, binding_error) = match source {
+            RequestSource::Direct(mut request) => {
+                let error = Arc::make_mut(&mut request)
+                    .bind_root(&shape.root, shape.order_mode)
+                    .err();
+                (request, error)
+            }
+            RequestSource::Reusable {
+                spec,
+                probe_indexes,
+            } => {
+                let mut request = Arc::unwrap_or_clone(spec).bind();
+                request.index_probes =
+                    probe_indexes.then(|| Arc::new(IndexProbeCounters::default()));
+                (Arc::new(request), None)
+            }
+        };
+        let bindings = Arc::make_mut(&mut request);
+        // Only future expansions can adapt their partitioning to this host.
+        bindings.spec.tuning.expected_workers = config.options.expected_workers;
+        if let Some(cache) = keep_opened {
+            bindings.keep_opened = Some(cache);
+        }
+        bindings
+            .pruned
+            .get_or_insert_with(|| Arc::new(PrunedZones::default()));
+
+        let reduction = request.blueprint.is_reduction();
+        let frontier = shape.frontier(reduction);
+        let file_limit = config.options.max_scan_lazy_scouts;
+        if file_limit != usize::MAX {
+            frontier.set_lazy_scout_limit(file_limit);
+        }
+        let output = OutputControl::new(&shape, reduction, &scheduler, file_limit != usize::MAX);
+        let work = Work::configured(frontier, request, scheduler, output, config, binding_error);
+        if !reduction && shape.requested_limit == Some(0) && shape.root.row_count() > 0 {
+            work.telemetry.mark_cancelled_early();
+        }
+        Scan { shape, work }
+    }
+}
+
+impl OutputControl {
+    fn new(shape: &ScanShape, is_reduction: bool, scheduler: &IoScheduler, file_cap: bool) -> Self {
+        let total_rows = shape.root.row_count();
+        let order_mode = shape.order_mode;
+        let requested_limit = shape.requested_limit;
+        if is_reduction {
+            return Self::Unordered {
+                limit: None,
+                remaining: None,
+            };
+        }
+        if order_mode.requires_order_buffer() {
+            let buffer = OrderBuffer::new(total_rows, requested_limit);
+            // Reordering is optional. Respect small host grants, while the
+            // earliest required span remains eligible even at zero headroom.
+            if (requested_limit.is_some() || file_cap)
+                && let Some(budget) = scheduler.budget()
+            {
+                buffer.set_reorder_ceiling_bytes(
+                    buffer.reorder_ceiling_bytes().min(budget.capacity_bytes()),
+                );
+            }
+            Self::RowOrdered {
+                buffer: Arc::new(buffer),
+                reverse_row_count: (order_mode == OrderMode::Reverse).then_some(total_rows),
+            }
+        } else {
+            match requested_limit {
+                Some(limit) => Self::Unordered {
+                    limit: Some(Arc::new(RowLimit::bounded(limit))),
+                    remaining: Some(Arc::new(AtomicU64::new(limit))),
+                },
+                None => Self::Unordered {
+                    limit: None,
+                    remaining: None,
+                },
+            }
+        }
+    }
+}

@@ -1,5 +1,7 @@
 //! [`ScanRequest`]: what an engine asks of one query's scan of a plan node.
 
+mod expansion;
+pub(crate) use expansion::{Expansion, Region};
 mod predicates;
 use predicates::OpenPredicates;
 
@@ -53,7 +55,7 @@ impl ScanSpec {
 
     pub(crate) fn bind(self) -> ScanRequest {
         ScanRequest {
-            open: OpenPredicates::bind(&self.blueprint, None),
+            open: OpenPredicates::snapshot(&self.blueprint),
             spec: self,
             region: None,
             keep_opened: None,
@@ -116,7 +118,6 @@ impl ScanRequest {
         let filter = query.filters.iter().cloned().reduce(and);
         let blueprint = match &query.output {
             Some(emit) => Blueprint::compile_emit(filter, emit.clone()),
-            None if query.field_masks.is_empty() => Blueprint::project_all(dtype, filter),
             None => Blueprint::compile_masks(dtype, filter, &query.field_masks)?,
         };
         let mut request = Self::new(Arc::new(blueprint));
@@ -135,6 +136,12 @@ impl ScanRequest {
             request.spec.table_dtype = Some(dtype.clone());
         }
         Ok(request)
+    }
+
+    /// An expansion view may contain ancestor proofs that hold only for
+    /// selected rows. It cannot authorize a new scan over an entire root.
+    pub(crate) fn is_region(&self) -> bool {
+        self.region.is_some()
     }
 
     /// Predicates for opening this region, derived solely from the compiled query.
@@ -200,13 +207,6 @@ impl ScanRequest {
         query
     }
 
-    /// Fresh dynamic snapshots for execution, retaining the host's resolved
-    /// field masks and ancestor constraints across each generation.
-    pub(crate) fn expansion_query(&self, dtype: &DType) -> ScanQuery {
-        let dtype = self.table_dtype.as_ref().unwrap_or(dtype);
-        self.restrict(ScanQuery::from_blueprint(&self.blueprint, dtype))
-    }
-
     fn restrict(&self, query: ScanQuery) -> ScanQuery {
         let mut query = query
             .with_has_opaque_filters(self.opaque)
@@ -217,49 +217,12 @@ impl ScanRequest {
         query
     }
 
-    pub(crate) fn with_region(mut self, query: Arc<ScanQuery>) -> Self {
-        if query.filters.len() != self.open_conjuncts().len()
-            || self.has_open_dynamic_conjuncts()
-                && !query
-                    .filters
-                    .iter()
-                    .eq(self.open_conjuncts().iter().map(|c| &c.eval))
-        {
-            self.open = OpenPredicates::bind(&self.blueprint, Some(&query));
-        }
-        self.region = Some(query);
-        self
-    }
-
     /// Use after a format has incorporated this file's deletes into its physical plan.
     /// Reapplying the mask to a compacted child would use the wrong coordinates.
     #[must_use]
     pub fn after_file_expansion(mut self) -> Self {
         self.spec.deletes = None;
         self
-    }
-
-    /// The request for a node below the one this request was made for, that the scan needs only
-    /// `query` of: the same needs, tuning and counters, without deletes, which address the rows of the
-    /// node the request was made for.
-    #[must_use]
-    pub(crate) fn below(&self, query: Arc<ScanQuery>) -> Self {
-        let mut child = self.clone().with_region(query);
-        child.spec.deletes = None;
-        child
-    }
-
-    /// Derive a child file view without rebinding the query or execution counters.
-    /// A delete mask held by the parent needs every original file position.
-    #[must_use]
-    pub fn for_file(&self, dtype: &DType, has_deletes: bool) -> Self {
-        let mut query = self.query_for(dtype);
-        if has_deletes {
-            query = Arc::new(
-                ScanQuery::from_field_masks(query.field_masks.clone()).with_row_restriction(),
-            );
-        }
-        self.below(query)
     }
 
     /// Whether the scan answers this request of `node` from its metadata alone: an aggregate
@@ -301,7 +264,8 @@ impl ScanRequest {
             self.spec.opaque |= parent.has_opaque_filters;
             self.spec.preserve_positions |= !parent.compaction_allowed();
         }
-        self.open = OpenPredicates::bind(&blueprint, None);
+        self.open = OpenPredicates::snapshot(&blueprint);
+        self.spec.table_dtype = None;
         self.spec.blueprint = blueprint;
         self
     }

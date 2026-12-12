@@ -229,13 +229,14 @@ fn drive_simulated_scan(
     driver: &mut SimulatedStorageDriver,
     payload_offset_threshold: u64,
 ) -> VortexResult<RunOutcome> {
-    let scan = Scan::open_with_scheduler(
+    let scan = Scan::builder_with_scheduler(
         plan,
         ScanRequest::new(blueprint),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
     )
-    .with_options(options);
+    .with_options(options)
+    .start();
     let mut worker = scan.worker();
     let mut exec_ctx: ExecutionCtx = EvidenceEvaluator::pruning_execution_ctx();
     let mut rows_out = Vec::new();
@@ -907,13 +908,14 @@ mod tests {
                             sched: Arc<IoScheduler>,
                             opts: ScanOptions|
          -> VortexResult<(usize, usize)> {
-            let scan = Scan::open_with_scheduler(
+            let scan = Scan::builder_with_scheduler(
                 plan,
                 ScanRequest::new(bp),
                 Arc::clone(&sched),
                 OrderMode::RowOrdered,
             )
-            .with_options(opts);
+            .with_options(opts)
+            .start();
             let mut worker = scan.worker();
             let mut waves = 0usize;
             let mut rows = 0usize;

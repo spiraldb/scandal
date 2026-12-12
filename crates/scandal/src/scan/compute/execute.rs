@@ -4,7 +4,7 @@ use std::sync::Arc;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ChunkedArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::{DType, Field};
+use vortex_array::dtype::Field;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
@@ -23,7 +23,7 @@ use super::{
     DecodedOutput, DictValuesKey, LeaseRuntime, LeaseState, PlanPath, apply_dict_codes_filter,
     cache_remaining_filter_cols, compute_live_slots, decode_column_plan, decode_plan_at_plan_path,
     eval_conjunct_mask, eval_dict_values_mask, execute_decode_lease, narrow_active_rows,
-    plan_dtype, resolve_ready_lists, resolve_ready_lists_at_plan_path, should_use_full_span,
+    resolve_ready_lists, resolve_ready_lists_at_plan_path, should_use_full_span,
     subset_positional_mask,
 };
 
@@ -53,7 +53,6 @@ impl ComputeWork {
                 eval_rows,
                 is_partial,
                 is_struct_root,
-                root_dtype,
                 root_validity_plan,
                 filter_fields,
                 col_needs_full,
@@ -105,7 +104,6 @@ impl ComputeWork {
                     &eval_rows,
                     is_partial,
                     is_struct_root,
-                    root_dtype.as_ref(),
                     root_validity_plan.as_deref(),
                     filter_fields,
                     col_needs_full,
@@ -273,7 +271,6 @@ impl ComputeWork {
                         for r in &codes_reqs {
                             let _ = bufs.ensure_subrange_entry(r);
                         }
-                        let root_dtype = plan_dtype(&state.lease.plan).cloned();
                         let mut survived = apply_dict_codes_filter(
                             &mut state,
                             &runtime,
@@ -289,7 +286,6 @@ impl ComputeWork {
                             share_id,
                             cached,
                             &bufs,
-                            root_dtype.as_ref(),
                             exec_ctx,
                         )?;
                         if survived {
@@ -391,7 +387,6 @@ impl ComputeWork {
             } => {
                 let bp = Arc::clone(&runtime.bindings.blueprint);
                 let c_idx = order[step];
-                let root_dtype = plan_dtype(&state.lease.plan).cloned();
                 let survived = apply_dict_codes_filter(
                     &mut state,
                     &runtime,
@@ -407,7 +402,6 @@ impl ComputeWork {
                     share_id,
                     cached,
                     &bufs,
-                    root_dtype.as_ref(),
                     exec_ctx,
                 )?;
                 if survived {
@@ -857,7 +851,6 @@ fn execute_single_filter_step(
     eval_rows: &RowSet,
     is_partial: bool,
     is_struct_root: bool,
-    root_dtype: Option<&DType>,
     root_validity_plan: Option<&Plan>,
     filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>,
     col_needs_full: Vec<bool>,
@@ -894,15 +887,12 @@ fn execute_single_filter_step(
                 exec_ctx,
             )?;
             if is_full_child {
-                let in_decode = match root_dtype {
-                    Some(dt) => decode_cols.contains_in_dtype(id, dt),
-                    None => decode_cols.contains(id),
-                };
+                let root_dtype = state.lease.plan.dtype();
+                let in_decode = decode_cols.contains_in_dtype(id, root_dtype);
                 let in_later = order[step + 1..].iter().any(|&next_c| {
-                    let referenced = match root_dtype {
-                        Some(dt) => bp.conjuncts[next_c].filter_cols.contains_in_dtype(id, dt),
-                        None => bp.conjuncts[next_c].filter_cols.contains(id),
-                    };
+                    let referenced = bp.conjuncts[next_c]
+                        .filter_cols
+                        .contains_in_dtype(id, root_dtype);
                     referenced && state.satisfaction.get(next_c).is_none_or(|s| !s.is_all())
                 });
                 if in_decode || in_later {
@@ -918,7 +908,7 @@ fn execute_single_filter_step(
             conjunct,
             &eval_cols,
             morsel_len,
-            root_dtype,
+            state.lease.plan.dtype(),
             None,
             is_struct_root,
             exec_ctx,
@@ -970,7 +960,7 @@ fn execute_single_filter_step(
                     decode_cols,
                     &order[step + 1..],
                     &state.satisfaction,
-                    root_dtype,
+                    state.lease.plan.dtype(),
                 );
                 if state
                     .col_cache
@@ -1080,7 +1070,7 @@ fn execute_single_filter_step(
         conjunct,
         &eval_cols,
         eval_len,
-        root_dtype,
+        state.lease.plan.dtype(),
         root_validity,
         is_struct_root,
         exec_ctx,
@@ -1106,7 +1096,7 @@ fn execute_single_filter_step(
                     decode_cols,
                     &order[step + 1..],
                     &state.satisfaction,
-                    root_dtype,
+                    state.lease.plan.dtype(),
                 );
                 state
                     .col_cache
@@ -1119,7 +1109,6 @@ fn execute_single_filter_step(
                 runtime,
                 bp,
                 decode_cols,
-                root_dtype,
                 order,
                 step,
                 &prev_rows,
@@ -1133,7 +1122,6 @@ fn execute_single_filter_step(
                 runtime,
                 bp,
                 decode_cols,
-                root_dtype,
                 order,
                 step,
                 active_rows,
@@ -1161,7 +1149,7 @@ fn execute_single_filter_step(
                 decode_cols,
                 &order[step + 1..],
                 &state.satisfaction,
-                root_dtype,
+                state.lease.plan.dtype(),
             );
             state
                 .col_cache
@@ -1175,7 +1163,6 @@ fn execute_single_filter_step(
                 runtime,
                 bp,
                 decode_cols,
-                root_dtype,
                 order,
                 step,
                 active_rows,
@@ -1192,7 +1179,6 @@ fn execute_single_filter_step(
             runtime,
             bp,
             decode_cols,
-            root_dtype,
             order,
             step,
             active_rows,
@@ -1227,13 +1213,18 @@ fn run_sync_filter_loop(
     let Plan::Struct { fields, .. } = plan_arc.as_ref() else {
         return Ok(true);
     };
-    if (!state.wave1_fused_filters && state.col_cache.is_empty())
+    if *cur_step + 1 >= order.len()
+        || (!state.wave1_fused_filters && state.col_cache.is_empty())
         || !state.kv_probed_conjuncts.is_empty()
         || state.pending_result_cache.is_some()
     {
         return Ok(true);
     }
-    let root_dtype = plan_dtype(&state.lease.plan).cloned();
+    // Only the worker schedules root validity for each conjunct's rows and
+    // includes it among the ancestors when applying cached dictionary masks.
+    if fields.validity()?.is_some() {
+        return Ok(true);
+    }
     let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
     let morsel_rows = plan_arc.row_count();
 
@@ -1324,7 +1315,6 @@ fn run_sync_filter_loop(
                     *share_id,
                     cached,
                     bufs,
-                    root_dtype.as_ref(),
                     exec_ctx,
                 )?;
                 *cur_step = next_step;
@@ -1396,10 +1386,7 @@ fn run_sync_filter_loop(
                 continue;
             }
             let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-            let in_decode = match root_dtype.as_ref() {
-                Some(dt) => decode_cols.contains_in_dtype(*id, dt),
-                None => decode_cols.contains(*id),
-            };
+            let in_decode = decode_cols.contains_in_dtype(*id, fields.dtype());
             let read_full = !next_is_partial || (is_full_child && in_decode);
             next_col_needs_full.push(read_full);
             let target_rows: &RowSet = if read_full {
@@ -1442,7 +1429,6 @@ fn run_sync_filter_loop(
             &next_eval_rows,
             next_is_partial,
             true,
-            root_dtype.as_ref(),
             None,
             next_filter_fields,
             next_col_needs_full,
@@ -1492,8 +1478,7 @@ fn try_chain_decode_lease(
         }
     }
     if let Plan::Struct { fields, .. } = state.lease.plan.as_ref()
-        && let Some(dt) = plan_dtype(&state.lease.plan)
-        && let Ok(resolved) = fields.fields(&decode_cols.to_field_masks(dt))
+        && let Ok(resolved) = fields.fields(&decode_cols.to_field_masks(fields.dtype()))
         && resolved.iter().any(|(_, p)| {
             matches!(
                 p.as_ref(),

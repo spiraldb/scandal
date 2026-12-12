@@ -201,7 +201,7 @@ fn open_scan_stream(
         })?,
     );
     let scheduler = Arc::clone(rt.inner.scheduler());
-    let mut scan = Scan::open_with_scheduler(
+    let mut builder = Scan::builder_with_scheduler(
         plan,
         ScanRequest::new(blueprint),
         scheduler,
@@ -209,9 +209,9 @@ fn open_scan_stream(
     );
     if limit >= 0 {
         let lim = u64::try_from(limit).unwrap_or(u64::MAX);
-        scan = scan.with_row_limit(lim);
+        builder = builder.with_row_limit(lim);
     }
-    let scan = Arc::new(scan);
+    let scan = Arc::new(builder.start());
     let exec_ctx = ExecutionCtx::new(scan.session().clone());
     let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
     let scanner = SyncArrayScanner::new(scan, num_workers.max(1), rt.io_driver());

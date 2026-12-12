@@ -3,7 +3,7 @@
 use vortex_error::vortex_bail;
 
 use super::*;
-use crate::plan::ScanQuery;
+use crate::format::Region;
 
 impl Worker {
     pub(super) fn spawn_delete_task(
@@ -25,13 +25,12 @@ impl Worker {
     pub(super) fn spawn_lazy_task(
         &self,
         lazy: Arc<dyn LazyNode>,
-        query: Arc<ScanQuery>,
+        query: Region,
     ) -> NodeTask<VortexResult<Arc<Plan>>> {
-        let request = if self.is_lazy_root(&lazy) {
-            (*self.planner.request).clone().with_region(query)
-        } else {
-            self.planner.request.below(query)
-        };
+        let mut request = query.into_request();
+        if !self.is_lazy_root(&lazy) {
+            request = request.after_file_expansion();
+        }
         NodeTask::new_in_scope(
             lazy,
             request,

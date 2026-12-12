@@ -10,7 +10,7 @@
 //!    and publishes `publish_bounds` + `publish_bloom` (`0.1%`, `1%`, `10%` selectivities) — pruning remaining
 //!    Vortex & Parquet zones in `0` leaf I/O with exact joined-row + `u128` key-sum parity vs unpruned scan.
 //! 3. **Suite 3 — `LIMIT 100` & `LIMIT 10_000` Early-Cancel** (`lineitem_sf1`, `6,000,000` rows, NVMe & `s3_50ms`):
-//!    `RecordBatchStream` + `Scan::with_row_limit`, proving early I/O cancellation, `cancelled_early == true`,
+//!    `RecordBatchStream` + `ScanBuilder::with_row_limit`, proving early I/O cancellation, `cancelled_early == true`,
 //!    and **`0 B` leaked `SegmentBudget` permits** (`budget.in_use_bytes() == 0`).
 //! 4. **Suite 4 — ORC 1-RTT Coalescing (`S7`) + 4-Format Heterogeneous `Plan::Concat([Vortex, Parquet, Iceberg, ORC])`
 //!    Unified `RecordBatchStream`** on NVMe & `s3_50ms`.
@@ -1490,16 +1490,16 @@ async fn bench_row_limit_case(
             OrderMode::Unordered
         };
         let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
-        let mut scan_raw = Scan::open_with_scheduler(
+        let mut builder = Scan::builder_with_scheduler(
             plan,
             ScanRequest::new(bp),
             Arc::clone(&scheduler),
             order_mode,
         );
         if let Some(lim) = row_limit {
-            scan_raw = scan_raw.with_row_limit(lim);
+            builder = builder.with_row_limit(lim);
         }
-        let scan = Arc::new(scan_raw);
+        let scan = Arc::new(builder.start());
 
         let num_parts = if row_limit.is_some() { 1 } else { 8 };
         let mut total_rows = 0usize;

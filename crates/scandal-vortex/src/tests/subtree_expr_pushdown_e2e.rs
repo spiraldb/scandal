@@ -309,18 +309,18 @@ impl VortexLayoutLowerer for CustomZoneSummaryLowerer {
         }
 
         let falsify_proofs: Vec<Option<BoundExpression>> = query
-            .filters
+            .filters()
             .iter()
             .map(|f| EvidenceEvaluator::compile_falsify_with_session(f, cx.session()))
             .collect();
         let satisfy_proofs: Vec<Option<BoundExpression>> = query
-            .filters
+            .filters()
             .iter()
             .map(|f| EvidenceEvaluator::compile_satisfy_with_session(f, cx.session()))
             .collect();
 
-        let is_pure_root_sum_agg = !query.has_opaque_filters
-            && match &query.output {
+        let is_pure_root_sum_agg = !query.has_opaque_filters()
+            && match query.output() {
                 Some(Emit::Aggregate(reqs)) if reqs.len() == 1 => {
                     reqs[0].input.as_ref().is_some_and(BoundExpression::is_root)
                         && (reqs[0].func.is::<Sum>() || reqs[0].func.is::<SumV2>())
@@ -359,7 +359,7 @@ impl VortexLayoutLowerer for CustomZoneSummaryLowerer {
                     .is_some_and(|proof| eval_zone_proof(proof, col_dtype, zs, full_zone_rows))
             });
 
-            if all_filters_satisfied && query.output.is_none() {
+            if all_filters_satisfied && query.output().is_none() {
                 // Filter-only subtree (`output == None`): every row in this zone satisfies all
                 // narrowed conjuncts and no ancestor projects or aggregates this column!
                 self.telemetry.pruned_zones.fetch_add(1, Ordering::Relaxed);
@@ -767,12 +767,12 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
                 .as_ref()
                 .ok_or_else(|| vortex_err!("expected ScanQuery at payload.val"))?;
             let expected_child_filter = gt_eq(root(), lit(200_i64)).bind(&i64_dt)?;
-            assert_eq!(sq.filters, vec![expected_child_filter]);
+            assert_eq!(sq.filters(), vec![expected_child_filter]);
             assert_eq!(
-                sq.output,
-                Some(Emit::Project(BoundExpression::new_root(i64_dt.clone())))
+                sq.output(),
+                Some(&Emit::Project(BoundExpression::new_root(i64_dt.clone())))
             );
-            assert_eq!(sq.field_masks, vec![FieldMask::All]);
+            assert_eq!(sq.field_masks(), vec![FieldMask::All]);
         }
 
         let mut exec_ctx = session.create_execution_ctx();
@@ -842,8 +842,8 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
                 .as_ref()
                 .ok_or_else(|| vortex_err!("expected ScanQuery on Aggregate"))?;
             assert_eq!(
-                sq.output,
-                Some(Emit::Aggregate(vec![AggRequest::expr(
+                sq.output(),
+                Some(&Emit::Aggregate(vec![AggRequest::expr(
                     BoundExpression::new_root(i64_dt.clone()),
                     sum_fn
                 )]))
@@ -900,7 +900,7 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
         {
             let calls = telemetry_flt_only.calls.lock();
             assert_eq!(
-                calls[0].scan_query.as_ref().and_then(|q| q.output.clone()),
+                calls[0].scan_query.as_ref().and_then(ScanQuery::output),
                 None,
                 "unprojected filter-only subtree MUST receive output == None!"
             );
@@ -947,10 +947,10 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
                 .scan_query
                 .as_ref()
                 .ok_or_else(|| vortex_err!("expected ScanQuery in Case 1D"))?;
-            assert!(sq.has_opaque_filters);
+            assert!(sq.has_opaque_filters());
             assert_eq!(
-                sq.output,
-                Some(Emit::Project(BoundExpression::new_root(i64_dt.clone())))
+                sq.output(),
+                Some(&Emit::Project(BoundExpression::new_root(i64_dt.clone())))
             );
         }
         let expected_sum_1d: i64 = vals
@@ -1196,9 +1196,12 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
                 .scan_query
                 .as_ref()
                 .ok_or_else(|| vortex_err!("expected ScanQuery at items[].weight"))?;
-            assert_eq!(sq.filters, vec![gt_eq(root(), lit(500_i64)).bind(&i64_dt)?]);
-            assert_eq!(sq.output, None);
-            assert_eq!(sq.field_masks, vec![FieldMask::All]);
+            assert_eq!(
+                sq.filters(),
+                vec![gt_eq(root(), lit(500_i64)).bind(&i64_dt)?]
+            );
+            assert_eq!(sq.output(), None);
+            assert_eq!(sq.field_masks(), vec![FieldMask::All]);
         }
 
         let mut got_docs_2a = Vec::new();
@@ -1380,23 +1383,24 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
 
     let narrowed_a = sq_proj.narrow_struct_field("a", &a_dt);
     assert!(
-        narrowed_a.has_opaque_filters,
+        narrowed_a.has_opaque_filters(),
         "f_single_b and f_cross did not narrow into `a`, so has_opaque_filters must be true!"
     );
     assert_eq!(
-        narrowed_a.filters,
+        narrowed_a.filters(),
         vec![gt_eq(get_item("x", root()), lit(10_i64)).bind(&a_dt)?]
     );
     assert_eq!(
-        narrowed_a.output,
-        Some(Emit::Project(BoundExpression::new_root(a_dt.clone())))
+        narrowed_a.output(),
+        Some(&Emit::Project(BoundExpression::new_root(a_dt.clone())))
     );
 
     let narrowed_c = sq_proj.narrow_struct_field("c", &i64_dt);
-    assert!(narrowed_c.filters.is_empty());
-    assert!(narrowed_c.has_opaque_filters);
+    assert!(narrowed_c.filters().is_empty());
+    assert!(narrowed_c.has_opaque_filters());
     assert_eq!(
-        narrowed_c.output, None,
+        narrowed_c.output(),
+        None,
         "Select::Exclude([\"c\"]) must narrow field `c` to output = None!"
     );
 
@@ -1406,11 +1410,11 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
         Some(Emit::Project(select(["b"], root()).bind(&root_dt)?)),
         vec![FieldMask::Exact(FieldPath::from_name("b"))],
     );
-    assert!(!sq_inc.narrow_struct_field("b", &b_dt).has_opaque_filters);
-    assert_eq!(sq_inc.narrow_struct_field("a", &a_dt).output, None);
+    assert!(!sq_inc.narrow_struct_field("b", &b_dt).has_opaque_filters());
+    assert_eq!(sq_inc.narrow_struct_field("a", &a_dt).output(), None);
     assert_eq!(
-        sq_inc.narrow_struct_field("b", &b_dt).output,
-        Some(Emit::Project(BoundExpression::new_root(b_dt.clone())))
+        sq_inc.narrow_struct_field("b", &b_dt).output(),
+        Some(&Emit::Project(BoundExpression::new_root(b_dt.clone())))
     );
 
     // 3. `Emit::GroupBy { keys: [a.k], aggs: [SUM(a.x), SUM(b.y)] }`:
@@ -1433,8 +1437,8 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
 
     let gb_a = sq_gb.narrow_struct_field("a", &a_dt);
     assert_eq!(
-        gb_a.output,
-        Some(Emit::GroupBy {
+        gb_a.output(),
+        Some(&Emit::GroupBy {
             keys: vec![get_item("k", root()).bind(&a_dt)?],
             aggs: vec![AggRequest::expr(
                 get_item("x", root()).bind(&a_dt)?,
@@ -1444,16 +1448,16 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
     );
     let gb_ax = gb_a.narrow_struct_field("x", &i64_dt);
     assert_eq!(
-        gb_ax.output,
-        Some(Emit::Project(BoundExpression::new_root(i64_dt.clone()))),
+        gb_ax.output(),
+        Some(&Emit::Project(BoundExpression::new_root(i64_dt.clone()))),
         "Grouped agg column `a.x` without grouping key `a.k` MUST downgrade to Project, never Aggregate!"
     );
     assert_eq!(
-        sq_gb.narrow_struct_field("b", &b_dt).output,
-        Some(Emit::Project(get_item("y", root()).bind(&b_dt)?)),
+        sq_gb.narrow_struct_field("b", &b_dt).output(),
+        Some(&Emit::Project(get_item("y", root()).bind(&b_dt)?)),
         "Cross-struct grouped agg `b` MUST downgrade to Project, never Aggregate!"
     );
-    assert_eq!(sq_gb.narrow_struct_field("c", &i64_dt).output, None);
+    assert_eq!(sq_gb.narrow_struct_field("c", &i64_dt).output(), None);
 
     // Multi-struct `GROUP BY a.k, b.y` -> partial keys on `a` MUST downgrade to `Emit::Project`!
     let sq_multi_gb = ScanQuery::new(
@@ -1468,8 +1472,8 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
         vec![FieldMask::All],
     );
     assert_eq!(
-        sq_multi_gb.narrow_struct_field("a", &a_dt).output,
-        Some(Emit::Project(get_item("k", root()).bind(&a_dt)?)),
+        sq_multi_gb.narrow_struct_field("a", &a_dt).output(),
+        Some(&Emit::Project(get_item("k", root()).bind(&a_dt)?)),
         "Partial grouping key on `a` MUST downgrade to Project, never partial GroupBy!"
     );
 
@@ -1485,29 +1489,29 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
         vec![FieldMask::All],
     );
     let clean_list_elem = sq_list_sum.narrow_list_elements_for_layout(&i64_dt, true);
-    assert!(!clean_list_elem.has_opaque_filters);
+    assert!(!clean_list_elem.has_opaque_filters());
     assert_eq!(
-        clean_list_elem.output,
-        Some(Emit::Aggregate(vec![AggRequest::expr(
+        clean_list_elem.output(),
+        Some(&Emit::Aggregate(vec![AggRequest::expr(
             BoundExpression::new_root(i64_dt.clone()),
             sum_fn.clone()
         )]))
     );
 
     let listview_or_nullable_elem = sq_list_sum.narrow_list_elements_for_layout(&i64_dt, false);
-    assert!(listview_or_nullable_elem.has_opaque_filters);
+    assert!(listview_or_nullable_elem.has_opaque_filters());
     assert_eq!(
-        listview_or_nullable_elem.output,
-        Some(Emit::Project(BoundExpression::new_root(i64_dt.clone())))
+        listview_or_nullable_elem.output(),
+        Some(&Emit::Project(BoundExpression::new_root(i64_dt.clone())))
     );
 
     let sq_filtered_list_sum =
         sq_list_sum.with_filters(vec![list_contains(root(), lit(10_i64)).bind(&list_i64_dt)?]);
     let filtered_list_elem = sq_filtered_list_sum.narrow_list_elements_for_layout(&i64_dt, true);
-    assert!(filtered_list_elem.has_opaque_filters);
+    assert!(filtered_list_elem.has_opaque_filters());
     assert_eq!(
-        filtered_list_elem.output,
-        Some(Emit::Project(BoundExpression::new_root(i64_dt))),
+        filtered_list_elem.output(),
+        Some(&Emit::Project(BoundExpression::new_root(i64_dt))),
         "Filtered list (`WHERE list_contains(items, 10)`) MUST NOT push `SUM(list_sum(items))` as `SUM(elements)`!"
     );
 
@@ -1598,13 +1602,14 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
 
         // 2. Scanning with `RowOrdered` + `with_row_limit(130)` (crossing 17 chunks with coalescing
         //    enabled) only materializes and reads the leading chunks and returns exact rows `0..130`.
-        let scan = Scan::open_with_scheduler(
+        let scan = Scan::builder_with_scheduler(
             plan,
             ScanRequest::new(Arc::clone(qplan.blueprint())),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         )
-        .with_row_limit(130);
+        .with_row_limit(130)
+        .start();
         let mut worker = scan.worker();
         let mut exec_ctx = ExecutionCtx::new(session.clone());
         let mut got = Vec::new();

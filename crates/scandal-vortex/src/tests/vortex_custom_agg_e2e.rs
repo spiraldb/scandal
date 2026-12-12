@@ -337,13 +337,14 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
     };
 
     let open_gets = drv.object_gets(obj);
-    let scan = Scan::open_with_scheduler(
+    let scan = Scan::builder_with_scheduler(
         plan,
         ScanRequest::new(bp),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     )
-    .with_session(session);
+    .with_session(session)
+    .start();
     let mut worker = scan.worker();
     loop {
         match worker.step()? {

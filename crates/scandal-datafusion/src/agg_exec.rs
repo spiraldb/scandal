@@ -28,10 +28,10 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use parking_lot::Mutex;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::plan::{
-    AggRequest, AggregateFnRef, AggregateFnVTableExt, Emit, FieldId, NumericalAggregateOpts, Plan,
+    AggRequest, AggregateFnRef, AggregateFnVTableExt, Emit, FieldId, NumericalAggregateOpts,
     TotalOrderFloatExtremum, TotalOrderFloatOpts,
 };
-use scandal::scan::{OrderMode, Scan, ScanOptions};
+use scandal::scan::Scan;
 use scandal_tokio::SharedIoPump;
 use tokio::sync::OnceCell;
 use vortex_array::aggregate_fn::fns::{count::Count as VxCount, max::Max, min::Min, sum_v2::SumV2};
@@ -41,7 +41,7 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexError;
 use vortex_expr::Expression;
 
-use crate::exec::{OpenedPlan, ScandalExec};
+use crate::exec::ScandalExec;
 use crate::expr::{DynamicValue, OpenTimeDynamicPruning, PushedPredicate};
 use crate::provider::vortex_to_df_err;
 
@@ -414,20 +414,6 @@ impl SharedAggCounters {
     }
 }
 
-struct DTypeAggGroup {
-    dtype: DType,
-    parts: Vec<Arc<Plan>>,
-}
-
-impl DTypeAggGroup {
-    fn into_root(mut self) -> DFResult<Arc<Plan>> {
-        if self.parts.len() == 1 {
-            return Ok(self.parts.swap_remove(0));
-        }
-        Plan::try_concat(self.dtype, self.parts).map_err(vortex_to_df_err)
-    }
-}
-
 struct SharedAggScanState {
     pump: Arc<SharedIoPump>,
     scans: Vec<Arc<Scan>>,
@@ -629,69 +615,25 @@ impl ScandalAggExec {
             zone_cols.dedup();
         }
 
-        let OpenedPlan {
-            root,
-            parts,
-            request,
-            predicates,
-            scheduler,
-            pump,
-            ..
-        } = self
+        let opened = self
             .source
             .open_plan_for_custom_blueprint(
                 &zone_cols,
                 &[],
-                false,
+                self.output_partitions,
                 &OpenTimeDynamicPruning::default(),
                 |dtype, preds| self.compile_blueprint_for_dtype(dtype, preds),
             )
             .await?;
 
-        // Lazy metadata can answer aggregates before decoding. Its partial
-        // state must be merged by an accumulator bound to its physical type.
-        let opened_dtype = root.dtype();
-        let mut groups: Vec<DTypeAggGroup> = Vec::new();
-        for part in parts {
-            let dtype = part.dtype().clone();
-            if let Some(group) = groups.iter_mut().find(|g| g.dtype == dtype) {
-                group.parts.push(part);
-            } else {
-                groups.push(DTypeAggGroup {
-                    dtype,
-                    parts: vec![part],
-                });
-            }
-        }
-
-        let mut scans = Vec::with_capacity(groups.len());
-        for group in groups {
-            let group_request = if group.dtype == *opened_dtype {
-                Arc::clone(&request)
-            } else {
-                let blueprint = self.compile_blueprint_for_dtype(&group.dtype, &predicates)?;
-                Arc::new(
-                    (*request)
-                        .clone()
-                        .with_blueprint(blueprint)
-                        .with_table_dtype(group.dtype.clone()),
-                )
-            };
-            let mut options = ScanOptions::new().with_expected_workers(self.output_partitions);
-            if let Some(kv) = self.source.kv_cache() {
-                options = options.with_kv_cache(Arc::clone(kv));
-            }
-            scans.push(Arc::new(
-                Scan::open_with_scheduler(
-                    group.into_root()?,
-                    group_request,
-                    Arc::clone(&scheduler),
-                    OrderMode::Unordered,
-                )
-                .with_options(options)
-                .with_session(self.source.vortex_session().clone()),
-            ));
-        }
+        let pump = Arc::clone(&opened.pump);
+        let scans = opened
+            .aggregate_builders(&self.source, |dtype, preds| {
+                self.compile_blueprint_for_dtype(dtype, preds)
+            })?
+            .into_iter()
+            .map(|builder| Arc::new(builder.start()))
+            .collect();
         Ok(SharedAggScanState {
             pump,
             scans,

@@ -1,6 +1,11 @@
 //! Prepare lease read batches, speculative list reads and coalescing hints.
 
+mod batch;
+#[cfg(test)]
+mod tests;
+
 use super::*;
+pub(super) use batch::ReadDependencies;
 
 impl Worker {
     pub(super) fn maybe_append_speculative_list_reads(
@@ -29,36 +34,16 @@ impl Worker {
         let headroom_bytes = self.scheduler.prefetch_headroom_bytes() as u64;
         let pipelined_morsels = self.estimate_pipelined_wave_morsels();
         let mut used_headroom = 0_u64;
+        let mut reads = ReadDependencies::new(missing);
         for cand in candidates {
-            let mut deduped: Vec<IoRequest> = Vec::new();
-            for req in cand.reqs {
-                if bufs.satisfies_request(&req) {
-                    continue;
-                }
-                let placement = req.placement();
-                if let Some(existing) = missing
-                    .iter_mut()
-                    .chain(deduped.iter_mut())
-                    .find(|r| r.target == req.target && r.placement() == placement)
-                {
-                    if req.alignment() > existing.alignment() {
-                        *existing = existing.with_alignment(req.alignment());
-                    }
-                    if req.scope_retain() && !existing.scope_retain() {
-                        *existing = existing.with_scope_retain(true);
-                    }
-                    continue;
-                }
-                deduped.push(req);
-            }
-            if deduped.is_empty() {
+            let start = reads.requests().len();
+            reads.extend_missing(cand.reqs, bufs);
+            let added = &reads.requests()[start..];
+            let Some(first) = added.first() else {
                 continue;
-            }
-            let elem_bytes: u64 = deduped
-                .iter()
-                .map(|r| r.target.read.len() as u64)
-                .fold(0_u64, u64::saturating_add);
-            let obj_id = deduped[0].target.object;
+            };
+            let elem_bytes = ReadDependencies::bytes(added);
+            let obj_id = first.target.object;
             let profile = self
                 .scheduler
                 .latency_profile(obj_id)
@@ -75,7 +60,8 @@ impl Worker {
             );
             if decision.should_fuse() {
                 used_headroom = used_headroom.saturating_add(elem_bytes);
-                missing.extend(deduped);
+            } else {
+                reads.truncate(start);
             }
         }
         Ok(())
@@ -85,33 +71,25 @@ impl Worker {
         &mut self,
         mut state: LeaseState,
         phase: LeasePhase,
-        reqs: Vec<IoRequest>,
+        mut reqs: Vec<IoRequest>,
         carried_bufs: ReadBuffers,
         is_lookahead: bool,
     ) -> VortexResult<()> {
-        let mut deduped: Vec<(ReadTarget, MemoryPlacement, bool)> = Vec::with_capacity(reqs.len());
-        for r in reqs {
-            let placement = r.placement();
-            let retain = r.scope_retain();
-            if let Some(existing) = deduped
-                .iter_mut()
-                .find(|(t, p, _)| *t == r.target && *p == placement)
-            {
-                if r.alignment() > existing.0.read.alignment() {
-                    existing.0 = existing.0.with_alignment(r.alignment());
-                }
-                existing.2 |= retain;
-            } else {
-                deduped.push((r.target, placement, retain));
-            }
-        }
+        let mut reads = ReadDependencies::new(&mut reqs);
+        // A sibling can require a stronger alignment for an existing demand.
+        // Resolve this before freezing the fetch batch. New siblings remain hints.
+        let demand_count = reads.requests().len();
+        self.announce_sibling_reads(&state, &phase, &carried_bufs, &mut reads);
+        let deduped = &reads.requests()[..demand_count];
         let mut req_bytes = 0usize;
         let mut targets = Vec::with_capacity(deduped.len());
         let mut builder = ReadBatchBuilder::with_capacity(deduped.len());
-        for (target, placement, retain) in deduped {
+        for req in deduped {
+            let target = req.target;
+            let placement = req.placement();
             req_bytes = req_bytes.saturating_add(target.read.len());
             targets.push((target, placement));
-            builder.add_fetch_placed_opts(target, placement, retain);
+            builder.add_fetch_placed_opts(target, placement, req.scope_retain());
         }
         state.record_storage_bytes_read(u64::try_from(req_bytes).unwrap_or(u64::MAX));
         if let Some((first_target, _)) = targets.first()
@@ -123,8 +101,6 @@ impl Worker {
             );
             self.last_object_rtt_ns = spec.latency_profile().rtt_ns;
         }
-
-        self.announce_sibling_reads(&state, &phase, &carried_bufs, &targets);
 
         let priority = if self.is_pioneer(state.lease.row_range.start) {
             Priority::Pioneer
@@ -156,7 +132,7 @@ impl Worker {
         state: &LeaseState,
         phase: &LeasePhase,
         carried_bufs: &ReadBuffers,
-        targets: &[(ReadTarget, MemoryPlacement)],
+        reads: &mut ReadDependencies<'_>,
     ) {
         let (LeasePhase::Filter {
             order,
@@ -180,15 +156,7 @@ impl Worker {
         };
         let blueprint = &self.planner.request.blueprint;
         let mut reqs = Vec::new();
-        let mut announce = |req: IoRequest| {
-            let placement = req.placement();
-            if !carried_bufs.satisfies_request(&req) && !targets.contains(&(req.target, placement))
-            {
-                let _ = self
-                    .io_session
-                    .submit_placed(req.target, IoIntent::Announce, placement);
-            }
-        };
+        let demand_count = reads.requests().len();
         if selectivity > 0
             && let LeasePhase::DictValues {
                 ancestor_validities,
@@ -202,9 +170,7 @@ impl Worker {
             for validity in ancestor_validities {
                 let _ = state.collect_reads(blueprint, validity, active_rows, &mut reqs);
             }
-            for req in reqs.drain(..) {
-                announce(req);
-            }
+            reads.extend_missing(mem::take(&mut reqs), carried_bufs);
         }
         if selectivity > 500_000
             && state
@@ -217,9 +183,12 @@ impl Worker {
                 )
                 .is_ok()
         {
-            for req in reqs {
-                announce(req);
-            }
+            reads.extend_missing(reqs, carried_bufs);
+        }
+        for req in &reads.requests()[demand_count..] {
+            let _ = self
+                .io_session
+                .submit_placed(req.target, IoIntent::Announce, req.placement());
         }
     }
 }

@@ -9,25 +9,8 @@ use vortex_mask::Mask;
 use crate::plan::{ColMask, Field, FieldId, FieldMask, FieldMaskOps, Plan, RowSet, ShareId};
 
 #[inline]
-pub(crate) fn plan_dtype(plan: &Plan) -> Option<&DType> {
-    match plan {
-        Plan::Leaf(leaf) => Some(leaf.dtype()),
-        Plan::Struct { fields, .. } => Some(fields.dtype()),
-        Plan::Concat(children) => Some(children.dtype()),
-        Plan::Dict { dtype, .. } | Plan::List { dtype, .. } | Plan::Empty { dtype } => Some(dtype),
-        Plan::Sequence(seq) => Some(seq.dtype()),
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => plan_dtype(data),
-        Plan::Nested(nested) => Some(nested.dtype()),
-        Plan::Lazy(lazy) => Some(lazy.dtype()),
-    }
-}
-
-#[inline]
 pub(crate) fn masks_for_plan(plan: &Plan, cols: &ColMask) -> Vec<FieldMask> {
-    match plan_dtype(plan) {
-        Some(dt) => cols.to_field_masks(dt),
-        None => vec![FieldMask::All],
-    }
+    cols.to_field_masks(plan.dtype())
 }
 
 /// Steps `masks` into a `Plan::List`'s element plane (`Field::ElementType`), falling back to
@@ -327,7 +310,7 @@ fn resolve_struct_path(
 pub(crate) fn col_mask_contains_path(
     col_mask: &ColMask,
     path: &FieldPath,
-    root_dtype: Option<&DType>,
+    root_dtype: &DType,
 ) -> bool {
     if col_mask.is_empty() {
         return false;
@@ -350,7 +333,7 @@ pub(crate) fn col_mask_contains_path(
     }
     let top_id = match (path.parts().first(), root_dtype) {
         (None, _) => FieldId(0),
-        (Some(Field::Name(name)), Some(DType::Struct(sf, _))) => {
+        (Some(Field::Name(name)), DType::Struct(sf, _)) => {
             let Some(idx) = sf.find(name) else {
                 return false;
             };

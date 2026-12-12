@@ -104,13 +104,14 @@ fn run_vortex_s3_scan(
     options: ScanOptions,
     profile: ObjectLatencyProfile,
 ) -> VortexResult<(Vec<i64>, VortexSimStats, HostScanTelemetry)> {
-    let scan = Scan::open_with_scheduler(
+    let scan = Scan::builder_with_scheduler(
         plan,
         ScanRequest::new(bp),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
     )
-    .with_options(options);
+    .with_options(options)
+    .start();
     let mut worker = scan.worker();
     let mut exec_ctx = session.create_execution_ctx();
     let mut out_prices = Vec::new();

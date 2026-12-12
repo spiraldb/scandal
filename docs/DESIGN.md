@@ -86,10 +86,21 @@ See the [ORC adapter](../crates/scandal-orc/src/format/mod.rs) for a small imple
 **Opening and binding.** Keep the object description and immutable metadata in the
 opened file. Register the object with the current scheduler when expanding it.
 A directory can freeze reusable metadata into a `Layout`. Bind the compiled
-query with `Layout::plan`, then start each execution with its own scheduler and,
-if needed, `start_with_keep_opened` callback. Configure shared metadata caches
-when constructing the scheduler. A host resolving different physical file schemas
+query with `Layout::plan`. Use `plan.start(scheduler)` for default settings or
+`plan.builder(scheduler).with_keep_opened(cache).start()` to retain opened files.
+The builder configures workers, limits and host resources before the scan creates
+its frontier. Use `map_options` to change one setting while retaining inherited
+options. A running scan can accept dynamic filter updates and cancellation.
+Configure shared metadata caches when constructing the scheduler. A host resolving different physical file schemas
 can use `Directory::accepting_other_types` with the fallible `into_plan` path.
+
+**Query views.** The compiled blueprint assigns a slot to each predicate.
+For an expansion, the planner captures the current dynamic inputs and selects
+the remaining slots after applying ancestor proofs. The view offered to
+`LazyNode::prune` and the open proofs used by `LazyNode::expand` share that
+snapshot, even across a cache wait. A format can narrow a view through a field
+or list boundary. Such a projection changes coordinates and cannot supply
+proofs back to the parent by matching expressions or positions.
 
 **Partitions.** Build horizontal partitions with `Plan::try_concat(dtype, children)?`.
 The constructor checks physical types and overflow. It computes boundaries once
@@ -157,14 +168,20 @@ impl Waiter {
 // --- Driver 1: Scan (ordinal 0..N frontier, DynamicFilter) ---
 pub enum OrderMode { Unordered, WorkerOrdered, RowOrdered, Reverse }
 
-impl Scan {
-    pub fn open(plan: Arc<Plan>, blueprint: Arc<Blueprint>, order_mode: OrderMode) -> Self;
-    pub fn with_options(self, options: ScanOptions) -> Self;   // chunking, expected_workers, row_idx_offset, late_mat_gate
+impl ScanBuilder {
+    pub fn with_options(self, options: ScanOptions) -> Self;
+    pub fn map_options(self, update: impl FnOnce(ScanOptions) -> ScanOptions) -> Self;
     pub fn with_row_limit(self, limit: u64) -> Self;
+    pub fn start(self) -> Scan;
+}
+
+impl Scan {
+    pub fn open(plan: Arc<Plan>, request: impl Into<Arc<ScanRequest>>, order_mode: OrderMode) -> Self;
+    pub fn builder(plan: Arc<Plan>, request: impl Into<Arc<ScanRequest>>, order_mode: OrderMode) -> ScanBuilder;
     pub fn splitter(plan: Arc<Plan>, n: usize) -> Splitter;
     pub fn worker(&self) -> Worker;
     pub fn scheduler(&self) -> &Arc<IoScheduler>;
-    pub fn dynamic_filter(&self) -> &Arc<DynamicFilter>;
+    pub fn has_dynamic_filters(&self) -> bool;
 }
 
 /// Host-facing step: CPU work is handed back to the host instead of run inline.

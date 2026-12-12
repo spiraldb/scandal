@@ -186,7 +186,7 @@ impl VortexFieldTable {
             .dtype()
             .as_struct_fields_opt()?
             .field_name(field_idx)?;
-        let narrowed = if self.layout.dtype().is_nullable() && !req.has_opaque_filters {
+        let narrowed = if self.layout.dtype().is_nullable() && !req.has_opaque_filters() {
             req.as_ref()
                 .clone()
                 .with_has_opaque_filters(true)

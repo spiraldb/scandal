@@ -205,6 +205,35 @@ fn object_lease_unregisters_scheduler_closes_local_driver_and_drops_weak_object_
     );
 }
 
+#[test]
+fn store_registration_seeds_from_backend_and_keeps_transfer_samples() {
+    let runtime = ScanRuntime::new(1024 * 1024);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let register = |coalesce| {
+        runtime.register_object_store_path_leased(
+            Arc::clone(&store),
+            ObjectPath::from("sample.bin"),
+            Some(4096),
+            16,
+            Some(coalesce),
+        )
+    };
+    let initial = register(CoalesceConfig::nvme());
+    let scheduler = runtime.scheduler();
+    let seed = ObjectLatencyProfile::object_store();
+    assert_eq!(scheduler.latency_profile(initial.id()), Some(seed));
+    scheduler.observe_transfer_sample_ns(initial.id(), 0, 1_000_000, 2_000_000, 4096);
+    let learned = scheduler.latency_profile(initial.id()).expect("registered");
+    assert_ne!(learned.rtt_ns, seed.rtt_ns);
+    assert_ne!(
+        learned.bandwidth_bytes_per_sec,
+        seed.bandwidth_bytes_per_sec
+    );
+    let reopened = register(CoalesceConfig::object_store());
+    assert_eq!(reopened.id(), initial.id());
+    assert_eq!(scheduler.latency_profile(reopened.id()), Some(learned));
+}
+
 #[tokio::test(start_paused = true)]
 async fn only_successful_storage_misses_train_the_transfer_profile() {
     let runtime = ScanRuntime::builder()

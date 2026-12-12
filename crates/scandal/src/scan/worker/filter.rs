@@ -1,5 +1,6 @@
 //! Static & dynamic filter stepping, dictionary pushdown cache, and pre-filter evidence waves.
 
+use super::reads::ReadDependencies;
 use super::*;
 use crate::scan::compute::should_use_full_span;
 use crate::scan::planner::fields::FieldDemand;
@@ -181,7 +182,6 @@ impl Worker {
         }
         let bp = Arc::clone(&self.planner.request.blueprint);
         let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
-        let root_dtype = plan_dtype(&state.lease.plan).cloned();
 
         while step < order.len() {
             let c_idx = order[step];
@@ -496,17 +496,14 @@ impl Worker {
                             &val_rows,
                             &mut val_reqs,
                         )?;
-                        let mut missing_vals: Vec<_> = val_reqs
-                            .into_iter()
-                            .filter(|r| !bufs.satisfies_request(r))
-                            .collect();
+                        let (carried, mut missing_vals) = bufs.prepare_reads(val_reqs);
                         if !missing_vals.is_empty() {
                             let fused = self.maybe_fuse_late_mat_reads(
                                 &mut state,
                                 &order,
                                 step,
                                 &active_rows,
-                                bufs,
+                                &carried,
                                 Some((&codes_plan, &ancestor_validities)),
                                 &mut missing_vals,
                             )?;
@@ -527,7 +524,7 @@ impl Worker {
                                     share_id,
                                 },
                                 missing_vals,
-                                bufs.clone(),
+                                carried,
                                 is_lookahead,
                             );
                         }
@@ -542,7 +539,7 @@ impl Worker {
                             codes_plan,
                             values_plan,
                             share_id,
-                            bufs.clone(),
+                            carried,
                         );
                     }
                 }
@@ -581,18 +578,13 @@ impl Worker {
                         continue;
                     }
                     let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                    let in_decode = match root_dtype.as_ref() {
-                        Some(dt) => decode_cols.contains_in_dtype(*id, dt),
-                        None => decode_cols.contains(*id),
-                    };
+                    let root_dtype = state.lease.plan.dtype();
+                    let in_decode = decode_cols.contains_in_dtype(*id, root_dtype);
                     let in_later_outside = is_partial
                         && order[step + 1..].iter().any(|&next_c| {
-                            let next_referenced = match root_dtype.as_ref() {
-                                Some(dt) => {
-                                    bp.conjuncts[next_c].filter_cols.contains_in_dtype(*id, dt)
-                                }
-                                None => bp.conjuncts[next_c].filter_cols.contains(*id),
-                            };
+                            let next_referenced = bp.conjuncts[next_c]
+                                .filter_cols
+                                .contains_in_dtype(*id, root_dtype);
                             next_referenced
                                 && state.satisfaction.get(next_c).is_none_or(|s| {
                                     !s.unsatisfied_rows(&active_rows)
@@ -637,18 +629,14 @@ impl Worker {
                     .iter()
                     .map(|r| u64::try_from(r.target.read.len()).unwrap_or(u64::MAX))
                     .fold(0_u64, u64::saturating_add);
-                let mut missing: Vec<_> = reqs
-                    .iter()
-                    .filter(|r| !bufs.satisfies_request(r))
-                    .cloned()
-                    .collect();
+                let (carried, mut missing) = bufs.prepare_reads(reqs);
                 if !missing.is_empty() {
                     let fused = self.maybe_fuse_late_mat_reads(
                         &mut state,
                         &order,
                         step,
                         &active_rows,
-                        bufs,
+                        &carried,
                         None,
                         &mut missing,
                     )?;
@@ -663,7 +651,7 @@ impl Worker {
                             active_rows,
                         },
                         missing,
-                        bufs.clone(),
+                        carried,
                         is_lookahead,
                     );
                 }
@@ -684,7 +672,7 @@ impl Worker {
                             child_masks,
                             &PlanPath::root_field(id.0),
                             false,
-                            bufs,
+                            &carried,
                         )?
                     {
                         has_ready_list = true;
@@ -700,22 +688,18 @@ impl Worker {
                         &[FieldMask::All],
                         &PlanPath::root_validity(),
                         false,
-                        bufs,
+                        &carried,
                     )?
                 {
                     has_ready_list = true;
                 }
                 if has_ready_list {
-                    let mut next_bufs = bufs.clone();
-                    for r in &reqs {
-                        let _ = next_bufs.ensure_subrange_entry(r);
-                    }
-                    let est_bytes = next_bufs.total_bytes();
+                    let est_bytes = carried.total_bytes();
                     let work = ComputeWork::new(
                         true,
                         self.lease_runtime(),
                         state,
-                        bufs.clone(),
+                        carried,
                         ComputeKind::ResolveFilterLists {
                             order,
                             step,
@@ -739,16 +723,12 @@ impl Worker {
                     is_partial,
                     filter_req_bytes,
                 );
-                let mut next_bufs = bufs.clone();
-                for r in &reqs {
-                    let _ = next_bufs.ensure_subrange_entry(r);
-                }
-                let est_bytes = next_bufs.total_bytes();
+                let est_bytes = carried.total_bytes();
                 let work = ComputeWork::new(
                     true,
                     self.lease_runtime(),
                     state,
-                    next_bufs,
+                    carried,
                     ComputeKind::FilterStep {
                         order,
                         step,
@@ -756,7 +736,6 @@ impl Worker {
                         eval_rows,
                         is_partial,
                         is_struct_root,
-                        root_dtype,
                         root_validity_plan,
                         filter_fields,
                         col_needs_full,
@@ -863,16 +842,16 @@ impl Worker {
             }
             return Ok(());
         }
-        let root_dtype = plan_dtype(&state.lease.plan).cloned();
+        let root_dtype = state.lease.plan.dtype();
         let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
-        let in_decode = col_mask_contains_path(decode_cols, &target_path, root_dtype.as_ref());
+        let in_decode = col_mask_contains_path(decode_cols, &target_path, root_dtype);
         let still_needed = in_decode
             || order[step + 1..].iter().any(|&next_c| {
                 state.satisfaction.get(next_c).is_none_or(|s| !s.is_all())
                     && col_mask_contains_path(
                         &bp.conjuncts[next_c].filter_cols,
                         &target_path,
-                        root_dtype.as_ref(),
+                        root_dtype,
                     )
             });
         if cached.val_mask.all_true()
@@ -924,18 +903,14 @@ impl Worker {
             false,
             codes_req_bytes,
         );
-        let mut missing_codes: Vec<_> = codes_reqs
-            .iter()
-            .filter(|r| !bufs.satisfies_request(r))
-            .cloned()
-            .collect();
+        let (carried, mut missing_codes) = bufs.prepare_reads(codes_reqs);
         if !missing_codes.is_empty() {
             let fused = self.maybe_fuse_late_mat_reads(
                 &mut state,
                 &order,
                 step,
                 &active_rows,
-                bufs,
+                &carried,
                 None,
                 &mut missing_codes,
             )?;
@@ -957,20 +932,16 @@ impl Worker {
                     kv_store_meta,
                 },
                 missing_codes,
-                bufs.clone(),
+                carried,
                 is_lookahead,
             );
         }
-        let mut next_bufs = bufs.clone();
-        for r in &codes_reqs {
-            let _ = next_bufs.ensure_subrange_entry(r);
-        }
-        let est_bytes = next_bufs.total_bytes();
+        let est_bytes = carried.total_bytes();
         let work = ComputeWork::new(
             true,
             self.lease_runtime(),
             state,
-            next_bufs,
+            carried,
             ComputeKind::DictCodes {
                 order,
                 step,
@@ -1229,7 +1200,7 @@ impl Worker {
 
         // On high-RTT storage (`profile.rtt_ns >= min_rtt_ns_for_fusion`), even when the cost gate
         // defers the large payload column to Wave 2 (`DeferTwoRtt`), fusing the remaining small
-        // filter conjunct columns (`extra_filter_dedup`) into Wave 1 avoids sequential 50 ms RTT
+        // filter conjunct columns into Wave 1 avoids sequential 50 ms RTT
         // hops across multi-conjunct filters (`f0 -> f1 -> f2`) at negligible byte cost!
         let mut extra_filter_raw = Vec::new();
         let mut extra_payload_raw = Vec::new();
@@ -1268,6 +1239,7 @@ impl Worker {
         let headroom_bytes = self.scheduler.prefetch_headroom_bytes() as u64;
         let pipelined_morsels = self.estimate_pipelined_wave_morsels();
 
+        let mut list_cands = Vec::new();
         if !decode_cols.is_empty() {
             state.collect_reads_masked(
                 &self.planner.request.blueprint,
@@ -1276,7 +1248,6 @@ impl Worker {
                 decode_cols,
                 &mut extra_payload_raw,
             )?;
-            let mut list_cands = Vec::new();
             state.collect_speculative_list_candidates(
                 &self.planner.request.blueprint,
                 &state.lease.plan,
@@ -1284,109 +1255,66 @@ impl Worker {
                 decode_cols,
                 &mut list_cands,
             )?;
-            // Pre-gate each `Plan::List` candidate using proportional element-span selectivity
-            // (`expected_live_rows = active_rows * row_sel_ppm / 1e6`) so large multi-segment
-            // element columns neither over-fuse nor block sibling scalar/offset reads from fusing.
-            let mut used_list_headroom = 0_u64;
-            for cand in list_cands {
-                let elem_bytes: u64 = cand
-                    .reqs
-                    .iter()
-                    .filter(|r| !bufs.satisfies_request(r))
-                    .map(|r| r.target.read.len() as u64)
-                    .fold(0_u64, u64::saturating_add);
-                if elem_bytes == 0 {
-                    continue;
-                }
-                let cand_obj = cand.reqs[0].target.object;
-                let cand_profile = self
-                    .scheduler
-                    .latency_profile(cand_obj)
-                    .unwrap_or_else(ObjectLatencyProfile::in_memory);
-                let expected_live = ((u128::from(cand.live_rows_len)
-                    .saturating_mul(u128::from(row_sel_ppm)))
-                    / 1_000_000) as u64;
-                let expected_live = expected_live.max(1).min(cand.list_row_count.max(1));
-                let rem_headroom = headroom_bytes.saturating_sub(used_list_headroom);
-                if self
-                    .late_mat_gate
-                    .evaluate_list_elements_prefetch(
-                        cand_profile,
-                        elem_bytes,
-                        expected_live,
-                        cand.list_row_count,
-                        cand.single_segment_elements,
-                        rem_headroom,
-                        pipelined_morsels,
-                    )
-                    .should_fuse()
-                {
-                    used_list_headroom = used_list_headroom.saturating_add(elem_bytes);
-                    extra_payload_raw.extend(cand.reqs);
-                }
+        }
+        let mut reads = ReadDependencies::new(filter_reqs);
+        let base_end = reads.requests().len();
+        reads.extend_missing(extra_filter_raw, bufs);
+        let filter_end = reads.requests().len();
+        reads.extend_missing(extra_payload_raw, bufs);
+
+        // Gate each list on its additional element bytes at the expected selectivity.
+        let mut used_list_headroom = 0_u64;
+        for cand in list_cands {
+            let start = reads.requests().len();
+            reads.extend_missing(cand.reqs, bufs);
+            let added = &reads.requests()[start..];
+            let elem_bytes = ReadDependencies::bytes(added);
+            if elem_bytes == 0 {
+                reads.truncate(start);
+                continue;
+            }
+            let cand_obj = added[0].target.object;
+            let cand_profile = self
+                .scheduler
+                .latency_profile(cand_obj)
+                .unwrap_or_else(ObjectLatencyProfile::in_memory);
+            let expected_live = ((u128::from(cand.live_rows_len)
+                .saturating_mul(u128::from(row_sel_ppm)))
+                / 1_000_000) as u64;
+            let expected_live = expected_live.max(1).min(cand.list_row_count.max(1));
+            let rem_headroom = headroom_bytes.saturating_sub(used_list_headroom);
+            if self
+                .late_mat_gate
+                .evaluate_list_elements_prefetch(
+                    cand_profile,
+                    elem_bytes,
+                    expected_live,
+                    cand.list_row_count,
+                    cand.single_segment_elements,
+                    rem_headroom,
+                    pipelined_morsels,
+                )
+                .should_fuse()
+            {
+                used_list_headroom = used_list_headroom.saturating_add(elem_bytes);
+            } else {
+                reads.truncate(start);
             }
         }
 
-        let dedup_into = |cands: Vec<IoRequest>,
-                          base: &mut Vec<IoRequest>,
-                          other: &mut Vec<IoRequest>,
-                          dest: &mut Vec<IoRequest>| {
-            for cand in cands {
-                if bufs.satisfies_request(&cand) {
-                    continue;
-                }
-                let cand_placement = cand.placement();
-                if let Some(existing) = base
-                    .iter_mut()
-                    .chain(other.iter_mut())
-                    .chain(dest.iter_mut())
-                    .find(|r| r.target == cand.target && r.placement() == cand_placement)
-                {
-                    if cand.alignment() > existing.alignment() {
-                        *existing = existing.with_alignment(cand.alignment());
-                    }
-                    if cand.scope_retain() && !existing.scope_retain() {
-                        *existing = existing.with_scope_retain(true);
-                    }
-                    continue;
-                }
-                dest.push(cand);
-            }
-        };
-
-        let mut extra_filter_dedup: Vec<IoRequest> = Vec::new();
-        let mut empty_other: Vec<IoRequest> = Vec::new();
-        dedup_into(
-            extra_filter_raw,
-            filter_reqs,
-            &mut empty_other,
-            &mut extra_filter_dedup,
-        );
-        let mut extra_payload_dedup: Vec<IoRequest> = Vec::new();
-        dedup_into(
-            extra_payload_raw,
-            filter_reqs,
-            &mut extra_filter_dedup,
-            &mut extra_payload_dedup,
-        );
-
-        if extra_filter_dedup.is_empty() && extra_payload_dedup.is_empty() {
+        if reads.requests().len() == base_end {
             return Ok(false);
         }
-
-        let filter_extra_bytes: u64 = extra_filter_dedup
-            .iter()
-            .map(|r| r.target.read.len() as u64)
-            .fold(0_u64, u64::saturating_add);
-        let payload_only_bytes: u64 = extra_payload_dedup
-            .iter()
-            .map(|r| r.target.read.len() as u64)
-            .fold(0_u64, u64::saturating_add);
+        let extra_filters = &reads.requests()[base_end..filter_end];
+        let payload = &reads.requests()[filter_end..];
+        let has_extra_filters = !extra_filters.is_empty();
+        let filter_extra_bytes = ReadDependencies::bytes(extra_filters);
+        let payload_only_bytes = ReadDependencies::bytes(payload);
         let total_extra_bytes = filter_extra_bytes.saturating_add(payload_only_bytes);
-        let obj_id = extra_payload_dedup
+        let obj_id = payload
             .first()
-            .or_else(|| extra_filter_dedup.first())
-            .map_or(filter_reqs[0].target.object, |r| r.target.object);
+            .or_else(|| extra_filters.first())
+            .map_or(first_obj_id, |r| r.target.object);
         let profile = self
             .scheduler
             .latency_profile(obj_id)
@@ -1407,22 +1335,20 @@ impl Worker {
         );
 
         if decision.should_fuse() {
-            if !extra_filter_dedup.is_empty() {
+            if has_extra_filters {
                 state.wave1_fused_filters = true;
             }
-            filter_reqs.extend(extra_filter_dedup);
-            filter_reqs.extend(extra_payload_dedup);
             state.late_mat_recorded = true;
             state.wave1_fused_payload = true;
             self.stats.fused_single_rtt_morsels += 1;
             Ok(true)
         } else {
-            // Payload stays in Wave 2 (`2-RTT` late materialization), but if `extra_filter_dedup`
+            // Payload stays in Wave 2 (`2-RTT` late materialization), but if the filter wave
             // alone passes the 1-RTT cost gate on high-RTT storage (e.g. `32 KiB` of sibling filter
             // conjuncts on 50 ms S3), coalesce all filter conjuncts into Wave 1 so multi-conjunct
             // 2-RTT late materialization takes strictly 2 RTTs (`filter wave` -> `payload wave`)
             // instead of `K + 1` sequential RTTs!
-            if !extra_filter_dedup.is_empty()
+            if has_extra_filters
                 && self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::Adaptive
                 && (self
                     .late_mat_gate
@@ -1443,8 +1369,10 @@ impl Worker {
                         headroom_bytes,
                     ))
             {
-                filter_reqs.extend(extra_filter_dedup);
+                reads.truncate(filter_end);
                 state.wave1_fused_filters = true;
+            } else {
+                reads.truncate(base_end);
             }
             if step == 0 {
                 state.late_mat_recorded = true;

@@ -28,8 +28,9 @@ use scandal::compile::Blueprint;
 use scandal::format::ScanRequest;
 use scandal::host::HostIoDriver;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
+use scandal::kernel::ObjectLatencyProfile;
 use scandal::plan::Plan;
-use scandal::scan::{OrderMode, Scan};
+use scandal::scan::{OrderMode, Scan, ScanBuilder};
 
 pub use self::builder::ScanRuntimeBuilder;
 pub use self::router::{RuntimeBlockCache, RuntimeIoRouter};
@@ -317,17 +318,27 @@ impl ScanRuntime {
         blueprint: Arc<Blueprint>,
         order_mode: OrderMode,
     ) -> Scan {
+        self.scan_builder(plan, blueprint, order_mode).start()
+    }
+
+    /// Configures a scan with this runtime's scheduler and optional cache.
+    pub fn scan_builder(
+        &self,
+        plan: Arc<Plan>,
+        blueprint: Arc<Blueprint>,
+        order_mode: OrderMode,
+    ) -> ScanBuilder {
         self.io_router.ensure_kv_writer_started();
-        let mut scan = Scan::open_with_scheduler(
+        let mut builder = Scan::builder_with_scheduler(
             plan,
             ScanRequest::new(blueprint),
             Arc::clone(&self.scheduler),
             order_mode,
         );
         if let Some(kv) = &self.kv_cache {
-            scan = scan.with_kv_cache(Arc::clone(kv));
+            builder = builder.with_kv_cache(Arc::clone(kv));
         }
-        scan
+        builder
     }
 
     /// Registers a local file onto the shared [`IoScheduler`] and `pread` [`RuntimeIoRouter`],
@@ -444,9 +455,16 @@ impl ScanRuntime {
 
     // Claim an ID and count it in the same critical section as last-lease retirement.
     // File I/O, driver callbacks and route replacement run after releasing the count lock.
-    fn register_leased(&self, spec: ObjectSpec, byte_len: Option<u64>) -> ObjectLease {
+    fn register_leased(
+        &self,
+        spec: ObjectSpec,
+        byte_len: Option<u64>,
+        default_latency: ObjectLatencyProfile,
+    ) -> ObjectLease {
         let mut counts = self.registrations.lock();
-        let id = self.scheduler.register(spec);
+        let id = self
+            .scheduler
+            .register_with_default_latency(spec, default_latency);
         counts.entry(id).or_default().leases += 1;
         drop(counts);
         self.new_lease(id, byte_len)
@@ -482,7 +500,7 @@ impl ScanRuntime {
     ) -> io::Result<(ObjectLease, u64)> {
         let (identity, len) = Self::local_file_identity(path)?;
         let spec = ObjectSpec::new(identity, concurrency, coalesce, Some(len));
-        let lease = self.register_leased(spec, Some(len));
+        let lease = self.register_leased(spec, Some(len), ObjectLatencyProfile::nvme());
         self.io_router.register_local_file(lease.id, path)?;
         Ok((lease, len))
     }
@@ -509,7 +527,7 @@ impl ScanRuntime {
         path: ObjectPath,
     ) -> ObjectLease {
         let size = spec.len;
-        let lease = self.register_leased(spec, size);
+        let lease = self.register_leased(spec, size, ObjectLatencyProfile::object_store());
         self.io_router
             .register_object_store_path_with_size(lease.id, store, path, size);
         lease
@@ -518,7 +536,7 @@ impl ScanRuntime {
     /// Retains the buffer for the lifetime of its [`ObjectLease`] and any other owners.
     pub fn register_memory_object_leased(&self, spec: ObjectSpec, data: Bytes) -> ObjectLease {
         let len = Some(u64::try_from(data.len()).unwrap_or(0));
-        let lease = self.register_leased(spec, len);
+        let lease = self.register_leased(spec, len, ObjectLatencyProfile::in_memory());
         self.io_router.register_memory_object(lease.id, data);
         lease
     }
@@ -530,7 +548,8 @@ impl ScanRuntime {
         driver: Arc<dyn HostIoDriver>,
     ) -> ObjectLease {
         let known_size = spec.len;
-        let lease = self.register_leased(spec, known_size);
+        let default = ObjectLatencyProfile::infer_from_coalesce(spec.coalesce);
+        let lease = self.register_leased(spec, known_size, default);
         self.io_router
             .register_driver_with_size(lease.id, driver, known_size);
         lease

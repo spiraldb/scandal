@@ -232,7 +232,7 @@ impl LazyNode for DuckDbLazyRowGroup {
         }
         let query = &*request.query_for(self.dtype());
         let col_indices =
-            FieldMaskOps::resolve_struct_indices(&self.table.struct_dtype, &query.field_masks);
+            FieldMaskOps::resolve_struct_indices(&self.table.struct_dtype, query.field_masks());
         let header = match self.table.header_copy(&self.meta_store) {
             Ok(h) => h,
             Err(err) => return Box::pin(async move { Err(err) }),

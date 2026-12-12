@@ -48,17 +48,14 @@ use crate::plan::{AggRequest, Emit, FieldMaskOps, UnnestSpec};
 /// `Plan::List::offsets` indexes into the uncompacted element coordinate space.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScanQuery {
-    pub filters: Vec<BoundExpression>,
-    // Original conjunct positions for a residual view at the same schema.
-    // Crossing a field/list boundary creates a new coordinate system.
-    pub(crate) residual_slots: Option<Arc<[usize]>>,
-    pub output: Option<Emit>,
-    pub field_masks: Vec<FieldMask>,
+    pub(crate) filters: Vec<BoundExpression>,
+    pub(crate) output: Option<Emit>,
+    pub(crate) field_masks: Vec<FieldMask>,
     /// `true` when an ancestor filter conjunct (e.g. a sibling predicate `country = 'US'` or
     /// cross-column predicate `a.x < b.y`), outer list window, nullable list validity, or
     /// `ListView` layout restricts which rows of this subtree participate in the parent query
     /// without being represented in `self.filters`.
-    pub has_opaque_filters: bool,
+    pub(crate) has_opaque_filters: bool,
     /// Pure-element zone-pruning predicate carried down `UnnestSpec::list_path` after
     /// `narrow_struct_field` lowers `Emit::Unnest` to `Emit::Project` (`P0-6`), so
     /// [`Self::narrow_list_elements_for_layout`] still attaches element zone evidence on
@@ -86,6 +83,61 @@ fn extract_unnest_element_filter(
 }
 
 impl ScanQuery {
+    /// Predicates expressed in this subtree's coordinates.
+    #[must_use]
+    pub fn filters(&self) -> &[BoundExpression] {
+        &self.filters
+    }
+
+    /// Fields needed to evaluate this subtree.
+    #[must_use]
+    pub fn field_masks(&self) -> &[FieldMask] {
+        &self.field_masks
+    }
+
+    /// Output requested here, or `None` for a filter-only subtree.
+    #[must_use]
+    pub fn output(&self) -> Option<&Emit> {
+        self.output.as_ref()
+    }
+
+    /// Whether ancestor restrictions are missing from the local predicates.
+    #[must_use]
+    pub fn has_opaque_filters(&self) -> bool {
+        self.has_opaque_filters
+    }
+
+    /// Strip explicit masks for a virtual field supplied by a wrapper.
+    /// Wildcards still select all physical fields in the wrapped layout.
+    #[must_use]
+    pub fn without_virtual_field_mask(mut self, name: &str) -> Self {
+        self.field_masks.retain(|mask| match mask {
+            FieldMask::All => true,
+            FieldMask::Exact(path) | FieldMask::Prefix(path) => {
+                !matches!(path.parts().first(), Some(Field::Name(field)) if field.as_ref() == name)
+            }
+        });
+        self
+    }
+
+    /// Discover layout dependencies even when a dynamic predicate currently
+    /// snapshots to a literal. Execution still needs a generation-specific view.
+    #[must_use]
+    pub fn for_layout_discovery(blueprint: &Blueprint, root_dtype: &DType) -> Self {
+        let mut query = Self::from_blueprint(blueprint, root_dtype);
+        for ((filter, conjunct), updates) in query
+            .filters
+            .iter_mut()
+            .zip(blueprint.conjuncts())
+            .zip(blueprint.dyn_updates().iter())
+        {
+            if updates.is_some() && filter.is::<Literal>() {
+                *filter = conjunct.eval.clone();
+            }
+        }
+        query
+    }
+
     /// Creates a new [`ScanQuery`] from explicit `filters`, `output`, and `field_masks`.
     #[must_use]
     pub fn new(
@@ -100,7 +152,6 @@ impl ScanQuery {
             field_masks,
             has_opaque_filters: false,
             unnest_element_filter,
-            residual_slots: None,
             disallow_compaction: false,
         }
     }
@@ -114,7 +165,6 @@ impl ScanQuery {
             field_masks,
             has_opaque_filters: false,
             unnest_element_filter: None,
-            residual_slots: None,
             disallow_compaction: false,
         }
     }
@@ -149,7 +199,6 @@ impl ScanQuery {
             field_masks,
             has_opaque_filters: false,
             unnest_element_filter,
-            residual_slots: None,
             disallow_compaction: false,
         }
     }
@@ -157,7 +206,6 @@ impl ScanQuery {
     /// Replaces `self.filters`.
     #[must_use]
     pub fn with_filters(mut self, filters: Vec<BoundExpression>) -> Self {
-        self.residual_slots = None;
         self.filters = filters;
         self
     }
@@ -332,7 +380,6 @@ impl ScanQuery {
             field_masks,
             has_opaque_filters,
             unnest_element_filter,
-            residual_slots: None,
             disallow_compaction: self.disallow_compaction,
         }
     }
@@ -423,7 +470,6 @@ impl ScanQuery {
             field_masks,
             has_opaque_filters,
             unnest_element_filter: None,
-            residual_slots: None,
             disallow_compaction: true,
         }
     }
