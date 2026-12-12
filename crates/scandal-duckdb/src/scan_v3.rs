@@ -13,14 +13,15 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use scandal::budget::SegmentBudget;
-use scandal::plan::LazyNode;
 use scandal::format::{PrunedZones, ScanRequest};
 use scandal::io::IoLimits;
 use scandal::plan::IoCx;
+use scandal::plan::LazyNode;
 use scandal::plan::Plan;
 use scandal::scan::OrderMode;
 use scandal::scan::Scan;
 use scandal::scan::ScanAggState;
+use scandal::scan::ScanOptions;
 use scandal::scan::Worker;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
@@ -190,8 +191,7 @@ impl V3FileScan {
         } else {
             initial_unit_hint.min(max_workers).max(1)
         };
-        let scout_expanded =
-            !has_lazy && (plan.starts_fanned_out() || initial_unit_hint <= 1);
+        let scout_expanded = !has_lazy && (plan.starts_fanned_out() || initial_unit_hint <= 1);
 
         let scan = Arc::new(
             Scan::open_with_scheduler(
@@ -399,6 +399,13 @@ impl V3TableScan {
         expected_workers: usize,
     ) -> Self {
         let initial_units = plan.work_units().max(1);
+        // Local reads run inline. For remote tables, overlap at most one
+        // additional footer per worker within the host's concurrency allowance.
+        let scouts = if io.has_remote_objects() {
+            (io.scheduler().limits().concurrency / expected_workers.max(1)).clamp(1, 2)
+        } else {
+            1
+        };
         let scan = Arc::new(
             Scan::open_with_scheduler(
                 plan,
@@ -406,6 +413,7 @@ impl V3TableScan {
                 Arc::clone(io.scheduler()),
                 OrderMode::Unordered,
             )
+            .with_options(ScanOptions::new().with_max_concurrent_lazy_scouts(scouts))
             .with_session(SESSION.clone())
             .with_expected_workers(expected_workers.max(1)),
         );
@@ -621,7 +629,12 @@ mod tests {
         let request = request(Some(filter), projection, 4);
 
         let v3_scan = V3FileScan::try_new(
-            vortex_file_node(&multi_path, multi_file.footer(), &*multi_file.scan_file().segments).unwrap(),
+            vortex_file_node(
+                &multi_path,
+                multi_file.footer(),
+                &*multi_file.scan_file().segments,
+            )
+            .unwrap(),
             &multi_path,
             test_duckdb_io(4),
             request.clone(),
@@ -688,7 +701,12 @@ mod tests {
         let (tiny_tmp, tiny_file) = write_test_file(1_000);
         let tiny_path = tiny_tmp.path().to_string_lossy().into_owned();
         let tiny_v3 = V3FileScan::try_new(
-            vortex_file_node(&tiny_path, tiny_file.footer(), &*tiny_file.scan_file().segments).unwrap(),
+            vortex_file_node(
+                &tiny_path,
+                tiny_file.footer(),
+                &*tiny_file.scan_file().segments,
+            )
+            .unwrap(),
             &tiny_path,
             test_duckdb_io(4),
             request,

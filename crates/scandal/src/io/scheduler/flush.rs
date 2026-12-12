@@ -36,7 +36,6 @@ impl IoScheduler {
 
         // 1. Process staged releases grouped by consecutive `ObjectId`.
         if !session.releasing.is_empty() {
-            let shards = self.shards.load();
             let mut r_idx = 0;
             while r_idx < session.releasing.len() {
                 let obj = session.releasing[r_idx].0.object;
@@ -44,7 +43,9 @@ impl IoScheduler {
                 while r_idx < session.releasing.len() && session.releasing[r_idx].0.object == obj {
                     r_idx += 1;
                 }
-                if let Some(shard) = shards.get(obj.0 as usize).and_then(|s| s.as_ref()) {
+                if let Some(slot) = self.shards.get(obj)
+                    && let Some(shard) = slot.load().as_ref()
+                {
                     let mut released_held_bytes = 0usize;
                     let mut any_removed_held = false;
                     for &(target, placement) in &session.releasing[run_start..r_idx] {
@@ -86,14 +87,14 @@ impl IoScheduler {
                     .flushed_fetches
                     .fetch_add(fetch_cnt, Ordering::Release);
             }
-            let shards = self.shards.load();
             let mut immediate_hits: SmallVec<[ImmediateHit; 4]> = SmallVec::new();
             let mut touched_this_flush: SmallVec<[ObjectId; 4]> = SmallVec::new();
             let mut idx = 0;
 
             while idx < session.flushing.len() {
                 let obj_id = session.flushing[idx].0.target.object;
-                let shard_opt = shards.get(obj_id.0 as usize).and_then(|s| s.as_ref());
+                let guard = self.shards.get(obj_id).map(|slot| slot.load());
+                let shard_opt = guard.as_deref().and_then(Option::as_ref);
                 let sub_idx = shard_opt
                     .map(|s| s.sub_shard_for_read(session.flushing[idx].0.target.read))
                     .unwrap_or(0);

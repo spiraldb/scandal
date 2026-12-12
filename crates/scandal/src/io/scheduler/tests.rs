@@ -4,12 +4,13 @@ use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{RawWaker, RawWakerVTable, Waker};
+use std::thread;
 
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
 
 use crate::budget::{BudgetAcquire, BudgetIntent, PioneerKey, SegmentBudget};
-use crate::io::object::{ObjectIdentity, ObjectSpec};
+use crate::io::object::{ObjectId, ObjectIdentity, ObjectSpec};
 use crate::io::read_batch::{ReadBatchBuilder, ReadBatchStep};
 use crate::io::types::{
     ByteRead, CoalesceConfig, DeviceId, IoIntent, IoLimits, MemoryPlacement, Priority, ReadResult,
@@ -561,4 +562,47 @@ fn large_head_read_is_not_starved_under_continuous_small_reads() {
     let n2 = sched.take_reads(1, &mut phys);
     assert_eq!(n2, 1);
     assert_eq!(phys[0].read, ByteRead::range(10_000, 6144));
+}
+
+#[test]
+fn concurrent_shard_publication_preserves_neighbors_and_pinned_readers() {
+    let scheduler = IoScheduler::default();
+    let spec = |i: u32| ObjectSpec::nvme(format!("part-{i}"), Some(u64::from(i)));
+    for i in 1..=32 {
+        assert_eq!(scheduler.register(spec(i)), ObjectId(i));
+    }
+    let pinned = scheduler.shards.get(ObjectId(16)).map(|slot| slot.load());
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..128 {
+                for i in [1, 15, 17, 31, 32] {
+                    assert_eq!(scheduler.register(spec(i)), ObjectId(i));
+                    let len = scheduler.registration(ObjectId(i)).and_then(|s| s.len);
+                    assert_eq!(len, Some(u64::from(i)));
+                }
+            }
+        });
+        assert!(scheduler.unregister(ObjectId(16)));
+        for i in 33..=129 {
+            let id = scheduler.register(spec(i));
+            assert_eq!(id, ObjectId(i));
+            if i % 2 == 0 {
+                assert!(scheduler.unregister(id));
+            }
+        }
+    });
+
+    let old = pinned.as_deref().and_then(Option::as_ref);
+    assert_eq!(old.map(|s| s.id), Some(ObjectId(16)));
+    assert!(scheduler.registration(ObjectId(16)).is_none());
+    assert!(scheduler.registration(ObjectId(u32::MAX)).is_none());
+    let live: Vec<_> = scheduler
+        .shards
+        .iter()
+        .filter_map(|slot| slot.load().as_ref().map(|s| s.id.0))
+        .collect();
+    let expected: Vec<_> = (1..=129)
+        .filter(|&i| i != 16 && (i <= 32 || i % 2 != 0))
+        .collect();
+    assert_eq!(live, expected);
 }

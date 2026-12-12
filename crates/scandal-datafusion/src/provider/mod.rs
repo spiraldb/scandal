@@ -337,6 +337,8 @@ pub struct ScandalTableConfig {
     pub sort_order: Vec<(String, SortOrder)>,
     /// Maximum concurrent `Plan::Lazy` footer expansions when scanning lazy small-file tables (`32` default).
     pub lazy_footer_concurrency: usize,
+    /// Require the declared Vortex type for every lazy file. See [`Self::with_exact_lazy_schema`].
+    pub exact_lazy_schema: bool,
     /// Optional shared process-wide [`ScanRuntime`] coordinating `SegmentBudget`, `IoScheduler`,
     /// `S3FifoCache`, and `SharedIoPump` across concurrent scans and DataFusion `MemoryPool`s.
     pub runtime: Option<Arc<ScanRuntime>>,
@@ -363,6 +365,7 @@ impl Default for ScandalTableConfig {
             cache_metadata: true,
             sort_order: Vec::new(),
             lazy_footer_concurrency: 32,
+            exact_lazy_schema: false,
             runtime: None,
             #[cfg(feature = "duckdb")]
             duckdb_table: None,
@@ -434,6 +437,15 @@ impl ScandalTableConfig {
     #[must_use]
     pub fn with_sort_order(mut self, col_name: impl Into<String>, order: SortOrder) -> Self {
         self.sort_order.push((col_name.into(), order));
+        self
+    }
+
+    /// Enables worker-side file opening for ordinary unordered lazy scans. Each file must
+    /// match the declared schema's Vortex type exactly, including nullability. A mismatch
+    /// fails the scan when that file opens. Defaults to false to allow schema rebinding.
+    #[must_use]
+    pub const fn with_exact_lazy_schema(mut self, exact: bool) -> Self {
+        self.exact_lazy_schema = exact;
         self
     }
 
@@ -635,19 +647,18 @@ impl ScandalTableProvider {
             .arrow()
             .from_arrow_schema(config.arrow_schema.as_ref().unwrap_or(&schema))
             .map_err(vortex_to_df_err)?;
-        // No file is opened: each opens when a scan reaches it. The exec rebinds each file's
-        // plan to the file's own type, so a file need not have the schema's.
-        let plan = storage
-            .object_specs(config.runtime.as_ref())
-            .into_iter()
-            .fold(
-                Directory::new(dtype).accepting_other_types(),
-                |directory, object| directory.unopened(object, Arc::clone(&format)),
-            )
-            .into_plan();
-        let table = ScandalTable::new(plan)
+        // Only a directory that checks every file can run the table's blueprint unchanged.
+        let mut directory = Directory::new(dtype);
+        if !config.exact_lazy_schema {
+            directory = directory.accepting_other_types();
+        }
+        for object in storage.object_specs(config.runtime.as_ref()) {
+            directory = directory.unopened(object, Arc::clone(&format));
+        }
+        let mut table = ScandalTable::new(directory.into_plan())
             .with_formats(format.name())
             .with_deletes(config.has_deletes);
+        table.exact_lazy_schema = config.exact_lazy_schema;
         let final_schema = config
             .arrow_schema
             .as_ref()
