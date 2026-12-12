@@ -53,6 +53,7 @@ use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
 use scandal::budget::S3FifoCache;
+use scandal::format::{FileFormat, ScanNeeds, ScanTuning};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
     ReadResult,
@@ -62,7 +63,6 @@ use scandal::plan::{ColMask, DeleteSource, FieldId, IoCx, Plan, RowSet};
 use scandal::probe::{
     CompositeKey, KeySchema, PointProbeProgress, Probe, ProbeBatch, ProbeWave, RowAddress,
 };
-use scandal::format::{FileFormat, ScanNeeds, ScanTuning};
 use scandal_bench::open::{full_request, open_planned};
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use scandal_vortex::VortexFormat;
@@ -299,18 +299,24 @@ fn open_plan(
     Ok(plan)
 }
 
+/// Opens the Vortex file with per-zone evidence on `indexed_cols`, the key columns the probes
+/// prune zones by.
 fn open_vortex_zoned_plan(
     session: &VortexSession,
     scheduler: &Arc<IoScheduler>,
     obj_id: ObjectId,
     file_bytes: &Bytes,
+    indexed_cols: &[FieldId],
 ) -> VortexResult<Arc<Plan>> {
     open_plan(
         &VortexFormat::new(session.clone()),
         scheduler,
         obj_id,
         file_bytes,
-        ScanNeeds::default(),
+        ScanNeeds {
+            dynamic_zone_cols: indexed_cols.to_vec(),
+            ..ScanNeeds::default()
+        },
         ScanTuning::default(),
     )
 }
@@ -382,7 +388,7 @@ fn unsorted_multi_file_row_id_probe_vortex_and_parquet_with_deletes_and_coalesci
     objects.insert(pq_obj, pq_bytes.clone());
 
     let proj = ColMask::from_indices(vec![FieldId(0), FieldId(3)]); // (tenant_id, payload)
-    let vx_plan = open_vortex_zoned_plan(&vx_sess, &scheduler, vx_obj, &vx_bytes)?;
+    let vx_plan = open_vortex_zoned_plan(&vx_sess, &scheduler, vx_obj, &vx_bytes, &[FieldId(0)])?;
     // Mark row 500 in Vortex file 0 as deleted via `Plan::Deleted`!
     let vx_deleted = Arc::new(Plan::Deleted {
         data: vx_plan,
@@ -500,7 +506,7 @@ fn composite_key_waves_prune_zones_and_warm_s3_fifo_under_zipf_and_cold_bursts()
         let plan = if is_parquet {
             open_parquet_plan(&pq_sess, &scheduler, obj, raw)?
         } else {
-            open_vortex_zoned_plan(&vx_sess, &scheduler, obj, raw)?
+            open_vortex_zoned_plan(&vx_sess, &scheduler, obj, raw, &[FieldId(0), FieldId(1)])?
         };
 
         let cache = Arc::new(S3FifoCache::new(512 * 1024, 256 * 1024));

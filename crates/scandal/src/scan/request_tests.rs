@@ -41,7 +41,9 @@ impl LazyNode for PrunedFile {
         request: &'a ScanRequest,
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        self.seen.lock().push((request.needs.clone(), request.tuning.clone()));
+        self.seen
+            .lock()
+            .push((request.needs.clone(), request.tuning.clone()));
         request.record_pruned(self.static_zones, self.dynamic_zones);
         ready(Ok(Arc::new(Plan::Empty {
             dtype: self.dtype.clone(),
@@ -94,7 +96,10 @@ fn deferred_expansions_see_the_request_and_credit_their_pruning() -> VortexResul
     }
 
     assert_eq!(rows, 0);
-    assert_eq!(*seen.lock(), [(needs.clone(), tuning.clone()), (needs, tuning)]);
+    assert_eq!(
+        *seen.lock(),
+        [(needs.clone(), tuning.clone()), (needs, tuning)]
+    );
     let telemetry = scan.telemetry();
     assert_eq!(
         (

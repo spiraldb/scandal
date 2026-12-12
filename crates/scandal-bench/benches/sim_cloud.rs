@@ -54,11 +54,11 @@ use scandal::{
     ObjectId, ObjectIdentity, ObjectSpec, OrderBuffer, OrderMode, Plan, Priority, Progress,
     ReadBuffers, ReadResult, ReadTarget, RowLimit, RowSet, Scan, Scout, Worker,
 };
+use scandal_bench::open::open_planned;
 use scandal_bench::{
     ClientMetrics, DatasetGen, DatasetKind, HttpRangeObjectStore, HttpRangeProxyServer,
     ScandalRunner, SimObjectStore, ToxicConfig,
 };
-use scandal_bench::open::open_planned;
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use scandal_vortex::VortexFileNode;
 use vortex::VortexSessionDefault;

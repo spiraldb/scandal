@@ -28,6 +28,7 @@ use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
+use crate::VortexPlanBuilder;
 use scandal::compile::Blueprint;
 use scandal::format::ScanRequest;
 use scandal::host::HostScanTelemetry;
@@ -35,7 +36,6 @@ use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult};
 use scandal::kernel::{LateMaterializationMode, ObjectLatencyProfile};
 use scandal::plan::{ColMask, FieldId, Plan, and, col, gt_eq, lit, lt};
 use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
-use crate::VortexPlanBuilder;
 
 fn make_vortex_session() -> VortexSession {
     let session = VortexSession::empty()

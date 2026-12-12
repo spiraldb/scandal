@@ -65,11 +65,7 @@ impl ScandalTableProvider {
                 .map_err(vortex_to_df_err)?,
             // The first data file says what the table holds.
             None => match formats.first().zip(io.objects.first()) {
-                Some((format, &object)) => io
-                    .open(format.as_ref(), object)
-                    .await?
-                    .dtype()
-                    .clone(),
+                Some((format, &object)) => io.open(format.as_ref(), object).await?.dtype().clone(),
                 None => {
                     return Err(DataFusionError::Plan(
                         "an Iceberg table with no data files needs its schema".to_string(),

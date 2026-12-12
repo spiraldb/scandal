@@ -32,6 +32,7 @@ use scandal::cache::{
 };
 use scandal::compile::Blueprint;
 use scandal::format::{FileFormat, ScanRequest};
+use scandal::host::HostIoDriver;
 use scandal::plan::{
     AggRequest, BoundExpression, Emit, IoCx, NumericalAggregateOpts, col, lit, lt,
 };
@@ -42,7 +43,6 @@ use scandal::{
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::compat::PartitionStream;
 use scandal_parquet::{ParquetFormat, ParquetSession};
-use scandal::host::HostIoDriver;
 use scandal_tokio::{ObjectStoreDriver, SharedIoPump};
 use scandal_vortex::VortexFormat;
 use vortex::VortexSessionDefault;

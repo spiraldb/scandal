@@ -57,8 +57,8 @@ use scandal::{
     ReadResult, RowSet, Scan, SortOrder, ZoneKeySpan,
 };
 use scandal_bench::ThrottledObjectStore;
-use scandal_bench::open::open_planned;
 use scandal_bench::compat::{RecordBatchStream, SyncPullScanner};
+use scandal_bench::open::open_planned;
 use scandal_bench::runner::pread_exact_uninit;
 use scandal_iceberg::{PosDeleteSource, PuffinDv};
 use scandal_orc::{OrcBlockCache, OrcBlockKey, OrcRowIndexZoneSource, OrcStripeLayout};
@@ -1014,14 +1014,8 @@ async fn bench_dynamic_filter_case(
         };
 
         let plan = if is_vortex {
-            open_vortex_zoned_plan_sans_io(
-                session,
-                &scheduler,
-                host_drv.as_ref(),
-                obj_id,
-                is_cloud,
-            )
-            .await?
+            open_vortex_zoned_plan_sans_io(session, &scheduler, host_drv.as_ref(), obj_id, is_cloud)
+                .await?
         } else {
             let scope = scheduler.scope();
             let mut sess = scheduler.session(&scope);

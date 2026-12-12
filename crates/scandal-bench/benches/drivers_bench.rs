@@ -47,6 +47,7 @@ use scandal::format::{OrderedScanHint, ScanNeeds, ScanRequest, ScanTuning};
 use scandal::host::HostIoDriver;
 use scandal::io::{ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::merge::{CombineMode, Merge, MergeProgress};
+use scandal::plan::LazyNode;
 use scandal::plan::{col, gt_eq, lit};
 use scandal::semi_join::SemiJoinOrderMode;
 use scandal::split::SplitProgress;
@@ -56,7 +57,6 @@ use scandal::{
     OrderMode, Plan, Priority, ProbeProgress, Progress, ReadResult, RowSet, Scan, SemiJoin,
     SortOrder, ZoneKeySpan,
 };
-use scandal::plan::LazyNode;
 use scandal_bench::open::full_request;
 use scandal_bench::{DatasetGen, DatasetKind, ThrottledMetrics, ThrottledObjectStore};
 use scandal_iceberg::{PosDeleteSource, PuffinDv};
@@ -1142,11 +1142,10 @@ async fn bench_full_scan_parquet(
                 let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
                 let file = ParquetFile::open(&spec, session.clone(), &mut io_cx).await?;
                 let blueprint = Blueprint::compile(file.dtype(), None, proj_mask.clone())?;
-                let request =
-                    ScanRequest::new(Arc::new(blueprint)).with_tuning(ScanTuning {
-                        target_morsel_rows: Some(65_536),
-                        ..ScanTuning::default()
-                    });
+                let request = ScanRequest::new(Arc::new(blueprint)).with_tuning(ScanTuning {
+                    target_morsel_rows: Some(65_536),
+                    ..ScanTuning::default()
+                });
                 file.expand(&request, &mut io_cx).await
             };
             drive_generic_io_future(

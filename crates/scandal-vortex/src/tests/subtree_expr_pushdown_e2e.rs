@@ -81,6 +81,10 @@ use vortex_layout::{
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
+use crate::{
+    SelectionDeletes, VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
+    VortexQueryPlan, VortexSharedState,
+};
 use scandal::ScanQuery;
 use scandal::compile::{Blueprint, EvidenceEvaluator, ZoneStats};
 use scandal::format::ScanRequest;
@@ -91,10 +95,6 @@ use scandal::plan::{
     AggRequest, ConstantLeaf, Emit, EvidenceSource, IoCx, Plan, ZoneBounds, ZoneMask,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
-use crate::{
-    SelectionDeletes, VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
-    VortexQueryPlan, VortexSharedState,
-};
 
 const ZONE_LEN: usize = 64;
 

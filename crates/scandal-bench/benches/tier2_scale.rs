@@ -41,6 +41,7 @@ use scandal::compile::Blueprint;
 use scandal::format::{ScanRequest, ScanTuning};
 use scandal::host::HostIoDriver;
 use scandal::io::ReadBatchBuilder;
+use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
     ScalarCompareMode, and, col, compare_with_mode, eq, gt_eq, lit, lt,
@@ -50,7 +51,6 @@ use scandal::{
     ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress, ReadResult, RowSet, Scan,
 };
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledMetrics, ThrottledObjectStore};
-use scandal::plan::LazyNode;
 use scandal_parquet::{ParquetFile, ParquetSession};
 use scandal_tokio::ObjectStoreDriver;
 use scandal_vortex::VortexFileNode;

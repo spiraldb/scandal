@@ -41,12 +41,12 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::budget::S3FifoCache;
 use scandal::compile::Blueprint;
+use scandal::format::{OrderedScanHint, ScanNeeds, ScanTuning};
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{
     CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadBatchStep,
 };
 use scandal::kernel::{SortDirection, SortOrder, ZoneKeySpan};
-use scandal::format::{OrderedScanHint, ScanNeeds, ScanTuning};
 use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan};
 use scandal::probe::{
     MatchMode, PointProbeProgress, Probe, ProbeBatch, ProbeWave, RowAddress, SortedProbe,
@@ -577,22 +577,10 @@ async fn bench_random_probe_mode(
 
         // Pre-open file metadata once (steady-state table handle), then time the 10 streaming waves!
         let plan = if is_vortex {
-            open_vortex_probe_plan(
-                session,
-                &scheduler,
-                driver.as_ref(),
-                obj_id,
-            )
-            .await?
+            open_vortex_probe_plan(session, &scheduler, driver.as_ref(), obj_id).await?
         } else {
-            open_parquet_probe_plan(
-                session,
-                &scheduler,
-                driver.as_ref(),
-                obj_id,
-                &proj_mask,
-            )
-            .await?
+            open_parquet_probe_plan(session, &scheduler, driver.as_ref(), obj_id, &proj_mask)
+                .await?
         };
         if let Some(t) = s3_store {
             t.reset_metrics();

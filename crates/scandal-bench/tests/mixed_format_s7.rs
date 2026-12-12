@@ -28,9 +28,9 @@ use scandal::io::{
 };
 use scandal::plan::Plan;
 use scandal::{OrderMode, Progress, Scan};
+use scandal_bench::open::open_full;
 use scandal_iceberg::PosDeleteSource;
 use scandal_orc::OrcRowIndexZoneSource;
-use scandal_bench::open::open_full;
 use scandal_parquet::ParquetFormat;
 use scandal_vortex::VortexFormat;
 use vortex_array::arrays::struct_::StructArrayExt;

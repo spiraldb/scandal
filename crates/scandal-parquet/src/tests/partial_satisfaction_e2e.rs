@@ -19,6 +19,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
+use crate::{ParquetIoPump, ParquetPlanBuilder, ParquetSession};
 use arrow_array::{ArrayRef as ArrowArrayRef, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
@@ -34,7 +35,6 @@ use scandal::io::{
 };
 use scandal::plan::{ColMask, FieldId, IoCx, bound};
 use scandal::scan::{OrderMode, Progress, Scan};
-use crate::{ParquetIoPump, ParquetPlanBuilder, ParquetSession};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};

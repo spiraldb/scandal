@@ -2409,11 +2409,11 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
 -> VortexResult<()> {
     use std::collections::BTreeMap;
 
+    use scandal::format::{ScanRequest, ScanTuning};
     use scandal::kernel::{MergePolicy, SortOrder};
     use scandal::merge::{CombineMode, Merge, MergeProgress, RunZoneSpanDecoder};
-    use scandal_duckdb_format::DuckDbMergeExt;
-    use scandal::format::{ScanRequest, ScanTuning};
     use scandal::plan::LazyNode;
+    use scandal_duckdb_format::DuckDbMergeExt;
     use scandal_vortex::{VortexFileNode, VortexSemiJoinZones};
 
     let dir = tempfile::tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
@@ -2822,7 +2822,8 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
             .object_spec(vx_oid)
             .ok_or_else(|| vortex_err!("merge_vx.vortex is not registered"))?;
         let open = async {
-            let node = VortexFileNode::open(&vx_object, vx_open_session.clone(), &mut io_cx).await?;
+            let node =
+                VortexFileNode::open(&vx_object, vx_open_session.clone(), &mut io_cx).await?;
             let blueprint = Blueprint::compile(node.dtype(), None, ColMask::all())?;
             let request = ScanRequest::new(Arc::new(blueprint)).with_tuning(ScanTuning {
                 target_morsel_rows: Some(512),

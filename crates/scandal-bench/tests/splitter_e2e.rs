@@ -30,6 +30,7 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use rustc_hash::FxHashMap;
 use scandal::compile::{Blueprint, ZoneStats};
 use scandal::format::ScanRequest;
+use scandal::format::{FileFormat, ScanNeeds, ScanTuning};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
     ReadResult,
@@ -40,13 +41,10 @@ use scandal::plan::{
     FieldId, FloatOrder, IoCx, LazyNode, Plan, ScalarCompareMode, ZoneBounds, and, col,
     compare_with_mode, gt_eq, lit, lt, or,
 };
-use scandal::format::{FileFormat, ScanNeeds, ScanTuning};
 use scandal::split::{LazyExpansion, Split, SplitProgress, SplitState};
-use scandal_bench::open::{full_request, open_planned};
 use scandal::{OrderMode, Progress, Scan};
-use scandal_parquet::{
-    ParquetFormat, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession,
-};
+use scandal_bench::open::{full_request, open_planned};
+use scandal_parquet::{ParquetFormat, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession};
 use scandal_vortex::{VortexFormat, VortexLazyTableFile, VortexQueryPlan};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;

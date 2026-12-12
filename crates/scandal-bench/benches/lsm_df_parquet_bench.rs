@@ -66,18 +66,18 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::SortingColumn;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use scandal::format::ScanTuning;
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{
     CompositeKeySpec, MergePolicy, NullsOrder, RowKey, SortDirection, SortKeyColumn, SortOrder,
 };
 use scandal::merge::{CombineMode, Merge};
-use scandal::format::ScanTuning;
 use scandal::plan::{ColMask, FieldId, IoCx, LazyNode};
 use scandal_bench::open::full_request;
 use scandal_vortex::{
-    PassthroughRunSource, VortexCompositeMergeExt, VortexMergeExt, VortexMergeRun,
-    VortexPassthroughWriter, VortexFileNode,
+    PassthroughRunSource, VortexCompositeMergeExt, VortexFileNode, VortexMergeExt, VortexMergeRun,
+    VortexPassthroughWriter,
 };
 use vortex::VortexSessionDefault;
 use vortex_array::arrays::struct_::StructArrayExt;

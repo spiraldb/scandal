@@ -11,7 +11,6 @@
 //!   0-false-positive / 0-false-negative parity against brute-force oracles, and verified
 //!   RowGroup, page/zone, physical GET, and byte skipping vs full [`Scan`].
 
-
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
@@ -27,6 +26,10 @@ use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
 use vortex_array::{ExecutionCtx, VortexSessionExecute};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
+use crate::{
+    ParquetFormat, ParquetIoPump, ParquetPlanBuilder, ParquetSchemaMap, ParquetSession,
+    ParquetStatsExtractor,
+};
 use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::format::{FileFormat, OrderedScanHint, ScanNeeds, ScanRequest, ScanTuning};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
@@ -34,10 +37,6 @@ use scandal::kernel::{NullsOrder, SortDirection, SortOrder, ZoneKeySpan};
 use scandal::plan::{ColMask, FieldId, IoCx};
 use scandal::scan::{OrderMode, Progress, Scan};
 use scandal::semi_join::{ProbeKey, ProbeProgress, SemiJoin, SemiJoinOrderMode, SemiJoinStats};
-use crate::{
-    ParquetFormat, ParquetIoPump, ParquetPlanBuilder, ParquetSchemaMap, ParquetSession,
-    ParquetStatsExtractor,
-};
 
 const PAGE_ROWS: usize = 1_024;
 const PAGES_PER_RG: usize = 4;

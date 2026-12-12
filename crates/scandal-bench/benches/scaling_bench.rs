@@ -40,12 +40,12 @@ use object_store::local::LocalFileSystem;
 use scandal::budget::{CacheTier, PinnedKind, S3FifoCache, SegmentBudget};
 use scandal::compile::Blueprint;
 use scandal::format::{FileFormat, ScanRequest};
-use scandal::plan::{IoCx, LazyNode, Plan};
 use scandal::host::HostIoDriver;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoScheduler, MemoryPlacement, ObjectIdentity, ObjectSpec,
     PhysicalRead, Priority, ReadResult, ReadTarget,
 };
+use scandal::plan::{IoCx, LazyNode, Plan};
 use scandal::scan::{BenchStealPool, OrderMode};
 use scandal::sync::{FlightAcquire, FlightTable, WaitQueue};
 use scandal::{ColMask, Scan};

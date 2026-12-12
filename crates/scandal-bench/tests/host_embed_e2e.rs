@@ -471,8 +471,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         });
         let vx_drv = Arc::new(MemoryObjectDriver::new());
         vx_drv.insert(vx_obj, vx_bytes.clone());
-        let vx_plan =
-            open_vortex_plan_sync(&session, &vx_sched, &vx_drv, vx_obj)?;
+        let vx_plan = open_vortex_plan_sync(&session, &vx_sched, &vx_drv, vx_obj)?;
         let vx_open_gets = vx_drv.object_gets(vx_obj);
         let vx_dyn = TestDynamicExprSource::new();
         let vx_bp = Arc::new(
@@ -547,8 +546,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         });
         let pq_drv = Arc::new(MemoryObjectDriver::new());
         pq_drv.insert(pq_obj, pq_bytes.clone());
-        let pq_plan =
-            open_parquet_plan_sync(&session, &pq_sched, &pq_drv, pq_obj)?;
+        let pq_plan = open_parquet_plan_sync(&session, &pq_sched, &pq_drv, pq_obj)?;
         let pq_open_gets = pq_drv.object_gets(pq_obj);
 
         let pq_dyn = TestDynamicExprSource::new();
@@ -811,7 +809,8 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
         obj_driver.register_path(async_pq_id, pq_path);
 
         let async_vx_plan =
-            open_vortex_plan_async(&session, &async_sched, obj_driver.as_ref(), async_vx_id).await?;
+            open_vortex_plan_async(&session, &async_sched, obj_driver.as_ref(), async_vx_id)
+                .await?;
         let async_pq_plan = open_plan_async(
             &ParquetFormat::new(session.clone()),
             &async_sched,
@@ -977,7 +976,7 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
             identity: ObjectIdentity::named("const_rg_pq"),
         });
         let drv = Arc::new(MemoryObjectDriver::new());
-        drv.insert(obj, const_pq.clone());
+        drv.insert(obj, const_pq);
         let plan = open_parquet_plan_sync(&session, &sched, &drv, obj)?;
         let df = TestDynamicExprSource::new();
         df.publish_expr(and(
@@ -1127,7 +1126,8 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         let obj_driver = Arc::new(ObjectStoreDriver::new(store, None));
         obj_driver.register_path(vx_obj, vx_path.clone());
 
-        let zoned_vx = open_vortex_plan_async(&session, &sched, obj_driver.as_ref(), vx_obj).await?;
+        let zoned_vx =
+            open_vortex_plan_async(&session, &sched, obj_driver.as_ref(), vx_obj).await?;
         let dyn_src = TestDynamicExprSource::new();
         dyn_src.publish_bounds(0_i64, 4_095_i64);
 
@@ -1283,8 +1283,10 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         let obj_driver = Arc::new(ObjectStoreDriver::new(store, None));
         obj_driver.register_path(vx_obj, vx_path);
 
-        let vx_plan1 = open_vortex_plan_async(&session, &sched, obj_driver.as_ref(), vx_obj).await?;
-        let vx_plan2 = open_vortex_plan_async(&session, &sched, obj_driver.as_ref(), vx_obj).await?;
+        let vx_plan1 =
+            open_vortex_plan_async(&session, &sched, obj_driver.as_ref(), vx_obj).await?;
+        let vx_plan2 =
+            open_vortex_plan_async(&session, &sched, obj_driver.as_ref(), vx_obj).await?;
         let bp = Arc::new(Blueprint::compile(
             vx_footer.layout().dtype(),
             None,

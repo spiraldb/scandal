@@ -1019,12 +1019,7 @@ async fn run_direct_segment_budget_suite(
                     let mut sess_io = scheduler.session(&scope);
                     let mut io_cx = IoCx::new(&scheduler, &mut sess_io, Some(&scope));
                     let (_node, p) = drive_with_io_pump(
-                        open_planned(
-                            format.as_ref(),
-                            &spec,
-                            |_| Ok(request.clone()),
-                            &mut io_cx,
-                        ),
+                        open_planned(format.as_ref(), &spec, |_| Ok(request.clone()), &mut io_cx),
                         &pump,
                     )
                     .await?;
@@ -1039,7 +1034,6 @@ async fn run_direct_segment_budget_suite(
                     dtype: li_dtype.clone(),
                     children: child_plans,
                 });
-
 
                 let scan = Arc::new(
                     Scan::open_with_scheduler(

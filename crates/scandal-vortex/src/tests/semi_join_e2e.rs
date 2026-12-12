@@ -54,6 +54,7 @@ use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
+use crate::{VortexCompositeSortedProbeExt, VortexPlanBuilder, VortexSortedProbeExt};
 use scandal::compile::Blueprint;
 use scandal::format::ScanRequest;
 use scandal::io::{
@@ -67,7 +68,6 @@ use scandal::scan::{OrderMode, Progress, Scan};
 use scandal::semi_join::{
     MatchMode, ProbeKey, ProbeProgress, SemiJoin, SemiJoinOrderMode, SemiJoinStats,
 };
-use crate::{VortexCompositeSortedProbeExt, VortexPlanBuilder, VortexSortedProbeExt};
 
 const ZONE_ROWS: usize = 1_024;
 

@@ -25,16 +25,15 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use futures::TryStreamExt;
+use scandal::format::ScanTuning;
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{LoserTree, MergeOutput, MergePolicy, SortOrder};
 use scandal::merge::{CombineMode, Merge};
-use scandal::format::ScanTuning;
 use scandal::plan::{ColMask, FieldId, IoCx, LazyNode};
 use scandal_bench::open::full_request;
 use scandal_vortex::{
-    PassthroughRunSource, VortexMergeExt, VortexMergeRun, VortexPassthroughWriter,
-    VortexFileNode,
+    PassthroughRunSource, VortexFileNode, VortexMergeExt, VortexMergeRun, VortexPassthroughWriter,
 };
 use vortex::VortexSessionDefault;
 use vortex_array::arrays::struct_::StructArrayExt;

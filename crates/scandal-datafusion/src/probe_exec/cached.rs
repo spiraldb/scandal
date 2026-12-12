@@ -50,16 +50,16 @@ impl ScandalSortedProbeExec {
                 ..ScanTuning::default()
             })
             .with_needs(ScanNeeds {
-            ordered: Some(OrderedScanHint {
-                column: key,
-                descending: self.sort_order.direction == SortDirection::Descending,
-                verify_within_zones: false,
-                fine_zones: true,
-            }),
-            // The probe skips by the key's finest zones.
-            finest_zones: vec![key],
-            ..ScanNeeds::default()
-        });
+                ordered: Some(OrderedScanHint {
+                    column: key,
+                    descending: self.sort_order.direction == SortDirection::Descending,
+                    verify_within_zones: false,
+                    fine_zones: true,
+                }),
+                // The probe skips by the key's finest zones.
+                finest_zones: vec![key],
+                ..ScanNeeds::default()
+            });
         let scope = scheduler.scope();
         let mut session = scheduler.session(&scope);
         let mut io = IoCx::new(scheduler, &mut session, Some(&scope));
