@@ -2,6 +2,11 @@
 //! with 0-I/O `EvidenceSource::eval_aggregate` / `LazyNode::summarize` partial folding,
 //! automatic per-zone leaf-decode fallback, expression evaluation, and cross-worker merge.
 
+mod cursor;
+mod partials;
+pub(in crate::scan) use cursor::PartialCursor;
+pub(in crate::scan) use partials::PartialWindow;
+
 use std::fmt;
 
 use vortex_array::aggregate_fn::fns::sum::Sum;
@@ -226,26 +231,39 @@ impl ScanAggState {
                 inputs, batches, ..
             } => {
                 self.fold_partials(inputs)?;
-                for (group, batch) in inputs.projections.iter().zip(batches) {
-                    for &slot in &group.slots {
-                        let rows = &inputs.remaining[slot];
-                        if rows.is_empty() {
-                            continue;
-                        }
-                        // Restrict before evaluating the expression. Even a discarded
-                        // row could otherwise raise an overflow or conversion error.
-                        if rows.len() == group.rows.len() {
-                            self.fold_array(slot, &requests[slot], batch, ctx)?;
-                        } else {
-                            let selected =
-                                batch.filter(subset_positional_mask(&group.rows, rows))?;
-                            self.fold_array(slot, &requests[slot], &selected, ctx)?;
-                        }
-                    }
-                }
-                Ok(())
+                Self::visit_projected(inputs, batches, |slot, batch| {
+                    self.fold_array(slot, &requests[slot], batch, ctx)
+                })
             }
         }
+    }
+
+    /// Each residual slot belongs to just one projection. Restrict its rows
+    /// before evaluating expressions, since even a discarded row could raise
+    /// an overflow or conversion error.
+    fn visit_projected(
+        inputs: &AggregateInputs,
+        batches: &[ArrayRef],
+        mut visit: impl FnMut(usize, &ArrayRef) -> VortexResult<()>,
+    ) -> VortexResult<()> {
+        if inputs.projections.len() != batches.len() {
+            vortex_bail!("aggregate projection count does not match the batch count");
+        }
+        for (group, batch) in inputs.projections.iter().zip(batches) {
+            for &slot in &group.slots {
+                let rows = &inputs.remaining[slot];
+                if rows.is_empty() {
+                    continue;
+                }
+                if rows.len() == group.rows.len() {
+                    visit(slot, batch)?;
+                } else {
+                    let selected = batch.filter(subset_positional_mask(&group.rows, rows))?;
+                    visit(slot, &selected)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn fold_array(

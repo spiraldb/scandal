@@ -248,7 +248,15 @@ impl Worker {
                         .iter()
                         .enumerate()
                         .filter_map(|(slot, req)| {
-                            if demand.needs_whole(slot) && bp.can_fold_slot(slot) {
+                            if demand.needs_whole(slot)
+                                && bp.can_fold_slot(slot)
+                                && self.partials.as_ref().is_none_or(|window| {
+                                    window.permits(
+                                        slot,
+                                        lazy.has_exact_row_count().then(|| lazy.row_count()),
+                                    )
+                                })
+                            {
                                 lazy.summarize(req).map(|partial| (slot, partial))
                             } else {
                                 None
@@ -256,6 +264,7 @@ impl Worker {
                         })
                         .collect();
                     let whole = summaries.len() == requests.len();
+                    let mut contributed = false;
                     for (slot, partial) in summaries {
                         if whole
                             || (bp.can_reorder_slot(slot)
@@ -265,9 +274,15 @@ impl Worker {
                                 .fold_partial(slot, &partial)
                                 .inspect_err(|_| self.frontier.finish_scout())?;
                             demand.consume_whole(slot, requests.len());
+                            contributed = true;
                         }
                     }
-                    if !(0..requests.len()).any(|slot| demand.outstanding(slot)) {
+                    let complete = !(0..requests.len()).any(|slot| demand.outstanding(slot));
+                    if contributed {
+                        self.publish_reduction()
+                            .inspect_err(|_| self.frontier.finish_scout())?;
+                    }
+                    if complete {
                         self.stats.zones_folded_zero_io += 1;
                         self.flush_telemetry();
                         self.output.mark_pruned(scout.row_range);

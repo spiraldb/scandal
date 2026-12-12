@@ -20,8 +20,8 @@ use crate::scan::planner::fields::FieldDemand;
 use crate::scan::unnest::{eval_unnest_elem_filter, execute_unnest_decode, resolve_unnest_offsets};
 
 use super::{
-    CachedDictFilter, ComputeKind, ComputeOutcome, ComputeResult, ComputeWork, ComputeWorkInner,
-    DecodedOutput, DictValuesKey, LeaseRuntime, LeaseState, PlanPath, ReadGoal,
+    CachedDictFilter, ComputeKind, ComputeOutcome, ComputeResult, ComputeTask, ComputeWork,
+    ComputeWorkInner, DecodedOutput, DictValuesKey, LeaseRuntime, LeaseState, PlanPath, ReadGoal,
     apply_dict_codes_filter, cache_remaining_filter_cols, compute_live_slots, decode_column_plan,
     decode_plan_at_plan_path, eval_conjunct_mask, eval_dict_values_mask, execute_decode_lease,
     masks_for_plan, narrow_active_rows, resolve_ready_lists, resolve_ready_lists_at_plan_path,
@@ -32,7 +32,11 @@ impl ComputeWork {
     /// Executes this pure-CPU work unit (zero I/O, zero blocking) and returns a [`ComputeResult`]
     /// to pass back to [`crate::scan::Worker::complete`].
     pub fn execute(self) -> VortexResult<ComputeResult> {
-        let mut ctx = ExecutionCtx::new(self.inner.runtime.bindings.session.clone());
+        let session = match &self.inner {
+            ComputeTask::Lease(work) => &work.runtime.bindings.session,
+            ComputeTask::Partial(work) => &work.bindings.session,
+        };
+        let mut ctx = ExecutionCtx::new(session.clone());
         self.execute_with(&mut ctx)
     }
 
@@ -43,7 +47,10 @@ impl ComputeWork {
             mut state,
             mut bufs,
             kind,
-        } = *self.inner;
+        } = match self.inner {
+            ComputeTask::Lease(work) => *work,
+            ComputeTask::Partial(work) => return work.execute(self.row_start, exec_ctx),
+        };
 
         let grant = state.lease.lease_evidence.grant.clone();
         let outcome = match kind {
@@ -83,7 +90,7 @@ impl ComputeWork {
                         drop(bufs);
                         drop(state);
                         return Ok(ComputeResult {
-                            _grant: grant,
+                            grant,
                             outcome: Box::new(ComputeOutcome::Pruned {
                                 row_range,
                                 span_guard,
@@ -156,7 +163,7 @@ impl ComputeWork {
                             drop(bufs);
                             drop(state);
                             return Ok(ComputeResult {
-                                _grant: grant,
+                                grant,
                                 outcome: Box::new(outcome),
                             });
                         }
@@ -325,12 +332,12 @@ impl ComputeWork {
                                     drop(bufs);
                                     drop(state);
                                     return Ok(ComputeResult {
-                                        _grant: grant,
+                                        grant,
                                         outcome: Box::new(outcome),
                                     });
                                 }
                                 return Ok(ComputeResult {
-                                    _grant: grant,
+                                    grant,
                                     outcome: Box::new(ComputeOutcome::FilterStep {
                                         state,
                                         order,
@@ -348,7 +355,7 @@ impl ComputeWork {
                         drop(bufs);
                         drop(state);
                         return Ok(ComputeResult {
-                            _grant: grant,
+                            grant,
                             outcome: Box::new(ComputeOutcome::Pruned {
                                 row_range,
                                 span_guard,
@@ -445,7 +452,7 @@ impl ComputeWork {
                             drop(bufs);
                             drop(state);
                             return Ok(ComputeResult {
-                                _grant: grant,
+                                grant,
                                 outcome: Box::new(outcome),
                             });
                         }
@@ -797,7 +804,7 @@ impl ComputeWork {
         };
 
         Ok(ComputeResult {
-            _grant: grant,
+            grant,
             outcome: Box::new(outcome),
         })
     }

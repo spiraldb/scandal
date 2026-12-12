@@ -2,6 +2,7 @@
 
 #![allow(clippy::tests_outside_test_module)]
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -12,7 +13,7 @@ use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use scandal::compile::Blueprint;
@@ -23,7 +24,7 @@ use scandal::plan::{
     FieldMaskOps, FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet,
     ZoneBounds, ZoneSelection,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Progress, Scan, ScanAggState};
 
 #[derive(Debug)]
 struct Column {
@@ -227,6 +228,75 @@ fn check_aggregates(plan: Arc<Plan>, measure: AggregateFnRef, expected: i64) -> 
         }
     }
     vortex_bail!("in-memory scan did not finish")
+}
+
+#[test]
+fn partial_windows_follow_each_measures_own_residual_selection() -> VortexResult<()> {
+    let a = Column::new([7, 4, 6, 2, 9, 5]);
+    let b = Column::new([40, 30, 70, 60, 90, 80]);
+    let region = Facts {
+        min_a: [Some(4), None, None],
+        max_b: [None, Some(70), None],
+    };
+    let fields = Facts {
+        min_a: [None, None, Some(5)],
+        ..Facts::default()
+    };
+    let plan = region.attach(fields.table(&a, &b));
+    let requests = vec![
+        AggRequest::row_count(),
+        AggRequest::top_field(
+            plan.dtype(),
+            FieldId(0),
+            Min.bind(NumericalAggregateOpts::default()),
+        )?,
+        AggRequest::top_field(
+            plan.dtype(),
+            FieldId(1),
+            Max.bind(NumericalAggregateOpts::default()),
+        )?,
+    ];
+    let mut merged = ScanAggState::try_new(&requests)?;
+    let query = Blueprint::compile_aggregates(None, requests);
+    let scan = Scan::builder(
+        plan,
+        ScanRequest::new(Arc::new(query)),
+        OrderMode::Unordered,
+    )
+    .start_partials(NonZeroUsize::MIN)?;
+    let mut worker = scan.worker();
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    let mut batches = 0;
+    loop {
+        match worker.step()? {
+            Progress::Batch(batch) => {
+                let row = batch.execute_scalar(0, &mut ctx)?;
+                for slot in 0..3 {
+                    let value = row
+                        .as_struct()
+                        .field_by_idx(slot)
+                        .ok_or_else(|| vortex_err!("absent measure"))?;
+                    merged.fold_partial(slot, &value)?;
+                }
+                batches += 1;
+            }
+            Progress::Yield => {}
+            Progress::Done => break,
+            _ => vortex_bail!("unexpected I/O"),
+        }
+    }
+    assert!(batches >= 4);
+    assert_eq!(
+        merged.finish()?,
+        [
+            Scalar::from(6_u64),
+            Scalar::primitive(2_i64, Nullability::Nullable),
+            Scalar::primitive(90_i64, Nullability::Nullable),
+        ]
+    );
+    a.assert_rows(&[2, 3]);
+    b.assert_rows(&[0, 1, 4, 5]);
+    Ok(())
 }
 
 #[test]

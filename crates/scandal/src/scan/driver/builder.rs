@@ -1,5 +1,7 @@
 //! Execution binding. Only a finalized set of options can seed the frontier.
 
+use crate::scan::agg::PartialWindow;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -242,6 +244,30 @@ impl ScanBuilder {
     pub fn with_expected_workers(mut self, expected_workers: usize) -> Self {
         self.config.options.expected_workers = expected_workers;
         self
+    }
+
+    /// Deliver scalar reductions as a pull stream of one-row partial state
+    /// batches instead of retaining the final state on each worker. All
+    /// measures must support arbitrary merge order. The host merges each
+    /// column independently, starting with its empty state even when there
+    /// are no batches. Never sum finalized distinct counts.
+    ///
+    /// Each accumulator sees at most `max_input_rows` decoded values per
+    /// pull. Fixed-width states may also cover whole regions from metadata.
+    /// This bounds cardinality growth for sets of fixed-width keys. It is
+    /// not a byte quota for arbitrary functions, source batches or the
+    /// consumer's final merge.
+    pub fn start_partials(self, max_input_rows: NonZeroUsize) -> VortexResult<Scan> {
+        vortex_ensure!(
+            self.shape.order_mode == OrderMode::Unordered,
+            "Streamed partials require unordered delivery"
+        );
+        let mut scan = self.start();
+        if let Some(message) = scan.work.binding_error {
+            return Err(vortex_err!("{message}"));
+        }
+        scan.work.partials = Some(PartialWindow::bind(scan.blueprint(), max_input_rows)?);
+        Ok(scan)
     }
 
     /// Bind this execution and seed its work exactly once.

@@ -80,6 +80,8 @@ mod membership;
 mod runtime_fetch;
 #[path = "new_rules_e2e/runtime_reset.rs"]
 mod runtime_reset;
+#[path = "new_rules_e2e/streamed_distinct.rs"]
+mod streamed_distinct;
 
 fn make_vortex_writer_session() -> VortexSession {
     let session = VortexSession::empty()

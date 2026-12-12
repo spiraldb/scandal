@@ -75,6 +75,8 @@ use crate::plan::{
     ZoneBounds, ZoneSelection,
 };
 use crate::scan::ScanAggState;
+use crate::scan::agg::PartialWindow;
+use crate::scan::compute::ComputeTask;
 use crate::scan::driver::DeliveryBatch;
 use crate::scan::planner::expansion::DeleteAction;
 use crate::split::WindowedPlan;
@@ -430,6 +432,7 @@ pub struct Worker {
     local_runs: Vec<Arc<PartitionRun>>,
     ready_batches: VecDeque<ArrayRef>,
     stats: WorkerStats,
+    partials: Option<Arc<PartialWindow>>,
     agg_state: ScanAggState,
     session: VortexSession,
     exec_ctx: ExecutionCtx,
@@ -512,6 +515,7 @@ impl Worker {
             local_runs: Vec::with_capacity(2),
             ready_batches: VecDeque::new(),
             stats: WorkerStats::default(),
+            partials: work.partials.clone(),
             agg_state: ScanAggState::new(blueprint.aggregates()),
             exec_ctx,
             session,
@@ -892,7 +896,8 @@ impl Worker {
     /// no background wave is currently in flight (skipping row-limit scans or pure in-memory
     /// zero-I/O mocks), overlapping next-chunk reads with downstream CPU even on dynamic-filter scans.
     fn stage_pre_batch_lookahead(&mut self) -> VortexResult<()> {
-        if self.cancelled.load(Ordering::Acquire)
+        if self.partials.is_some()
+            || self.cancelled.load(Ordering::Acquire)
             || self.output.is_done()
             || self.output.has_row_limit()
             || (self.scheduling.coalesce_bytes.is_none()
@@ -1206,8 +1211,27 @@ impl Worker {
         }
     }
 
+    /// Transfer metadata and cache contributions at the point where
+    /// the corresponding row obligations are retired.
+    fn publish_reduction(&mut self) -> VortexResult<()> {
+        if let Some(window) = &self.partials {
+            let batch = window.flush(&mut self.agg_state)?;
+            self.push_ready_batch(batch);
+        }
+        Ok(())
+    }
+
     fn complete_inner(&mut self, result: ComputeResult) -> VortexResult<Option<ArrayRef>> {
         match *result.outcome {
+            ComputeOutcome::Partial { batch, next } => {
+                if let Some((work, est_bytes)) = next {
+                    // Retain the continuation locally until the consumer
+                    // requests more. Worker handoff transfers the same slot.
+                    self.slots
+                        .push(PipelineSlot::ReadyCompute { work, est_bytes });
+                }
+                Ok(Some(batch))
+            }
             ComputeOutcome::Pruned {
                 row_range,
                 span_guard,
@@ -1665,9 +1689,27 @@ impl Worker {
                     } else {
                         self.output.mark_pruned(row_range);
                     }
-                    Ok(None)
+                    self.partials
+                        .as_ref()
+                        .map(|window| window.flush(&mut self.agg_state))
+                        .transpose()
                 }
                 DecodedOutput::AggregateBatch(agg_arr) => {
+                    // Only a whole lease can populate the result cache.
+                    if let Some(window) = &self.partials
+                        && (result_cache.is_none() || agg_arr.row_count() > window.max_rows as u64)
+                    {
+                        let (work, est_bytes) = ComputeWork::partial(
+                            row_range.start,
+                            Arc::clone(&self.bindings),
+                            Arc::clone(window),
+                            agg_arr,
+                            result.grant,
+                        )?;
+                        self.slots
+                            .push(PipelineSlot::ReadyCompute { work, est_bytes });
+                        return Ok(None);
+                    }
                     let bp = Arc::clone(&self.planner.request.blueprint);
                     let reqs = bp.aggregates();
                     if let Some(rc) = result_cache {
@@ -1687,7 +1729,10 @@ impl Worker {
                     } else {
                         self.output.mark_pruned(row_range);
                     }
-                    Ok(None)
+                    self.partials
+                        .as_ref()
+                        .map(|window| window.flush(&mut self.agg_state))
+                        .transpose()
                 }
                 DecodedOutput::AcrossSegments(arr, rows) => {
                     let guard = span_guard
@@ -2020,6 +2065,10 @@ impl Worker {
                     }
                 }
             }
+            if self.partials.is_some() && !self.ready_batches.is_empty() {
+                self.slots.extend(iter);
+                return Ok(true);
+            }
         }
 
         if !self.deque.is_empty() {
@@ -2061,15 +2110,22 @@ impl Worker {
         &mut self,
         work: ComputeWork,
     ) -> VortexResult<Option<ComputeWork>> {
-        if !self.has_stale_dynamic_satisfaction(&work.inner.state.satisfaction) {
-            return Ok(Some(work));
-        }
+        // A partial continuation owns a committed selection. A newer
+        // predicate cannot change only the tail of that selection.
+        let inner = match work.inner {
+            ComputeTask::Lease(inner)
+                if self.has_stale_dynamic_satisfaction(&inner.state.satisfaction) =>
+            {
+                inner
+            }
+            _ => return Ok(Some(work)),
+        };
         let crate::scan::compute::ComputeWorkInner {
             mut state,
             bufs,
             kind,
             ..
-        } = *work.inner;
+        } = *inner;
         match kind {
             ComputeKind::FilterStep { active_rows, .. }
             | ComputeKind::ResolveFilterLists { active_rows, .. }

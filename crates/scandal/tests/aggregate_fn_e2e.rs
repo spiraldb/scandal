@@ -26,6 +26,7 @@
     clippy::use_debug
 )]
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -404,6 +405,15 @@ fn drive_aggregate_scan(
     scan: &Scan,
     num_workers: usize,
 ) -> VortexResult<(Vec<Scalar>, Vec<PhysicalRead>)> {
+    drive_reduction(scan, num_workers, None)
+}
+
+fn drive_reduction(
+    scan: &Scan,
+    num_workers: usize,
+    mut consumer: Option<ScanAggState>,
+) -> VortexResult<(Vec<Scalar>, Vec<PhysicalRead>)> {
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
     let mut workers: Vec<_> = (0..num_workers.max(1)).map(|_| scan.worker()).collect();
     let mut done = vec![false; workers.len()];
     let mut phys_reads = Vec::new();
@@ -419,7 +429,18 @@ fn drive_aggregate_scan(
             }
             match w.step()? {
                 Progress::Done => done[idx] = true,
-                Progress::Batch(_) | Progress::Yield | Progress::Blocked(_) => {}
+                Progress::Batch(batch) => {
+                    let Some(state) = &mut consumer else {
+                        vortex_bail!("one-shot aggregate emitted a partial");
+                    };
+                    assert_eq!(batch.len(), 1);
+                    let row = batch.execute_scalar(0, &mut ctx)?;
+                    for slot in 0..scan.blueprint().aggregates().len() {
+                        let partial = row.as_struct().field_by_idx(slot).expect("partial");
+                        state.fold_partial(slot, &partial)?;
+                    }
+                }
+                Progress::Yield | Progress::Blocked(_) => {}
             }
         }
         scratch.clear();
@@ -448,6 +469,9 @@ fn drive_aggregate_scan(
         "Aggregate scan workers did not finish within step bound"
     );
 
+    if let Some(mut state) = consumer {
+        return Ok((state.finish()?, phys_reads));
+    }
     let mut iter = workers.into_iter();
     let mut first = iter
         .next()
@@ -721,6 +745,30 @@ impl AggregateFnVTable for SumOfSquares {
 // ============================================================================
 
 #[test]
+fn streaming_count_star_keeps_the_zero_read_fast_path() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let (leaf, reads, decodes) = TrackedLeaf::new(
+        register_obj(&scheduler, "count-only"),
+        0,
+        PrimitiveArray::from_iter(0..4097_u64).into_array(),
+    );
+    let query = Blueprint::compile_aggregates(None, vec![AggRequest::row_count()]);
+    let scan = Scan::builder_with_scheduler(
+        leaf,
+        ScanRequest::new(Arc::new(query)),
+        scheduler,
+        OrderMode::Unordered,
+    )
+    .start_partials(NonZeroUsize::MIN)?;
+    let consumer = ScanAggState::try_new(scan.blueprint().aggregates())?;
+    let (out, _) = drive_reduction(&scan, 1, Some(consumer))?;
+    assert_eq!(out, [Scalar::from(4097_u64)]);
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    assert_eq!(decodes.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
 fn lazy_counts_do_not_repeat_when_other_measures_descend() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let mut children = Vec::new();
@@ -770,13 +818,16 @@ fn lazy_counts_do_not_repeat_when_other_measures_descend() -> VortexResult<()> {
         None,
         vec![count.clone(), max, count, AggRequest::row_count()],
     );
-    let scan = Scan::open_with_scheduler(
-        plan,
-        ScanRequest::new(Arc::new(query)),
-        scheduler,
-        OrderMode::Unordered,
-    );
-    let (out, reads) = drive_aggregate_scan(&scan, 2)?;
+    let request = ScanRequest::new(Arc::new(query));
+    let builder = || {
+        Scan::builder_with_scheduler(
+            Arc::clone(&plan),
+            request.clone(),
+            Arc::clone(&scheduler),
+            OrderMode::Unordered,
+        )
+    };
+    let (out, reads) = drive_aggregate_scan(&builder().start(), 2)?;
     assert_eq!(
         out,
         [
@@ -787,6 +838,13 @@ fn lazy_counts_do_not_repeat_when_other_measures_descend() -> VortexResult<()> {
         ]
     );
     assert_eq!(reads.len(), 2);
+
+    // The lazy counts cover both children. The missing MAX still has to read
+    // each child's key and split its decoded rows across emissions.
+    let streaming = builder().start_partials(NonZeroUsize::MIN)?;
+    let consumer = ScanAggState::try_new(streaming.blueprint().aggregates())?;
+    let (merged, _) = drive_reduction(&streaming, 2, Some(consumer))?;
+    assert_eq!(merged, out);
     for (reads, decodes) in covered {
         assert_eq!(reads.load(Ordering::Relaxed), 0);
         assert_eq!(decodes.load(Ordering::Relaxed), 0);
