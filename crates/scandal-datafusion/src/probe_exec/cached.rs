@@ -81,6 +81,11 @@ impl ScandalSortedProbeExec {
             let plan = drive_with_pump(part.plan.expand_files(&request, &mut io, 1), pump)
                 .await
                 .map_err(vortex_to_df_err)?;
+            // A probe masks its chunks with the deletes they preload, so read lazy ones (an
+            // Iceberg deletion vector) now.
+            let plan = drive_with_pump(plan.preload_deletes(&mut io), pump)
+                .await
+                .map_err(vortex_to_df_err)?;
             probes.extend(self.split_probes(&plan, spans, proj_cols, keys, splits, scheduler));
         }
         Ok(probes)

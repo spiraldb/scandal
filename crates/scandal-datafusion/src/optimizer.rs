@@ -408,8 +408,7 @@ impl PhysicalOptimizerRule for SortedProbeJoinRule {
                 return Ok(Transformed::no(node));
             };
 
-            if scandal_exec.has_deletes()
-                || scandal_exec.is_lazy_files()
+            if scandal_exec.is_lazy_files()
                 || !scandal_exec.pushed_predicates().is_empty()
                 || scandal_exec.limit().is_some()
             {

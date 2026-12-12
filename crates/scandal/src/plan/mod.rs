@@ -9,6 +9,7 @@ pub mod unnest;
 mod chunk_deletes;
 mod is_sorted_desc;
 mod pieces;
+mod preload_deletes;
 mod runs;
 mod value_bound;
 mod work_units;

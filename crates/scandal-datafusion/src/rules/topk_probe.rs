@@ -698,7 +698,6 @@ fn try_rewrite_topk_probe(
     if scandal.has_row_address()
         || scandal.order_mode() != OrderMode::Unordered
         || scandal.is_lazy_files()
-        || scandal.has_deletes()
         || scandal.nested_field_masks().is_some()
         || scandal.limit().is_some()
         || scandal.storage().num_files() == 0

@@ -509,12 +509,12 @@ fn top_rows(file: i64, n: usize) -> Vec<u64> {
     rows
 }
 
-/// A table whose deletion vectors delete rows keeps late-materialized top-k and sorted probes
-/// off, as either rule does for any table with deletes, and still answers both queries: the
-/// second file's best rows by `h` are deleted, and so are the keys probed for.
+/// Late-materialized top-k and sorted probes run on a table whose deletion vectors delete rows,
+/// and return what plain DataFusion does: the second file's best rows by `h` are deleted, and so
+/// are most of the keys probed for.
 #[cfg(feature = "probe")]
 #[tokio::test(flavor = "multi_thread")]
-async fn deletion_vectors_keep_row_addressed_features_off() -> VortexResult<()> {
+async fn deletion_vectors_apply_to_row_addressed_features() -> VortexResult<()> {
     let deleted = top_rows(1, 5);
     let fixture = Fixture::new().await?.with_deletes(1, &deleted).await?;
 
@@ -527,8 +527,8 @@ async fn deletion_vectors_keep_row_addressed_features_off() -> VortexResult<()> 
     )
     .await?;
     vortex_ensure!(
-        planned.nodes::<ScandalProbeHydrateExec>().is_empty(),
-        "deletes keep late materialization off:\n{}",
+        planned.nodes::<ScandalProbeHydrateExec>().len() == 1,
+        "late materialization runs:\n{}",
         planned.display()
     );
     let actual = planned.rows().await?;
@@ -554,8 +554,8 @@ async fn deletion_vectors_keep_row_addressed_features_off() -> VortexResult<()> 
     let config = ScandalTableConfig::new().with_sort_order("k", SortOrder::ascending_sql());
     let planned = Planned::new(fixture.iceberg(config).await?, probe, Some(&dim)).await?;
     vortex_ensure!(
-        planned.nodes::<ScandalSortedProbeExec>().is_empty(),
-        "deletes keep sorted probes off:\n{}",
+        planned.nodes::<ScandalSortedProbeExec>().len() == 1,
+        "the sorted probe runs:\n{}",
         planned.display()
     );
     let actual = planned.rows().await?;
