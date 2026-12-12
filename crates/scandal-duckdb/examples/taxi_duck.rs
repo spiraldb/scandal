@@ -3,8 +3,8 @@
 //! cargo +ohm run --manifest-path crates/scandal-duckdb/Cargo.toml --profile samply --example taxi_duck -- 4 /path/to/mirror selective
 //!
 //! The mirror contains taxi.parquet and taxi.vortex. Replace the directory with s3
-//! to use public HTTPS URLs with an existing DuckDB httpfs extension. Stock Vortex
-//! V2 uses its own remote filesystem registry so only runs on local mirrors.
+//! to use public HTTPS URLs with an existing DuckDB httpfs extension. Only local
+//! mirrors include the native Vortex v1 comparison.
 //! Use s3-no-file-cache for a separate control that disables DuckDB's external
 //! file cache in every database. Other caches and connections still survive.
 //! Run one of selective (default), dense or limit per CSV. Each round rotates
@@ -131,12 +131,12 @@ fn main() -> Result<()> {
     };
 
     // This mode controls read_vortex. The scandal_* functions always use Scandal.
-    set_scan_mode(ScanEngineMode::V2);
+    set_scan_mode(ScanEngineMode::V1);
     let mut engines = Vec::new();
     for (label, reader, path) in [
         ("duckdb-parquet", "read_parquet", &parquet),
         ("scandal-duckdb-parquet", "scandal_parquet", &parquet),
-        ("vortex-duckdb-v2", "read_vortex", &vortex),
+        ("vortex-duckdb-v1", "read_vortex", &vortex),
         ("scandal-duckdb-vortex", "scandal_vortex", &vortex),
     ] {
         if remote && reader == "read_vortex" {

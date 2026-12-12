@@ -5,8 +5,6 @@ use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::fmt::Result;
 
-use vortex_utils::parallelism::get_available_parallelism;
-
 use crate::cpp;
 use crate::duckdb::TableFilterSet;
 use crate::duckdb::TableFilterSetRef;
@@ -52,7 +50,7 @@ impl<'a> TableInitInput<'a> {
 
     /// Upper-bound DuckDB worker thread count for sizing V3 scan fairness and segment budgets.
     pub fn max_threads(&self) -> usize {
-        get_available_parallelism().unwrap_or(1).max(1)
+        self.input.max_threads.max(1)
     }
 
     /// Returns the table filter set for the table function.

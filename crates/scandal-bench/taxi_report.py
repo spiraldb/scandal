@@ -8,9 +8,9 @@ from math import ceil
 from statistics import median
 
 HEADER = "backend,workload,round,position,engine,setup_us,first_us,total_us,trips,tip_checksum".split(",")
-DF = ("df-parquet", "scandal-df-parquet+opt", "vortex-datafusion-v1", "vortex-datafusion-v2", "scandal-df-vortex+opt")
-DUCK = ("duckdb-parquet", "scandal-duckdb-parquet", "vortex-duckdb-v2", "scandal-duckdb-vortex")
-BASE = {DF[1]: DF[0], DF[2]: DF[3], DF[4]: DF[3], DUCK[1]: DUCK[0], DUCK[3]: DUCK[2]}
+DF = ("df-parquet", "scandal-df-parquet+opt", "vortex-datafusion-v1", "scandal-df-vortex+opt")
+DUCK = ("duckdb-parquet", "scandal-duckdb-parquet", "vortex-duckdb-v1", "scandal-duckdb-vortex")
+BASE = {DF[1]: DF[0], DF[3]: DF[2], DUCK[1]: DUCK[0], DUCK[3]: DUCK[2]}
 
 
 def check(condition, message):
@@ -26,6 +26,7 @@ def read(path, checks, count):
         reader = csv.reader(stream)
         check(next(reader, None) == HEADER, "unexpected CSV header")
         for b, w, r, p, e, setup, first, total, trips, tip in reader:
+            check(e in DF or e in DUCK, f"unexpected engine {e} at line {reader.line_num}")
             host = "DF" if e in DF else "DuckDB"
             key = key or (b, w, host)
             check(key == (b, w, host) and b and w, "mixed or empty group")
@@ -77,7 +78,7 @@ def main():
         if args.full:
             parser.error(msg)
         print(msg, end="\n\n")
-    print("Total elapsed time in ms. Warm excludes round 1. Ratios divide each warm time by its same-round baseline. P95 uses nearest rank. Remote DuckDB Vortex has no native pair.\n")
+    print("Total elapsed time in ms. Warm excludes round 1. Ratios divide warm Scandal times by same-round native Parquet or Vortex v1 times. P95 uses nearest rank. Remote DuckDB Vortex has no native pair.\n")
     print("| Backend | Workload | Engine | Rounds | Round 1 total | All median | Warm median | Warm p95 | Baseline | Median ratio | p95 ratio |")
     print("|---|---|---|---:|---:|---:|---:|---:|---|---:|---:|")
     for (b, w, host), data in sorted(groups.items()):

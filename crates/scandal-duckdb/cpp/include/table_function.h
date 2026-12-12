@@ -50,6 +50,7 @@ typedef struct {
 
     duckdb_vx_table_filter_set filters;
     duckdb_client_context client_context;
+    size_t max_threads;
 } duckdb_vx_tfunc_init_input;
 
 // Result data returned from the cardinality callback.

@@ -1,0 +1,66 @@
+=== DataFusion 56 / Vortex v1 SQL TPC-H (SF=1.0) & ClickBench (10000000 rows) Benchmark ===
+  TPC-H (8 tables): Parquet = 254.85 MiB | Vortex = 222.97 MiB | ClickBench hits (10000000 rows): Parquet = 160.94 MiB | Vortex = 314.68 MiB
+
+=== ClickBench Suite (SF=1.0, cb_rows=10000000, backend=NVMe, partitions=8, iters=1) ===
+latency store=NVMe query=CB-Q2 engine=df-parquet state=fresh-session iter=0 plan_ms=2.065 first_ms=9.809 final_ms=9.811 rows=1
+CB-Q2 df-parquet
+ProjectionExec: expr=[sum(hits.adv_engine_id)@0 as s, count(Int64(1))@1 as c, avg(hits.region_id)@2 as a]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+        DataSourceExec: file_groups={8 groups: [[target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:0..21095371], [target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:21095371..42190742], [target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:42190742..63286113], [target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:63286113..84381484], [target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:84381484..105476855], ...]}, projection=[adv_engine_id, region_id], file_type=parquet
+
+rows       AggregateExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+rows         DataSourceExec: parts=8 max/mean=1.04 [1300000, 1300000, 1300000, 1200000, 1300000, 1200000, 1200000, 1200000]
+latency store=NVMe query=CB-Q2 engine=df-parquet state=warm iter=1 plan_ms=0.790 first_ms=8.170 final_ms=8.171 rows=1
+latency store=NVMe query=CB-Q2 engine=vortex-datafusion state=fresh-session iter=0 plan_ms=0.688 first_ms=7.547 final_ms=7.549 rows=1
+CB-Q2 vortex-datafusion
+ProjectionExec: expr=[sum(hits.adv_engine_id)@0 as s, count(Int64(1))@1 as c, avg(hits.region_id)@2 as a]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+        DataSourceExec: file_groups={8 groups: [[target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:0..41246231], [target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:41246231..82492462], [target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:82492462..123738693], [target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:123738693..164984924], [target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:164984924..206231155], ...]}, projection=[adv_engine_id, region_id], file_type=vortex
+
+rows       AggregateExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+rows         DataSourceExec: parts=8 max/mean=1.05 [1223340, 1261866, 1223338, 1310720, 1223338, 1223340, 1310720, 1223338]
+latency store=NVMe query=CB-Q2 engine=vortex-datafusion state=warm iter=1 plan_ms=0.823 first_ms=6.799 final_ms=6.802 rows=1
+latency store=NVMe query=CB-Q2 engine=scandal-df-pq state=fresh-session iter=0 plan_ms=0.554 first_ms=6.455 final_ms=6.457 rows=1
+CB-Q2 scandal-df-pq
+ProjectionExec: expr=[sum(hits.adv_engine_id)@0 as s, count(Int64(1))@1 as c, avg(hits.region_id)@2 as a]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+        ScandalExec: format=parquet, files=1, partitions=8, projection=[adv_engine_id, region_id]
+
+rows       AggregateExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+rows         ScandalExec: parts=8 max/mean=1.36 [1600000, 1500000, 1300000, 1700000, 800000, 1600000, 800000, 700000]
+latency store=NVMe query=CB-Q2 engine=scandal-df-pq state=warm iter=1 plan_ms=0.532 first_ms=5.775 final_ms=5.777 rows=1
+latency store=NVMe query=CB-Q2 engine=scandal-df-pq+opt state=fresh-session iter=0 plan_ms=0.644 first_ms=24.724 final_ms=24.729 rows=1
+CB-Q2 scandal-df-pq+opt
+ProjectionExec: expr=[sum(hits.adv_engine_id)@0 as s, count(Int64(1))@1 as c, avg(hits.region_id)@2 as a]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+    CoalescePartitionsExec
+      ScandalAggExec: format=parquet, mode=Partial, aggs=[SUM(adv_engine_id), COUNT(*), AVG(cast($.region_id as f64))]
+
+rows       ScandalAggExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+latency store=NVMe query=CB-Q2 engine=scandal-df-pq+opt state=warm iter=1 plan_ms=0.658 first_ms=25.802 final_ms=25.803 rows=1
+latency store=NVMe query=CB-Q2 engine=scandal-df-vx state=fresh-session iter=0 plan_ms=0.450 first_ms=3.944 final_ms=3.946 rows=1
+CB-Q2 scandal-df-vx
+ProjectionExec: expr=[sum(hits.adv_engine_id)@0 as s, count(Int64(1))@1 as c, avg(hits.region_id)@2 as a]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+        ScandalExec: format=vortex, files=1, partitions=8, projection=[adv_engine_id, region_id]
+
+rows       AggregateExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+rows         ScandalExec: parts=8 max/mean=1.47 [1572864, 1572864, 262144, 1611392, 1835008, 1310720, 1572864, 262144]
+latency store=NVMe query=CB-Q2 engine=scandal-df-vx state=warm iter=1 plan_ms=0.563 first_ms=3.818 final_ms=3.820 rows=1
+latency store=NVMe query=CB-Q2 engine=scandal-df-vx+opt state=fresh-session iter=0 plan_ms=0.661 first_ms=12.521 final_ms=12.523 rows=1
+CB-Q2 scandal-df-vx+opt
+ProjectionExec: expr=[sum(hits.adv_engine_id)@0 as s, count(Int64(1))@1 as c, avg(hits.region_id)@2 as a]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+    CoalescePartitionsExec
+      ScandalAggExec: format=vortex, mode=Partial, aggs=[SUM(adv_engine_id), COUNT(*), AVG(cast($.region_id as f64))]
+
+rows       ScandalAggExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+latency store=NVMe query=CB-Q2 engine=scandal-df-vx+opt state=warm iter=1 plan_ms=0.428 first_ms=11.071 final_ms=11.072 rows=1
