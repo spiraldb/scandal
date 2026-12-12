@@ -264,6 +264,7 @@ impl CacheWriteSink {
         self.wake.waiter()
     }
 
+    #[cfg(feature = "tokio")]
     #[inline]
     pub(crate) fn notify_waiters(&self) {
         let _ = self.wake.notify_all();

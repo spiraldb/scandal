@@ -1,12 +1,18 @@
-//! Phase 2 ORC format lowering (`OrcStripeLayout`, `OrcBlockCache`, `OrcRowIndexZoneSource`, `OrcGroup`).
+//! ORC for scandal: [`OrcFormat`], the declarative [`scandal::format::FileFormat`] over single-stripe
+//! ORC files, and its building blocks (`OrcStripeLayout`, `OrcBlockCache`, `OrcRowIndexZoneSource`,
+//! `OrcGroup`).
 
 pub mod block_cache;
 pub mod footer;
+pub mod format;
 pub mod orc_group;
 pub mod stats;
+#[cfg(any(test, feature = "test-support"))]
+pub mod writer;
 
 pub use block_cache::{OrcBlockCache, OrcBlockKey};
 pub use footer::OrcStripeLayout;
+pub use format::{OrcColumn, OrcColumnKind, OrcFileMetadata, OrcFormat};
 pub use orc_group::OrcGroup;
 pub use stats::{ORC_ROW_INDEX_STRIDE, OrcRowIndexZoneSource};
 

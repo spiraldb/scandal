@@ -25,6 +25,7 @@ use super::{CacheKey, KvCache, KvCacheStats, KvCacheStatsSnapshot, StoreDecision
 
 const DEFAULT_WRITE_QUEUE_JOBS: usize = 1_024;
 const DEFAULT_WRITE_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(feature = "tokio")]
 const DEFAULT_WRITER_CONCURRENCY: usize = 4;
 
 /// Shared scan-facing KV cache handle providing:

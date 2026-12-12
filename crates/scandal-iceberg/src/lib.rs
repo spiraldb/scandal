@@ -1,9 +1,12 @@
-//! Iceberg v2/v3 positional deletes, Puffin Deletion Vectors, and `IcebergSnapshotNode`.
+//! Iceberg v2/v3 positional deletes, Puffin Deletion Vectors, `IcebergSnapshotNode`, and
+//! [`IcebergDataFile`]: an Iceberg data file as a [`scandal::format::FileMetadata`].
 
+pub mod data_file;
 pub mod pos_delete;
 pub mod puffin_dv;
 pub mod snapshot;
 
+pub use data_file::{IcebergDataFile, IcebergDeletes, IcebergManifestEntry, PuffinDvLocation};
 pub use pos_delete::{DeleteFileIdentity, PosDeleteSource, V3DefaultMasker};
 pub use puffin_dv::{PUFFIN_DV_MAGIC, PuffinDv};
 pub use snapshot::{ChainedDeleteSource, DataFileEntry, IcebergSnapshotNode, ManifestContent};
