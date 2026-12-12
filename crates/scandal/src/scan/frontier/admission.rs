@@ -107,7 +107,7 @@ pub(crate) struct RegionContext {
     pub(super) hints: Option<Arc<super::visits::ZoneHints>>,
     pub(crate) grant: Option<LazyScoutPermit>,
     /// Retain a racing filter page only until its region is pruned or consumed.
-    pub(crate) speculative: Option<Arc<crate::io::IoScope>>,
+    pub(crate) speculative: Option<Arc<(crate::io::IoScope, Option<crate::io::ReadBatch>)>>,
 }
 
 impl RegionContext {

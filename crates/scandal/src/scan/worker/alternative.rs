@@ -182,24 +182,20 @@ impl Alternative {
             work.io_scope.speculative_child()
         };
         let mut session = scope.session();
-        if complete {
-            let batch = ReadBatch::stage(
-                &mut session,
-                Priority::Prefetch,
-                std::iter::once((read.target, read.placement(), true)),
-            );
-            // The scheduler owns delivery. Retain only the wakeup so an
-            // evicted page cannot leave an uncharged buffer in this task.
+        let subscription = if complete {
+            let batch = ReadBatch::subscribe(&mut session, read.target, read.placement());
             if let Some(waiter) = batch.waiter() {
                 *self.state.lock() = State::Submitted(waiter.clone());
                 idle.recheck |= waiter.register(idle.waker.clone());
             }
+            Some(batch)
         } else {
-            let _ = session.submit(read.target, IoIntent::Prefetch);
+            let _ = session.submit_placed(read.target, IoIntent::Prefetch, read.placement());
             *self.state.lock() = State::Spent;
-        }
+            None
+        };
         scope.flush(&mut session);
-        region.speculative = Some(Arc::new(scope));
+        region.speculative = Some(Arc::new((scope, subscription)));
         if joining {
             return;
         }

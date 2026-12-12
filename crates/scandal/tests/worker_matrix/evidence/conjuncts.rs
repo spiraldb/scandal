@@ -534,3 +534,63 @@ fn positive_probe_reprices_and_races_only_the_remaining_key() -> VortexResult<()
     }
     Ok(())
 }
+
+/// One proof can retire the region while another field's format future
+/// still has published requests. Keep the scan and its scope alive.
+#[test]
+fn sibling_rejection_withdraws_the_other_fields_demand() -> VortexResult<()> {
+    for dispatched in [false, true] {
+        let io = Arc::new(IoScheduler::default());
+        let target = |name| {
+            ReadTarget::new(
+                io.register(ObjectSpec::nvme(name, Some(1))),
+                ByteRead::range(0, 1),
+            )
+        };
+        let dtype = DType::Struct(
+            StructFields::new(FieldNames::from(["x", "y"]), vec![ID.clone(), ID.clone()]),
+            Nullability::NonNullable,
+        );
+        let filter = and(gt(col("x"), lit(0_u64)), gt(col("y"), lit(0_u64))).bind(&dtype)?;
+        let bp = Blueprint::project_all(&dtype, Some(filter));
+        let keys = ["left-index", "right-index"].map(|name| {
+            Arc::new(Plan::Indexed {
+                data: Arc::new(Plan::Leaf(Arc::new(DataPage(target("payload"))))),
+                evidence: Arc::new(PositiveIndex(target(name))),
+            })
+        });
+        let plan = Arc::new(Plan::Struct {
+            row_count: 1,
+            fields: Arc::new(TwoKeys {
+                dtype,
+                keys,
+                lowerings: Arc::default(),
+            }),
+        });
+        let scan = Scan::builder_with_scheduler(
+            plan,
+            ScanSpec::new(Arc::new(bp)),
+            Arc::clone(&io),
+            OrderMode::Unordered,
+        )?
+        .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::AlwaysWait))
+        .start();
+        let mut worker = scan.worker();
+        assert!(matches!(worker.poll()?, Step::Blocked(_)));
+        let mut reads = Vec::new();
+        let n = if dispatched { 2 } else { 1 };
+        assert_eq!(io.take_reads(n, &mut reads), n);
+        drop(worker);
+        let mut worker = scan.worker();
+        respond(&io, reads.remove(0), 0);
+        assert!(matches!(worker.poll()?, Step::Done));
+        assert_eq!(io.take_reads(2, &mut Vec::new()), 0);
+        if let Some(read) = reads.pop() {
+            assert!(io.retire_if_unused(read.id));
+            assert_eq!(io.in_flight_bytes(), 1);
+            respond(&io, read, 1);
+        }
+        assert_eq!(io.in_flight_bytes(), 0);
+    }
+    Ok(())
+}

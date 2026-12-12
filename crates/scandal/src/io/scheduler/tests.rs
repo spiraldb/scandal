@@ -25,6 +25,7 @@ use super::IoScheduler;
 
 mod cancellation;
 mod gap_slabs;
+mod subscriptions;
 
 #[derive(Default)]
 pub(in crate::io::scheduler) struct Host {

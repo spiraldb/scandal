@@ -1,8 +1,8 @@
 //! Worker-local swap-buffer `IoSession` staging submits, withdrawals, and batched completions (`PR #12594`, `R12`).
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use vortex_array::buffer::BufferHandle;
@@ -10,8 +10,8 @@ use vortex_error::{SharedVortexResult, vortex_err};
 
 use crate::sync::{WaitQueue, Waiter};
 
-use super::read_batch::{BatchSlotId, ReadBatch, ReadBatchBuilder};
-use super::scheduler::ReadAhead;
+use super::read_batch::{BatchSink, BatchSlotId, ReadBatch, ReadBatchBuilder};
+use super::scheduler::{InterestSink, IoScheduler};
 use super::scope::ScopeId;
 use super::types::{
     Completion, IoIntent, IoRequest, IoRequestId, MemoryPlacement, Priority, ReadTarget,
@@ -19,9 +19,9 @@ use super::types::{
 
 /// Direct target for a `Fetch` request: either a standalone session inbox or a slot in a [`ReadBatch`].
 #[derive(Clone, Debug)]
-pub(crate) enum CompletionSink {
+pub(super) enum CompletionSink {
     Inbox(Arc<SessionInbox>),
-    Batch { batch: ReadBatch, slot: BatchSlotId },
+    Batch { batch: BatchSink, slot: BatchSlotId },
 }
 
 /// A conditional read has an owner, but no completion slot. Keeping the
@@ -30,12 +30,20 @@ pub(crate) enum CompletionSink {
 pub(crate) enum Destination {
     #[default]
     Session,
-    Batch(ReadBatch, BatchSlotId),
-    Ahead(ReadAhead),
+    Batch(BatchSink, BatchSlotId),
+    Ahead(InterestSink),
 }
 
 impl Destination {
-    pub(super) fn take_batch(&mut self) -> Option<(ReadBatch, BatchSlotId)> {
+    pub(super) fn live(&self) -> bool {
+        match self {
+            Self::Session => true,
+            Self::Batch(sink, _) => sink.is_live(),
+            Self::Ahead(sink) => sink.live(),
+        }
+    }
+
+    pub(super) fn take_batch(&mut self) -> Option<(BatchSink, BatchSlotId)> {
         if matches!(self, Self::Batch(..))
             && let Self::Batch(batch, slot) = std::mem::take(self)
         {
@@ -88,12 +96,13 @@ pub struct SessionId(pub u32);
 /// swaps them into `flushing` / `releasing` inside `IoScope::flush(&mut session)` so vector
 /// capacities are recycled across morsels (~0 steady-state allocations!).
 pub struct IoSession {
+    pub(super) scheduler: Weak<IoScheduler>,
     id: SessionId,
     scope_id: ScopeId,
     next_req_seq: u64,
     pub(crate) inbox: Arc<SessionInbox>,
     pub(crate) submits: Vec<(IoRequest, Destination)>,
-    pub(crate) flushing: Vec<(IoRequest, Destination)>,
+    pub(super) flushing: Vec<(IoRequest, Destination)>,
     pub(crate) releases: Vec<(ReadTarget, MemoryPlacement)>,
     pub(crate) releasing: Vec<(ReadTarget, MemoryPlacement)>,
     pub(crate) local_ready: Vec<Completion>,
@@ -105,7 +114,7 @@ pub struct IoSession {
 impl Drop for IoSession {
     fn drop(&mut self) {
         self.active_sessions.fetch_sub(1, Ordering::AcqRel);
-        // Published slots belong to the scope. Only this session can settle
+        // Published slots follow the consumer. Only this session can settle
         // batches that never made it to a flush.
         let mut cancelled = None;
         for (_, sink) in self.submits.drain(..) {
@@ -131,9 +140,15 @@ impl fmt::Debug for IoSession {
 }
 
 impl IoSession {
-    pub(crate) fn new(id: SessionId, scope_id: ScopeId, active_sessions: Arc<AtomicUsize>) -> Self {
+    pub(crate) fn new(
+        scheduler: Weak<IoScheduler>,
+        id: SessionId,
+        scope_id: ScopeId,
+        active_sessions: Arc<AtomicUsize>,
+    ) -> Self {
         active_sessions.fetch_add(1, Ordering::AcqRel);
         Self {
+            scheduler,
             id,
             scope_id,
             next_req_seq: 1,
@@ -268,10 +283,10 @@ impl IoSession {
         }
     }
 
-    pub(crate) fn deliver_immediate(
+    pub(super) fn deliver_immediate(
         &mut self,
         request_id: IoRequestId,
-        batch_slot: Option<(ReadBatch, BatchSlotId)>,
+        batch_slot: Option<(BatchSink, BatchSlotId)>,
         result: SharedVortexResult<BufferHandle>,
     ) {
         if let Some((batch, slot)) = batch_slot {

@@ -12,11 +12,12 @@ use vortex_buffer::Alignment;
 use vortex_error::SharedVortexResult;
 
 use crate::budget::CachedPermit;
-use crate::io::read_batch::{BatchSlotId, ReadBatch};
+use crate::io::read_batch::{BatchSink, BatchSlotId};
 use crate::io::scope::ScopeId;
 use crate::io::session::{CompletionSink, SessionId, SessionInbox};
 use crate::io::types::{
-    ByteRead, CoalesceConfig, Completion, IoRequestId, MemoryPlacement, PhysicalReadId, Priority,
+    ByteRead, CoalesceConfig, Completion, IoIntent, IoRequestId, MemoryPlacement, PhysicalReadId,
+    Priority,
 };
 
 use super::reservation::ReadReservation;
@@ -24,7 +25,7 @@ use super::reservation::ReadReservation;
 pub(super) type DemandKey = (ByteRead, MemoryPlacement);
 pub(super) type SessionDeliveries = SmallVec<[(SessionId, Arc<SessionInbox>, Vec<Completion>); 2]>;
 pub(super) type BatchSlotCompletion = (BatchSlotId, SharedVortexResult<BufferHandle>);
-pub(super) type BatchDeliveries = SmallVec<[(usize, ReadBatch, Vec<BatchSlotCompletion>); 2]>;
+pub(super) type BatchDeliveries = SmallVec<[(usize, BatchSink, Vec<BatchSlotCompletion>); 2]>;
 
 /// Buffer owners and budget wakers can reenter the scheduler. Keep both
 /// alive until the demand guard protecting their removal has been dropped.
@@ -47,7 +48,7 @@ impl DeferredCacheDrops {
 
 pub(super) type ImmediateHit = (
     IoRequestId,
-    Option<(ReadBatch, BatchSlotId)>,
+    Option<(BatchSink, BatchSlotId)>,
     SharedVortexResult<(BufferHandle, Alignment)>,
 );
 
@@ -73,6 +74,7 @@ pub(super) struct FetchWaiter {
     pub(super) session_id: SessionId,
     pub(super) scope_id: ScopeId,
     pub(super) request_id: IoRequestId,
+    pub(super) retain: bool,
     pub(super) sink: CompletionSink,
 }
 
@@ -82,7 +84,7 @@ pub(super) struct FetchWaiter {
 pub(super) enum Hint {
     Announce,
     Prefetch,
-    Ahead(SessionId, IoRequestId),
+    Ahead(SessionId, IoRequestId, IoIntent),
 }
 
 pub(super) struct Retainer {
@@ -111,6 +113,18 @@ pub(super) struct DemandEntry {
 }
 
 impl DemandEntry {
+    pub(super) fn wants_retention(&self) -> bool {
+        !self.shared_scopes.is_empty() || self.fetches.iter().any(|f| f.retain)
+    }
+
+    pub(super) fn commit_retention(&mut self) {
+        for fetch in &self.fetches {
+            if fetch.retain && !self.shared_scopes.contains(&fetch.scope_id) {
+                self.shared_scopes.push(fetch.scope_id);
+            }
+        }
+    }
+
     pub(super) fn retain(&mut self, hint: Retainer) {
         for previous in &mut self.retainers {
             if previous.scope != hint.scope {
@@ -132,7 +146,7 @@ impl DemandEntry {
             || self
                 .retainers
                 .iter()
-                .any(|r| matches!(r.hint, Hint::Ahead(session, _) if id == session))
+                .any(|r| matches!(r.hint, Hint::Ahead(session, _, _) if id == session))
     }
 
     pub(super) fn live_priority(&self) -> Option<Priority> {
@@ -143,7 +157,12 @@ impl DemandEntry {
             .or_else(|| {
                 self.retainers
                     .iter()
-                    .any(|r| r.hint != Hint::Announce)
+                    .any(|r| {
+                        matches!(
+                            r.hint,
+                            Hint::Prefetch | Hint::Ahead(_, _, IoIntent::Prefetch)
+                        )
+                    })
                     .then_some(Priority::Prefetch)
             })
     }

@@ -399,10 +399,7 @@ impl Worker {
     ) -> EvidenceTask {
         let alternative = Alternative::for_queue(&pending, &self.shared);
         let competing = alternative.clone();
-        let scope = alternative.as_ref().map_or_else(
-            || Arc::clone(&self.shared.io_scope),
-            |_| Arc::new(self.shared.io_scope.child()),
-        );
+        let scope = Arc::clone(&self.shared.io_scope);
         let session = self.shared.request.session().clone();
         let observer = self.shared.observer.clone();
         let node = NodeTask::new_in_scope(

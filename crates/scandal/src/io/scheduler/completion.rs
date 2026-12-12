@@ -220,6 +220,7 @@ impl IoScheduler {
                     continue;
                 }
                 if let Some(cache) = &mut retention {
+                    entry.commit_retention();
                     cache.observe(&entry);
                 }
                 let fetches = std::mem::take(&mut entry.fetches);

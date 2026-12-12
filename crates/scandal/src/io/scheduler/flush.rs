@@ -128,6 +128,11 @@ impl IoScheduler {
                     demand.entries.reserve(run_len);
 
                     for (req_ref, batch_opt) in session.flushing[run_start..run_end].iter_mut() {
+                        // The last consumer either disappeared before this
+                        // check or withdraws the published slot under this lock.
+                        if !batch_opt.live() {
+                            continue;
+                        }
                         let req = *req_ref;
                         let placement = req.placement();
                         if matches!(req.intent, IoIntent::Prefetch)
@@ -150,7 +155,7 @@ impl IoScheduler {
                         let hint = Retainer {
                             scope: scope_id,
                             hint: match batch_opt {
-                                Destination::Ahead(read) => read.hint(),
+                                Destination::Ahead(read) => read.hint(req.intent),
                                 _ if req.intent == IoIntent::Prefetch => Hint::Prefetch,
                                 _ => Hint::Announce,
                             },
@@ -165,6 +170,7 @@ impl IoScheduler {
                                 session_id,
                                 scope_id,
                                 request_id: req.request_id,
+                                retain: req.scope_retain(),
                                 sink: match batch {
                                     Some((batch, slot)) => CompletionSink::Batch { batch, slot },
                                     None => CompletionSink::Inbox(Arc::clone(&session.inbox)),
@@ -222,7 +228,11 @@ impl IoScheduler {
                                 }
                             }
 
-                            if req.scope_retain() && !entry.shared_scopes.contains(&scope_id) {
+                            if req.scope_retain()
+                                && (!req.intent.delivers_completion()
+                                    || matches!(entry.state, EntryState::Held { .. }))
+                                && !entry.shared_scopes.contains(&scope_id)
+                            {
                                 entry.shared_scopes.push(scope_id);
                             }
 
@@ -329,7 +339,7 @@ impl IoScheduler {
                             let mut fetches = SmallVec::new();
                             let mut retainers = SmallVec::new();
                             let mut shared_scopes = SmallVec::new();
-                            if req.scope_retain() {
+                            if req.scope_retain() && fetch_priority.is_none() {
                                 shared_scopes.push(scope_id);
                             }
                             if let Some(priority) = fetch_priority {

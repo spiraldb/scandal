@@ -2,7 +2,7 @@
 
 mod admission;
 mod ahead;
-pub(crate) use ahead::ReadAhead;
+pub(crate) use ahead::{InterestSink, ReadAhead};
 mod completion;
 mod demand;
 mod dispatch;
@@ -597,7 +597,12 @@ impl IoScheduler {
     #[must_use]
     pub(super) fn session(&self, scope: &IoScope) -> IoSession {
         let id = SessionId(self.next_session_id.fetch_add(1, Ordering::Relaxed));
-        IoSession::new(id, scope.id(), Arc::clone(&self.active_sessions))
+        IoSession::new(
+            Arc::downgrade(scope.scheduler()),
+            id,
+            scope.id(),
+            Arc::clone(&self.active_sessions),
+        )
     }
 
     /// Number of currently live [`IoSession`]s sharing this scheduler across workers/partitions.

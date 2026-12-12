@@ -1,8 +1,8 @@
 //! Single-allocation `ReadBatch` for $O(1)$ completion wake on ultra-wide 5,000-column tables (`R12`, `S2`).
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use vortex_array::buffer::BufferHandle;
@@ -10,6 +10,7 @@ use vortex_error::{SharedVortexResult, VortexError, VortexResult, vortex_err};
 
 use crate::sync::{WaitQueue, Waiter};
 
+use super::scheduler::IoScheduler;
 use super::session::{Destination, IoSession};
 use super::types::{IoIntent, IoRequest, MemoryPlacement, Priority, ReadTarget};
 
@@ -28,12 +29,62 @@ pub struct ReadBatch {
     inner: Arc<ReadBatchInner>,
 }
 
+/// A producer may publish to the batch but cannot extend demand. Under
+/// the stripe lock only inspect liveness. Upgrade after unlocking, since
+/// dropping the final consumer can synchronously withdraw other slots.
+#[derive(Clone, Debug)]
+pub(crate) struct BatchSink(Weak<ReadBatchInner>);
+
+impl BatchSink {
+    pub(super) fn is_live(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+
+    pub(super) fn ptr_addr(&self) -> usize {
+        self.0.as_ptr().addr()
+    }
+
+    pub(super) fn complete_slot(
+        &self,
+        slot: BatchSlotId,
+        result: SharedVortexResult<BufferHandle>,
+    ) {
+        if let Some(inner) = self.0.upgrade() {
+            ReadBatch { inner }.complete_slot(slot, result);
+        }
+    }
+
+    pub(super) fn complete_slots(
+        &self,
+        items: &mut [(BatchSlotId, SharedVortexResult<BufferHandle>)],
+    ) {
+        if let Some(inner) = self.0.upgrade() {
+            ReadBatch { inner }.complete_slots(items);
+        }
+    }
+}
+
 struct ReadBatchInner {
+    scheduler: Weak<IoScheduler>,
+    targets: Box<[(ReadTarget, MemoryPlacement)]>,
+    wake_only: bool,
     remaining: AtomicUsize,
     failed: AtomicBool,
     slots: Mutex<Vec<Option<BufferHandle>>>,
     first_error: Mutex<Option<Arc<VortexError>>>,
     queue: WaitQueue,
+}
+
+impl Drop for ReadBatchInner {
+    fn drop(&mut self) {
+        // An error wakes the consumer before every sibling necessarily
+        // finishes. Only a successful drain proves no fetch remains.
+        if *self.remaining.get_mut() != 0
+            && let Some(scheduler) = self.scheduler.upgrade()
+        {
+            scheduler.withdraw_batch(std::ptr::from_ref(self).addr(), &self.targets);
+        }
+    }
 }
 
 impl fmt::Debug for ReadBatch {
@@ -180,23 +231,69 @@ impl ReadBatch {
         priority: Priority,
         fetches: impl ExactSizeIterator<Item = (ReadTarget, MemoryPlacement, bool)>,
     ) -> Self {
-        let batch = Self::with_slots(fetches.len());
+        let start = session.submits.len();
         session.submits.reserve(fetches.len());
-        for (idx, (target, placement, retain)) in fetches.enumerate() {
-            let req = IoRequest::new(session.next_request_id(), target, IoIntent::Fetch(priority))
-                .with_placement(placement)
-                .with_scope_retain(retain);
-            let slot_id = BatchSlotId(u32::try_from(idx).unwrap_or(u32::MAX));
-            session
-                .submits
-                .push((req, Destination::Batch(batch.clone(), slot_id)));
+        // Freeze the exact dependencies once. A moved or stolen batch
+        // retains its own interest even if its producer session disappears.
+        let targets = fetches
+            .map(|(target, placement, retain)| {
+                let req =
+                    IoRequest::new(session.next_request_id(), target, IoIntent::Fetch(priority))
+                        .with_placement(placement)
+                        .with_scope_retain(retain);
+                session.submits.push((req, Destination::Session));
+                (target, placement)
+            })
+            .collect::<Box<[_]>>();
+        let batch = Self::new(targets.len(), session.scheduler.clone(), targets, false);
+        for (idx, (_, dst)) in session.submits[start..].iter_mut().enumerate() {
+            *dst = Destination::Batch(
+                BatchSink(Arc::downgrade(&batch.inner)),
+                BatchSlotId(u32::try_from(idx).unwrap_or(u32::MAX)),
+            );
         }
+        batch
+    }
+
+    /// A cache-fill races a proof. Keep the subscription and wakeup,
+    /// without pinning a second copy of the page after cache eviction.
+    pub(crate) fn subscribe(
+        session: &mut IoSession,
+        target: ReadTarget,
+        placement: MemoryPlacement,
+    ) -> Self {
+        let batch = Self::new(
+            1,
+            session.scheduler.clone(),
+            Box::new([(target, placement)]),
+            true,
+        );
+        let req = IoRequest::new(
+            session.next_request_id(),
+            target,
+            IoIntent::Fetch(Priority::Prefetch),
+        )
+        .with_placement(placement)
+        .with_scope_retain(true);
+        session.submits.push((
+            req,
+            Destination::Batch(BatchSink(Arc::downgrade(&batch.inner)), BatchSlotId(0)),
+        ));
         batch
     }
 
     /// Allocates a single-allocation `ReadBatch` expecting `slot_count` `Fetch` completions.
     #[must_use]
     pub fn with_slots(slot_count: usize) -> Self {
+        Self::new(slot_count, Weak::new(), Box::default(), false)
+    }
+
+    fn new(
+        slot_count: usize,
+        scheduler: Weak<IoScheduler>,
+        targets: Box<[(ReadTarget, MemoryPlacement)]>,
+        wake_only: bool,
+    ) -> Self {
         let mut slots = Vec::with_capacity(slot_count);
         slots.resize_with(slot_count, || None);
         let queue = WaitQueue::new();
@@ -205,6 +302,9 @@ impl ReadBatch {
         }
         Self {
             inner: Arc::new(ReadBatchInner {
+                scheduler,
+                targets,
+                wake_only,
                 remaining: AtomicUsize::new(slot_count),
                 failed: AtomicBool::new(false),
                 slots: Mutex::new(slots),
@@ -214,12 +314,6 @@ impl ReadBatch {
         }
     }
 
-    /// Stable pointer identity of the underlying `ReadBatchInner` for fast batch grouping.
-    #[inline]
-    #[must_use]
-    pub(crate) fn ptr_addr(&self) -> usize {
-        Arc::as_ptr(&self.inner).addr()
-    }
     /// Total number of `Fetch` slots remaining before completion.
     #[inline]
     #[must_use]
@@ -270,7 +364,9 @@ impl ReadBatch {
                     Ok(buf) => {
                         let idx = slot.0 as usize;
                         if idx < slots.len() && slots[idx].is_none() {
-                            slots[idx] = Some(buf.clone());
+                            if !self.inner.wake_only {
+                                slots[idx] = Some(buf.clone());
+                            }
                             newly_filled += 1;
                         }
                     }
@@ -309,7 +405,9 @@ impl ReadBatch {
                         if slots[idx].is_some() {
                             return;
                         }
-                        slots[idx] = Some(buffer);
+                        if !self.inner.wake_only {
+                            slots[idx] = Some(buffer);
+                        }
                     } else {
                         return;
                     }

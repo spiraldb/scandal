@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use super::IoScheduler;
 use super::demand::{DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter};
+use crate::io::session::CompletionSink;
 use crate::io::{MemoryPlacement, ReadTarget, ScopeId};
 
 impl DemandEntry {
@@ -23,6 +24,40 @@ impl DemandEntry {
 }
 
 impl IoScheduler {
+    pub(in crate::io) fn withdraw_batch(
+        &self,
+        owner: usize,
+        targets: &[(ReadTarget, MemoryPlacement)],
+    ) {
+        self.withdraw_interest(targets.iter().copied(), |entry| {
+            let before = entry.fetches.len();
+            // A batch sink is weak. No consumer, waker or buffer can be
+            // destroyed by removing it while holding the demand lock.
+            entry.fetches.retain(|fetch| {
+                !matches!(&fetch.sink,
+                CompletionSink::Batch { batch, .. } if batch.ptr_addr() == owner)
+            });
+            before - entry.fetches.len()
+        });
+    }
+
+    /// Logical demand ends here. Completion or cancellation acknowledgement
+    /// still owns all charges for transfers which have left the scheduler.
+    pub(super) fn withdraw_interest(
+        &self,
+        targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
+        mut remove: impl FnMut(&mut DemandEntry) -> usize,
+    ) {
+        let (released, orphaned) = self.withdraw_targets(targets, |entry| {
+            self.settle_fetches(remove(entry));
+        });
+        if orphaned {
+            self.notify_orphaned();
+        } else if released && self.may_have_waiting_demand(0) {
+            self.notify_driver();
+        }
+    }
+
     /// Targeted withdrawal takes time proportional to the subscriptions
     /// being released. Aggregate cache and driver notifications per run.
     pub(super) fn withdraw_targets(

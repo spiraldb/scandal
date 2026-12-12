@@ -130,7 +130,7 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     assert!(price(read, true, &filter).complete_input);
 
     let mut nested = lease([read; 2], true);
-    nested.lease_evidence.speculative = Some(Arc::new(scheduler.scope()));
+    nested.lease_evidence.speculative = Some(Arc::new((scheduler.scope(), None)));
     let occupied = worker.opportunity(&nested, &live, FilterInput::Root(&filter, &ColMask::all()));
     assert_eq!(occupied.cold_bytes, 1024);
     assert!(occupied.overlap.is_none());
