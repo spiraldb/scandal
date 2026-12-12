@@ -244,8 +244,8 @@ async fn open_warm(
     );
     let node = {
         let scope = sched.scope();
-        let mut io_sess = sched.session(&scope);
-        let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
+        let mut io_sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut io_sess);
         let mut fut = format.open(&spec, &mut io_cx);
         futures::future::poll_fn(|cx| {
             let poll = fut.as_mut().poll(cx);

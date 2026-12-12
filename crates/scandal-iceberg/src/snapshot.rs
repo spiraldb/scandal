@@ -161,8 +161,8 @@ impl DeleteSource for ChainedDeleteSource {
             let mut combined = RowSet::empty();
             for src in &self.sources {
                 let scope = scheduler.scope();
-                let mut sess = scheduler.session(&scope);
-                let mut sub_io = IoCx::new(&scheduler, &mut sess, Some(&scope));
+                let mut sess = scope.session();
+                let mut sub_io = IoCx::new(&scope, &mut sess);
                 let del = src.fetch_deleted(&surv, &mut sub_io).await?;
                 combined = combined.union(&del);
             }

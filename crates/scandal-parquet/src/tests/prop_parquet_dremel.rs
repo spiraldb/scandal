@@ -87,16 +87,16 @@ fn read_with_scandal(
     let session = VortexSession::empty();
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let len = u64::try_from(bytes.len()).unwrap_or(0);
-    let obj_id = scheduler.register(ObjectSpec {
-        len: Some(len),
-        concurrency: 4,
-        coalesce: Some(CoalesceConfig::in_memory()),
-        identity: ObjectIdentity::named("prop-pq"),
-    });
+    let obj_id = scheduler.register(ObjectSpec::new(
+        ObjectIdentity::named("prop-pq"),
+        4,
+        Some(CoalesceConfig::in_memory()),
+        Some(len),
+    ));
     let io_scope = scheduler.scope();
-    let mut io_session = scheduler.session(&io_scope);
+    let mut io_session = io_scope.session();
     let plan = {
-        let mut io_cx = IoCx::new(&scheduler, &mut io_session, Some(&io_scope));
+        let mut io_cx = IoCx::new(&io_scope, &mut io_session);
         let builder = ParquetPlanBuilder::new(session, obj_id);
         let all = ColMask::all();
         let mut fut = Box::pin(builder.open_pruned(len, &all, &[], &mut io_cx));

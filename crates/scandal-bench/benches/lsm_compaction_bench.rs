@@ -608,19 +608,16 @@ async fn bench_zero_recompress_passthrough(
 
         // Open all 4 SST footers concurrently in 1 coalesced `IoScheduler` wave!
         let open_scope = scheduler.scope();
-        let mut sessions: Vec<_> = (0..NUM_RUNS)
-            .map(|_| scheduler.session(&open_scope))
-            .collect();
+        let mut sessions: Vec<_> = (0..NUM_RUNS).map(|_| open_scope.session()).collect();
         let merge_runs = {
             let mut futs = Vec::with_capacity(NUM_RUNS);
             for (i, io_sess) in sessions.iter_mut().enumerate() {
                 let oid = oids[i];
                 let spec = &specs[i];
                 let vx_s = session.clone();
-                let sched_r = &scheduler;
                 let scope_r = &open_scope;
                 futs.push(Box::pin(async move {
-                    let mut io_cx = IoCx::new(sched_r, io_sess, Some(scope_r));
+                    let mut io_cx = IoCx::new(scope_r, io_sess);
                     let node = VortexFileNode::open(spec, vx_s.clone(), &mut io_cx).await?;
                     let request = full_request(node.dtype())?.with_tuning(ScanTuning {
                         target_morsel_rows: Some(ZONE_ROWS as u64),

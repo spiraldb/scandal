@@ -6,9 +6,7 @@ mod source;
 #[cfg(test)]
 mod tests;
 
-use std::future::poll_fn;
 use std::sync::Arc;
-use std::task::Poll;
 
 use rustc_hash::FxHashMap;
 use vortex_array::VortexSessionExecute;
@@ -22,9 +20,7 @@ use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::{LayoutId, LayoutRef};
 use vortex_session::VortexSession;
 
-use scandal::io::{
-    ByteRead, ObjectId, Priority, ReadBatch, ReadBatchBuilder, ReadBatchStep, ReadTarget,
-};
+use scandal::io::{ByteRead, ObjectId, Priority, ReadBatch, ReadBatchBuilder, ReadTarget};
 use scandal::plan::{IoCx, Plan};
 
 use crate::registry::{VortexLayoutLowerer, VortexLowerCx};
@@ -154,26 +150,11 @@ pub(super) fn stage_zone_read_batch(
 }
 
 pub(super) async fn await_zone_read_batch(batch: ReadBatch) -> VortexResult<BufferHandle> {
-    poll_fn(|cx| {
-        loop {
-            match batch.poll() {
-                ReadBatchStep::Ready(Ok(mut bufs)) => {
-                    return match bufs.pop() {
-                        Some(h) => Poll::Ready(Ok(h)),
-                        None => Poll::Ready(Err(vortex_err!("empty zone ReadBatch"))),
-                    };
-                }
-                ReadBatchStep::Ready(Err(err)) => return Poll::Ready(Err(vortex_err!("{err}"))),
-                ReadBatchStep::Blocked(waiter) => {
-                    if waiter.register(cx.waker().clone()) {
-                        continue;
-                    }
-                    return Poll::Pending;
-                }
-            }
-        }
-    })
-    .await
+    batch
+        .wait()
+        .await?
+        .pop()
+        .ok_or_else(|| vortex_err!("empty zone ReadBatch"))
 }
 
 pub(super) async fn resolve_preloaded_or_fetch_segment(

@@ -19,11 +19,9 @@ use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::zoned::{MAX_IS_TRUNCATED, MIN_IS_TRUNCATED, Zoned};
 use vortex_session::VortexSession;
 
-use scandal::io::{
-    ByteRead, IoScheduler, IoScope, IoSession, ObjectId, Priority, ReadBatch, ReadTarget,
-};
+use scandal::io::{ByteRead, IoScheduler, ObjectId, Priority, ReadBatch, ReadTarget};
 use scandal::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortOrder, ZoneKeySpan};
-use scandal::plan::{ColMask, FieldId, Plan};
+use scandal::plan::{ColMask, FieldId, IoCx, Plan};
 use scandal::probe::sorted::{SortedProbe, SortedProbeOrderMode};
 
 /// Per-zone `(row_range, ZoneKeySpan<K>)` list returned by [`VortexZoneMeta::decode_spans`].
@@ -119,24 +117,17 @@ impl VortexSemiJoinZones {
 
     /// Initiates a 0-syscall `Priority::Pioneer` fetch of `key_col`'s `ZonedLayout` stats segment
     /// (or returns `Ok(None)` if the column is not wrapped in `ZonedLayout`).
-    #[allow(clippy::too_many_arguments)]
     pub fn start_load(
         footer: &Footer,
         key_col: FieldId,
         object_id: ObjectId,
         session: &VortexSession,
-        scheduler: &IoScheduler,
-        io_session: &mut IoSession,
-        io_scope: &IoScope,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Option<VortexZoneMetaFetch>> {
         let Some(spec) = Self::resolve_spec(footer, key_col, object_id, session)? else {
             return Ok(None);
         };
-        let mut builder = scandal::io::ReadBatchBuilder::with_capacity(1);
-        builder.add_fetch(spec.target);
-        let batch = io_session.submit_batch(builder, Priority::Pioneer);
-        scheduler.flush(io_session, Some(io_scope));
-
+        let batch = io.submit_fetch([spec.target], Priority::Pioneer);
         Ok(Some(VortexZoneMetaFetch {
             batch,
             zone_len: spec.zone_len,

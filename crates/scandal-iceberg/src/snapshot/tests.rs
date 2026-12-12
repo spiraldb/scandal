@@ -16,8 +16,8 @@ use crate::PosDeleteSource;
 async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
-    let mut session = scheduler.session(&scope);
-    let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
     let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
     let files = [1_i64, 2].map(|key| DataFileEntry {
         row_count: 4,

@@ -199,7 +199,7 @@ impl Worker {
         batch: &mut ProofBatch<'_>,
         progress: &mut EvidenceProgress,
     ) -> VortexResult<()> {
-        let mut io = IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+        let mut io = IoCx::new(&self.io_scope, &mut self.io_session);
         if let Some(proof) = &binding.falsify
             && let Some(mask) = batch.eval_now(proof, &mut io, &mut self.exec_ctx)
         {

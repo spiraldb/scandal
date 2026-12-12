@@ -16,7 +16,44 @@ use scandal::cache::{
 use scandal::host::HostIoDriver;
 use scandal::io::{ByteRead, IoScheduler, ObjectIdentity, PhysicalRead, ReadResult};
 
-use super::router::{RegisteredObjectMeta, RuntimeBlockCache, RuntimeIoRouter};
+use super::router::{RegisteredObjectMeta, RuntimeBlockCache, RuntimeBlockKey, RuntimeIoRouter};
+
+struct BlockKeys<'a> {
+    generation: u64,
+    block_size: u64,
+    shared: Option<(&'a ObjectIdentity, u32)>,
+}
+
+impl<'a> BlockKeys<'a> {
+    fn new(identity: &'a ObjectIdentity, generation: u64, block_size: u64) -> Self {
+        // The persistent key format has a 32-bit size. Never truncate a larger block
+        // or publish an unversioned route to a shared KV backend.
+        let shared = u32::try_from(block_size)
+            .ok()
+            .filter(|_| identity.version.as_ref().is_some_and(|v| !v.is_empty()))
+            .map(|size| (identity, size));
+        Self {
+            generation,
+            block_size,
+            shared,
+        }
+    }
+
+    fn key(&self, block_index: u64) -> RuntimeBlockKey {
+        match self.shared {
+            Some((identity, size)) => RuntimeBlockKey::Versioned(CanonicalFingerprint::block_key(
+                identity,
+                block_index,
+                size,
+            )),
+            None => RuntimeBlockKey::Route {
+                generation: self.generation,
+                block_index,
+                block_size: self.block_size,
+            },
+        }
+    }
+}
 
 impl RuntimeIoRouter {
     pub(super) fn execute_cached_sync(
@@ -57,16 +94,17 @@ impl RuntimeIoRouter {
         let b_last = (req_range.end - 1) / block_size;
         let block_count = usize::try_from(b_last - b_first + 1).unwrap_or(0);
 
+        let keys = BlockKeys::new(&pr.identity, meta.generation, block_size);
         if !drv_is_sync {
             // Async driver (`ObjectStoreDriver`, etc.): probe non-mutatingly first so cold/partial
             // misses return `None` immediately without double-counting `misses` or `hits` when
             // `SharedIoPump` dispatches `execute_read`.
-            if !(b_first..=b_last).all(|b| cache.contains(&(obj, b))) {
+            if b_first != b_last && !(b_first..=b_last).all(|b| cache.contains(&keys.key(b))) {
                 return None;
             }
             let mut blocks: Vec<Option<ByteBuffer>> = Vec::with_capacity(block_count);
             for b in b_first..=b_last {
-                let hit = cache.get_if_present(&(obj, b))?;
+                let hit = cache.get_if_present(&keys.key(b))?;
                 blocks.push(Some(hit));
             }
             return Some(assemble_cached_blocks(
@@ -83,7 +121,7 @@ impl RuntimeIoRouter {
         let mut first_miss: Option<u64> = None;
         let mut last_miss: Option<u64> = None;
         for b in b_first..=b_last {
-            if let Some(hit) = cache.get(&(obj, b)) {
+            if let Some(hit) = cache.get(&keys.key(b)) {
                 blocks.push(Some(hit));
             } else {
                 if first_miss.is_none() {
@@ -110,7 +148,7 @@ impl RuntimeIoRouter {
                 None => ((m_last + 1) * block_size).max(req_range.end),
             };
             if let Ok(fetch_len) = u32::try_from(fetch_end.saturating_sub(fetch_start)) {
-                let mut fetch_pr = pr;
+                let mut fetch_pr = pr.clone();
                 fetch_pr.read = ByteRead::range_aligned(fetch_start, fetch_len, Alignment::new(1));
                 let res = drv.execute_read_sync(fetch_pr)?;
                 return Some(res.and_then(|fetched_res| {
@@ -118,7 +156,7 @@ impl RuntimeIoRouter {
                     if meta.known_size.is_none()
                         && let Some(sz) = eff_size
                     {
-                        self.record_known_size(obj, sz);
+                        self.record_known_size(obj, meta.generation, sz);
                     }
                     let fetched_buf = fetched_res.bytes.as_host();
                     let actual_len = u64::try_from(fetched_buf.len()).unwrap_or(0);
@@ -139,7 +177,7 @@ impl RuntimeIoRouter {
                             if fetched_buf.len() > (e - s).saturating_mul(2) {
                                 ByteBuffer::copy_from(&fetched_buf.as_slice()[s..e])
                             } else {
-                                fetched_buf.slice(s..e)
+                                fetched_buf.slice_unaligned(s..e)
                             }
                         };
                         if should_cache_block(&blk_buf, b, block_size, eff_size) {
@@ -150,7 +188,7 @@ impl RuntimeIoRouter {
                             } else {
                                 CacheTier::Data
                             };
-                            let _ = cache.insert((obj, b), blk_buf.clone(), blk_buf.len(), tier);
+                            let _ = cache.insert(keys.key(b), blk_buf.clone(), blk_buf.len(), tier);
                         }
                         blocks[slot] = Some(blk_buf);
                     }
@@ -178,12 +216,14 @@ impl RuntimeIoRouter {
         scheduler: Option<&'a IoScheduler>,
     ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
         let obj = pr.object;
-        let kv_opt = self.kv_cache.as_ref().map(|(kv, _)| Arc::clone(kv));
         let drv_is_sync = drv.is_synchronous();
         let object_rtt_ns = self.resolve_object_rtt_ns(&pr, drv_is_sync);
         Box::pin(async move {
-            let block_size_u32 = u32::try_from(block_size).unwrap_or(u32::MAX);
-            let has_version_token = pr.identity.version.as_ref().is_some_and(|v| !v.is_empty());
+            let keys = BlockKeys::new(&pr.identity, meta.generation, block_size);
+            let kv_opt = self.kv_cache.as_ref().filter(|_| keys.shared.is_some());
+            if cache.is_none() && kv_opt.is_none() {
+                return drv.execute_read_with_scheduler(pr, scheduler).await;
+            }
             let req_alignment = pr.read.alignment();
             let req_range_opt = match pr.read {
                 ByteRead::Range { offset, len, .. } => {
@@ -201,7 +241,7 @@ impl RuntimeIoRouter {
                     .execute_read_with_scheduler(pr.clone(), scheduler)
                     .await?;
                 if let Some(sz) = res.object_len {
-                    self.record_known_size(obj, sz);
+                    self.record_known_size(obj, meta.generation, sz);
                     if let ByteRead::Suffix { len } = pr.read {
                         let start = sz.saturating_sub(u64::from(len));
                         let host = res.bytes.as_host();
@@ -221,33 +261,22 @@ impl RuntimeIoRouter {
                                     let blk_buf = if host.len() > (e - s).saturating_mul(2) {
                                         ByteBuffer::copy_from(&host.as_slice()[s..e])
                                     } else {
-                                        host.slice(s..e)
+                                        host.slice_unaligned(s..e)
                                     };
+                                    let key = keys.key(b);
                                     if let Some(l1) = &cache {
                                         let tier = if sz <= block_size || b == tail_b {
                                             CacheTier::Pinned(PinnedKind::Footer)
                                         } else {
                                             CacheTier::Data
                                         };
-                                        let _ = l1.insert(
-                                            (obj, b),
-                                            blk_buf.clone(),
-                                            blk_buf.len(),
-                                            tier,
-                                        );
+                                        let _ =
+                                            l1.insert(key, blk_buf.clone(), blk_buf.len(), tier);
                                     }
-                                    if let Some(kv) = &kv_opt
+                                    if let Some((kv, _)) = kv_opt
                                         && !(cache.is_some() && kv.is_in_memory())
                                     {
-                                        maybe_enqueue_kv_block(
-                                            kv,
-                                            &pr.identity,
-                                            b,
-                                            block_size_u32,
-                                            object_rtt_ns,
-                                            has_version_token,
-                                            &blk_buf,
-                                        );
+                                        maybe_enqueue_kv_block(kv, key, object_rtt_ns, &blk_buf);
                                     }
                                 }
                             }
@@ -270,18 +299,18 @@ impl RuntimeIoRouter {
             let mut blocks: Vec<Option<ByteBuffer>> = Vec::with_capacity(block_count);
 
             for b in b_first..=b_last {
-                let l1_hit = cache.as_ref().and_then(|l1| l1.get(&(obj, b)));
+                let l1_hit = cache.as_ref().and_then(|l1| l1.get(&keys.key(b)));
                 blocks.push(l1_hit);
             }
 
             // Tier-0 (`CacheNamespace::Block`) probe in `ScanKvCache` on L1 RAM misses before
             // issuing physical `ObjectStore` / `HostIoDriver` reads.
-            if let Some(kv) = &kv_opt {
+            if let Some((kv, _)) = kv_opt {
                 let lookup_ctx = CacheLookupCtx {
                     namespace: CacheNamespace::Block,
                     object_rtt_ns,
                     row_count: 0,
-                    has_version_token,
+                    has_version_token: true,
                 };
                 if kv.should_lookup(&lookup_ctx) {
                     let tail_block = meta.known_size.map(|sz| sz.saturating_sub(1) / block_size);
@@ -290,7 +319,10 @@ impl RuntimeIoRouter {
                             continue;
                         }
                         let b = b_first + (slot_idx as u64);
-                        let bkey = CanonicalFingerprint::block_key(&pr.identity, b, block_size_u32);
+                        let key = keys.key(b);
+                        let RuntimeBlockKey::Versioned(bkey) = key else {
+                            continue;
+                        };
                         if let Some(hit_buf) = kv.get_single_flight(bkey).await
                             && is_valid_kv_block_hit(&hit_buf, b, block_size, meta.known_size)
                         {
@@ -304,7 +336,7 @@ impl RuntimeIoRouter {
                                 } else {
                                     CacheTier::Data
                                 };
-                                let _ = l1.insert((obj, b), hit_buf.clone(), hit_buf.len(), tier);
+                                let _ = l1.insert(key, hit_buf.clone(), hit_buf.len(), tier);
                             }
                             *slot_opt = Some(hit_buf);
                         }
@@ -341,7 +373,7 @@ impl RuntimeIoRouter {
                     && let Some(sz) = fetched_res.object_len
                 {
                     effective_size = Some(sz);
-                    self.record_known_size(obj, sz);
+                    self.record_known_size(obj, meta.generation, sz);
                 }
 
                 let fetched_buf = fetched_res.bytes.as_host();
@@ -364,10 +396,11 @@ impl RuntimeIoRouter {
                         if fetched_buf.len() > (e - s).saturating_mul(2) {
                             ByteBuffer::copy_from(&fetched_buf.as_slice()[s..e])
                         } else {
-                            fetched_buf.slice(s..e)
+                            fetched_buf.slice_unaligned(s..e)
                         }
                     };
                     if should_cache_block(&blk_buf, b, block_size, effective_size) {
+                        let key = keys.key(b);
                         if let Some(l1) = &cache {
                             let tier = if effective_size.is_some_and(|sz| sz <= block_size)
                                 || tail_block == Some(b)
@@ -376,18 +409,10 @@ impl RuntimeIoRouter {
                             } else {
                                 CacheTier::Data
                             };
-                            let _ = l1.insert((obj, b), blk_buf.clone(), blk_buf.len(), tier);
+                            let _ = l1.insert(key, blk_buf.clone(), blk_buf.len(), tier);
                         }
-                        if let Some(kv) = &kv_opt {
-                            maybe_enqueue_kv_block(
-                                kv,
-                                &pr.identity,
-                                b,
-                                block_size_u32,
-                                object_rtt_ns,
-                                has_version_token,
-                                &blk_buf,
-                            );
+                        if let Some((kv, _)) = kv_opt {
+                            maybe_enqueue_kv_block(kv, key, object_rtt_ns, &blk_buf);
                         }
                     }
                     blocks[slot] = Some(blk_buf);
@@ -427,7 +452,7 @@ fn assemble_cached_blocks(
         let rel_e = usize::try_from(req_range.end - base)
             .unwrap_or(0)
             .min(blk.len());
-        let out_buf = blk.slice(rel_s..rel_e).aligned(req_alignment);
+        let out_buf = blk.slice_unaligned(rel_s..rel_e).aligned(req_alignment);
         return Ok(ReadResult::new(
             BufferHandle::new_host(out_buf),
             effective_size,
@@ -490,14 +515,13 @@ fn is_valid_kv_block_hit(
 
 fn maybe_enqueue_kv_block(
     kv: &ScanKvCache,
-    identity: &ObjectIdentity,
-    block_idx: u64,
-    block_size_u32: u32,
+    key: RuntimeBlockKey,
     object_rtt_ns: u64,
-    has_version_token: bool,
     blk_buf: &ByteBuffer,
 ) {
-    let bkey = CanonicalFingerprint::block_key(identity, block_idx, block_size_u32);
+    let RuntimeBlockKey::Versioned(bkey) = key else {
+        return;
+    };
     let len_u64 = u64::try_from(blk_buf.len()).unwrap_or(u64::MAX);
     let candidate = CacheStoreCandidate {
         namespace: CacheNamespace::Block,
@@ -507,7 +531,7 @@ fn maybe_enqueue_kv_block(
         rows_scanned: 0,
         rows_output: 0,
         estimated_bytes: blk_buf.len().max(1),
-        has_version_token,
+        has_version_token: true,
     };
     let cloned = blk_buf.clone();
     let _ = kv.maybe_enqueue_write(&candidate, move || CacheWritePayload::Raw(cloned));

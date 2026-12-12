@@ -166,14 +166,14 @@ async fn execute_batch_groups_same_object_ranges_into_one_read_ranges_call() {
     );
 
     let scope = scheduler.scope();
-    let mut session = scheduler.session(&scope);
+    let mut session = scope.session();
     let mut builder = ReadBatchBuilder::with_capacity(4);
     let s0 = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 16)));
     let s1 = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(64, 24)));
     let s2 = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(128, 32)));
     let s3 = builder.add_fetch(ReadTarget::new(obj, ByteRead::suffix(20)));
     let batch = builder.submit_into(&mut session, Priority::Demand);
-    scheduler.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
 
     let mut reads = Vec::new();
     assert_eq!(scheduler.take_reads(32, &mut reads), 4);
@@ -215,13 +215,13 @@ async fn execute_batch_completes_leftovers_with_error_if_read_ranges_terminates_
     );
 
     let scope = scheduler.scope();
-    let mut session = scheduler.session(&scope);
+    let mut session = scope.session();
     let mut builder = ReadBatchBuilder::with_capacity(3);
     builder.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 16)));
     builder.add_fetch(ReadTarget::new(obj, ByteRead::range(64, 16)));
     builder.add_fetch(ReadTarget::new(obj, ByteRead::range(128, 16)));
     let batch = builder.submit_into(&mut session, Priority::Demand);
-    scheduler.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
 
     let mut reads = Vec::new();
     assert_eq!(scheduler.take_reads(32, &mut reads), 3);

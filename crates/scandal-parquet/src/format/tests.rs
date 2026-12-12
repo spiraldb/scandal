@@ -99,8 +99,8 @@ impl File {
 
     fn open(&self, how: Open) -> VortexResult<(ParquetFile, usize)> {
         let scope = self.scheduler.scope();
-        let mut session = self.scheduler.session(&scope);
-        let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
         let object = &self
             .scheduler
             .object_spec(self.object)
@@ -143,8 +143,8 @@ impl File {
             ..ScanTuning::default()
         });
         let scope = self.scheduler.scope();
-        let mut session = self.scheduler.session(&scope);
-        let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
         let (file_plan, gets, bytes) = run_sans_io(
             &self.scheduler,
             &self.bytes,
@@ -167,8 +167,8 @@ impl File {
                 ..ScanTuning::default()
             });
         let scope = self.scheduler.scope();
-        let mut session = self.scheduler.session(&scope);
-        let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
         let (file_plan, gets, _) = run_sans_io(
             &self.scheduler,
             &self.bytes,
@@ -215,8 +215,8 @@ fn expansion_exposes_page_answers_only_for_their_file_domain() -> VortexResult<(
                 ..ScanNeeds::default()
             });
             let scope = fixture.scheduler.scope();
-            let mut session = fixture.scheduler.session(&scope);
-            let mut io = IoCx::new(&fixture.scheduler, &mut session, Some(&scope));
+            let mut session = scope.session();
+            let mut io = IoCx::new(&scope, &mut session);
             let (plan, _, _) = run_sans_io(
                 &fixture.scheduler,
                 &fixture.bytes,

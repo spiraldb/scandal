@@ -61,8 +61,8 @@ impl ScandalSortedProbeExec {
                 ..ScanNeeds::default()
             });
         let scope = scheduler.scope();
-        let mut session = scheduler.session(&scope);
-        let mut io = IoCx::new(scheduler, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
         // One file at a time: each reads only its key's page indexes.
         let parts = drive_with_pump(table.expand_parts(&request, &mut io, 1), pump)
             .await

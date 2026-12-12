@@ -219,8 +219,8 @@ impl NestedNode for Groups {
 async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
-    let mut session = scheduler.session(&scope);
-    let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
     let nested = Arc::new(Plan::Nested(Arc::new(Groups)));
     let window = WindowedPlan::slice(&nested, 1..4);
     let Plan::Nested(node) = window.as_ref() else {

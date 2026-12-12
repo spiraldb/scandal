@@ -27,12 +27,12 @@ impl IoScheduler {
         let Some(shard) = self.shard(request.target.object) else {
             return false;
         };
-        let read = request.target.read;
+        let read = request.target.read.resolve_suffix(shard.object_len());
         let index = shard.sub_shard_for_read(read);
         let demand = shard.sub_shards[index].demand.lock();
         demand
             .entries
-            .get(&(demand.normalize_read(read), request.placement()))
+            .get(&(read, request.placement()))
             .is_some_and(|e| !matches!(e.state, EntryState::Wanted { seed_key: None }))
     }
 

@@ -82,9 +82,9 @@ fn open_impl(rt: &ScandalRuntime, path: &str, format: &dyn FileFormat) -> FfiRes
         )
     })?;
     let scope = scheduler.scope();
-    let mut io_session = scheduler.session(&scope);
+    let mut io_session = scope.session();
     let plan = {
-        let mut io_cx = IoCx::new(scheduler, &mut io_session, Some(&scope));
+        let mut io_cx = IoCx::new(&scope, &mut io_session);
         let fut = async {
             let node = format.open(&spec, &mut io_cx).await?;
             let blueprint = Blueprint::compile(node.dtype(), None, ColMask::all())?;

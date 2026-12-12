@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use crate::provider::SnapshotNamespace;
 use object_store::path::Path as ObjectPath;
 use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
@@ -72,10 +73,9 @@ impl IcebergPuffinLocation {
     }
 
     fn object(&self) -> ScandalObjectEntry {
-        ScandalObjectEntry {
-            path: self.path.clone(),
-            size: self.object_size,
-            version: None,
+        match self.object_size {
+            Some(size) => ScandalObjectEntry::with_size(self.path.clone(), size),
+            None => ScandalObjectEntry::new(self.path.clone()),
         }
     }
 }
@@ -146,6 +146,7 @@ impl IcebergPartitionEntry {
     pub(crate) fn into_data_file(
         self,
         data: ObjectSpec,
+        namespace: &SnapshotNamespace,
         format: Arc<dyn FileFormat>,
         dtype: &DType,
     ) -> IcebergDataFile {
@@ -154,9 +155,8 @@ impl IcebergPartitionEntry {
             manifest = manifest.with_column_bounds(column, stats);
         }
         if let Some(dv) = &self.puffin_dv {
-            let object = dv.object();
             manifest = manifest.with_deletes(IcebergDeletes::PuffinDv(PuffinDvLocation {
-                object: ObjectSpec::new(object.object_identity(), 128, None, object.size),
+                object: dv.object().spec(namespace, None),
                 offset: dv.offset,
                 length: dv.length,
             }));

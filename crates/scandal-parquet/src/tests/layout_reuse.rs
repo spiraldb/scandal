@@ -100,8 +100,8 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         let opener = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         opener.register(spec.clone());
         let scope = opener.scope();
-        let mut session = opener.session(&scope);
-        let mut io = IoCx::new(&opener, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
         let open = ParquetFile::open(&spec, ParquetSession::new(), &mut io);
         run_sans_io(&opener, &bytes, open)?.0
     };

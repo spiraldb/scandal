@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
 
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
@@ -21,9 +20,11 @@ use scandal::ScanKvCache;
 use scandal::budget::SegmentBudget;
 use scandal::compile::EvidenceEvaluator;
 use scandal::format::Directory;
-use scandal::io::{CoalesceConfig, IoLimits, ObjectId, ObjectIdentity, ObjectSpec};
+use scandal::io::{CoalesceConfig, IoLimits, ObjectIdentity};
 use scandal::plan::{FieldId, SortOrder};
 use scandal_tokio::ScanRuntime;
+use scandal_tokio::object_store_driver::ObjectRevision;
+use scandal_tokio::runtime::LocalFileSnapshot;
 use vortex::VortexSessionDefault;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
@@ -38,13 +39,17 @@ mod builder;
 #[cfg(feature = "iceberg")]
 mod iceberg;
 mod register;
+mod storage;
+pub use storage::ScandalStorage;
+#[cfg(feature = "iceberg")]
+pub(crate) use storage::SnapshotNamespace;
+pub(crate) use storage::TableIo;
 mod table;
 use builder::*;
 use register::PendingFile;
 
 pub(crate) use builder::{
-    build_schema_statistics, drive_with_pump, register_storage_objects,
-    register_storage_objects_with_runtime, registered_spec, vortex_to_df_err,
+    build_schema_statistics, drive_with_pump, registered_spec, vortex_to_df_err,
 };
 pub use table::ScandalTable;
 
@@ -60,76 +65,20 @@ pub fn default_scandal_session() -> VortexSession {
     session
 }
 
-/// Constructs a versioned [`ObjectIdentity`] from an `object_store` [`ObjectMeta`].
-///
-/// Prefers `e_tag` and/or `version` when present, falling back to `last_modified` + `size` so
-/// immutable/versioned objects carry a deterministic version token for `ScanKvCache`.
-#[must_use]
-pub(crate) fn object_identity_from_meta(meta: &ObjectMeta) -> ObjectIdentity {
-    let etag = meta.e_tag.as_deref().filter(|s| !s.is_empty());
-    let ver = meta.version.as_deref().filter(|s| !s.is_empty());
-    let token = match (etag, ver) {
-        (Some(e), Some(v)) => format!("etag:{e}:ver:{v}:sz:{}", meta.size),
-        (Some(e), None) => format!("etag:{e}:sz:{}", meta.size),
-        (None, Some(v)) => format!("ver:{v}:sz:{}", meta.size),
-        (None, None) => format!(
-            "lm:{}:{}:sz:{}",
-            meta.last_modified.timestamp(),
-            meta.last_modified.timestamp_subsec_nanos(),
-            meta.size
-        ),
-    };
-    ObjectIdentity::versioned(meta.location.as_ref(), token)
-}
-
-/// Constructs a versioned [`ObjectIdentity`] from a local filesystem [`std::fs::Metadata`].
-///
-/// Falls back to an unversioned [`ObjectIdentity::named`] (fail-closed under `CostBenefitPolicy`)
-/// if the platform filesystem does not report `modified()` timestamps.
-#[must_use]
-pub(crate) fn object_identity_from_local_metadata(
-    path: &Path,
-    meta: &std::fs::Metadata,
-) -> ObjectIdentity {
-    let loc = path.to_string_lossy();
-    let len = meta.len();
-    match meta.modified() {
-        Ok(mtime) => {
-            let token = match mtime.duration_since(UNIX_EPOCH) {
-                Ok(d) => format!("mtime:{}:{}:len:{len}", d.as_secs(), d.subsec_nanos()),
-                Err(pre) => {
-                    let d = pre.duration();
-                    format!("mtime:-{}:{}:len:{len}", d.as_secs(), d.subsec_nanos())
-                }
-            };
-            ObjectIdentity::versioned(loc.as_ref(), token)
-        }
-        Err(_) => ObjectIdentity::named(loc.as_ref()),
-    }
-}
-
-/// Inspects `std::fs::metadata(path)` to build a versioned [`ObjectIdentity`] for a local file,
-/// falling back to [`ObjectIdentity::named`] if metadata lookup fails.
-#[must_use]
-pub(crate) fn local_file_object_identity(path: &Path) -> ObjectIdentity {
-    match std::fs::metadata(path) {
-        Ok(meta) => object_identity_from_local_metadata(path, &meta),
-        Err(_) => ObjectIdentity::named(path.to_string_lossy().as_ref()),
-    }
-}
-
-/// Object-store entry `(path, optional known byte size, optional version token)` registered with
-/// [`ScandalTableProvider`].
+/// Object-store snapshot registered with [`ScandalTableProvider`]. The cache
+/// identity and conditional GETs are derived from the same immutable revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScandalObjectEntry {
-    /// Object path inside the backing `ObjectStore`.
-    pub path: ObjectPath,
-    /// Optional known object byte size (avoids a `HEAD` round-trip on Parquet open and turns
-    /// Vortex `Suffix` tail reads into exact `Range` reads).
-    pub size: Option<u64>,
-    /// Optional generation / version token (e.g. `e_tag` or `last_modified + size` from
-    /// [`ObjectMeta`]) enabling fail-closed [`ScanKvCache`] reuse.
-    pub version: Option<Arc<str>>,
+    path: ObjectPath,
+    size: Option<u64>,
+    version: EntryVersion,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EntryVersion {
+    Unversioned,
+    Asserted(Arc<str>),
+    Metadata(Arc<ObjectRevision>),
 }
 
 impl ScandalObjectEntry {
@@ -139,7 +88,7 @@ impl ScandalObjectEntry {
         Self {
             path: path.into(),
             size: None,
-            version: None,
+            version: EntryVersion::Unversioned,
         }
     }
 
@@ -147,38 +96,84 @@ impl ScandalObjectEntry {
     #[must_use]
     pub fn with_size(path: impl Into<ObjectPath>, size: u64) -> Self {
         Self {
-            path: path.into(),
             size: Some(size),
-            version: None,
+            ..Self::new(path)
         }
     }
 
-    /// Attaches an explicit object version token (e.g. `ETag` or generation ID) for KV caching.
+    /// Assert that the path is immutable for this opaque cache token. This
+    /// replaces any metadata conditions. The token is never sent to the store.
     #[must_use]
     pub fn with_version(mut self, version: impl Into<Arc<str>>) -> Self {
-        self.version = Some(version.into());
+        let token = version.into();
+        self.version = if token.is_empty() {
+            EntryVersion::Unversioned
+        } else {
+            EntryVersion::Asserted(token)
+        };
         self
     }
 
-    /// Constructs a [`ScandalObjectEntry`] capturing both `size` and version token from [`ObjectMeta`].
+    /// Capture the length and conditional read parameters from a listing or HEAD.
     #[must_use]
     pub fn from_object_meta(meta: &ObjectMeta) -> Self {
-        let id = object_identity_from_meta(meta);
-        Self {
-            path: meta.location.clone(),
-            size: Some(meta.size),
-            version: id.version,
+        Self::new(meta.location.clone()).with_metadata(meta)
+    }
+
+    fn with_metadata(mut self, meta: &ObjectMeta) -> Self {
+        self.size = Some(meta.size);
+        if !matches!(self.version, EntryVersion::Asserted(_)) {
+            self.version = match ObjectRevision::from_meta(meta) {
+                Some(revision) => EntryVersion::Metadata(Arc::new(revision)),
+                None => EntryVersion::Unversioned,
+            };
+        }
+        self
+    }
+
+    /// Object path inside the backing store.
+    #[must_use]
+    pub fn path(&self) -> &ObjectPath {
+        &self.path
+    }
+
+    /// Known object length in bytes, if available.
+    #[must_use]
+    pub fn size(&self) -> Option<u64> {
+        self.size
+    }
+
+    /// Cache token derived from the backend revision or asserted by the caller.
+    #[must_use]
+    pub fn version(&self) -> Option<Arc<str>> {
+        match &self.version {
+            EntryVersion::Unversioned => None,
+            EntryVersion::Asserted(token) => Some(Arc::clone(token)),
+            EntryVersion::Metadata(revision) => Some(revision.cache_token()),
         }
     }
 
-    /// Converts this entry into a core [`ObjectIdentity`] (versioned when `self.version` is
-    /// populated, or unversioned fail-closed [`ObjectIdentity::named`] otherwise).
+    fn is_versioned(&self) -> bool {
+        !matches!(self.version, EntryVersion::Unversioned)
+    }
+
+    fn revision(&self) -> Option<Arc<ObjectRevision>> {
+        match &self.version {
+            EntryVersion::Metadata(revision) => Some(Arc::clone(revision)),
+            EntryVersion::Unversioned | EntryVersion::Asserted(_) => None,
+        }
+    }
+
+    /// Identity before applying the backing store's namespace.
     #[must_use]
     pub fn object_identity(&self) -> ObjectIdentity {
-        match self.version.as_ref().filter(|v| !v.is_empty()) {
-            Some(ver) => ObjectIdentity::versioned(self.path.as_ref(), Arc::clone(ver)),
-            None => ObjectIdentity::named(self.path.as_ref()),
+        let mut identity = ObjectIdentity::named(self.path.as_ref());
+        identity.version = self.version();
+        // A caller's opaque token must not alias a conditional store route.
+        if matches!(self.version, EntryVersion::Metadata(_)) {
+            identity.scope = Arc::from(&b"object-meta"[..]);
         }
+        identity
     }
 }
 
@@ -215,100 +210,6 @@ impl From<&str> for ScandalObjectEntry {
 impl From<String> for ScandalObjectEntry {
     fn from(path: String) -> Self {
         Self::new(ObjectPath::from(path))
-    }
-}
-
-/// Pre-opened local file handle and byte length for zero-syscall `LocalFileDriver` registration.
-#[derive(Clone, Debug)]
-pub struct LocalFileEntry {
-    /// Filesystem path.
-    pub path: PathBuf,
-    /// File length in bytes.
-    pub len: u64,
-    /// Pre-opened read-only file handle.
-    pub file: Arc<std::fs::File>,
-}
-
-/// Backing storage specification for [`ScandalTableProvider`] and [`ScandalExec`].
-#[derive(Clone, Debug)]
-pub enum ScandalStorage {
-    /// Local filesystem files served via zero-Tokio-hop `pread` (`LocalFileDriver`).
-    LocalFiles {
-        /// Ordered pre-opened file entries comprising the table.
-        files: Arc<[LocalFileEntry]>,
-    },
-    /// Generic `object_store::ObjectStore` objects served via `ObjectStoreDriver`.
-    ObjectStore {
-        /// Backing `ObjectStore` implementation (local, S3, GCS, Azure, `InMemory`, `ThrottledStore`).
-        store: Arc<dyn ObjectStore>,
-        /// Ordered object entries comprising the table, one per file.
-        objects: Arc<[ScandalObjectEntry]>,
-        /// Other objects the files' plans read, such as Iceberg Puffin deletion vectors.
-        sidecars: Arc<[ScandalObjectEntry]>,
-    },
-}
-
-impl ScandalStorage {
-    /// `objects` on `store`, with no sidecars.
-    #[must_use]
-    pub fn object_store(
-        store: Arc<dyn ObjectStore>,
-        objects: impl Into<Arc<[ScandalObjectEntry]>>,
-    ) -> Self {
-        Self::ObjectStore {
-            store,
-            objects: objects.into(),
-            sidecars: Arc::from([]),
-        }
-    }
-
-    /// The bytes of the table's objects, as far as their sizes are known.
-    #[must_use]
-    pub fn total_bytes(&self) -> u64 {
-        match self {
-            Self::LocalFiles { files } => files.iter().map(|f| f.len).sum(),
-            Self::ObjectStore { objects, .. } => objects.iter().filter_map(|o| o.size).sum(),
-        }
-    }
-
-    /// Number of backing files / objects in this table.
-    #[must_use]
-    pub fn num_files(&self) -> usize {
-        match self {
-            Self::LocalFiles { files } => files.len(),
-            Self::ObjectStore { objects, .. } => objects.len(),
-        }
-    }
-
-    /// Returns `true` iff backed by `LocalFileDriver` (`pread`).
-    #[must_use]
-    pub const fn is_local(&self) -> bool {
-        matches!(self, Self::LocalFiles { .. })
-    }
-
-    /// The table files' objects, in order, as a format opens them, under the identities a scan
-    /// through `runtime` (if any) registers them with. A scan registers each with its own
-    /// coalescing before any opens, and registration keeps the first spec of an identity.
-    pub(crate) fn object_specs(&self, runtime: Option<&Arc<ScanRuntime>>) -> Vec<ObjectSpec> {
-        match self {
-            Self::LocalFiles { files } => files
-                .iter()
-                .map(|entry| {
-                    let identity = local_file_object_identity(&entry.path);
-                    ObjectSpec::new(identity, 128, None, Some(entry.len))
-                })
-                .collect(),
-            Self::ObjectStore { store, objects, .. } => objects
-                .iter()
-                .map(|entry| {
-                    let identity = match entry.object_identity() {
-                        identity if identity.version.is_some() || runtime.is_none() => identity,
-                        _ => ScanRuntime::object_store_path_identity(store, &entry.path),
-                    };
-                    ObjectSpec::new(identity, 128, None, entry.size)
-                })
-                .collect(),
-        }
     }
 }
 
@@ -509,11 +410,12 @@ impl ScandalTableConfig {
         if self.coalesce.is_some() {
             return self.coalesce;
         }
-        match storage {
-            ScandalStorage::LocalFiles { .. } => Some(CoalesceConfig::nvme()),
-            ScandalStorage::ObjectStore { .. } => Some(
+        if storage.is_local() {
+            Some(CoalesceConfig::nvme())
+        } else {
+            Some(
                 CoalesceConfig::new(256 * 1024, 16 * 1024 * 1024).with_unconditional_gap(64 * 1024),
-            ),
+            )
         }
     }
 
@@ -570,7 +472,7 @@ impl ScandalTableProvider {
         let session = config.session();
         Self {
             table,
-            storage,
+            storage: storage.bind(config.runtime.as_ref()),
             schema: final_schema,
             total_rows,
             rows_exact: true,
@@ -598,7 +500,7 @@ impl ScandalTableProvider {
                 "ScandalTableProvider::try_from_lazy_files requires at least one entry".to_string(),
             ));
         }
-        let total_bytes: u64 = entries.iter().filter_map(|e| e.size).sum();
+        let total_bytes: u64 = entries.iter().filter_map(ScandalObjectEntry::size).sum();
         let storage = ScandalStorage::object_store(store, entries);
         Self::lazy(format.into(), schema, storage, total_bytes, config)
     }
@@ -614,13 +516,16 @@ impl ScandalTableProvider {
         let mut files = Vec::new();
         let mut total_bytes = 0_u64;
         for (path, len) in paths {
-            let file = std::fs::File::open(&path).map_err(DataFusionError::IoError)?;
+            let file = LocalFileSnapshot::open(&path).map_err(DataFusionError::IoError)?;
+            if file.byte_len() != len {
+                return Err(DataFusionError::Plan(format!(
+                    "file size changed for {} (expected {len}, opened {})",
+                    path.display(),
+                    file.byte_len()
+                )));
+            }
             total_bytes = total_bytes.saturating_add(len);
-            files.push(LocalFileEntry {
-                path,
-                len,
-                file: Arc::new(file),
-            });
+            files.push(file);
         }
         if files.is_empty() {
             return Err(DataFusionError::Plan(
@@ -628,9 +533,7 @@ impl ScandalTableProvider {
                     .to_string(),
             ));
         }
-        let storage = ScandalStorage::LocalFiles {
-            files: Arc::from(files),
-        };
+        let storage = ScandalStorage::local_files(files);
         Self::lazy(format.into(), schema, storage, total_bytes, config)
     }
 
@@ -652,7 +555,7 @@ impl ScandalTableProvider {
         if !config.exact_lazy_schema {
             directory = directory.accepting_other_types();
         }
-        for object in storage.object_specs(config.runtime.as_ref()) {
+        for object in storage.object_specs() {
             directory = directory.unopened(object, Arc::clone(&format));
         }
         let table = if config.exact_lazy_schema {
@@ -668,7 +571,7 @@ impl ScandalTableProvider {
             .map_or_else(|| normalize_exposed_schema(&schema), Arc::clone);
         Ok(Self {
             table,
-            storage,
+            storage: storage.bind(config.runtime.as_ref()),
             schema: final_schema,
             total_rows: 0,
             rows_exact: false,
@@ -704,13 +607,7 @@ impl ScandalTableProvider {
     ) -> DFResult<Self> {
         let mut files = Vec::new();
         for p in paths {
-            let file = std::fs::File::open(&p).map_err(DataFusionError::IoError)?;
-            let len = file.metadata().map_err(DataFusionError::IoError)?.len();
-            files.push(LocalFileEntry {
-                path: p,
-                len,
-                file: Arc::new(file),
-            });
+            files.push(LocalFileSnapshot::open(&p).map_err(DataFusionError::IoError)?);
         }
         if files.is_empty() {
             return Err(DataFusionError::Plan(
@@ -721,9 +618,7 @@ impl ScandalTableProvider {
             .into()
             .registered_file_format(&config.session(), &config, false)?;
         let pending = vec![PendingFile::new(format); files.len()];
-        let storage = ScandalStorage::LocalFiles {
-            files: Arc::from(files),
-        };
+        let storage = ScandalStorage::local_files(files);
         Self::register(storage, pending, config).await
     }
 
@@ -795,7 +690,7 @@ impl ScandalTableProvider {
                 entries.push(ScandalObjectEntry::from_object_meta(&meta));
             }
         }
-        entries.sort_by(|a, b| a.path.as_ref().cmp(b.path.as_ref()));
+        entries.sort_by(|a, b| a.path().cmp(b.path()));
         Self::try_from_object_store(format, store, entries, config).await
     }
 
@@ -935,6 +830,7 @@ impl ScandalTableProvider {
     /// Attaches a shared [`ScanRuntime`] to this table provider.
     #[must_use]
     pub fn with_runtime(mut self, runtime: Arc<ScanRuntime>) -> Self {
+        self.storage = self.storage.bind(Some(&runtime));
         self.config = self.config.with_runtime(runtime);
         self
     }
@@ -1056,13 +952,9 @@ impl TableProvider for ScandalTableProvider {
     }
 }
 
-/// Registers every file/object in `storage` onto `scheduler`, returning the matching
-/// `Arc<dyn HostIoDriver>` and `(ObjectId, Option<u64>, ObjectIdentity)` list.
-pub(crate) type RegisteredObjectSpec = (ObjectId, Option<u64>, ObjectIdentity);
-
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
+
     use std::sync::Arc;
 
     use arrow_array::{Int64Array, RecordBatch};
@@ -1076,18 +968,14 @@ mod tests {
     use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutPayload};
     use parquet::arrow::ArrowWriter;
     use scandal::cache::{MemoryKvCache, PlanCacheIdentity, ScanKvCache};
-    use tempfile::NamedTempFile;
 
-    use super::{
-        ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider, local_file_object_identity,
-        object_identity_from_local_metadata, object_identity_from_meta,
-    };
+    use super::{ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider};
     use crate::exec::ScandalExec;
     use crate::formats::ScandalFormat;
 
     #[test]
-    fn object_identity_from_meta_and_local_metadata_carry_version_tokens()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn object_identity_from_meta_carries_version_tokens() -> Result<(), Box<dyn std::error::Error>>
+    {
         let location = ObjectPath::from("warehouse/part-0001.parquet");
         let t1 = timestamp_ns_to_datetime(1_700_000_000_123_456_789)
             .ok_or("invalid timestamp")?
@@ -1107,10 +995,19 @@ mod tests {
             e_tag: Some("\"etag-v2\"".to_string()),
             ..meta_etag_a.clone()
         };
+        let object_identity_from_meta =
+            |meta: &ObjectMeta| ScandalObjectEntry::from_object_meta(meta).object_identity();
         let id_a = object_identity_from_meta(&meta_etag_a);
         let id_b = object_identity_from_meta(&meta_etag_b);
         assert!(id_a.version.as_ref().is_some_and(|v| !v.is_empty()));
         assert_ne!(id_a, id_b);
+
+        // Even the same token cannot alias a conditional read after the
+        // caller explicitly replaces metadata with an opaque assertion.
+        let asserted = ScandalObjectEntry::from_object_meta(&meta_etag_a)
+            .with_version(id_a.version.clone().ok_or("missing ETag token")?);
+        assert_ne!(asserted.object_identity(), id_a);
+        assert!(asserted.revision().is_none());
 
         let meta_lm_a = ObjectMeta {
             location: location.clone(),
@@ -1130,9 +1027,9 @@ mod tests {
         let id_lm_a = object_identity_from_meta(&meta_lm_a);
         let id_lm_b = object_identity_from_meta(&meta_lm_b);
         let id_lm_size = object_identity_from_meta(&meta_lm_size);
-        assert!(id_lm_a.version.as_ref().is_some_and(|v| !v.is_empty()));
-        assert_ne!(id_lm_a, id_lm_b);
-        assert_ne!(id_lm_a, id_lm_size);
+        assert!(id_lm_a.version.is_none());
+        assert!(id_lm_b.version.is_none());
+        assert!(id_lm_size.version.is_none());
 
         let unversioned_entry = ScandalObjectEntry::with_size(location, 4096);
         assert!(
@@ -1140,19 +1037,6 @@ mod tests {
             "entries without ObjectMeta or explicit version must fail closed (version: None)"
         );
 
-        let mut tmp = NamedTempFile::new()?;
-        tmp.write_all(b"initial-bytes")?;
-        tmp.flush()?;
-        let fs_meta_1 = std::fs::metadata(tmp.path())?;
-        let local_id_1 = object_identity_from_local_metadata(tmp.path(), &fs_meta_1);
-        assert!(local_id_1.version.as_ref().is_some_and(|v| !v.is_empty()));
-        assert_eq!(local_id_1, local_file_object_identity(tmp.path()));
-
-        tmp.write_all(b"-appended-bytes")?;
-        tmp.flush()?;
-        let fs_meta_2 = std::fs::metadata(tmp.path())?;
-        let local_id_2 = object_identity_from_local_metadata(tmp.path(), &fs_meta_2);
-        assert_ne!(local_id_1, local_id_2);
         Ok(())
     }
 

@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 use vortex_error::vortex_err;
 
 use crate::budget::DetachPolicy;
-use crate::io::object::ObjectId;
+
 use crate::io::scope::IoScope;
 use crate::io::session::{CompletionSink, IoSession};
 use crate::io::types::{ByteRead, IoIntent, MemoryPlacement, Priority};
@@ -22,7 +22,12 @@ impl IoScheduler {
     /// Hits against `EntryState::Held` resolve synchronously into `session` (`0` extra physical I/O!).
     /// Groups consecutive submits targeting the same `ObjectId` into a single `shard.demand.lock()`
     /// acquisition so 5,000-column `ReadBatch` flushes take 1 lock instead of 5,000!
-    pub fn flush(&self, session: &mut IoSession, scope: Option<&IoScope>) {
+    pub(in crate::io) fn flush(&self, session: &mut IoSession, scope: &IoScope) {
+        assert!(
+            session.scope_id() == scope.id()
+                && Arc::ptr_eq(&self.active_sessions, &session.active_sessions),
+            "session flushed through a different I/O scope"
+        );
         if session.submits.is_empty() && session.releases.is_empty() {
             return;
         }
@@ -33,6 +38,8 @@ impl IoScheduler {
         let scope_id = session.scope_id();
         let session_id = session.id();
         let mut newly_formable = false;
+        let mut orphaned = false;
+        let mut withdrawn = Vec::new();
 
         // 1. Process staged releases grouped by consecutive `ObjectId`.
         if !session.releasing.is_empty() {
@@ -47,27 +54,33 @@ impl IoScheduler {
                     && let Some(shard) = slot.load().as_ref()
                 {
                     let mut released_held_bytes = 0usize;
-                    let mut any_removed_held = false;
+                    let mut any_released = false;
                     for &(target, placement) in &session.releasing[run_start..r_idx] {
-                        let sub_idx = shard.sub_shard_for_read(target.read);
-                        let mut demand = shard.sub_shards[sub_idx].demand.lock();
-                        if demand.object_len.is_none()
-                            && let Some(len) = shard.object_len()
-                        {
-                            demand.object_len = Some(len);
+                        // Discovery may have resolved an earlier suffix to a
+                        // different stripe. Withdraw both possible publications.
+                        let resolved = target.read.resolve_suffix(shard.object_len());
+                        let original = (resolved != target.read).then_some(target.read);
+                        for read in std::iter::once(resolved).chain(original) {
+                            let stripe = shard.sub_shard_for_read(read);
+                            let mut demand = shard.sub_shards[stripe].demand.lock();
+                            let (released, freed_host, lost_consumers) =
+                                Self::release_scope_on_entry(
+                                    &mut demand,
+                                    (read, placement),
+                                    scope_id,
+                                    &mut withdrawn,
+                                );
+                            orphaned |= lost_consumers;
+                            any_released |= released;
+                            released_held_bytes = released_held_bytes.saturating_add(freed_host);
                         }
-                        let norm = demand.normalize_read(target.read);
-                        let (removed_held, freed_host) =
-                            Self::release_scope_on_entry(&mut demand, (norm, placement), scope_id);
-                        any_removed_held |= removed_held;
-                        released_held_bytes = released_held_bytes.saturating_add(freed_host);
                     }
                     if released_held_bytes > 0 {
                         self.held_host_bytes
                             .0
                             .fetch_sub(released_held_bytes, Ordering::Relaxed);
                     }
-                    if any_removed_held && self.may_have_waiting_demand(0) {
+                    if any_released && self.may_have_waiting_demand(0) {
                         newly_formable = true;
                     }
                 }
@@ -88,35 +101,29 @@ impl IoScheduler {
                     .fetch_add(fetch_cnt, Ordering::Release);
             }
             let mut immediate_hits: SmallVec<[ImmediateHit; 4]> = SmallVec::new();
-            let mut touched_this_flush: SmallVec<[ObjectId; 4]> = SmallVec::new();
+
             let mut idx = 0;
 
             while idx < session.flushing.len() {
                 let obj_id = session.flushing[idx].0.target.object;
                 let guard = self.shards.get(obj_id).map(|slot| slot.load());
                 let shard_opt = guard.as_deref().and_then(Option::as_ref);
-                let sub_idx = shard_opt
-                    .map(|s| s.sub_shard_for_read(session.flushing[idx].0.target.read))
-                    .unwrap_or(0);
+                let object_len = shard_opt.and_then(|shard| shard.object_len());
+                let stripe = |read: ByteRead| {
+                    shard_opt.map_or(0, |shard| {
+                        shard.sub_shard_for_read(read.resolve_suffix(object_len))
+                    })
+                };
+                let sub_idx = stripe(session.flushing[idx].0.target.read);
                 let run_start = idx;
+                idx += 1;
                 while idx < session.flushing.len()
                     && session.flushing[idx].0.target.object == obj_id
-                    && shard_opt
-                        .map(|s| s.sub_shard_for_read(session.flushing[idx].0.target.read))
-                        .unwrap_or(0)
-                        == sub_idx
+                    && stripe(session.flushing[idx].0.target.read) == sub_idx
                 {
                     idx += 1;
                 }
                 let run_end = idx;
-
-                if let Some(sc) = scope
-                    && shard_opt.is_some()
-                    && !touched_this_flush.contains(&obj_id)
-                {
-                    touched_this_flush.push(obj_id);
-                    sc.record_touched(obj_id);
-                }
 
                 // The slot guard can outlive unregistration. Either the drain will see
                 // our fetches under this lock, or we must reject them here.
@@ -139,11 +146,10 @@ impl IoScheduler {
                 let mut shard_has_seeds = false;
                 {
                     let mut demand = live_demand;
-                    if demand.object_len.is_none()
-                        && let Some(len) = shard.object_len()
-                    {
-                        demand.object_len = Some(len);
-                    }
+                    // Publish interest under the demand lock. A concurrent scope
+                    // clear either drains this insertion or leaves it tracked
+                    // for a later clear, including runs in different stripes.
+                    scope.record_touched(obj_id);
                     let run_len = run_end - run_start;
                     let has_coalesce = shard.spec.coalesce.is_some();
                     demand.entries.reserve(run_len);
@@ -161,7 +167,7 @@ impl IoScheduler {
                             continue;
                         }
 
-                        let norm_read = demand.normalize_read(req.target.read);
+                        let norm_read = req.target.read.resolve_suffix(object_len);
                         let req_align = norm_read.alignment();
                         let d_key: DemandKey = (norm_read, placement);
 
@@ -392,8 +398,11 @@ impl IoScheduler {
             }
         }
 
-        if newly_formable {
-            let _ = self.driver_queue.notify_all();
+        if orphaned {
+            self.notify_orphaned();
+        } else if newly_formable {
+            self.notify_driver();
         }
+        Self::cancel_withdrawn(scope_id, withdrawn);
     }
 }

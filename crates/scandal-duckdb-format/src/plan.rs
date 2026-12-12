@@ -13,8 +13,7 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use scandal::io::{
-    ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, Priority, ReadBatch, ReadBatchBuilder,
-    ReadBatchStep, ReadTarget,
+    ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, Priority, ReadBatch, ReadTarget,
 };
 use scandal::plan::{
     DeleteSource, EvalCx, FieldMask, FieldMaskOps, FieldTable, IoCx, KeySlice, LeafNode, Plan,
@@ -693,10 +692,9 @@ pub(crate) fn stage_open_round1_sync(
         && let Ok(len_u32) = u32::try_from(file_len)
         && let Ok(len_usize) = usize::try_from(file_len)
     {
-        let batch = submit_targets_sync(
-            &[ReadTarget::new(object_id, ByteRead::range(0, len_u32))],
+        let batch = io.submit_fetch(
+            [ReadTarget::new(object_id, ByteRead::range(0, len_u32))],
             Priority::Pioneer,
-            io,
         );
         return StagedOpenRound1::SmallWholeFile { len_usize, batch };
     }
@@ -726,7 +724,7 @@ pub(crate) fn stage_open_round1_sync(
         }
     }
 
-    let batch = submit_targets_sync(&r1_targets, Priority::Pioneer, io);
+    let batch = io.submit_fetch(r1_targets.iter().copied(), Priority::Pioneer);
     StagedOpenRound1::HeaderAndTail {
         spec_tail_info,
         batch,
@@ -741,7 +739,7 @@ pub(crate) async fn finish_open_after_round1(
 ) -> VortexResult<DuckDbDatabase> {
     match staged {
         StagedOpenRound1::SmallWholeFile { len_usize, batch } => {
-            let handles = await_read_batch(batch).await?;
+            let handles = batch.wait().await?;
             let slice = host_slice(&handles[0])?;
             vortex_ensure!(
                 slice.len() >= len_usize,
@@ -755,7 +753,7 @@ pub(crate) async fn finish_open_after_round1(
             spec_tail_info,
             batch,
         } => {
-            let r1_handles = await_read_batch(batch).await?;
+            let r1_handles = batch.wait().await?;
             let hdr_slice = host_slice(&r1_handles[0])?;
             let header = DuckDbFileHeader::parse_prefix(hdr_slice)?;
             let meta_store = MetadataBlockStore::with_header(header.clone());
@@ -957,7 +955,7 @@ pub(crate) fn submit_meta_blocks_sync(
         targets.push(ReadTarget::new(object_id, ByteRead::range(off, alloc_u32)));
     }
 
-    let batch = submit_targets_sync(&targets, Priority::Pioneer, io);
+    let batch = io.submit_fetch(targets.iter().copied(), Priority::Pioneer);
     Ok(Some(PendingMetaBatch {
         unique_ids,
         offsets,
@@ -970,7 +968,7 @@ pub(crate) async fn complete_meta_blocks_batch(
     pending: PendingMetaBatch,
     store: &MetadataBlockStore,
 ) -> VortexResult<()> {
-    let handles = await_read_batch(pending.batch).await?;
+    let handles = pending.batch.wait().await?;
     for ((&bid, &off), handle) in pending
         .unique_ids
         .iter()
@@ -1002,38 +1000,6 @@ pub(crate) async fn fetch_and_insert_meta_blocks(
         complete_meta_blocks_batch(pending, store).await?;
     }
     Ok(())
-}
-
-pub(crate) fn submit_targets_sync(
-    targets: &[ReadTarget],
-    priority: Priority,
-    io: &mut IoCx<'_>,
-) -> ReadBatch {
-    let mut builder = ReadBatchBuilder::with_capacity(targets.len());
-    for &target in targets {
-        let _ = builder.add_fetch(target);
-    }
-    let batch = io.session_mut().submit_batch(builder, priority);
-    io.flush();
-    batch
-}
-
-pub(crate) async fn await_read_batch(batch: ReadBatch) -> VortexResult<Vec<BufferHandle>> {
-    std::future::poll_fn(|cx| match batch.poll() {
-        ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-        ReadBatchStep::Blocked(waiter) => {
-            if waiter.register(cx.waker().clone()) {
-                match batch.poll() {
-                    ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                    ReadBatchStep::Blocked(_) => std::task::Poll::Pending,
-                }
-            } else {
-                std::task::Poll::Pending
-            }
-        }
-    })
-    .await
-    .map_err(|e| vortex_err!("{e}"))
 }
 
 fn host_slice(handle: &BufferHandle) -> VortexResult<&[u8]> {

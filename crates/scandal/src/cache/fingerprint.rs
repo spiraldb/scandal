@@ -27,12 +27,10 @@ use crate::plan::{AggRequest, DynamicExprUpdates, Emit, UnnestNullHandling, Unne
 
 use super::{CacheKey, CacheNamespace};
 
-const FP_DOMAIN_VERSION: &[u8] = b"scandal.kv.fp.v1";
+// A v1 key could contain another object's data if its scope ended in a latency suffix.
+const FP_DOMAIN_VERSION: &[u8] = b"scandal.kv.fp.v2";
 
 /// Physical storage identity of a cacheable [`crate::plan::Plan`] slice.
-///
-/// Always strips transient scheduler latency hints (`without_latency_hint()`) so identical files
-/// observed under slightly different runtime latency samples produce the exact same fingerprint.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PlanCacheIdentity {
     pub object: ObjectIdentity,
@@ -43,11 +41,11 @@ pub struct PlanCacheIdentity {
 }
 
 impl PlanCacheIdentity {
-    /// Creates a normalized [`PlanCacheIdentity`] for `(format_tag, object, row_range)`.
+    /// Creates a [`PlanCacheIdentity`] for `(format_tag, object, row_range)`.
     #[must_use]
     pub fn new(format_tag: &'static str, object: ObjectIdentity, row_range: Range<u64>) -> Self {
         Self {
-            object: object.without_latency_hint(),
+            object,
             row_range,
             delete_digest: None,
             format_tag,
@@ -208,14 +206,13 @@ impl CanonicalFingerprint {
         Some(CacheKey::new(namespace, *h.finalize().as_bytes()))
     }
 
-    /// Computes a [`CacheNamespace::Metadata`] key for `(identity, tag)` (normalizing out latency hints).
+    /// Computes a [`CacheNamespace::Metadata`] key for `(identity, tag)`.
     #[must_use]
     pub fn metadata_key(identity: &ObjectIdentity, tag: &str) -> CacheKey {
-        let norm = identity.without_latency_hint();
         let mut h = Hasher::new();
         h.update(FP_DOMAIN_VERSION);
         h.update(b":metadata:");
-        hash_object_identity(&mut h, &norm);
+        hash_object_identity(&mut h, identity);
         hash_str(&mut h, tag);
         CacheKey::new(CacheNamespace::Metadata, *h.finalize().as_bytes())
     }
@@ -223,11 +220,10 @@ impl CanonicalFingerprint {
     /// Computes a [`CacheNamespace::Block`] key for `(identity, block_idx, block_size)`.
     #[must_use]
     pub fn block_key(identity: &ObjectIdentity, block_idx: u64, block_size: u32) -> CacheKey {
-        let norm = identity.without_latency_hint();
         let mut h = Hasher::new();
         h.update(FP_DOMAIN_VERSION);
         h.update(b":block:");
-        hash_object_identity(&mut h, &norm);
+        hash_object_identity(&mut h, identity);
         h.update(&block_idx.to_le_bytes());
         h.update(&block_size.to_le_bytes());
         CacheKey::new(CacheNamespace::Block, *h.finalize().as_bytes())
@@ -854,7 +850,7 @@ fn hash_object_identity(h: &mut Hasher, obj: &ObjectIdentity) {
             hash_str(h, ver);
         }
     }
-    hash_bytes(h, obj.base_scope_bytes());
+    hash_bytes(h, &obj.scope);
 }
 
 #[inline]

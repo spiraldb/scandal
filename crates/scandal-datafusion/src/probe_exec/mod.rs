@@ -33,11 +33,11 @@ use datafusion::physical_plan::{
 use futures::TryStreamExt;
 use futures::future::try_join_all;
 use parking_lot::Mutex;
-use scandal::io::{IoLimits, IoScheduler};
+
 use scandal::kernel::{ProbeKey, SortDirection, SortOrder, ZoneKeySpan};
 use scandal::plan::{ColMask, FieldId};
 use scandal::probe::sorted::{MatchMode, SortedProbe, SortedProbeProgress, SortedProbeStats};
-use scandal_tokio::SharedIoPump;
+
 use tokio::sync::OnceCell;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, ExecuteArrowExt};
@@ -47,7 +47,7 @@ mod cached;
 mod nan;
 
 use crate::exec::{ScandalExec, reconcile_batch};
-use crate::provider::{register_storage_objects, vortex_to_df_err};
+use crate::provider::{TableIo, vortex_to_df_err};
 
 /// Telemetry snapshot recorded by [`ScandalSortedProbeExec`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -60,7 +60,7 @@ pub struct ScandalSortedProbeTelemetry {
     pub key_io_requests: u64,
     /// Total payload-column I/O requests issued.
     pub payload_io_requests: u64,
-    /// Total physical GETs issued by `SharedIoPump`.
+    /// Pump GETs during the probe interval. Concurrent scans can contribute.
     pub physical_gets: u64,
 }
 
@@ -134,7 +134,8 @@ impl SharedProbeCounters {
 #[derive(Debug)]
 struct TypedPreparedProbe<K: ProbeKey> {
     keys: Arc<[K]>,
-    pump: Arc<SharedIoPump>,
+    io: TableIo,
+    initial_gets: u64,
     partition_probes: Vec<Mutex<VecDeque<SortedProbe<K>>>>,
 }
 
@@ -353,24 +354,10 @@ impl ScandalSortedProbeExec {
 
         let src_cfg = self.probe_source.config();
         let storage = self.probe_source.storage();
-        let effective_limits = if let Some(limits) = src_cfg.io_limits {
-            limits
-        } else if storage.is_local() {
-            IoLimits::unlimited()
-        } else {
-            let nfiles = storage.num_files().max(1);
-            if nfiles > 1 {
-                let bdp_bytes = (nfiles.min(32) * 32 * 1024 * 1024).max(128 * 1024 * 1024);
-                IoLimits::new(bdp_bytes, 192)
-            } else {
-                IoLimits::default()
-            }
-        };
-        let scheduler = Arc::new(IoScheduler::new(effective_limits, src_cfg.build_budget()));
-        let coalesce = src_cfg.effective_coalesce(storage);
-        let (io_driver, _) =
-            register_storage_objects(storage, &scheduler, coalesce).map_err(vortex_to_df_err)?;
-        let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
+        let io = storage.io(src_cfg, src_cfg.effective_coalesce(storage));
+        let scheduler = io.scheduler();
+        let pump = &io.pump;
+        let initial_gets = pump.metrics().physical_gets;
 
         // When final projection is empty (e.g. `SELECT COUNT(*) FROM sorted_fact WHERE k IN (...)`),
         // project `probe_key_col` inside `SortedProbe` so batch row counts are preserved, and
@@ -395,8 +382,8 @@ impl ScandalSortedProbeExec {
                 &sorted_keys,
                 src_cfg.target_morsel_rows,
                 target_parts,
-                &scheduler,
-                &pump,
+                scheduler,
+                pump,
             )
             .await?;
 
@@ -412,12 +399,15 @@ impl ScandalSortedProbeExec {
             queues[p.min(target_parts - 1)].push_back(probe);
         }
 
-        self.counters
-            .record_partition(SortedProbeStats::default(), pump.metrics().physical_gets);
+        self.counters.record_partition(
+            SortedProbeStats::default(),
+            pump.metrics().physical_gets.saturating_sub(initial_gets),
+        );
 
         Ok(Some(TypedPreparedProbe {
             keys: Arc::from(sorted_keys),
-            pump,
+            io,
+            initial_gets,
             partition_probes: queues.into_iter().map(Mutex::new).collect(),
         }))
     }
@@ -664,7 +654,8 @@ impl ExecutionPlan for ScandalSortedProbeExec {
 
 struct PartitionStreamState<K: ProbeKey> {
     keys: Arc<[K]>,
-    pump: Arc<SharedIoPump>,
+    io: TableIo,
+    initial_gets: u64,
     queue: VecDeque<SortedProbe<K>>,
     active: Option<(SortedProbe<K>, bool)>,
     exec_ctx: vortex_array::ExecutionCtx,
@@ -701,7 +692,8 @@ fn build_partition_probe_stream<K: ProbeKey + Send + Sync + 'static>(
     }
     let state = PartitionStreamState {
         keys: Arc::clone(&tp.keys),
-        pump: Arc::clone(&tp.pump),
+        io: tp.io.clone(),
+        initial_gets: tp.initial_gets,
         queue,
         active: None,
         exec_ctx: session.create_execution_ctx(),
@@ -719,8 +711,14 @@ fn build_partition_probe_stream<K: ProbeKey + Send + Sync + 'static>(
                 if let Some(next_probe) = st.queue.pop_front() {
                     st.active = Some((next_probe, false));
                 } else {
-                    st.counters
-                        .record_partition(st.agg_stats, st.pump.metrics().physical_gets);
+                    st.counters.record_partition(
+                        st.agg_stats,
+                        st.io
+                            .pump
+                            .metrics()
+                            .physical_gets
+                            .saturating_sub(st.initial_gets),
+                    );
                     st.baseline.done();
                     return Ok(None);
                 }
@@ -729,7 +727,7 @@ fn build_partition_probe_stream<K: ProbeKey + Send + Sync + 'static>(
             let Some((ref mut probe, ref mut pushed)) = st.active else {
                 continue;
             };
-            let pmp = &st.pump;
+            let pmp = &st.io.pump;
             let step = poll_fn(|cx| match probe.step() {
                 Ok(SortedProbeProgress::Blocked(waiter)) => {
                     pmp.kick();

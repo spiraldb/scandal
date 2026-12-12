@@ -75,8 +75,7 @@ impl Worker {
                 let live_mask = ZoneMask {
                     live: zone_live.clone(),
                 };
-                let mut io_cx =
-                    IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+                let mut io_cx = IoCx::new(&self.io_scope, &mut self.io_session);
                 let waker = Waker::noop();
                 let mut cx = Context::from_waker(waker);
                 let bound = po.bound_request();

@@ -253,8 +253,8 @@ fn verify_all_codecs_file(db_path: &Path) -> VortexResult<Vec<String>> {
 
     let db = {
         let scope = scheduler.scope();
-        let mut sess = scheduler.session(&scope);
-        let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
+        let mut sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut sess);
         drive_async_with_driver(
             &scheduler,
             driver.as_ref(),
@@ -751,8 +751,8 @@ fn duckdb_v152_zero_io_zone_pruning_projection_and_aggregate_folding() -> Vortex
 
     let db = {
         let scope = sched.scope();
-        let mut sess = sched.session(&scope);
-        let mut io_cx = IoCx::new(&sched, &mut sess, Some(&scope));
+        let mut sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut sess);
         drive_async_with_driver(
             &sched,
             mem_drv.as_ref(),
@@ -1397,8 +1397,8 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
 
     let eager_db = {
         let scope = eager_sched.scope();
-        let mut sess = eager_sched.session(&scope);
-        let mut io_cx = IoCx::new(&eager_sched, &mut sess, Some(&scope));
+        let mut sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut sess);
         drive_async_with_driver(
             &eager_sched,
             eager_drv.as_ref(),
@@ -1440,8 +1440,8 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
 
     let lazy_db = {
         let scope = lazy_sched.scope();
-        let mut sess = lazy_sched.session(&scope);
-        let mut io_cx = IoCx::new(&lazy_sched, &mut sess, Some(&scope));
+        let mut sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut sess);
         drive_async_with_driver(
             &lazy_sched,
             lazy_drv.as_ref(),
@@ -1540,8 +1540,8 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     tbl_drv.insert(direct_s3_oid, raw_bytes.clone());
     {
         let scope = tbl_sched.scope();
-        let mut sess = tbl_sched.session(&scope);
-        let mut io_cx = IoCx::new(&tbl_sched, &mut sess, Some(&scope));
+        let mut sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut sess);
         let _ = drive_async_with_driver(
             &tbl_sched,
             tbl_drv.as_ref(),
@@ -1675,8 +1675,8 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         .with_small_file_single_get_limit(file_len.saturating_add(1024));
     let sf_db = {
         let scope = sf_sched.scope();
-        let mut sess = sf_sched.session(&scope);
-        let mut io_cx = IoCx::new(&sf_sched, &mut sess, Some(&scope));
+        let mut sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut sess);
         drive_async_with_driver(
             &sf_sched,
             sf_drv.as_ref(),
@@ -1779,8 +1779,8 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
 
     let db = {
         let scope = sched.scope();
-        let mut sess = sched.session(&scope);
-        let mut io_cx = IoCx::new(&sched, &mut sess, Some(&scope));
+        let mut sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut sess);
         drive_async_with_driver(&sched, drv.as_ref(), DuckDbDatabase::open(oid, &mut io_cx))?
     };
 
@@ -2057,8 +2057,8 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
 
     let db = {
         let scope = sched.scope();
-        let mut sess = sched.session(&scope);
-        let mut io_cx = IoCx::new(&sched, &mut sess, Some(&scope));
+        let mut sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut sess);
         drive_async_with_driver(
             &sched,
             drv.as_ref(),
@@ -2191,8 +2191,8 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
     let gets_before_reopen = drv.object_gets(oid);
     let _reopened_db = {
         let scope = sched.scope();
-        let mut sess = sched.session(&scope);
-        let mut io_cx = IoCx::new(&sched, &mut sess, Some(&scope));
+        let mut sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut sess);
         drive_async_with_driver(
             &sched,
             drv.as_ref(),
@@ -2490,8 +2490,8 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
 
     let open_db = |oid: ObjectId| -> VortexResult<DuckDbDatabase> {
         let scope = sched.scope();
-        let mut sess = sched.session(&scope);
-        let mut io_cx = IoCx::new(&sched, &mut sess, Some(&scope));
+        let mut sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut sess);
         drive_async_with_driver(
             &sched,
             drv.as_ref(),
@@ -2822,8 +2822,8 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
 
     let (vx_footer, vx_plan) = {
         let scope = sched.scope();
-        let mut io_sess = sched.session(&scope);
-        let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
+        let mut io_sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut io_sess);
         let vx_object = sched
             .object_spec(vx_oid)
             .ok_or_else(|| vortex_err!("merge_vx.vortex is not registered"))?;

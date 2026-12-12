@@ -1,30 +1,25 @@
-//! Multi-partition [`SharedIoPump`] (driven on the host's Tokio runtime) and
-//! [`IoPumpMetrics`] CPU-contention diagnostics for host query engines (e.g. DataFusion `ExecutionPlan`).
-//!
-//! Solves the multi-partition `IoScheduler` ownership contract: all $P$ sibling `PartitionStream`s
-//! share one `Arc<Scan>` + one `Arc<SharedIoPump>` so early-dropping one partition NEVER cancels or
-//! orphans in-flight `PhysicalRead`s belonging to active sibling partitions, staggered partitions
-//! (`execute(1)` called after `execute(0)` already finished!) cleanly restart the pump, and
-//! partition release inside `Stream::poll_next` is 100% non-blocking!
+//! Shared host-side driver for one I/O scheduler. Leases track scans and
+//! metadata users independently. A background generation drains issued reads
+//! until idle, including reads joined by a new scan during a partition handoff.
 
+use std::collections::hash_map::Entry;
 use std::fmt;
-use std::future::{Future, poll_fn};
+use std::future::poll_fn;
 use std::mem;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::Poll;
-use std::thread::{self, Builder as ThreadBuilder, JoinHandle};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
-use futures::stream::{FuturesUnordered, Stream};
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use tokio::runtime::{Builder as TokioBuilder, Handle as TokioHandle, RuntimeFlavor};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::AbortHandle;
 use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 
+use scandal::budget::SegmentBudget;
 use scandal::io::{IoScheduler, PhysicalRead, PhysicalReadId, ReadResult};
 use scandal::scan::{Progress, Scan, ScanAggState};
 use scandal::sync::Waiter;
@@ -76,6 +71,7 @@ impl IoPumpMetrics {
 
 #[derive(Debug)]
 struct SharedPumpTelemetry {
+    active_partitions: AtomicUsize,
     epoch_start: Instant,
     pending_wake_ns: AtomicU64,
     pump_wakes: AtomicU64,
@@ -90,6 +86,7 @@ struct SharedPumpTelemetry {
 impl SharedPumpTelemetry {
     fn new() -> Self {
         Self {
+            active_partitions: AtomicUsize::new(0),
             epoch_start: Instant::now(),
             pending_wake_ns: AtomicU64::new(0),
             pump_wakes: AtomicU64::new(0),
@@ -168,26 +165,53 @@ impl SharedPumpTelemetry {
     }
 }
 
-enum ActiveBgWorker {
-    SharedTask {
-        stop: Arc<AtomicBool>,
-        notify: Arc<Notify>,
-        abort: AbortHandle,
-    },
-    /// Used only when [`SharedIoPump::kick`] runs outside any Tokio runtime: the pump loop runs
-    /// on its own OS thread with a `current_thread` runtime.
-    FallbackThread {
-        stop: Arc<AtomicBool>,
-        notify: Arc<Notify>,
-        join: JoinHandle<()>,
-    },
+struct ActiveBgWorker {
+    stop: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    abort: Option<AbortHandle>,
+}
+
+/// Installed before spawning so even cancellation before the first poll clears
+/// the registration. A host runtime may shut down while other scans still use
+/// the scheduler from another runtime.
+struct GenerationGuard {
+    pump: Weak<SharedIoPump>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for GenerationGuard {
+    fn drop(&mut self) {
+        let Some(pump) = self.pump.upgrade() else {
+            return;
+        };
+        let mut bg = pump.bg.lock();
+        if !bg
+            .active
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(&active.stop, &self.stop))
+        {
+            return;
+        }
+        bg.active = None;
+        pump.has_active_bg.store(false, Ordering::Release);
+        drop(bg);
+        // A concurrent kick may have observed this generation before it died.
+        // Never try to restart on the runtime that's currently shutting down.
+        if (pump.scheduler.has_formable_io()
+            || pump.telemetry.cur_in_flight.load(Ordering::Acquire) != 0)
+            && let Ok(rt) = fallback_runtime()
+        {
+            pump.start_on(rt.handle()).notify_one();
+        }
+    }
 }
 
 #[derive(Default)]
 struct BgState {
     active: Option<ActiveBgWorker>,
-    retired_threads: Vec<JoinHandle<()>>,
-    fallback_reads: Vec<AbortHandle>,
+    fallback_reads: Vec<ReadTask>,
+    // The leases keep each Scan allocation live for as long as its address is in the map.
+    scan_leases: FxHashMap<usize, usize>,
     permanently_closed: bool,
 }
 
@@ -195,11 +219,11 @@ struct BgState {
 pub struct SharedIoPump {
     scheduler: Arc<IoScheduler>,
     io_driver: Arc<dyn HostIoDriver>,
+    executor: Option<TokioHandle>,
     telemetry: Arc<SharedPumpTelemetry>,
     /// `Notify` of the current background generation, read lock-free on every [`Self::kick`].
     active_notify: ArcSwap<Notify>,
     has_active_bg: AtomicBool,
-    active_partitions: AtomicUsize,
     bg: Mutex<BgState>,
 }
 
@@ -208,7 +232,7 @@ impl fmt::Debug for SharedIoPump {
         f.debug_struct("SharedIoPump")
             .field(
                 "active_partitions",
-                &self.active_partitions.load(Ordering::Relaxed),
+                &self.telemetry.active_partitions.load(Ordering::Relaxed),
             )
             .field("metrics", &self.metrics())
             .finish_non_exhaustive()
@@ -218,17 +242,25 @@ impl fmt::Debug for SharedIoPump {
 impl SharedIoPump {
     /// Creates a `SharedIoPump` over `scheduler` and `io_driver`.
     ///
-    /// Note: Any background task (or fallback OS thread) is started lazily on [`Self::kick`], so
-    /// constructing an `ExecutionPlan` before `execute(partition)` never requires an active Tokio runtime!
+    /// Background tasks start on the first asynchronous kick. They belong to
+    /// a process-wide I/O pool so a caller can drop its runtime mid-read.
     #[must_use]
     pub fn new(scheduler: Arc<IoScheduler>, io_driver: Arc<dyn HostIoDriver>) -> Arc<Self> {
+        Self::with_executor(scheduler, io_driver, None)
+    }
+
+    pub(crate) fn with_executor(
+        scheduler: Arc<IoScheduler>,
+        io_driver: Arc<dyn HostIoDriver>,
+        executor: Option<TokioHandle>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             scheduler,
             io_driver,
+            executor,
             telemetry: Arc::new(SharedPumpTelemetry::new()),
             active_notify: ArcSwap::from_pointee(Notify::new()),
             has_active_bg: AtomicBool::new(false),
-            active_partitions: AtomicUsize::new(0),
             bg: Mutex::new(BgState::default()),
         })
     }
@@ -254,10 +286,10 @@ impl SharedIoPump {
     /// Number of currently active partition leases attached to this pump.
     #[must_use]
     pub fn active_partitions(&self) -> usize {
-        self.active_partitions.load(Ordering::Acquire)
+        self.telemetry.active_partitions.load(Ordering::Acquire)
     }
 
-    /// Returns `true` when a background pump task (or fallback OS thread) is currently running.
+    /// Returns `true` when a background pump task is currently running.
     #[must_use]
     pub fn is_background_active(&self) -> bool {
         self.has_active_bg.load(Ordering::Acquire)
@@ -266,7 +298,11 @@ impl SharedIoPump {
     /// Acquires an RAII [`PartitionLease`] for one sibling partition stream.
     #[must_use]
     pub(crate) fn acquire_lease(self: &Arc<Self>, scan: Arc<Scan>) -> PartitionLease {
-        self.active_partitions.fetch_add(1, Ordering::AcqRel);
+        let mut bg = self.bg.lock();
+        *bg.scan_leases.entry(Arc::as_ptr(&scan).addr()).or_default() += 1;
+        self.telemetry
+            .active_partitions
+            .fetch_add(1, Ordering::AcqRel);
         PartitionLease {
             pump: Arc::clone(self),
             scan,
@@ -336,8 +372,8 @@ impl SharedIoPump {
 
         self.telemetry.mark_kick();
         // Fast path: a generation is running, so wake it through a lock-free `ArcSwap` load with
-        // no `Arc` refcount traffic. Only a cold or restarted pump takes the `bg` mutex.
-        if self.has_active_bg.load(Ordering::Acquire) {
+        // no `Arc` refcount traffic. Unleased kicks synchronize with idle retirement.
+        if self.active_partitions() != 0 && self.is_background_active() {
             self.active_notify.load().notify_one();
             return;
         }
@@ -359,7 +395,6 @@ impl SharedIoPump {
             Vec::with_capacity(max_reads.min(INLINE_SYNC_TAKE_BATCH));
         let mut executed = 0_usize;
         let mut sync_bytes = 0_usize;
-        let mut async_dispatched = 0_usize;
         while executed < max_reads {
             reads.clear();
             let batch_limit = (max_reads - executed).min(INLINE_SYNC_TAKE_BATCH);
@@ -381,7 +416,6 @@ impl SharedIoPump {
                     self.scheduler.complete(id, res);
                 } else {
                     saw_async = true;
-                    async_dispatched += 1;
                     let cur = self.telemetry.cur_in_flight.fetch_add(1, Ordering::AcqRel) + 1;
                     let _ = self
                         .telemetry
@@ -406,154 +440,157 @@ impl SharedIoPump {
                     .bytes_read
                     .fetch_add(u64::try_from(sync_bytes).unwrap_or(0), Ordering::Relaxed);
             }
-            let _ = async_dispatched;
         }
         executed
     }
 
     fn dispatch_async_fallback(self: &Arc<Self>, pr: PhysicalRead) {
+        match pump_runtime(self.executor.as_ref()) {
+            Ok(handle) => self.dispatch_fallback_on(pr, handle),
+            Err(e) => InFlightReadGuard::new(&self.scheduler, &self.telemetry, pr.id)
+                .complete(Err(Arc::new(e))),
+        }
+    }
+
+    fn dispatch_fallback_on(&self, pr: PhysicalRead, handle: &TokioHandle) {
         let guard = InFlightReadGuard::new(&self.scheduler, &self.telemetry, pr.id);
         let drv = Arc::clone(&self.io_driver);
-        let handle = match TokioHandle::try_current() {
-            Ok(handle) => handle,
-            Err(_) => match fallback_runtime() {
-                Ok(rt) => rt.handle().clone(),
-                Err(e) => return guard.complete(Err(Arc::new(e))),
-            },
-        };
         // A synchronous route can turn async after kick inspected the router. These
         // tasks belong to the same lifetime as reads started in the background loop.
+        let id = pr.id;
+        // Publish the abort handle before handing over the read. Even if spawn
+        // drops the task immediately, completion runs outside the lifecycle lock.
+        let (send, receive) = oneshot::channel::<InFlightReadGuard>();
+        let task = handle.spawn(async move {
+            let Ok(guard) = receive.await else {
+                return;
+            };
+            // Scope release may have raced the handoff from inline dispatch.
+            if !guard.sched.retire_if_unused(id) {
+                guard.execute(drv, pr).await;
+            }
+        });
         let mut bg = self.bg.lock();
         if bg.permanently_closed {
-            drop(bg);
             return;
         }
-        bg.fallback_reads.retain(|read| !read.is_finished());
-        bg.fallback_reads
-            .push(handle.spawn(guard.execute(drv, pr)).abort_handle());
+        bg.fallback_reads.retain(|read| !read.handle.is_finished());
+        bg.fallback_reads.push(ReadTask {
+            id,
+            handle: task.abort_handle(),
+        });
+        drop(bg);
+        let _ = send.send(guard);
     }
 
     fn ensure_background_started(self: &Arc<Self>) -> Arc<Notify> {
-        if self.has_active_bg.load(Ordering::Acquire) {
+        match pump_runtime(self.executor.as_ref()) {
+            Ok(handle) => self.start_on(handle),
+            Err(e) => {
+                // No executor exists. Fail queued reads so their consumers can
+                // report the startup failure rather than waiting forever.
+                let error = Arc::new(e);
+                let mut reads = Vec::new();
+                while self.scheduler.take_reads(MAX_PUMP_DRAIN_BATCH, &mut reads) > 0 {
+                    for read in reads.drain(..) {
+                        self.scheduler.complete(read.id, Err(Arc::clone(&error)));
+                    }
+                }
+                self.active_notify.load_full()
+            }
+        }
+    }
+
+    fn start_on(self: &Arc<Self>, handle: &TokioHandle) -> Arc<Notify> {
+        let mut bg = self.bg.lock();
+        if bg.permanently_closed {
             return self.active_notify.load_full();
         }
-        let mut guard = self.bg.lock();
-        if guard.permanently_closed {
-            return self.active_notify.load_full();
+        if let Some(existing) = &bg.active {
+            return Arc::clone(&existing.notify);
         }
-        if let Some(existing) = &guard.active {
-            let n = match existing {
-                ActiveBgWorker::SharedTask { notify, .. }
-                | ActiveBgWorker::FallbackThread { notify, .. } => Arc::clone(notify),
-            };
-            return n;
-        }
-
-        // Reap any previously retired threads that have already finished cleanly without blocking.
-        guard.retired_threads.retain(|j| !j.is_finished());
-
-        let sched = Arc::clone(&self.scheduler);
-        let driver = Arc::clone(&self.io_driver);
-        let telem = Arc::clone(&self.telemetry);
         let stop = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
         self.active_notify.store(Arc::clone(&notify));
+        bg.active = Some(ActiveBgWorker {
+            stop: Arc::clone(&stop),
+            notify: Arc::clone(&notify),
+            abort: None,
+        });
+        self.has_active_bg.store(true, Ordering::Release);
+        drop(bg);
 
-        if let Ok(rt_handle) = TokioHandle::try_current() {
-            let join = rt_handle.spawn(run_pump_loop(
-                sched,
-                driver,
-                telem,
-                Arc::clone(&stop),
-                Arc::clone(&notify),
-            ));
-            guard.active = Some(ActiveBgWorker::SharedTask {
-                stop,
-                notify: Arc::clone(&notify),
-                abort: join.abort_handle(),
-            });
-            self.has_active_bg.store(true, Ordering::Release);
-            return notify;
-        }
-        if let Some(join) =
-            spawn_fallback_pump_thread(sched, driver, telem, Arc::clone(&stop), Arc::clone(&notify))
+        // A shutting-down runtime can drop the future synchronously in spawn.
+        // Publish the generation first and never spawn under the lifecycle lock.
+        let task = handle.spawn(run_pump_loop(
+            GenerationGuard {
+                pump: Arc::downgrade(self),
+                stop: Arc::clone(&stop),
+            },
+            Arc::clone(&self.scheduler),
+            Arc::clone(&self.io_driver),
+            Arc::clone(&self.telemetry),
+            Arc::clone(&notify),
+        ));
+        let mut bg = self.bg.lock();
+        if let Some(active) = &mut bg.active
+            && Arc::ptr_eq(&active.stop, &stop)
         {
-            guard.active = Some(ActiveBgWorker::FallbackThread {
-                stop,
-                notify: Arc::clone(&notify),
-                join,
-            });
-            self.has_active_bg.store(true, Ordering::Release);
+            active.abort = Some(task.abort_handle());
+        } else {
+            drop(bg);
+            task.abort();
         }
         notify
     }
 
-    /// Stops the current background pump generation **without blocking** (safe inside `Stream::poll_next`),
-    /// allowing future staggered partitions (`execute(p)`) to restart a fresh generation cleanly!
-    pub fn stop_background_nonblocking(&self) {
-        let mut guard = self.bg.lock();
+    // Only the pump loop can retire itself. Serialize the idle check with lease
+    // acquisition and unleased kicks so a new caller always has a live generation.
+    fn retire_if_idle(&self, stop: &AtomicBool) -> bool {
+        let mut bg = self.bg.lock();
+        if stop.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.active_partitions() != 0
+            || self.telemetry.cur_in_flight.load(Ordering::Acquire) != 0
+            || self.scheduler.has_formable_io()
+        {
+            return false;
+        }
         self.has_active_bg.store(false, Ordering::Release);
-        for read in guard.fallback_reads.drain(..) {
-            read.abort();
-        }
-        if let Some(worker) = guard.active.take() {
-            match worker {
-                ActiveBgWorker::SharedTask {
-                    stop,
-                    notify,
-                    abort,
-                } => {
-                    stop.store(true, Ordering::Release);
-                    notify.notify_waiters();
-                    abort.abort();
-                }
-                ActiveBgWorker::FallbackThread { stop, notify, join } => {
-                    stop.store(true, Ordering::Release);
-                    notify.notify_waiters();
-                    if !join.is_finished() {
-                        guard.retired_threads.push(join);
-                    }
-                }
-            }
-        }
-        guard.retired_threads.retain(|j| !j.is_finished());
+        bg.active = None;
+        true
     }
 
-    /// Permanently shuts down the pump and joins any fallback OS thread(s).
-    pub fn shutdown(&self) {
-        let threads_to_join = {
-            let mut guard = self.bg.lock();
-            guard.permanently_closed = true;
-            for read in guard.fallback_reads.drain(..) {
-                read.abort();
-            }
-            self.has_active_bg.store(false, Ordering::Release);
-            let mut joins = mem::take(&mut guard.retired_threads);
-            if let Some(worker) = guard.active.take() {
-                match worker {
-                    ActiveBgWorker::SharedTask {
-                        stop,
-                        notify,
-                        abort,
-                    } => {
-                        stop.store(true, Ordering::Release);
-                        notify.notify_waiters();
-                        abort.abort();
-                    }
-                    ActiveBgWorker::FallbackThread { stop, notify, join } => {
-                        stop.store(true, Ordering::Release);
-                        notify.notify_waiters();
-                        joins.push(join);
-                    }
-                }
-            }
-            joins
-        };
+    /// Explicitly cancels this generation and its reads without blocking.
+    /// A subsequent kick may start a new generation.
+    pub fn stop_background_nonblocking(&self) {
+        self.stop(false);
+    }
 
-        let cur_tid = thread::current().id();
-        for join in threads_to_join {
-            if join.thread().id() != cur_tid {
-                let _ = join.join();
+    /// Permanently stop dispatch and cancel issued reads. Cancel the consuming
+    /// scans first so queued demand no longer needs a driver.
+    pub fn shutdown(&self) {
+        self.stop(true);
+    }
+
+    fn stop(&self, permanent: bool) {
+        let mut bg = self.bg.lock();
+        bg.permanently_closed |= permanent;
+        self.has_active_bg.store(false, Ordering::Release);
+        let reads = mem::take(&mut bg.fallback_reads);
+        let active = bg.active.take();
+        if let Some(worker) = &active {
+            worker.stop.store(true, Ordering::Release);
+        }
+        drop(bg);
+        for read in reads {
+            read.handle.abort();
+        }
+        if let Some(worker) = active {
+            worker.notify.notify_one();
+            if let Some(abort) = worker.abort {
+                abort.abort();
             }
         }
     }
@@ -565,12 +602,22 @@ impl Drop for SharedIoPump {
     }
 }
 
+// The caller of kick may own a short-lived runtime. Only an explicitly
+// supplied, continuously driven host can own work shared across callers.
+pub(crate) fn pump_runtime(executor: Option<&TokioHandle>) -> VortexResult<&TokioHandle> {
+    if let Some(handle) = executor
+        && handle.runtime_flavor() == RuntimeFlavor::MultiThread
+    {
+        return Ok(handle);
+    }
+    Ok(fallback_runtime()?.handle())
+}
+
 fn fallback_runtime() -> VortexResult<&'static tokio::runtime::Runtime> {
     static FALLBACK_RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     match FALLBACK_RT.get_or_init(|| {
         TokioBuilder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("scandal-io-fallback")
+            .thread_name("scandal-io")
             .enable_all()
             .build()
             .map_err(|e| e.to_string())
@@ -580,24 +627,6 @@ fn fallback_runtime() -> VortexResult<&'static tokio::runtime::Runtime> {
             "Failed to build fallback runtime for async read: {e}"
         )),
     }
-}
-
-fn spawn_fallback_pump_thread(
-    sched: Arc<IoScheduler>,
-    driver: Arc<dyn HostIoDriver>,
-    telem: Arc<SharedPumpTelemetry>,
-    stop: Arc<AtomicBool>,
-    notify: Arc<Notify>,
-) -> Option<JoinHandle<()>> {
-    ThreadBuilder::new()
-        .name("scandal-io-pump".to_owned())
-        .spawn(move || {
-            let Ok(rt) = TokioBuilder::new_current_thread().enable_all().build() else {
-                return;
-            };
-            rt.block_on(run_pump_loop(sched, driver, telem, stop, notify));
-        })
-        .ok()
 }
 
 /// RAII guard ensuring every popped [`PhysicalRead`] is completed back into [`IoScheduler`] even
@@ -628,48 +657,76 @@ impl InFlightReadGuard {
 
     fn complete(mut self, res: SharedVortexResult<ReadResult>) {
         self.completed = true;
-        self.telem
-            .on_complete_one(res.as_ref().map_or(0, |r| r.bytes.len()));
+        let nbytes = res.as_ref().map_or(0, |r| r.bytes.len());
         self.sched.complete(self.id, res);
+        self.finish(nbytes);
+    }
+
+    fn finish(&self, nbytes: usize) {
+        self.telem.on_complete_one(nbytes);
+        if self.telem.cur_in_flight.load(Ordering::Acquire) == 0 {
+            self.sched.notify_driver();
+        }
     }
 }
 
 impl Drop for InFlightReadGuard {
     fn drop(&mut self) {
         if !self.completed {
-            self.telem.on_complete_one(0);
             self.sched.complete(
                 self.id,
                 Err(Arc::new(vortex_err!(
                     "I/O pump stopped while read was in flight"
                 ))),
             );
+            self.finish(0);
         }
     }
 }
 
-struct AbortOnDrop(Vec<AbortHandle>);
+#[derive(Clone)]
+struct ReadTask {
+    id: PhysicalReadId,
+    handle: AbortHandle,
+}
+
+impl ReadTask {
+    fn cancel_unused(tasks: &mut Vec<Self>, sched: &IoScheduler) {
+        tasks.retain(|task| {
+            if task.handle.is_finished() {
+                return false;
+            }
+            // Disconnect the old read under the demand lock before asking
+            // Tokio to cancel it. New subscribers must get a fresh read.
+            if sched.retire_if_unused(task.id) {
+                task.handle.abort();
+                return false;
+            }
+            true
+        });
+    }
+}
+
+struct AbortOnDrop(Vec<ReadTask>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         for h in &self.0 {
-            h.abort();
+            h.handle.abort();
         }
     }
 }
 
 async fn run_pump_loop(
+    generation: GenerationGuard,
     sched: Arc<IoScheduler>,
     driver: Arc<dyn HostIoDriver>,
     telem: Arc<SharedPumpTelemetry>,
-    stop: Arc<AtomicBool>,
     notify: Arc<Notify>,
 ) {
-    let multi_thread_rt = TokioHandle::try_current()
-        .ok()
-        .filter(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread);
+    let GenerationGuard { pump, stop } = &generation;
     let mut spawned = AbortOnDrop(Vec::new());
-    let mut in_flight = FuturesUnordered::new();
+    let mut orphan_epoch = 0;
     let mut scratch: Vec<PhysicalRead> = Vec::with_capacity(MAX_PUMP_DRAIN_BATCH);
     let mut next_prune = MAX_PUMP_DRAIN_BATCH;
 
@@ -681,9 +738,12 @@ async fn run_pump_loop(
         telem.consume_wake_lag();
 
         // Snapshot `driver_waiter` BEFORE draining `take_reads` to close the Dekker wakeup window:
-        // any `IoScheduler::flush` occurring during or after `take_reads` bumps the epoch past
-        // `driver_waiter`, so `driver_waiter.register(...)` below is guaranteed to return `true`!
+        // any `IoScope::flush` occurring during or after `take_reads` bumps the epoch past
+        // `driver_waiter`, so waiting below will complete immediately.
         let driver_waiter: Waiter = sched.driver_waiter();
+        // A permit held outside the scheduler can be the last obstacle to
+        // dispatch. Its release advances only the budget epoch.
+        let budget_waiter = sched.budget().map(SegmentBudget::waiter);
         let sync_driver = driver.is_synchronous();
         let batch_cap = if sync_driver {
             INLINE_SYNC_TAKE_BATCH
@@ -700,7 +760,7 @@ async fn run_pump_loop(
             }
             telem.on_dispatch_batch(popped);
             if spawned.0.len() >= next_prune {
-                spawned.0.retain(|h| !h.is_finished());
+                spawned.0.retain(|h| !h.handle.is_finished());
                 next_prune = (spawned.0.len() * 2).max(MAX_PUMP_DRAIN_BATCH);
             }
             for pr in scratch.drain(..) {
@@ -712,11 +772,10 @@ async fn run_pump_loop(
                 } else {
                     let guard = InFlightReadGuard::new(&sched, &telem, id);
                     let read = guard.execute(Arc::clone(&driver), pr);
-                    if let Some(rt_handle) = &multi_thread_rt {
-                        spawned.0.push(rt_handle.spawn(read).abort_handle());
-                    } else {
-                        in_flight.push(read);
-                    }
+                    spawned.0.push(ReadTask {
+                        id,
+                        handle: tokio::spawn(read).abort_handle(),
+                    });
                 }
             }
         }
@@ -724,49 +783,52 @@ async fn run_pump_loop(
         if stop.load(Ordering::Acquire) {
             break;
         }
+        let epoch = sched.orphan_epoch();
+        if orphan_epoch != epoch {
+            orphan_epoch = epoch;
+            ReadTask::cancel_unused(&mut spawned.0, &sched);
+            if let Some(owner) = pump.upgrade() {
+                // Keep originals registered for shutdown, but never acquire a
+                // demand lock while holding the pump's lifecycle lock.
+                let mut fallback = owner.bg.lock().fallback_reads.clone();
+                ReadTask::cancel_unused(&mut fallback, &sched);
+            }
+        }
+        if telem.active_partitions.load(Ordering::Acquire) == 0
+            && telem.cur_in_flight.load(Ordering::Acquire) == 0
+            && pump
+                .upgrade()
+                .is_none_or(|owner| owner.retire_if_idle(stop))
+        {
+            break;
+        }
         if driver_waiter.has_advanced() {
             continue;
         }
 
         let notified = notify.notified();
-        tokio::pin!(notified);
-        let step_outcome = poll_fn(|cx| {
-            if stop.load(Ordering::Acquire) {
-                return Poll::Ready(None);
-            }
-            let mut drained_any = false;
-            while !in_flight.is_empty()
-                && let Poll::Ready(Some(())) = Pin::new(&mut in_flight).poll_next(cx)
-            {
-                drained_any = true;
-            }
-            if drained_any {
-                return Poll::Ready(Some(()));
-            }
-            if notified.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Some(()));
-            }
-            if driver_waiter.register(cx.waker().clone()) {
-                return Poll::Ready(Some(()));
-            }
-            Poll::Pending
-        })
-        .await;
-
-        if step_outcome.is_none() {
+        if stop.load(Ordering::Acquire) {
             break;
+        }
+        // Include seeds temporarily off the queue in a concurrent drain.
+        // Drop both registrations when a lease release or another arm wins.
+        let budget_waiter = budget_waiter.filter(|_| sched.has_waiting_demand());
+        tokio::select! {
+            biased;
+            () = notified => {}
+            () = driver_waiter.wait() => {}
+            () = async {
+                match &budget_waiter {
+                    Some(waiter) => waiter.wait().await,
+                    None => std::future::pending().await,
+                }
+            } => {}
         }
     }
 }
 
-/// RAII lease held by each [`super::PartitionStream`] sharing a [`SharedIoPump`].
-///
-/// - Dropping a single partition early decrements `active_partitions` WITHOUT canceling sibling
-///   partitions' in-flight reads!
-/// - When `active_partitions` reaches `0` (`prev == 1`), stops the background pump generation
-///   **non-blockingly** (never blocking `Stream::poll_next` AND allowing staggered subsequent
-///   `execute(p)` partitions to restart the pump cleanly!). If that partition had not finished
-///   cleanly (e.g. `LIMIT` early-drop of the last active partition), marks `Scan::cancel()`.
+/// One partition's interest in a scan. Other scans and metadata guards can
+/// share this pump without participating in this scan's cancellation decision.
 pub(crate) struct PartitionLease {
     pump: Arc<SharedIoPump>,
     scan: Arc<Scan>,
@@ -784,12 +846,30 @@ impl PartitionLease {
             return;
         }
         self.released = true;
-        let prev = self.pump.active_partitions.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 {
-            if !self.completed_cleanly {
-                self.scan.cancel();
+        let mut bg = self.pump.bg.lock();
+        let key = Arc::as_ptr(&self.scan).addr();
+        let last_for_scan = match bg.scan_leases.entry(key) {
+            Entry::Occupied(mut entry) if *entry.get() > 1 => {
+                *entry.get_mut() -= 1;
+                false
             }
-            self.pump.stop_background_nonblocking();
+            Entry::Occupied(entry) => {
+                entry.remove();
+                true
+            }
+            Entry::Vacant(_) => unreachable!("released an unregistered lease"),
+        };
+        let prev = self
+            .pump
+            .telemetry
+            .active_partitions
+            .fetch_sub(1, Ordering::AcqRel);
+        drop(bg);
+        if last_for_scan && !self.completed_cleanly {
+            self.scan.cancel();
+        }
+        if prev == 1 {
+            self.pump.active_notify.load().notify_one();
         }
     }
 }
@@ -809,35 +889,53 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use futures::future::{BoxFuture, pending};
+    use futures::future::BoxFuture;
     use tokio::runtime::Builder as TokioBuilder;
     use tokio::sync::Notify;
     use tokio::time::timeout;
     use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 
+    use vortex_array::buffer::BufferHandle;
+    use vortex_array::dtype::DType;
+    use vortex_buffer::ByteBuffer;
+
     use super::INLINE_SYNC_KICK_BUDGET;
     use crate::SharedIoPump;
+    use scandal::budget::SegmentBudget;
+    use scandal::compile::Blueprint;
+    use scandal::format::ScanRequest;
     use scandal::host::{HostIoDriver, MemoryObjectDriver};
     use scandal::io::{
         ByteRead, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead,
         Priority, ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
     };
+    use scandal::plan::ConstantLeaf;
+    use scandal::scan::{OrderMode, Scan};
 
-    // The pump initially sees a synchronous router but the actual read needs async I/O.
     #[derive(Debug, Default)]
-    struct PendingFallback(Notify);
+    struct GatedDriver {
+        fallback: bool,
+        started: Notify,
+        finish: Notify,
+    }
 
-    impl HostIoDriver for PendingFallback {
+    impl HostIoDriver for GatedDriver {
         fn is_synchronous(&self) -> bool {
-            true
+            self.fallback
         }
 
         fn execute_read<'a>(
             &'a self,
             _pr: PhysicalRead,
         ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
-            self.0.notify_one();
-            Box::pin(pending())
+            Box::pin(async {
+                self.started.notify_one();
+                self.finish.notified().await;
+                Ok(ReadResult::new(
+                    BufferHandle::new_host(ByteBuffer::full(0x55, 64)),
+                    None,
+                ))
+            })
         }
 
         fn drive_sync(&self, _scheduler: &IoScheduler, _max_batch: usize) -> usize {
@@ -845,25 +943,250 @@ mod tests {
         }
     }
 
+    fn scan_on(scheduler: &Arc<IoScheduler>) -> Arc<Scan> {
+        Arc::new(Scan::open_with_scheduler(
+            ConstantLeaf::null(DType::Null, 1).into_plan(),
+            ScanRequest::new(Arc::new(Blueprint::project_all(&DType::Null, None))),
+            Arc::clone(scheduler),
+            OrderMode::Unordered,
+        ))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn external_permit_release_resumes_parked_pump_without_a_kick() -> VortexResult<()> {
+        let budget = SegmentBudget::new(64);
+        let permit = budget.try_force_acquire(64)?;
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
+        let object = scheduler.register(ObjectSpec::nvme("blocked", Some(64)));
+        let driver = Arc::new(MemoryObjectDriver::new());
+        driver.insert(object, Bytes::from_static(&[7; 64]));
+        let pump = SharedIoPump::new(Arc::clone(&scheduler), driver);
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let _ = session.submit(
+            ReadTarget::new(object, ByteRead::range(0, 64)),
+            IoIntent::Fetch(Priority::Demand),
+        );
+        scope.flush(&mut session);
+
+        // Keep the pump on this runtime. Once this task runs again after the
+        // kick was consumed, the pump has finished its drain and parked.
+        pump.start_on(&tokio::runtime::Handle::current());
+        pump.kick();
+        let mut completions = Vec::new();
+        timeout(Duration::from_secs(2), async {
+            while pump.metrics().pump_wakes == 0 {
+                tokio::task::yield_now().await;
+            }
+            assert!(scheduler.has_formable_io());
+            let waiter = session.waiter();
+            drop(permit);
+            waiter.wait().await;
+        })
+        .await
+        .map_err(|e| vortex_err!("budget release failed to resume dispatch: {e}"))?;
+        assert_eq!(session.poll_completions(&mut completions), 1);
+        assert!(completions[0].result.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_reads_progress_across_parked_and_dropped_runtimes() -> VortexResult<()> {
+        let runtime = || {
+            TokioBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| vortex_err!("tokio runtime: {e}"))
+        };
+        for fallback in [false, true] {
+            let scheduler = Arc::new(IoScheduler::new(IoLimits::new(64, 1), None));
+            let object = scheduler.register(ObjectSpec::nvme("parked", Some(64)));
+            let driver = Arc::new(GatedDriver {
+                fallback,
+                ..Default::default()
+            });
+            let pump =
+                SharedIoPump::new(Arc::clone(&scheduler), Arc::<GatedDriver>::clone(&driver));
+            for (multi_thread, drop_runtime) in [(false, false), (false, true), (true, true)] {
+                let first = if multi_thread {
+                    TokioBuilder::new_multi_thread()
+                        .worker_threads(1)
+                        .enable_all()
+                        .build()
+                        .map_err(|e| vortex_err!("tokio runtime: {e}"))?
+                } else {
+                    runtime()?
+                };
+                let scope = scheduler.scope();
+                let mut session = scope.session();
+                first.block_on(async {
+                    let _lease = pump.acquire_lease(scan_on(&scheduler));
+                    let _ = session.submit(
+                        ReadTarget::new(object, ByteRead::range(0, 64)),
+                        IoIntent::Fetch(Priority::Demand),
+                    );
+                    scope.flush(&mut session);
+                    pump.kick();
+                    timeout(Duration::from_secs(2), driver.started.notified())
+                        .await
+                        .map_err(|e| vortex_err!("initial read stalled: {e}"))
+                })?;
+                if drop_runtime {
+                    drop(first);
+                }
+                // The first runtime will never be driven again. Keep the live
+                // demand and finish its read from an independent runtime.
+                runtime()?.block_on(async {
+                    let _lease = pump.acquire_lease(scan_on(&scheduler));
+                    pump.kick();
+                    driver.finish.notify_one();
+                    let mut completions = Vec::new();
+                    timeout(Duration::from_secs(2), async {
+                        loop {
+                            let waiter = session.waiter();
+                            if session.poll_completions(&mut completions) != 0 {
+                                break;
+                            }
+                            waiter.wait().await;
+                        }
+                    })
+                    .await
+                    .map_err(|e| vortex_err!("runtime handoff stalled: {e}"))?;
+                    assert_eq!(completions.len(), 1);
+                    assert!(completions[0].result.is_ok());
+                    Ok::<(), vortex_error::VortexError>(())
+                })?;
+            }
+            assert_eq!(pump.metrics().physical_gets, 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_generation_before_first_poll_does_not_absorb_the_next_kick() -> VortexResult<()> {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let pump = SharedIoPump::new(Arc::clone(&scheduler), Arc::new(GatedDriver::default()));
+        let _lease = pump.acquire_lease(scan_on(&scheduler));
+        let rt = TokioBuilder::new_current_thread()
+            .build()
+            .map_err(|e| vortex_err!("tokio runtime: {e}"))?;
+        let old = pump.start_on(rt.handle());
+        drop(rt);
+        assert!(!pump.is_background_active());
+        pump.kick();
+        assert!(pump.is_background_active());
+        assert!(!Arc::ptr_eq(&old, &pump.active_notify.load_full()));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn last_lease_can_hand_an_issued_read_to_a_new_scan() -> VortexResult<()> {
+        for fallback in [false, true] {
+            let scheduler = Arc::new(IoScheduler::new(IoLimits::new(64, 1), None));
+            let object = scheduler.register(ObjectSpec::nvme("handoff", Some(64)));
+            let driver = Arc::new(GatedDriver {
+                fallback,
+                ..Default::default()
+            });
+            let pump =
+                SharedIoPump::new(Arc::clone(&scheduler), Arc::<GatedDriver>::clone(&driver));
+            let issue = |scope: &scandal::io::IoScope| {
+                let mut session = scope.session();
+                let _ = session.submit(
+                    ReadTarget::new(object, ByteRead::range(0, 64)),
+                    IoIntent::Fetch(Priority::Demand),
+                );
+                scope.flush(&mut session);
+                pump.kick();
+                session
+            };
+
+            let first = pump.acquire_lease(scan_on(&scheduler));
+            // Run the orphan sweep on the test thread for a deterministic
+            // release + rejoin sequence before the sweep gets another turn.
+            pump.start_on(&tokio::runtime::Handle::current());
+            let first_scope = scheduler.scope();
+            let first_session = issue(&first_scope);
+            timeout(Duration::from_secs(2), driver.started.notified())
+                .await
+                .map_err(|e| vortex_err!("first read did not start: {e}"))?;
+
+            // No Tokio poll between the final release and the second subscription.
+            drop(first_session);
+            drop(first_scope);
+            drop(first);
+            let second = pump.acquire_lease(scan_on(&scheduler));
+            let second_scope = scheduler.scope();
+            let mut session = issue(&second_scope);
+            driver.finish.notify_one();
+            let mut completions = Vec::new();
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    let waiter = session.waiter();
+                    if session.poll_completions(&mut completions) != 0 {
+                        break;
+                    }
+                    waiter.wait().await;
+                }
+            })
+            .await
+            .map_err(|e| vortex_err!("handoff stalled: {e}"))?;
+            assert_eq!(completions.len(), 1);
+            assert!(completions[0].result.is_ok());
+            assert_eq!(pump.metrics().physical_gets, 1);
+            drop(second);
+            drop(second_scope);
+
+            // Start another read, then release its final scope after both
+            // leases have departed. The driver will never complete it itself.
+            let scan = scan_on(&scheduler);
+            let lease = pump.acquire_lease(Arc::clone(&scan));
+            let sibling = pump.acquire_lease(Arc::clone(&scan));
+            let unrelated = pump.acquire_lease(scan_on(&scheduler));
+            let scope = scheduler.scope();
+            let _session = issue(&scope);
+            timeout(Duration::from_secs(2), driver.started.notified())
+                .await
+                .map_err(|e| vortex_err!("next read did not start: {e}"))?;
+            drop(lease);
+            assert!(!scan.is_cancelled());
+            drop(sibling);
+            assert!(scan.is_cancelled());
+            drop(unrelated);
+            tokio::task::yield_now().await;
+            assert_eq!(scheduler.in_flight_reads(), 1);
+            drop(scope);
+            timeout(Duration::from_secs(2), async {
+                while pump.is_background_active() || scheduler.has_pending_io() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .map_err(|e| vortex_err!("orphaned read did not retire: {e}"))?;
+            assert_eq!(scheduler.in_flight_bytes(), 0);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn stopping_pump_cancels_pending_fallback_on_live_runtime() -> VortexResult<()> {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::new(64, 1), None));
         let object = scheduler.register(ObjectSpec::nvme("fallback", Some(64)));
-        let driver = Arc::new(PendingFallback::default());
-        let pump = SharedIoPump::new(
-            Arc::clone(&scheduler),
-            Arc::<PendingFallback>::clone(&driver),
-        );
+        let driver = Arc::new(GatedDriver {
+            fallback: true,
+            ..Default::default()
+        });
+        let pump = SharedIoPump::new(Arc::clone(&scheduler), Arc::<GatedDriver>::clone(&driver));
         let scope = scheduler.scope();
-        let mut session = scheduler.session(&scope);
+        let mut session = scope.session();
         for shutdown in [false, true] {
             let _ = session.submit(
                 ReadTarget::new(object, ByteRead::range(0, 64)),
                 IoIntent::Fetch(Priority::Demand),
             );
-            scheduler.flush(&mut session, Some(&scope));
+            scope.flush(&mut session);
             pump.kick();
-            timeout(Duration::from_secs(2), driver.0.notified())
+            timeout(Duration::from_secs(2), driver.started.notified())
                 .await
                 .map_err(|e| vortex_err!("fallback failed to start: {e}"))?;
             assert_eq!(scheduler.in_flight_reads(), 1);
@@ -873,7 +1196,9 @@ mod tests {
                 pump.stop_background_nonblocking();
             }
             timeout(Duration::from_secs(2), async {
-                while scheduler.has_pending_io() {
+                while scheduler.has_pending_io()
+                    || pump.telemetry.cur_in_flight.load(Ordering::Acquire) != 0
+                {
                     tokio::task::yield_now().await;
                 }
             })
@@ -897,20 +1222,17 @@ mod tests {
         let obj = sched.register(ObjectSpec::nvme("fallback", Some(64)));
         let pump = SharedIoPump::new(Arc::clone(&sched), Arc::new(MemoryObjectDriver::new()));
         let scope = sched.scope();
-        let mut session = sched.session(&scope);
+        let mut session = scope.session();
         let _ = session.submit(
             ReadTarget::new(obj, ByteRead::range(0, 64)),
             IoIntent::Fetch(Priority::Demand),
         );
-        sched.flush(&mut session, Some(&scope));
+        scope.flush(&mut session);
         let mut reads = Vec::new();
         assert_eq!(sched.take_reads(1, &mut reads), 1);
         assert_eq!(sched.admission().submitted_bytes, 64);
         pump.telemetry.on_dispatch_batch(1);
-        {
-            let _entered = rt.enter();
-            pump.dispatch_async_fallback(reads.remove(0));
-        }
+        pump.dispatch_fallback_on(reads.remove(0), rt.handle());
         drop(rt);
         assert_eq!(sched.admission().submitted_bytes, 0);
         assert_eq!(pump.telemetry.cur_in_flight.load(Ordering::Acquire), 0);
@@ -923,7 +1245,6 @@ mod tests {
     #[test]
     fn kick_sync_caps_inline_drain_and_completes_overflow_reads() -> VortexResult<()> {
         let rt = TokioBuilder::new_multi_thread()
-            .worker_threads(2)
             .enable_all()
             .build()
             .map_err(|e| vortex_err!("tokio runtime: {e}"))?;
@@ -943,14 +1264,14 @@ mod tests {
 
         rt.block_on(async {
             let scope = sched.scope();
-            let mut sess = sched.session(&scope);
+            let mut sess = scope.session();
             let mut builder = ReadBatchBuilder::with_capacity(total_reads);
             for i in 0..total_reads {
                 let off = u64::try_from(i * 4096).unwrap_or(0);
                 builder.add_fetch(ReadTarget::new(obj, ByteRead::range(off, 64)));
             }
             let batch = sess.submit_batch(builder, Priority::Demand);
-            sched.flush(&mut sess, Some(&scope));
+            scope.flush(&mut sess);
 
             // Single `kick()` drains `INLINE_SYNC_KICK_BUDGET` inline and hands remaining reads
             // to the background pump without losing wakeups even if the caller never kicks again!

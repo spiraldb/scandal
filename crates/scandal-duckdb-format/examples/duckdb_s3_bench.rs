@@ -257,8 +257,8 @@ async fn drive_open_on_pump(
     pump: &Arc<SharedIoPump>,
 ) -> VortexResult<DuckDbDatabase> {
     let scope = scheduler.scope();
-    let mut sess = scheduler.session(&scope);
-    let mut io_cx = IoCx::new(scheduler, &mut sess, Some(&scope));
+    let mut sess = scope.session();
+    let mut io_cx = IoCx::new(&scope, &mut sess);
     let mut fut = Box::pin(DuckDbDatabase::open_with_options(
         object_id, options, &mut io_cx,
     ));

@@ -9,8 +9,9 @@ use tokio::runtime::Handle as TokioHandle;
 use vortex_array::dtype::DType;
 
 use crate::SharedIoPump;
+use crate::shared_pump::pump_runtime;
 use scandal::budget::{HostMemoryAccountant, S3FifoCache, SegmentBudget};
-use scandal::cache::{CacheWriterGuard, ScanKvCache};
+use scandal::cache::ScanKvCache;
 use scandal::compile::Blueprint;
 use scandal::host::HostIoDriver;
 use scandal::io::{IoLimits, IoScheduler};
@@ -182,16 +183,17 @@ impl ScanRuntimeBuilder {
 
     /// Attaches a pluggable [`ScanKvCache`] for Tier-0 (`Block` in [`RuntimeIoRouter`]), Tier-1
     /// (`PredicateBitmap`), and Tier-2 (`ScanResult` / `AggregatePartial`) caching, automatically
-    /// spawning a scoped background [`crate::cache::CacheWriteDriver`] when a Tokio runtime is
-    /// available (stopped cleanly on [`ScanRuntime`] drop without closing the shared `ScanKvCache`).
+    /// spawning a scoped background [`crate::cache::CacheWriteDriver`] on the I/O executor
+    /// (stopped cleanly on [`ScanRuntime`] drop without closing the shared `ScanKvCache`).
     #[must_use]
     pub fn with_kv_cache(mut self, kv_cache: Arc<ScanKvCache>) -> Self {
         self.kv_cache = Some(kv_cache);
         self
     }
 
-    /// Supplies an explicit Tokio [`tokio::runtime::Handle`] for spawning [`ScanKvCache`]'s
-    /// scoped background writer when [`Self::build`] runs outside an active Tokio context.
+    /// Use a long-lived multithreaded host executor for shared I/O and cache
+    /// writes. Keep it running until every user of this runtime has finished.
+    /// With no handle or a current-thread handle, use the process I/O pool.
     #[must_use]
     pub fn with_tokio_handle(mut self, handle: TokioHandle) -> Self {
         self.tokio_handle = Some(handle);
@@ -238,14 +240,10 @@ impl ScanRuntimeBuilder {
         let kv_block_size = block_cache_pair
             .as_ref()
             .map_or(DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES, |(_, b)| *b);
-        let writer_guard: Arc<Mutex<Option<CacheWriterGuard>>> = Arc::new(Mutex::new(None));
-        if let Some(kv) = &self.kv_cache
-            && let Some(rt_handle) = self
-                .tokio_handle
-                .or_else(|| TokioHandle::try_current().ok())
-        {
-            *writer_guard.lock() = Some(kv.spawn_scoped_background_writer(&rt_handle));
-        }
+        let writer_guard = self.kv_cache.as_ref().and_then(|kv| {
+            let executor = pump_runtime(self.tokio_handle.as_ref()).ok()?;
+            Some(kv.spawn_scoped_background_writer(executor))
+        });
         let kv_router_pair = self
             .kv_cache
             .as_ref()
@@ -254,11 +252,11 @@ impl ScanRuntimeBuilder {
             block_cache_pair.clone(),
             kv_router_pair,
             Arc::downgrade(&scheduler),
-            Some(Arc::clone(&writer_guard)),
         ));
-        let pump = SharedIoPump::new(
+        let pump = SharedIoPump::with_executor(
             Arc::clone(&scheduler),
             Arc::clone(&io_router) as Arc<dyn HostIoDriver>,
+            self.tokio_handle,
         );
 
         let empty_plan = Arc::new(Plan::Empty { dtype: DType::Null });

@@ -110,8 +110,8 @@ fn expand_files(bencher: Bencher<'_, '_>, files: usize) {
         .with_inputs(|| directory(files, &objects, &format))
         .bench_local_values(|plan| {
             let scope = scheduler.scope();
-            let mut session = scheduler.session(&scope);
-            let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+            let mut session = scope.session();
+            let mut io = IoCx::new(&scope, &mut session);
             plan.expand_files(&request, &mut io, 16)
                 .now_or_never()
                 .expect("stub files expand without waiting")

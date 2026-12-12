@@ -310,8 +310,8 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
 
     let (_, plan) = {
         let scope = scheduler.scope();
-        let mut io_sess = scheduler.session(&scope);
-        let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+        let mut io_sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut io_sess);
         let builder = VortexPlanBuilder::new(session.clone(), obj)
             .with_target_morsel_rows(Some(ZONE_ROWS as u64));
         let mut fut = std::pin::pin!(builder.open_pruned_sans_io(

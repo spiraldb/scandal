@@ -478,11 +478,11 @@ fn open_sans_io_preloads_tail_and_announces_coalesced_reads() -> VortexResult<()
         let builder = VortexPlanBuilder::new(session.clone(), obj_id).with_target_morsel_rows(None);
 
         let open_scope = scheduler.scope();
-        let mut open_sess = scheduler.session(&open_scope);
+        let mut open_sess = open_scope.session();
         let mut open_gets = 0usize;
         let plan = {
             let mut open_fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&open_scope));
+                let mut io_cx = IoCx::new(&open_scope, &mut open_sess);
                 builder.open_sans_io(None, &mut io_cx).await
             });
             loop {
@@ -557,10 +557,10 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         let obj_id = scheduler.register(ObjectSpec::nvme("vx-agg", Some(file_bytes.len() as u64)));
         let builder = VortexPlanBuilder::new(session.clone(), obj_id).with_initial_read_size(4096);
         let open_scope = scheduler.scope();
-        let mut open_sess = scheduler.session(&open_scope);
+        let mut open_sess = open_scope.session();
         let plan = {
             let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&open_scope));
+                let mut io_cx = IoCx::new(&open_scope, &mut open_sess);
                 builder
                     .open_sans_io(Some(file_bytes.len() as u64), &mut io_cx)
                     .await
@@ -640,7 +640,7 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         )?);
         let pruned_plan = {
             let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&open_scope));
+                let mut io_cx = IoCx::new(&open_scope, &mut open_sess);
                 builder
                     .open_pruned_sans_io(
                         Some(file_bytes.len() as u64),
@@ -731,8 +731,8 @@ fn uniform_prebuilt_zone_pruner_tracks_per_column_satisfiable_cols() -> VortexRe
             Some(bytes.len() as u64),
         ));
         let scope = scheduler.scope();
-        let mut io_sess = scheduler.session(&scope);
-        let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+        let mut io_sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut io_sess);
 
         // Filter: `k >= 8192 AND v < 50`:
         // - `k >= 8192` falsifies zone 0 (`[0..8192)`) and SATISFIES zones 1 & 2 -> `FieldId(0)` IS satisfiable!

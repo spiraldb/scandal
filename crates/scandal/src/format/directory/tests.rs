@@ -102,8 +102,8 @@ fn int(nullability: Nullability) -> DType {
 fn expand(plan: &Arc<Plan>, kept: &Arc<CountKept>) -> VortexResult<Arc<Plan>> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
-    let mut session = scheduler.session(&scope);
-    let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
     let mut request = ScanRequest::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
     request.keep_opened = Some(Arc::clone(kept) as Arc<dyn KeepOpened>);
     plan.expand_files(&request, &mut io, 4)

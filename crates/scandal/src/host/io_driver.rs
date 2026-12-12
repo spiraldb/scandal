@@ -613,7 +613,7 @@ mod tests {
     fn cancelling_async_drive_releases_all_submitted_reads() {
         let scheduler = Arc::new(IoScheduler::default());
         let scope = scheduler.scope();
-        let mut session = scheduler.session(&scope);
+        let mut session = scope.session();
         let mut objects = Vec::new();
         for path in ["pending-a", "pending-b"] {
             let object = scheduler.register(ObjectSpec::nvme(path, Some(64)));
@@ -623,7 +623,7 @@ mod tests {
                 IoIntent::Fetch(Priority::Demand),
             );
         }
-        scheduler.flush(&mut session, Some(&scope));
+        scope.flush(&mut session);
         let mut drive = PendingDriver.drive_async(&scheduler, 2);
         assert!(
             drive

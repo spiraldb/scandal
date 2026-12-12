@@ -56,7 +56,7 @@ use vortex_session::registry::CachedId;
 
 pub use super::unnest::{UnnestNullHandling, UnnestSpec};
 pub use crate::io::IoRequest;
-use crate::io::{IoScheduler, IoScope, IoSession, ReadTarget};
+use crate::io::{IoScheduler, IoScope, IoSession, ReadBatch, ReadTarget};
 pub use crate::kernel::{RowSet, SortOrder};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::Plan;
@@ -535,24 +535,18 @@ impl From<FieldPathSet> for ColMask {
 /// Plan-facing I/O context passed to async plug-in methods.
 #[derive(Debug)]
 pub struct IoCx<'a> {
-    scheduler: &'a Arc<IoScheduler>,
+    scope: &'a IoScope,
     session: &'a mut IoSession,
-    scope: Option<&'a IoScope>,
     late_mat_gate: crate::kernel::LateMatCostGate,
 }
 
 impl<'a> IoCx<'a> {
-    /// Creates a new `IoCx`.
+    /// Borrow the issuing scope and its session for a format operation.
     #[must_use]
-    pub fn new(
-        scheduler: &'a Arc<IoScheduler>,
-        session: &'a mut IoSession,
-        scope: Option<&'a IoScope>,
-    ) -> Self {
+    pub fn new(scope: &'a IoScope, session: &'a mut IoSession) -> Self {
         Self {
-            scheduler,
-            session,
             scope,
+            session,
             late_mat_gate: crate::kernel::LateMatCostGate::new(),
         }
     }
@@ -571,13 +565,13 @@ impl<'a> IoCx<'a> {
     /// Returns the `IoScheduler`.
     #[must_use]
     pub fn scheduler(&self) -> &Arc<IoScheduler> {
-        self.scheduler
+        self.scope.scheduler()
     }
 
     /// Returns the format-agnostic scan-global [`crate::io::MetadataCache`].
     #[must_use]
     pub fn metadata_cache(&self) -> &Arc<crate::io::MetadataCache> {
-        self.scheduler.metadata_cache()
+        self.scheduler().metadata_cache()
     }
 
     /// Returns a mutable reference to the worker's `IoSession`.
@@ -585,15 +579,36 @@ impl<'a> IoCx<'a> {
         self.session
     }
 
-    /// Returns the optional `IoScope`.
-    #[must_use]
-    pub fn scope(&self) -> Option<&IoScope> {
-        self.scope
+    /// Publish all staged operations to the owning scope.
+    pub fn flush(&mut self) {
+        self.scope.flush(self.session);
     }
 
-    /// Flushes staged submits and releases on `self.session` into `self.scheduler` (retaining under `self.scope`).
-    pub fn flush(&mut self) {
-        self.scheduler.flush(self.session, self.scope);
+    /// Stage and publish a batch now. The returned batch owns its completion
+    /// slots, leaving the context available to issue independent reads.
+    /// Buffers are returned in request order, without retaining them in the scope.
+    pub fn submit_fetch<T: IntoIterator<Item = ReadTarget>>(
+        &mut self,
+        targets: T,
+        priority: crate::io::Priority,
+    ) -> ReadBatch {
+        self.submit_fetches(targets, priority, false)
+    }
+
+    fn submit_fetches<T: IntoIterator<Item = ReadTarget>>(
+        &mut self,
+        targets: T,
+        priority: crate::io::Priority,
+        retain: bool,
+    ) -> ReadBatch {
+        let targets = targets.into_iter();
+        let mut builder = crate::io::ReadBatchBuilder::with_capacity(targets.size_hint().0);
+        for target in targets {
+            builder.add_fetch_retained(target, retain);
+        }
+        let batch = self.session.submit_batch(builder, priority);
+        self.flush();
+        batch
     }
 
     /// Submits `targets` as `Demand` fetches, flushes on `self.session` under `self.scope`,
@@ -628,37 +643,16 @@ impl<'a> IoCx<'a> {
         if targets.is_empty() {
             return Ok(ReadBuffers::empty());
         }
-        let mut builder = crate::io::ReadBatchBuilder::with_capacity(targets.len());
-        for &target in &targets {
-            builder.add_fetch_retained(target, retain_in_scope);
-        }
-        let batch = self.session.submit_batch(builder, priority);
-        self.flush();
-        let handles = std::future::poll_fn(|cx| {
-            loop {
-                match batch.poll() {
-                    crate::io::ReadBatchStep::Ready(Ok(bufs)) => {
-                        return std::task::Poll::Ready(Ok(bufs));
-                    }
-                    crate::io::ReadBatchStep::Ready(Err(err)) => {
-                        return std::task::Poll::Ready(Err(vortex_err!("{err}")));
-                    }
-                    crate::io::ReadBatchStep::Blocked(waiter) => {
-                        if waiter.register(cx.waker().clone()) {
-                            continue;
-                        }
-                        return std::task::Poll::Pending;
-                    }
-                }
-            }
-        })
-        .await?;
+        let handles = self
+            .submit_fetches(targets.iter().copied(), priority, retain_in_scope)
+            .wait()
+            .await?;
         let entries = targets
             .into_iter()
             .zip(handles)
             .map(|(mut target, handle)| {
                 if let crate::io::ByteRead::Suffix { len } = target.read
-                    && let Some(total_len) = self.scheduler.object_len(target.object)
+                    && let Some(total_len) = self.scheduler().object_len(target.object)
                 {
                     let actual_len = u64::from(len).min(total_len);
                     let offset = total_len - actual_len;

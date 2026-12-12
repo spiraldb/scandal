@@ -217,12 +217,12 @@ fn open_vortex_runs_on_shared_scheduler(
     let mut runs = Vec::with_capacity(files.len());
     for (_name, oid, sz) in obj_ids {
         let scope = scheduler.scope();
-        let mut io_sess = scheduler.session(&scope);
+        let mut io_sess = scope.session();
         let builder = VortexPlanBuilder::new(session.clone(), oid)
             .with_initial_read_size(512)
             .with_target_morsel_rows(None);
         let mut fut = Box::pin(async {
-            let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+            let mut io_cx = IoCx::new(&scope, &mut io_sess);
             builder.open_sans_io(Some(sz), &mut io_cx).await
         });
         let (footer, plan) = vx_block_on(|_h| async {

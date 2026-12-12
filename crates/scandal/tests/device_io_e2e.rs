@@ -608,7 +608,7 @@ mod tests {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let obj = scheduler.register(ObjectSpec::nvme("device-alignment.bin", Some(8)));
         let scope = scheduler.scope();
-        let mut session = scheduler.session(&scope);
+        let mut session = scope.session();
         let device = DeviceId(0);
         let placement = MemoryPlacement::Device(device);
         let weak = ReadTarget::new(obj, ByteRead::range(0, 8));
@@ -628,12 +628,12 @@ mod tests {
         assert!(!carried.ensure_subrange_entry(&strong));
 
         session.submit_placed(weak, IoIntent::Prefetch, placement);
-        scheduler.flush(&mut session, Some(&scope));
+        scope.flush(&mut session);
         let mut reads = Vec::new();
         assert_eq!(scheduler.take_reads(1, &mut reads), 1);
         scheduler.complete(reads[0].id, Ok(ReadResult::new(handle, None)));
         session.submit_placed(strong.target, strong.intent, placement);
-        scheduler.flush(&mut session, Some(&scope));
+        scope.flush(&mut session);
         let mut done = Vec::new();
         assert_eq!(session.poll_completions(&mut done), 1);
         let buffer = done[0].result.as_ref().map_err(|e| vortex_err!("{e}"))?;
@@ -648,18 +648,18 @@ mod tests {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let object = scheduler.register(ObjectSpec::nvme("device-upgrade.bin", Some(8)));
         let scope = scheduler.scope();
-        let mut session = scheduler.session(&scope);
+        let mut session = scope.session();
         let placement = MemoryPlacement::Device(DeviceId(0));
         let demand = IoIntent::Fetch(Priority::Demand);
         let weak = ReadTarget::new(object, ByteRead::range(0, 8));
         let strong = ReadTarget::new(object, ByteRead::range_aligned(0, 8, Alignment::new(128)));
         let id = session.submit_placed(weak, demand, placement);
-        scheduler.flush(&mut session, Some(&scope));
+        scope.flush(&mut session);
         let mut reads = Vec::new();
         assert_eq!(scheduler.take_reads(1, &mut reads), 1);
         session.submit_placed(strong, IoIntent::Announce, placement);
         session.submit_placed(strong, demand, placement);
-        scheduler.flush(&mut session, Some(&scope));
+        scope.flush(&mut session);
         let copies = Arc::new(AtomicUsize::new(0));
         let bytes = MockDeviceBuffer::new(
             DeviceId(0),
@@ -695,7 +695,7 @@ mod tests {
         driver.insert(obj, payload.clone());
 
         let scope = scheduler.scope();
-        let mut session = scheduler.session(&scope);
+        let mut session = scope.session();
 
         // 1. Adjacent Host [0..1024) + Device(0) [1024..2048) MUST NOT coalesce!
         let id_host = session.submit_placed(
@@ -726,7 +726,7 @@ mod tests {
             IoIntent::Fetch(Priority::Demand),
             MemoryPlacement::Device(DeviceId(1)),
         );
-        scheduler.flush(&mut session, Some(&scope));
+        scope.flush(&mut session);
 
         let mut phys = Vec::new();
         scheduler.take_reads(16, &mut phys);
@@ -852,7 +852,7 @@ mod tests {
         driver.insert(host_obj, vec![0xAA; 16_384]);
 
         let scope = scheduler.scope();
-        let mut session = scheduler.session(&scope);
+        let mut session = scope.session();
 
         for &obj in &dev_objs {
             let _ = session.submit_placed(
@@ -866,7 +866,7 @@ mod tests {
             IoIntent::Fetch(Priority::Demand),
             MemoryPlacement::Host,
         );
-        scheduler.flush(&mut session, Some(&scope));
+        scope.flush(&mut session);
 
         let mut wave1 = Vec::new();
         scheduler.take_reads(16, &mut wave1);
@@ -957,7 +957,7 @@ mod tests {
             IoIntent::Fetch(Priority::Demand),
             MemoryPlacement::Device(DeviceId(0)),
         );
-        scheduler.flush(&mut session, Some(&scope));
+        scope.flush(&mut session);
 
         let mut wave3 = Vec::new();
         scheduler.take_reads(16, &mut wave3);
@@ -1082,13 +1082,13 @@ mod tests {
 
         // Verify `ByteRead::Suffix` resolves `reader.size()` once and returns `BufferHandle::Device` zero-copy.
         let scope = scheduler_a.scope();
-        let mut sess = scheduler_a.session(&scope);
+        let mut sess = scope.session();
         let tail_id = sess.submit_placed(
             ReadTarget::new(obj_a, ByteRead::suffix(16)),
             IoIntent::Fetch(Priority::Pioneer),
             MemoryPlacement::Device(DeviceId(0)),
         );
-        scheduler_a.flush(&mut sess, Some(&scope));
+        scope.flush(&mut sess);
         let mut prs = Vec::new();
         scheduler_a.take_reads(4, &mut prs);
         assert_eq!(prs.len(), 1);

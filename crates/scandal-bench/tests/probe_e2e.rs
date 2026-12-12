@@ -273,9 +273,9 @@ fn open_plan(
         .ok_or_else(|| vortex_err!("object {obj_id:?} is not registered"))?;
     let (_, plan) = futures::executor::block_on(async {
         let scope = scheduler.scope();
-        let mut io_sess = scheduler.session(&scope);
+        let mut io_sess = scope.session();
         let mut fut = Box::pin(async {
-            let mut io_cx = IoCx::new(scheduler, &mut io_sess, Some(&scope));
+            let mut io_cx = IoCx::new(&scope, &mut io_sess);
             open_planned(
                 format,
                 &spec,

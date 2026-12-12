@@ -580,9 +580,9 @@ async fn bench_semi_join_vortex(
         // Open Vortex footer + decode `ZonedLayout` spans once on the shared `IoScheduler`.
         let (dtype, plan, zone_spans) = {
             let scope = scheduler.scope();
-            let mut sess = scheduler.session(&scope);
+            let mut sess = scope.session();
             let mut open_fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
+                let mut io_cx = IoCx::new(&scope, &mut sess);
                 open_vortex_plan(&spec, session, Some(8_192), &mut io_cx).await
             });
             let (footer, plan) = drive_vortex_open_loop(
@@ -595,15 +595,13 @@ async fn bench_semi_join_vortex(
             )
             .await?;
 
-            let mut z_sess = scheduler.session(&scope);
+            let mut z_sess = scope.session();
             let spans_opt = if let Some(meta_fetch) = VortexSemiJoinZones::start_load(
                 &footer,
                 FieldId(0),
                 obj_id,
                 session,
-                &scheduler,
-                &mut z_sess,
-                &scope,
+                &mut IoCx::new(&scope, &mut z_sess),
             )? {
                 let handle = loop {
                     match meta_fetch.batch.poll() {
@@ -740,9 +738,9 @@ async fn bench_semi_join_parquet(
         #[allow(clippy::type_complexity)]
         let (plan, spans): (Arc<Plan>, Vec<(Range<u64>, ZoneKeySpan<i64>)>) = {
             let scope = scheduler.scope();
-            let mut sess = scheduler.session(&scope);
+            let mut sess = scope.session();
             let meta_fut = async {
-                let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
+                let mut io_cx = IoCx::new(&scope, &mut sess);
                 let file = ParquetFile::open(&spec, session.clone(), &mut io_cx).await?;
                 let spans = ParquetStatsExtractor::extract_semi_join_spans_for_row_groups::<i64>(
                     file.metadata(),
@@ -1039,9 +1037,9 @@ async fn bench_full_scan_vortex(
         };
         let (dtype, plan) = {
             let scope = scheduler.scope();
-            let mut sess = scheduler.session(&scope);
+            let mut sess = scope.session();
             let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
+                let mut io_cx = IoCx::new(&scope, &mut sess);
                 open_vortex_plan(&spec, session, None, &mut io_cx).await
             });
             let (footer, plan) = drive_vortex_open_loop(
@@ -1137,9 +1135,9 @@ async fn bench_full_scan_parquet(
         };
         let plan = {
             let scope = scheduler.scope();
-            let mut sess = scheduler.session(&scope);
+            let mut sess = scope.session();
             let fut = async {
-                let mut io_cx = IoCx::new(&scheduler, &mut sess, Some(&scope));
+                let mut io_cx = IoCx::new(&scope, &mut sess);
                 let file = ParquetFile::open(&spec, session.clone(), &mut io_cx).await?;
                 let blueprint = Blueprint::compile(file.dtype(), None, proj_mask.clone())?;
                 let request = ScanRequest::new(Arc::new(blueprint)).with_tuning(ScanTuning {
@@ -1161,7 +1159,7 @@ async fn bench_full_scan_parquet(
         };
 
         let retain_scope = scheduler.scope();
-        let mut retain_sess = scheduler.session(&retain_scope);
+        let mut retain_sess = retain_scope.session();
         let mut reqs = Vec::new();
         collect_announce_reads(&plan, &proj_mask, &mut reqs)?;
         if is_cloud {
@@ -1175,7 +1173,7 @@ async fn bench_full_scan_parquet(
                 let _ = retain_sess.submit(r.target, IoIntent::Prefetch);
             }
         }
-        scheduler.flush(&mut retain_sess, Some(&retain_scope));
+        retain_scope.flush(&mut retain_sess);
 
         let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
@@ -1667,19 +1665,16 @@ async fn bench_scandal_merge(
 
         // Open all 8 SST footers concurrently in 1 wave through the shared `IoScheduler`!
         let open_scope = scheduler.scope();
-        let mut sess_vec: Vec<_> = (0..NUM_SST_RUNS)
-            .map(|_| scheduler.session(&open_scope))
-            .collect();
+        let mut sess_vec: Vec<_> = (0..NUM_SST_RUNS).map(|_| open_scope.session()).collect();
         let vortex_runs = {
             let mut open_futs = Vec::with_capacity(NUM_SST_RUNS);
             for (i, sess_i) in sess_vec.iter_mut().enumerate() {
                 let id = obj_ids[i];
                 let spec = &specs[i];
                 let vx_s = session.clone();
-                let sched_r = &scheduler;
                 let scope_r = &open_scope;
                 open_futs.push(Box::pin(async move {
-                    let mut io_cx = IoCx::new(sched_r, sess_i, Some(scope_r));
+                    let mut io_cx = IoCx::new(scope_r, sess_i);
                     let (footer, plan) =
                         open_vortex_plan(spec, &vx_s, Some(ZONE_LEN as u64), &mut io_cx).await?;
                     Ok::<VortexMergeRun, vortex::error::VortexError>(VortexMergeRun {
@@ -1857,28 +1852,9 @@ impl DeleteSource for LazyObjectPuffinDvSource {
             .fetch_add(u64::from(self.dv_len), Ordering::SeqCst);
         let surv_clone = surviving.clone();
         let target = ReadTarget::new(self.dv_object_id, ByteRead::range(0, self.dv_len));
-        let mut b = ReadBatchBuilder::with_capacity(1);
-        b.add_fetch(target);
-        let batch = io.session_mut().submit_batch(b, Priority::Pioneer);
-        let sched = Arc::clone(io.scheduler());
-        sched.flush(io.session_mut(), None);
-
+        let batch = io.submit_fetch([target], Priority::Pioneer);
         Box::pin(async move {
-            let handles = poll_fn(|cx| match batch.poll() {
-                ReadBatchStep::Ready(res) => Poll::Ready(res),
-                ReadBatchStep::Blocked(w) => {
-                    if w.register(cx.waker().clone()) {
-                        match batch.poll() {
-                            ReadBatchStep::Ready(res) => Poll::Ready(res),
-                            ReadBatchStep::Blocked(_) => Poll::Pending,
-                        }
-                    } else {
-                        Poll::Pending
-                    }
-                }
-            })
-            .await
-            .map_err(|e| vortex::error::vortex_err!("{e}"))?;
+            let handles = batch.wait().await?;
             let host = handles
                 .first()
                 .and_then(|h| h.as_host_opt())
@@ -2079,18 +2055,18 @@ async fn bench_puffin_dv_vortex_nvme(
         // Fetch `.puffin` DV blob + Vortex footer in 1 concurrent wave through `IoScheduler`!
         let (dtype, raw_plan, dv_rowset) = {
             let scope = scheduler.scope();
-            let mut dv_sess = scheduler.session(&scope);
+            let mut dv_sess = scope.session();
             let mut dv_b = ReadBatchBuilder::with_capacity(1);
             dv_b.add_fetch(ReadTarget::new(
                 dv_id,
                 ByteRead::range(0, u32::try_from(dv_size).unwrap_or(u32::MAX)),
             ));
             let dv_batch = dv_sess.submit_batch(dv_b, Priority::Pioneer);
-            scheduler.flush(&mut dv_sess, Some(&scope));
+            scope.flush(&mut dv_sess);
 
-            let mut vx_sess = scheduler.session(&scope);
+            let mut vx_sess = scope.session();
             let mut open_fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scheduler, &mut vx_sess, Some(&scope));
+                let mut io_cx = IoCx::new(&scope, &mut vx_sess);
                 open_vortex_plan(&vx_spec, session, None, &mut io_cx).await
             });
 

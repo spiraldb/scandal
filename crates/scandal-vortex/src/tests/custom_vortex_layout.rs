@@ -604,12 +604,12 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
         }));
 
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    let obj_id = scheduler.register(ObjectSpec {
-        len: Some(vx_bytes.len() as u64),
-        concurrency: 4,
-        coalesce: None,
-        identity: ObjectIdentity::named("custom_vx_layout"),
-    });
+    let obj_id = scheduler.register(ObjectSpec::new(
+        ObjectIdentity::named("custom_vx_layout"),
+        4,
+        None,
+        Some(vx_bytes.len() as u64),
+    ));
     let driver = Arc::new(MemoryObjectDriver::new());
     driver.insert(obj_id, vx_bytes.clone());
 

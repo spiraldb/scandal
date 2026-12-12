@@ -30,10 +30,9 @@ use scandal::compile::Blueprint;
 use scandal::format::{
     OrderedScanHint, PrunedZones, ScanNeeds, ScanRequest, ScanTuning, ZoneOrderHint,
 };
-use scandal::io::{IoIntent, IoLimits, IoScheduler};
 use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan};
 use scandal::scan::{OrderMode, ScanAdmission};
-use scandal_tokio::SharedIoPump;
+
 use tokio::sync::OnceCell;
 use vortex_array::dtype::DType;
 use vortex_arrow::ArrowSessionExt;
@@ -45,8 +44,7 @@ use crate::expr::{
     remap_physical_expr_to_table, translate_physical_expr,
 };
 use crate::provider::{
-    ScandalStorage, ScandalTable, ScandalTableConfig, build_schema_statistics,
-    register_storage_objects, register_storage_objects_with_runtime, vortex_to_df_err,
+    ScandalStorage, ScandalTable, ScandalTableConfig, build_schema_statistics, vortex_to_df_err,
 };
 
 // Combined `scandal` worker telemetry and `SharedIoPump` I/O wake-lag diagnostics for a [`ScandalExec`].
@@ -199,7 +197,7 @@ impl ScandalExec {
 
         Ok(Self {
             table,
-            storage,
+            storage: storage.bind(config.runtime.as_ref()),
             table_schema,
             projected_schema,
             sorted_projected_schema,
@@ -269,6 +267,15 @@ impl ScandalExec {
     /// Attaches a shared process-wide [`ScanRuntime`] to this `ScandalExec`.
     #[must_use]
     pub fn with_runtime(mut self, runtime: Arc<ScanRuntime>) -> Self {
+        if self.init_exec.get().is_some() {
+            self = self.fresh_clone();
+        }
+        self.storage = self.storage.bind(Some(&runtime));
+        self.kv_cache = self
+            .config
+            .kv_cache
+            .clone()
+            .or_else(|| runtime.kv_cache().cloned());
         self.config = self.config.with_runtime(runtime);
         self
     }
@@ -282,6 +289,9 @@ impl ScandalExec {
     /// Attaches a pluggable [`ScanKvCache`] forwarded directly to core `scandal`.
     #[must_use]
     pub fn with_kv_cache(mut self, kv_cache: Arc<ScanKvCache>) -> Self {
+        if self.init_exec.get().is_some() {
+            self = self.fresh_clone();
+        }
         self.kv_cache = Some(Arc::clone(&kv_cache));
         self.config = self.config.with_kv_cache(kv_cache);
         self
@@ -352,7 +362,7 @@ impl ScandalExec {
             return ScandalExecTelemetry::default();
         };
         let scan = state.telemetry();
-        let pump = state.pump.metrics();
+        let pump = state.io.pump.metrics();
         self.global_counters.sync_from(&scan, &pump);
         ScandalExecTelemetry { scan, pump }
     }
@@ -688,8 +698,7 @@ impl ScandalExec {
         }
     }
 
-    /// Plans the table for one scan, attaching per-zone statistics for `extra_zone_cols` and
-    /// optionally using 1-zone morsels.
+    /// Plans the table for one scan with per-zone statistics for `extra_zone_cols`.
     #[cfg(test)]
     pub(crate) async fn open_plan_with_zone_cols(
         &self,
@@ -856,50 +865,20 @@ impl ScandalExec {
             }
         }
 
-        let coalesce = if self.with_row_address
-            && self.config.coalesce.is_none()
-            && matches!(self.storage, ScandalStorage::LocalFiles { .. })
-        {
-            Some(scandal::io::CoalesceConfig::point_probe())
-        } else {
-            self.config.effective_coalesce(&self.storage)
-        };
+        let coalesce =
+            if self.with_row_address && self.config.coalesce.is_none() && self.storage.is_local() {
+                Some(scandal::io::CoalesceConfig::point_probe())
+            } else {
+                self.config.effective_coalesce(&self.storage)
+            };
         // Coalescing controls which address gaps the host can bridge. Use
         // the same backend classification as scheduler limits for defaults.
         let local = self.storage.is_local();
-        let rt_opt = self.config.runtime.clone();
-        let _rt_guard = rt_opt.as_ref().map(|rt| rt.acquire_io_guard());
-
-        let scheduler = if let Some(ref rt) = rt_opt {
-            Arc::clone(rt.scheduler())
-        } else {
-            let effective_limits = if let Some(limits) = self.config.io_limits {
-                limits
-            } else if local {
-                IoLimits::unlimited()
-            } else {
-                let nfiles = self.storage.num_files().max(1);
-                if nfiles > 1 {
-                    let bdp_bytes = (nfiles.min(32) * 32 * 1024 * 1024).max(128 * 1024 * 1024);
-                    IoLimits::new(bdp_bytes, 192)
-                } else {
-                    IoLimits::default()
-                }
-            };
-            Arc::new(IoScheduler::new(
-                effective_limits,
-                self.config.build_budget(),
-            ))
-        };
-
+        let _rt_guard = self.config.runtime.as_ref().map(|rt| rt.acquire_io_guard());
+        let io = self.storage.io(&self.config, coalesce);
+        let scheduler = io.scheduler();
+        let pump = &io.pump;
         if open_dyn.always_false {
-            let pump = if let Some(ref rt) = rt_opt {
-                Arc::clone(rt.pump())
-            } else {
-                let (io_driver, _) = register_storage_objects(&self.storage, &scheduler, coalesce)
-                    .map_err(vortex_to_df_err)?;
-                SharedIoPump::new(Arc::clone(&scheduler), io_driver)
-            };
             let empty_plan = Arc::new(Plan::Empty {
                 dtype: schema_fallback_dtype,
             });
@@ -915,8 +894,7 @@ impl ScandalExec {
                 predicates: all_preds,
                 request: Arc::new(ScanRequest::new(blueprint).with_pruned(pruned)),
                 open_cols,
-                scheduler,
-                pump,
+                io,
             });
         }
 
@@ -951,21 +929,6 @@ impl ScandalExec {
             file_request = file_request.with_index_probes(index_probes);
         }
         let file_request = Arc::new(file_request);
-        // Every object is registered before any file opens, so a file opened by the scan finds
-        // its object's spec even when it opens after execution begins.
-        let (pump, _) = if let Some(ref rt) = rt_opt {
-            let specs = register_storage_objects_with_runtime(&self.storage, rt, coalesce)
-                .map_err(vortex_to_df_err)?;
-            (Arc::clone(rt.pump()), specs)
-        } else {
-            let (io_driver, obj_specs) =
-                register_storage_objects(&self.storage, &scheduler, coalesce)
-                    .map_err(vortex_to_df_err)?;
-            (
-                SharedIoPump::new(Arc::clone(&scheduler), io_driver),
-                obj_specs,
-            )
-        };
         // Exact lazy directories build a concat of direct lazy file nodes for multiple
         // files. Only those runs share admission across partitions.
         let footer_budget = self.config.lazy_footer_concurrency.max(1);
@@ -989,8 +952,7 @@ impl ScandalExec {
                 predicates: all_preds,
                 request: file_request,
                 open_cols,
-                scheduler,
-                pump,
+                io,
             });
         }
         let planner = Arc::new(
@@ -1009,9 +971,9 @@ impl ScandalExec {
 
         let all_file_plans = {
             let io_scope = scheduler.scope();
-            let mut io_session = scheduler.session(&io_scope);
-            let mut io_cx = IoCx::new(&scheduler, &mut io_session, Some(&io_scope));
-            planner.plan(self.table.plan(), &mut io_cx, &pump).await?
+            let mut io_session = io_scope.session();
+            let mut io_cx = IoCx::new(&io_scope, &mut io_session);
+            planner.plan(self.table.plan(), &mut io_cx, pump).await?
         };
         let fallback_dtype = all_file_plans
             .first()
@@ -1065,7 +1027,7 @@ impl ScandalExec {
 
         if let Some((sort_col, sort_opts)) = self.zone_sort_order {
             root_plan =
-                reorder_plan_zones_for_topk(root_plan, sort_col, sort_opts, &scheduler, &pump)
+                reorder_plan_zones_for_topk(root_plan, sort_col, sort_opts, scheduler, pump)
                     .await
                     .map_err(vortex_to_df_err)?;
         }
@@ -1076,8 +1038,7 @@ impl ScandalExec {
             parts,
             request,
             open_cols,
-            scheduler,
-            pump,
+            io,
         })
     }
 
@@ -1093,7 +1054,7 @@ impl ScandalExec {
             )
             .await?;
         let root_plan = opened.input.root();
-        let scheduler = &opened.scheduler;
+        let scheduler = opened.io.scheduler();
         let open_cols = &opened.open_cols;
         let should_announce = matches!(opened.input, ScanInput::Direct(_))
             && !self.storage.is_local()
@@ -1109,27 +1070,15 @@ impl ScandalExec {
             && self.config.segment_budget_bytes.is_none();
         let announce_scope = if should_announce {
             let scope = scheduler.scope();
-            let mut announce_session = scheduler.session(&scope);
-            let _ = announce_generic_plan_reads(
+            let staged = announce_generic_plan_reads(
                 root_plan,
                 open_cols,
-                scheduler,
-                &mut announce_session,
                 &scope,
-            );
-            if should_cloud_prefetch_all {
-                let staged = stage_generic_plan_reads(
-                    root_plan,
-                    open_cols,
-                    IoIntent::Prefetch,
-                    scheduler,
-                    &mut announce_session,
-                    &scope,
-                )
-                .unwrap_or(0);
-                if staged > 0 {
-                    opened.pump.kick();
-                }
+                should_cloud_prefetch_all,
+            )
+            .unwrap_or(0);
+            if should_cloud_prefetch_all && staged > 0 {
+                opened.io.pump.kick();
             }
             Some(scope)
         } else {
@@ -1154,7 +1103,7 @@ impl ScandalExec {
         Ok(SharedScanState {
             scan: Mutex::new(Some(scan)),
             final_telemetry: Mutex::new(None),
-            pump: opened.pump,
+            io: opened.io,
             announce_scope: Mutex::new(announce_scope),
         })
     }
@@ -1441,7 +1390,7 @@ impl ExecutionPlan for ScandalExec {
         let shared_state = Arc::clone(&self.shared_state.lock());
         if let Some(state) = shared_state.get() {
             self.global_counters
-                .sync_from(&state.telemetry(), &state.pump.metrics());
+                .sync_from(&state.telemetry(), &state.io.pump.metrics());
         }
         Some(self.metrics.clone_inner())
     }
@@ -1505,7 +1454,8 @@ impl ExecutionPlan for ScandalExec {
             let inner = maybe_scan.map(|scan| {
                 let dtype = vortex_array::dtype::DType::Null; // sorted_projected_schema.as_ref());
                 let exec_ctx = vortex_array::ExecutionCtx::new(scan.session().clone());
-                let ps = scandal_tokio::ScanArrayStream::new(scan, Arc::clone(&state.pump), dtype);
+                let ps =
+                    scandal_tokio::ScanArrayStream::new(scan, Arc::clone(&state.io.pump), dtype);
                 crate::exec::arrow_stream::ScandalArrowStream::new(
                     ps,
                     Arc::clone(&sorted_projected_schema),

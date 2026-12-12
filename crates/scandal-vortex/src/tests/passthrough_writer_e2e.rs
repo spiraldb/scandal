@@ -361,12 +361,12 @@ async fn read_with_scandal_vortex(
     let bp = Arc::new(Blueprint::compile(&root_dt, pred, ColMask::all())?);
 
     let scope = scheduler.scope();
-    let mut io_sess = scheduler.session(&scope);
+    let mut io_sess = scope.session();
     let builder = VortexPlanBuilder::new(session.clone(), oid)
         .with_initial_read_size(1_024)
         .with_target_morsel_rows(Some(ZONE_ROWS as u64));
     let mut open_fut = Box::pin(async {
-        let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+        let mut io_cx = IoCx::new(&scope, &mut io_sess);
         builder
             .open_pruned_sans_io(Some(file_len), bp.conjuncts(), &mut io_cx)
             .await
@@ -478,12 +478,12 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             mem_driver.insert(oid, Bytes::copy_from_slice(sst_buf.as_slice()));
 
             let scope = scheduler.scope();
-            let mut io_sess = scheduler.session(&scope);
+            let mut io_sess = scope.session();
             let builder = VortexPlanBuilder::new(session.clone(), oid)
                 .with_initial_read_size(512)
                 .with_target_morsel_rows(None);
             let mut open_fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+                let mut io_cx = IoCx::new(&scope, &mut io_sess);
                 builder.open_sans_io(Some(sz), &mut io_cx).await
             });
             let (footer, plan) = loop {
@@ -649,12 +649,12 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
         ));
         l2_drv.insert(oid, Bytes::copy_from_slice(buf.as_slice()));
         let scope = l2_sched.scope();
-        let mut io_sess = l2_sched.session(&scope);
+        let mut io_sess = scope.session();
         let builder = VortexPlanBuilder::new(session.clone(), oid)
             .with_initial_read_size(512)
             .with_target_morsel_rows(None);
         let mut open_fut = Box::pin(async {
-            let mut io_cx = IoCx::new(&l2_sched, &mut io_sess, Some(&scope));
+            let mut io_cx = IoCx::new(&scope, &mut io_sess);
             builder.open_sans_io(Some(sz), &mut io_cx).await
         });
         let (footer, plan) = loop {
@@ -759,12 +759,12 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
         ));
         mem_driver.insert(oid, Bytes::copy_from_slice(sst_buf.as_slice()));
         let scope = scheduler.scope();
-        let mut io_sess = scheduler.session(&scope);
+        let mut io_sess = scope.session();
         let builder = VortexPlanBuilder::new(session.clone(), oid)
             .with_initial_read_size(512)
             .with_target_morsel_rows(None);
         let mut open_fut = Box::pin(async {
-            let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+            let mut io_cx = IoCx::new(&scope, &mut io_sess);
             builder.open_sans_io(Some(sz), &mut io_cx).await
         });
         let (footer, plan) = loop {

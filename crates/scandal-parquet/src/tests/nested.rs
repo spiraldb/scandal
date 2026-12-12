@@ -193,8 +193,8 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
 
     // Also test `NestedNode::execute` projecting ONLY K=2 of 50 sub-fields via `IoCx`!
     let scope = scheduler.scope();
-    let mut io_sess = scheduler.session(&scope);
-    let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+    let mut io_sess = scope.session();
+    let mut io_cx = IoCx::new(&scope, &mut io_sess);
     let sub_masks = ColMask::from_indices(vec![FieldId(0), FieldId(49)])
         .to_field_masks(NestedNode::dtype(&pack_50));
     let (proj_arr, _, bytes_2_of_50) = run_sans_io(
@@ -418,7 +418,7 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
         Some(file_len),
     ));
     let scope = scheduler.scope();
-    let mut io_sess = scheduler.session(&scope);
+    let mut io_sess = scope.session();
     let session = ParquetSession::new();
 
     let root_dt = DType::struct_(
@@ -455,7 +455,7 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
         Some(filter),
         ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
     )?);
-    let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+    let mut io_cx = IoCx::new(&scope, &mut io_sess);
     let (plan, _, _) = run_sans_io(
         &scheduler,
         &file_bytes,
@@ -532,7 +532,7 @@ fn three_tier_bloom_waterfall_skips_page_index_and_handles_u64_high_bit() -> Vor
         Some(file_len),
     ));
     let scope = scheduler.scope();
-    let mut io_sess = scheduler.session(&scope);
+    let mut io_sess = scope.session();
     let session = ParquetSession::new();
 
     // Probe an absent odd upper-half `u64` (`>= 2^63`) inside `[min, max]`:
@@ -558,7 +558,7 @@ fn three_tier_bloom_waterfall_skips_page_index_and_handles_u64_high_bit() -> Vor
         ColMask::from_indices(vec![FieldId(1)]),
     )?;
     let loader = ParquetMetadataLoader::new(obj_id, file_len).with_tail_prefetch(0);
-    let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
+    let mut io_cx = IoCx::new(&scope, &mut io_sess);
     let ((meta, _map, surviving), _gets, _bytes) = run_sans_io(
         &scheduler,
         &file_bytes,

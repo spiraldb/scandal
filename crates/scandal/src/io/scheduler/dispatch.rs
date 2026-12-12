@@ -14,7 +14,7 @@ use crate::io::types::{
 };
 
 use super::IoScheduler;
-use super::demand::{BatchDeliveries, DemandEntry, EntryState, InFlightGroup, SessionDeliveries};
+use super::demand::{BatchDeliveries, EntryState, FetchWaiter, InFlightGroup, SessionDeliveries};
 use super::reservation::ReadCharge;
 
 #[cfg(test)]
@@ -290,12 +290,12 @@ impl IoScheduler {
                                     Err(err) => {
                                         let shared_err: SharedVortexResult<BufferHandle> =
                                             Err(Arc::new(err));
-                                        if let Some(mut ent) = demand.entries.remove(&seed_key) {
+                                        if let Some(ent) = demand.entries.remove(&seed_key) {
                                             demand.wanted_ranges.retain(|&(p, o, l, _)| {
                                                 (ByteRead::range(o, l), p) != seed_key
                                             });
                                             Self::queue_rejected_fetches(
-                                                &mut ent,
+                                                ent.fetches,
                                                 &shared_err,
                                                 &mut rejected_inboxes,
                                                 &mut rejected_batches,
@@ -337,12 +337,12 @@ impl IoScheduler {
                             Err(err) => {
                                 let shared_err: SharedVortexResult<BufferHandle> =
                                     Err(Arc::new(err));
-                                if let Some(mut ent) = demand.entries.remove(&seed_key) {
+                                if let Some(ent) = demand.entries.remove(&seed_key) {
                                     demand.wanted_ranges.retain(|&(p, o, l, _)| {
                                         (ByteRead::range(o, l), p) != seed_key
                                     });
                                     Self::queue_rejected_fetches(
-                                        &mut ent,
+                                        ent.fetches,
                                         &shared_err,
                                         &mut rejected_inboxes,
                                         &mut rejected_batches,
@@ -503,12 +503,12 @@ impl IoScheduler {
     }
 
     pub(super) fn queue_rejected_fetches(
-        entry: &mut DemandEntry,
+        fetches: impl IntoIterator<Item = FetchWaiter>,
         shared_err: &SharedVortexResult<BufferHandle>,
         per_session_deliveries: &mut SessionDeliveries,
         per_batch_deliveries: &mut BatchDeliveries,
     ) {
-        for fw in entry.fetches.drain(..) {
+        for fw in fetches {
             match fw.sink {
                 CompletionSink::Inbox(inbox) => {
                     if let Some((_, _, list)) = per_session_deliveries

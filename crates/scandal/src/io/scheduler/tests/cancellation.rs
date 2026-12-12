@@ -1,0 +1,161 @@
+//! Logical cancellation must settle both sinks independently of physical I/O.
+
+use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+
+use vortex_array::buffer::BufferHandle;
+use vortex_buffer::ByteBuffer;
+
+use crate::io::object::ObjectSpec;
+use crate::io::read_batch::{ReadBatchBuilder, ReadBatchStep};
+use crate::io::scheduler::IoScheduler;
+use crate::io::types::{ByteRead, IoIntent, IoLimits, Priority, ReadResult, ReadTarget};
+
+use super::CountWaker;
+
+#[test]
+fn dropping_scope_wakes_owned_batch_before_dispatch() {
+    for flushed in [true, false] {
+        let sched = Arc::new(IoScheduler::default());
+        let object = sched.register(ObjectSpec::nvme("pending", Some(128)));
+        let scope = sched.scope();
+        let mut session = scope.session();
+        let mut builder = ReadBatchBuilder::with_capacity(2);
+        for offset in [0, 64] {
+            builder.add_fetch(ReadTarget::new(object, ByteRead::range(offset, 64)));
+        }
+        let batch = session.submit_batch(builder, Priority::Demand);
+        if flushed {
+            scope.flush(&mut session);
+        }
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let waker = CountWaker::build(&wakes);
+        let mut cx = Context::from_waker(&waker);
+        let mut wait = pin!(batch.wait());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        drop(session);
+        if flushed {
+            assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        }
+        drop(scope);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            wait.poll(&mut cx),
+            Poll::Ready(Err(err)) if err.to_string().contains("cancelled")
+        ));
+        assert_eq!(sched.take_reads(2, &mut Vec::new()), 0);
+    }
+}
+
+#[test]
+fn release_or_clear_cancels_only_withdrawing_scope_on_shared_read() {
+    for clear in [false, true] {
+        let sched = Arc::new(IoScheduler::new(IoLimits::new(64, 1), None));
+        let object = sched.register(ObjectSpec::nvme("shared", Some(64)));
+        let target = ReadTarget::new(object, ByteRead::range(0, 64));
+        let intent = IoIntent::Fetch(Priority::Demand);
+        let scope = sched.scope();
+        let mut session = scope.session();
+        let request = session.submit(target, intent);
+        let mut builder = ReadBatchBuilder::with_capacity(1);
+        builder.add_fetch_retained(target, true);
+        let batch = session.submit_batch(builder, Priority::Demand);
+        scope.flush(&mut session);
+        let mut issued = Vec::new();
+        assert_eq!(sched.take_reads(1, &mut issued), 1);
+        let id = issued[0].id;
+
+        let sibling = sched.scope();
+        let mut other = sibling.session();
+        let survivor = other.submit(target, intent);
+        sibling.flush(&mut other);
+        let waiter = session.waiter();
+        if clear {
+            scope.clear();
+        } else {
+            session.release(target);
+            scope.flush(&mut session);
+        }
+        assert!(waiter.has_advanced());
+        assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+        let mut done = Vec::new();
+        assert_eq!(session.poll_completions(&mut done), 1);
+        assert_eq!(done[0].request_id, request);
+        assert!(done[0].result.is_err());
+        scope.clear();
+        assert!(!sched.retire_if_unused(id));
+        assert_eq!(sched.in_flight_bytes(), 64);
+        assert_eq!(other.poll_completions(&mut done), 0);
+
+        let bytes = BufferHandle::new_host(ByteBuffer::from(vec![9; 64]));
+        sched.complete(id, Ok(ReadResult::new(bytes, None)));
+        assert_eq!(sched.in_flight_bytes(), 0);
+        assert_eq!(session.poll_completions(&mut done), 0);
+        done.clear();
+        assert_eq!(other.poll_completions(&mut done), 1);
+        assert_eq!(done[0].request_id, survivor);
+        assert!(done[0].result.is_ok());
+    }
+}
+
+#[test]
+fn release_suffix_after_length_discovery_withdraws_both_representations() {
+    for size in [128, (1 << 24) + 64] {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::new(256, 3), None));
+        let object = scheduler.register(ObjectSpec::nvme("discover", None));
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let target = ReadTarget::new(object, ByteRead::suffix(64));
+        let fetch = IoIntent::Fetch(Priority::Demand);
+        let tail = session.submit(target, fetch);
+        scope.flush(&mut session);
+        let mut reads = Vec::new();
+        assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+        let old = reads.remove(0).id;
+        let header = session.submit(ReadTarget::new(object, ByteRead::range(0, 64)), fetch);
+        scope.flush(&mut session);
+        assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+        let buffer = BufferHandle::new_host(ByteBuffer::from(vec![1; 64]));
+        scheduler.complete(reads.remove(0).id, Ok(ReadResult::new(buffer, Some(size))));
+        let resolved = session.submit(target, fetch);
+        scope.flush(&mut session);
+        assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+        assert!(matches!(reads[0].read, ByteRead::Range { .. }));
+        session.release(target);
+        scope.flush(&mut session);
+        let mut completions = Vec::new();
+        assert_eq!(session.poll_completions(&mut completions), 3);
+        for id in [header, tail, resolved] {
+            assert!(
+                completions
+                    .iter()
+                    .any(|done| done.request_id == id && done.result.is_ok() == (id == header))
+            );
+        }
+        for id in [old, reads[0].id] {
+            assert!(scheduler.retire_if_unused(id));
+            scheduler.complete(id, Err(Arc::new(vortex_error::vortex_err!("cancelled"))));
+        }
+        assert_eq!(scheduler.in_flight_reads(), 0);
+    }
+}
+
+#[test]
+fn unregistering_the_last_queued_object_wakes_a_parked_driver() {
+    let scheduler = Arc::new(IoScheduler::default());
+    let object = scheduler.register(ObjectSpec::nvme("waiting", Some(64)));
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let _ = session.submit(
+        ReadTarget::new(object, ByteRead::range(0, 64)),
+        IoIntent::Fetch(Priority::Demand),
+    );
+    scope.flush(&mut session);
+    let waiter = scheduler.driver_waiter();
+    assert!(scheduler.unregister(object));
+    assert!(waiter.has_advanced());
+    assert!(!scheduler.has_pending_io());
+}

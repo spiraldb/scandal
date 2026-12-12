@@ -20,12 +20,12 @@ use vortex_error::SharedVortexResult;
 
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{
-    ByteRead, CoalesceConfig, IoIntent, IoScheduler, MemoryPlacement, ObjectId, ObjectSpec,
-    PhysicalRead, PhysicalReadId, Priority, ReadResult, ReadTarget,
+    ByteRead, CoalesceConfig, IoIntent, IoScheduler, MemoryPlacement, ObjectId, ObjectIdentity,
+    ObjectSpec, PhysicalRead, PhysicalReadId, Priority, ReadResult, ReadTarget,
 };
 use scandal::kernel::ObjectLatencyProfile;
 
-use super::{ObjectLease, ScanRuntime};
+use super::{ObjectLease, RuntimeBlockCache, RuntimeIoRouter, ScanRuntime};
 
 // Force the last old lease to drop exactly when the new route is being installed.
 #[derive(Debug)]
@@ -60,8 +60,7 @@ impl HostIoDriver for ReplacingDriver {
 fn dropping_old_lease_during_route_install_preserves_new_reads() {
     let runtime = ScanRuntime::new(1024 * 1024);
     let spec = ObjectSpec::nvme("replacement", Some(4));
-    let first =
-        runtime.register_custom_object_leased(spec.clone(), Arc::new(MemoryObjectDriver::new()));
+    let first = runtime.register_memory_object_leased(spec.clone(), vec![42; 4].into());
     let id = first.id();
     let memory = MemoryObjectDriver::new();
     memory.insert(id, vec![42; 4].into());
@@ -74,6 +73,7 @@ fn dropping_old_lease_during_route_install_preserves_new_reads() {
 
     assert_live_read(&runtime, id);
     drop(next);
+    assert_eq!(runtime.io_router().memory_driver().registered_count(), 0);
     assert!(runtime.scheduler().registration(id).is_none());
     let replacement = runtime.register_memory_object_leased(spec, vec![42; 4].into());
     assert_ne!(id, replacement.id());
@@ -120,12 +120,12 @@ fn unregister_releases_shared_pin_without_revoking_live_lease() {
 fn assert_live_read(runtime: &ScanRuntime, id: ObjectId) {
     let scheduler = runtime.scheduler();
     let scope = scheduler.scope();
-    let mut session = scheduler.session(&scope);
+    let mut session = scope.session();
     let _ = session.submit(
         ReadTarget::new(id, ByteRead::range(0, 4)),
         IoIntent::Fetch(Priority::Demand),
     );
-    scheduler.flush(&mut session, Some(&scope));
+    scope.flush(&mut session);
     assert_eq!(runtime.io_router().drive_sync(scheduler, 1), 1);
     let mut out = Vec::new();
     assert_eq!(session.poll_completions(&mut out), 1);
@@ -288,4 +288,110 @@ async fn only_successful_storage_misses_train_the_transfer_profile() {
     runtime.clear_caches();
     assert!(read(3).await.is_err());
     assert_eq!(scheduler.latency_profile(object), Some(profile));
+}
+
+fn block_read(object: ObjectId, identity: ObjectIdentity, read: ByteRead) -> PhysicalRead {
+    PhysicalRead {
+        id: PhysicalReadId::pack(object, 1),
+        object,
+        identity,
+        read,
+        priority: Priority::Demand,
+        placement: MemoryPlacement::Host,
+    }
+}
+
+#[test]
+fn shared_cache_isolates_reused_object_ids_scopes_and_block_sizes() {
+    let cache = Arc::new(RuntimeBlockCache::new(1024, 1024));
+    let id = ObjectId(1);
+    let read = |identity, block_size, byte| {
+        let router = RuntimeIoRouter::with_block_cache(Some((Arc::clone(&cache), block_size)));
+        let driver = Arc::new(MemoryObjectDriver::new());
+        driver.insert(id, vec![byte; 8].into());
+        router.register_driver_with_size(id, driver, Some(8));
+        let request = block_read(id, identity, ByteRead::range(0, 8));
+        let result = router
+            .execute_read_sync(request)
+            .expect("sync")
+            .expect("read");
+        assert_eq!(result.bytes.as_host().as_slice(), &[byte; 8]);
+    };
+    let unversioned = ObjectIdentity::named("file");
+    read(unversioned.clone(), 4, 1);
+    read(unversioned, 4, 2);
+    let mut scoped = ObjectIdentity::versioned("file", "v1");
+    read(scoped.clone(), 4, 3);
+    scoped.scope = Arc::from([1]);
+    read(scoped.clone(), 4, 4);
+    // A 4-byte hit for the first 8-byte block would truncate this read.
+    read(scoped.clone(), 8, 4);
+    scoped.version = Some(Arc::from("v2"));
+    read(scoped, 8, 5);
+}
+
+#[tokio::test]
+async fn versioned_suffix_stays_warm_across_route_retirement() {
+    let runtime = ScanRuntime::builder()
+        .with_block_cache_tiered(1024, 1024, 4)
+        .build();
+    let path = ObjectPath::from("file");
+    let store = Arc::new(InMemory::new());
+    store.put(&path, vec![42; 8].into()).await.expect("seed");
+    let identity = ObjectIdentity::versioned("file", "v1");
+    let register = |size| {
+        runtime.register_object_store_with_spec_leased(
+            ObjectSpec::new(identity.clone(), 1, None, size),
+            Arc::<InMemory>::clone(&store),
+            path.clone(),
+        )
+    };
+    let first = register(None);
+    let old_id = first.id();
+    let suffix = block_read(old_id, identity.clone(), ByteRead::suffix(4));
+    let result = runtime
+        .io_router()
+        .execute_read(suffix)
+        .await
+        .expect("seed tail block");
+    assert_eq!(result.bytes.as_host().as_slice(), &[42; 4]);
+    drop(first);
+    store.delete(&path).await.expect("remove backing object");
+
+    let second = register(Some(8));
+    assert_ne!(old_id, second.id());
+    let range = block_read(second.id(), identity, ByteRead::range(4, 4));
+    let hit = runtime
+        .io_router()
+        .execute_read_sync(range)
+        .expect("warm")
+        .expect("read");
+    assert_eq!(hit.bytes.as_host().as_slice(), &[42; 4]);
+}
+
+#[tokio::test]
+async fn retired_route_cannot_fill_a_versioned_block_from_an_unconditional_read() {
+    let runtime = ScanRuntime::builder()
+        .with_block_cache_tiered(1024, 1024, 4)
+        .build();
+    let path = ObjectPath::from("file");
+    let store = Arc::new(InMemory::new());
+    store.put(&path, vec![42; 8].into()).await.expect("seed");
+    let meta = store.head(&path).await.expect("head");
+    let revision = super::ObjectRevision::from_meta(&meta).expect("etag");
+    let identity = ObjectIdentity::versioned("file", revision.cache_token());
+    let lease = runtime.register_object_store_revision_leased(
+        ObjectSpec::new(identity.clone(), 1, None, Some(8)),
+        Arc::<InMemory>::clone(&store),
+        path.clone(),
+        Some(Arc::new(revision)),
+    );
+    let pending =
+        runtime
+            .io_router()
+            .execute_read(block_read(lease.id(), identity, ByteRead::range(0, 4)));
+    drop(lease);
+    store.put(&path, vec![99; 8].into()).await.expect("replace");
+    assert!(pending.await.is_err());
+    assert_eq!(runtime.block_cache_resident_bytes(), 0);
 }

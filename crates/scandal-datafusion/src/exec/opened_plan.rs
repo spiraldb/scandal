@@ -5,10 +5,10 @@ use std::sync::Arc;
 use datafusion::common::Result as DFResult;
 use scandal::compile::Blueprint;
 use scandal::format::{Layout, ScanRequest};
-use scandal::io::IoScheduler;
+
+use crate::provider::TableIo;
 use scandal::plan::{ColMask, Plan};
 use scandal::scan::{OrderMode, Scan, ScanBuilder};
-use scandal_tokio::SharedIoPump;
 use vortex_array::dtype::DType;
 
 use super::ScandalExec;
@@ -47,8 +47,7 @@ pub(crate) struct OpenedPlan {
     pub(crate) predicates: Vec<PushedPredicate>,
     /// The columns the plan opened.
     pub(crate) open_cols: ColMask,
-    pub(crate) scheduler: Arc<IoScheduler>,
-    pub(crate) pump: Arc<SharedIoPump>,
+    pub(crate) io: TableIo,
 }
 
 impl OpenedPlan {
@@ -57,7 +56,7 @@ impl OpenedPlan {
         source: &ScandalExec,
         order: OrderMode,
     ) -> DFResult<ScanBuilder> {
-        let scheduler = Arc::clone(&self.scheduler);
+        let scheduler = Arc::clone(self.io.scheduler());
         let request = Arc::clone(&self.request);
         let mut builder = match &self.input {
             ScanInput::Directory {

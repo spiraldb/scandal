@@ -4,11 +4,11 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
-use vortex_error::VortexResult;
+use vortex_error::{VortexError, VortexResult, vortex_err};
 
 use crate::io::{DeviceId, MemoryPlacement};
 use crate::sync::{WaitQueue, Waiter};
@@ -128,22 +128,6 @@ type AuxCacheEvictor = Arc<dyn Fn(usize) -> usize + Send + Sync>;
 
 const ACCOUNTANT_QUANTUM: usize = 4 * 1024 * 1024;
 const MIN_QUANTUM_CAPACITY: usize = 32 * 1024 * 1024;
-const TLS_MIN_CAPACITY: usize = 64 * 1024 * 1024;
-const TLS_LOCAL_CAP: usize = 16 * 1024 * 1024;
-
-#[cfg(not(all(loom, feature = "loom")))]
-#[inline]
-fn tls_local_cap(capacity_bytes: usize) -> usize {
-    (capacity_bytes / 128).min(TLS_LOCAL_CAP)
-}
-
-#[cfg(not(all(loom, feature = "loom")))]
-#[inline]
-fn tls_local_refill(local_cap: usize) -> usize {
-    (local_cap / 2).max(64 * 1024)
-}
-
-static NEXT_BUDGET_ID: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
 const fn accountant_quantum_for(capacity_bytes: usize) -> usize {
@@ -154,16 +138,39 @@ const fn accountant_quantum_for(capacity_bytes: usize) -> usize {
     }
 }
 
+/// Host callbacks and changes to the unused portion of their grants must
+/// agree on one balance. A concurrent reservation cannot spend spare bytes
+/// while another thread is returning them to the host.
+#[derive(Default)]
+struct HostBalance {
+    raw: usize,
+    reported: usize,
+}
+
+struct Denied {
+    error: VortexError,
+    outstanding: bool,
+}
+
+impl Denied {
+    // Classify pressure at the time of rejection. The last grant may already
+    // have been returned by the time the driver decides whether to park.
+    fn backpressure(self) -> VortexResult<bool> {
+        if self.outstanding {
+            Ok(false)
+        } else {
+            Err(self.error)
+        }
+    }
+}
+
 struct SegmentBudgetInner {
-    budget_id: u64,
     capacity_bytes: usize,
     prefetch_ceiling_bytes: usize,
     in_use_bytes: PaddedAtomicUsize,
     external_cached_bytes: PaddedAtomicUsize,
-    accounted_raw_bytes: PaddedAtomicUsize,
-    accountant_reported_bytes: PaddedAtomicUsize,
+    balance: Mutex<HostBalance>,
     accountant_quantum: usize,
-    accountant_lock: Mutex<()>,
     accountant: Option<Arc<dyn HostMemoryAccountant>>,
     aux_evictor: RwLock<Option<AuxCacheEvictor>>,
     reserve_host_io: bool,
@@ -182,105 +189,62 @@ impl SegmentBudgetInner {
         let _ = self.queue.notify_all();
     }
 
-    fn accountant_grow(&self, bytes: usize) -> VortexResult<()> {
-        let Some(acc) = &self.accountant else {
-            return Ok(());
-        };
-        if bytes == 0 {
-            return Ok(());
-        }
-        let mut raw = self.accounted_raw_bytes.0.load(Ordering::Acquire);
-        loop {
-            let reported = self.accountant_reported_bytes.0.load(Ordering::Acquire);
-            let Some(new_raw) = raw.checked_add(bytes) else {
-                break;
-            };
-            if new_raw > reported {
-                break;
-            }
-            match self.accounted_raw_bytes.0.compare_exchange_weak(
-                raw,
-                new_raw,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(()),
-                Err(actual) => raw = actual,
-            }
-        }
-        let _guard = self.accountant_lock.lock();
-        let raw = self.accounted_raw_bytes.0.load(Ordering::Acquire);
-        let reported = self.accountant_reported_bytes.0.load(Ordering::Acquire);
-        let new_raw = raw.saturating_add(bytes);
-        if new_raw <= reported {
-            self.accounted_raw_bytes
-                .0
-                .fetch_add(bytes, Ordering::AcqRel);
-            return Ok(());
-        }
-        let quantum = self.accountant_quantum.max(1);
-        let target = new_raw
+    fn rounded_charge(&self, bytes: usize) -> usize {
+        let quantum = self.accountant_quantum;
+        bytes
             .checked_add(quantum - 1)
-            .map_or(new_raw, |v| (v / quantum) * quantum);
-        let delta = target - reported;
-        match acc.try_grow(delta) {
-            Ok(()) => {
-                self.accountant_reported_bytes
-                    .0
-                    .store(target, Ordering::Release);
-                self.accounted_raw_bytes
-                    .0
-                    .fetch_add(bytes, Ordering::AcqRel);
-                Ok(())
-            }
-            Err(err) => {
-                let exact_delta = new_raw - reported;
-                if exact_delta < delta && acc.try_grow(exact_delta).is_ok() {
-                    self.accountant_reported_bytes
-                        .0
-                        .store(new_raw, Ordering::Release);
-                    self.accounted_raw_bytes
-                        .0
-                        .fetch_add(bytes, Ordering::AcqRel);
-                    return Ok(());
-                }
-                Err(err)
-            }
+            .map_or(bytes, |v| (v / quantum) * quantum)
+    }
+
+    fn accountant_grow(&self, bytes: usize) -> Result<(), Denied> {
+        self.try_charge(bytes, usize::MAX).map(|_| ())
+    }
+
+    // Count the new grant against both capacity and the host's hard limit
+    // before publishing either the cached or in-use counter. No tentative
+    // reservation has to be undone or cause a wakeup on rejection.
+    fn try_charge(&self, bytes: usize, cap: usize) -> Result<bool, Denied> {
+        let Some(acc) = &self.accountant else {
+            return Ok(true);
+        };
+        let mut balance = self.balance.lock();
+        let denied = |error| Denied {
+            error,
+            outstanding: balance.raw != 0,
+        };
+        let next = balance
+            .raw
+            .checked_add(bytes)
+            .ok_or_else(|| denied(vortex_err!("host reservation overflow")))?;
+        if next > cap {
+            return Ok(false);
         }
+        if next > balance.reported {
+            let target = self.rounded_charge(next);
+            let grant = match acc.try_grow(target - balance.reported) {
+                Ok(()) => target,
+                Err(_) if target > next => {
+                    acc.try_grow(next - balance.reported).map_err(denied)?;
+                    next
+                }
+                Err(error) => return Err(denied(error)),
+            };
+            balance.reported = grant;
+        }
+        balance.raw = next;
+        Ok(true)
     }
 
     fn accountant_shrink(&self, bytes: usize) {
         let Some(acc) = &self.accountant else {
             return;
         };
-        if bytes == 0 {
-            return;
-        }
-        let taken = SegmentBudget::take_up_to_atomic(&self.accounted_raw_bytes.0, bytes);
-        if taken == 0 {
-            return;
-        }
-        let new_raw = self.accounted_raw_bytes.0.load(Ordering::Acquire);
-        let reported = self.accountant_reported_bytes.0.load(Ordering::Acquire);
-        if new_raw > 0 && reported.saturating_sub(new_raw) < self.accountant_quantum {
-            return;
-        }
-        let _guard = self.accountant_lock.lock();
-        let raw = self.accounted_raw_bytes.0.load(Ordering::Acquire);
-        let reported = self.accountant_reported_bytes.0.load(Ordering::Acquire);
-        let target = if raw == 0 {
-            0
-        } else {
-            let quantum = self.accountant_quantum.max(1);
-            raw.checked_add(quantum - 1)
-                .map_or(raw, |v| (v / quantum) * quantum)
-        };
-        if reported > target {
-            let delta = reported - target;
-            acc.shrink(delta);
-            self.accountant_reported_bytes
-                .0
-                .store(target, Ordering::Release);
+        let mut balance = self.balance.lock();
+        balance.raw = balance.raw.saturating_sub(bytes);
+        let target = self.rounded_charge(balance.raw);
+        if target < balance.reported {
+            acc.shrink(balance.reported - target);
+            balance.reported = target;
         }
     }
 }
@@ -288,7 +252,7 @@ impl SegmentBudgetInner {
 impl Drop for SegmentBudgetInner {
     fn drop(&mut self) {
         if let Some(acc) = &self.accountant {
-            let rem = self.accountant_reported_bytes.0.swap(0, Ordering::AcqRel);
+            let rem = self.balance.get_mut().reported;
             if rem > 0 {
                 acc.shrink(rem);
             }
@@ -328,15 +292,12 @@ impl SegmentBudget {
         let prefetch_ceiling_bytes = capacity_bytes.saturating_sub(capacity_bytes / 4);
         Self {
             inner: Arc::new(SegmentBudgetInner {
-                budget_id: NEXT_BUDGET_ID.fetch_add(1, Ordering::Relaxed),
                 capacity_bytes,
                 prefetch_ceiling_bytes,
                 in_use_bytes: PaddedAtomicUsize::new(0),
                 external_cached_bytes: PaddedAtomicUsize::new(0),
-                accounted_raw_bytes: PaddedAtomicUsize::new(0),
-                accountant_reported_bytes: PaddedAtomicUsize::new(0),
+                balance: Mutex::default(),
                 accountant_quantum: accountant_quantum_for(capacity_bytes),
-                accountant_lock: Mutex::new(()),
                 accountant: None,
                 aux_evictor: RwLock::new(None),
                 reserve_host_io: capacity_bytes < usize::MAX,
@@ -362,15 +323,12 @@ impl SegmentBudget {
         let device_pools = self.inner.device_pools.read().clone();
         Self {
             inner: Arc::new(SegmentBudgetInner {
-                budget_id: NEXT_BUDGET_ID.fetch_add(1, Ordering::Relaxed),
                 capacity_bytes: self.inner.capacity_bytes,
                 prefetch_ceiling_bytes: self.inner.prefetch_ceiling_bytes,
                 in_use_bytes: PaddedAtomicUsize::new(0),
                 external_cached_bytes: PaddedAtomicUsize::new(0),
-                accounted_raw_bytes: PaddedAtomicUsize::new(0),
-                accountant_reported_bytes: PaddedAtomicUsize::new(0),
+                balance: Mutex::default(),
                 accountant_quantum: self.inner.accountant_quantum,
-                accountant_lock: Mutex::new(()),
                 accountant: Some(accountant),
                 aux_evictor: RwLock::new(self.inner.aux_evictor.read().clone()),
                 reserve_host_io: true,
@@ -415,15 +373,12 @@ impl SegmentBudget {
         let device_pools = self.inner.device_pools.read().clone();
         Self {
             inner: Arc::new(SegmentBudgetInner {
-                budget_id: NEXT_BUDGET_ID.fetch_add(1, Ordering::Relaxed),
                 capacity_bytes: self.inner.capacity_bytes,
                 prefetch_ceiling_bytes: self.inner.prefetch_ceiling_bytes,
                 in_use_bytes: PaddedAtomicUsize::new(0),
                 external_cached_bytes: PaddedAtomicUsize::new(0),
-                accounted_raw_bytes: PaddedAtomicUsize::new(0),
-                accountant_reported_bytes: PaddedAtomicUsize::new(0),
+                balance: Mutex::default(),
                 accountant_quantum: self.inner.accountant_quantum,
-                accountant_lock: Mutex::new(()),
                 accountant: self.inner.accountant.clone(),
                 aux_evictor: RwLock::new(self.inner.aux_evictor.read().clone()),
                 reserve_host_io: enabled || self.inner.accountant.is_some(),
@@ -566,28 +521,6 @@ impl SegmentBudget {
         }
         match placement {
             MemoryPlacement::Host => {
-                #[cfg(not(all(loom, feature = "loom")))]
-                if self.inner.capacity_bytes >= TLS_MIN_CAPACITY
-                    && self.inner.capacity_bytes < usize::MAX
-                {
-                    let local_cap = tls_local_cap(self.inner.capacity_bytes);
-                    if bytes <= local_cap {
-                        if tls_cache::try_reserve(self.inner.budget_id, bytes) {
-                            return true;
-                        }
-                        let local_refill = tls_local_refill(local_cap);
-                        let refill = bytes.max(local_refill);
-                        if matches!(self.try_reserve_host_checked(refill, false), Ok(true)) {
-                            tls_cache::stash_extra(
-                                &self.inner,
-                                refill - bytes,
-                                local_cap,
-                                local_refill,
-                            );
-                            return true;
-                        }
-                    }
-                }
                 matches!(self.try_reserve_host_checked(bytes, false), Ok(true))
             }
             MemoryPlacement::Device(dev) => {
@@ -611,69 +544,32 @@ impl SegmentBudget {
             return Ok(true);
         }
 
-        #[cfg(not(all(loom, feature = "loom")))]
-        if !allow_soft_overshoot
-            && self.inner.capacity_bytes >= TLS_MIN_CAPACITY
-            && self.inner.capacity_bytes < usize::MAX
-            && bytes <= tls_local_cap(self.inner.capacity_bytes)
-            && tls_cache::try_reserve(self.inner.budget_id, bytes)
-        {
-            return Ok(true);
-        }
+        self.reserve_demand(bytes, || allow_soft_overshoot)
+    }
 
-        let mut last_acc_err = None;
-        match self.try_reserve_within_cap_checked(bytes, self.inner.capacity_bytes) {
+    fn reserve_demand(
+        &self,
+        bytes: usize,
+        can_overshoot: impl FnOnce() -> bool,
+    ) -> VortexResult<bool> {
+        let reserve = || self.try_reserve_within_cap_checked(bytes, self.inner.capacity_bytes);
+        let mut attempt = reserve();
+        if attempt.is_err() && self.evict_aux_cache(bytes) > 0 {
+            attempt = reserve();
+        }
+        match attempt {
             Ok(Some(_)) => return Ok(true),
-            Ok(None) => {}
-            Err(e) => last_acc_err = Some(e),
+            _ if can_overshoot() => {}
+            Ok(None) => return Ok(false),
+            Err(denied) => return denied.backpressure(),
         }
-
-        if last_acc_err.is_some() && self.evict_aux_cache(bytes) > 0 {
-            last_acc_err = None;
-            match self.try_reserve_within_cap_checked(bytes, self.inner.capacity_bytes) {
-                Ok(Some(_)) => return Ok(true),
-                Ok(None) => {}
-                Err(e) => last_acc_err = Some(e),
-            }
+        let _ = self.clear_cache();
+        let _ = self.evict_aux_cache(bytes);
+        if let Err(denied) = self.inner.accountant_grow(bytes) {
+            return denied.backpressure();
         }
-
-        if allow_soft_overshoot {
-            let _ = self.clear_cache();
-            let _ = self.evict_aux_cache(bytes);
-            if self.inner.accountant.is_some() {
-                match self.inner.accountant_grow(bytes) {
-                    Ok(()) => {
-                        self.inner.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
-                        return Ok(true);
-                    }
-                    Err(err) => {
-                        if self.in_use_bytes() == 0 && self.cached_bytes() == 0 {
-                            return Err(err);
-                        }
-                        return Ok(false);
-                    }
-                }
-            }
-            self.inner.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
-            return Ok(true);
-        }
-
-        #[cfg(not(all(loom, feature = "loom")))]
-        {
-            let flushed = tls_cache::take_all(self.inner.budget_id);
-            if flushed > 0 {
-                self.inner.release_host_global(flushed);
-            }
-        }
-
-        if let Some(err) = last_acc_err
-            && self.in_use_bytes() == 0
-            && self.cached_bytes() == 0
-        {
-            return Err(err);
-        }
-
-        Ok(false)
+        self.inner.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
+        Ok(true)
     }
 
     /// Releases `bytes` previously reserved via [`Self::try_reserve_for`] / [`Self::try_reserve_host_checked`]
@@ -683,32 +579,9 @@ impl SegmentBudget {
             return;
         }
         match placement {
-            MemoryPlacement::Host => {
-                #[cfg(not(all(loom, feature = "loom")))]
-                if self.inner.capacity_bytes >= TLS_MIN_CAPACITY
-                    && self.inner.capacity_bytes < usize::MAX
-                {
-                    let local_cap = tls_local_cap(self.inner.capacity_bytes);
-                    if bytes <= local_cap
-                        && self.inner.queue.waiter_count() == 0
-                        && self.inner.in_use_bytes.0.load(Ordering::Relaxed)
-                            < self.inner.capacity_bytes / 2
-                    {
-                        tls_cache::release(
-                            &self.inner,
-                            bytes,
-                            local_cap,
-                            tls_local_refill(local_cap),
-                        );
-                        return;
-                    }
-                    let flushed = tls_cache::take_all(self.inner.budget_id);
-                    self.inner
-                        .release_host_global(bytes.saturating_add(flushed));
-                    return;
-                }
-                self.inner.release_host_global(bytes);
-            }
+            // A different executor thread may need the entire budget next.
+            // Never retain unused credit in the completing thread.
+            MemoryPlacement::Host => self.inner.release_host_global(bytes),
             MemoryPlacement::Device(dev) => {
                 if let Some(pool) = self.inner.device_pools.read().get(&dev).cloned() {
                     Self::saturating_sub_atomic(&pool.in_use_bytes.0, bytes);
@@ -734,7 +607,9 @@ impl SegmentBudget {
                 if self.inner.accountant_grow(bytes).is_err() {
                     let _ = self.clear_cache();
                     let _ = self.evict_aux_cache(bytes);
-                    self.inner.accountant_grow(bytes)?;
+                    self.inner
+                        .accountant_grow(bytes)
+                        .map_err(|denied| denied.error)?;
                 }
                 self.inner.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
                 Ok(())
@@ -941,105 +816,22 @@ impl SegmentBudget {
             return Ok(BudgetAcquire::Declined);
         }
 
-        // Fast path: fits directly alongside current `in_use + cached`.
-        let mut last_acc_err = None;
-        match self.try_reserve_within_cap_checked(bytes, self.inner.capacity_bytes) {
-            Ok(Some(accounted)) => {
-                return Ok(BudgetAcquire::Granted(SegmentPermit {
-                    inner: Arc::clone(&self.inner),
-                    bytes,
-                    placement: MemoryPlacement::Host,
-                    accounted,
-                }));
-            }
-            Ok(None) => {}
-            Err(e) => last_acc_err = Some(e),
-        }
-
-        // Slow path 1: evict auxiliary cache if accountant pushed back.
-
-        if last_acc_err.is_some() && self.evict_aux_cache(bytes) > 0 {
-            last_acc_err = None;
-            match self.try_reserve_within_cap_checked(bytes, self.inner.capacity_bytes) {
-                Ok(Some(accounted)) => {
-                    return Ok(BudgetAcquire::Granted(SegmentPermit {
-                        inner: Arc::clone(&self.inner),
-                        bytes,
-                        placement: MemoryPlacement::Host,
-                        accounted,
-                    }));
-                }
-                Ok(None) => {}
-                Err(e) => last_acc_err = Some(e),
-            }
-        }
-
-        // Slow path 2: Global Pioneer check — evict ALL cached bytes and allow soft overshoot (`R3`, `S0`),
-        // while strictly honoring any external `HostMemoryAccountant` ceiling!
+        // Subscribe before testing capacity, including when a competing host
+        // grant can be released between rejection and parking.
         let waiter = self.inner.queue.waiter();
-
-        match self.try_reserve_within_cap_checked(bytes, self.inner.capacity_bytes) {
-            Ok(Some(accounted)) => {
-                return Ok(BudgetAcquire::Granted(SegmentPermit {
-                    inner: Arc::clone(&self.inner),
-                    bytes,
-                    placement: MemoryPlacement::Host,
-                    accounted,
-                }));
-            }
-            Ok(None) => {}
-            Err(e) => last_acc_err = Some(e),
-        }
-
-        if let BudgetIntent::Demand(key) = intent
-            && self.is_global_pioneer(key)
-        {
-            let _ = self.clear_cache();
-            let _ = self.evict_aux_cache(bytes);
-            if self.inner.accountant.is_some() {
-                match self.inner.accountant_grow(bytes) {
-                    Ok(()) => {
-                        self.inner.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
-                        return Ok(BudgetAcquire::Granted(SegmentPermit {
-                            inner: Arc::clone(&self.inner),
-                            bytes,
-                            placement: MemoryPlacement::Host,
-                            accounted: true,
-                        }));
-                    }
-                    Err(err) => {
-                        if self.in_use_bytes() == 0 && self.cached_bytes() == 0 {
-                            return Err(err);
-                        }
-                        return Ok(BudgetAcquire::Blocked(waiter));
-                    }
-                }
-            }
-            self.inner.in_use_bytes.0.fetch_add(bytes, Ordering::AcqRel);
-            return Ok(BudgetAcquire::Granted(SegmentPermit {
+        if self.reserve_demand(
+            bytes,
+            || matches!(intent, BudgetIntent::Demand(key) if self.is_global_pioneer(key)),
+        )? {
+            Ok(BudgetAcquire::Granted(SegmentPermit {
                 inner: Arc::clone(&self.inner),
                 bytes,
-                placement: MemoryPlacement::Host,
-                accounted: false,
-            }));
+                placement,
+                accounted: self.inner.accountant.is_some(),
+            }))
+        } else {
+            Ok(BudgetAcquire::Blocked(waiter))
         }
-
-        #[cfg(not(all(loom, feature = "loom")))]
-        {
-            let flushed = tls_cache::take_all(self.inner.budget_id);
-            if flushed > 0 {
-                self.inner.release_host_global(flushed);
-            }
-        }
-
-        if let Some(err) = last_acc_err
-            && self.in_use_bytes() == 0
-            && self.cached_bytes() == 0
-        {
-            return Err(err);
-        }
-
-        Ok(BudgetAcquire::Blocked(waiter))
     }
 
     /// Checked variant of [`Self::force_acquire`] that evicts cached and auxiliary buffers on
@@ -1063,7 +855,9 @@ impl SegmentBudget {
                         if self.inner.accountant_grow(bytes).is_err() {
                             let _ = self.clear_cache();
                             let _ = self.evict_aux_cache(bytes);
-                            self.inner.accountant_grow(bytes)?;
+                            self.inner
+                                .accountant_grow(bytes)
+                                .map_err(|denied| denied.error)?;
                         }
                         accounted = true;
                     }
@@ -1194,44 +988,25 @@ impl SegmentBudget {
             return None;
         }
 
-        let mut cur_ext = self.inner.external_cached_bytes.0.load(Ordering::Acquire);
-        loop {
-            let in_use = self.inner.in_use_bytes.0.load(Ordering::Acquire);
-            if in_use.saturating_add(cur_ext).saturating_add(bytes) > self.inner.capacity_bytes {
-                return None;
-            }
-            match self.inner.external_cached_bytes.0.compare_exchange_weak(
-                cur_ext,
-                cur_ext + bytes,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    let accounted = if self.inner.accountant.is_some() {
-                        if self.inner.accountant_grow(bytes).is_err() {
-                            let _ = self.evict_aux_cache(bytes);
-                            if self.inner.accountant_grow(bytes).is_err() {
-                                Self::saturating_sub_atomic(
-                                    &self.inner.external_cached_bytes.0,
-                                    bytes,
-                                );
-                                return None;
-                            }
-                        }
-                        true
-                    } else {
-                        false
-                    };
-                    return Some(CachedPermit {
-                        inner: Arc::clone(&self.inner),
-                        bytes,
-                        placement: MemoryPlacement::Host,
-                        accounted,
-                    });
-                }
-                Err(actual) => cur_ext = actual,
-            }
-        }
+        let reserve = || {
+            self.reserve_host_bytes(
+                bytes,
+                self.inner.capacity_bytes,
+                &self.inner.external_cached_bytes.0,
+                &self.inner.in_use_bytes.0,
+            )
+        };
+        let accounted = match reserve() {
+            Ok(grant) => grant?,
+            Err(_) if self.evict_aux_cache(bytes) > 0 => reserve().ok()??,
+            Err(_) => return None,
+        };
+        Some(CachedPermit {
+            inner: Arc::clone(&self.inner),
+            bytes,
+            placement,
+            accounted,
+        })
     }
 
     fn try_reserve_device_pool(pool: &DevicePool, bytes: usize, cap: usize) -> bool {
@@ -1264,226 +1039,48 @@ impl SegmentBudget {
         }
     }
 
-    fn take_up_to_atomic(atom: &AtomicUsize, requested: usize) -> usize {
-        let mut cur = atom.load(Ordering::Acquire);
-        loop {
-            let taken = cur.min(requested);
-            match atom.compare_exchange_weak(cur, cur - taken, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return taken,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    /// Attempts to reserve `bytes` inside `cap` AND grow [`HostMemoryAccountant`] if configured.
-    ///
-    /// Returns:
-    /// - `Ok(Some(accounted))` on success (`accounted == true` iff `accountant` grew by `bytes`),
-    /// - `Ok(None)` when `cur_in_use + cached + bytes > cap`,
-    /// - `Err(err)` when within `cap` on `SegmentBudget` but rejected by `HostMemoryAccountant::try_grow`
-    ///   (rolling back `in_use_bytes` atomically before returning!).
     fn try_reserve_within_cap_checked(
         &self,
         bytes: usize,
         cap: usize,
-    ) -> VortexResult<Option<bool>> {
-        let mut cur_in_use = self.inner.in_use_bytes.0.load(Ordering::Acquire);
-        loop {
-            let cached = self.cached_bytes();
-            if cur_in_use.saturating_add(cached).saturating_add(bytes) > cap {
+    ) -> Result<Option<bool>, Denied> {
+        self.reserve_host_bytes(
+            bytes,
+            cap,
+            &self.inner.in_use_bytes.0,
+            &self.inner.external_cached_bytes.0,
+        )
+    }
+
+    // Cached and in-use credits share one external balance. Without an
+    // accountant the relaxed segment budget needs only the local counter CAS.
+    fn reserve_host_bytes(
+        &self,
+        bytes: usize,
+        cap: usize,
+        counter: &AtomicUsize,
+        other: &AtomicUsize,
+    ) -> Result<Option<bool>, Denied> {
+        if self.inner.accountant.is_some() {
+            if !self.inner.try_charge(bytes, cap)? {
                 return Ok(None);
             }
-            match self.inner.in_use_bytes.0.compare_exchange_weak(
-                cur_in_use,
-                cur_in_use + bytes,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    if self.inner.accountant.is_some() {
-                        if let Err(err) = self.inner.accountant_grow(bytes) {
-                            Self::saturating_sub_atomic(&self.inner.in_use_bytes.0, bytes);
-                            let _ = self.inner.queue.notify_all();
-                            return Err(err);
-                        }
-                        return Ok(Some(true));
-                    }
-                    return Ok(Some(false));
-                }
-                Err(actual) => cur_in_use = actual,
-            }
+            counter.fetch_add(bytes, Ordering::AcqRel);
+            return Ok(Some(true));
         }
-    }
-}
-
-#[cfg(not(all(loom, feature = "loom")))]
-mod tls_cache {
-    use std::cell::RefCell;
-    use std::sync::{Arc, Weak};
-
-    use super::SegmentBudgetInner;
-
-    const MAX_SLOTS: usize = 8;
-
-    struct TlsEntry {
-        budget_id: u64,
-        inner: Weak<SegmentBudgetInner>,
-        cached_bytes: usize,
-    }
-
-    struct TlsBudgetCache {
-        entries: Vec<TlsEntry>,
-    }
-
-    impl TlsBudgetCache {
-        const fn new() -> Self {
-            Self {
-                entries: Vec::new(),
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return Ok(None);
+            };
+            if next > cap || other.load(Ordering::Acquire) > cap - next {
+                return Ok(None);
             }
-        }
-
-        fn find_mut(&mut self, budget_id: u64) -> Option<&mut TlsEntry> {
-            self.entries.iter_mut().find(|e| e.budget_id == budget_id)
-        }
-
-        fn get_or_insert_slot(&mut self, inner: &Arc<SegmentBudgetInner>) -> &mut TlsEntry {
-            let budget_id = inner.budget_id;
-            if let Some(pos) = self.entries.iter().position(|e| e.budget_id == budget_id) {
-                return &mut self.entries[pos];
-            }
-            if self.entries.len() < MAX_SLOTS {
-                self.entries.push(TlsEntry {
-                    budget_id,
-                    inner: Arc::downgrade(inner),
-                    cached_bytes: 0,
-                });
-                let last = self.entries.len() - 1;
-                return &mut self.entries[last];
-            }
-            // Evict an empty or dead slot first, otherwise evict slot 0.
-            let evict_idx = self
-                .entries
-                .iter()
-                .position(|e| e.cached_bytes == 0 || e.inner.strong_count() == 0)
-                .unwrap_or(0);
-            let old = self.entries.swap_remove(evict_idx);
-            if old.cached_bytes > 0
-                && let Some(old_inner) = old.inner.upgrade()
+            match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
             {
-                old_inner.release_host_global(old.cached_bytes);
+                Ok(_) => return Ok(Some(false)),
+                Err(actual) => current = actual,
             }
-            self.entries.push(TlsEntry {
-                budget_id,
-                inner: Arc::downgrade(inner),
-                cached_bytes: 0,
-            });
-            let last = self.entries.len() - 1;
-            &mut self.entries[last]
-        }
-    }
-
-    impl Drop for TlsBudgetCache {
-        fn drop(&mut self) {
-            for entry in self.entries.drain(..) {
-                if entry.cached_bytes > 0
-                    && let Some(inner) = entry.inner.upgrade()
-                {
-                    inner.release_host_global(entry.cached_bytes);
-                }
-            }
-        }
-    }
-
-    thread_local! {
-        static TLS_CACHE: RefCell<TlsBudgetCache> = const { RefCell::new(TlsBudgetCache::new()) };
-    }
-
-    pub(super) fn try_reserve(budget_id: u64, bytes: usize) -> bool {
-        TLS_CACHE.with(|cell| {
-            let Ok(mut cache) = cell.try_borrow_mut() else {
-                return false;
-            };
-            if let Some(entry) = cache.find_mut(budget_id)
-                && entry.cached_bytes >= bytes
-            {
-                entry.cached_bytes -= bytes;
-                return true;
-            }
-            false
-        })
-    }
-
-    pub(super) fn take_all(budget_id: u64) -> usize {
-        TLS_CACHE.with(|cell| {
-            let Ok(mut cache) = cell.try_borrow_mut() else {
-                return 0;
-            };
-            if let Some(entry) = cache.find_mut(budget_id) {
-                let bytes = entry.cached_bytes;
-                entry.cached_bytes = 0;
-                return bytes;
-            }
-            0
-        })
-    }
-
-    pub(super) fn stash_extra(
-        inner: &Arc<SegmentBudgetInner>,
-        extra: usize,
-        local_cap: usize,
-        local_refill: usize,
-    ) {
-        if extra == 0 {
-            return;
-        }
-        let mut flush_to_global = 0usize;
-        let stashed = TLS_CACHE.with(|cell| {
-            let Ok(mut cache) = cell.try_borrow_mut() else {
-                return false;
-            };
-            let entry = cache.get_or_insert_slot(inner);
-            let new_cached = entry.cached_bytes.saturating_add(extra);
-            if new_cached <= local_cap {
-                entry.cached_bytes = new_cached;
-            } else {
-                entry.cached_bytes = local_refill;
-                flush_to_global = new_cached - local_refill;
-            }
-            true
-        });
-        if !stashed {
-            inner.release_host_global(extra);
-        } else if flush_to_global > 0 {
-            inner.release_host_global(flush_to_global);
-        }
-    }
-
-    pub(super) fn release(
-        inner: &Arc<SegmentBudgetInner>,
-        bytes: usize,
-        local_cap: usize,
-        local_refill: usize,
-    ) {
-        let mut flush_to_global = 0usize;
-        let handled = TLS_CACHE.with(|cell| {
-            let Ok(mut cache) = cell.try_borrow_mut() else {
-                return false;
-            };
-            let entry = cache.get_or_insert_slot(inner);
-            let new_cached = entry.cached_bytes.saturating_add(bytes);
-            if new_cached <= local_cap {
-                entry.cached_bytes = new_cached;
-            } else {
-                entry.cached_bytes = local_refill;
-                flush_to_global = new_cached - local_refill;
-            }
-            true
-        });
-        if !handled {
-            inner.release_host_global(bytes);
-        } else if flush_to_global > 0 {
-            inner.release_host_global(flush_to_global);
         }
     }
 }
@@ -1700,8 +1297,8 @@ impl Drop for CachedPermit {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
     use std::thread;
 
     use vortex_buffer::{Alignment, ByteBuffer};
@@ -1847,54 +1444,88 @@ mod tests {
         assert!(budget.cached_bytes() <= budget.capacity_bytes());
     }
 
+    #[derive(Debug)]
+    struct CappedAccountant {
+        cap: usize,
+        used: AtomicUsize,
+    }
+
+    impl HostMemoryAccountant for CappedAccountant {
+        fn try_grow(&self, bytes: usize) -> VortexResult<()> {
+            let mut cur = self.used.load(Ordering::Acquire);
+            loop {
+                if cur.saturating_add(bytes) > self.cap {
+                    return Err(vortex_err!(
+                        "CappedAccountant limit {} exceeded by {}",
+                        self.cap,
+                        bytes
+                    ));
+                }
+                match self.used.compare_exchange_weak(
+                    cur,
+                    cur + bytes,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Ok(()),
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+
+        fn shrink(&self, bytes: usize) {
+            let mut cur = self.used.load(Ordering::Acquire);
+            loop {
+                let next = cur.saturating_sub(bytes);
+                match self.used.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_and_active_reservations_cannot_spend_the_same_host_grant() {
+        const MIB: usize = 1024 * 1024;
+        let acc = Arc::new(CappedAccountant {
+            cap: 8 * MIB,
+            used: AtomicUsize::new(0),
+        });
+        let budget = SegmentBudget::new(32 * MIB).with_accountant(Arc::clone(&acc) as _);
+        for _ in 0..32 {
+            // First reservation has 3 MiB of unused credit. A larger grant
+            // and a cache insertion race for those same 3 MiB.
+            let first = budget.try_force_acquire(MIB).expect("initial reservation");
+            let gate = Barrier::new(2);
+            let (active, cached) = thread::scope(|scope| {
+                let grant = scope.spawn(|| {
+                    gate.wait();
+                    budget
+                        .try_reserve_host_checked(7 * MIB, false)
+                        .expect("pressure is transient")
+                });
+                gate.wait();
+                let cached = budget.try_reserve_cached_external(3 * MIB);
+                (grant.join().expect("worker"), cached)
+            });
+            assert_ne!(active, cached.is_some());
+            assert!(budget.total_bytes() <= acc.used.load(Ordering::Acquire));
+            if active {
+                budget.release_for(7 * MIB, crate::io::MemoryPlacement::Host);
+            }
+            drop((first, cached));
+            assert_eq!(acc.used.load(Ordering::Acquire), 0);
+        }
+    }
+
     #[test]
     fn bounded_budget_defaults_host_io_reservation_and_surfaces_accountant_rejection() {
-        #[derive(Debug)]
-        struct CappedAccountant {
-            cap: usize,
-            used: AtomicUsize,
-        }
-
-        impl HostMemoryAccountant for CappedAccountant {
-            fn try_grow(&self, bytes: usize) -> VortexResult<()> {
-                let mut cur = self.used.load(Ordering::Acquire);
-                loop {
-                    if cur.saturating_add(bytes) > self.cap {
-                        return Err(vortex_err!(
-                            "CappedAccountant limit {} exceeded by {}",
-                            self.cap,
-                            bytes
-                        ));
-                    }
-                    match self.used.compare_exchange_weak(
-                        cur,
-                        cur + bytes,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => return Ok(()),
-                        Err(actual) => cur = actual,
-                    }
-                }
-            }
-
-            fn shrink(&self, bytes: usize) {
-                let mut cur = self.used.load(Ordering::Acquire);
-                loop {
-                    let next = cur.saturating_sub(bytes);
-                    match self.used.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => break,
-                        Err(actual) => cur = actual,
-                    }
-                }
-            }
-        }
-
         // P0-2: Bounded SegmentBudget defaults `reserves_host_io() == true`; `usize::MAX` stays false.
         assert!(SegmentBudget::new(4 * 1024 * 1024).reserves_host_io());
         assert!(!SegmentBudget::new(usize::MAX).reserves_host_io());
@@ -1910,7 +1541,15 @@ mod tests {
             .expect("192 KiB inside 256 KiB accountant must succeed");
         assert_eq!(budget.cached_bytes(), 0);
         assert_eq!(acc.used.load(Ordering::Acquire), 192 * 1024);
+        // A blocked driver must sleep until a real grant is returned.
+        let waiter = budget.waiter();
+        assert!(matches!(
+            budget.try_reserve_host_checked(128 * 1024, false),
+            Ok(false)
+        ));
+        assert!(!waiter.has_advanced());
         drop(permit);
+        assert!(waiter.has_advanced());
         assert_eq!(budget.in_use_bytes(), 0);
         assert_eq!(acc.used.load(Ordering::Acquire), 0);
 

@@ -486,7 +486,7 @@ impl Scan {
     /// [`IoIntent::Announce`] (`seed_priority == None`), enabling column-major coalescing across
     /// chunks on the first worker's `Fetch` without initiating speculative physical reads.
     pub fn announce_reads(&self, reqs: impl IntoIterator<Item = IoRequest>) {
-        let mut session = self.work.scheduler.session(self.work.io_scope.as_ref());
+        let mut session = self.work.io_scope.session();
         let mut any = false;
         for req in reqs {
             let _ = session.submit_placed(req.target, IoIntent::Announce, req.placement());
@@ -498,9 +498,11 @@ impl Scan {
             any = true;
         }
         if any {
-            self.work
-                .scheduler
-                .flush(&mut session, Some(self.work.io_scope.as_ref()));
+            self.work.io_scope.flush(&mut session);
+            // The final worker can retire while the host publishes hints.
+            if self.is_cancelled() || self.work.frontier.is_drained(&self.work.active_workers) {
+                self.work.io_scope.clear();
+            }
         }
     }
 

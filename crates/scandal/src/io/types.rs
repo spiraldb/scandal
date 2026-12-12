@@ -156,6 +156,22 @@ impl ByteRead {
         Self::Suffix { len }
     }
 
+    /// Resolve a suffix against one snapshot of the physical extent. Callers
+    /// must use that same snapshot to choose a stripe and its demand key.
+    pub(super) fn resolve_suffix(self, object_len: Option<u64>) -> Self {
+        match (self, object_len) {
+            (Self::Suffix { len }, Some(total)) => {
+                let actual = u64::from(len).min(total);
+                Self::range_aligned(
+                    total - actual,
+                    u32::try_from(actual).unwrap_or(len),
+                    self.alignment(),
+                )
+            }
+            _ => self,
+        }
+    }
+
     /// Returns a copy of this `ByteRead` with an updated `alignment` (for `ByteRead::Range`).
     #[inline]
     #[must_use]

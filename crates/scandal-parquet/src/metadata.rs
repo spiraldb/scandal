@@ -28,10 +28,7 @@ use vortex_session::VortexSession;
 
 use scandal::cache::PlanCacheIdentity;
 use scandal::compile::CompiledConjunct;
-use scandal::io::{
-    ByteRead, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity, Priority,
-    ReadBatchBuilder, ReadBatchStep, ReadTarget,
-};
+use scandal::io::{ByteRead, ObjectId, ObjectIdentity, Priority, ReadTarget};
 use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan};
 
 use super::ParquetPlanBuilder;
@@ -578,37 +575,16 @@ impl ParquetRangeSlicer {
         object_id: ObjectId,
         ranges: &[Range<u64>],
         priority: Priority,
-        scheduler: &Arc<IoScheduler>,
-        session: &mut IoSession,
-        scope: Option<&IoScope>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Vec<Bytes>> {
         let targets = Self::build_targets(object_id, ranges)?;
         if targets.is_empty() {
             return Ok(vec![Bytes::new(); ranges.len()]);
         }
-        let mut builder = ReadBatchBuilder::with_capacity(targets.len());
-        for &target in &targets {
-            let _ = builder.add_fetch(target);
-        }
-        let batch = session.submit_batch(builder, priority);
-        scheduler.flush(session, scope);
-
-        let handles = std::future::poll_fn(|cx| match batch.poll() {
-            ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-            ReadBatchStep::Blocked(waiter) => {
-                if waiter.register(cx.waker().clone()) {
-                    match batch.poll() {
-                        ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                        ReadBatchStep::Blocked(_) => std::task::Poll::Pending,
-                    }
-                } else {
-                    std::task::Poll::Pending
-                }
-            }
-        })
-        .await
-        .map_err(|e| vortex_err!("{e}"))?;
-
+        let handles = io
+            .submit_fetch(targets.iter().copied(), priority)
+            .wait()
+            .await?;
         let entries: Vec<(ReadTarget, BufferHandle)> = targets.into_iter().zip(handles).collect();
         ranges
             .iter()
@@ -664,18 +640,14 @@ impl ParquetMetadataLoader {
             .scheduler()
             .recommended_footer_tail_bytes(object_id, None);
         let target = ReadTarget::new(object_id, ByteRead::suffix(tail_len));
-        let handles = io
-            .fetch_with_options([target], Priority::Pioneer, false)
-            .await?;
+        let handles = io.submit_fetch([target], Priority::Pioneer).wait().await?;
         let file_len = io
             .scheduler()
             .object_len(object_id)
             .ok_or_else(|| vortex_err!("Parquet suffix read did not resolve the object length"))?;
         let tail = handles
-            .into_entries()
-            .into_iter()
-            .next()
-            .and_then(|(_, handle)| handle.as_host_opt().cloned())
+            .first()
+            .and_then(|handle| handle.as_host_opt().cloned())
             .ok_or_else(|| vortex_err!("expected a host buffer for the Parquet footer tail"))?;
         let tail = tail.into_bytes();
         let start = file_len.saturating_sub(tail.len() as u64);
@@ -726,14 +698,11 @@ impl ParquetMetadataLoader {
         } else if self.tail_prefetch_bytes > 0 && self.file_len >= 8 {
             let tail_len = self.tail_prefetch_bytes.min(self.file_len);
             let tail_range = (self.file_len - tail_len)..self.file_len;
-            let scheduler = Arc::clone(io.scheduler());
             let mut bufs = ParquetRangeSlicer::fetch_ranges(
                 self.object_id,
                 std::slice::from_ref(&tail_range),
                 Priority::Pioneer,
-                &scheduler,
-                io.session_mut(),
-                None,
+                io,
             )
             .await?;
             if let Some(bytes) = bufs.pop() {
@@ -746,14 +715,11 @@ impl ParquetMetadataLoader {
             match decoder.try_decode().map_err(pq_err)? {
                 DecodeResult::Data(meta) => return Ok((Arc::new(meta), cached_tail)),
                 DecodeResult::NeedsData(ranges) => {
-                    let scheduler = Arc::clone(io.scheduler());
                     let bufs = ParquetRangeSlicer::fetch_ranges(
                         self.object_id,
                         &ranges,
                         Priority::Pioneer,
-                        &scheduler,
-                        io.session_mut(),
-                        None,
+                        io,
                     )
                     .await?;
                     decoder.push_ranges(ranges, bufs).map_err(pq_err)?;
@@ -838,14 +804,11 @@ impl ParquetMetadataLoader {
             match decoder.try_decode().map_err(pq_err)? {
                 DecodeResult::Data(enriched) => return Ok(Arc::new(enriched)),
                 DecodeResult::NeedsData(ranges) => {
-                    let scheduler = Arc::clone(io.scheduler());
                     let bufs = ParquetRangeSlicer::fetch_ranges(
                         self.object_id,
                         &ranges,
                         Priority::Pioneer,
-                        &scheduler,
-                        io.session_mut(),
-                        None,
+                        io,
                     )
                     .await?;
                     decoder.push_ranges(ranges, bufs).map_err(pq_err)?;
@@ -1220,8 +1183,8 @@ impl LazyNode for ParquetLazyFileNode {
         let scheduler = Arc::clone(io.scheduler());
         Box::pin(async move {
             let sub_scope = scheduler.scope();
-            let mut sub_sess = scheduler.session(&sub_scope);
-            let mut sub_io = IoCx::new(&scheduler, &mut sub_sess, Some(&sub_scope));
+            let mut sub_sess = sub_scope.session();
+            let mut sub_io = IoCx::new(&sub_scope, &mut sub_sess);
             let loader = match &self.loader {
                 Some(loader) => loader.clone(),
                 None => ParquetMetadataLoader::resolve(self.object_id, &mut sub_io).await?,

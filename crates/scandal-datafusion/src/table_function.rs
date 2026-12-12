@@ -114,13 +114,13 @@ impl ScandalTableFunction {
                 self.format.extension()
             );
         }
-        entries.sort_by(|a, b| a.path.as_ref().cmp(b.path.as_ref()));
+        entries.sort_by(|a, b| a.path().cmp(b.path()));
 
         if url.scheme() == "file" {
             let fs = LocalFileSystem::new();
             let paths = entries
                 .iter()
-                .map(|entry| fs.path_to_filesystem(&entry.path))
+                .map(|entry| fs.path_to_filesystem(entry.path()))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?;
             ScandalTableProvider::try_from_local_paths(self.format, paths, config).await

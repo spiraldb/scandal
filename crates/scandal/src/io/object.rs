@@ -16,13 +16,11 @@ pub struct ObjectId(pub u32);
 pub struct ObjectIdentity {
     pub location: Arc<str>,
     pub version: Option<Arc<str>>,
+    /// Opaque host-defined bytes. Every byte participates in identity and cache keys.
     pub scope: Arc<[u8]>,
 }
 
 static NEXT_UNIQUE_OBJECT_SEQ: AtomicU64 = AtomicU64::new(1);
-
-const LATENCY_SCOPE_MAGIC: [u8; 8] = *b"SCLAT001";
-const LATENCY_SCOPE_SUFFIX_LEN: usize = 24;
 
 impl ObjectIdentity {
     /// Constructs an `ObjectIdentity` for a URI / path `location`.
@@ -55,62 +53,6 @@ impl ObjectIdentity {
             scope: Arc::from(seq.to_le_bytes().as_slice()),
         }
     }
-
-    pub(crate) fn base_scope_bytes(&self) -> &[u8] {
-        let s = self.scope.as_ref();
-        if s.len() >= LATENCY_SCOPE_SUFFIX_LEN {
-            let tail = &s[s.len() - LATENCY_SCOPE_SUFFIX_LEN..];
-            if tail[16..24] == LATENCY_SCOPE_MAGIC {
-                return &s[..s.len() - LATENCY_SCOPE_SUFFIX_LEN];
-            }
-        }
-        s
-    }
-
-    #[must_use]
-    pub(crate) fn without_latency_hint(&self) -> Self {
-        let base = self.base_scope_bytes();
-        if base.len() == self.scope.len() {
-            return self.clone();
-        }
-        Self {
-            location: Arc::clone(&self.location),
-            version: self.version.as_ref().map(Arc::clone),
-            scope: Arc::from(base),
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn with_latency_hint(mut self, profile: ObjectLatencyProfile) -> Self {
-        let base = self.base_scope_bytes();
-        let mut buf = Vec::with_capacity(base.len() + LATENCY_SCOPE_SUFFIX_LEN);
-        buf.extend_from_slice(base);
-        buf.extend_from_slice(&profile.rtt_ns.to_le_bytes());
-        buf.extend_from_slice(&profile.bandwidth_bytes_per_sec.to_le_bytes());
-        buf.extend_from_slice(&LATENCY_SCOPE_MAGIC);
-        self.scope = Arc::from(buf);
-        self
-    }
-
-    #[must_use]
-    pub fn decode_latency_hint(&self) -> Option<ObjectLatencyProfile> {
-        let s = self.scope.as_ref();
-        if s.len() < LATENCY_SCOPE_SUFFIX_LEN {
-            return None;
-        }
-        let tail = &s[s.len() - LATENCY_SCOPE_SUFFIX_LEN..];
-        if tail[16..24] != LATENCY_SCOPE_MAGIC {
-            return None;
-        }
-        let mut rtt_bytes = [0u8; 8];
-        rtt_bytes.copy_from_slice(&tail[0..8]);
-        let mut bw_bytes = [0u8; 8];
-        bw_bytes.copy_from_slice(&tail[8..16]);
-        Some(ObjectLatencyProfile::new(
-            u64::from_le_bytes(rtt_bytes),
-            u64::from_le_bytes(bw_bytes),
-        ))
-    }
 }
 
 /// Declarative specification of a storage object registered in `IoScheduler` (`DESIGN.md` §4.1).
@@ -126,6 +68,8 @@ pub struct ObjectSpec {
     pub coalesce: Option<CoalesceConfig>,
     /// Known byte length of the object, if already discovered (enables `Suffix` -> `Range` lowering).
     pub len: Option<u64>,
+    /// Optional scheduling override, independent of storage identity and backend defaults.
+    pub latency_override: Option<ObjectLatencyProfile>,
 }
 
 impl ObjectSpec {
@@ -142,6 +86,7 @@ impl ObjectSpec {
             concurrency,
             coalesce,
             len,
+            latency_override: None,
         }
     }
 
@@ -167,14 +112,13 @@ impl ObjectSpec {
         )
     }
 
-    /// Attaches an explicit sans-IO [`ObjectLatencyProfile`] (`rtt_ns` + `bandwidth_bytes_per_sec`)
-    /// to this object without adding a field to `ObjectSpec` struct literals.
+    /// Attaches an explicit sans-IO [`ObjectLatencyProfile`] to this object.
     ///
     /// Overrides the default [`CoalesceConfig`]-inferred profile inside `IoScheduler` so the
     /// adaptive 1-RTT vs. 2-RTT late-materialization cost gate can model custom storage tiers.
     #[must_use]
     pub fn with_latency_profile(mut self, profile: ObjectLatencyProfile) -> Self {
-        self.identity = self.identity.with_latency_hint(profile);
+        self.latency_override = Some(profile);
         self
     }
 
@@ -205,8 +149,7 @@ impl ObjectSpec {
     /// `50 µs` / `3 GiB/s`, `in_memory` / `None` -> `0 ns`).
     #[must_use]
     pub fn latency_profile(&self) -> ObjectLatencyProfile {
-        self.identity
-            .decode_latency_hint()
+        self.latency_override
             .unwrap_or_else(|| ObjectLatencyProfile::infer_from_coalesce(self.coalesce))
     }
 }

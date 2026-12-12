@@ -111,14 +111,11 @@ impl ParquetBloomStore {
             match decoder.try_decode().map_err(pq_err)? {
                 DecodeResult::Data(filter) => break Arc::new(filter),
                 DecodeResult::NeedsData(ranges) => {
-                    let scheduler = Arc::clone(io.scheduler());
                     let bufs = ParquetRangeSlicer::fetch_ranges(
                         self.object_id,
                         &ranges,
                         Priority::Demand,
-                        &scheduler,
-                        io.session_mut(),
-                        None,
+                        io,
                     )
                     .await?;
                     decoder.push_ranges(ranges, bufs).map_err(pq_err)?;

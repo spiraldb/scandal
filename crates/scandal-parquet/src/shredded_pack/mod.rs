@@ -39,9 +39,7 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
-use scandal::io::{
-    IoIntent, IoRequest, IoRequestId, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep,
-};
+use scandal::io::{IoIntent, IoRequest, IoRequestId, ObjectId, Priority};
 use scandal::morsel::ColumnCache;
 use scandal::plan::{
     EvalCx, FieldId, FieldMask, IoCx, LeafNode, NestedNode, Plan, ReadBuffers, RowSet,
@@ -568,21 +566,15 @@ impl NestedNode for ShreddedPack {
         io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<ArrayRef>> {
         let rows = rows.clone();
-        let scheduler = Arc::clone(io.scheduler());
-        // Stage required read batch synchronously on the caller's `IoCx` session before awaiting!
+        // Stage reads before returning so the caller can drive I/O before polling this future.
         let prep = self.resolve_projected(masks).and_then(|proj| {
             let needed = self.planned_ranges(&rows, &proj.leaves)?;
             let targets = ParquetRangeSlicer::build_targets(self.object_id, &needed)?;
             let batch = if targets.is_empty() {
                 None
             } else {
-                let mut builder = ReadBatchBuilder::with_capacity(targets.len());
-                for &t in &targets {
-                    let _ = builder.add_fetch(t);
-                }
-                let b = io.session_mut().submit_batch(builder, Priority::Demand);
-                scheduler.flush(io.session_mut(), None);
-                Some((b, targets))
+                let fetch = io.submit_fetch(targets.iter().copied(), Priority::Demand);
+                Some((fetch, targets))
             };
             Ok((proj, needed, batch))
         });
@@ -592,22 +584,7 @@ impl NestedNode for ShreddedPack {
             let Some((batch, targets)) = maybe_batch else {
                 return self.decode_from_slices(&rows, &proj, &[], None);
             };
-            let handles = std::future::poll_fn(|cx| match batch.poll() {
-                ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                ReadBatchStep::Blocked(waiter) => {
-                    if waiter.register(cx.waker().clone()) {
-                        match batch.poll() {
-                            ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                            ReadBatchStep::Blocked(_) => std::task::Poll::Pending,
-                        }
-                    } else {
-                        std::task::Poll::Pending
-                    }
-                }
-            })
-            .await
-            .map_err(|e| vortex_err!("{e}"))?;
-
+            let handles = batch.wait().await?;
             let entries: Vec<_> = targets.into_iter().zip(handles).collect();
             let mut slices = Vec::with_capacity(needed.len());
             for r in &needed {

@@ -265,7 +265,7 @@ impl Probe {
         }
 
         let io_scope = scheduler.scope();
-        let io_session = scheduler.session(&io_scope);
+        let io_session = io_scope.session();
         Self {
             files,
             total_rows: global_cursor,
@@ -876,8 +876,7 @@ impl Probe {
             builder.add_fetch(*target);
         }
         let batch = self.io_session.submit_batch(builder, Priority::Demand);
-        self.scheduler
-            .flush(&mut self.io_session, Some(&self.io_scope));
+        self.io_scope.flush(&mut self.io_session);
         (Some(batch), misses, cached_entries)
     }
 

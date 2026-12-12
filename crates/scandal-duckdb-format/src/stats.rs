@@ -165,8 +165,8 @@ impl DuckDbRowGroupEvidence {
             .ok_or_else(|| vortex_err!("Missing prefetched DuckDB metadata block {need}"))?;
         let header = self.table.header_copy(&self.meta_store)?;
         let sub_scope = scheduler.scope();
-        let mut sub_sess = scheduler.session(&sub_scope);
-        let mut sub_io = IoCx::new(&scheduler, &mut sub_sess, Some(&sub_scope));
+        let mut sub_sess = sub_scope.session();
+        let mut sub_io = IoCx::new(&sub_scope, &mut sub_sess);
         loop {
             fetch_and_insert_meta_blocks(oid, &header, &[need], &self.meta_store, &mut sub_io)
                 .await?;

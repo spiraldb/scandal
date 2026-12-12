@@ -123,8 +123,7 @@ impl Worker {
         if !page_offsets.raw_elem_rows.is_empty() && !cu.elem_conjuncts.is_empty() {
             let elem_conjuncts = snapshot_elem_conjuncts(&cu.elem_conjuncts, &self.session);
             let sync_res = {
-                let mut io_cx =
-                    IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+                let mut io_cx = IoCx::new(&self.io_scope, &mut self.io_session);
                 super::unnest::try_prune_elem_zones_sync(
                     &target.elements,
                     &page_offsets.raw_elem_rows,

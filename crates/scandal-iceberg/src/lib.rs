@@ -65,8 +65,8 @@ mod tests {
             .map_err(|e| vortex_err!("tokio rt: {e}"))?;
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
-        let mut session = sched.session(&scope);
-        let mut io = IoCx::new(&sched, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
 
         // Sparse 0.1%: 1 delete in 1000 rows
         let sparse_calls = Arc::new(AtomicUsize::new(0));
@@ -90,8 +90,8 @@ mod tests {
             .map_err(|e| vortex_err!("tokio rt: {e}"))?;
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
-        let mut session = sched.session(&scope);
-        let mut io = IoCx::new(&sched, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
 
         let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
         let dummy_plan =
@@ -247,8 +247,8 @@ mod tests {
             .map_err(|e| vortex_err!("tokio rt: {e}"))?;
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
-        let mut session = sched.session(&scope);
-        let mut io = IoCx::new(&sched, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
 
         let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
         let filter = bound::gt(bound::root(dtype.clone()), bound::lit(50_i64));
@@ -491,8 +491,8 @@ mod tests {
             .map_err(|e| vortex_err!("tokio rt: {e}"))?;
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
-        let mut session = sched.session(&scope);
-        let mut io = IoCx::new(&sched, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
         let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
         let base_leaf = Arc::new(Plan::Leaf(Arc::new(IdentLeaf {
             rows: 100,

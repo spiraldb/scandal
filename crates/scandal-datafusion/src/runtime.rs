@@ -161,18 +161,16 @@ mod tests {
         )
         .await?;
 
+        let io = provider.storage().io(
+            provider.config(),
+            provider.config().effective_coalesce(provider.storage()),
+        );
+        let oid = io.objects[0];
         let ctx = SessionContext::new();
         ctx.register_table("t", Arc::new(provider))?;
         let out = ctx.sql("SELECT SUM(id) FROM t").await?.collect().await?;
         assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
 
-        let meta = store.head(&obj_path).await?;
-        let ident = crate::provider::object_identity_from_meta(&meta);
-        let oid = rt.register_object_store_with_spec(
-            scandal::ObjectSpec::new(ident, 64, None, Some(file_len)),
-            Arc::clone(&store),
-            obj_path,
-        );
         let spec = rt
             .scheduler()
             .registration(oid)

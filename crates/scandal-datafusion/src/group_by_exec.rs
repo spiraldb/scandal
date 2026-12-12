@@ -127,7 +127,7 @@ impl ScandalGroupByExec {
             return ScandalExecTelemetry::default();
         };
         let scan = state.telemetry();
-        let pump = state.pump.metrics();
+        let pump = state.io.pump.metrics();
         self.global_counters.sync_from(&scan, &pump);
         ScandalExecTelemetry { scan, pump }
     }
@@ -227,7 +227,7 @@ impl ScandalGroupByExec {
         Ok(SharedScanState {
             scan: Mutex::new(Some(Arc::new(scan))),
             final_telemetry: Mutex::new(None),
-            pump: opened.pump,
+            io: opened.io,
             announce_scope: Mutex::new(None),
         })
     }
@@ -311,7 +311,7 @@ impl ExecutionPlan for ScandalGroupByExec {
         let shared_state = Arc::clone(&self.shared_state.lock());
         if let Some(state) = shared_state.get() {
             self.global_counters
-                .sync_from(&state.telemetry(), &state.pump.metrics());
+                .sync_from(&state.telemetry(), &state.io.pump.metrics());
         }
         Some(self.metrics.clone_inner())
     }
@@ -366,7 +366,8 @@ impl ExecutionPlan for ScandalGroupByExec {
             let inner = maybe_scan.map(|scan| {
                 let dtype = DType::Null;
                 let exec_ctx = vortex_array::ExecutionCtx::new(scan.session().clone());
-                let ps = scandal_tokio::ScanArrayStream::new(scan, Arc::clone(&state.pump), dtype);
+                let ps =
+                    scandal_tokio::ScanArrayStream::new(scan, Arc::clone(&state.io.pump), dtype);
                 // Export the native partials without an Arrow target or permutation.
                 // Only the outer stream converts them to DataFusion's scalar states.
                 crate::exec::arrow_stream::ScandalArrowStream::new(

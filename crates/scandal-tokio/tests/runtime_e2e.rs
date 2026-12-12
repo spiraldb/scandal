@@ -36,6 +36,7 @@ mod runtime_suite {
     use parking_lot::RwLock;
     use rustc_hash::FxHashMap;
     use scandal::budget::{BudgetAcquire, BudgetIntent, PioneerKey};
+    use scandal::cache::CanonicalFingerprint;
     use scandal::compile::Blueprint;
     use scandal::host::HostIoDriver;
     use scandal::io::{
@@ -49,6 +50,7 @@ mod runtime_suite {
     use scandal::scan::{OrderMode, Progress, Scan};
     use scandal::{HostMemoryAccountant, SegmentBudget};
     use scandal_tokio::ScanRuntime;
+    use scandal_tokio::runtime::RuntimeBlockKey;
     use vortex_array::arrays::struct_::StructArrayExt;
     use vortex_array::arrays::{PrimitiveArray, StructArray};
     use vortex_array::buffer::BufferHandle;
@@ -559,7 +561,7 @@ mod runtime_suite {
             // 1. Test `ScanBuilder::with_row_limit(10)` early stop with an active `Announce` scope retaining `Held` slices!
             {
                 let announce_scope = runtime.scheduler().scope();
-                let mut announce_sess = runtime.scheduler().session(&announce_scope);
+                let mut announce_sess = announce_scope.session();
                 for m in 0..MORSELS {
                     let _ = announce_sess.submit(
                         ReadTarget::new(
@@ -569,9 +571,7 @@ mod runtime_suite {
                         IoIntent::Announce,
                     );
                 }
-                runtime
-                    .scheduler()
-                    .flush(&mut announce_sess, Some(&announce_scope));
+                announce_scope.flush(&mut announce_sess);
 
                 let (plan, bp) =
                     SingleI64Table::build_morsel_plan(obj_id, MORSELS, ROWS_PER_MORSEL);
@@ -745,7 +745,7 @@ mod runtime_suite {
         // `plan_coalesced_range` plans 0..48 KiB, `try_reserve_host_checked(48 KiB)` fails on the 32 KiB accountant,
         // and `take_reads` MUST fall back to uncoalesced `0..16 KiB` WITHOUT orphaning `16..32 KiB` or `32..48 KiB`!
         let scope = sched.scope();
-        let mut sess = sched.session(&scope);
+        let mut sess = scope.session();
         let r0 = sess.submit(
             ReadTarget::new(obj, ByteRead::range(0, 16 * 1024)),
             IoIntent::Fetch(Priority::Demand),
@@ -758,7 +758,7 @@ mod runtime_suite {
             ReadTarget::new(obj, ByteRead::range(32 * 1024, 16 * 1024)),
             IoIntent::Fetch(Priority::Demand),
         );
-        sched.flush(&mut sess, Some(&scope));
+        scope.flush(&mut sess);
 
         let mut completed_ids = Vec::new();
         let mut phys = Vec::new();
@@ -802,7 +802,7 @@ mod runtime_suite {
         // Part B (#3): Retain 32 KiB in `EntryState::Held` (100% of StrictHostAccountant while `in_use == 0`!),
         // then submit a 24 KiB `Fetch(Demand)` read -> `take_reads` MUST evict `EntryState::Held` instead of OOMing!
         let hold_scope = sched.scope();
-        let mut hold_sess = sched.session(&hold_scope);
+        let mut hold_sess = hold_scope.session();
         let f_seed = hold_sess.submit(
             ReadTarget::new(obj, ByteRead::range(64 * 1024, 1024)),
             IoIntent::Fetch(Priority::Demand),
@@ -811,7 +811,7 @@ mod runtime_suite {
             ReadTarget::new(obj, ByteRead::range(65 * 1024, 31 * 1024)),
             IoIntent::Announce,
         );
-        sched.flush(&mut hold_sess, Some(&hold_scope));
+        hold_scope.flush(&mut hold_sess);
 
         phys.clear();
         vortex_ensure!(
@@ -843,7 +843,7 @@ mod runtime_suite {
             ReadTarget::new(obj, ByteRead::range(128 * 1024, 24 * 1024)),
             IoIntent::Fetch(Priority::Demand),
         );
-        sched.flush(&mut sess, Some(&scope));
+        scope.flush(&mut sess);
 
         phys.clear();
         vortex_ensure!(
@@ -1201,13 +1201,9 @@ mod runtime_suite {
             // Verify `known_size = None` read extending past EOF (`100 KiB` object read at `0..192 KiB`
             // covering past-EOF block `b = 2`) caches 0 empty blocks and bills 0 phantom bytes!
             let eof_payload = Bytes::from(vec![7_u8; 100 * 1024]);
+            let eof_identity = ObjectIdentity::versioned("s3://bucket/unknown_len_eof.bin", "v1");
             let obj_eof = runtime.register_custom_object(
-                ObjectSpec::new(
-                    ObjectIdentity::named("s3://bucket/unknown_len_eof.bin"),
-                    4,
-                    None,
-                    None,
-                ),
+                ObjectSpec::new(eof_identity.clone(), 4, None, None),
                 Arc::clone(&driver) as Arc<dyn HostIoDriver>,
             );
             driver.insert(obj_eof, eof_payload);
@@ -1215,7 +1211,7 @@ mod runtime_suite {
             let eof_pr = PhysicalRead {
                 id: scandal::io::PhysicalReadId(1000),
                 object: obj_eof,
-                identity: ObjectIdentity::named("s3://bucket/unknown_len_eof.bin"),
+                identity: eof_identity.clone(),
                 read: ByteRead::range_aligned(0, 192 * 1024, Alignment::new(1)),
                 priority: Priority::Demand,
                 placement: scandal::io::MemoryPlacement::Host,
@@ -1232,10 +1228,17 @@ mod runtime_suite {
                 accountant.reserved_bytes(),
                 runtime.block_cache_resident_bytes()
             );
+            let block_key = |index| {
+                RuntimeBlockKey::Versioned(CanonicalFingerprint::block_key(
+                    &eof_identity,
+                    index,
+                    BLOCK_BYTES as u32,
+                ))
+            };
+            let cache = runtime.block_cache().expect("enabled block cache");
+            assert!(cache.contains(&block_key(1)));
             assert!(
-                runtime
-                    .block_cache()
-                    .is_some_and(|bc| !bc.contains(&(obj_eof, 2))),
+                !cache.contains(&block_key(2)),
                 "past-EOF empty block must never be inserted into S3FifoCache"
             );
 

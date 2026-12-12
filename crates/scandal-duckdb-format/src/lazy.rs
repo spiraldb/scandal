@@ -263,8 +263,8 @@ impl LazyNode for DuckDbLazyRowGroup {
             let mut missing = self.collect_missing_for_columns(&col_indices)?;
             if !missing.is_empty() {
                 let sub_scope = scheduler.scope();
-                let mut sub_sess = scheduler.session(&sub_scope);
-                let mut sub_io = IoCx::new(&scheduler, &mut sub_sess, Some(&sub_scope));
+                let mut sub_sess = sub_scope.session();
+                let mut sub_io = IoCx::new(&sub_scope, &mut sub_sess);
                 while !missing.is_empty() {
                     fetch_and_insert_meta_blocks(
                         self.object_id,
@@ -383,8 +383,8 @@ impl LazyNode for DuckDbLazyTable {
         let scheduler = Arc::clone(io.scheduler());
         Box::pin(async move {
             let sub_scope = scheduler.scope();
-            let mut sub_sess = scheduler.session(&sub_scope);
-            let mut sub_io = IoCx::new(&scheduler, &mut sub_sess, Some(&sub_scope));
+            let mut sub_sess = sub_scope.session();
+            let mut sub_io = IoCx::new(&sub_scope, &mut sub_sess);
 
             let db =
                 finish_open_after_round1(self.object_id, self.options, staged, &mut sub_io).await?;

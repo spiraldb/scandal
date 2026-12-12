@@ -75,6 +75,7 @@ mod kv_cache_e2e_suite {
     };
     use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
     use scandal_tokio::ScanRuntime;
+    use scandal_tokio::runtime::RuntimeBlockKey;
 
     async fn async_delay(duration: Duration) {
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1526,7 +1527,7 @@ mod kv_cache_e2e_suite {
             .with_kv_cache(Arc::clone(&shared_kv))
             .build();
         let obj2 = rt2.register_custom_object(
-            versioned_spec,
+            versioned_spec.clone(),
             Arc::clone(&cloud_driver) as Arc<dyn HostIoDriver>,
         );
         let (plan2, bp2) = build_unidentified_single_col_plan(obj2, &expected_vals);
@@ -1539,6 +1540,15 @@ mod kv_cache_e2e_suite {
             "fresh ScanRuntime #2 sharing ScanKvCache must hit Tier-0 Block cache with 0 cloud GETs!"
         );
         assert_eq!(out2, expected_vals);
+
+        let l1 = rt2.block_cache().ok_or_else(|| vortex_err!("missing L1"))?;
+        for index in 0..4 {
+            let key = CanonicalFingerprint::block_key(&versioned_spec.identity, index, 32 * 1024);
+            assert!(
+                l1.contains(&RuntimeBlockKey::Versioned(key)),
+                "KV block {index} was not promoted"
+            );
+        }
 
         // Also verify `without_block_cache()` (pure Tier-0 KV block cache, zero local L1 RAM cache)
         // populates `shared_kv` on Runtime 3 (affirming `shared_kv` is still open for writes after

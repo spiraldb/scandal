@@ -251,7 +251,7 @@ impl<K: ProbeKey> SortedProbe<K> {
         scheduler: Arc<IoScheduler>,
     ) -> Self {
         let io_scope = scheduler.scope();
-        let io_session = scheduler.session(&io_scope);
+        let io_session = io_scope.session();
         let files: Vec<SortedFileState<K>> = runs
             .into_iter()
             .map(|(p, spans)| SortedFileState::from_plan(&p, spans, order))
@@ -304,8 +304,7 @@ impl<K: ProbeKey> SortedProbe<K> {
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(target);
         let batch = self.io_session.submit_batch(builder, Priority::Pioneer);
-        self.scheduler
-            .flush(&mut self.io_session, Some(&self.io_scope));
+        self.io_scope.flush(&mut self.io_session);
         self.key_io_requests += 1;
         self.state = SortedProbeState::LoadingZones;
         self.wave = ActiveWave::LazyZoneMeta(LazyZoneMetaFetch { batch, decode });
@@ -657,8 +656,7 @@ impl<K: ProbeKey> SortedProbe<K> {
                     }
                     self.key_io_requests += unique_targets.len();
                     let batch = self.io_session.submit_batch(builder, Priority::Demand);
-                    self.scheduler
-                        .flush(&mut self.io_session, Some(&self.io_scope));
+                    self.io_scope.flush(&mut self.io_session);
                     self.wave = ActiveWave::FetchingKeys {
                         tasks,
                         batch,
@@ -924,8 +922,7 @@ impl<K: ProbeKey> SortedProbe<K> {
         }
         self.payload_io_requests += payload_targets.len();
         let batch = self.io_session.submit_batch(builder, Priority::Demand);
-        self.scheduler
-            .flush(&mut self.io_session, Some(&self.io_scope));
+        self.io_scope.flush(&mut self.io_session);
         self.wave = ActiveWave::FetchingPayload {
             matches,
             batch,

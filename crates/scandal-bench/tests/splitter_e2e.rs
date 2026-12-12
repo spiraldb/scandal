@@ -337,7 +337,7 @@ fn open_eager_multi_file_plan(
     specs: &[(&str, bool, Bytes)],
 ) -> VortexResult<Arc<Plan>> {
     let scope = scheduler.scope();
-    let mut io_sess = scheduler.session(&scope);
+    let mut io_sess = scope.session();
     let mut children = Vec::with_capacity(specs.len());
 
     for (name, is_vortex, data) in specs {
@@ -373,7 +373,7 @@ fn open_eager_multi_file_plan(
             )
         };
         let mut fut = Box::pin(async {
-            let mut io_cx = IoCx::new(scheduler, &mut io_sess, Some(&scope));
+            let mut io_cx = IoCx::new(&scope, &mut io_sess);
             open_planned(
                 format.as_ref(),
                 &spec,

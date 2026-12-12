@@ -404,8 +404,8 @@ fn partition_null_counts_require_the_same_physical_column() -> VortexResult<()> 
     let evidence = ConstantEvidenceSource::new(&data, [(FieldId(0), a), (FieldId(1), b)]);
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
-    let mut session = scheduler.session(&scope);
-    let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
     let mask = ZoneMask { live: vec![true] };
     let mut answer = |req: AggRequest| {
         evidence
@@ -1251,8 +1251,8 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
         };
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
-        let mut sess = sched.session(&scope);
-        let mut io_cx = IoCx::new(&sched, &mut sess, Some(&scope));
+        let mut sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut sess);
         let mut ctx = make_exec_ctx();
         EvidenceEvaluator::eval_proof_now(proof, &src, &src.bounds, &mut io_cx, &mut ctx)
             .expect("ready")

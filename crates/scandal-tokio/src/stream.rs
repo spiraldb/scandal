@@ -302,8 +302,8 @@ impl Stream for ScanArrayStream {
                     this.state = StreamState::Finished;
                     this.lease.mark_completed_cleanly();
                     this.lease.release();
-                    if let Some(sl) = this.stream_lease.take() {
-                        drop(sl);
+                    if let Some(mut lease) = this.stream_lease.take() {
+                        lease.mark_completed_cleanly();
                     }
                     if let Some(batch) = this.flush_pending() {
                         return Poll::Ready(Some(Ok(batch)));

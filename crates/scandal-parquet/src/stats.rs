@@ -1448,8 +1448,8 @@ impl ParquetZoneSource {
 
         let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let scope = sched.scope();
-        let mut io_sess = sched.session(&scope);
-        let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
+        let mut io_sess = scope.session();
+        let mut io_cx = IoCx::new(&scope, &mut io_sess);
         let mut exec_ctx = EvidenceEvaluator::pruning_execution_ctx();
         let bounds = self.bounds_ref();
         let nzones = bounds.len();

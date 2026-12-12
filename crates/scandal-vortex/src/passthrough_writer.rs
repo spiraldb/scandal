@@ -1609,7 +1609,7 @@ async fn fetch_raw_segments(
         return Ok(map);
     }
     let scope = scheduler.scope();
-    let mut io_sess = scheduler.session(&scope);
+    let mut io_sess = scope.session();
     let mut builder = ReadBatchBuilder::with_capacity(seg_ids.len());
     for &sid in seg_ids {
         let spec = src
@@ -1623,7 +1623,7 @@ async fn fetch_raw_segments(
         ));
     }
     let batch = io_sess.submit_batch(builder, Priority::Demand);
-    scheduler.flush(&mut io_sess, Some(&scope));
+    scope.flush(&mut io_sess);
 
     loop {
         match batch.poll() {

@@ -6,7 +6,7 @@
 //!   partitions still reading from the same [`Scan`].
 //! - As soon as `live_streams` reaches `0`, [`SharedScanLease`] immediately cancels [`Scan`]
 //!   (whenever any stream aborted early or work remains), clears any attached announce
-//!   [`IoScope`], and stops the [`SharedIoPump`] non-blockingly when no active partitions remain.
+//!   [`IoScope`], and lets the [`SharedIoPump`] retire once its remaining reads drain.
 
 use std::fmt;
 use std::sync::Arc;
@@ -59,10 +59,6 @@ impl SharedScanLeaseInner {
         let pump_lease = self.pump_lease.lock().take();
         if let Some(mut pl) = pump_lease {
             pl.release();
-        } else if let Some(pump) = &self.pump
-            && pump.active_partitions() == 0
-        {
-            pump.stop_background_nonblocking();
         }
     }
 }
@@ -100,7 +96,7 @@ impl SharedScanLease {
         }
     }
 
-    /// Attaches a [`SharedIoPump`] to stop non-blockingly when `live_streams` reaches `0`.
+    /// Acquires an interest in the shared pump while any stream is active.
     #[must_use]
     pub fn with_pump(mut self, pump: Arc<SharedIoPump>) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
@@ -282,40 +278,138 @@ impl Drop for StreamLease {
 #[allow(clippy::expect_used)]
 mod tests {
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
+    use futures::StreamExt;
+    use futures::future::{BoxFuture, pending};
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
     use vortex_array::buffer::BufferHandle;
     use vortex_array::dtype::DType;
     use vortex_buffer::ByteBuffer;
+    use vortex_error::SharedVortexResult;
 
     use object_store::memory::InMemory;
     use scandal::budget::SegmentBudget;
     use scandal::compile::Blueprint;
 
-    use crate::{ObjectStoreDriver, SharedIoPump};
+    use crate::{ObjectStoreDriver, ScanArrayStream, SharedIoPump};
+    use scandal::host::HostIoDriver;
     use scandal::io::{
-        ByteRead, IoIntent, IoLimits, IoScheduler, ObjectSpec, ReadResult, ReadTarget,
+        ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectSpec,
+        PhysicalRead, Priority, ReadResult, ReadTarget,
     };
     use scandal::scan::{OrderMode, Scan};
 
     use super::SharedScanLease;
+
+    #[derive(Debug, Default)]
+    struct StalledFirstRead(Notify);
+
+    impl HostIoDriver for StalledFirstRead {
+        fn execute_read<'a>(
+            &'a self,
+            read: PhysicalRead,
+        ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+            Box::pin(async move {
+                if read.read == ByteRead::range(0, 64) {
+                    self.0.notify_one();
+                    return pending().await;
+                }
+                Ok(ReadResult::new(
+                    BufferHandle::new_host(ByteBuffer::full(0x42, 64)),
+                    None,
+                ))
+            })
+        }
+
+        fn drive_sync(&self, _scheduler: &IoScheduler, _max_batch: usize) -> usize {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn clean_stream_completion_releases_announcements_while_scan_and_lease_survive() {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::new(64, 1), None));
+        let object = scheduler.register(ObjectSpec::nvme("announced", Some(128)));
+        let driver = Arc::new(StalledFirstRead::default());
+        let pump = SharedIoPump::new(
+            Arc::clone(&scheduler),
+            Arc::<StalledFirstRead>::clone(&driver),
+        );
+        let scan = Arc::new(Scan::open_with_scheduler(
+            scandal::plan::ConstantLeaf::null(DType::Null, 10).into_plan(),
+            scandal::format::ScanRequest::new(Arc::new(Blueprint::project_all(&DType::Null, None))),
+            Arc::clone(&scheduler),
+            OrderMode::Unordered,
+        ));
+        let shared = SharedScanLease::new(Arc::clone(&scan)).with_pump(Arc::clone(&pump));
+        let mut stream = ScanArrayStream::new(Arc::clone(&scan), Arc::clone(&pump), DType::Null)
+            .with_stream_lease(shared.acquire());
+        let first = ReadTarget::new(object, ByteRead::range(0, 64));
+        scan.announce_reads([IoRequest::new(IoRequestId(0), first, IoIntent::Announce)]);
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let _ = session.submit(first, IoIntent::Fetch(Priority::Demand));
+        scope.flush(&mut session);
+        pump.kick();
+        timeout(Duration::from_secs(2), driver.0.notified())
+            .await
+            .expect("initial read stalled before dispatch");
+
+        let mut rows = 0;
+        while let Some(batch) = stream.next().await {
+            rows += batch.expect("stream batch").len();
+        }
+        assert_eq!(rows, 10);
+        assert_eq!(scheduler.in_flight_reads(), 1);
+
+        // The second read needs the only slot. No further kick or driver
+        // completion will free it if the exhausted scan still retains the first.
+        let next_scope = scheduler.scope();
+        let mut next = next_scope.session();
+        let _ = next.submit(
+            ReadTarget::new(object, ByteRead::range(64, 64)),
+            IoIntent::Fetch(Priority::Demand),
+        );
+        next_scope.flush(&mut next);
+        pump.kick();
+        drop(scope);
+        let mut completions = Vec::new();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let waiter = next.waiter();
+                if next.poll_completions(&mut completions) != 0 {
+                    break;
+                }
+                waiter.wait().await;
+            }
+        })
+        .await
+        .expect("exhausted scan retained the only read slot");
+        assert_eq!(completions.len(), 1);
+        assert!(completions[0].result.is_ok());
+        assert_eq!(pump.metrics().physical_gets, 2);
+        assert!(shared.is_closed());
+        assert!(!scan.is_cancelled());
+    }
 
     #[test]
     fn stream_lease_cancels_scan_clears_announce_scope_and_stops_pump_at_zero() {
         let budget = SegmentBudget::new(4 * 1024 * 1024);
         let sched = Arc::new(IoScheduler::new(IoLimits::nvme(), Some(budget.clone())));
         let obj = sched.register(ObjectSpec::nvme("lease_test.vortex", Some(64 * 1024)));
-        // An async driver outside any Tokio runtime, so `kick` starts the fallback pump thread
-        // and the test can watch the lease stop it.
+        // Outside a Tokio runtime the pump runs on the shared fallback executor.
         let driver = Arc::new(ObjectStoreDriver::new(Arc::new(InMemory::new()), None));
         let pump = SharedIoPump::new(Arc::clone(&sched), driver);
 
         let announce_scope = Arc::new(sched.scope());
-        let mut sess = sched.session(&announce_scope);
+        let mut sess = announce_scope.session();
         let _ = sess.submit(
             ReadTarget::new(obj, ByteRead::range(0, 4096)),
             IoIntent::Prefetch,
         );
-        sched.flush(&mut sess, Some(&announce_scope));
+        announce_scope.flush(&mut sess);
         let mut phys = Vec::new();
         assert_eq!(sched.take_reads(1, &mut phys), 1);
         sched.complete(
@@ -360,6 +454,13 @@ mod tests {
         assert!(scan.is_cancelled());
         assert_eq!(budget.cached_bytes(), 0);
         assert_eq!(pump.active_partitions(), 0);
-        assert!(!pump.is_background_active());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pump.is_background_active() {
+            assert!(
+                Instant::now() < deadline,
+                "idle fallback pump did not retire"
+            );
+            std::thread::yield_now();
+        }
     }
 }

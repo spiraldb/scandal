@@ -899,9 +899,9 @@ async fn run_single_scandal_parquet(
     // Step 1: Open & prune metadata + Bloom + page indexes through `IoScheduler` inside timed window!
     let is_agg = spec.filter_kind == FilterKind::LineitemAgg;
     let open_scope = scheduler.scope();
-    let mut open_sess = scheduler.session(&open_scope);
+    let mut open_sess = open_scope.session();
     let plan = {
-        let mut io_cx = IoCx::new(&scheduler, &mut open_sess, Some(&open_scope));
+        let mut io_cx = IoCx::new(&open_scope, &mut open_sess);
         let morsel_target = if is_agg {
             None
         } else if is_local && file_len < (2 << 20) {
@@ -1002,7 +1002,7 @@ async fn run_single_scandal_parquet(
     // Stage `IoIntent::Announce` on S3 (for 1-2 GET cross-morsel coalescing) OR `IoIntent::Prefetch`
     // on NVMe (so `pread` fills `EntryState::Held` ahead of workers -> ~0% `io_wait_pct`!).
     let retain_scope = scheduler.scope();
-    let mut retain_sess = scheduler.session(&retain_scope);
+    let mut retain_sess = retain_scope.session();
     if !is_local {
         let mut reqs = Vec::new();
         collect_announce_reads(&plan, &blueprint.masks().total_cols, &mut reqs)?;
@@ -1012,7 +1012,7 @@ async fn run_single_scandal_parquet(
                 builder.add_announce(r.target);
             }
             let _ = retain_sess.submit_batch(builder, Priority::Demand);
-            scheduler.flush(&mut retain_sess, Some(&retain_scope));
+            retain_scope.flush(&mut retain_sess);
         }
     } else {
         let unioned_flt: ColMask;
@@ -1028,7 +1028,7 @@ async fn run_single_scandal_parquet(
             for r in reqs {
                 let _ = retain_sess.submit(r.target, IoIntent::Prefetch);
             }
-            scheduler.flush(&mut retain_sess, Some(&retain_scope));
+            retain_scope.flush(&mut retain_sess);
         }
     }
 

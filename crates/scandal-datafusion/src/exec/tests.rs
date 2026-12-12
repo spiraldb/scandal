@@ -18,6 +18,7 @@ use parquet::arrow::ArrowWriter;
 use scandal::io::CoalesceConfig;
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::plan::FieldId;
+use scandal_tokio::ScanRuntimeBuilder;
 use vortex_expr::{get_item, root};
 
 use super::ScandalExec;
@@ -95,7 +96,7 @@ async fn static_and_live_filters_share_the_lazy_directory_budget()
         physical_lit(3_i64),
     )))?;
     for entry in &entries {
-        store.put(&entry.path, bytes.clone().into()).await?;
+        store.put(entry.path(), bytes.clone().into()).await?;
     }
     let batches = collect(plan, ctx.task_ctx()).await?;
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
@@ -146,7 +147,7 @@ async fn lazy_reductions_keep_dynamic_and_static_filters_in_partial_zones()
         ScandalObjectEntry::with_size("b.parquet", size),
     ];
     for entry in &entries {
-        store.put(&entry.path, bytes.clone().into()).await?;
+        store.put(entry.path(), bytes.clone().into()).await?;
     }
     let provider = ScandalTableProvider::try_from_lazy_files(
         ScandalFormat::Parquet,
@@ -317,7 +318,7 @@ async fn coalescing_gap_does_not_replan_the_scan() -> Result<(), Box<dyn std::er
     writer.close()?;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let entry = ScandalObjectEntry::with_size("same.parquet", bytes.len() as u64);
-    store.put(&entry.path, bytes.into()).await?;
+    store.put(entry.path(), bytes.into()).await?;
     let ctx = SessionContext::new();
     let mut observations = Vec::new();
     for distance in [255 * 1024, 256 * 1024] {
@@ -335,7 +336,7 @@ async fn coalescing_gap_does_not_replan_the_scan() -> Result<(), Box<dyn std::er
             .ok_or("expected ScandalExec")?;
         let opened = exec.open_plan_with_zone_cols(&[]).await?;
         assert_eq!(
-            opened.scheduler.object_rtt_ns_hint(),
+            opened.io.scheduler().object_rtt_ns_hint(),
             ObjectLatencyProfile::object_store().rtt_ns,
         );
         let cell = Arc::clone(&exec.shared_state.lock());
@@ -349,5 +350,53 @@ async fn coalescing_gap_does_not_replan_the_scan() -> Result<(), Box<dyn std::er
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
     }
     assert_eq!(observations[0], observations[1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_runtime_binding_outlives_the_provider_and_resets_after_execution()
+-> Result<(), Box<dyn std::error::Error>> {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(vec![11_i64, 12]))],
+    )?;
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, Arc::clone(&schema), None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+    let store = Arc::new(InMemory::new());
+    let entry = ScandalObjectEntry::with_size("late.parquet", u64::try_from(bytes.len())?);
+    store.put(entry.path(), bytes.into()).await?;
+    let provider = ScandalTableProvider::try_from_lazy_files(
+        ScandalFormat::Parquet,
+        schema,
+        store,
+        [entry],
+        ScandalTableConfig::new().with_exact_lazy_schema(true),
+    )?;
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    let plan = provider.scan(&ctx.state(), None, &[], None).await?;
+    let mut exec = (plan.as_ref() as &dyn Any)
+        .downcast_ref::<ScandalExec>()
+        .ok_or("expected ScandalExec")?
+        .fresh_clone();
+    drop(plan);
+    drop(provider);
+    let runtimes = [
+        ScanRuntimeBuilder::new().build(),
+        ScanRuntimeBuilder::new().build(),
+    ];
+    for rt in &runtimes {
+        let source = Arc::new(exec.with_runtime(Arc::clone(rt)));
+        let output = collect(Arc::<ScandalExec>::clone(&source), ctx.task_ctx()).await?;
+        assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        assert!(rt.pump().metrics().physical_gets > 0);
+        assert_eq!(rt.io_router().registered_count(), 1);
+        exec = Arc::try_unwrap(source).map_err(|_| "partition retained the execution")?;
+    }
+    assert_eq!(runtimes[0].io_router().registered_count(), 0);
+    drop(exec);
+    assert_eq!(runtimes[1].io_router().registered_count(), 0);
     Ok(())
 }

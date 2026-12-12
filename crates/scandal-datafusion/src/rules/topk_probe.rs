@@ -50,7 +50,7 @@ use scandal::ScanQuery;
 use scandal::budget::S3FifoCache;
 use scandal::compile::Blueprint;
 use scandal::format::{PlanPart, ScanNeeds, ScanRequest, ScanTuning};
-use scandal::io::{CoalesceConfig, IoLimits, IoRequest, IoScheduler, ReadTarget};
+use scandal::io::{CoalesceConfig, IoRequest, IoScheduler, ReadTarget};
 use scandal::plan::{
     ColMask, EvalCx, Field as VxField, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx,
     LeafNode, Plan, PlanSequence, ReadBuffers, RowSet, SeekGranularity,
@@ -67,7 +67,7 @@ use vortex_error::{VortexResult, vortex_err};
 
 use crate::exec::{ScandalExec, reconcile_batch};
 use crate::expr::extract_dynamic_field_ids;
-use crate::provider::{drive_with_pump, register_storage_objects, vortex_to_df_err};
+use crate::provider::{drive_with_pump, vortex_to_df_err};
 
 pub(crate) const ROW_ADDR_ROW_IDX_COL: &str = "__scandal_row_idx";
 
@@ -510,24 +510,20 @@ async fn hydrate_deferred_columns_via_random_probe(
         probe_source.table_schema().metadata().clone(),
     ));
 
-    // Use a dedicated `IoScheduler` + `SharedIoPump` with tight `point_probe()` coalescing so
-    // `Probe::Random` reads strictly the touched chunks/pages and records exact hydration I/O metrics.
-    let coalesce = probe_source
-        .config()
-        .coalesce
-        .unwrap_or_else(CoalesceConfig::point_probe);
-    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-    let (io_driver, _) =
-        register_storage_objects(probe_source.storage(), &scheduler, Some(coalesce))
-            .map_err(vortex_to_df_err)?;
-    let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
+    let config = probe_source.config();
+    let io = probe_source.storage().io(
+        config,
+        Some(config.coalesce.unwrap_or_else(CoalesceConfig::point_probe)),
+    );
+    let scheduler = io.scheduler();
+    let pump = &io.pump;
 
     let sess = probe_source.vortex_session().clone();
     let proj_mask =
         ColMask::from_indices(deferred_table_cols.iter().copied().map(FieldId).collect());
     // Keep winner order and duplicates when translating physical rows into probe addresses.
     let parts =
-        plan_for_row_addresses(probe_source, &rows, proj_mask.clone(), &scheduler, &pump).await?;
+        plan_for_row_addresses(probe_source, &rows, proj_mask.clone(), scheduler, pump).await?;
     let starts: Vec<u64> = parts.iter().map(|part| part.rows.start).collect();
     let addrs = rows
         .into_iter()
@@ -552,7 +548,7 @@ async fn hydrate_deferred_columns_via_random_probe(
         4 * 1024 * 1024,
     ));
     let mut probe: RandomProbe =
-        Probe::open_files_with_cache(file_plans, proj_mask, None, Arc::clone(&scheduler), cache)
+        Probe::open_files_with_cache(file_plans, proj_mask, None, Arc::clone(scheduler), cache)
             .with_session(sess.clone());
 
     probe
@@ -1199,8 +1195,8 @@ async fn plan_for_row_addresses(
             ..ScanTuning::default()
         });
     let scope = scheduler.scope();
-    let mut session = scheduler.session(&scope);
-    let mut io = IoCx::new(scheduler, &mut session, Some(&scope));
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
     let concurrency = source.config().lazy_footer_concurrency;
     drive_with_pump(
         plan.expand_addressed_parts(rows, &request, &mut io, concurrency),

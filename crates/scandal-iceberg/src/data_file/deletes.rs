@@ -1,12 +1,10 @@
 //! A data file's deletes: a lazily fetched Puffin deletion vector, or host-supplied positional
 //! deletes.
 
-use std::future::poll_fn;
 use std::sync::{Arc, OnceLock};
-use std::task::Poll;
 
 use futures::future::BoxFuture;
-use scandal::io::{ByteRead, ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget};
+use scandal::io::{ByteRead, ObjectSpec, Priority, ReadTarget};
 use scandal::plan::{DeleteSource, IoCx, RowSet};
 use vortex_buffer::Alignment;
 use vortex_error::{VortexResult, vortex_err};
@@ -71,29 +69,15 @@ impl LazyPuffinDv {
     async fn fetch(&self, io: &mut IoCx<'_>) -> VortexResult<RowSet> {
         let location = &self.location;
         let object = io.scheduler().register(location.object.clone());
-        let mut builder = ReadBatchBuilder::with_capacity(1);
-        let _ = builder.add_fetch(ReadTarget {
+        let target = ReadTarget {
             object,
             read: ByteRead::Range {
                 offset: location.offset,
                 len: location.length,
                 alignment: Alignment::new(1),
             },
-        });
-        let scheduler = Arc::clone(io.scheduler());
-        let batch = io.session_mut().submit_batch(builder, Priority::Pioneer);
-        scheduler.flush(io.session_mut(), None);
-        let mut handles = poll_fn(|cx| match batch.poll() {
-            ReadBatchStep::Ready(result) => Poll::Ready(result),
-            ReadBatchStep::Blocked(waiter) => {
-                if waiter.register(cx.waker().clone()) {
-                    cx.waker().wake_by_ref();
-                }
-                Poll::Pending
-            }
-        })
-        .await
-        .map_err(|e| vortex_err!("{e}"))?;
+        };
+        let mut handles = io.submit_fetch([target], Priority::Pioneer).wait().await?;
         let handle = handles
             .pop()
             .ok_or_else(|| vortex_err!("Puffin deletion vector read returned no buffer"))?;

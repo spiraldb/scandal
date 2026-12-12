@@ -286,8 +286,8 @@ impl EvidenceSource for BloomEvidence {
             let rg = self.group;
             self.counters.record_probe();
             let scope = scheduler.scope();
-            let mut session = scheduler.session(&scope);
-            let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+            let mut session = scope.session();
+            let mut io = IoCx::new(&scope, &mut session);
             if index
                 .store
                 .falsifies_row_group(rg, &conjunct, &index.schema_map, &mut io)

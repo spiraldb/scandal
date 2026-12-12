@@ -81,8 +81,8 @@ impl BloomFile {
         );
         let object = scheduler.register(spec.clone());
         let scope = scheduler.scope();
-        let mut session = scheduler.session(&scope);
-        let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
         let (file, _, _) = run_sans_io(
             &scheduler,
             &bytes,
@@ -111,8 +111,8 @@ impl BloomFile {
         let blueprint = Blueprint::compile(&self.dtype(), None, ColMask::all())?;
         let request = ScanRequest::new(Arc::new(blueprint)).with_index_probes(Arc::clone(counters));
         let scope = self.scheduler.scope();
-        let mut session = self.scheduler.session(&scope);
-        let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
         let (file_plan, _, _) = run_sans_io(
             &self.scheduler,
             &self.bytes,
@@ -129,8 +129,8 @@ impl BloomFile {
         rows: std::ops::Range<u64>,
     ) -> VortexResult<IndexEvidence> {
         let scope = self.scheduler.scope();
-        let mut session = self.scheduler.session(&scope);
-        let mut io = IoCx::new(&self.scheduler, &mut session, Some(&scope));
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
         let (evidence, _, _) = run_sans_io(
             &self.scheduler,
             &self.bytes,
@@ -321,8 +321,8 @@ fn attach_leaves_a_plan_that_no_longer_covers_the_file_untouched() -> VortexResu
     let request = ScanRequest::new(Arc::new(blueprint))
         .with_index_probes(Arc::new(IndexProbeCounters::default()));
     let scope = file.scheduler.scope();
-    let mut session = file.scheduler.session(&scope);
-    let mut io = IoCx::new(&file.scheduler, &mut session, Some(&scope));
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
     let pruned = run_sans_io(
         &file.scheduler,
         &file.bytes,
