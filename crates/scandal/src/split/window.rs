@@ -719,10 +719,7 @@ mod tests {
             4,
         ))));
         let dict_plan = Arc::new(Plan::dict(codes_leaf, cached_vals, true, ShareId(1)));
-        let indexed_plan = Arc::new(Plan::Indexed {
-            data: dict_plan,
-            evidence: Arc::new(ConstantEvidenceSource::new(1024, [])),
-        });
+        let indexed_plan = ConstantEvidenceSource::wrap(dict_plan, []);
         let deleted_plan = Arc::new(Plan::Deleted {
             data: indexed_plan,
             deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(0..10))),

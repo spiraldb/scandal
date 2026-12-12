@@ -644,7 +644,7 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
                 builder
                     .open_pruned_sans_io(
                         Some(file_bytes.len() as u64),
-                        &bp_flt.conjuncts,
+                        bp_flt.conjuncts(),
                         &mut io_cx,
                     )
                     .await
@@ -758,7 +758,7 @@ fn uniform_prebuilt_zone_pruner_tracks_per_column_satisfiable_cols() -> VortexRe
         for _ in 0..2 {
             let (surviving, sat_cols) = VortexZonePruner::prune_windows_with_satisfiable_cols(
                 vxf.footer(),
-                &bp.conjuncts,
+                bp.conjuncts(),
                 &preloaded,
                 Some(&z_cache),
                 obj_id,

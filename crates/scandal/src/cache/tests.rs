@@ -836,10 +836,7 @@ fn plan_cache_identity_propagates_through_indexed_and_fails_closed_on_deleted() 
     })));
     assert_eq!(leaf_plan.cache_identity(), Some(base_id.clone()));
 
-    let indexed = Plan::Indexed {
-        data: Arc::clone(&leaf_plan),
-        evidence: Arc::new(ConstantEvidenceSource::new(100, [])),
-    };
+    let indexed = ConstantEvidenceSource::wrap(Arc::clone(&leaf_plan), []);
     assert_eq!(indexed.cache_identity(), Some(base_id.clone()));
 
     // Deleted with `cache_digest() == None` MUST fail closed (`None`)!

@@ -59,10 +59,7 @@ impl EvidenceSource for VortexUniformZoneEvidence {
         stat_dtype: &DType,
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        if FieldMaskOps::pure_field_path(input).is_none_or(|fp| fp.parts().len() > 1) {
-            return Box::pin(async { Ok(None) });
-        }
-        let Some(col_id) = FieldMaskOps::top_field_id(input) else {
+        let Some(col_id) = FieldMaskOps::physical_field(input, &self.root_dtype) else {
             return Box::pin(async { Ok(None) });
         };
         let Some((st, agg_fns, prebuilt)) = self.cols.get(&col_id) else {
@@ -116,10 +113,7 @@ impl EvidenceSource for VortexElementaryZoneEvidence {
         stat_dtype: &DType,
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        if FieldMaskOps::pure_field_path(input).is_none_or(|fp| fp.parts().len() > 1) {
-            return Box::pin(async { Ok(None) });
-        }
-        let Some(col_id) = FieldMaskOps::top_field_id(input) else {
+        let Some(col_id) = FieldMaskOps::physical_field(input, &self.root_dtype) else {
             return Box::pin(async { Ok(None) });
         };
         let Some(zones) = self.col_zones.get(&col_id) else {

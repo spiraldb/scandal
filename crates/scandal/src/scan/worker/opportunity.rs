@@ -2,6 +2,7 @@
 //! probe. No decode, row selection or predicate discharge happens here.
 
 use super::*;
+use crate::compile::QueryMasks;
 use crate::scan::EvidencePolicy;
 use crate::scan::scheduling::Opportunity;
 
@@ -20,74 +21,125 @@ impl Worker {
         fallback: Option<&Plan>,
         live: &RowSet,
         columns: &ColMask,
+        predicate: Option<&BoundExpression>,
     ) -> Opportunity {
         let mut offer = Opportunity {
             policy: self.evidence_policy,
             cold_bytes: 0,
             profile: ObjectLatencyProfile::in_memory(),
             independent_work: false,
-            overlap_bytes: 0,
+            overlap: None,
         };
         if self.evidence_policy != EvidencePolicy::Adaptive {
             return offer;
         }
         let mut requests = Vec::new();
-        // Inspect only the candidate filter fields. Never enumerate a lazy
-        // table to estimate the cost of its index.
-        if !matches!(data, Plan::Sequence(_) | Plan::Concat { .. }) {
-            let state = LeaseState::new(
-                Lease::new(
-                    0..0,
-                    RowSet::empty(),
-                    Arc::new(Plan::Empty { dtype: DType::Null }),
-                ),
-                SatisfactionVec::new(),
-            );
-            if state
-                .collect_reads_masked(
-                    &self.planner.request.blueprint,
-                    data,
-                    live,
-                    columns,
-                    &mut requests,
-                )
-                .is_err()
-            {
-                requests.clear();
+        // Scout pricing must not call fields(), validity() or materialize().
+        // Only a named whole field with a resident leaf shares these coordinates.
+        // Query ordinals need not match physical ordinals. Resolve the current
+        // predicate by name, including when it is a dynamic snapshot.
+        let masks = match (data, predicate) {
+            (Plan::Struct { .. }, Some(expr)) => QueryMasks::referenced_field_masks(expr),
+            _ => masks_for_plan(data, columns),
+        };
+        match data {
+            Plan::Leaf(leaf) => {
+                LeaseState::collect_leaf_reads_masked(leaf.as_ref(), live, &masks, &mut requests);
+                if requests.is_empty() {
+                    return offer;
+                }
             }
+            Plan::Struct { fields, row_count } => {
+                let [FieldMask::Exact(path) | FieldMask::Prefix(path)] = masks.as_slice() else {
+                    return offer;
+                };
+                let [Field::Name(name)] = path.parts() else {
+                    return offer;
+                };
+                if let Some(sf) = fields.dtype().as_struct_fields_opt()
+                    && let Some(idx) = sf.find(name)
+                    && let Some(child) = fields.resident_field(FieldId(idx))
+                    && let Plan::Leaf(leaf) = child.as_ref()
+                    && leaf.row_count() == *row_count
+                {
+                    LeaseState::collect_leaf_reads_masked(
+                        leaf.as_ref(),
+                        live,
+                        &[FieldMask::All],
+                        &mut requests,
+                    );
+                    if requests.is_empty() {
+                        return offer;
+                    }
+                }
+            }
+            Plan::Dict { codes, values, .. } => {
+                // Price a resident dictionary pair, but leave ordering to the
+                // dictionary path. An entirely cached pair saves no I/O.
+                if let (Plan::Leaf(codes), Plan::Leaf(values)) = (codes.as_ref(), values.as_ref()) {
+                    LeaseState::collect_leaf_reads_masked(
+                        codes.as_ref(),
+                        live,
+                        &masks,
+                        &mut requests,
+                    );
+                    LeaseState::collect_leaf_reads_masked(
+                        values.as_ref(),
+                        &RowSet::from_range(0..values.row_count()),
+                        &masks,
+                        &mut requests,
+                    );
+                    if requests.is_empty() {
+                        return offer;
+                    }
+                }
+            }
+            _ => {}
         }
         let mut seen = FxHashSet::default();
         let mut profile = None;
         for request in &requests {
-            if seen.insert((request.target, request.placement()))
-                && !self.scheduler.read_is_committed(*request)
+            if !matches!(request.intent, IoIntent::Fetch(_))
+                || !seen.insert((request.target, request.placement()))
+                || self.scheduler.read_is_committed(*request)
             {
-                profile = profile.or_else(|| self.scheduler.latency_profile(request.target.object));
-                offer.cold_bytes = offer
-                    .cold_bytes
-                    .saturating_add(request.target.read.len() as u64);
+                continue;
+            }
+            let bytes = request.target.read.len();
+            offer.cold_bytes = offer.cold_bytes.saturating_add(bytes as u64);
+            let Some(backend) = self.scheduler.latency_profile(request.target.object) else {
+                continue;
+            };
+            profile.get_or_insert(backend);
+            if fallback.is_none()
+                && matches!(data, Plan::Leaf(_) | Plan::Struct { .. })
+                && offer.overlap.is_none()
+                && request.placement().is_host()
+                && backend.is_high_latency()
+                && self.scheduler.limits().concurrency > 1
+                && bytes > 0
+                && bytes <= self.overlap_grant(backend)
+            {
+                offer.overlap = Some(*request);
+                profile = Some(backend);
             }
         }
         if requests.is_empty() {
             offer.cold_bytes = live
                 .len()
                 .saturating_mul(Self::leaf_row_elem_bytes(data, columns));
-            profile = fallback
-                .and_then(WindowedPlan::discover_single_object)
-                .and_then(|id| self.scheduler.latency_profile(id));
+            if let Some(Plan::Struct { fields, .. }) = fallback
+                && let Some(ids) = fields.object_ids()
+                && let [id] = ids.as_slice()
+            {
+                profile = self.scheduler.latency_profile(*id);
+            }
         }
         offer.profile = profile.unwrap_or_else(ObjectLatencyProfile::in_memory);
         if offer.profile.is_high_latency() {
             offer.independent_work = self.scheduler.has_formable_io()
                 || self.scheduler.in_flight_reads() > 0
                 || self.deque.summary().ready_count > 0;
-            if fallback.is_none()
-                && matches!(data, Plan::Leaf(_))
-                && requests.len() == 1
-                && self.scheduler.limits().concurrency > 1
-            {
-                offer.overlap_bytes = self.overlap_grant(offer.profile);
-            }
         }
         offer
     }
@@ -100,33 +152,6 @@ impl Worker {
             .max(1);
         let headroom = self.scheduler.prefetch_headroom_bytes() / peers;
         headroom.min(Opportunity::round_trip_bytes(profile) as usize)
-    }
-
-    pub(super) fn overlap_candidate(&self, data: &Plan, estimated_bytes: usize) -> Overlap {
-        let Plan::Leaf(leaf) = data else {
-            return Overlap::Disabled;
-        };
-        if self.evidence_policy != EvidencePolicy::Adaptive
-            || estimated_bytes == 0
-            || self.scheduler.limits().concurrency < 2
-        {
-            return Overlap::Disabled;
-        }
-        let mut reads = Vec::new();
-        leaf.reads(&RowSet::from_range(0..leaf.row_count()), &mut reads);
-        let [read] = reads.as_slice() else {
-            return Overlap::Disabled;
-        };
-        if read.placement().is_host()
-            && matches!(read.intent, IoIntent::Fetch(_))
-            && self
-                .scheduler
-                .latency_profile(read.target.object)
-                .is_some_and(|p| p.is_high_latency())
-        {
-            return Overlap::Offered(*read);
-        }
-        Overlap::Disabled
     }
 
     pub(super) fn reconsider_evidence(&mut self) {
@@ -174,7 +199,10 @@ impl Worker {
                         .max(1);
                     let available = self.scheduler.prefetch_headroom_bytes() / peers;
                     let bytes = read.target.read.len();
-                    if bytes > available || bytes as u64 > Opportunity::round_trip_bytes(profile) {
+                    if !profile.is_high_latency()
+                        || bytes > available
+                        || bytes as u64 > Opportunity::round_trip_bytes(profile)
+                    {
                         continue;
                     }
                     *overlap = Overlap::Disabled;

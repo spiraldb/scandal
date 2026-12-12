@@ -1005,7 +1005,7 @@ async fn run_single_scandal_parquet(
     let mut retain_sess = scheduler.session(&retain_scope);
     if !is_local {
         let mut reqs = Vec::new();
-        collect_announce_reads(&plan, &blueprint.masks.total_cols, &mut reqs)?;
+        collect_announce_reads(&plan, &blueprint.masks().total_cols, &mut reqs)?;
         if !reqs.is_empty() {
             let mut builder = ReadBatchBuilder::with_capacity(0);
             for r in reqs {
@@ -1016,11 +1016,11 @@ async fn run_single_scandal_parquet(
         }
     } else {
         let unioned_flt: ColMask;
-        let pf_cols = if !blueprint.conjuncts.is_empty() && file_len >= (4 << 20) {
-            unioned_flt = union_col_masks(&blueprint.masks.filter_cols);
+        let pf_cols = if !blueprint.conjuncts().is_empty() && file_len >= (4 << 20) {
+            unioned_flt = union_col_masks(&blueprint.masks().filter_cols);
             &unioned_flt
         } else {
-            &blueprint.masks.total_cols
+            &blueprint.masks().total_cols
         };
         let mut reqs = Vec::new();
         collect_announce_reads(&plan, pf_cols, &mut reqs)?;

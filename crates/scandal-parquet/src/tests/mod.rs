@@ -136,7 +136,7 @@ fn two_phase_metadata_prunes_row_groups_and_skips_unneeded_page_indexes() -> Vor
     let ((meta, _map, surviving), _gets, _bytes) = run_sans_io(
         &scheduler,
         &file_bytes,
-        loader.load_pruned(&proj_cols, &bp.conjuncts, &session, &mut io_cx),
+        loader.load_pruned(&proj_cols, bp.conjuncts(), &session, &mut io_cx),
     )?;
 
     assert_eq!(
@@ -315,7 +315,7 @@ fn statistics_converter_gotchas_and_ieee754_float_pruning_without_nan_count() ->
     let surv = ParquetStatsExtractor::prune_row_groups(
         &patched_meta,
         &schema_map,
-        &bp_flt.conjuncts,
+        bp_flt.conjuncts(),
         &session,
     )?;
     assert!(
@@ -444,7 +444,7 @@ fn bloom_filter_1rtt_and_2rtt_arrow_sbbf_and_signed_zero_pruning() -> VortexResu
     let ((falsified, _), gets, _) = run_sans_io(
         &scheduler,
         &file_bytes,
-        zone_src.eval_conjunct_row_sets(&bp_absent.conjuncts[0], &mut io_cx),
+        zone_src.eval_conjunct_row_sets(&bp_absent.conjuncts()[0], &mut io_cx),
     )?;
     assert_eq!(
         falsified,
@@ -468,7 +468,7 @@ fn bloom_filter_1rtt_and_2rtt_arrow_sbbf_and_signed_zero_pruning() -> VortexResu
     let ((falsified_zero, _), _, _) = run_sans_io(
         &scheduler,
         &file_bytes,
-        zone_src.eval_conjunct_row_sets(&bp_zero.conjuncts[0], &mut io_cx2),
+        zone_src.eval_conjunct_row_sets(&bp_zero.conjuncts()[0], &mut io_cx2),
     )?;
     assert!(
         falsified_zero.is_empty(),
@@ -789,7 +789,7 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     );
     let bp = Blueprint::compile(schema_map.vortex_dtype(), Some(pred), ColMask::all())?;
     let relevant =
-        ParquetZoneSource::collect_relevant_leaves(&schema_map, &meta, &bp.conjuncts, &[]);
+        ParquetZoneSource::collect_relevant_leaves(&schema_map, &meta, bp.conjuncts(), &[]);
     assert_eq!(relevant.as_ref(), &[0]);
 
     let scoped = ParquetZoneSource::new(
@@ -837,9 +837,9 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     assert!(merged_metric.is_exact);
 
     // 2. `prune_pages_sync` populates static proof cache and windowed morsel hits `try_cached_proof` in O(1)!
-    let live = scoped.prune_pages_sync(&bp.conjuncts)?;
+    let live = scoped.prune_pages_sync(bp.conjuncts())?;
     assert_eq!(live, RowSet::from_range(100..200));
-    let falsify_proof = bp.conjuncts[0]
+    let falsify_proof = bp.conjuncts()[0]
         .falsify_proof
         .as_ref()
         .ok_or_else(|| vortex_err!("Expected falsify_proof"))?;

@@ -132,6 +132,10 @@ struct SequenceSlice {
 }
 
 impl PlanSequence for SequenceSlice {
+    fn may_open_files(&self) -> bool {
+        self.inner.may_open_files()
+    }
+
     fn len(&self) -> usize {
         self.children.len()
     }

@@ -1541,10 +1541,10 @@ async fn run_single_scandal_parquet(
         // columns upfront so Stage 2 late materialization fetches strictly matching payload pages!
         let unioned_flt: ColMask;
         let ann_cols = if is_heavy_filtered {
-            unioned_flt = union_col_masks(&blueprint.masks.filter_cols);
+            unioned_flt = union_col_masks(&blueprint.masks().filter_cols);
             &unioned_flt
         } else {
-            &blueprint.masks.total_cols
+            &blueprint.masks().total_cols
         };
         let mut reqs = Vec::new();
         collect_announce_reads(&plan, ann_cols, &mut reqs)?;
@@ -1559,11 +1559,11 @@ async fn run_single_scandal_parquet(
     } else {
         let unioned_flt: ColMask;
         let pf_cols =
-            if is_heavy_filtered || (!blueprint.conjuncts.is_empty() && file_len >= (4 << 20)) {
-                unioned_flt = union_col_masks(&blueprint.masks.filter_cols);
+            if is_heavy_filtered || (!blueprint.conjuncts().is_empty() && file_len >= (4 << 20)) {
+                unioned_flt = union_col_masks(&blueprint.masks().filter_cols);
                 &unioned_flt
             } else {
-                &blueprint.masks.total_cols
+                &blueprint.masks().total_cols
             };
         let mut reqs = Vec::new();
         collect_announce_reads(&plan, pf_cols, &mut reqs)?;

@@ -236,7 +236,7 @@ impl VortexQueryPlan {
         for ((filter, conjunct), updates) in base_query
             .filters
             .iter_mut()
-            .zip(&blueprint.conjuncts)
+            .zip(blueprint.conjuncts())
             .zip(blueprint.dyn_updates().iter())
         {
             if updates.is_some() && filter.is::<Literal>() {
@@ -245,7 +245,7 @@ impl VortexQueryPlan {
         }
         let scan_query = Arc::new(base_query);
         let uses_zone_aggregates = blueprint.uses_zone_aggregates();
-        let has_zone_filter = blueprint.conjuncts.iter().any(|c| {
+        let has_zone_filter = blueprint.conjuncts().iter().any(|c| {
             c.falsify_proof.is_some()
                 || c.satisfy_proof.is_some()
                 || DynamicExprUpdates::new(&c.eval).is_some()
@@ -702,7 +702,7 @@ impl VortexQueryPlan {
         }
         let cols = self
             .blueprint
-            .masks
+            .masks()
             .decode_cols(self.blueprint.is_aggregate());
         let masks = cols.to_field_masks(root_layout.dtype());
         if masks.is_empty() {
@@ -965,6 +965,10 @@ impl fmt::Debug for PrunablePlanSequence {
 }
 
 impl PlanSequence for PrunablePlanSequence {
+    fn may_open_files(&self) -> bool {
+        self.inner.may_open_files()
+    }
+
     fn len(&self) -> usize {
         self.inner.len()
     }
@@ -1072,6 +1076,13 @@ impl LazyNode for OrderedTableFileSlot {
         request: &'a scandal::format::ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        if request.deletes.is_some() {
+            return Box::pin(async {
+                vortex_error::vortex_bail!(
+                    "Vortex selection plans cannot apply an external file delete mask"
+                )
+            });
+        }
         let idx = self.queue.next_idx.fetch_add(1, Ordering::AcqRel);
         let Some(file) = self.queue.files.get(idx) else {
             let dtype = self.dtype.clone();
@@ -1305,7 +1316,7 @@ impl VortexLazyTableFile {
 
         let is_full_file =
             active_range.start == 0 && active_range.end == file_rows && selection.is_keep_all();
-        let conjuncts = &self.query_plan.blueprint().conjuncts;
+        let conjuncts = self.query_plan.blueprint().conjuncts();
         let mut keep_file_indexed: Option<Arc<VortexFileZoneSource>> = None;
 
         // Evaluate file-level `Footer::statistics()` synchronously right here (`0` layout lowering
@@ -1314,9 +1325,7 @@ impl VortexLazyTableFile {
         if is_full_file
             && file_rows > 0
             && let Some(file_stats) = footer.statistics()
-            && (!conjuncts.is_empty()
-                || self.query_plan.blueprint().is_aggregate()
-                || matches!(self.query_plan.blueprint().emit, Emit::GroupBy { .. }))
+            && (!conjuncts.is_empty() || self.query_plan.blueprint().is_reduction())
         {
             let file_source = Arc::new(VortexFileZoneSource::new(
                 file_rows,
@@ -1385,10 +1394,7 @@ impl VortexLazyTableFile {
                 }
             }
 
-            if any_satisfied
-                || self.query_plan.blueprint().is_aggregate()
-                || matches!(self.query_plan.blueprint().emit, Emit::GroupBy { .. })
-            {
+            if any_satisfied || self.query_plan.blueprint().is_reduction() {
                 keep_file_indexed = Some(file_source);
             }
         }
@@ -1494,6 +1500,13 @@ impl LazyNode for VortexLazyTableFile {
         request: &'a scandal::format::ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        if request.deletes.is_some() {
+            return Box::pin(async {
+                vortex_error::vortex_bail!(
+                    "Vortex selection plans cannot apply an external file delete mask"
+                )
+            });
+        }
         let query = &*request.query_for(self.dtype());
         if query.is_empty() {
             let dtype = self.dtype.clone();

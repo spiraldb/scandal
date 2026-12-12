@@ -44,6 +44,7 @@ use vortex_arrow::{ArrowExportOptions, ExecuteArrowExt};
 use vortex_session::VortexSession;
 
 mod cached;
+mod nan;
 
 use crate::exec::{ScandalExec, reconcile_batch};
 use crate::provider::{register_storage_objects, vortex_to_df_err};
@@ -144,6 +145,10 @@ enum PreparedProbe {
     I32(TypedPreparedProbe<i32>),
     U64(TypedPreparedProbe<u64>),
     F64(TypedPreparedProbe<f64>),
+    Native {
+        join: Arc<dyn ExecutionPlan>,
+        probe: Arc<ScandalExec>,
+    },
     Bytes(TypedPreparedProbe<Vec<u8>>),
 }
 
@@ -246,6 +251,7 @@ impl ScandalSortedProbeExec {
     /// Live [`ScandalSortedProbeTelemetry`] snapshot.
     #[must_use]
     pub fn telemetry(&self) -> ScandalSortedProbeTelemetry {
+        self.sync_native_reads();
         self.counters.snapshot()
     }
 
@@ -300,6 +306,14 @@ impl ScandalSortedProbeExec {
                     &self.key_expr,
                     self.sort_order.direction,
                 )?;
+                if keys.iter().any(|v| v.is_nan()) {
+                    // The sorted kernel treats all NaNs alike. DataFusion preserves their
+                    // signs and payloads. Reuse the evaluated keys, including volatile ones.
+                    if self.match_mode == MatchMode::Exclude && self.null_aware && has_null {
+                        return Ok(PreparedProbe::Empty);
+                    }
+                    return self.nan_probe(keys);
+                }
                 Ok(self
                     .prepare_typed_probe::<f64>(keys, has_null)
                     .await?
@@ -531,6 +545,7 @@ impl ExecutionPlan for ScandalSortedProbeExec {
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
+        self.sync_native_reads();
         Some(self.metrics.clone_inner())
     }
 
@@ -583,6 +598,9 @@ impl ExecutionPlan for ScandalSortedProbeExec {
                         out_schema_inner,
                         futures::stream::empty(),
                     ))
+                }
+                PreparedProbe::Native { join, .. } => {
+                    exec_clone.native_partition(join, partition, context, baseline)?
                 }
                 PreparedProbe::I64(tp) => build_partition_probe_stream(
                     tp,
@@ -956,10 +974,7 @@ fn extract_sorted_keys_f64(
         let prim = arr.as_primitive::<Float64Type>();
         for i in 0..prim.len() {
             if prim.is_valid(i) {
-                let v = prim.value(i);
-                if !v.is_nan() {
-                    keys.push(v);
-                }
+                keys.push(prim.value(i));
             }
         }
     }

@@ -23,7 +23,7 @@ use crate::io::{IoAdmission, IoIntent, IoLimits, IoRequest, IoScheduler};
 use crate::kernel::{LateMatCostGate, LateMaterializationMode};
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
 use crate::plan::{
-    AggRequest, BoundExpression, Chunking, Emit, EvidenceView, NumericalAggregateOpts, Plan,
+    AggRequest, BoundExpression, Chunking, EvidenceView, NumericalAggregateOpts, Plan,
     PlanSequence, RowSpan, ScanQuery, ValueBound, ValueBoundOptions,
 };
 use crate::split::Splitter;
@@ -352,6 +352,12 @@ pub enum OrderMode {
     Reverse,
 }
 
+impl OrderMode {
+    fn requires_order_buffer(self) -> bool {
+        matches!(self, Self::RowOrdered | Self::Reverse)
+    }
+}
+
 /// 4-arm progress result from `Worker::step()`.
 #[derive(Debug)]
 pub enum Progress {
@@ -456,6 +462,10 @@ impl ReversedPlanSequence {
 }
 
 impl PlanSequence for ReversedPlanSequence {
+    fn may_open_files(&self) -> bool {
+        self.inner.may_open_files()
+    }
+
     fn len(&self) -> usize {
         self.inner.len()
     }
@@ -507,6 +517,10 @@ pub struct ScanAdmission {
 }
 
 /// A single execution, including its host bindings and outstanding work.
+///
+/// The query is fixed before expansion, which can prune rows or entire files.
+/// To change the filter or output, bind a new blueprint to the original layout
+/// with [`crate::format::Layout::plan`].
 pub struct Scan {
     shape: ScanShape,
     work: Work,
@@ -549,7 +563,8 @@ impl Scan {
     /// expanded for `request`: the plan's root node gets it whole, every node below it without
     /// its deletes, each with the query narrowed to the node. The zones the request's nodes
     /// prune, while the host planned them or while the scan expands them, count in
-    /// [`Self::telemetry`].
+    /// [`Self::telemetry`]. Invalid positional or delete bindings are reported on
+    /// the first worker poll. Use [`crate::format::Layout::plan`] for eager validation.
     #[must_use]
     pub fn open_with_scheduler(
         plan: Arc<Plan>,
@@ -557,18 +572,16 @@ impl Scan {
         scheduler: Arc<IoScheduler>,
         order_mode: OrderMode,
     ) -> Self {
-        Self::bind(ScanShape::new(plan, order_mode), request.into(), scheduler)
+        let mut request = request.into();
+        let failure = Arc::make_mut(&mut request)
+            .bind_root(&plan, order_mode)
+            .err();
+        let mut scan = Self::bind(ScanShape::new(plan, order_mode), request, scheduler);
+        scan.work.binding_error = failure;
+        scan
     }
 
     fn bind(shape: ScanShape, mut request: Arc<ScanRequest>, scheduler: Arc<IoScheduler>) -> Self {
-        // The direct-tree path has the same positional contract as Layout::plan.
-        // A lazy child cannot compact rows ahead of an ordered buffer or row_idx.
-        if !request.needs.row_address
-            && (matches!(shape.order_mode, OrderMode::RowOrdered | OrderMode::Reverse)
-                || request.blueprint.emit.depends_on_row_idx())
-        {
-            Arc::make_mut(&mut request).spec.needs.row_address = true;
-        }
         if request.pruned.is_none() {
             Arc::make_mut(&mut request).pruned = Some(Arc::new(PrunedZones::default()));
         }
@@ -602,7 +615,7 @@ impl Scan {
                 remaining: None,
             };
         }
-        if matches!(order_mode, OrderMode::RowOrdered | OrderMode::Reverse) {
+        if order_mode.requires_order_buffer() {
             let buffer = OrderBuffer::new(total_rows, requested_limit);
             // Reordering is optional. Respect small host grants, while the
             // earliest required span remains eligible even at zero headroom.
@@ -674,9 +687,7 @@ impl Scan {
 
     /// Configures a contiguous `RowLimit` for this `Scan`.
     ///
-    /// Ignored when the active [`Emit`] is a reduction ([`Emit::Aggregate`] or [`Emit::GroupBy`]),
-    /// and automatically preserved & applied if [`Self::with_emit`] subsequently switches back to
-    /// [`Emit::Project`] or [`Emit::Unnest`].
+    /// Reductions ignore this limit so they see the full input.
     ///
     /// # Panics
     /// Panics if a worker has already attached to this execution.
@@ -684,48 +695,6 @@ impl Scan {
     pub fn with_row_limit(mut self, limit: u64) -> Self {
         self.require_configurable();
         self.shape.requested_limit = Some(limit);
-        self.rebuild_output_control();
-        self
-    }
-
-    /// Configures or replaces the bound filter predicate on this `Scan` while preserving `Emit`.
-    ///
-    /// # Panics
-    /// Panics if a worker has already attached to this execution.
-    #[must_use]
-    pub fn with_filter(mut self, filter: BoundExpression) -> Self {
-        self.require_configurable();
-        self.work
-            .rebind(self.work.request.blueprint.with_filter(Some(filter)));
-        self
-    }
-
-    /// Configures the mutually exclusive output mode (`Emit::Project`, `Emit::Aggregate`,
-    /// `Emit::GroupBy`, or `Emit::Unnest`) on this `Scan`, rebuilding `OutputControl` so reduction
-    /// emits disable `RowOrdered` / `row_limit` while row-emitting modes restore both.
-    ///
-    /// # Panics
-    /// Panics after worker attachment or when adding a physical row index to
-    /// a plan whose row boundaries are still estimates. Prefer binding the
-    /// desired output with [`crate::format::Layout::plan`] to handle errors.
-    #[must_use]
-    pub fn with_emit(mut self, emit: Emit) -> Self {
-        self.require_configurable();
-        if emit.depends_on_row_idx() {
-            assert!(
-                self.shape.root.row_domain().exact_count().is_some(),
-                "row index projection requires exact physical row counts"
-            );
-            Arc::make_mut(&mut self.work.request).spec.needs.row_address = true;
-        }
-        let was_reduction = self.work.request.blueprint.is_reduction();
-        self.work
-            .rebind(self.work.request.blueprint.with_emit(emit));
-        if self.shape.order_mode == OrderMode::Reverse
-            && was_reduction != self.work.request.blueprint.is_reduction()
-        {
-            self.rebuild_frontier();
-        }
         self.rebuild_output_control();
         self
     }
@@ -838,7 +807,7 @@ impl Scan {
         self.work.late_mat_gate
     }
 
-    /// Configures output batch [`Chunking`] (used to bound fan-out batch sizes under [`Emit::Unnest`]).
+    /// Configures output batch [`Chunking`] (used to bound fan-out batch sizes under [`crate::plan::Emit::Unnest`]).
     #[must_use]
     pub const fn with_chunking(mut self, chunking: Chunking) -> Self {
         self.work.chunking = chunking;

@@ -26,18 +26,14 @@ use crate::table_function::GlobalState;
 impl GlobalState {
     /// The request each file of this V3 scan is planned from, for a scan that `expected_workers`
     /// DuckDB threads run, over files in object storage when `remote`.
-    pub(crate) fn file_scan_request(
-        &self,
-        expected_workers: usize,
-        remote: bool,
-    ) -> ScanRequest {
+    pub(crate) fn file_scan_request(&self, expected_workers: usize, remote: bool) -> ScanRequest {
         let blueprint = Arc::clone(
             self.v3_blueprint
                 .as_ref()
                 .vortex_expect("a V3 scan compiles its blueprint at init"),
         );
         let mut dynamic_zone_cols: Vec<FieldId> = blueprint
-            .conjuncts
+            .conjuncts()
             .iter()
             .filter(|conjunct| DynamicExprUpdates::new(&conjunct.eval).is_some())
             .filter_map(|conjunct| conjunct.filter_cols.indices())

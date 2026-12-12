@@ -234,7 +234,7 @@ impl Worker {
                             vortex_bail!("PendingNode variant mismatch");
                         };
                         let expanded_rows = expanded.row_count();
-                        if expanded_rows == 0 {
+                        if expanded.is_proven_empty() {
                             if let Some(rc) = lazy_cache_meta {
                                 self.maybe_enqueue_empty_result_cache(rc);
                             }
@@ -705,6 +705,12 @@ impl Worker {
                         }
                         return Ok(());
                     }
+                    if !(self.planner.request.deletes.is_some() && self.is_lazy_root(lazy))
+                        && let Some(files) = lazy.file_layout()
+                    {
+                        state.lease.plan = Arc::clone(files);
+                        continue;
+                    }
                     let task = self.spawn_lazy_task(Arc::clone(lazy), query);
                     let pending = PendingNode::LeaseLazy { state, task };
                     let _ = self.poll_pending_node_slot(pending, 0)?;
@@ -719,7 +725,9 @@ impl Worker {
                         }
                         return Ok(());
                     }
-                    if seq.len() == 1 {
+                    if seq.len() == 1
+                        && (!seq.may_open_files() || state.lease.lease_evidence.grant.is_some())
+                    {
                         let runtime_query =
                             self.planner
                                 .sequence_query(seq.dtype(), &state.satisfaction, true);
@@ -746,7 +754,10 @@ impl Worker {
                         }
                         return Ok(());
                     }
-                    if children.len() == 1 {
+                    if children.len() == 1
+                        && (!crate::scan::frontier::is_file(&children[0])
+                            || state.lease.lease_evidence.grant.is_some())
+                    {
                         state.lease.plan = Arc::clone(&children[0]);
                         continue;
                     }
@@ -1990,7 +2001,11 @@ impl Worker {
             }
             let bounds = evidence.zone_bounds();
             let nzones = bounds.len();
-            if nzones == 0 {
+            if nzones == 0
+                || data.row_count() != lease.plan.row_count()
+                || !bounds.covers(data.row_count())
+                || !data.preserves_physical_rows()
+            {
                 return Ok(false);
             }
             let mut live_mask = vec![false; nzones];
@@ -2102,7 +2117,11 @@ impl Worker {
         }
         let bounds = key_ev.zone_bounds();
         let nzones = bounds.len();
-        if nzones == 0 {
+        if nzones == 0
+            || key_data.row_count() != state.lease.plan.row_count()
+            || !bounds.covers(key_data.row_count())
+            || !key_data.preserves_physical_rows()
+        {
             return Ok(false);
         }
 
@@ -2212,6 +2231,8 @@ impl Worker {
                 return Ok(false);
             };
             if !matches!(evidence.zone_stat_cost(), EvidenceCost::InMemory)
+                || data.row_count() != key_data.row_count()
+                || !data.preserves_physical_rows()
                 || evidence.zone_bounds() != bounds
             {
                 return Ok(false);

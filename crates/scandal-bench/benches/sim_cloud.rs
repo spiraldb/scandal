@@ -1092,7 +1092,7 @@ async fn run_scandal_parquet_once(
     let retain_scope = scheduler.scope();
     let mut retain_sess = scheduler.session(&retain_scope);
     let mut announce_reqs = Vec::new();
-    collect_announce_reads(&plan, &blueprint.masks.total_cols, &mut announce_reqs)?;
+    collect_announce_reads(&plan, &blueprint.masks().total_cols, &mut announce_reqs)?;
     if !announce_reqs.is_empty() {
         let mut batch = ReadBatchBuilder::with_capacity(0);
         for r in announce_reqs {

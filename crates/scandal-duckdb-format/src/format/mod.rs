@@ -247,7 +247,7 @@ impl LazyNode for DuckDbFile {
     }
 
     fn zone_aggregates(&self, requests: &[AggRequest], grain: ZoneGrain) -> Option<ZoneAnswers> {
-        let col = AggRequest::shared_top_field(requests)?;
+        let col = AggRequest::shared_physical_field(requests, self.dtype())?;
         // Every grain is the `RowGroup`: DuckDB keeps no finer statistics.
         self.zone_answers
             .get_or_answer(requests, grain, || self.answer_zones(col, requests))

@@ -15,7 +15,10 @@
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/enums/file_glob_options.hpp"
+#include "duckdb/common/identifier.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
+#include "duckdb/common/serializer/binary_deserializer.hpp"
+#include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/capi/capi_internal.hpp"
@@ -35,14 +38,23 @@ struct TableScanInfo final : TableFunctionInfo {
     const void *format;
 };
 
+// Keep the physical schema from before any pushdowns (e.g. unnest changes the output type).
+struct TableScanSource {
+    vector<string> files;
+    vector<string> args;
+    vector<LogicalType> types;
+    vector<string> names;
+};
+
 struct TableScanBindData final : TableFunctionData {
-    explicit TableScanBindData(unique_ptr<CData> ffi_table_p) : ffi_table(std::move(ffi_table_p)) {
+    TableScanBindData(unique_ptr<CData> ffi_table_p, shared_ptr<const TableScanSource> source_p)
+        : ffi_table(std::move(ffi_table_p)), source(std::move(source_p)) {
         ffi_bind = duckdb_table_scan_bind_state(ffi_table->DataPtr());
     }
 
     unique_ptr<FunctionData> Copy() const override {
         const duckdb_vx_data copy = duckdb_table_scan_bind_clone(ffi_table->DataPtr());
-        return make_uniq<TableScanBindData>(unique_ptr<CData>(reinterpret_cast<CData *>(copy)));
+        return make_uniq<TableScanBindData>(unique_ptr<CData>(reinterpret_cast<CData *>(copy)), source);
     }
 
     bool Equals(const FunctionData &other) const override {
@@ -53,6 +65,7 @@ struct TableScanBindData final : TableFunctionData {
     unique_ptr<CData> ffi_table;
     /// The scan bind state inside `ffi_table`, which the shared pushdowns take.
     void *ffi_bind = nullptr;
+    shared_ptr<const TableScanSource> source;
 };
 
 struct TableScanGlobalState final : GlobalTableFunctionState {
@@ -72,36 +85,23 @@ void *GetFfiBind(const FunctionData *bind_data) {
     return bind_data->Cast<TableScanBindData>().ffi_bind;
 }
 
-unique_ptr<FunctionData> TableScanBind(ClientContext &context,
-                                       TableFunctionBindInput &input,
-                                       vector<LogicalType> &return_types,
-                                       vector<Identifier> &names) {
-    const TableScanInfo &info = input.info->Cast<TableScanInfo>();
-    auto multi_file_reader = MultiFileReader::CreateDefault(info.name);
-    auto file_list =
-        multi_file_reader->CreateFileList(context,
-                                          input.inputs[0],
-                                          FileGlobInput(FileGlobOptions::DISALLOW_EMPTY, info.extension));
-    const vector<OpenFileInfo> files = file_list->GetAllFiles();
+unique_ptr<TableScanBindData> BindFiles(ClientContext &context,
+                                        const TableScanInfo &info,
+                                        vector<string> files,
+                                        vector<string> arg_values,
+                                        vector<LogicalType> &return_types,
+                                        vector<Identifier> &names) {
     vector<const char *> paths;
     vector<size_t> path_lens;
     paths.reserve(files.size());
     path_lens.reserve(files.size());
-    for (const OpenFileInfo &file : files) {
-        paths.push_back(file.path.data());
-        path_lens.push_back(file.path.size());
+    for (const string &file : files) {
+        paths.push_back(file.data());
+        path_lens.push_back(file.size());
     }
 
-    vector<string> arg_values;
     vector<const char *> args;
     vector<size_t> arg_lens;
-    arg_values.reserve(input.inputs.size() - 1);
-    for (idx_t idx = 1; idx < input.inputs.size(); idx++) {
-        if (input.inputs[idx].IsNull()) {
-            throw BinderException("%s: argument %llu must not be NULL", info.name, idx + 1);
-        }
-        arg_values.push_back(StringValue::Get(input.inputs[idx]));
-    }
     for (const string &arg : arg_values) {
         args.push_back(arg.data());
         arg_lens.push_back(arg.size());
@@ -122,7 +122,77 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
     if (error) {
         throw BinderException(IntoErrString(error));
     }
-    return make_uniq<TableScanBindData>(unique_ptr<CData>(reinterpret_cast<CData *>(ffi_table)));
+    unique_ptr<CData> table(reinterpret_cast<CData *>(ffi_table));
+    auto source = make_shared_ptr<TableScanSource>();
+    source->files = std::move(files);
+    source->args = std::move(arg_values);
+    source->types = return_types;
+    source->names = IdentifiersToStrings(names);
+    return make_uniq<TableScanBindData>(std::move(table), std::move(source));
+}
+
+unique_ptr<FunctionData> TableScanBind(ClientContext &context,
+                                       TableFunctionBindInput &input,
+                                       vector<LogicalType> &return_types,
+                                       vector<Identifier> &names) {
+    const TableScanInfo &info = input.info->Cast<TableScanInfo>();
+    auto multi_file_reader = MultiFileReader::CreateDefault(info.name);
+    auto file_list =
+        multi_file_reader->CreateFileList(context,
+                                          input.inputs[0],
+                                          FileGlobInput(FileGlobOptions::DISALLOW_EMPTY, info.extension));
+    vector<string> files;
+    for (const auto &file : file_list->GetAllFiles()) {
+        files.push_back(file.path);
+    }
+    vector<string> arg_values;
+    arg_values.reserve(input.inputs.size() - 1);
+    for (idx_t idx = 1; idx < input.inputs.size(); idx++) {
+        if (input.inputs[idx].IsNull()) {
+            throw BinderException("%s: argument %llu must not be NULL", info.name, idx + 1);
+        }
+        arg_values.push_back(StringValue::Get(input.inputs[idx]));
+    }
+    return BindFiles(context, info, std::move(files), std::move(arg_values), return_types, names);
+}
+
+// DuckDB identifies common subplans by serialization. The arguments alone lose complex
+// predicates removed from DuckDB's plan and can merge scans with different filters.
+void TableScanSerialize(Serializer &serializer, const optional_ptr<FunctionData> data,
+                        const BoundTableFunction &) {
+    if (!dynamic_cast<BinarySerializer *>(&serializer)) {
+        throw SerializationException("Scandal table scan needs a binary serializer");
+    }
+    const auto &bind = data->Cast<TableScanBindData>();
+    serializer.WriteProperty(100, "files", bind.source->files);
+    serializer.WriteProperty(101, "args", bind.source->args);
+    serializer.WriteProperty(102, "types", bind.source->types);
+    serializer.WriteProperty(103, "names", bind.source->names);
+    serialize_scan_state(serializer, bind.ffi_bind);
+}
+
+unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer, BoundTableFunction &function) {
+    if (!dynamic_cast<BinaryDeserializer *>(&deserializer)) {
+        throw SerializationException("Scandal table scan needs a binary deserializer");
+    }
+    auto &context = deserializer.Get<ClientContext &>();
+    const auto &info = function.function_info->Cast<TableScanInfo>();
+    auto files = deserializer.ReadProperty<vector<string>>(100, "files");
+    auto args = deserializer.ReadProperty<vector<string>>(101, "args");
+    auto expected_types = deserializer.ReadProperty<vector<LogicalType>>(102, "types");
+    auto expected_names = deserializer.ReadProperty<vector<string>>(103, "names");
+    auto state = deserializer.ReadProperty<string>(104, "vortex_state");
+    vector<LogicalType> types;
+    vector<Identifier> names;
+    auto bind = BindFiles(context, info, std::move(files), std::move(args), types, names);
+    if (bind->source->types != expected_types || bind->source->names != expected_names) {
+        throw SerializationException("Scandal table schema changed since the scan was bound");
+    }
+    // Table scans have no projection-expression pushdown. Let Rust reconstruct the
+    // unnest element type from the schema instead of passing its physical list type.
+    vector<LogicalType> projected_types;
+    deserialize_scan_state(bind->ffi_bind, state, projected_types);
+    return bind;
 }
 
 unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
@@ -292,6 +362,8 @@ duckdb_state register_table_scan(DatabaseInstance &db,
     fn.cardinality = TableScanCardinality;
     fn.table_scan_progress = TableScanProgress;
     fn.to_string = TableScanToString;
+    fn.serialize = TableScanSerialize;
+    fn.deserialize = TableScanDeserialize;
     fn.get_virtual_columns = TableScanVirtualColumns;
 
     try {

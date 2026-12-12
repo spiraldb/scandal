@@ -63,9 +63,7 @@ impl Plan {
             EvidenceView::Partitions(children) => {
                 let parts = children
                     .iter()
-                    .filter(|child| {
-                        child.row_count() > 0 || matches!(child.as_ref(), Self::Lazy(_))
-                    })
+                    .filter(|child| !child.is_proven_empty())
                     .map(|child| child.zone_aggregates(requests, grain))
                     .collect::<Option<Vec<_>>>()?;
                 ZoneAnswers::concat(parts).ok().flatten()

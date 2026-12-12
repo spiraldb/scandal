@@ -316,7 +316,7 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
             .with_target_morsel_rows(Some(ZONE_ROWS as u64));
         let mut fut = std::pin::pin!(builder.open_pruned_sans_io(
             Some(vx_bytes.len() as u64),
-            &bp.conjuncts,
+            bp.conjuncts(),
             &mut io_cx,
         ));
         let waker = std::task::Waker::noop();

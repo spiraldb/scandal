@@ -97,8 +97,7 @@ impl ConcatRun {
     }
 
     pub(crate) fn needs_admission(&self) -> bool {
-        self.grant.is_none()
-            && (self.is_lazy_parent || matches!(self.source, RunSource::Sequence { .. }))
+        self.grant.is_none() && self.is_lazy_parent
     }
 
     pub(super) fn needs_grant(&self, idx: usize) -> bool {
@@ -109,14 +108,14 @@ impl ConcatRun {
                 }
                 // A sequence may reveal a file only after materialization. Reserve
                 // before advancing its cursor to bound discovery on virtual tables.
-                RunSource::Sequence { .. } => true,
+                RunSource::Sequence { .. } => self.is_lazy_parent,
             }
     }
 }
 
 pub(in crate::scan) fn is_file(plan: &Plan) -> bool {
     match plan {
-        Plan::Lazy(_) => true,
+        Plan::Lazy(node) => node.file_layout().is_none(),
         Plan::Deleted { data, .. } | Plan::Indexed { data, .. } => is_file(data),
         _ => false,
     }

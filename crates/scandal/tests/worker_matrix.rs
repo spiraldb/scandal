@@ -19,8 +19,8 @@ use scandal::io::{
     ReadResult, ReadTarget,
 };
 use scandal::plan::{
-    EvalCx, IoCx, LazyNode, LeafNode, Plan, PlanSequence, ReadBuffers, RowIdLeaf, RowSet,
-    ScanQuery, eq, lit, root,
+    EvalCx, EvidenceSource, IoCx, LazyNode, LeafNode, Plan, PlanSequence, ReadBuffers, RowIdLeaf,
+    RowSet, ScanQuery, ZoneBounds, eq, lit, root,
 };
 use scandal::scan::{OrderMode, Scan, ScanOptions, Step, Worker};
 use tokio::runtime::Builder;
@@ -356,6 +356,10 @@ struct File {
 }
 
 impl LazyNode for File {
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+
     fn row_count(&self) -> u64 {
         1
     }
@@ -524,3 +528,65 @@ mod evidence;
 
 #[path = "worker_matrix/perf.rs"]
 mod perf;
+
+#[derive(Debug)]
+struct Unopened;
+
+impl LazyNode for Unopened {
+    fn row_count(&self) -> u64 {
+        0
+    }
+    fn dtype(&self) -> &DType {
+        &ID
+    }
+
+    fn expand<'a>(
+        &'a self,
+        _: &'a ScanRequest,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        Box::pin(async { Ok(RowIdLeaf::new(7, 2).into_plan()) })
+    }
+}
+
+impl EvidenceSource for Unopened {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Ragged(Arc::from([]))
+    }
+}
+
+#[test]
+fn indexed_zero_estimate_still_discovers_rows_on_both_hosts() -> VortexResult<()> {
+    let plan = Arc::new(Plan::Indexed {
+        data: Arc::new(Plan::Lazy(Arc::new(Unopened))),
+        evidence: Arc::new(Unopened),
+    });
+    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, None)));
+    for order in [OrderMode::RowOrdered, OrderMode::Reverse] {
+        let scan = Scan::open(Arc::clone(&plan), request.clone(), order);
+        assert!(scan.worker().poll().is_err());
+    }
+    let deletes = Arc::new(scandal::split::ResolvedDeleteSource::new(
+        RowSet::from_range(0..1),
+    ));
+    let deleted = Arc::new(Plan::Deleted {
+        data: Arc::clone(&plan),
+        deletes,
+    });
+    let scan = Scan::open(deleted, request.clone(), OrderMode::Unordered);
+    assert!(scan.worker().poll().is_err());
+    for host in [Host::Fixed, Host::Tokio] {
+        let scan = Scan::open(Arc::clone(&plan), request.clone(), OrderMode::Unordered);
+        let mut ctx = ExecutionCtx::new(scan.session().clone());
+        let batches = host.run(&scan, vec![Rendezvous::Solo]);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0]
+                .clone()
+                .execute::<PrimitiveArray>(&mut ctx)?
+                .as_slice::<u64>(),
+            &[7, 8]
+        );
+    }
+    Ok(())
+}

@@ -864,7 +864,7 @@ impl ScandalExec {
 
         let pruned = Arc::new(PrunedZones::default());
 
-        let mut open_cols = blueprint.masks.total_cols.clone();
+        let mut open_cols = blueprint.masks().total_cols.clone();
         if !zone_cols.is_empty() {
             if let Some(existing) = open_cols.indices() {
                 let mut merged = existing.to_vec();
@@ -1048,7 +1048,7 @@ impl ScandalExec {
             .unwrap_or_else(|| schema_fallback_dtype.clone());
         let mut live_file_plans: Vec<Arc<Plan>> = all_file_plans
             .into_iter()
-            .filter(|p| p.row_count() > 0)
+            .filter(|p| !p.is_proven_empty())
             .collect();
         let parts = live_file_plans.clone();
         let mut root_plan = if live_file_plans.is_empty() {
@@ -1151,7 +1151,7 @@ impl ScandalExec {
         let should_cloud_prefetch_all = should_announce
             && is_cloud_coalesced
             && !open_dyn.has_unresolved
-            && request.blueprint().conjuncts.is_empty()
+            && request.blueprint().conjuncts().is_empty()
             && self.config.runtime.is_none()
             && self.config.segment_budget_bytes.is_none();
         let announce_scope = if should_announce {
@@ -1186,13 +1186,10 @@ impl ScandalExec {
         let expected_workers = self.output_partitions.max(1);
         let mut scan_options = ScanOptions::new();
         if let Some(budget) = lazy_footer_budget {
-            let per_worker = if matches!(root_plan.as_ref(), Plan::Concat { .. }) {
-                budget.div_ceil(expected_workers)
-            } else {
-                budget / expected_workers
-            };
+            // An executor can start partitions late. Let the workers that are
+            // actually polling borrow idle slots from the same scan-wide pool.
             scan_options = scan_options
-                .with_max_concurrent_lazy_scouts(per_worker)
+                .with_max_concurrent_lazy_scouts(budget)
                 .with_max_scan_lazy_scouts(budget);
         }
         if let Some(kv) = self.kv_cache.as_ref() {

@@ -78,20 +78,20 @@ pub struct CompiledUnnest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Blueprint {
     raw_filter: Option<BoundExpression>,
-    pub conjuncts: Vec<CompiledConjunct>,
+    pub(crate) conjuncts: Vec<CompiledConjunct>,
     /// Static prior cost (nanoseconds/row proxy) aligned 1-to-1 with `self.conjuncts`.
-    pub conjunct_priors: Vec<u64>,
-    pub masks: QueryMasks,
-    pub emit: Emit,
+    pub(crate) conjunct_priors: Vec<u64>,
+    pub(crate) masks: QueryMasks,
+    pub(crate) emit: Emit,
     /// Precompiled element conjuncts and mask split when `self.emit` is [`Emit::Unnest`].
-    pub unnest: Option<CompiledUnnest>,
+    pub(crate) unnest: Option<CompiledUnnest>,
     /// Deterministic ordered table of interned [`FieldPath`]s (`SlotId(0..slots.len())`).
-    pub slots: Arc<[FieldPath]>,
+    pub(crate) slots: Arc<[FieldPath]>,
     slot_by_path: FxHashMap<FieldPath, SlotId>,
     slot_by_field_id: FxHashMap<FieldId, SlotId>,
     /// `Some(col)` iff `emit` is `Emit::Aggregate` where ALL aggregates are `Min`/`Max` on the
     /// exact same top-level `col` (enabling single-column extremal self-pruning).
-    pub extremal_self_prune_col: Option<FieldId>,
+    pub(crate) extremal_self_prune_col: Option<FieldId>,
     /// Top-level `FieldId`s whose `Plan::Dict` `values` are ONLY consumed by negative-cost,
     /// safe-on-values projection subexpressions (e.g. `cast(byte_length($.URL) as i64?)`),
     /// allowing `Dict::values` to skip eager `CanonicalSlots` decompression.
@@ -625,6 +625,42 @@ impl Blueprint {
     #[must_use]
     pub const fn filter(&self) -> Option<&BoundExpression> {
         self.raw_filter.as_ref()
+    }
+
+    /// Compiled predicates in the same order as the filter masks and cost priors.
+    #[must_use]
+    pub const fn conjuncts(&self) -> &[CompiledConjunct] {
+        self.conjuncts.as_slice()
+    }
+
+    /// Initial per-row cost estimates for each compiled predicate.
+    #[must_use]
+    pub const fn conjunct_priors(&self) -> &[u64] {
+        self.conjunct_priors.as_slice()
+    }
+
+    /// Column requirements derived from the filter and output.
+    #[must_use]
+    pub const fn masks(&self) -> &QueryMasks {
+        &self.masks
+    }
+
+    /// Normalized output expression or reduction.
+    #[must_use]
+    pub const fn emit(&self) -> &Emit {
+        &self.emit
+    }
+
+    /// Interned field paths in slot order.
+    #[must_use]
+    pub fn slots(&self) -> &[FieldPath] {
+        &self.slots
+    }
+
+    /// Common column for single-column min/max self-pruning, when applicable.
+    #[must_use]
+    pub const fn extremal_self_prune_col(&self) -> Option<FieldId> {
+        self.extremal_self_prune_col
     }
 
     /// Returns a copy of this `Blueprint` re-compiled with `filter` while preserving `self.emit`.

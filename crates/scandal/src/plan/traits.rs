@@ -357,6 +357,26 @@ impl FieldMaskOps {
     pub fn top_field_id(expr: &BoundExpression) -> Option<FieldId> {
         extract_top_field_id(expr)
     }
+
+    /// Resolve a direct column against the schema that owns its statistics. Query ordinals
+    /// may differ after projection or reordering. A nullable parent can introduce nulls
+    /// absent from child statistics, and a nested path needs its own evidence.
+    #[must_use]
+    pub fn physical_field(input: &BoundExpression, physical: &DType) -> Option<FieldId> {
+        if input.is_root() {
+            return (!physical.is_struct() && physical == input.dtype()).then_some(FieldId(0));
+        }
+        let name = input.as_opt::<GetItem>()?;
+        let [root] = input.children() else {
+            return None;
+        };
+        if !root.is_root() || root.dtype().is_nullable() || physical.is_nullable() {
+            return None;
+        }
+        let fields = physical.as_struct_fields_opt()?;
+        let idx = fields.find(name)?;
+        (fields.field_by_index(idx)? == *input.dtype()).then_some(FieldId(idx))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1336,6 +1356,22 @@ impl AggRequest {
         extract_top_field_id(self.input.as_ref()?)
     }
 
+    /// The physical column whose statistics describe this input, if any.
+    #[must_use]
+    pub fn physical_field(&self, physical: &DType) -> Option<FieldId> {
+        FieldMaskOps::physical_field(self.input.as_ref()?, physical)
+    }
+
+    /// Resolve a nonempty batch of requests against one physical column.
+    #[must_use]
+    pub fn shared_physical_field(requests: &[Self], physical: &DType) -> Option<FieldId> {
+        let (first, rest) = requests.split_first()?;
+        let col = first.physical_field(physical)?;
+        rest.iter()
+            .all(|r| r.physical_field(physical) == Some(col))
+            .then_some(col)
+    }
+
     /// Extracts minimal [`FieldMask`]s required to evaluate `self.input` on fallback morsels
     /// (empty for `COUNT(*)`, exact maximal `GetItem`/`Select` paths for column/expression aggregates).
     #[must_use]
@@ -1853,6 +1889,15 @@ pub enum PruneDecision {
 /// [`Plan::zone_aggregates`]) rather than inspecting footers or manifests. [`Self::expand`]
 /// plans the node for one query's [`ScanRequest`], reading what metadata it needs.
 pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
+    /// A resident directory in the same physical row domain, with all file
+    /// restrictions and deletes represented by its children. Streaming scans
+    /// admit the files individually after trying whole-node proofs. Return
+    /// `None` for a single file or when opening the node requires host work.
+    /// This is a cheap structural lookup and must not enumerate children.
+    fn file_layout(&self) -> Option<&Arc<Plan>> {
+        None
+    }
+
     /// Can this node be shared by unrelated scans on independent hosts?
     /// Opt in only for physical metadata whose expansions bind object ids in
     /// the supplied I/O context. Nodes capturing a query, callback or scheduler
@@ -1895,7 +1940,7 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// row per zone, or `None` when metadata cannot describe every zone.
     ///
     /// Every request must aggregate the same top-level column (see
-    /// [`AggRequest::shared_top_field`]); the zones partition that column's rows. Nodes with many
+    /// [`AggRequest::shared_physical_field`]); the zones partition that column's rows. Nodes with many
     /// zones should build each column straight from stored statistics and memoize answers in a
     /// [`crate::format::ZoneAnswerCache`].
     fn zone_aggregates(&self, _requests: &[AggRequest], _grain: ZoneGrain) -> Option<ZoneAnswers> {
@@ -1950,6 +1995,13 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
 /// with zero upfront `Vec<Arc<Plan>>` allocation, zero batch/threshold magic constants, full
 /// `N`-worker bisect-on-steal parallelism, and late runtime [`super::ScanQuery`] pushdown.
 pub trait PlanSequence: Send + Sync + fmt::Debug + 'static {
+    /// Can materializing a child introduce a new file to open? The conservative
+    /// default reserves discovery capacity before materialization. Formats
+    /// exposing only chunks of an open file can split those chunks directly.
+    fn may_open_files(&self) -> bool {
+        true
+    }
+
     /// Total number of child plans (`0..len()`).
     fn len(&self) -> usize;
 
@@ -2198,6 +2250,12 @@ pub trait FieldTable: Send + Sync + fmt::Debug + 'static {
     fn dtype(&self) -> &DType;
     /// Build ONLY projected field plans lazily (strictly O(K), never O(N) on 10,000-column tables).
     fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>>;
+    /// A previously materialized, independently readable whole field for cost estimation.
+    /// Never lower fields or wait on a contended cache here. Group-only fields must
+    /// return `None`. The caller uses the same row coordinates as [`Self::fields`].
+    fn resident_field(&self, _field: FieldId) -> Option<Arc<Plan>> {
+        None
+    }
     /// Optional declarative colocated field groups for the requested `masks`.
     ///
     /// Formats with packed or colocated scalar fields can return one [`FieldGroup`] per physical

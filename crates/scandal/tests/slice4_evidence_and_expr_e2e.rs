@@ -284,6 +284,10 @@ struct VecTable {
 }
 
 impl FieldTable for VecTable {
+    fn resident_field(&self, field: FieldId) -> Option<Arc<Plan>> {
+        self.cols.get(field.0).cloned()
+    }
+
     fn dtype(&self) -> &DType {
         &self.dtype
     }
@@ -551,6 +555,7 @@ impl EvidenceSource for MockSecondaryIndex {
 }
 
 fn run_indexed_scan_case(
+    limits: IoLimits,
     cost: EvidenceCost,
     response: IndexEvidence,
     coalesce: Option<CoalesceConfig>,
@@ -579,7 +584,7 @@ fn run_indexed_scan_case(
         ColMask::from_indices(vec![FieldId(1)]),
     )?);
 
-    let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let sched = Arc::new(IoScheduler::new(limits, None));
     let k_len = est_k_leaf_bytes.max(64);
     let p_start = k_len.saturating_add(2 * 1_048_576);
     let obj = sched.register(ObjectSpec::new(
@@ -661,6 +666,7 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
     let cand_rs = RowSet::from_ranges(vec![100..101, 777..778]);
     let (out_cand, calls_cand, k_gets_cand, k_decodes_cand, p_decodes_cand) =
         run_indexed_scan_case(
+            IoLimits::default(),
             EvidenceCost::InMemory,
             IndexEvidence::Candidates(cand_rs),
             Some(CoalesceConfig::nvme()),
@@ -683,6 +689,7 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
     let exact_rs = RowSet::from_range(777..778);
     let (out_exact, calls_exact, k_gets_exact, k_decodes_exact, p_decodes_exact) =
         run_indexed_scan_case(
+            IoLimits::default(),
             EvidenceCost::InMemory,
             IndexEvidence::Exact(exact_rs.clone()),
             Some(CoalesceConfig::nvme()),
@@ -701,6 +708,7 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
     //    a) ACCEPTED on S3 (`CoalesceConfig::object_store()`): `estimated_bytes = 50 KiB`,
     //       `est_k_leaf_bytes = 2 MiB` (`ratio = 0.024 <= 0.20` AND `2 MiB >= 1 MiB`)!
     let (out_s3_ok, calls_s3_ok, k_gets_s3_ok, k_decodes_s3_ok, _) = run_indexed_scan_case(
+        IoLimits::default(),
         EvidenceCost::IoIndex {
             estimated_bytes: 50 * 1_024,
         },
@@ -720,6 +728,7 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
     //       (`ratio = 0.29 > 0.20`) -> `eval_index` is NOT called (`calls == 0`), scan falls back to leaf filter!
     let (out_ratio_no, calls_ratio_no, k_gets_ratio_no, k_decodes_ratio_no, _) =
         run_indexed_scan_case(
+            IoLimits::default(),
             EvidenceCost::IoIndex {
                 estimated_bytes: 600 * 1_024,
             },
@@ -735,12 +744,13 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
     assert!(k_gets_ratio_no >= 1);
     assert!(k_decodes_ratio_no >= 1);
 
-    //    c) REJECTED on S3 by minimum leaf floor (`est_k_leaf_bytes = 512 KiB < 1 MiB` when object-store
+    //    c) REJECTED on serial S3 by minimum leaf floor (`est_k_leaf_bytes = 512 KiB < 1 MiB` when object-store
     //       coalescing `distance >= 256 KiB` is active — both `CoalesceConfig::object_store()` `1 MiB`
     //       and BDP-calibrated `256 KiB / 64 KiB`), even though `32 KiB / 512 KiB = 6.25% <= 20%` —
     //       AND ACCEPTED on NVMe (`CoalesceConfig::nvme()`, `distance < 256 KiB`)!
     let (out_s3_small, calls_s3_small, k_gets_s3_small, k_decodes_s3_small, _) =
         run_indexed_scan_case(
+            IoLimits::new(0, 1),
             EvidenceCost::IoIndex {
                 estimated_bytes: 32 * 1_024,
             },
@@ -757,6 +767,7 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
     assert!(k_decodes_s3_small >= 1);
 
     let (out_s3_256k, calls_s3_256k, k_gets_s3_256k, k_decodes_s3_256k, _) = run_indexed_scan_case(
+        IoLimits::new(0, 1),
         EvidenceCost::IoIndex {
             estimated_bytes: 32 * 1_024,
         },
@@ -772,8 +783,23 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
     assert!(k_gets_s3_256k >= 1);
     assert!(k_decodes_s3_256k >= 1);
 
+    // Give the same remote query a spare dispatch slot. The exact response
+    // arrives inline, so the offered filter read must never reach the host.
+    let (concurrent, calls, gets, decodes, _) = run_indexed_scan_case(
+        IoLimits::new(0, 2),
+        EvidenceCost::IoIndex {
+            estimated_bytes: 32 * 1_024,
+        },
+        IndexEvidence::Exact(exact_rs.clone()),
+        Some(CoalesceConfig::object_store()),
+        512 * 1_024,
+    )?;
+    assert_eq!(concurrent, out_s3_small);
+    assert_eq!((calls, gets, decodes), (1, 0, 0));
+
     let (out_nvme_small, calls_nvme_small, k_gets_nvme_small, k_decodes_nvme_small, _) =
         run_indexed_scan_case(
+            IoLimits::default(),
             EvidenceCost::IoIndex {
                 estimated_bytes: 32 * 1_024,
             },

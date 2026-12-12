@@ -4,11 +4,12 @@
 
 #![allow(clippy::tests_outside_test_module)]
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -267,6 +268,7 @@ fn explain_names_the_table_scan() -> VortexResult<()> {
 struct FileServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    gets: Arc<AtomicUsize>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -279,12 +281,15 @@ impl FileServer {
             .map_err(|e| vortex_err!("{e}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let server_stop = Arc::clone(&stop);
+        let gets = Arc::new(AtomicUsize::new(0));
+        let server_gets = Arc::clone(&gets);
         let thread = std::thread::spawn(move || {
             while !server_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let dir = dir.clone();
-                        std::thread::spawn(move || drop(serve(stream, &dir)));
+                        let count = Arc::clone(&server_gets);
+                        std::thread::spawn(move || drop(serve(stream, &dir, &count)));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(1));
@@ -296,6 +301,7 @@ impl FileServer {
         Ok(Self {
             addr,
             stop,
+            gets,
             thread: Some(thread),
         })
     }
@@ -310,7 +316,7 @@ impl Drop for FileServer {
     }
 }
 
-fn serve(mut stream: TcpStream, dir: &Path) -> std::io::Result<()> {
+fn serve(mut stream: TcpStream, dir: &Path, gets: &AtomicUsize) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     let mut reader = BufReader::new(stream.try_clone()?);
     loop {
@@ -332,6 +338,12 @@ fn serve(mut stream: TcpStream, dir: &Path) -> std::io::Result<()> {
             continue;
         };
         let len = body.len();
+        let mut hasher = DefaultHasher::new();
+        body.hash(&mut hasher);
+        let etag = hasher.finish();
+        if method == "GET" {
+            gets.fetch_add(1, Ordering::Relaxed);
+        }
         let range = request.lines().find_map(|line| {
             let (start, end) = line
                 .to_ascii_lowercase()
@@ -349,7 +361,7 @@ fn serve(mut stream: TcpStream, dir: &Path) -> std::io::Result<()> {
                 let slice = &body[range.clone()];
                 write!(
                     stream,
-                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{len}\r\nAccept-Ranges: bytes\r\n\r\n",
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{len}\r\nAccept-Ranges: bytes\r\nETag: \"fixture-{etag:x}\"\r\n\r\n",
                     slice.len(),
                     range.start(),
                     range.end()
@@ -359,7 +371,7 @@ fn serve(mut stream: TcpStream, dir: &Path) -> std::io::Result<()> {
             _ => {
                 write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nETag: \"fixture-{etag:x}\"\r\n\r\n"
                 )?;
                 if !head {
                     stream.write_all(&body)?;
@@ -398,5 +410,66 @@ fn table_scans_over_http_match_native() -> VortexResult<()> {
             assert_same(&conn, &source, query)?;
         }
     }
+    // Rebinding the same URL must see a changed validator even when the byte size
+    // is unchanged. Read actual values so an unchanged footer cannot prove the answer.
+    let path = dir.path().join("replace.parquet");
+    let url = format!("http://{}/replace.parquet", server.addr);
+    let mut size = None;
+    for value in [17, 29] {
+        conn.query(&format!(
+            "COPY (SELECT {value}::INTEGER AS x FROM range(10000)) TO '{}' (FORMAT parquet, COMPRESSION uncompressed)",
+            path.display()
+        ))?;
+        let bytes = std::fs::metadata(&path)
+            .map_err(|e| vortex_err!("{e}"))?
+            .len();
+        assert_eq!(*size.get_or_insert(bytes), bytes);
+        let actual = rows(
+            &conn,
+            &format!("SELECT x FROM scandal_parquet('{url}') LIMIT 1"),
+        )?;
+        let expected = rows(&conn, &format!("SELECT {value}::INTEGER"))?;
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+    }
+
+    // All files have stable validators. A repeated query should hit DuckDB's
+    // cache across scan lifetimes. Disabling it must restore payload traffic.
+    let source = format!("scandal_parquet({})", urls("parquet"));
+    let query = "SELECT SUM(val) FROM {t} WHERE id % 3 = 0";
+    assert_same(&conn, &source, query)?;
+    server.gets.store(0, Ordering::Relaxed);
+    assert_same(&conn, &source, query)?;
+    let warm = server.gets.swap(0, Ordering::Relaxed);
+    conn.query("SET GLOBAL enable_external_file_cache = false")?;
+    assert_same(&conn, &source, query)?;
+    let uncached = server.gets.load(Ordering::Relaxed);
+    assert!(
+        warm < uncached,
+        "warm GETs {warm}, uncached GETs {uncached}"
+    );
     Ok(())
+}
+
+#[test]
+fn common_subplans_distinguish_pushed_filters() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    conn.query(
+        "CREATE TABLE native AS SELECT (i - 50)::DECIMAL(15,2) AS balance FROM range(101) t(i)",
+    )?;
+    let path = dir.path().join("balances.parquet");
+    let path = path.display();
+    conn.query(&format!("COPY native TO '{path}' (FORMAT parquet)"))?;
+
+    conn.query("SET debug_verify_serializer=true")?;
+    // Reduced TPC-H Q22. DuckDB can share the two aggregates if the scan's serialized
+    // identity omits the pushed comparison, returning 25.5 twice instead of 0 and 25.5.
+    assert_same(
+        &conn,
+        &format!("scandal_parquet('{path}')"),
+        "SELECT avg(balance) FROM {t} WHERE balance > 0.00
+         UNION ALL SELECT avg(balance) FROM {t} ORDER BY 1",
+    )
 }

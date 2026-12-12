@@ -365,11 +365,10 @@ async fn read_with_scandal_vortex(
     let builder = VortexPlanBuilder::new(session.clone(), oid)
         .with_initial_read_size(1_024)
         .with_target_morsel_rows(Some(ZONE_ROWS as u64));
-    let conjuncts = bp.conjuncts.clone();
     let mut open_fut = Box::pin(async {
         let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&scope));
         builder
-            .open_pruned_sans_io(Some(file_len), &conjuncts, &mut io_cx)
+            .open_pruned_sans_io(Some(file_len), bp.conjuncts(), &mut io_cx)
             .await
     });
     let (_footer, plan) = loop {
@@ -383,6 +382,7 @@ async fn read_with_scandal_vortex(
         }
         driver.drive_sync(&scheduler, 64);
     };
+    drop(open_fut);
 
     let gets_after_open = driver.total_gets();
     let scan = Arc::new(

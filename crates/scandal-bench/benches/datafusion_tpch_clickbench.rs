@@ -16,6 +16,13 @@
 //! - `--only <tpch|clickbench|Q1,Q2,...>`
 //! - `--query <Q1..Q22,CB-Q0,CB-Q1,CB-Q20,CB-Q23,CB-Q29>`
 //! - `--store <nvme|s3|all>` (default `all`)
+//! - `--first-batch` runs a separate latency benchmark. Each query starts with a fresh engine
+//!   after table registration. Its first run doubles as warmup for `--iters` warm runs. File
+//!   system caches are retained. Plan completion, first nonempty SQL output batch (`NA` for
+//!   empty results), and end of stream are all timed from SQL submission. Blocking operators
+//!   can defer the first batch until the entire scan finishes.
+//!   For the four base engines use
+//!   `--engine df-parquet,vortex-datafusion,scandal-df-pq,scandal-df-vx`.
 //! - `--baseline-only` (runs `df-parquet` + `vortex-datafusion` only)
 //! - `--engine <label,...>` (keeps only these engine labels, e.g. `scandal-df-vx`; for profiling)
 //!
@@ -45,7 +52,7 @@ use datafusion::datasource::listing::{
 use datafusion::datasource::provider::DefaultTableFactory;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::physical_plan::{ExecutionPlan, collect};
+use datafusion::physical_plan::{ExecutionPlan, collect, execute_stream};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::stream::{BoxStream, FuturesUnordered, StreamExt};
 use object_store::local::LocalFileSystem;
@@ -82,6 +89,7 @@ struct CliArgs {
     only_suite: Option<String>,
     query_filter: Option<Vec<String>>,
     store_mode: StoreFilter,
+    first_batch: bool,
     baseline_only: bool,
     vx_only: bool,
     engine_filter: Option<Vec<String>>,
@@ -106,6 +114,7 @@ impl CliArgs {
         let mut only_suite = None;
         let mut query_filter: Option<Vec<String>> = None;
         let mut store_mode = StoreFilter::All;
+        let mut first_batch = false;
         let mut baseline_only = false;
         let mut vx_only = false;
         let mut engine_filter: Option<Vec<String>> = None;
@@ -159,6 +168,10 @@ impl CliArgs {
                     };
                     i += 2;
                 }
+                "--first-batch" => {
+                    first_batch = true;
+                    i += 1;
+                }
                 "--baseline-only" => {
                     baseline_only = true;
                     i += 1;
@@ -194,6 +207,7 @@ impl CliArgs {
             only_suite,
             query_filter,
             store_mode,
+            first_batch,
             baseline_only,
             vx_only,
             engine_filter,
@@ -664,6 +678,16 @@ fn main() -> BenchResult {
         None => variants,
     };
 
+    if let Some(keep) = &args.engine_filter {
+        for label in keep {
+            if !variants
+                .iter()
+                .any(|v| label.eq_ignore_ascii_case(v.label()))
+            {
+                return Err(format!("unknown or excluded engine {label}").into());
+            }
+        }
+    }
     let backends: Vec<StorageBackend> = match args.store_mode {
         StoreFilter::Nvme => vec![StorageBackend::Nvme],
         StoreFilter::S3 => vec![StorageBackend::S350ms],
@@ -778,6 +802,31 @@ async fn run_suite(
         args.partitions,
         args.iters
     );
+
+    if args.first_batch {
+        if !matches!(variants.first(), Some(EngineVariant::DfParquet)) || variants.len() < 2 {
+            return Err("--first-batch requires df-parquet and at least one comparison".into());
+        }
+        for q in queries.iter().filter(|q| args.matches_query(q.id)) {
+            let mut baseline = None;
+            for &variant in variants {
+                let session = VortexSession::default().with_tokio();
+                let eng = build_engine_context(
+                    variant,
+                    backend,
+                    tables,
+                    abs_cache_dir,
+                    &session,
+                    args.partitions,
+                    args.df_pushdown_filters,
+                )
+                .await?;
+                eng.measure_first_batch(q, backend, args, &mut baseline)
+                    .await?;
+            }
+        }
+        return Ok(());
+    }
 
     let mut engines = Vec::with_capacity(variants.len());
     for &v in variants {
@@ -1006,6 +1055,7 @@ async fn build_engine_context(
                 let table_url = ListingTableUrl::parse(&url_str)?;
                 let format = Arc::new(
                     ParquetFormat::default()
+                        .with_options(ctx.state().default_table_options().parquet)
                         .with_enable_pruning(true)
                         .with_skip_metadata(true),
                 );
@@ -1176,6 +1226,71 @@ fn print_partition_rows(plan: &dyn ExecutionPlan, depth: usize) {
     }
     for child in plan.children() {
         print_partition_rows(child.as_ref(), depth + 1);
+    }
+}
+
+impl EngineContext {
+    async fn measure_first_batch(
+        &self,
+        query: &SqlQuerySpec,
+        backend: StorageBackend,
+        args: &CliArgs,
+        baseline: &mut Option<RecordBatch>,
+    ) -> BenchResult {
+        let engine = self.variant.label();
+        for iteration in 0..=args.iters {
+            if let (Some(s3), Some((path, len))) = (&self.throttled_s3, &self.s3_prime_target) {
+                s3.reset_steady_state(path, *len).await?;
+            }
+
+            let start = Instant::now();
+            let df = self.ctx.sql(query.sql).await?;
+            let plan = df.create_physical_plan().await?;
+            let plan_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            let mut stream = execute_stream(plan, self.ctx.task_ctx())?;
+            let mut first = None;
+            let mut batches = Vec::new();
+            while let Some(batch) = stream.next().await {
+                let batch = batch?;
+                if first.is_none() && batch.num_rows() > 0 {
+                    first = Some(start.elapsed());
+                }
+                batches.push(batch);
+            }
+            let final_ms = start.elapsed().as_secs_f64() * 1_000.0;
+
+            // Compare the measured output itself, outside the timed region.
+            let merged = if batches.is_empty() {
+                RecordBatch::new_empty(stream.schema())
+            } else {
+                merge_non_empty_batches(&batches)?
+            };
+            let rows = merged.num_rows();
+            if rows == 0 && !(args.sf < 0.5 && query.id == "Q18") {
+                return Err(format!("[{}] {engine} returned 0 rows", query.id).into());
+            }
+            if let Some(expected) = baseline.as_ref() {
+                verify_batches_parity(query.id, engine, expected, &merged)?;
+            } else {
+                *baseline = Some(merged);
+            }
+            let first_ms = first.map_or_else(
+                || "NA".to_owned(),
+                |time| format!("{:.3}", time.as_secs_f64() * 1_000.0),
+            );
+            let state = if iteration == 0 {
+                "fresh-session"
+            } else {
+                "warm"
+            };
+            println!(
+                "latency store={} query={} engine={engine} state={state} iter={iteration} \
+                 plan_ms={plan_ms:.3} first_ms={first_ms} final_ms={final_ms:.3} rows={rows}",
+                backend.label(),
+                query.id,
+            );
+        }
+        Ok(())
     }
 }
 

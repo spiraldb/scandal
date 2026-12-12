@@ -315,10 +315,13 @@ static void serialize(Serializer &serializer,
     serializer.WriteProperty(102, "names", bind_data.names);
     serializer.WriteProperty(103, "file_options", bind_data.file_options);
 
+    serialize_scan_state(serializer, get_ffi_bind(base_bind_data.get()));
+}
+
+void serialize_scan_state(Serializer &serializer, void *ffi_bind) {
     const uint8_t *state_data = nullptr;
     size_t state_len = 0;
     duckdb_vx_error error = nullptr;
-    void *const ffi_bind = get_ffi_bind(base_bind_data.get());
     duckdb_vx_data raw = duckdb_table_function_serialize(ffi_bind, &state_data, &state_len, &error);
     const unique_ptr<CData> state_owner(reinterpret_cast<CData *>(raw));
     if (error) {
@@ -369,12 +372,16 @@ static unique_ptr<FunctionData> deserialize(Deserializer &deserializer, BoundTab
     }
 
     auto &mf_bind = bind_data->Cast<MultiFileBindData>();
-    vector<duckdb_logical_type> ffi_types(mf_bind.types.size());
+    deserialize_scan_state(get_ffi_bind(bind_data.get()), state, mf_bind.types);
+    return bind_data;
+}
+
+void deserialize_scan_state(void *ffi_bind, const string &state, vector<LogicalType> &types) {
+    vector<duckdb_logical_type> ffi_types(types.size());
     for (size_t i = 0; i < ffi_types.size(); ++i) {
-        ffi_types[i] = reinterpret_cast<duckdb_logical_type>(&mf_bind.types[i]);
+        ffi_types[i] = reinterpret_cast<duckdb_logical_type>(&types[i]);
     }
     duckdb_vx_error error = nullptr;
-    void *const ffi_bind = get_ffi_bind(bind_data.get());
     duckdb_table_function_deserialize(ffi_bind,
                                       reinterpret_cast<const uint8_t *>(state.data()),
                                       state.size(),
@@ -384,7 +391,6 @@ static unique_ptr<FunctionData> deserialize(Deserializer &deserializer, BoundTab
     if (error) {
         throw SerializationException(IntoErrString(error));
     }
-    return bind_data;
 }
 
 static bool projection_expression_pushdown(ClientContext &,

@@ -222,7 +222,7 @@ mod tests {
             drive_open(
                 &sched1,
                 &pq_bytes,
-                builder.open_pruned(file_len, &needed_all, &bp_probe.conjuncts, &mut io_cx),
+                builder.open_pruned(file_len, &needed_all, bp_probe.conjuncts(), &mut io_cx),
             )?
         };
 
@@ -325,7 +325,7 @@ mod tests {
             drive_open(
                 &sched2,
                 &pq_bytes,
-                builder.open_pruned(file_len, &needed_all, &bp2.conjuncts, &mut io_cx),
+                builder.open_pruned(file_len, &needed_all, bp2.conjuncts(), &mut io_cx),
             )?
         };
 

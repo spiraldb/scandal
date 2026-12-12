@@ -20,8 +20,8 @@ use vortex_error::SharedVortexResult;
 
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{
-    ByteRead, CoalesceConfig, IoIntent, IoScheduler, MemoryPlacement, ObjectSpec, PhysicalRead,
-    PhysicalReadId, Priority, ReadResult, ReadTarget,
+    ByteRead, CoalesceConfig, IoIntent, IoScheduler, MemoryPlacement, ObjectId, ObjectSpec,
+    PhysicalRead, PhysicalReadId, Priority, ReadResult, ReadTarget,
 };
 use scandal::kernel::ObjectLatencyProfile;
 
@@ -72,6 +72,52 @@ fn dropping_old_lease_during_route_install_preserves_new_reads() {
     let next = runtime.register_custom_object_leased(spec.clone(), driver);
     assert_eq!(id, next.id());
 
+    assert_live_read(&runtime, id);
+    drop(next);
+    assert!(runtime.scheduler().registration(id).is_none());
+    let replacement = runtime.register_memory_object_leased(spec, vec![42; 4].into());
+    assert_ne!(id, replacement.id());
+}
+
+#[test]
+fn persistent_registration_survives_last_lease_in_either_order() {
+    for raw_first in [false, true] {
+        let runtime = ScanRuntime::new(1024 * 1024);
+        let spec = ObjectSpec::nvme("shared", Some(4));
+        let raw = || runtime.register_memory_object(spec.clone(), vec![42; 4].into());
+        let scoped = || runtime.register_memory_object_leased(spec.clone(), vec![42; 4].into());
+        let (id, lease) = if raw_first {
+            (raw(), scoped())
+        } else {
+            let lease = scoped();
+            (raw(), lease)
+        };
+        assert_eq!(lease.id(), id);
+        drop(lease);
+        assert_live_read(&runtime, id);
+        assert!(runtime.unregister_object(id));
+        assert!(runtime.lease_object(id, Some(4)).is_none());
+        assert!(runtime.scheduler().registration(id).is_none());
+        assert_eq!(runtime.io_router().registered_count(), 0);
+    }
+}
+
+#[test]
+fn unregister_releases_shared_pin_without_revoking_live_lease() {
+    let runtime = ScanRuntime::new(1024 * 1024);
+    let spec = ObjectSpec::nvme("shared", Some(4));
+    let lease = runtime.register_memory_object_leased(spec, vec![42; 4].into());
+    let id = lease.clone().into_raw();
+    assert_eq!(lease.clone().into_raw(), id);
+    assert!(runtime.unregister_object(id));
+    assert!(!runtime.unregister_object(id));
+    assert_live_read(&runtime, id);
+    drop(lease);
+    assert!(runtime.scheduler().registration(id).is_none());
+    assert_eq!(runtime.io_router().registered_count(), 0);
+}
+
+fn assert_live_read(runtime: &ScanRuntime, id: ObjectId) {
     let scheduler = runtime.scheduler();
     let scope = scheduler.scope();
     let mut session = scheduler.session(&scope);
@@ -92,11 +138,6 @@ fn dropping_old_lease_during_route_install_preserves_new_reads() {
             .as_slice(),
         &[42; 4]
     );
-
-    drop(next);
-    assert!(scheduler.registration(id).is_none());
-    let replacement = runtime.register_memory_object_leased(spec, vec![42; 4].into());
-    assert_ne!(id, replacement.id());
 }
 
 #[test]

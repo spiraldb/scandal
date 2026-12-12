@@ -64,7 +64,7 @@ impl OrcFile {
             return request.try_satisfy_from_zone_stats(None, self.row_count, None);
         }
         let fold = Fold::of(request)?;
-        let col = request.top_field_id()?;
+        let col = request.physical_field(&self.dtype)?;
         let dtype = self.column_dtype(col)?;
         let answers = self
             .column_zones(col)?

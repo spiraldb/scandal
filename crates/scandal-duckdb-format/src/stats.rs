@@ -231,13 +231,7 @@ impl EvidenceSource for DuckDbRowGroupEvidence {
         stat_dtype: &DType,
         io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        let Some(path) = FieldMaskOps::pure_field_path(input) else {
-            return Box::pin(async { Ok(None) });
-        };
-        if path.parts().len() > 1 {
-            return Box::pin(async { Ok(None) });
-        }
-        let Some(col) = FieldMaskOps::top_field_id(input) else {
+        let Some(col) = FieldMaskOps::physical_field(input, &self.table.struct_dtype) else {
             return Box::pin(async { Ok(None) });
         };
         let bounds = self.bounds.clone();
@@ -286,13 +280,7 @@ impl EvidenceSource for DuckDbRowGroupEvidence {
             let partial = req.try_satisfy_from_zone_stats(None, self.rg_rows, None);
             return Box::pin(async move { Ok(vec![partial]) });
         }
-        let Some(path) = req.pure_field_path() else {
-            return Box::pin(async move { Ok(vec![None; n]) });
-        };
-        if path.parts().len() > 1 {
-            return Box::pin(async move { Ok(vec![None; n]) });
-        }
-        let Some(col) = req.top_field_id() else {
+        let Some(col) = req.physical_field(&self.table.struct_dtype) else {
             return Box::pin(async move { Ok(vec![None; n]) });
         };
         let req_owned = req.clone();

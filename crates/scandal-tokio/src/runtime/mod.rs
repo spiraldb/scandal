@@ -58,18 +58,26 @@ impl fmt::Debug for RuntimeIoGuard {
     }
 }
 
+// Raw IDs deduplicate into one persistent registration. Each scoped lease owns
+// a separate claim, including while its driver is being installed.
+#[derive(Default)]
+struct ObjectOwners {
+    persistent: bool,
+    leases: usize,
+}
+
+type Registrations = Arc<Mutex<FxHashMap<ObjectId, ObjectOwners>>>;
+
 /// Refcounted RAII lease over an [`ObjectId`] registered on a [`ScanRuntime`].
 ///
-/// Cloning an `ObjectLease` increments its per-`ObjectId` lease count; dropping the final active
-/// `ObjectLease` for an [`ObjectId`] automatically unregisters it from both [`IoScheduler`] and
-/// [`RuntimeIoRouter`] (closing open local file descriptors and releasing
-/// [`ObjectStoreDriver`](crate::host::ObjectStoreDriver) paths and [`Weak`] store references).
+/// The last lease retires the scheduler entry and route unless the same identity
+/// also has a persistent registration. See [`ScanRuntime::unregister_object`].
 pub struct ObjectLease {
     id: ObjectId,
     byte_len: Option<u64>,
     scheduler: Weak<IoScheduler>,
     io_router: Weak<RuntimeIoRouter>,
-    lease_counts: Arc<Mutex<FxHashMap<ObjectId, usize>>>,
+    registrations: Registrations,
     armed: bool,
 }
 
@@ -86,14 +94,14 @@ impl fmt::Debug for ObjectLease {
 impl Clone for ObjectLease {
     fn clone(&self) -> Self {
         if self.armed {
-            *self.lease_counts.lock().entry(self.id).or_insert(0) += 1;
+            self.registrations.lock().entry(self.id).or_default().leases += 1;
         }
         Self {
             id: self.id,
             byte_len: self.byte_len,
             scheduler: Weak::clone(&self.scheduler),
             io_router: Weak::clone(&self.io_router),
-            lease_counts: Arc::clone(&self.lease_counts),
+            registrations: Arc::clone(&self.registrations),
             armed: self.armed,
         }
     }
@@ -123,20 +131,15 @@ impl ObjectLease {
         self.byte_len
     }
 
-    /// Disarms automatic unregistration for this lease instance and returns the raw [`ObjectId`].
+    /// Converts this lease into a persistent registration. Repeated conversions for the
+    /// same ID share one pin until [`ScanRuntime::unregister_object`].
     #[must_use]
     pub fn into_raw(mut self) -> ObjectId {
-        if self.armed {
-            self.armed = false;
-            let mut counts = self.lease_counts.lock();
-            if let Some(cnt) = counts.get_mut(&self.id) {
-                if *cnt <= 1 {
-                    let _ = counts.remove(&self.id);
-                } else {
-                    *cnt -= 1;
-                }
-            }
-        }
+        let mut registrations = self.registrations.lock();
+        let owners = registrations.entry(self.id).or_default();
+        owners.persistent = true;
+        owners.leases -= 1;
+        self.armed = false;
         self.id
     }
 }
@@ -147,12 +150,12 @@ impl Drop for ObjectLease {
             return;
         }
         self.armed = false;
-        let mut counts = self.lease_counts.lock();
-        let Some(count) = counts.get_mut(&self.id) else {
+        let mut counts = self.registrations.lock();
+        let Some(owners) = counts.get_mut(&self.id) else {
             return;
         };
-        *count -= 1;
-        if *count != 0 {
+        owners.leases -= 1;
+        if owners.persistent || owners.leases != 0 {
             return;
         }
         counts.remove(&self.id);
@@ -179,7 +182,7 @@ pub struct ScanRuntime {
     io_router: Arc<RuntimeIoRouter>,
     pump: Arc<SharedIoPump>,
     sentinel_scan: Arc<Scan>,
-    lease_counts: Arc<Mutex<FxHashMap<ObjectId, usize>>>,
+    registrations: Registrations,
     io_limits: IoLimits,
 }
 
@@ -335,13 +338,8 @@ impl ScanRuntime {
         concurrency: usize,
         coalesce: Option<CoalesceConfig>,
     ) -> io::Result<(ObjectId, u64)> {
-        let path = path.as_ref();
-        let (identity, len) = Self::local_file_identity(path)?;
-        let obj_id =
-            self.scheduler
-                .register(ObjectSpec::new(identity, concurrency, coalesce, Some(len)));
-        let _ = self.io_router.register_local_file(obj_id, path)?;
-        Ok((obj_id, len))
+        let (lease, len) = self.install_local_file(path.as_ref(), concurrency, coalesce)?;
+        Ok((lease.into_raw(), len))
     }
 
     fn local_file_identity(path_ref: &Path) -> io::Result<(ObjectIdentity, u64)> {
@@ -375,15 +373,8 @@ impl ScanRuntime {
         concurrency: usize,
         coalesce: Option<CoalesceConfig>,
     ) -> ObjectId {
-        let obj_id = self.scheduler.register(ObjectSpec::new(
-            Self::object_store_path_identity(&store, &path),
-            concurrency,
-            coalesce,
-            size,
-        ));
-        self.io_router
-            .register_object_store_path_with_size(obj_id, store, path, size);
-        obj_id
+        self.register_object_store_path_leased(store, path, size, concurrency, coalesce)
+            .into_raw()
     }
 
     /// The identity [`Self::register_object_store_path`] registers `path` of `store` under:
@@ -409,18 +400,13 @@ impl ScanRuntime {
         store: Arc<dyn ObjectStore>,
         path: ObjectPath,
     ) -> ObjectId {
-        let size = spec.len;
-        let obj_id = self.scheduler.register(spec);
-        self.io_router
-            .register_object_store_path_with_size(obj_id, store, path, size);
-        obj_id
+        self.register_object_store_with_spec_leased(spec, store, path)
+            .into_raw()
     }
 
     /// Registers an in-memory `Bytes` object onto the shared [`IoScheduler`] and [`RuntimeIoRouter`].
     pub fn register_memory_object(&self, spec: ObjectSpec, data: Bytes) -> ObjectId {
-        let obj_id = self.scheduler.register(spec);
-        self.io_router.register_memory_object(obj_id, data);
-        obj_id
+        self.register_memory_object_leased(spec, data).into_raw()
     }
 
     /// Registers an object backed by an arbitrary [`HostIoDriver`] onto the shared runtime.
@@ -429,36 +415,39 @@ impl ScanRuntime {
         spec: ObjectSpec,
         driver: Arc<dyn HostIoDriver>,
     ) -> ObjectId {
-        let known_size = spec.len;
-        let obj_id = self.scheduler.register(spec);
-        self.io_router
-            .register_driver_with_size(obj_id, driver, known_size);
-        obj_id
+        self.register_custom_object_leased(spec, driver).into_raw()
     }
 
-    /// Unregisters `id` immediately from both [`IoScheduler`] and [`RuntimeIoRouter`], clearing any
-    /// active [`ObjectLease`] refcount entry and closing any backing local file descriptor.
+    /// Releases the persistent registration shared by all raw IDs for this object.
+    /// Active leases keep the scheduler entry and route alive until their final drop.
+    /// Returns whether a persistent registration or an unleased route was removed.
     pub fn unregister_object(&self, id: ObjectId) -> bool {
-        let mut counts = self.lease_counts.lock();
+        let mut counts = self.registrations.lock();
+        if let Some(owners) = counts.get_mut(&id)
+            && owners.leases != 0
+        {
+            return std::mem::take(&mut owners.persistent);
+        }
         counts.remove(&id);
         let s = self.scheduler.unregister_guarded(id, counts);
         let r = self.io_router.unregister(id);
         s || r
     }
 
-    /// Wraps an already-registered [`ObjectId`] in a refcounted RAII [`ObjectLease`].
+    /// Acquire a lease only while this runtime still owns the registration.
+    /// Retirement removes its ownership record before releasing the lock.
     #[must_use]
-    pub fn lease_object(&self, id: ObjectId, byte_len: Option<u64>) -> ObjectLease {
-        *self.lease_counts.lock().entry(id).or_insert(0) += 1;
-        self.new_lease(id, byte_len)
+    pub fn lease_object(&self, id: ObjectId, byte_len: Option<u64>) -> Option<ObjectLease> {
+        self.registrations.lock().get_mut(&id)?.leases += 1;
+        Some(self.new_lease(id, byte_len))
     }
 
     // Claim an ID and count it in the same critical section as last-lease retirement.
     // File I/O, driver callbacks and route replacement run after releasing the count lock.
     fn register_leased(&self, spec: ObjectSpec, byte_len: Option<u64>) -> ObjectLease {
-        let mut counts = self.lease_counts.lock();
+        let mut counts = self.registrations.lock();
         let id = self.scheduler.register(spec);
-        *counts.entry(id).or_insert(0) += 1;
+        counts.entry(id).or_default().leases += 1;
         drop(counts);
         self.new_lease(id, byte_len)
     }
@@ -469,29 +458,36 @@ impl ScanRuntime {
             byte_len,
             scheduler: Arc::downgrade(&self.scheduler),
             io_router: Arc::downgrade(&self.io_router),
-            lease_counts: Arc::clone(&self.lease_counts),
+            registrations: Arc::clone(&self.registrations),
             armed: true,
         }
     }
 
-    /// Registers a local file and returns an RAII [`ObjectLease`] that unregisters the scheduler
-    /// shard and closes the `pread` file descriptor when dropped.
+    /// Registers a local file for the lifetime of its [`ObjectLease`] and any other owners.
     pub fn register_local_file_leased(
         &self,
         path: impl AsRef<Path>,
         concurrency: usize,
         coalesce: Option<CoalesceConfig>,
     ) -> io::Result<ObjectLease> {
-        let path = path.as_ref();
+        self.install_local_file(path.as_ref(), concurrency, coalesce)
+            .map(|(lease, _)| lease)
+    }
+
+    fn install_local_file(
+        &self,
+        path: &Path,
+        concurrency: usize,
+        coalesce: Option<CoalesceConfig>,
+    ) -> io::Result<(ObjectLease, u64)> {
         let (identity, len) = Self::local_file_identity(path)?;
         let spec = ObjectSpec::new(identity, concurrency, coalesce, Some(len));
         let lease = self.register_leased(spec, Some(len));
         self.io_router.register_local_file(lease.id, path)?;
-        Ok(lease)
+        Ok((lease, len))
     }
 
-    /// Registers an `ObjectStore` path and returns an RAII [`ObjectLease`] that unregisters the
-    /// path (and releases the [`Weak`] [`ObjectStoreDriver`](crate::host::ObjectStoreDriver) once its last path drops).
+    /// Registers a store path for the lifetime of its [`ObjectLease`] and any other owners.
     pub fn register_object_store_path_leased(
         &self,
         store: Arc<dyn ObjectStore>,
@@ -519,8 +515,7 @@ impl ScanRuntime {
         lease
     }
 
-    /// Registers an in-memory `Bytes` object and returns an RAII [`ObjectLease`] that frees the
-    /// buffer and scheduler shard on drop.
+    /// Retains the buffer for the lifetime of its [`ObjectLease`] and any other owners.
     pub fn register_memory_object_leased(&self, spec: ObjectSpec, data: Bytes) -> ObjectLease {
         let len = Some(u64::try_from(data.len()).unwrap_or(0));
         let lease = self.register_leased(spec, len);

@@ -1,44 +1,33 @@
-# ScanDAL
+# Scandal
 
-**Scanning Data Access Layer** — an experimental, sans-IO columnar scan engine for every query engine and every storage format.
+**Scandal is the name of [Vortex](https://github.com/vortex-data/vortex)’s scan engine. This repository is a temporary experimental harness for rebuilding it.** We use the harness to develop the same engine across query engines and columnar formats, check that it returns the right rows, and measure its performance on different storage backends.
 
-> [!NOTE]
-> **Experimental Status & Upstream Goal:** ScanDAL is an **experimental scan engine** incubated by [Spiral](https://spiraldb.com) in a standalone workspace so we can iterate rapidly across multiple query engines and storage formats without churning upstream APIs. Our explicit goal is to **fold this scan engine upstream into [`vortex-data/vortex`](https://github.com/vortex-data/vortex)** once the core `Plan` IR, scheduling runtime, and host/format trait boundaries stabilize. APIs and crate boundaries will evolve along the way.
+Our goal is to upstream Scandal into Vortex as `vortex-scan`, so the existing Vortex entry points share one production scan implementation. That migration is still ahead. Scandal will keep its name when the harness has served its purpose.
 
-**ScanDAL** replaces the brittle `N × M` matrix of per-engine, per-format file readers with a single shared execution core — because **it is frankly scandalous that a shared, open-source columnar scan layer like this doesn't exist already**. Plug in once, and every query engine gets cloud-native range coalescing, dynamic runtime join-filter pruning, bounded memory budgets, late materialization, and multi-query caching across Vortex, Parquet, Iceberg, `.duckdb`, ORC, and custom layouts.
+Vortex is a framework for storing, scanning, and computing over compressed columnar data. Vortex arrays can keep useful encodings through computation and pass them on to compatible native query engine vectors. Scandal brings these techniques to Parquet and other formats. The Vortex file format is designed to take full advantage of them.
 
-### Relationship to Vortex
+## Why an N + M scan engine?
 
-Most people first encounter [Vortex](https://github.com/vortex-data/vortex) as a next-generation columnar file format — and its composable encodings and extensible layouts are a big part of why Vortex files scan so fast. Beneath the `.vortex` file specification, however, Vortex is fundamentally an **extensible columnar array runtime and scan engine** that *also* defines an open file format.
-
-ScanDAL pushes that thesis to its natural conclusion: when the scan engine (`Plan` IR, sans-IO I/O coalescing, 3VL pruning, dynamic runtime filters, bounded memory budgets, and `Scan` / `Probe` / `Merge` execution) sits cleanly above the storage layout boundary, **Vortex can serve as a universal columnar data access layer** — preserving Vortex's native layout and compressed-execution advantages while bringing the same cloud-native scan machinery to Parquet, Iceberg, `.duckdb`, ORC, and beyond.
-
----
-
-## Why an N + M Scan Engine?
-
-Today, every analytical engine re-implements the hardest parts of columnar I/O — lazy footer caching, HTTP range coalescing, 3VL statistics pruning, mid-flight dynamic runtime filters, memory-bounded prefetch, and deletion vectors — separately for every storage format.
-
-**ScanDAL** factors the scan layer into a **pure, sans-IO Rust core** ([`crates/scandal`](crates/scandal)) with clean trait boundaries on both sides:
+With N query engines and M formats, separate readers can mean N × M implementations of pruning, scheduling, and decoding. Scandal shares that work in a [sans-I/O Rust core](crates/scandal). Each query engine supplies one host adapter and each format describes its physical layout once.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
-  <img alt="ScanDAL (Scanning Data Access Layer) collapses N × M bespoke readers into N + M: DataFusion, DuckDB, custom hosts and planned engines (Spark, Velox, ClickHouse, Postgres) plug into one sans-IO Spiral ScanDAL core — Plan IR &amp; 3VL pruning, execution &amp; pushdowns, I/O &amp; memory runtime, with Scan, Probe and Merge — which reads Vortex, Parquet, Iceberg, .duckdb and ORC." src="docs/assets/architecture-light.svg" width="100%">
+  <img alt="DataFusion, DuckDB, and custom hosts use one Scandal core to scan Vortex, Parquet, Iceberg, DuckDB, and ORC." src="docs/assets/architecture-light.svg" width="100%">
 </picture>
 
-- **For format authors**: lower your layout once into `enum Plan`, and immediately run inside DataFusion, DuckDB, and custom Rust/C++ hosts with work-stealing, coalesced cloud I/O, and dynamic filter pushdown.
-- **For engine authors**: integrate one pull-based or stream-based host adapter, and read Vortex, Parquet, Iceberg, `.duckdb`, and ORC — even mixed inside a single table scan — with shared memory accounting and S3-FIFO block caching (scan-resistant 3-queue FIFO, SOSP ’23 — storage-agnostic, not AWS S3-specific).
+- **Format authors** describe partitions, fields, encodings, and available statistics. The engine can expand a file or a column only when a query needs it.
+- **Query engine authors** push down filters, expressions, aggregates, ordering, Top-K, and dynamic predicates. The host drives the state machine and provides I/O, memory, and CPU resources.
 
----
+## Historical benchmark results
 
-## Headline Performance
+These measurements predate the current refactor. The simulated S3 results also predate a fix for metadata requests that could be charged as whole-file reads. See [worker measurements](docs/WORKER_PERFORMANCE.md) and [current qualification](docs/QUALIFICATION.md) for results from the rebuild.
 
-Measured on Apple M5 Max against **native engine readers** (`DataFusion 56` Parquet, `DuckDB v2.0` native `.duckdb` & `read_parquet`, and `parquet-rs 60.2`). The TPC-H SF=1 Cloud S3 row uses DataFusion's default settings (`pushdown_filters = false`) and standard `1M`-row Parquet row groups; the other DataFusion rows were not re-run and predate the harness's `--parquet-rg-rows` / `--df-pushdown-filters` flags (the TPC-H rows used `122,880`-row row groups with `pushdown_filters = true`; the ClickBench example still sets `pushdown_filters = true`). The DataFusion rows install none of ScanDAL's optimizer rules. Cloud S3 uses a realistic throttled `object_store` (`50 ms` TTFB, `100 MiB/s`; ScanDAL waste-guarded `256 KiB` gap / `16 MiB` max coalescing vs `object_store` `1 MiB` gap).
+Measured on Apple M5 Max against **native engine readers** (`DataFusion 56` Parquet, `DuckDB v2.0` native `.duckdb` & `read_parquet`, and `parquet-rs 60.2`). The TPC-H SF=1 Cloud S3 row uses DataFusion's default settings (`pushdown_filters = false`) and standard `1M`-row Parquet row groups; the other DataFusion rows were not re-run and predate the harness's `--parquet-rg-rows` / `--df-pushdown-filters` flags (the TPC-H rows used `122,880`-row row groups with `pushdown_filters = true`; the ClickBench example still sets `pushdown_filters = true`). The DataFusion rows install none of Scandal's optimizer rules. Cloud S3 uses a realistic throttled `object_store` (`50 ms` TTFB, `100 MiB/s`; Scandal waste-guarded `256 KiB` gap / `16 MiB` max coalescing vs `object_store` `1 MiB` gap).
 
 ### Apache DataFusion 56 (vs. Native DataFusion Parquet)
 
-| Benchmark | Native DataFusion (Parquet) | DataFusion + ScanDAL (Parquet) | DataFusion + ScanDAL (Vortex) |
+| Benchmark | Native DataFusion (Parquet) | DataFusion + Scandal (Parquet) | DataFusion + Scandal (Vortex) |
 | :--- | ---: | ---: | ---: |
 | **TPC-H SF=1 · NVMe** (22q) | `382.8 ms` | `339.6 ms` (**1.13×** sum / **1.29×** gm) | **`226.5 ms`** (**1.69×** sum / **1.98×** gm) |
 | **TPC-H SF=1 · Cloud S3** (22q, `1M` RGs) | `21.71 s` (`432` GETs · `2.02 GiB`) | `5.31 s` (**4.09×** · `353` GETs · **5.9×** less I/O) | **`4.69 s`** (**4.63×** · `243` GETs · **5.7×** less I/O · 22/22) |
@@ -48,16 +37,16 @@ Measured on Apple M5 Max against **native engine readers** (`DataFusion 56` Parq
 
 ### DuckDB v2.0 · 5-Way Multi-Format Storage Suite (6M rows, NVMe & Cloud S3)
 
-| Suite | Native DuckDB (`.duckdb`) | Native DuckDB (`read_parquet`) | DuckDB + ScanDAL (`.duckdb`) | DuckDB + ScanDAL (Parquet) | DuckDB + ScanDAL (Vortex) |
+| Suite | Native DuckDB (`.duckdb`) | Native DuckDB (`read_parquet`) | DuckDB + Scandal (`.duckdb`) | DuckDB + Scandal (Parquet) | DuckDB + Scandal (Vortex) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | **NVMe** (5 queries) | **`9.23 ms`** | `27.01 ms` | `20.66 ms` (**1.31×** vs PQ) | `22.32 ms` (**1.21×** vs PQ) | **`15.00 ms`** (**1.80×** vs PQ) |
 | **Cloud S3** (50 ms RTT, 5 queries) | `753.1 ms` (`180` GETs) | `664.5 ms` (`141` GETs) | `1,429.7 ms` (`43` GETs) | **`666.5 ms`** (**`69` GETs**) | `834.5 ms` (**`17` GETs**)* |
 
-*\*On NVMe, native `.duckdb` is fastest in-RAM; on Cloud S3, `ScanDAL Parquet` (`SharedIoPump` + surviving-zone read announcement) matches native `read_parquet` (`666.5 ms` vs `664.5 ms`) at **2.0× fewer GETs** and beats both native `.duckdb` and `read_parquet` on Q1 & Q6 (`75.4 ms` vs `100.1 ms` / `121.8 ms`), while `ScanDAL Vortex` cuts GETs by **10.6×** (`17` vs `180`, **8.3×** fewer than `read_parquet`), with remaining Vortex Q6 latency due to sequential late-materialization RTTs across `> 1 MiB` column gaps.*
+*\*On NVMe, native `.duckdb` is fastest in-RAM; on Cloud S3, `Scandal Parquet` (`SharedIoPump` + surviving-zone read announcement) matches native `read_parquet` (`666.5 ms` vs `664.5 ms`) at **2.0× fewer GETs** and beats both native `.duckdb` and `read_parquet` on Q1 & Q6 (`75.4 ms` vs `100.1 ms` / `121.8 ms`), while `Scandal Vortex` cuts GETs by **10.6×** (`17` vs `180`, **8.3×** fewer than `read_parquet`), with remaining Vortex Q6 latency due to sequential late-materialization RTTs across `> 1 MiB` column gaps.*
 
 ### DuckDB v2.0 · Full SQL Suites (NVMe)
 
-| Benchmark | Native DuckDB (`.duckdb`) | Native DuckDB (`read_parquet`) | DuckDB + ScanDAL (Vortex) |
+| Benchmark | Native DuckDB (`.duckdb`) | Native DuckDB (`read_parquet`) | DuckDB + Scandal (Vortex) |
 | :--- | ---: | ---: | ---: |
 | **TPC-H SF=1** (22q) | **`193.3 ms`** (`7.25 ms` gm) | `432.3 ms` (`17.62 ms` gm) | **`233.7 ms`** (**1.85×** vs PQ · 22/22 wins · `0.83×` of `.duckdb`) |
 | **ClickBench** (43q, 100M) | `18.74 s` (`85.1 ms` gm) | `23.57 s` (`174.2 ms` gm) | **`16.17 s`** (**1.46×** sum / **1.79×** gm vs PQ · **1.16×** faster sum than `.duckdb` · 40/43 wins) |
@@ -75,17 +64,17 @@ Measured on Apple M5 Max against **native engine readers** (`DataFusion 56` Parq
 
 ---
 
-## Feature & Completeness Matrices
+## Feature coverage in this harness
 
 Every capability below links directly to its technical deep dive in [**`docs/CAPABILITIES.md`**](docs/CAPABILITIES.md).
 
-**Legend:** 🟢 Complete (default) &nbsp;·&nbsp; 🟡 Partial / Opt-in &nbsp;·&nbsp; 🔴 Planned &nbsp;·&nbsp; ⚪ N/A
+**Legend:** 🟢 Implemented by default &nbsp;·&nbsp; 🟡 Partial / Opt-in &nbsp;·&nbsp; 🔴 Planned &nbsp;·&nbsp; ⚪ N/A
 
 ### Host Engine Matrix
 
 | Capability | Core (`scandal`) | Apache DataFusion (`scandal-datafusion`) | DuckDB (`scandal-duckdb`) | Embedded / Custom Host |
 | :--- | :---: | :---: | :---: | :---: |
-| **Overall Readiness** | **🟢 Complete** | **🟢 Scan path complete** (rewrites opt-in) | **🟡 Core + Pushdowns** | **🟢 Complete** |
+| **Implementation coverage** | **🟢 Implemented** | **🟢 Scan path complete** (rewrites opt-in) | **🟡 Core + Pushdowns** | **🟢 Implemented** |
 | ***[Execution, Scheduling & Memory](docs/CAPABILITIES.md#execution-scheduling--memory)*** | *Core* | *DataFusion 56* | *DuckDB v2.0* | *Custom Host* |
 | [Sans-IO driver loop & 1-Scan N-Worker work-stealing](docs/CAPABILITIES.md#sans-io-execution-core--work-stealing) | 🟢 | 🟢 | 🟢 | 🟢 |
 | [Bounded memory & host pool accounting (`FairSpillPool` / `DuckDbAllocator` / Pioneer)](docs/CAPABILITIES.md#bounded-memory-budgets--host-pool-accounting) | 🟢 | 🟡 (`FairSpillPool` via opt-in `DataFusionMemoryAccountant` runtime) | 🟡 (`DuckDbAllocator`; `DuckDbMemoryAccountant` counts but is uncapped) | 🟢 (`HostMemoryAccountant`) |
@@ -120,7 +109,7 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 
 | Capability | Vortex (`scandal-vortex`) | Parquet (`scandal-parquet`) | Iceberg (`scandal-iceberg`) | `.duckdb` (`scandal-duckdb-format`) | ORC (`scandal-orc`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Overall Readiness** | **🟢 Complete** | **🟢 Complete** | **🟡 Table Layer** | **🟡 Experimental** | **🟡 Experimental** |
+| **Implementation coverage** | **🟢 Implemented** | **🟢 Implemented** | **🟡 Table Layer** | **🟡 Experimental** | **🟡 Experimental** |
 | [Zero-eager-I/O lazy 1-RTT open (`Plan::Lazy` / `ByteRead::Suffix`)](docs/CAPABILITIES.md#zero-eager-io-lazy-open--ok-struct-pruning) | 🟢 | 🟢 | 🟢 (snapshot/manifest) | 🟢 (1-RTT pipelined) | 🟢 |
 | [`O(K)` lazy struct column pruning (`FieldTable`)](docs/CAPABILITIES.md#zero-eager-io-lazy-open--ok-struct-pruning) | 🟢 | 🟢 | 🟢 (delegates) | 🟢 | 🟢 |
 | [Bidirectional coalescing & narrow-projection waste guard](docs/CAPABILITIES.md#bidirectional-range-coalescing-waste-guard--aimd-concurrency) | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
@@ -188,7 +177,7 @@ Everything in [`crates/scandal`](crates/scandal) compiles into a single concrete
 | **Formats** | [`crates/scandal-orc`](crates/scandal-orc) | Experimental ORC stripe lowerer (stripe statistics; no Bloom filters yet) |
 | **Hosts** | [`crates/scandal-datafusion`](crates/scandal-datafusion) | DataFusion 56 `TableProvider`, `scandal_parquet` / `scandal_vortex` / `scandal_duckdb` (`duckdb` feature) SQL table functions (a file, directory or local glob scanned as one table), `ScandalExec`, `ScanRuntime`, and opt-in physical optimizer rules. `register_scandal_rules` installs `ScandalOptimizerRules` (`ScandalUnnest`, `TopKZoneOrder`, `NestedFieldProjection`, `AggregatePushdown` incl. single-key `GROUP BY`/`DISTINCT` via `ScandalGroupByExec`; `SortedProbeJoin` with the `probe` feature). Experimental `register_scandal_new_rules` (`ZonemapSortElimination`/`ReverseScan`, `TopKLateMaterializeProbe`, `RuntimeBloomFilterPushdown`) is exercised by tests only. A plain `ScandalTableProvider` installs no rules |
 | **Hosts** | [`crates/scandal-ffi`](crates/scandal-ffi) | Thin C ABI (`cdylib`/`staticlib`, [`include/scandal.h`](crates/scandal-ffi/include/scandal.h)) exporting `Scan`, `Probe::Random`, `Splitter`, and custom C I/O callbacks over the Arrow C Data Interface (`FFI_ArrowArrayStream`) |
-| **Hosts** | [`crates/scandal-duckdb`](crates/scandal-duckdb) | DuckDB v2.0 extension: the C++ bridge (`ArrayExporter`, `DuckDbAllocator`, `DuckDbVfs`, filter/aggregate/unnest pushdown) behind `read_vortex`, plus one ScanDAL table scan over a `Plan::Concat` of lazily opened files, parameterized by a `TableFormat`, behind `scandal_vortex` / `scandal_parquet` / `scandal_duckdb` *(standalone crate: it builds and links DuckDB)* |
+| **Hosts** | [`crates/scandal-duckdb`](crates/scandal-duckdb) | DuckDB v2.0 extension: the C++ bridge (`ArrayExporter`, `DuckDbAllocator`, `DuckDbVfs`, filter/aggregate/unnest pushdown) behind `read_vortex`, plus one Scandal table scan over a `Plan::Concat` of lazily opened files, parameterized by a `TableFormat`, behind `scandal_vortex` / `scandal_parquet` / `scandal_duckdb` *(standalone crate: it builds and links DuckDB)* |
 | **Benchmarks** | [`crates/scandal-bench`](crates/scandal-bench) | Full TPC-H, ClickBench, Cloud S3, multi-query runtime, `Probe`, `Merge`, and memory-budget benchmark suite |
 
 ---
@@ -235,11 +224,11 @@ cargo bench -p scandal-bench --bench parquet_vs_native
 
 ## Documentation
 
-- [**`docs/CAPABILITIES.md`**](docs/CAPABILITIES.md) — Complete technical reference for every execution, I/O coalescing, S3-FIFO caching, 3VL pruning, nested pushdown, optimizer rule, `Probe`, and `Merge` capability in ScanDAL.
+- [**`docs/CAPABILITIES.md`**](docs/CAPABILITIES.md) — Complete technical reference for every execution, I/O coalescing, S3-FIFO caching, 3VL pruning, nested pushdown, optimizer rule, `Probe`, and `Merge` capability in Scandal.
 - [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md) — Full per-query TPC-H, ClickBench, DuckDB, standalone Parquet, multi-query runtime, `Probe`, and `Merge` benchmark tables and reproduction commands.
 - [**`docs/DESIGN.md`**](docs/DESIGN.md) — Architecture specification of the sans-IO `Plan` IR, scheduling, I/O coalescing, and memory budgeting.
 - [**`docs/BLOG_SCAN_ENGINE_MXN.md`**](docs/BLOG_SCAN_ENGINE_MXN.md) — Deep dive on collapsing the `N × M` scan problem into `N + M`.
-- [**`docs/explainer/`**](docs/explainer/index.html) — *The ScanDAL Explainer*, a multi-page visual tutorial with a TPC-H Q6 walkthrough. GitHub Pages serves it from `docs/`; open `docs/explainer/index.html` locally.
+- [**`docs/explainer/`**](docs/explainer/index.html) — *The Scandal Explainer*, a multi-page visual tutorial with a TPC-H Q6 walkthrough. GitHub Pages serves it from `docs/`; open `docs/explainer/index.html` locally.
 
 ---
 

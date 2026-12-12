@@ -23,7 +23,7 @@ use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts,
     Plan, ValueBound, ValueBoundOptions, bound,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -687,5 +687,58 @@ fn table_prunes_files_by_manifest_without_reading_them() -> VortexResult<()> {
         .zone_aggregates(&[min], ZoneGrain::Reorderable)
         .ok_or_else(|| vortex_err!("the manifests answer every file"))?;
     assert_eq!(zones.rows.as_slice(), &[ROWS as u64, ROWS as u64]);
+    Ok(())
+}
+
+/// A single admitted file may expand into many row groups, but an Iceberg
+/// table is a directory. Its siblings have no route and must stay unopened.
+#[test]
+fn streaming_table_limit_opens_only_the_admitted_file() -> VortexResult<()> {
+    let format = parquet();
+    let bytes = data_file()?;
+    let dtype = table_dtype(&format, &bytes)?;
+    let mut store = Store::new();
+    let first = store.put(data_spec(&bytes), bytes.clone());
+    let files = (0..32)
+        .map(|i| {
+            let spec = if i == 0 {
+                data_spec(&bytes)
+            } else {
+                ObjectSpec::new(
+                    ObjectIdentity::versioned(format!("s3://unbound/{i}"), "v1"),
+                    16,
+                    None,
+                    Some(bytes.len() as u64),
+                )
+            };
+            Arc::new(IcebergDataFile::new(
+                spec,
+                IcebergManifestEntry::new(ROWS as u64),
+                dtype.clone(),
+                Arc::clone(&format),
+            ))
+        })
+        .collect();
+    let table = IcebergTable::new(dtype.clone(), files);
+    let scan = Scan::open_with_scheduler(
+        Arc::new(Plan::Lazy(Arc::new(table))),
+        ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
+        Arc::clone(&store.scheduler),
+        OrderMode::Unordered,
+    )
+    .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+    .with_row_limit(1);
+    let mut worker = scan.worker();
+    let mut rows = 0;
+    loop {
+        match worker.step()? {
+            Progress::Batch(batch) => rows += batch.len(),
+            Progress::Blocked(_) | Progress::Yield => store.pump(),
+            Progress::Done => break,
+        }
+    }
+    assert_eq!(rows, 1);
+    assert!(store.gets(first) > 0);
+    assert_eq!(scan.admission().peak_file_count, 1);
     Ok(())
 }

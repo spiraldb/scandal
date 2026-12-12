@@ -1,5 +1,6 @@
 //! Vary the completion order at the last opportunity to overlap a page with its index.
 
+use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,14 +12,15 @@ use scandal::compile::Blueprint;
 use scandal::format::ScanRequest;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::plan::{
-    BoundExpression, EvalCx, EvidenceCost, EvidenceSource, IndexEvidence, IoCx, LeafNode, Plan,
-    PlanSequence, ReadBuffers, RowIdLeaf, RowSet, ScanQuery, ZoneBounds, gt, lit, root,
+    BoundExpression, EvalCx, EvidenceCost, EvidenceSource, FieldId, FieldMask, FieldTable,
+    IndexEvidence, IoCx, LeafNode, Plan, PlanSequence, ReadBuffers, RowIdLeaf, RowSet, ScanQuery,
+    ZoneBounds, col, gt, lit, root,
 };
 use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, Step, Worker};
 use tokio::runtime::Builder;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
@@ -30,6 +32,7 @@ const PAGE_BYTES: u32 = 4096;
 #[derive(Debug)]
 struct Page {
     data: DataPage,
+    extra: Option<DataPage>,
     decodes: Arc<AtomicUsize>,
 }
 
@@ -44,6 +47,9 @@ impl LeafNode for Page {
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
         self.data.reads(rows, out);
+        if let Some(extra) = &self.extra {
+            extra.reads(rows, out);
+        }
     }
 
     fn decode(
@@ -187,6 +193,28 @@ async fn drive(
     }
 }
 
+fn run_trace(
+    host: Host,
+    task: impl Future<Output = VortexResult<Trace>> + Send + 'static,
+) -> VortexResult<Trace> {
+    match host {
+        Host::Fixed => thread::spawn(move || run_fixed(task))
+            .join()
+            .expect("fixed worker"),
+        Host::Tokio => Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), tokio::spawn(task))
+                    .await
+                    .expect("Tokio worker stalled")
+                    .expect("Tokio worker")
+            }),
+    }
+}
+
 fn trial(
     host: Host,
     manifest: bool,
@@ -207,6 +235,7 @@ fn trial(
         evidence: Arc::new(PositiveIndex(index)),
         data: Arc::new(Plan::Leaf(Arc::new(Page {
             data: DataPage(page),
+            extra: None,
             decodes: Arc::clone(&decodes),
         }))),
     });
@@ -225,22 +254,7 @@ fn trial(
         .with_options(ScanOptions::new().with_evidence_policy(policy))
         .with_row_limit(1);
     let task = drive(scan.worker(), io, index, page, value, late, repoll_first);
-    let trace = match host {
-        Host::Fixed => thread::spawn(move || run_fixed(task))
-            .join()
-            .expect("fixed worker"),
-        Host::Tokio => Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_time()
-            .build()
-            .expect("runtime")
-            .block_on(async {
-                tokio::time::timeout(Duration::from_secs(10), tokio::spawn(task))
-                    .await
-                    .expect("Tokio worker stalled")
-                    .expect("Tokio worker")
-            }),
-    }?;
+    let trace = run_trace(host, task)?;
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     let mut ids = Vec::new();
     for batch in trace.batches {
@@ -306,6 +320,141 @@ fn optional_evidence_at_the_payload_dispatch_boundary() -> VortexResult<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Keys {
+    dtype: DType,
+    key: Arc<Plan>,
+}
+
+impl FieldTable for Keys {
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn resident_field(&self, field: FieldId) -> Option<Arc<Plan>> {
+        assert_eq!(field, FieldId(1), "never price the projected payload");
+        Some(Arc::clone(&self.key))
+    }
+
+    fn fields(&self, _: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        panic!("the negative index must win before any field is lowered")
+    }
+}
+
+#[test]
+fn negative_probe_races_only_one_resident_filter_read() -> VortexResult<()> {
+    for host in [Host::Fixed, Host::Tokio] {
+        for structured in [false, true] {
+            for late in [false, true] {
+                let io = Arc::new(IoScheduler::new(IoLimits::default(), None));
+                let target = |path, len| {
+                    let object =
+                        io.register(ObjectSpec::object_storage(path, Some(u64::from(len))));
+                    ReadTarget::new(object, ByteRead::range(0, len))
+                };
+                let index = target("s3://fixture/index", 1);
+                let page = target("s3://fixture/key", PAGE_BYTES);
+                let extra = target("s3://fixture/extra", PAGE_BYTES);
+                let decodes = Arc::new(AtomicUsize::new(0));
+                let key = Arc::new(Plan::Leaf(Arc::new(Page {
+                    data: DataPage(page),
+                    extra: Some(DataPage(extra)),
+                    decodes: Arc::clone(&decodes),
+                })));
+                let (data, predicate) = if structured {
+                    let dtype = DType::Struct(
+                        StructFields::new(
+                            FieldNames::from(["payload", "key"]),
+                            vec![ID.clone(), ID.clone()],
+                        ),
+                        Nullability::NonNullable,
+                    );
+                    let data = Arc::new(Plan::Struct {
+                        row_count: 1,
+                        fields: Arc::new(Keys { dtype, key }),
+                    });
+                    (data, gt(col("key"), lit(0_u64)))
+                } else {
+                    (key, gt(root(), lit(0_u64)))
+                };
+                // Bind against a table schema whose key has the opposite ordinal.
+                let table = if structured {
+                    DType::Struct(
+                        StructFields::new(
+                            FieldNames::from(["key", "payload"]),
+                            vec![ID.clone(), ID.clone()],
+                        ),
+                        Nullability::NonNullable,
+                    )
+                } else {
+                    ID.clone()
+                };
+                let filter = predicate.bind(&table)?;
+                let blueprint = Blueprint::project_all(&table, Some(filter));
+                let plan = Arc::new(Plan::Indexed {
+                    data,
+                    evidence: Arc::new(PositiveIndex(index)),
+                });
+                let request = ScanRequest::new(Arc::new(blueprint));
+                let scan = Scan::open_with_scheduler(
+                    plan,
+                    request,
+                    Arc::clone(&io),
+                    OrderMode::RowOrdered,
+                )
+                .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::Adaptive));
+                let task = drive(scan.worker(), io, index, page, 0, late, false);
+                let trace = run_trace(host, task)?;
+                assert!(trace.batches.is_empty());
+                assert_eq!((trace.probes, trace.pages), (1, usize::from(late)));
+                assert_eq!(decodes.load(Ordering::Relaxed), 0);
+                assert_eq!(scan.admission().scheduler.retained_bytes, 0);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_resident_key_never_waits_for_an_optional_remote_index() -> VortexResult<()> {
+    let io = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let object = io.register(ObjectSpec::object_storage("s3://fixture/index", Some(1)));
+    let index = ReadTarget::new(object, ByteRead::range(0, 1));
+    let filter = gt(root(), lit(0_u64)).bind(&ID)?;
+    for host in [Host::Fixed, Host::Tokio] {
+        let plan = Arc::new(Plan::Indexed {
+            data: RowIdLeaf::new(8, 1).into_plan(),
+            evidence: Arc::new(PositiveIndex(index)),
+        });
+        let scan = Scan::open_with_scheduler(
+            plan,
+            ScanRequest::new(Arc::new(Blueprint::project_all(&ID, Some(filter.clone())))),
+            Arc::clone(&io),
+            OrderMode::Unordered,
+        );
+        let trace = run_trace(
+            host,
+            drive(
+                scan.worker(),
+                Arc::clone(&io),
+                index,
+                index,
+                8,
+                false,
+                false,
+            ),
+        )?;
+        assert_eq!((trace.stalls, trace.probes, trace.pages), (0, 0, 0));
+        let mut ctx = ExecutionCtx::new(scan.session().clone());
+        assert_eq!(trace.batches.len(), 1);
+        let actual = trace.batches[0]
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        assert_eq!(actual.as_slice::<u64>(), &[8]);
     }
     Ok(())
 }

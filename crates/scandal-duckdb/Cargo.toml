@@ -185,3 +185,9 @@ incremental = false
 
 [profile.ci.package."*"]
 debug = false
+
+[profile.samply]
+inherits = "release"
+codegen-units = 16
+lto = false
+debug = "line-tables-only"
