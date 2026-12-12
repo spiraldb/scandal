@@ -102,7 +102,11 @@ fn scan_parquet_bytes(
             }
         }
     }
-    let aggs = worker.finish_aggregates()?;
+    let aggs = if scan.blueprint().is_aggregate() {
+        worker.finish_aggregates()?
+    } else {
+        Vec::new()
+    };
     Ok((batches, aggs, gets))
 }
 

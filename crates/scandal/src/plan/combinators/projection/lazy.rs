@@ -57,6 +57,11 @@ impl LazyNode for ProjectedNode {
         self.input.summarize(&self.projection.rebind(request)?)
     }
 
+    fn bounded_summary(&self, request: &AggRequest, max_regions: usize) -> Option<Scalar> {
+        self.input
+            .bounded_summary(&self.projection.rebind(request)?, max_regions)
+    }
+
     fn visit_summary(&self, request: &AggRequest, max_regions: usize) -> Option<Scalar> {
         self.input
             .visit_summary(&self.projection.rebind(request)?, max_regions)

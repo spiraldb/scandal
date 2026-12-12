@@ -4,6 +4,7 @@ mod expansion;
 mod file;
 pub(crate) use expansion::{Expansion, Region};
 mod predicates;
+mod reduction;
 use predicates::OpenPredicates;
 
 #[cfg(test)]
@@ -18,7 +19,7 @@ use vortex_error::{VortexResult, vortex_bail};
 use vortex_expr::bound::and;
 
 use super::IndexProbeCounters;
-use crate::compile::blueprint::ResidualConjuncts;
+use crate::compile::blueprint::{MergeLaw, ResidualConjuncts};
 use crate::compile::{Blueprint, CompiledConjunct};
 use crate::plan::{AggRequest, DeleteSource, FieldId, IoCx, LazyNode, ScanQuery};
 
@@ -60,6 +61,7 @@ impl ScanSpec {
             open: OpenPredicates::snapshot(&self.blueprint),
             spec: self,
             region: None,
+            bound_merges: None,
             keep_opened: None,
             index_probes: None,
             pruned: None,
@@ -74,6 +76,9 @@ impl ScanSpec {
 pub struct ScanRequest {
     pub(crate) spec: ScanSpec,
     region: Option<Arc<ScanQuery>>,
+    /// Execution-local refinement of the compiled merge laws, indexed by
+    /// output measure. No allocation when the physical input adds no proof.
+    bound_merges: Option<Arc<[MergeLaw]>>,
     open: Option<Arc<OpenPredicates>>,
     pub(crate) keep_opened: Option<Arc<dyn super::KeepOpened>>,
     /// Where membership indexes credit probes for this execution.
@@ -273,7 +278,7 @@ impl ScanRequest {
     pub fn folds_from(&self, node: &dyn LazyNode) -> bool {
         self.summary_requests(self.blueprint.residuals(&[]), self.deletes.is_some())
             .is_some_and(|requests| {
-                (0..requests.len()).all(|slot| self.blueprint.summary_partial(slot, node).is_some())
+                (0..requests.len()).all(|slot| self.summary_partial(slot, node).is_some())
             })
     }
 
@@ -309,6 +314,7 @@ impl ScanRequest {
         }
         self.open = OpenPredicates::snapshot(&blueprint);
         self.spec.table_dtype = None;
+        self.bound_merges = None;
         self.spec.blueprint = blueprint;
         self
     }

@@ -10,7 +10,7 @@ impl Worker {
         if let Some(guard) = state.span_guard {
             drop(guard);
         } else {
-            self.output.mark_pruned(state.lease.row_range);
+            self.shared.output.mark_pruned(state.lease.row_range);
         }
     }
 
@@ -30,7 +30,7 @@ impl Worker {
     /// scout still owns discovery, so peers must not observe exhaustion.
     pub(super) fn lease_from_scout(&mut self, state: LeaseState) -> VortexResult<()> {
         let result = self.start_lease(state);
-        self.frontier.finish_scout();
+        self.shared.frontier.finish_scout();
         result
     }
 
@@ -43,7 +43,7 @@ impl Worker {
         self.ensure_satisfaction_len(&mut state.satisfaction);
         self.revalidate_satisfaction(&mut state.satisfaction);
         if self.is_past_limit_cutoff(state.lease.row_range.start) {
-            self.telemetry.mark_cancelled_early();
+            self.shared.telemetry.mark_cancelled_early();
             self.prune_lease(state);
             return Ok(());
         }
@@ -102,7 +102,7 @@ impl Worker {
                     let demand = ZoneDemand::choose(
                         data.row_count(),
                         bounds.len(),
-                        self.output.order_buffer().is_some(),
+                        self.shared.output.order_buffer().is_some(),
                         || self.has_unsatisfied_conjuncts(&state.satisfaction),
                     );
                     let index = self.index_scope(evidence, bounds);
@@ -185,7 +185,7 @@ impl Worker {
         }
 
         if state.span_guard.is_none()
-            && let Some(ob) = self.output.order_buffer()
+            && let Some(ob) = self.shared.output.order_buffer()
         {
             state.span_guard = Some(ob.guard(state.lease.row_range.clone()));
         }
@@ -209,7 +209,9 @@ impl Worker {
         if !self.resolve_dynamic_snapshots_on_lease(&mut state) {
             return Ok(());
         }
-        if !self.output.has_row_limit() && !self.planner.request.blueprint.uses_zone_aggregates() {
+        if !self.shared.output.has_row_limit()
+            && !self.planner.request.blueprint.uses_zone_aggregates()
+        {
             for (c_idx, conj) in self.planner.request.blueprint.conjuncts.iter().enumerate() {
                 if conj.is_advisory_dynamic()
                     && state.satisfaction.get(c_idx).is_none_or(|s| !s.is_all())

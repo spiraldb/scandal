@@ -35,12 +35,12 @@ We ran the same SQL and files through each host’s native Parquet reader, upstr
 
 | Local workload | DataFusion Parquet | DataFusion Vortex | DuckDB Parquet | DuckDB Vortex |
 | --- | ---: | ---: | ---: | ---: |
-| TPC-H SF1 · 22 queries | 0.948 | 0.977 | 0.983 | 0.865 |
-| ClickBench · 9 queries on 10M synthetic rows | 0.836 | 0.885 | 0.781 | 1.078 |
+| TPC-H SF1 · 22 queries | 0.946 | 0.976 | 0.980 | 0.869 |
+| ClickBench · 9 queries on 10M synthetic rows | 0.725 | 0.770 | 0.768 | 0.912 |
 
-These are end-to-end SQL times after registration on an Apple M5 Max with eight workers configured. Scandal used the optimizer-enabled modes. On DuckDB, Scandal beat Vortex v1 on seven of nine ClickBench queries and still lost the suite. One query combining `SUM`, `COUNT` and `AVG` took 10.80 ms against 1.61 ms. On DataFusion Parquet the same query took 14.85 ms with Scandal’s optimizer rules, 3.25 ms without them and 4.68 ms with the native reader.
+These are end-to-end SQL times after registration on an Apple M5 Max with eight workers configured. Scandal used the optimizer-enabled modes. One query combining `SUM`, `COUNT` and `AVG` exposed a serial dependency. Proving the sums safe to combine in parallel brought Scandal’s local DataFusion Parquet time from 14.85 to 3.44 ms. Native Parquet took 4.75 ms in the rerun. On DuckDB the same query still favors upstream Vortex v1, at 1.62 ms against Scandal’s 2.39 ms.
 
-[Measurements, raw samples and reproduction](docs/V1.md) cover local scaling through 18 cores and separate experiments on simulated storage and public S3. The S3 client ran outside the provider region. **Same-region performance and scaling on high-core-count servers remain unmeasured.**
+[Measurements, raw samples and reproduction](docs/V1.md) cover local scaling through 18 configured workers and separate experiments on simulated storage and public S3. The S3 client ran outside the provider region. **Same-region performance and scaling on high-core-count servers remain unmeasured.**
 
 ## Feature coverage in this harness
 

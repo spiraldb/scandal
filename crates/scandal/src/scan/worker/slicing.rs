@@ -32,7 +32,7 @@ impl Worker {
     ) -> VortexResult<()> {
         if let Plan::RowSequence(sequence) = plan.as_ref() {
             if live_rows.is_empty() {
-                self.output.mark_pruned(row_range);
+                self.shared.output.mark_pruned(row_range);
                 return Ok(());
             }
             // Keep one mask and proof set until a partition is actually claimed.
@@ -40,15 +40,17 @@ impl Worker {
             let (run, covered) = PartitionRun::from_sequence(
                 row_range.start,
                 sequence,
-                self.output.is_reverse_rows(),
+                self.shared.output.is_reverse_rows(),
                 SeekGranularity::Row,
             )
             .with_selection(live_rows, has_opaque_deletes)?;
             if row_range.start < covered.start {
-                self.output.mark_pruned(row_range.start..covered.start);
+                self.shared
+                    .output
+                    .mark_pruned(row_range.start..covered.start);
             }
             if covered.end < row_range.end {
-                self.output.mark_pruned(covered.end..row_range.end);
+                self.shared.output.mark_pruned(covered.end..row_range.end);
             }
             let run = run
                 .with_satisfaction(satisfaction.iter().cloned().collect())
@@ -57,7 +59,7 @@ impl Worker {
             return Ok(());
         }
 
-        self.frontier.push_lease_with_satisfaction(
+        self.shared.frontier.push_lease_with_satisfaction(
             Lease::with_evidence(
                 row_range,
                 live_rows,

@@ -9,6 +9,8 @@
 //! V3Opt also enables UNNEST pushdown. These queries have no UNNEST, so the two
 //! Scandal modes provide a repeatability control. Both can push aggregates.
 //! Use `--query Q1,Q6,CB-Q23` to select queries by their printed labels.
+//! Use `--query CB-Q2,CB-SUM,CB-AVG` to include the two single-aggregate controls.
+//! Set `SCANDAL_BENCH_PHASES=1` to print each engine's plan before warmup.
 //! Each sample times DuckDB through materialization. We check every result
 //! against the native Parquet warmup after stopping the timer.
 
@@ -578,6 +580,7 @@ fn run_suite(
     iters: usize,
 ) -> VortexResult<()> {
     let count = queries.len();
+    let explain = std::env::var("SCANDAL_BENCH_PHASES").as_deref() == Ok("1");
     println!(
         "\n=== DuckDB v2.0 {suite_name} ({count}q) (threads={threads}, iters={iters}, med ms) ==="
     );
@@ -611,6 +614,15 @@ fn run_suite(
         for (idx, (engine, _db, conn)) in dbs.iter().enumerate() {
             scandal_duckdb::set_scan_mode(engine.mode());
             let label = engine.label();
+            if explain {
+                let plan = Answer::collect(conn.query(&format!("EXPLAIN {sql}"))?, qid, label)?;
+                eprintln!("{qid} {label} EXPLAIN");
+                for cell in plan.cells {
+                    if let Cell::Varchar(text) = cell {
+                        eprintln!("{}", text.as_str());
+                    }
+                }
+            }
             let warmup = Answer::collect(conn.query(sql)?, qid, label)?;
             if *engine == Engine::DuckDbPq {
                 native = Some(warmup);
@@ -734,6 +746,12 @@ fn main() -> VortexResult<()> {
 
     let mut tpch = tpch_queries();
     let mut clickbench = clickbench_queries();
+    if !selected.is_empty() {
+        clickbench.extend([
+            ("CB-SUM", "SELECT SUM(adv_engine_id) AS s FROM hits"),
+            ("CB-AVG", "SELECT AVG(region_id) AS a FROM hits"),
+        ]);
+    }
     tpch.retain(|(id, _)| suite != "clickbench" && (selected.is_empty() || selected.contains(id)));
     clickbench.retain(|(id, _)| suite != "tpch" && (selected.is_empty() || selected.contains(id)));
     for id in selected {

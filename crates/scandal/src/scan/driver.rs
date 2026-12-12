@@ -181,7 +181,7 @@ pub struct ScanAdmission {
 /// with [`crate::format::Layout::plan`].
 pub struct Scan {
     shape: ScanShape,
-    work: Work,
+    work: Arc<Work>,
 }
 
 impl fmt::Debug for Scan {
@@ -244,25 +244,25 @@ impl Scan {
 
     /// Returns the optional [`ScanKvCache`] attached to this [`Scan`].
     #[must_use]
-    pub const fn kv_cache(&self) -> Option<&Arc<ScanKvCache>> {
+    pub fn kv_cache(&self) -> Option<&Arc<ScanKvCache>> {
         self.work.options.kv_cache.as_ref()
     }
 
     /// Returns the configured [`LateMatCostGate`].
     #[must_use]
-    pub const fn late_mat_gate(&self) -> LateMatCostGate {
+    pub fn late_mat_gate(&self) -> LateMatCostGate {
         self.work.options.late_mat_gate
     }
 
     /// Returns the configured [`Chunking`] contract.
     #[must_use]
-    pub const fn chunking(&self) -> Chunking {
+    pub fn chunking(&self) -> Chunking {
         self.work.options.chunking
     }
 
     /// Returns the expected concurrent worker count for this scan.
     #[must_use]
-    pub const fn expected_workers(&self) -> usize {
+    pub fn expected_workers(&self) -> usize {
         self.work.options.expected_workers
     }
 
@@ -364,19 +364,7 @@ impl Scan {
     /// retained `IoScope` buffers, buffered `OrderBuffer` batches, `CanonicalSlots`, and
     /// `dict_filter_cache` entries (`P0-3`).
     pub fn cancel(&self) {
-        self.work.cancelled.store(true, Ordering::Release);
-        self.work.telemetry.mark_cancelled_early();
-        self.work.io_scope.clear();
-        if let Some(segments) = self.work.output.segments() {
-            segments.cancel();
-        }
-        if let Some(ob) = self.work.output.order_buffer() {
-            ob.cancel();
-        }
-        self.work.canonical_slots.clear();
-        self.work.dict_filter_cache.clear();
-        self.work.frontier.cancel();
-        self.work.steal_pool.notify_all();
+        self.work.cancel();
     }
 
     /// Returns `true` if [`Self::cancel`] has been called.

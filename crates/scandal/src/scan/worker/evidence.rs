@@ -207,7 +207,7 @@ impl Worker {
         batch: &mut ProofBatch<'_>,
         progress: &mut EvidenceProgress,
     ) -> VortexResult<()> {
-        let mut io = IoCx::new(&self.io_scope, &mut self.io_session);
+        let mut io = IoCx::new(&self.shared.io_scope, &mut self.io_session);
         if let Some(proof) = &binding.falsify
             && let Some(mask) = batch.eval_now(proof, &mut io, &mut self.exec_ctx)
         {
@@ -234,7 +234,7 @@ impl Worker {
         IndexScope {
             source: source.clone(),
             bounds,
-            generations: (!self.output.is_reverse_rows()
+            generations: (!self.shared.output.is_reverse_rows()
                 && self.planner.has_any_dynamic_conjunct())
             .then(|| self.current_dyn_gens()),
         }
@@ -330,11 +330,11 @@ impl Worker {
         pending: Vec<(usize, EvidencePlan)>,
         mut progress: EvidenceProgress,
     ) -> NodeTask<VortexResult<EvidenceProgress>> {
-        let session = self.session.clone();
+        let session = self.shared.session.clone();
         NodeTask::new_in_scope(
             evidence,
             bounds.clone(),
-            Arc::clone(&self.io_scope),
+            Arc::clone(&self.shared.io_scope),
             move |source, bounds, io| {
                 Box::pin(async move {
                     let mut ctx = ExecutionCtx::new(session);

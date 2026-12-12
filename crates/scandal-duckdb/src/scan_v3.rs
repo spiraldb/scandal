@@ -56,7 +56,7 @@ pub(crate) struct V3TableWorker {
 
 impl V3TableWorker {
     /// Takes this worker's accumulated `Emit::Aggregate` state when the scan finishes.
-    pub(crate) fn take_agg_state(&mut self) -> ScanAggState {
+    pub(crate) fn take_agg_state(&mut self) -> VortexResult<ScanAggState> {
         self.worker.take_agg_state()
     }
 }
@@ -69,7 +69,7 @@ impl V3WorkerHandle {
     }
 
     /// Takes this worker's accumulated `Emit::Aggregate` state when the scan finishes.
-    pub(crate) fn take_agg_state(&mut self) -> ScanAggState {
+    pub(crate) fn take_agg_state(&mut self) -> VortexResult<ScanAggState> {
         self.worker.take_agg_state()
     }
 }

@@ -476,9 +476,9 @@ fn drive_reduction(
     let mut first = iter
         .next()
         .ok_or_else(|| vortex_err!("missing worker"))?
-        .take_agg_state();
+        .take_agg_state()?;
     for mut other in iter {
-        let mut st = other.take_agg_state();
+        let mut st = other.take_agg_state()?;
         first.merge_from(&mut st)?;
     }
     Ok((first.finish()?, phys_reads))

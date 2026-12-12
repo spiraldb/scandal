@@ -1,5 +1,7 @@
 //! Conservative overflow proofs for mixing checked sums with decoded rows.
 
+mod domain;
+
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::sum::Sum;

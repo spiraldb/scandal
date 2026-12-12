@@ -32,6 +32,7 @@ impl Worker {
             ready_compute_count: deque.ready_count,
             waiting_for_file_grant: self.scheduling.stopped == Some(AdmissionStop::FileGrant),
             ordered_head: self
+                .shared
                 .output
                 .order_buffer()
                 .map(|buffer| buffer.next_expected_row()),

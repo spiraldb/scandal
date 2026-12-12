@@ -85,7 +85,7 @@ impl Worker {
     // the entire input can reuse its state without a concatenation proof.
     fn cacheable_result(&self, rows: Option<u64>, whole_input: bool) -> bool {
         let bp = &self.planner.request.blueprint;
-        (!bp.is_aggregate() || bp.can_concatenate_all() || whole_input)
+        (!bp.is_aggregate() || self.planner.request.can_concatenate_all() || whole_input)
             && self
                 .reduction
                 .window()
@@ -110,14 +110,17 @@ impl Worker {
         plan_id: &PlanCacheIdentity,
         plan_opt: Option<&Plan>,
     ) -> u64 {
-        if let Some(p) = self.scheduler.latency_profile_by_identity(&plan_id.object)
+        if let Some(p) = self
+            .shared
+            .scheduler
+            .latency_profile_by_identity(&plan_id.object)
             && p.rtt_ns > 0
         {
             return p.rtt_ns;
         }
         if let Some(plan) = plan_opt
             && let Some(oid) = WindowedPlan::discover_single_object(plan)
-            && let Some(p) = self.scheduler.latency_profile(oid)
+            && let Some(p) = self.shared.scheduler.latency_profile(oid)
             && p.rtt_ns > 0
         {
             return p.rtt_ns;
@@ -125,7 +128,7 @@ impl Worker {
         if self.scheduling.rtt_ns > 0 {
             return self.scheduling.rtt_ns;
         }
-        self.scheduler.object_rtt_ns_hint()
+        self.shared.scheduler.object_rtt_ns_hint()
     }
 
     /// Returns `true` when the active `Blueprint` emit depends on `vortex.row_idx`
@@ -180,7 +183,7 @@ impl Worker {
         };
         if !self.cacheable_lazy_result(lazy, retained_evidence)
             || self.bindings.crosses_segment(row_range)
-            || self.output.has_row_limit()
+            || self.shared.output.has_row_limit()
         {
             return Ok(false);
         }
@@ -257,7 +260,9 @@ impl Worker {
         retained_evidence: &RegionContext,
     ) -> Option<PendingResultCacheMeta> {
         let _ = self.kv_cache.as_ref()?;
-        if !self.cacheable_lazy_result(lazy, retained_evidence) || self.output.has_row_limit() {
+        if !self.cacheable_lazy_result(lazy, retained_evidence)
+            || self.shared.output.has_row_limit()
+        {
             return None;
         }
         let plan_id = lazy.cache_identity()?;
@@ -568,9 +573,9 @@ impl Worker {
                             &retained_evidence.position,
                             bytes,
                         )
-                        .inspect_err(|_| self.frontier.finish_scout())?
+                        .inspect_err(|_| self.shared.frontier.finish_scout())?
                 {
-                    self.frontier.finish_scout();
+                    self.shared.frontier.finish_scout();
                     return Ok(());
                 }
                 let task = self.spawn_lazy_task(lazy, query);
@@ -624,7 +629,7 @@ impl Worker {
                         if let Some(guard) = span_guard {
                             drop(guard);
                         } else {
-                            self.output.mark_pruned(row_range);
+                            self.shared.output.mark_pruned(row_range);
                         }
                         return Ok(());
                     }
@@ -669,7 +674,7 @@ impl Worker {
         let Some(dtypes) = ScanAggState::expected_partial_dtypes(requests) else {
             return Ok(false);
         };
-        let Ok(partials) = decode_aggregate_partials(bytes, &dtypes, &self.session) else {
+        let Ok(partials) = decode_aggregate_partials(bytes, &dtypes, &self.shared.session) else {
             return Ok(false);
         };
         // Validate before folding even the first slot. A miss retries the
@@ -696,14 +701,14 @@ impl Worker {
             if !self.try_fold_cached_aggregate(&position.at_row(row_range.start), bytes)? {
                 return Ok(false);
             }
-            self.output.mark_pruned(row_range);
+            self.shared.output.mark_pruned(row_range);
             return Ok(true);
         }
 
         let Some(expected_dt) = self.planner.request.blueprint.expected_output_dtype() else {
             return Ok(false);
         };
-        let Ok(arr) = decode_array(bytes, &expected_dt, &self.session) else {
+        let Ok(arr) = decode_array(bytes, &expected_dt, &self.shared.session) else {
             return Ok(false);
         };
         self.stage_folded_batch(row_range, None, arr)?;
@@ -727,7 +732,9 @@ impl Worker {
             if let Some(guard) = state.span_guard.take() {
                 drop(guard);
             } else {
-                self.output.mark_pruned(state.lease.row_range.clone());
+                self.shared
+                    .output
+                    .mark_pruned(state.lease.row_range.clone());
             }
             return Ok(true);
         }
@@ -735,7 +742,7 @@ impl Worker {
         let Some(expected_dt) = self.planner.request.blueprint.expected_output_dtype() else {
             return Ok(false);
         };
-        let Ok(arr) = decode_array(bytes, &expected_dt, &self.session) else {
+        let Ok(arr) = decode_array(bytes, &expected_dt, &self.shared.session) else {
             return Ok(false);
         };
         let span_guard = state.span_guard.take();
@@ -795,7 +802,7 @@ impl Worker {
             has_version_token: meta.has_version_token,
         };
         let arr_cloned = arr.clone();
-        let session = self.session.clone();
+        let session = self.shared.session.clone();
         let _ = kv.maybe_enqueue_write(&candidate, move || CacheWritePayload::Array {
             array: arr_cloned,
             session,
@@ -883,7 +890,7 @@ impl Worker {
         }
         let payload = CacheWritePayload::AggregatePartials {
             partials,
-            session: self.session.clone(),
+            session: self.shared.session.clone(),
         };
         let candidate = CacheStoreCandidate {
             namespace: CacheNamespace::AggregatePartial,

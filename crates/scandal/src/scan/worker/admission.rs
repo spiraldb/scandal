@@ -11,10 +11,10 @@ use vortex_error::VortexResult;
 
 impl Worker {
     pub(super) fn uses_ordered_prefix(&self) -> bool {
-        self.output.order_buffer().is_some()
-            && (self.output.segments().is_some()
-                || self.output.has_row_limit()
-                || self.frontier.lazy_scout_limit() != usize::MAX)
+        self.shared.output.order_buffer().is_some()
+            && (self.shared.output.segments().is_some()
+                || self.shared.output.has_row_limit()
+                || self.shared.frontier.lazy_scout_limit() != usize::MAX)
     }
 
     pub(super) fn start_ready(
@@ -36,10 +36,11 @@ impl Worker {
     }
 
     pub(super) fn admit_prefix(&mut self, purpose: Purpose) -> VortexResult<bool> {
-        let Some(buffer) = self.output.order_buffer() else {
+        let Some(buffer) = self.shared.output.order_buffer() else {
             return Ok(false);
         };
         let Some((work, permit)) = self
+            .shared
             .frontier
             .take_prefix(buffer.next_expected_row(), |start| {
                 buffer.can_start_run_child(start)
@@ -66,12 +67,12 @@ impl Worker {
         purpose: Purpose,
     ) -> VortexResult<bool> {
         let permit = if self.planner.ordered_reduction {
-            let Some(permit) = self.frontier.begin_fold_child(run, admitted) else {
+            let Some(permit) = self.shared.frontier.begin_fold_child(run, admitted) else {
                 return Ok(false);
             };
             permit
         } else {
-            self.frontier.begin_scout();
+            self.shared.frontier.begin_scout();
             None
         };
         self.start_claimed_child(run, run.cursor.claim_at(admitted), purpose, permit)
@@ -88,7 +89,7 @@ impl Worker {
                 *stop = AdmissionStop::FileGrant;
                 return Ok(false);
             }
-            let Some(claim) = self.frontier.discover_metadata() else {
+            let Some(claim) = self.shared.frontier.discover_metadata() else {
                 *stop = AdmissionStop::AwaitFeedback;
                 return Ok(false);
             };
@@ -106,7 +107,7 @@ impl Worker {
             )?;
             return Ok(true);
         }
-        match self.frontier.discover(allow_file) {
+        match self.shared.frontier.discover(allow_file) {
             DiscoveryClaim::Empty => Ok(false),
             DiscoveryClaim::Blocked => {
                 *stop = AdmissionStop::FileGrant;
@@ -146,14 +147,14 @@ impl Worker {
             let mut run_ev = run.child_context(i, permit);
             let mut restricted = !run_ev.evidence.is_empty();
             let mut selected = None;
-            if self.output.order_buffer().is_some()
+            if self.shared.output.order_buffer().is_some()
                 && let Some(gap) = run.gap_after(i)
             {
-                self.output.mark_pruned(gap);
+                self.shared.output.mark_pruned(gap);
             }
             let mut selection = run
                 .child_selection(i)
-                .inspect_err(|_| self.frontier.finish_scout())?;
+                .inspect_err(|_| self.shared.frontier.finish_scout())?;
             // Stored children already exist. For an on-demand child, only pay
             // for a positional lookup when an ancestor proof can have changed.
             if restricted && run.sequence_dtype().is_some() {
@@ -164,7 +165,7 @@ impl Worker {
                     .any(|e| e.evaluated_dyn_gens != generations)
                     && let Some(global) = run
                         .evidence_range(i)
-                        .inspect_err(|_| self.frontier.finish_scout())?
+                        .inspect_err(|_| self.shared.frontier.finish_scout())?
                 {
                     let pruned = match &mut selection {
                         Some((_, rows, _)) => self
@@ -172,10 +173,10 @@ impl Worker {
                             .map(|live| !live),
                         None => self.is_scout_pruned_by_retained_evidence(&global, &run_ev),
                     }
-                    .inspect_err(|_| self.frontier.finish_scout())?;
+                    .inspect_err(|_| self.shared.frontier.finish_scout())?;
                     if pruned {
-                        self.output.mark_pruned(global);
-                        self.frontier.finish_scout();
+                        self.shared.output.mark_pruned(global);
+                        self.shared.frontier.finish_scout();
                         return Ok(true);
                     }
                 }
@@ -183,9 +184,9 @@ impl Worker {
             if let Some((range, rows, opaque)) = selection {
                 if rows.is_empty() {
                     if let Some(global) = run.row_range(i) {
-                        self.output.mark_pruned(global);
+                        self.shared.output.mark_pruned(global);
                     }
-                    self.frontier.finish_scout();
+                    self.shared.frontier.finish_scout();
                     return Ok(true);
                 }
                 restricted = true;
@@ -210,7 +211,7 @@ impl Worker {
             let materialized = match run.materialize_child(i, runtime_query.as_deref()) {
                 Ok(m) => m,
                 Err(e) => {
-                    self.frontier.finish_scout();
+                    self.shared.frontier.finish_scout();
                     return Err(e);
                 }
             };
@@ -232,7 +233,7 @@ impl Worker {
                 return Ok(true);
             }
         }
-        self.frontier.finish_scout();
+        self.shared.frontier.finish_scout();
         Ok(false)
     }
 }

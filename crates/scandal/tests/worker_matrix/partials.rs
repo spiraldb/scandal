@@ -145,6 +145,47 @@ fn one_dense_lease_survives_a_paused_consumer_and_worker_handoff() -> VortexResu
 }
 
 #[test]
+fn pending_host_compute_still_owns_partial_windows() -> VortexResult<()> {
+    for abandon in [true, false] {
+        let scan = Scan::builder(
+            RowIdLeaf::new(1, 64).into_plan(),
+            measures(&ID),
+            OrderMode::Unordered,
+        )
+        .start_partials(NonZeroUsize::new(7).expect("positive cap"))?;
+        let mut worker = scan.worker();
+        let Step::Compute(work) = worker.poll()? else {
+            vortex_bail!("missing first input")
+        };
+        let Step::Blocked(waiter) = worker.poll()? else {
+            vortex_bail!("compute is still outstanding")
+        };
+        if abandon {
+            drop(worker);
+            assert!(scan.worker().poll().is_err());
+            assert!(scan.is_cancelled());
+            continue;
+        }
+        let mut batches = Vec::new();
+        batches.extend(worker.complete(work.execute()?)?);
+        assert!(waiter.has_advanced());
+        loop {
+            match worker.step()? {
+                Progress::Done => break,
+                Progress::Batch(batch) => batches.push(batch),
+                Progress::Yield => {}
+                Progress::Blocked(_) => vortex_bail!("unexpected wait after completion"),
+            }
+        }
+        assert!(worker.take_agg_state().is_err());
+        drop(worker);
+        assert_eq!(merge(&scan, &batches, 7)?[0], Scalar::from(64_u64));
+        assert!(!scan.has_unclaimed_work());
+    }
+    Ok(())
+}
+
+#[test]
 fn empty_input_leaves_finalization_to_the_consumer() -> VortexResult<()> {
     let scan = Scan::builder(
         RowIdLeaf::new(0, 0).into_plan(),
@@ -210,7 +251,7 @@ fn fixed_struct_state_can_answer_more_rows_than_the_window() -> VortexResult<()>
     .start();
     let mut worker = base.worker();
     while !matches!(worker.step()?, Progress::Done) {}
-    let sum = worker.take_agg_state().export_partials()?[1].clone();
+    let sum = worker.take_agg_state()?.export_partials()?[1].clone();
     let opens = Arc::new(AtomicUsize::new(0));
     let root = Arc::new(Plan::Lazy(Arc::new(WindowedFile {
         base: 1,

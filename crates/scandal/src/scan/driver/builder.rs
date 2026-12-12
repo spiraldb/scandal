@@ -262,17 +262,28 @@ impl ScanBuilder {
             self.shape.order_mode == OrderMode::Unordered,
             "Streamed partials require unordered delivery"
         );
-        let mut scan = self.start();
-        if let Some(message) = scan.work.binding_error {
+        let (shape, mut work) = self.bind();
+        if let Some(message) = work.binding_error {
             return Err(vortex_err!("{message}"));
         }
-        scan.work.partials = Some(PartialWindow::bind(scan.blueprint(), max_input_rows)?);
-        Ok(scan)
+        work.partials = Some(PartialWindow::bind(&work.request, max_input_rows)?);
+        Ok(Scan {
+            shape,
+            work: Arc::new(work),
+        })
     }
 
     /// Bind this execution and seed its work exactly once.
     #[must_use]
     pub fn start(self) -> Scan {
+        let (shape, work) = self.bind();
+        Scan {
+            shape,
+            work: Arc::new(work),
+        }
+    }
+
+    fn bind(self) -> (ScanShape, Work) {
         let Self {
             mut shape,
             source,
@@ -315,10 +326,9 @@ impl ScanBuilder {
         // Only legal preferences may reach either the format or the
         // frontier. Changing the order of partials can change overflow or
         // which value a First accumulator sees.
+        bindings.bind_reduction(&shape.root);
         let reduction = bindings.blueprint.is_reduction();
-        if shape.order_mode != OrderMode::Unordered
-            || (reduction && !bindings.blueprint.can_reorder_all())
-        {
+        if shape.order_mode != OrderMode::Unordered || (reduction && !bindings.can_reorder_all()) {
             shape.priority_order = None;
             bindings.spec.tuning.zone_order = None;
         } else if shape.priority_order.is_some() {
@@ -335,7 +345,7 @@ impl ScanBuilder {
                 && (shape.requested_limit.is_some() || reduction || request.blueprint.is_unnest()))
             .then_some("output segments require a projection without a scan-level limit")
         });
-        let frontier = shape.frontier(&request.blueprint);
+        let frontier = shape.frontier(&request);
         let file_limit = config.options.max_scan_lazy_scouts;
         if file_limit != usize::MAX {
             frontier.set_lazy_scout_limit(file_limit);
@@ -351,7 +361,7 @@ impl ScanBuilder {
         if !reduction && shape.requested_limit == Some(0) && shape.root.row_count() > 0 {
             work.telemetry.mark_cancelled_early();
         }
-        Scan { shape, work }
+        (shape, work)
     }
 }
 

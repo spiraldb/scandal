@@ -3,8 +3,9 @@
 //! futures until completion, handoff or drop. The scheduler accounts for I/O
 //! grants and retained bytes through the execution's scope.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use vortex_error::VortexError;
 
 use vortex_session::VortexSession;
 
@@ -40,14 +41,31 @@ pub(in crate::scan) struct Work {
     pub(in crate::scan) dict_filter_cache: SharedDictFilterCache,
     pub(in crate::scan) ewma: Arc<ConjunctEwmaTable>,
     pub(in crate::scan) telemetry: Arc<SharedScanTelemetry>,
-    pub(in crate::scan) cancelled: Arc<AtomicBool>,
-    pub(in crate::scan) active_workers: Arc<AtomicUsize>,
+    pub(in crate::scan) cancelled: AtomicBool,
+    pub(in crate::scan) failure: OnceLock<VortexError>,
+    pub(in crate::scan) active_workers: AtomicUsize,
     pub(in crate::scan) options: ScanOptions,
     pub(in crate::scan) output: OutputControl,
     pub(in crate::scan) request: Arc<ScanRequest>,
 }
 
 impl Work {
+    pub(in crate::scan) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.telemetry.mark_cancelled_early();
+        self.io_scope.clear();
+        if let Some(segments) = self.output.segments() {
+            segments.cancel();
+        }
+        if let Some(ob) = self.output.order_buffer() {
+            ob.cancel();
+        }
+        self.canonical_slots.clear();
+        self.dict_filter_cache.clear();
+        self.frontier.cancel();
+        self.steal_pool.notify_all();
+    }
+
     pub(super) fn configured(
         frontier: Arc<Frontier>,
         request: Arc<ScanRequest>,
@@ -76,8 +94,9 @@ impl Work {
             dict_filter_cache: Arc::new(crate::scan::compute::ShardedDictFilterCache::new()),
             ewma: config.ewma.unwrap_or_default(),
             telemetry: Arc::new(SharedScanTelemetry::new()),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            active_workers: Arc::new(AtomicUsize::new(0)),
+            cancelled: AtomicBool::new(false),
+            failure: OnceLock::new(),
+            active_workers: AtomicUsize::new(0),
             options,
             output,
             request,

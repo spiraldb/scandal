@@ -6,13 +6,13 @@ use crate::scan::planner::expansion::ZoneDemand;
 
 impl Worker {
     pub(super) fn partition_run(&self, start: u64, plan: &Plan) -> Option<PartitionRun> {
-        PartitionRun::for_plan(start, plan, self.output.is_reverse_rows(), None)
+        PartitionRun::for_plan(start, plan, self.shared.output.is_reverse_rows(), None)
     }
 
     pub(super) fn visit_order(&self) -> Option<&PriorityOrder> {
         self.priority_order
             .as_ref()
-            .filter(|_| self.output.order_buffer().is_none())
+            .filter(|_| self.shared.output.order_buffer().is_none())
     }
 
     /// An estimate can drive discovery, but cannot place rows in an
@@ -38,26 +38,26 @@ impl Worker {
         is_lookahead: bool,
     ) -> VortexResult<()> {
         self.check_scout_domain(&scout.plan, &scout.row_range, &retained_evidence)
-            .inspect_err(|_| self.frontier.finish_scout())?;
+            .inspect_err(|_| self.shared.frontier.finish_scout())?;
         self.ensure_satisfaction_len(&mut satisfaction);
         self.revalidate_satisfaction(&mut satisfaction);
         if !scout.row_range.is_empty() && scout.plan.is_proven_empty() {
-            self.output.mark_pruned(scout.row_range);
-            self.frontier.finish_scout();
+            self.shared.output.mark_pruned(scout.row_range);
+            self.shared.frontier.finish_scout();
             return Ok(());
         }
         if self.is_past_limit_cutoff(scout.row_range.start) {
-            self.telemetry.mark_cancelled_early();
-            self.output.mark_pruned(scout.row_range);
-            self.frontier.finish_scout();
+            self.shared.telemetry.mark_cancelled_early();
+            self.shared.output.mark_pruned(scout.row_range);
+            self.shared.frontier.finish_scout();
             return Ok(());
         }
         if self
             .is_scout_pruned_by_retained_evidence(&scout.row_range, &retained_evidence)
-            .inspect_err(|_| self.frontier.finish_scout())?
+            .inspect_err(|_| self.shared.frontier.finish_scout())?
         {
-            self.output.mark_pruned(scout.row_range);
-            self.frontier.finish_scout();
+            self.shared.output.mark_pruned(scout.row_range);
+            self.shared.frontier.finish_scout();
             return Ok(());
         }
 
@@ -66,20 +66,20 @@ impl Worker {
                 run.with_satisfaction(satisfaction)
                     .bind_region(retained_evidence, self.visit_order()),
             ));
-            self.frontier.finish_scout();
+            self.shared.frontier.finish_scout();
             return Ok(());
         }
 
         match scout.plan.as_ref() {
             Plan::Empty { .. } => {
-                self.output.mark_pruned(scout.row_range);
-                self.frontier.finish_scout();
+                self.shared.output.mark_pruned(scout.row_range);
+                self.shared.frontier.finish_scout();
                 Ok(())
             }
             Plan::RowSequence(seq) => {
                 // Multi-child sequences were published as runs above.
                 if seq.region_count() == 0 {
-                    self.output.mark_pruned(scout.row_range);
+                    self.shared.output.mark_pruned(scout.row_range);
                 } else {
                     let query = self.planner.sequence_query(
                         seq.dtype(),
@@ -88,8 +88,8 @@ impl Worker {
                     );
                     let child = seq
                         .discover(0, query.as_deref())
-                        .inspect_err(|_| self.frontier.finish_scout())?;
-                    self.frontier.push_scout_with_context(
+                        .inspect_err(|_| self.shared.frontier.finish_scout())?;
+                    self.shared.frontier.push_scout_with_context(
                         Scout {
                             row_range: seq.domain().visit_range(scout.row_range, &child),
                             plan: child,
@@ -98,7 +98,7 @@ impl Worker {
                         retained_evidence,
                     );
                 }
-                self.frontier.finish_scout();
+                self.shared.frontier.finish_scout();
                 Ok(())
             }
             Plan::Indexed { data, evidence } => {
@@ -112,16 +112,16 @@ impl Worker {
                 let demand = ZoneDemand::choose(
                     total_rows,
                     nzones,
-                    self.output.order_buffer().is_some(),
+                    self.shared.output.order_buffer().is_some(),
                     || self.has_unsatisfied_conjuncts(&satisfaction),
                 );
                 if matches!(demand, ZoneDemand::Prune | ZoneDemand::Descend) {
                     if demand == ZoneDemand::Prune {
-                        self.output.mark_pruned(scout.row_range);
-                        self.frontier.finish_scout();
+                        self.shared.output.mark_pruned(scout.row_range);
+                        self.shared.frontier.finish_scout();
                         return Ok(());
                     }
-                    self.frontier.push_scout_with_context(
+                    self.shared.frontier.push_scout_with_context(
                         Scout {
                             row_range: scout.row_range,
                             plan: Arc::clone(data),
@@ -129,7 +129,7 @@ impl Worker {
                         satisfaction,
                         retained_evidence,
                     );
-                    self.frontier.finish_scout();
+                    self.shared.frontier.finish_scout();
                     return Ok(());
                 }
 
@@ -148,13 +148,13 @@ impl Worker {
                         overlap,
                     }) => (task, bytes, overlap),
                     Err(error) => {
-                        self.frontier.finish_scout();
+                        self.shared.frontier.finish_scout();
                         return Err(error);
                     }
                     Ok(Acquisition::Ready(progress)) => {
                         let result =
                             self.finish_scout_indexed(lease, index, satisfaction, progress);
-                        self.frontier.finish_scout();
+                        self.shared.frontier.finish_scout();
                         return result;
                     }
                 };
@@ -170,7 +170,7 @@ impl Worker {
             }
             Plan::Deleted { data, deletes } => {
                 data.require_row_count("positional deletes")
-                    .inspect_err(|_| self.frontier.finish_scout())?;
+                    .inspect_err(|_| self.shared.frontier.finish_scout())?;
                 let delete_digest = deletes.cache_digest();
                 let is_opaque_del = delete_digest.is_none();
                 let len = scout.row_range.end.saturating_sub(scout.row_range.start);
@@ -179,8 +179,8 @@ impl Worker {
                     DeleteAction::choose(deletes.preloaded(), &live)
                 {
                     if surviving.is_empty() {
-                        self.output.mark_pruned(scout.row_range);
-                        self.frontier.finish_scout();
+                        self.shared.output.mark_pruned(scout.row_range);
+                        self.shared.frontier.finish_scout();
                         return Ok(());
                     }
                     return self.lease_from_scout(LeaseState::new(
@@ -213,7 +213,7 @@ impl Worker {
                 let pending_deletes =
                     self.planner.request.deletes.is_some() && self.is_lazy_root(lazy);
                 if !pending_deletes && lazy.discovery().is_some() {
-                    let speculative = is_lookahead && self.output.order_buffer().is_none();
+                    let speculative = is_lookahead && self.shared.output.order_buffer().is_none();
                     let pending = PendingNode::ScoutLazy {
                         row_range: scout.row_range,
                         satisfaction,
@@ -233,12 +233,11 @@ impl Worker {
                     .and_then(|s| s.as_primitive_opt()?.as_::<u64>())
                     == Some(0)
                 {
-                    self.output.mark_pruned(scout.row_range);
-                    self.frontier.finish_scout();
+                    self.shared.output.mark_pruned(scout.row_range);
+                    self.shared.frontier.finish_scout();
                     return Ok(());
                 }
                 let demand = &mut retained_evidence.aggregates;
-                let bp = &self.planner.request.blueprint;
                 if let Some(requests) = self
                     .planner
                     .request
@@ -254,7 +253,9 @@ impl Worker {
                                     )
                                 })
                             {
-                                bp.summary_partial(slot, lazy.as_ref())
+                                self.planner
+                                    .request
+                                    .summary_partial(slot, lazy.as_ref())
                                     .map(|partial| (slot, partial))
                             } else {
                                 None
@@ -278,14 +279,14 @@ impl Worker {
                             }
                             Ok(())
                         })
-                        .inspect_err(|_| self.frontier.finish_scout())?;
+                        .inspect_err(|_| self.shared.frontier.finish_scout())?;
                     }
                     let complete = !(0..count).any(|slot| demand.outstanding(slot));
                     if complete {
                         self.stats.zones_folded_zero_io += 1;
                         self.flush_telemetry();
-                        self.output.mark_pruned(scout.row_range);
-                        self.frontier.finish_scout();
+                        self.shared.output.mark_pruned(scout.row_range);
+                        self.shared.frontier.finish_scout();
                         return Ok(());
                     }
                 }
@@ -306,15 +307,15 @@ impl Worker {
                     !retained_evidence.evidence.is_empty(),
                 );
                 if query.is_empty() || lazy.prune(&query) == crate::plan::PruneDecision::Prune {
-                    self.output.mark_pruned(scout.row_range);
-                    self.frontier.finish_scout();
+                    self.shared.output.mark_pruned(scout.row_range);
+                    self.shared.frontier.finish_scout();
                     return Ok(());
                 }
                 if !pending_deletes && let Some(files) = lazy.file_layout() {
                     // A directory can resolve an unplaced lazy node without
                     // going through the pending expansion path.
                     let row_range = scout.plan.row_domain().visit_range(scout.row_range, files);
-                    self.frontier.push_scout_with_context(
+                    self.shared.frontier.push_scout_with_context(
                         Scout {
                             row_range,
                             plan: Arc::clone(files),
@@ -322,7 +323,7 @@ impl Worker {
                         satisfaction,
                         retained_evidence,
                     );
-                    self.frontier.finish_scout();
+                    self.shared.frontier.finish_scout();
                     return Ok(());
                 }
                 let lazy_cache_meta = if pending_deletes || !retained_evidence.aggregates.shared() {

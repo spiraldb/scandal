@@ -1261,6 +1261,10 @@ impl LazyNode for VortexLazyTableFile {
         &self.dtype
     }
 
+    fn bounded_summary(&self, req: &AggRequest, _max_regions: usize) -> Option<Scalar> {
+        self.summarize_cached_stats(req)
+    }
+
     fn visit_summary(&self, req: &AggRequest, _max_regions: usize) -> Option<Scalar> {
         // Only a scheduling estimate can ignore row visibility.
         if req.func.is::<ValueBound>() {

@@ -217,6 +217,9 @@ pub fn reader_bind(file: &OpenFileReader, result: &mut BindResultRef) -> VortexR
 /// whether the opened file should be skipped. If this function returns false,
 /// duckdb closes the file and doesn't call reader_try_initialize_scan on it.
 pub fn reader_initialize(file: &mut OpenFileReader, global: &GlobalState) -> VortexResult<bool> {
+    if let Some(sums) = &global.integer_sums {
+        sums.validate(file.reader().dtype(), file.reader().row_count())?;
+    }
     if file.can_skip(&global.filter, global.layout_pruning)? {
         // DuckDB releases a skipped file under the global lock. Here only the
         // file-local lock is held, so drop the scan state now.
@@ -385,7 +388,7 @@ fn next_split_item(
                                 .as_ref()
                                 .is_some_and(|blueprint| blueprint.is_aggregate())
                         {
-                            let mut worker_agg = worker.take_agg_state();
+                            let mut worker_agg = worker.take_agg_state()?;
                             let mut agg_guard = global.aggregate_state.lock();
                             if let Some(combined) = agg_guard.v3_agg_state.as_mut() {
                                 combined.merge_from(&mut worker_agg)?;

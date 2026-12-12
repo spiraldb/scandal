@@ -20,7 +20,7 @@ impl Worker {
                 PendingNode::ScoutDelete { task, .. } => match task.poll(&mut cx) {
                     Poll::Pending => (task.flushed_fetches() > 0, "DeleteSource::fetch_deleted"),
                     Poll::Ready(Err(e)) => {
-                        self.frontier.finish_scout();
+                        self.shared.frontier.finish_scout();
                         return Err(e);
                     }
                     Poll::Ready(Ok(deleted)) => {
@@ -38,16 +38,16 @@ impl Worker {
                         };
                         let surviving = live_rows.difference(&deleted);
                         if surviving.is_empty() {
-                            self.output.mark_pruned(row_range);
-                            self.frontier.finish_scout();
+                            self.shared.output.mark_pruned(row_range);
+                            self.shared.frontier.finish_scout();
                             return Ok(true);
                         }
-                        self.frontier.push_lease_with_satisfaction(
+                        self.shared.frontier.push_lease_with_satisfaction(
                             Lease::with_evidence(row_range, surviving, data, retained_evidence)
                                 .with_opaque_deletes(delete_digest.is_none()),
                             satisfaction,
                         );
-                        self.frontier.finish_scout();
+                        self.shared.frontier.finish_scout();
                         return Ok(true);
                     }
                 },
@@ -64,7 +64,7 @@ impl Worker {
                         {
                             // An optional open has no authority to fail a scan.
                             // Put the original visit back for a normal demand open.
-                            self.frontier.retry_open(
+                            self.shared.frontier.retry_open(
                                 Scout {
                                     row_range,
                                     plan: Arc::new(Plan::Lazy(descriptor)),
@@ -72,10 +72,10 @@ impl Worker {
                                 satisfaction,
                                 retained_evidence,
                             );
-                            self.frontier.finish_scout();
+                            self.shared.frontier.finish_scout();
                             return Ok(true);
                         }
-                        self.frontier.finish_scout();
+                        self.shared.frontier.finish_scout();
                         return Err(e);
                     }
                     Poll::Ready(Ok(expanded)) => {
@@ -94,15 +94,15 @@ impl Worker {
                             LazyStep::Expand(cache) => cache,
                         };
                         self.check_scout_domain(&expanded, &row_range, &retained_evidence)
-                            .inspect_err(|_| self.frontier.finish_scout())?;
+                            .inspect_err(|_| self.shared.frontier.finish_scout())?;
                         let expanded_rows = expanded.row_count();
                         if expanded.is_proven_empty() {
                             if let Some(rc) = lazy_cache_meta {
                                 self.maybe_enqueue_empty_result_cache(rc);
                             }
-                            self.output.mark_pruned(row_range);
+                            self.shared.output.mark_pruned(row_range);
                         } else {
-                            let effective_range = if self.output.order_buffer().is_none() {
+                            let effective_range = if self.shared.output.order_buffer().is_none() {
                                 row_range.start..row_range.start.saturating_add(expanded_rows)
                             } else {
                                 row_range
@@ -137,7 +137,7 @@ impl Worker {
                                 self.lease_from_scout(state)?;
                                 return Ok(true);
                             } else {
-                                self.frontier.push_opened(
+                                self.shared.frontier.push_opened(
                                     Scout {
                                         row_range: effective_range,
                                         plan: expanded,
@@ -148,7 +148,7 @@ impl Worker {
                                 );
                             }
                         }
-                        self.frontier.finish_scout();
+                        self.shared.frontier.finish_scout();
                         return Ok(true);
                     }
                 },
@@ -314,12 +314,12 @@ impl Worker {
                 progressed = true;
                 continue;
             }
-            if !flushed && !self.scheduler.has_pending_io() && !waiter.has_advanced() {
+            if !flushed && !self.shared.scheduler.has_pending_io() && !waiter.has_advanced() {
                 if matches!(
                     pending,
                     PendingNode::ScoutDelete { .. } | PendingNode::ScoutLazy { .. }
                 ) {
-                    self.frontier.finish_scout();
+                    self.shared.frontier.finish_scout();
                 }
                 vortex_bail!(
                     "{operation} returned Poll::Pending with zero I/O submitted or in flight"

@@ -1,0 +1,154 @@
+=== DataFusion 56 / Vortex v1 SQL TPC-H (SF=1.0) & ClickBench (10000000 rows) Benchmark ===
+  TPC-H (8 tables): Parquet = 254.85 MiB | Vortex = 222.97 MiB | ClickBench hits (10000000 rows): Parquet = 160.94 MiB | Vortex = 314.68 MiB
+
+=== ClickBench Suite (SF=1.0, cb_rows=10000000, backend=NVMe, partitions=8, iters=5) ===
+CB-Q2 df-parquet
+ProjectionExec: expr=[sum(hits.adv_engine_id)@0 as s, count(Int64(1))@1 as c, avg(hits.region_id)@2 as a]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+        DataSourceExec: file_groups={8 groups: [[target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:0..21095371], [target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:21095371..42190742], [target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:42190742..63286113], [target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:63286113..84381484], [target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:84381484..105476855], ...]}, projection=[adv_engine_id, region_id], file_type=parquet
+
+rows       AggregateExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+rows         DataSourceExec: parts=8 max/mean=1.04 [1300000, 1200000, 1300000, 1200000, 1300000, 1200000, 1300000, 1200000]
+CB-Q2 vortex-datafusion
+ProjectionExec: expr=[sum(hits.adv_engine_id)@0 as s, count(Int64(1))@1 as c, avg(hits.region_id)@2 as a]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+        DataSourceExec: file_groups={8 groups: [[target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:0..41246231], [target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:41246231..82492462], [target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:82492462..123738693], [target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:123738693..164984924], [target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:164984924..206231155], ...]}, projection=[adv_engine_id, region_id], file_type=vortex
+
+rows       AggregateExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+rows         DataSourceExec: parts=8 max/mean=1.05 [1223340, 1223340, 1223338, 1310720, 1223338, 1223338, 1261866, 1310720]
+CB-Q2 scandal-df-pq
+ProjectionExec: expr=[sum(hits.adv_engine_id)@0 as s, count(Int64(1))@1 as c, avg(hits.region_id)@2 as a]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+        ScandalExec: format=parquet, files=1, partitions=8, projection=[adv_engine_id, region_id]
+
+rows       AggregateExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+rows         ScandalExec: parts=8 max/mean=1.20 [1400000, 1400000, 1500000, 600000, 1200000, 1200000, 1400000, 1300000]
+CB-Q2 scandal-df-pq+opt
+ProjectionExec: expr=[sum(hits.adv_engine_id)@0 as s, count(Int64(1))@1 as c, avg(hits.region_id)@2 as a]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+    CoalescePartitionsExec
+      ScandalAggExec: format=parquet, mode=Partial, aggs=[SUM(adv_engine_id), COUNT(*), AVG(cast($.region_id as f64))]
+
+rows       ScandalAggExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+CB-Q2 scandal-df-vx
+ProjectionExec: expr=[sum(hits.adv_engine_id)@0 as s, count(Int64(1))@1 as c, avg(hits.region_id)@2 as a]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+        ScandalExec: format=vortex, files=1, partitions=8, projection=[adv_engine_id, region_id]
+
+rows       AggregateExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+rows         ScandalExec: parts=8 max/mean=1.47 [262144, 1310720, 1835008, 1611392, 1572864, 1572864, 1835008, 0]
+CB-Q2 scandal-df-vx+opt
+ProjectionExec: expr=[sum(hits.adv_engine_id)@0 as s, count(Int64(1))@1 as c, avg(hits.region_id)@2 as a]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(hits.adv_engine_id), count(Int64(1)), avg(hits.region_id)]
+    CoalescePartitionsExec
+      ScandalAggExec: format=vortex, mode=Partial, aggs=[SUM(adv_engine_id), COUNT(*), AVG(cast($.region_id as f64))]
+
+rows       ScandalAggExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+CB-SUM df-parquet
+ProjectionExec: expr=[sum(hits.adv_engine_id)@0 as s]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(hits.adv_engine_id)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[sum(hits.adv_engine_id)]
+        DataSourceExec: file_groups={8 groups: [[target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:0..21095371], [target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:21095371..42190742], [target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:42190742..63286113], [target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:63286113..84381484], [target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:84381484..105476855], ...]}, projection=[adv_engine_id], file_type=parquet
+
+rows       AggregateExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+rows         DataSourceExec: parts=8 max/mean=1.04 [1300000, 1300000, 1300000, 1200000, 1200000, 1300000, 1200000, 1200000]
+CB-SUM vortex-datafusion
+ProjectionExec: expr=[sum(hits.adv_engine_id)@0 as s]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(hits.adv_engine_id)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[sum(hits.adv_engine_id)]
+        DataSourceExec: file_groups={8 groups: [[target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:0..41246231], [target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:41246231..82492462], [target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:82492462..123738693], [target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:123738693..164984924], [target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:164984924..206231155], ...]}, projection=[adv_engine_id], file_type=vortex
+
+rows       AggregateExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+rows         DataSourceExec: parts=8 max/mean=1.05 [1223340, 1310720, 1223338, 1223338, 1310720, 1261866, 1223340, 1223338]
+CB-SUM scandal-df-pq
+ProjectionExec: expr=[sum(hits.adv_engine_id)@0 as s]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(hits.adv_engine_id)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[sum(hits.adv_engine_id)]
+        ScandalExec: format=parquet, files=1, partitions=8, projection=[adv_engine_id]
+
+rows       AggregateExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+rows         ScandalExec: parts=8 max/mean=1.76 [100000, 1800000, 2100000, 1700000, 300000, 200000, 1600000, 2200000]
+CB-SUM scandal-df-pq+opt
+ProjectionExec: expr=[sum(hits.adv_engine_id)@0 as s]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(hits.adv_engine_id)]
+    CoalescePartitionsExec
+      ScandalAggExec: format=parquet, mode=Partial, aggs=[SUM(adv_engine_id)]
+
+rows       ScandalAggExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+CB-SUM scandal-df-vx
+ProjectionExec: expr=[sum(hits.adv_engine_id)@0 as s]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(hits.adv_engine_id)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[sum(hits.adv_engine_id)]
+        ScandalExec: format=vortex, files=1, partitions=8, projection=[adv_engine_id]
+
+rows       AggregateExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+rows         ScandalExec: parts=8 max/mean=1.47 [1572864, 1572864, 1087104, 1310720, 1310720, 1835008, 1310720, 0]
+CB-SUM scandal-df-vx+opt
+ProjectionExec: expr=[sum(hits.adv_engine_id)@0 as s]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(hits.adv_engine_id)]
+    CoalescePartitionsExec
+      ScandalAggExec: format=vortex, mode=Partial, aggs=[SUM(adv_engine_id)]
+
+rows       ScandalAggExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+CB-AVG df-parquet
+ProjectionExec: expr=[avg(hits.region_id)@0 as a]
+  AggregateExec: mode=Final, gby=[], aggr=[avg(hits.region_id)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[avg(hits.region_id)]
+        DataSourceExec: file_groups={8 groups: [[target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:0..21095371], [target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:21095371..42190742], [target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:42190742..63286113], [target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:63286113..84381484], [target/bench-data/clickbench_sql_10000000/parquet/hits.parquet:84381484..105476855], ...]}, projection=[region_id], file_type=parquet
+
+rows       AggregateExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+rows         DataSourceExec: parts=8 max/mean=1.04 [1300000, 1300000, 1200000, 1300000, 1200000, 1200000, 1200000, 1300000]
+CB-AVG vortex-datafusion
+ProjectionExec: expr=[avg(hits.region_id)@0 as a]
+  AggregateExec: mode=Final, gby=[], aggr=[avg(hits.region_id)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[avg(hits.region_id)]
+        DataSourceExec: file_groups={8 groups: [[target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:0..41246231], [target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:41246231..82492462], [target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:82492462..123738693], [target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:123738693..164984924], [target/bench-data/clickbench_sql_10000000/vortex/hits.vortex:164984924..206231155], ...]}, projection=[region_id], file_type=vortex
+
+rows       AggregateExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+rows         DataSourceExec: parts=8 max/mean=1.05 [1223340, 1223338, 1310720, 1223338, 1223340, 1310720, 1223338, 1261866]
+CB-AVG scandal-df-pq
+ProjectionExec: expr=[avg(hits.region_id)@0 as a]
+  AggregateExec: mode=Final, gby=[], aggr=[avg(hits.region_id)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[avg(hits.region_id)]
+        ScandalExec: format=parquet, files=1, partitions=8, projection=[region_id]
+
+rows       AggregateExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+rows         ScandalExec: parts=8 max/mean=1.36 [600000, 1700000, 500000, 1400000, 1400000, 1400000, 1300000, 1700000]
+CB-AVG scandal-df-pq+opt
+ProjectionExec: expr=[avg(hits.region_id)@0 as a]
+  AggregateExec: mode=Final, gby=[], aggr=[avg(hits.region_id)]
+    CoalescePartitionsExec
+      ScandalAggExec: format=parquet, mode=Partial, aggs=[AVG(cast($.region_id as f64))]
+
+rows       ScandalAggExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+CB-AVG scandal-df-vx
+ProjectionExec: expr=[avg(hits.region_id)@0 as a]
+  AggregateExec: mode=Final, gby=[], aggr=[avg(hits.region_id)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[avg(hits.region_id)]
+        ScandalExec: format=vortex, files=1, partitions=8, projection=[region_id]
+
+rows       AggregateExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]
+rows         ScandalExec: parts=8 max/mean=1.47 [1572864, 0, 1572864, 262144, 1572864, 1572864, 1835008, 1611392]
+CB-AVG scandal-df-vx+opt
+ProjectionExec: expr=[avg(hits.region_id)@0 as a]
+  AggregateExec: mode=Final, gby=[], aggr=[avg(hits.region_id)]
+    CoalescePartitionsExec
+      ScandalAggExec: format=vortex, mode=Partial, aggs=[AVG(cast($.region_id as f64))]
+
+rows       ScandalAggExec: parts=8 max/mean=1.00 [1, 1, 1, 1, 1, 1, 1, 1]

@@ -1,9 +1,8 @@
 //! Aggregate partials are indexed by output measure, even for repeated inputs.
 
-use crate::plan::{AggRequest, DynamicExprUpdates, Emit, LazyNode, SumBounds};
+use crate::plan::{AggRequest, DynamicExprUpdates, Emit};
 use vortex_array::aggregate_fn::fns::first::First;
 use vortex_array::aggregate_fn::fns::last::Last;
-use vortex_array::scalar::Scalar;
 
 use super::Blueprint;
 
@@ -69,20 +68,6 @@ impl Blueprint {
         self
     }
 
-    /// A single measure may mix partials with decoded rows out of order.
-    pub(crate) fn can_reorder_slot(&self, slot: usize) -> bool {
-        self.partials[slot].merge == MergeLaw::Commutative
-    }
-
-    /// Traversal reorders all measures together, including grouped reductions.
-    pub(crate) fn can_reorder_all(&self) -> bool {
-        self.is_reduction()
-            && self
-                .partials
-                .iter()
-                .all(|p| p.merge == MergeLaw::Commutative)
-    }
-
     pub(crate) fn needs_source_positions(&self) -> bool {
         self.is_aggregate()
             && self
@@ -91,40 +76,8 @@ impl Blueprint {
                 .any(|p| p.merge == MergeLaw::Positioned)
     }
 
-    pub(crate) fn needs_sequential_fold(&self) -> bool {
-        self.is_aggregate()
-            && self
-                .partials
-                .iter()
-                .any(|p| matches!(p.merge, MergeLaw::Ordered | MergeLaw::NeedsProof))
-    }
-
     pub(crate) fn merge_law(&self, slot: usize) -> MergeLaw {
         self.partials[slot].merge
-    }
-
-    pub(crate) fn can_concatenate_all(&self) -> bool {
-        self.is_reduction()
-            && self
-                .partials
-                .iter()
-                .all(|p| p.merge != MergeLaw::NeedsProof)
-    }
-
-    /// The format and the driver must agree on whether opening a whole
-    /// subtree can be skipped, including host-provided merge guarantees.
-    pub(crate) fn summary_partial(&self, slot: usize, node: &dyn LazyNode) -> Option<Scalar> {
-        if !self.can_fold_slot(slot) {
-            return None;
-        }
-        let request = &self.aggregates()[slot];
-        let value = node.summarize(request)?;
-        if self.merge_law(slot) == MergeLaw::NeedsProof
-            && !SumBounds::for_request(request)?.permits_summary(node)
-        {
-            return None;
-        }
-        Some(value)
     }
 
     /// The input admits metadata substitution, subject to order and coverage.
@@ -148,6 +101,7 @@ mod tests {
     use vortex_expr::root;
 
     use super::Blueprint;
+    use crate::format::ScanRequest;
     use crate::plan::{AggRequest, CompareOperator, Emit, dynamic, gt, lit};
 
     #[test]
@@ -162,7 +116,8 @@ mod tests {
                 Sum.bind(opts),
             ),
         ];
-        let ordered = Blueprint::compile_aggregates(None, measures.clone());
+        let ordered =
+            ScanRequest::new(Blueprint::compile_aggregates(None, measures.clone()).into());
         assert!(ordered.can_concatenate_all());
         assert!(!ordered.can_reorder_all());
         assert!(ordered.can_reorder_slot(2));
@@ -175,7 +130,7 @@ mod tests {
                 Sum.bind(opts),
             ),
         ]);
-        let mixed = Blueprint::compile_aggregates(None, measures);
+        let mixed = ScanRequest::new(Blueprint::compile_aggregates(None, measures).into());
         assert!(!mixed.can_concatenate_all());
         for slot in 0..7 {
             assert_eq!(
@@ -204,12 +159,13 @@ mod tests {
             let bp = Blueprint::compile_emit(None, emit.clone())
                 .with_commutative_aggregates(|req| req.func.is::<AllNull>())
                 .with_filter(Some(gt(root(), lit(0_i64)).bind(&dtype)?));
-            assert!(!bp.can_reorder_all());
-            assert!(!bp.can_reorder_slot(0));
-            assert!(bp.can_reorder_slot(1));
-            assert!(bp.can_reorder_slot(2));
-            assert!(!bp.can_reorder_slot(3));
-            assert!(!bp.with_emit(emit).can_reorder_slot(2));
+            let request = ScanRequest::new(bp.clone().into());
+            assert!(!request.can_reorder_all());
+            assert!(!request.can_reorder_slot(0));
+            assert!(request.can_reorder_slot(1));
+            assert!(request.can_reorder_slot(2));
+            assert!(!request.can_reorder_slot(3));
+            assert!(!ScanRequest::new(bp.with_emit(emit).into()).can_reorder_slot(2));
         }
         Ok(())
     }
@@ -233,7 +189,7 @@ mod tests {
             ],
         )
         .with_commutative_aggregates(|req| req.func.is::<AllNull>());
-        assert!(bp.can_reorder_all());
+        assert!(ScanRequest::new(bp.clone().into()).can_reorder_all());
         assert!(!bp.can_fold_slot(0));
         assert!(bp.can_fold_slot(1));
         Ok(())

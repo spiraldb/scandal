@@ -231,7 +231,7 @@ fn run_aggregates(plan: Arc<Plan>, query: Blueprint) -> VortexResult<Vec<Scalar>
     let mut worker = scan.worker();
     for _ in 0..256 {
         if matches!(worker.step()?, Progress::Done) {
-            return worker.take_agg_state().finish();
+            return worker.take_agg_state()?.finish();
         }
     }
     vortex_bail!("in-memory scan did not finish")

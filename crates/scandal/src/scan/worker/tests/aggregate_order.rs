@@ -300,8 +300,8 @@ fn finish_pair(
             }
         }
         if owner_done && peer_done {
-            let mut state = peer.take_agg_state();
-            state.merge_from(&mut owner.take_agg_state())?;
+            let mut state = peer.take_agg_state()?;
+            state.merge_from(&mut owner.take_agg_state()?)?;
             return state.finish();
         }
     }
@@ -388,6 +388,8 @@ fn checked_sum_handoff_preserves_prior_prefix() -> VortexResult<()> {
     let mut owner = scan.worker();
     let mut peer = scan.worker();
     assert!(matches!(owner.step()?, Progress::Yield));
+    assert!(owner.take_agg_state().is_err());
+    assert!(owner.finish_aggregates().is_err());
     let Step::Blocked(waiter) = peer.poll()? else {
         panic!("scan still has an owner")
     };
@@ -466,35 +468,172 @@ fn cancellation_wakes_the_compute_owner_and_its_peer() -> VortexResult<()> {
     Ok(())
 }
 
+// One i64 is provably reorderable. Two unrestricted i64s require an
+// exclusive prefix. Both scans have a single host operation and sum to 17.
+fn final_sums() -> [Scan; 2] {
+    [
+        checked_sum_scan(vec![singleton(17)]),
+        checked_sum_scan(vec![leaf(None, [8, 9])]),
+    ]
+}
+
 #[test]
 fn abandoned_compute_cannot_publish_a_truncated_sum() -> VortexResult<()> {
-    let scan = checked_sum_scan(vec![singleton(17)]);
-    let mut owner = scan.worker();
-    assert!(matches!(owner.poll()?, Step::Compute(_)));
-    drop(owner);
-    assert!(scan.has_unclaimed_work());
-    assert_eq!(scan.unclaimed_work(), 1);
-    assert!(scan.worker().poll().is_err());
-    assert!(!scan.has_unclaimed_work());
+    for scan in final_sums()
+        .into_iter()
+        .chain([checked_sum_scan(vec![singleton(1), singleton(2)])])
+    {
+        let mut owner = scan.worker();
+        assert!(matches!(owner.poll()?, Step::Compute(_)));
+        drop(owner);
+        assert!(scan.has_unclaimed_work());
+        assert!(scan.unclaimed_work() >= 1);
+        assert!(scan.worker().poll().is_err());
+        assert!(scan.is_cancelled());
+        assert!(!scan.has_unclaimed_work());
+    }
     Ok(())
 }
 
 #[test]
 fn final_prefix_remains_available_until_collected() -> VortexResult<()> {
-    let scan = checked_sum_scan(vec![singleton(17)]);
-    let mut owner = scan.worker();
-    assert!(matches!(owner.step()?, Progress::Yield));
-    drop(owner);
-    assert!(scan.has_unclaimed_work());
-    assert_eq!(scan.unclaimed_work(), 1);
-    let mut replacement = scan.worker();
-    assert!(matches!(replacement.poll()?, Step::Done));
-    assert_eq!(
-        replacement.finish_aggregates()?[0]
-            .as_primitive()
-            .as_::<i64>(),
-        Some(17)
-    );
-    assert!(!scan.has_unclaimed_work());
+    for exhausted in [true, false] {
+        for scan in final_sums() {
+            let mut owner = scan.worker();
+            assert!(matches!(owner.step()?, Progress::Yield));
+            if exhausted {
+                assert!(matches!(owner.poll()?, Step::Done));
+            }
+            drop(owner);
+            assert!(scan.has_unclaimed_work());
+            assert_eq!(scan.unclaimed_work(), 1);
+            let mut replacement = scan.worker();
+            assert!(matches!(replacement.poll()?, Step::Done));
+            assert_eq!(
+                replacement.finish_aggregates()?[0]
+                    .as_primitive()
+                    .as_::<i64>(),
+                Some(17)
+            );
+            drop(replacement);
+            assert!(!scan.has_unclaimed_work());
+        }
+    }
+    Ok(())
+}
+
+struct RejectCompute;
+impl crate::scan::WorkerExecutor for RejectCompute {
+    fn execute_compute(
+        &mut self,
+        _: crate::scan::ComputeWork,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<crate::scan::ComputeResult> {
+        vortex_error::vortex_bail!("injected host failure")
+    }
+}
+
+#[test]
+fn failed_compute_invalidates_all_workers() -> VortexResult<()> {
+    for scan in final_sums() {
+        let mut owner = scan.worker();
+        let mut peer = scan.worker();
+        let mut ctx = ExecutionCtx::new(owner.shared.session.clone());
+        assert!(owner.drive(&mut ctx, &mut RejectCompute).is_err());
+        assert!(owner.take_agg_state().is_err());
+        drop(owner);
+        assert!(scan.is_cancelled());
+        assert!(
+            peer.poll()
+                .is_err_and(|e| e.to_string().contains("injected host failure"))
+        );
+        assert!(
+            peer.take_agg_state()
+                .is_err_and(|e| e.to_string().contains("injected host failure"))
+        );
+        assert!(!scan.has_unclaimed_work());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_partial_cannot_be_taken_before_done_or_twice() -> VortexResult<()> {
+    for scan in final_sums() {
+        let mut owner = scan.worker();
+        assert!(matches!(owner.step()?, Progress::Yield));
+        assert!(owner.take_agg_state().is_err());
+        assert!(owner.finish_aggregates().is_err());
+        assert!(matches!(owner.poll()?, Step::Done));
+        assert_eq!(
+            owner.take_agg_state()?.finish()?[0]
+                .as_primitive()
+                .as_::<i64>(),
+            Some(17)
+        );
+        assert!(owner.take_agg_state().is_err());
+        drop(owner);
+        assert!(!scan.has_unclaimed_work());
+    }
+    Ok(())
+}
+
+#[test]
+fn independent_retirement_tracks_every_outstanding_compute() -> VortexResult<()> {
+    for abandon in [false, true] {
+        let prefix = leaf(None, [3, 1]);
+        let plan = Plan::from_partitions(prefix.dtype().clone(), vec![prefix, leaf(None, [9, 8])]);
+        let scan = selector_scan(plan);
+        let mut owner = scan.worker();
+        let Step::Compute(first) = owner.poll()? else {
+            panic!("expected prefix compute")
+        };
+        let Step::Compute(second) = owner.poll()? else {
+            panic!("expected suffix compute")
+        };
+        assert!(owner.complete(second.execute()?)?.is_none());
+        let Step::Blocked(waiter) = owner.poll()? else {
+            panic!("prefix still outstanding")
+        };
+        if !abandon {
+            assert!(owner.complete(first.execute()?)?.is_none());
+            assert!(waiter.has_advanced());
+        }
+        drop(owner);
+        let mut replacement = scan.worker();
+        if abandon {
+            assert!(replacement.poll().is_err());
+        } else {
+            assert!(matches!(replacement.poll()?, Step::Done));
+            assert_eq!(replacement.finish_aggregates()?, expected(4));
+        }
+        assert!(!scan.has_unclaimed_work());
+    }
+    Ok(())
+}
+
+#[test]
+fn cancellation_discards_in_flight_and_returned_partials() -> VortexResult<()> {
+    for scan in final_sums() {
+        let mut owner = scan.worker();
+        let Step::Compute(_work) = owner.poll()? else {
+            panic!("missing compute")
+        };
+        let Step::Blocked(waiter) = owner.poll()? else {
+            panic!("compute still outstanding")
+        };
+        scan.cancel();
+        assert!(waiter.has_advanced());
+        assert!(matches!(owner.poll()?, Step::Done));
+        drop(owner);
+        assert!(!scan.has_unclaimed_work());
+    }
+    for scan in final_sums() {
+        let mut owner = scan.worker();
+        assert!(matches!(owner.step()?, Progress::Yield));
+        drop(owner);
+        scan.cancel();
+        assert!(!scan.has_unclaimed_work());
+        assert!(matches!(scan.worker().poll()?, Step::Done));
+    }
     Ok(())
 }

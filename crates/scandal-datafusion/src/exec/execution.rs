@@ -246,7 +246,7 @@ impl<T: RunState> Partition<T> {
         DataFusionError::Shared(self.run.failure.get().cloned().unwrap_or(error))
     }
 
-    /// A local partial accumulator cannot be handed back to the frontier.
+    /// A partial already collected by the adapter must reach its consumer.
     pub(crate) fn require_completion(&mut self) {
         self.disposition = Disposition::MustFinish;
     }

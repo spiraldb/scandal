@@ -49,7 +49,7 @@ impl Worker {
             else {
                 continue;
             };
-            let mut io_cx = IoCx::new(&self.io_scope, &mut self.io_session);
+            let mut io_cx = IoCx::new(&self.shared.io_scope, &mut self.io_session);
             match batch.eval_now(&proof, &mut io_cx, &mut self.exec_ctx) {
                 Some(Ok(mask)) => {
                     combined = Some(match combined {

@@ -108,6 +108,53 @@ fn first_and_any_value_differ_on_leading_null() -> VortexResult<()> {
 }
 
 #[test]
+fn integer_sum_and_avg_require_a_whole_scan_bound() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    let d = dir.path().display();
+    for i in 0..2 {
+        conn.query(&format!(
+            "COPY (SELECT i::INTEGER AS x FROM range({i} + 2) t(i)) \
+             TO '{d}/{i}.vortex' (FORMAT vortex)"
+        ))?;
+    }
+
+    for reader in ["read_vortex", "vortex_scan"] {
+        for (paths, single) in [
+            (format!("'{d}/0.vortex'"), true),
+            (format!("'{d}/*.vortex'"), false),
+            (format!("['{d}/0.vortex', '{d}/1.vortex']"), false),
+        ] {
+            // Probe each aggregate independently, then the mixed ClickBench shape.
+            for projection in ["SUM(x)", "AVG(x)", "SUM(x), COUNT(*), AVG(x)"] {
+                let sql = format!("SELECT {projection} FROM {reader}({paths})");
+                let plan = rows(&conn, &format!("EXPLAIN (FORMAT JSON) {sql}"))?;
+                let plan = format!("{plan:?}");
+                assert_eq!(
+                    plan.contains("UNGROUPED_AGGREGATE"),
+                    !single,
+                    "{sql}: {plan}"
+                );
+                let values = if single {
+                    "(0), (1)"
+                } else {
+                    "(0), (1), (0), (1), (2)"
+                };
+                let reference = format!("SELECT {projection} FROM (VALUES {values}) t(x)");
+                assert_eq!(
+                    format!("{:?}", rows(&conn, &sql)?),
+                    format!("{:?}", rows(&conn, &reference)?),
+                    "{sql}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn local_metadata_eviction() -> Result<(), Box<dyn std::error::Error>> {
     // Isolate the process cache and bound the wait if eviction deadlocks.
     const CHILD: &str = "SCANDAL_EVICTION_CHILD";

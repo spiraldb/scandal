@@ -35,6 +35,34 @@ impl ReductionOutput {
 type CacheWrite = Option<(PendingResultCacheMeta, u64)>;
 
 impl Worker {
+    // Sequential prefixes move exclusively through FoldOwner. Independent
+    // contributions travel with the same handoff as unfinished operations.
+    pub(super) fn retire_partial(&mut self) -> Option<RetiredFold> {
+        match self.fold_turn {
+            FoldTurn::Independent { outstanding, .. } if outstanding != 0 => {
+                Some(RetiredFold::Abandoned)
+            }
+            FoldTurn::Independent {
+                contributed: true, ..
+            }
+            | FoldTurn::Finished { contributed: true }
+                if self.reduction.window().is_none() =>
+            {
+                Some(RetiredFold::Partial(std::mem::take(&mut self.agg_state)))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn resume_partial(&mut self, fold: RetiredFold) -> VortexResult<()> {
+        let RetiredFold::Partial(mut partial) = fold else {
+            vortex_error::vortex_bail!("Aggregate worker retired with outstanding computation");
+        };
+        self.agg_state.merge_from(&mut partial)?;
+        self.fold_turn.contributed();
+        Ok(())
+    }
+
     pub(super) fn reduce(
         &mut self,
         position: &SourcePosition,
@@ -57,6 +85,7 @@ impl Worker {
         } else {
             fold(&mut self.agg_state, &mut self.exec_ctx)?;
         }
+        self.fold_turn.contributed();
         match &mut self.reduction {
             ReductionOutput::Positioned(scratch) => {
                 self.agg_state.merge_selectors_at(scratch, position)?;
@@ -85,7 +114,7 @@ impl Worker {
         guard: Option<SpanGuard<DeliveryBatch>>,
     ) {
         if guard.is_none() {
-            self.output.mark_pruned(rows);
+            self.shared.output.mark_pruned(rows);
         }
     }
 }

@@ -245,6 +245,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_deserialize(
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_reader_bind(
     first_file: *const c_void,
+    single_file: bool,
     result: cpp::duckdb_bind_result,
     error_out: *mut cpp::duckdb_vx_error,
 ) -> cpp::duckdb_vx_data {
@@ -253,7 +254,8 @@ pub unsafe extern "C-unwind" fn duckdb_reader_bind(
     let mut result = unsafe { BindResult::own(result) };
 
     try_or_null(error_out, || {
-        let bind_data = reader_bind(first_file, &mut result)?;
+        let mut bind_data = reader_bind(first_file, &mut result)?;
+        bind_data.physical_row_bound = single_file.then_some(bind_data.first_file_row_count);
         Ok(Data::from(Box::new(bind_data)).as_ptr())
     })
 }
