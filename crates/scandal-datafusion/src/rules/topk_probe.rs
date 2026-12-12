@@ -595,13 +595,12 @@ async fn hydrate_deferred_columns_via_random_probe(
                             }
                         }
                         ScandalFormat::Vortex => {
-                            if let Some(CachedFileMetadata::Vortex {
-                                footer,
-                                zone_segments,
-                                decoded_zone_stats,
-                                ..
-                            }) = cached_item
-                            {
+                            if let Some(CachedFileMetadata::Vortex(file)) = cached_item {
+                                let (footer, zone_segments, decoded_zone_stats) = (
+                                    file.footer().clone(),
+                                    Arc::clone(file.zone_segments()),
+                                    Arc::clone(file.zone_stats_cache()),
+                                );
                                 let registry = VortexLowererRegistry::with_builtins();
                                 let shared_state = Arc::new(
                                     VortexSharedState::with_preloaded_segments(

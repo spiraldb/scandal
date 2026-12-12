@@ -15,23 +15,17 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::statistics::Statistics as ParquetColStats;
 use rustc_hash::FxHashMap;
 use scandal::host::{HostIoDriver, LocalFileDriver};
-use scandal::io::{
-    ByteRead, CoalesceConfig, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity,
-    ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
-};
+use scandal::io::{CoalesceConfig, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::{FieldId, IoCx};
 use scandal_parquet::{ParquetMetadataLoader, ParquetSchemaMap};
 use scandal_tokio::ScanRuntime;
 use scandal_tokio::{ObjectStoreDriver, SharedIoPump};
 use scandal_vortex::VortexPlanBuilder;
-use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::FieldPath;
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_array::stats::{Precision as VxPrecision, Stat};
 use vortex_arrow::ArrowSessionExt;
-use vortex_error::{VortexError, VortexResult, vortex_err};
-use vortex_file::Footer;
-use vortex_layout::layouts::zoned::Zoned;
+use vortex_error::{VortexError, VortexResult};
 use vortex_session::VortexSession;
 
 // Per-zone Vortex statistics extracted from a `ZonedLayout` auxiliary stats segment.
@@ -642,79 +636,6 @@ pub(crate) fn predicate_touches_struct_col(
     })
 }
 
-pub(super) async fn prefetch_vortex_zone_segments(
-    footer: &Footer,
-    object_id: ObjectId,
-    scheduler: &Arc<IoScheduler>,
-    session: &mut IoSession,
-    scope: &IoScope,
-) -> VortexResult<FxHashMap<u32, BufferHandle>> {
-    let root = footer.layout();
-    let num_fields = root.nslots().saturating_sub(1);
-    let mut wanted_segs: Vec<(u32, ReadTarget)> = Vec::new();
-
-    for idx in 0..num_fields {
-        let Some(field_layout) = root.slot(idx + 1)? else {
-            continue;
-        };
-        if field_layout.as_opt::<Zoned>().is_none() {
-            continue;
-        }
-        let Some(stats_layout) = field_layout.slot(1)? else {
-            continue;
-        };
-        for seg_id in stats_layout.segment_ids() {
-            let raw_id = *seg_id;
-            if wanted_segs.iter().any(|&(existing, _)| existing == raw_id) {
-                continue;
-            }
-            let seg_idx = usize::try_from(raw_id).unwrap_or(usize::MAX);
-            if let Some(spec) = footer.segment_map().get(seg_idx) {
-                wanted_segs.push((
-                    raw_id,
-                    ReadTarget {
-                        object: object_id,
-                        read: ByteRead::Range {
-                            offset: spec.offset,
-                            len: spec.length,
-                            alignment: spec.alignment,
-                        },
-                    },
-                ));
-            }
-        }
-    }
-
-    if wanted_segs.is_empty() {
-        return Ok(FxHashMap::default());
-    }
-
-    let mut builder = ReadBatchBuilder::with_capacity(wanted_segs.len());
-    for &(_, target) in &wanted_segs {
-        let _ = builder.add_fetch(target);
-    }
-    let batch = session.submit_batch(builder, Priority::Pioneer);
-    scheduler.flush(session, Some(scope));
-
-    let handles = poll_fn(|cx| match batch.poll() {
-        ReadBatchStep::Ready(res) => Poll::Ready(res),
-        ReadBatchStep::Blocked(waiter) => {
-            if waiter.register(cx.waker().clone()) {
-                cx.waker().wake_by_ref();
-            }
-            Poll::Pending
-        }
-    })
-    .await
-    .map_err(|e| vortex_err!("{e}"))?;
-
-    let mut out = FxHashMap::default();
-    for ((seg_id, _), handle) in wanted_segs.into_iter().zip(handles) {
-        out.insert(seg_id, handle);
-    }
-    Ok(out)
-}
-
 pub(super) fn normalize_exposed_schema(schema: &SchemaRef) -> SchemaRef {
     let mut changed = false;
     let fields: Vec<Arc<Field>> = schema
@@ -871,7 +792,8 @@ pub(super) fn extract_file_int_bounds(
                         max_val = Some(max_val.map_or(hi, |cur| cur.max(hi)));
                     }
                 }
-                CachedFileMetadata::Vortex { footer, .. } => {
+                CachedFileMetadata::Vortex(file) => {
+                    let footer = file.footer();
                     let Some(fs) = footer.statistics() else {
                         all_valid = false;
                         break;

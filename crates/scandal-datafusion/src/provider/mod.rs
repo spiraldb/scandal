@@ -17,29 +17,23 @@ use futures::future::try_join_all;
 use object_store::ObjectMeta;
 use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
-use parking_lot::RwLock;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use rustc_hash::FxHashMap;
 use scandal::ScanKvCache;
 use scandal::budget::SegmentBudget;
-use scandal::compile::{EvidenceEvaluator, ZoneStats};
+use scandal::compile::EvidenceEvaluator;
 use scandal::format::FileMetadata as _;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity};
 use scandal::plan::{FieldId, IoCx, SortOrder};
 use scandal_parquet::{ParquetFileMetadata, ParquetMetadataLoader, ParquetSchemaMap};
 use scandal_tokio::SharedIoPump;
-use scandal_vortex::VortexPlanBuilder;
+use scandal_vortex::{VortexFileMetadata, VortexPlanBuilder};
 use vortex::VortexSessionDefault;
-use vortex_array::buffer::BufferHandle;
-use vortex_array::scalar::Scalar;
 use vortex_arrow::ArrowSessionExt;
-use vortex_file::Footer;
 use vortex_session::VortexSession;
 
 use crate::exec::ScandalExec;
 use crate::expr::{TranslatedFilter, translate_logical_expr};
-
-// Per-zone Vortex statistics extracted from a `ZonedLayout` auxiliary stats segment.
 
 mod builder;
 use builder::*;
@@ -51,25 +45,7 @@ pub(crate) use builder::{
     register_storage_objects_with_runtime, vortex_to_df_err,
 };
 
-#[derive(Clone, Debug)]
-pub struct VortexZoneStatEntry {
-    /// Non-truncated zone minimum scalar (`None` if truncated or all-null).
-    pub min: Option<Scalar>,
-    /// Non-truncated zone maximum scalar (`None` if truncated or all-null).
-    pub max: Option<Scalar>,
-    /// Exact zone sum scalar (`None` if absent or null).
-    pub sum: Option<Scalar>,
-    /// Exact zone null count (`None` if absent).
-    pub null_count: Option<u64>,
-    /// True if the zone may contain `NaN` values (`nan_count != Some(0)` on floats).
-    pub has_nan: bool,
-    /// Pre-built [`ZoneStats`] (with IEEE-754 signed-zero widening and `is_exact` truncation tracking).
-    pub zone_stats: ZoneStats,
-}
-
-/// Cached per-column Vortex `(zone_len, [VortexZoneStatEntry])` bounds for 0-overhead dynamic-filter
-/// and aggregate pushdown plans.
-pub type CachedVortexZoneBounds = FxHashMap<FieldId, Option<(u64, Arc<[VortexZoneStatEntry]>)>>;
+pub use scandal_vortex::format::{CachedVortexZoneBounds, VortexZoneStatEntry};
 
 /// Builds a full `VortexSession` pre-registered with all Vortex BtrBlocks/FastLanes/Zstd/FSST/ALP
 /// file encodings AND Parquet `Variant` / `UUID` / `Temporal` extensions.
@@ -90,17 +66,8 @@ pub fn default_scandal_session() -> VortexSession {
 pub enum CachedFileMetadata {
     /// An opened Parquet file: footer, page indexes and column mapping.
     Parquet(Arc<ParquetFileMetadata>),
-    /// Cached Vortex `Footer` + pre-fetched `ZonedLayout` auxiliary stats segments (`< 4 KiB`).
-    Vortex {
-        /// Parsed Vortex file footer.
-        footer: Footer,
-        /// Pre-fetched `ZonedLayout` stats segments keyed by `u32` `SegmentId`.
-        zone_segments: Arc<FxHashMap<u32, BufferHandle>>,
-        /// Lazily memoized per-column `(zone_len, [(min, max)])` bounds across queries.
-        decoded_zone_bounds: Arc<RwLock<CachedVortexZoneBounds>>,
-        /// Lazily memoized decoded `ZonedLayout` statistics tables & `ZoneStats` keyed by `SegmentId`.
-        decoded_zone_stats: Arc<scandal_vortex::DecodedZoneStatsCache>,
-    },
+    /// An opened Vortex file: footer and prefetched zone maps.
+    Vortex(Arc<VortexFileMetadata>),
     /// Cached pure-Rust DuckDB (`.duckdb` v1.5.2) table catalog + `MetadataBlockStore`.
     #[cfg(feature = "duckdb")]
     DuckDb {
@@ -1198,14 +1165,29 @@ impl ScandalTableProvider {
                                 Ok((schema_opt, rows, None))
                             }
                             ScandalFormat::Vortex => {
-                                let builder = VortexPlanBuilder::new(sess.clone(), obj_id)
-                                    .with_object_identity(obj_ident);
-                                let (footer, _) = drive_with_pump(
-                                    builder.open_sans_io(file_len, &mut io_cx),
-                                    &pmp,
-                                )
-                                .await
-                                .map_err(vortex_to_df_err)?;
+                                let (footer, cached) = if cache_meta {
+                                    let file = drive_with_pump(
+                                        VortexFileMetadata::open(obj_id, sess.clone(), &mut io_cx),
+                                        &pmp,
+                                    )
+                                    .await
+                                    .map_err(vortex_to_df_err)?;
+                                    let file = Arc::new(file);
+                                    (
+                                        file.footer().clone(),
+                                        Some(CachedFileMetadata::Vortex(Arc::clone(&file))),
+                                    )
+                                } else {
+                                    let builder = VortexPlanBuilder::new(sess.clone(), obj_id)
+                                        .with_object_identity(obj_ident);
+                                    let (footer, _) = drive_with_pump(
+                                        builder.open_sans_io(file_len, &mut io_cx),
+                                        &pmp,
+                                    )
+                                    .await
+                                    .map_err(vortex_to_df_err)?;
+                                    (footer, None)
+                                };
                                 let rows = footer.layout().row_count();
                                 let schema_opt = if idx == 0 {
                                     let arrow_schema = sess
@@ -1213,32 +1195,6 @@ impl ScandalTableProvider {
                                         .to_arrow_schema(footer.layout().dtype())
                                         .map_err(vortex_to_df_err)?;
                                     Some(normalize_exposed_schema(&Arc::new(arrow_schema)))
-                                } else {
-                                    None
-                                };
-                                let cached = if cache_meta {
-                                    let zone_segs = drive_with_pump(
-                                        prefetch_vortex_zone_segments(
-                                            &footer,
-                                            obj_id,
-                                            &sched,
-                                            &mut io_session,
-                                            &io_scope,
-                                        ),
-                                        &pmp,
-                                    )
-                                    .await
-                                    .map_err(vortex_to_df_err)?;
-                                    Some(CachedFileMetadata::Vortex {
-                                        footer,
-                                        zone_segments: Arc::new(zone_segs),
-                                        decoded_zone_bounds: Arc::new(RwLock::new(
-                                            FxHashMap::default(),
-                                        )),
-                                        decoded_zone_stats: Arc::new(
-                                            scandal_vortex::DecodedZoneStatsCache::new(),
-                                        ),
-                                    })
                                 } else {
                                     None
                                 };

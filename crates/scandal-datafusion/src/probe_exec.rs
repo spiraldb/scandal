@@ -450,12 +450,9 @@ impl ScandalSortedProbeExec {
                 }
                 ScandalFormat::Vortex => {
                     let (footer, plan, preloaded_zones) =
-                        if let Some(CachedFileMetadata::Vortex {
-                            footer,
-                            zone_segments,
-                            ..
-                        }) = cached_item
-                        {
+                        if let Some(CachedFileMetadata::Vortex(file)) = cached_item {
+                            let (footer, zone_segments) =
+                                (file.footer().clone(), Arc::clone(file.zone_segments()));
                             let zone_target = src_cfg.target_morsel_rows.or_else(|| {
                                 VortexSemiJoinZones::resolve_spec(
                                     &footer,
