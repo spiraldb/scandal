@@ -12,6 +12,7 @@ use crate::format::ScanRequest;
 use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{IoScheduler, IoScope, ObjectBinding};
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
+use crate::scan::agg::PartialWindow;
 use crate::scan::frontier::Frontier;
 use crate::scan::steal::StealPool;
 use crate::scan::worker::SharedDictFilterCache;
@@ -28,6 +29,7 @@ pub(super) struct WorkConfig {
 }
 
 pub(in crate::scan) struct Work {
+    pub(in crate::scan) partials: Option<Arc<PartialWindow>>,
     pub(in crate::scan) binding_error: Option<&'static str>,
     pub(in crate::scan) frontier: Arc<Frontier>,
     pub(in crate::scan) steal_pool: Arc<StealPool>,
@@ -61,6 +63,7 @@ impl Work {
         });
         let options = config.options;
         Self {
+            partials: None,
             binding_error,
             frontier,
             steal_pool: StealPool::new(),

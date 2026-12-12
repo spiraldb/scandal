@@ -543,6 +543,9 @@ mod evidence;
 #[path = "worker_matrix/list_access.rs"]
 mod list_access;
 
+#[path = "worker_matrix/partials.rs"]
+mod partials;
+
 #[path = "worker_matrix/payload.rs"]
 mod payload;
 

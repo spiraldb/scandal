@@ -147,6 +147,11 @@ pub(super) fn convert_raw_group_by_record_batch(
                 columns.push(cnt_arr);
                 columns.push(sum_state(sum_col, output_schema.field(idx + 1))?);
             }
+            ScandalAggExpr::CountDistinct { .. } => {
+                return Err(DataFusionError::Plan(
+                    "Grouped DISTINCT is not supported by ScandalGroupByExec".into(),
+                ));
+            }
             ScandalAggExpr::AvgSingle { .. } => {
                 return Err(DataFusionError::Internal(
                     "Unexpected AvgSingle inside streaming partial ScandalGroupByExec".to_string(),

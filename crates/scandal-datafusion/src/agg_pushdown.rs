@@ -7,7 +7,9 @@ use std::sync::Arc;
 use arrow_schema::{DataType, FieldRef, Schema};
 use datafusion::common::Result as DFResult;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::functions_aggregate::count::Count;
+use datafusion::functions_aggregate::min_max::{Max, Min};
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion::physical_expr::utils::collect_columns;
@@ -15,7 +17,10 @@ use datafusion::physical_expr::{Partitioning, PhysicalExprRef};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+use datafusion::physical_plan::buffer::BufferExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::coop::CooperativeExec;
+use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion_physical_expr_common::physical_expr::is_volatile;
@@ -29,7 +34,8 @@ use crate::optimizer::{downcast_plan, peel_coop, supports_minmax_or_count_col};
 
 /// Rewrites ungrouped `AggregateExec` (`COUNT(*)`, `COUNT(expr)`, `MIN(expr)`, `MAX(expr)`,
 /// `SUM(expr)`, `AVG(expr)`) over [`ScandalExec`] directly onto [`ScandalAggExec`], and single-key
-/// `DISTINCT` / `GROUP BY` onto [`ScandalGroupByExec`].
+/// `DISTINCT` / `GROUP BY` onto [`ScandalGroupByExec`]. Ungrouped `COUNT(DISTINCT i64_column)`
+/// sends bounded partial states to DataFusion for the final union, even on one partition.
 #[derive(Debug, Default, Clone)]
 pub struct AggregatePushdownRule;
 
@@ -47,7 +53,7 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
         plan: Arc<dyn ExecutionPlan>,
         _config: &ConfigOptions,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        let transformed = plan.transform_up(|node| {
+        let transformed = plan.transform_down_up(preserve_fetched_partials, |node| {
             let Some(agg_exec) = downcast_plan::<AggregateExec>(&node) else {
                 return Ok(Transformed::no(node));
             };
@@ -68,8 +74,22 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                 // Multi-partition canonical shape:
                 // `AggregateExec(Final) -> CoalescePartitionsExec -> AggregateExec(Partial) | ScandalAggExec(Partial)`
                 AggregateMode::Final => {
+                    if agg_exec.aggr_expr().iter().any(|agg| agg.is_distinct()) {
+                        if agg_exec.group_expr().is_true_no_grouping()
+                            && agg_exec.input().properties().partitioning.partition_count() == 1
+                            && let Some(input) = stream_into_final(agg_exec.input(), agg_exec)?
+                        {
+                            return Ok(Transformed::yes(node.replace_children(
+                                vec![input],
+                                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                            )?));
+                        }
+                        return Ok(Transformed::no(node));
+                    }
                     let mid = peel_coop(agg_exec.input());
-                    if downcast_plan::<CoalescePartitionsExec>(&mid).is_none() {
+                    if mid.fetch().is_some()
+                        || downcast_plan::<CoalescePartitionsExec>(&mid).is_none()
+                    {
                         return Ok(Transformed::no(node));
                     }
                     let mid_children = mid.children();
@@ -82,6 +102,7 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                     // when single-partition; multi-partition plans keep `Final -> Coalesce -> ScandalAggExec(Partial)`.
                     if let Some(scandal_agg) = downcast_plan::<ScandalAggExec>(&inner)
                         && scandal_agg.output_partitions() <= 1
+                        && !scandal_agg.streams_partials()
                     {
                         let single_aggs: Vec<ScandalAggExpr> = scandal_agg
                             .aggs()
@@ -119,7 +140,7 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                         && scandal_exec.output_partitions() <= 1
                         && let Some(lowered) = try_lower_aggs_full(
                             partial_agg.aggr_expr(),
-                            false,
+                            AggOutput::Final,
                             &scandal_exec,
                             proj_exprs.as_deref(),
                         )?
@@ -144,9 +165,21 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                     else {
                         return Ok(Transformed::no(node));
                     };
+                    let output = if agg_exec.aggr_expr().iter().any(|agg| agg.is_distinct()) {
+                        if !agg_exec.group_expr().is_true_no_grouping()
+                            || *agg_exec.mode() != AggregateMode::Single
+                        {
+                            return Ok(Transformed::no(node));
+                        }
+                        AggOutput::Streamed
+                    } else if is_partial {
+                        AggOutput::Partial
+                    } else {
+                        AggOutput::Final
+                    };
                     let Some(lowered) = try_lower_aggs_full(
                         agg_exec.aggr_expr(),
-                        is_partial,
+                        output,
                         &scandal_exec,
                         proj_exprs.as_deref(),
                     )?
@@ -158,6 +191,33 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                     } else {
                         1
                     };
+                    // DataFusion may have combined Partial and Final for a single
+                    // partition. A stream of sets still needs a final union.
+                    if matches!(output, AggOutput::Streamed) {
+                        let mut states = Vec::with_capacity(lowered.len());
+                        for agg in agg_exec.aggr_expr() {
+                            states.extend(agg.state_fields()?);
+                        }
+                        let partial = ScandalAggExec::new(
+                            scandal_exec,
+                            AggregateMode::Partial,
+                            lowered,
+                            Arc::new(Schema::new_with_metadata(
+                                states,
+                                agg_exec.schema().metadata().clone(),
+                            )),
+                            1,
+                        );
+                        let final_agg = AggregateExec::try_new(
+                            AggregateMode::Final,
+                            PhysicalGroupBy::new_single(vec![]),
+                            agg_exec.aggr_expr().to_vec(),
+                            agg_exec.filter_expr().to_vec(),
+                            Arc::new(partial),
+                            agg_exec.input_schema(),
+                        )?;
+                        return Ok(Transformed::yes(Arc::new(final_agg)));
+                    }
                     let rewritten = ScandalAggExec::new(
                         scandal_exec,
                         *agg_exec.mode(),
@@ -182,6 +242,81 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
     }
 }
 
+// Only a matching native Final may consume multiple rows per partial. Rebuild
+// its input through known row-preserving operators, leaving limits, unknown
+// consumers and standalone partials with their original state cardinality.
+fn stream_into_final(
+    input: &Arc<dyn ExecutionPlan>,
+    merge: &AggregateExec,
+) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
+    if input.fetch().is_some() {
+        return Ok(None);
+    }
+    if downcast_plan::<CoalescePartitionsExec>(input).is_some()
+        || downcast_plan::<BufferExec>(input).is_some()
+        || downcast_plan::<CooperativeExec>(input).is_some()
+    {
+        let Some(child) = stream_into_final(input.children()[0], merge)? else {
+            return Ok(None);
+        };
+        return Ok(Some(Arc::clone(input).replace_children(
+            vec![child],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?));
+    }
+    let Some(partial) = downcast_plan::<AggregateExec>(input) else {
+        return Ok(None);
+    };
+    if *partial.mode() != AggregateMode::Partial
+        || !partial.group_expr().is_true_no_grouping()
+        || partial.filter_expr().iter().any(Option::is_some)
+        || partial.aggr_expr() != merge.aggr_expr()
+    {
+        return Ok(None);
+    }
+    // AggregateFunctionExpr equality omits distinctness and ordering.
+    for (state, consumer) in partial.aggr_expr().iter().zip(merge.aggr_expr()) {
+        if state.is_distinct() != consumer.is_distinct()
+            || consumer.ignore_nulls()
+            || !consumer.order_bys().is_empty()
+            || state.fun().inner().as_ref().type_id() != consumer.fun().inner().as_ref().type_id()
+        {
+            return Ok(None);
+        }
+    }
+    let Some((scan, projection)) = extract_scandal_with_proj_exprs(partial.input()) else {
+        return Ok(None);
+    };
+    let Some(lowered) = try_lower_aggs_full(
+        partial.aggr_expr(),
+        AggOutput::Streamed,
+        &scan,
+        projection.as_deref(),
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Arc::new(ScandalAggExec::new(
+        scan,
+        AggregateMode::Partial,
+        lowered,
+        partial.schema(),
+        partial.properties().partitioning.partition_count(),
+    ))))
+}
+
+// Preserve fetched coalescers for ordinary aggregate pushdowns too.
+fn preserve_fetched_partials(
+    node: Arc<dyn ExecutionPlan>,
+) -> DFResult<Transformed<Arc<dyn ExecutionPlan>>> {
+    if node.fetch().is_some()
+        && (node.is::<CoalescePartitionsExec>() || node.name() == "CoalesceBatchesExec")
+    {
+        return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+    }
+    Ok(Transformed::no(node))
+}
+
 fn extract_scandal_with_proj_exprs(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Option<(Arc<ScandalExec>, Option<Vec<PhysicalExprRef>>)> {
@@ -189,6 +324,9 @@ fn extract_scandal_with_proj_exprs(
     let mut composed_proj: Option<Vec<PhysicalExprRef>> = None;
     loop {
         cur = peel_coop(&cur);
+        if cur.fetch().is_some() {
+            return None;
+        }
         if (cur.as_ref() as &dyn Any).is::<ScandalExec>() {
             let cloned: Arc<dyn Any + Send + Sync> = cur as Arc<dyn Any + Send + Sync>;
             let scandal = Arc::downcast::<ScandalExec>(cloned).ok()?;
@@ -379,8 +517,12 @@ fn try_rewrite_grouped_aggregate(agg: &AggregateExec) -> DFResult<Option<Arc<dyn
     let key_col = direct_table_col(&key_table_expr, table_schema);
     let key_ref_cols = collect_table_cols(&key_table_expr, table_schema);
 
-    let Some(lowered_aggs) =
-        try_lower_aggs_full(agg.aggr_expr(), true, &scandal_exec, proj_exprs.as_deref())?
+    let Some(lowered_aggs) = try_lower_aggs_full(
+        agg.aggr_expr(),
+        AggOutput::Partial,
+        &scandal_exec,
+        proj_exprs.as_deref(),
+    )?
     else {
         return Ok(None);
     };
@@ -445,9 +587,16 @@ fn try_rewrite_grouped_aggregate(agg: &AggregateExec) -> DFResult<Option<Arc<dyn
     }
 }
 
+#[derive(Clone, Copy)]
+enum AggOutput {
+    Final,
+    Partial,
+    Streamed,
+}
+
 fn try_lower_aggs_full(
     aggs: &[Arc<AggregateFunctionExpr>],
-    is_partial: bool,
+    output: AggOutput,
     scandal_exec: &ScandalExec,
     proj_exprs: Option<&[PhysicalExprRef]>,
 ) -> DFResult<Option<Vec<ScandalAggExpr>>> {
@@ -455,8 +604,39 @@ fn try_lower_aggs_full(
     let converter = DefaultExpressionConverter::new(scandal_exec.vortex_session().clone());
     let mut out = Vec::with_capacity(aggs.len());
 
+    let is_partial = !matches!(output, AggOutput::Final);
+    let streamed = matches!(output, AggOutput::Streamed);
     for agg in aggs {
-        if agg.is_distinct() || !agg.order_bys().is_empty() || agg.ignore_nulls() {
+        if !agg.order_bys().is_empty() || agg.ignore_nulls() {
+            return Ok(None);
+        }
+        let function = agg.fun().inner();
+        if agg.is_distinct() {
+            // The list state is a contract with DataFusion's own Count accumulator.
+            // A UDAF with the same SQL name need not have the same merge semantics.
+            if !streamed || !function.is::<Count>() {
+                return Ok(None);
+            }
+            let exprs = agg.expressions();
+            let [expr] = exprs.as_slice() else {
+                return Ok(None);
+            };
+            let Some(col) = inline_expr_to_table_schema(expr, proj_exprs, scandal_exec)
+                .and_then(|expr| direct_table_col(&expr, table_schema))
+            else {
+                return Ok(None);
+            };
+            if table_schema.field(col.0).data_type() != &DataType::Int64
+                || !matches!(agg.state_fields()?.as_slice(), [state]
+                    if matches!(state.data_type(), DataType::List(item)
+                        if item.data_type() == &DataType::Int64))
+            {
+                return Ok(None);
+            }
+            out.push(ScandalAggExpr::CountDistinct { col });
+            continue;
+        }
+        if streamed && !(function.is::<Count>() || function.is::<Min>() || function.is::<Max>()) {
             return Ok(None);
         }
         let fn_name = agg.fun().name();
@@ -491,7 +671,7 @@ fn try_lower_aggs_full(
             };
             if let Some(col) = direct_table_col(&table_expr, table_schema) {
                 let col_dt = table_schema.field(col.0).data_type();
-                if !supports_minmax_or_count_col(col_dt) {
+                if !supports_minmax_or_count_col(col_dt) || (streamed && !col_dt.is_integer()) {
                     return Ok(None);
                 }
                 out.push(ScandalAggExpr::CountCol { col });
@@ -629,6 +809,18 @@ fn try_lower_aggs_full(
             return Ok(None);
         }
     }
+    // Streamed states address physical fields by ordinal. Every companion
+    // must resolve to the same field in every file as well.
+    if streamed
+        && !out.iter().all(|agg| {
+            agg.supports_streaming_partial()
+                && agg
+                    .column()
+                    .is_none_or(|id| scandal_exec.has_physical_column(id))
+        })
+    {
+        return Ok(None);
+    }
     Ok(Some(out))
 }
 
@@ -727,3 +919,6 @@ fn unwrap_avg_widening_cast(expr: PhysicalExprRef, schema: &Schema) -> DFResult<
     }
     Ok(expr)
 }
+
+#[cfg(test)]
+mod tests;

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vortex_array::ArrayRef;
+use vortex_array::dtype::DType;
 use vortex_session::VortexSession;
 
 use crate::cache::ScanKvCache;
@@ -196,6 +197,14 @@ impl fmt::Debug for Scan {
 }
 
 impl Scan {
+    /// Schema of scalar partial batches when started with
+    /// [`ScanBuilder::start_partials`]. Columns a0, a1, ... are the
+    /// Vortex state types of the corresponding aggregate requests.
+    #[must_use]
+    pub fn partial_output_dtype(&self) -> Option<&DType> {
+        self.work.partials.as_ref().map(|window| &window.dtype)
+    }
+
     /// Default emitted batch chunking (`Aligned { max_rows: 65_536 }`).
     pub const DEFAULT_CHUNKING: Chunking = Chunking::Aligned { max_rows: 65_536 };
 

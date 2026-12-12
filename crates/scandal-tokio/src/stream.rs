@@ -83,6 +83,7 @@ impl ScanArrayStream {
         let exec_ctx = ExecutionCtx::new(scan.session().clone());
         let target_batch_rows = if scan.order_mode() != OrderMode::Unordered
             || scan.requested_limit().is_some()
+            || scan.partial_output_dtype().is_some()
             || scan.has_result_feedback()
         {
             1
@@ -140,10 +141,10 @@ impl ScanArrayStream {
     }
 
     /// Overrides the `ChunkedArray` coalescing row target (default `8_192`, or `1` for ordered/limited).
-    /// A segmented consumer always receives exactly one segment per batch.
+    /// Segmented output and scalar partials always preserve each handoff.
     #[must_use]
     pub fn with_target_batch_rows(mut self, target_batch_rows: usize) -> Self {
-        if !self.scan.has_output_segments() {
+        if !self.scan.has_output_segments() && self.scan.partial_output_dtype().is_none() {
             self.target_batch_rows = target_batch_rows.max(1);
         }
         self

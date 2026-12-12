@@ -2,6 +2,10 @@
 //! `MIN(expr)`, `MAX(expr)`, `SUM(expr)`, and `AVG(expr)` via open Vortex v3 `AggRequest` +
 //! `AccumulatorRef` (`ScanAggState` + `Emit::Aggregate`), folding satisfied zones in 0 leaf I/O
 //! and scanning only uncertain/fallback zones.
+//! Distinct counts stream bounded key sets to the native DataFusion final aggregate.
+
+mod distinct;
+mod partial;
 
 use std::cmp::Ordering as CmpOrdering;
 use std::fmt;
@@ -28,8 +32,8 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::plan::{
-    AggRequest, AggregateFnRef, AggregateFnVTableExt, Emit, FieldId, NumericalAggregateOpts,
-    TotalOrderFloatExtremum, TotalOrderFloatOpts,
+    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, Emit, FieldId,
+    NumericalAggregateOpts, TotalOrderFloatExtremum, TotalOrderFloatOpts,
 };
 use scandal::scan::Scan;
 use scandal_tokio::{SharedScanLease, StreamLease};
@@ -40,6 +44,7 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexError;
 use vortex_expr::Expression;
 
+use self::distinct::DistinctCount;
 use crate::exec::ScandalExec;
 use crate::exec::execution::{Execution, RunState};
 use crate::expr::{DynamicValue, OpenTimeDynamicPruning, PushedPredicate};
@@ -52,6 +57,11 @@ pub enum ScandalAggExpr {
     CountStar,
     /// `COUNT(col)` (non-distinct).
     CountCol {
+        /// Unprojected table column index.
+        col: FieldId,
+    },
+    /// Exact `COUNT(DISTINCT col)` on an Int64 column in partial mode.
+    CountDistinct {
         /// Unprojected table column index.
         col: FieldId,
     },
@@ -145,6 +155,7 @@ impl ScandalAggExpr {
             | Self::MaxExpr { .. }
             | Self::SumExpr { .. } => None,
             Self::CountCol { col }
+            | Self::CountDistinct { col }
             | Self::Min { col, .. }
             | Self::Max { col, .. }
             | Self::Sum { col, .. } => Some(*col),
@@ -157,6 +168,7 @@ impl ScandalAggExpr {
         match self {
             Self::CountStar => {}
             Self::CountCol { col }
+            | Self::CountDistinct { col }
             | Self::Min { col, .. }
             | Self::Max { col, .. }
             | Self::Sum { col, .. } => out.push(*col),
@@ -192,6 +204,16 @@ impl ScandalAggExpr {
     pub fn push_agg_requests(&self, root_dtype: &DType, out: &mut Vec<AggRequest>) -> DFResult<()> {
         match self {
             Self::CountStar => out.push(AggRequest::row_count()),
+            Self::CountDistinct { col } => {
+                out.push(
+                    AggRequest::top_field(
+                        root_dtype,
+                        *col,
+                        DistinctCount.bind(AggregateEmptyOptions),
+                    )
+                    .map_err(vortex_to_df_err)?,
+                );
+            }
             Self::CountCol { col } => {
                 out.push(
                     AggRequest::top_field(
@@ -490,7 +512,11 @@ impl ScandalAggExec {
         let cache = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&output_schema)),
             Partitioning::UnknownPartitioning(partitions),
-            EmissionType::Final,
+            if aggs.iter().any(ScandalAggExpr::requires_streaming_partial) {
+                EmissionType::Incremental
+            } else {
+                EmissionType::Final
+            },
             Boundedness::Bounded,
         ));
         let metrics = ExecutionPlanMetricsSet::new();
@@ -526,6 +552,14 @@ impl ScandalAggExec {
         &self.aggs
     }
 
+    /// Whether this plan produces an incremental stream of native partial states.
+    #[must_use]
+    pub fn streams_partials(&self) -> bool {
+        self.aggs
+            .iter()
+            .any(ScandalAggExpr::requires_streaming_partial)
+    }
+
     /// Live telemetry snapshot after execution.
     #[must_use]
     pub fn telemetry(&self) -> ScandalAggTelemetry {
@@ -538,6 +572,7 @@ impl ScandalAggExec {
         output_partitions: usize,
         counters: Arc<SharedAggCounters>,
     ) -> DFResult<SharedAggScanState> {
+        let streaming = aggs.iter().any(ScandalAggExpr::requires_streaming_partial);
         let pushed_preds = source.pushed_predicates();
         let fallback_schema_dtype = source
             .vortex_session()
@@ -563,14 +598,16 @@ impl ScandalAggExec {
                     .and_then(|b| EvidenceEvaluator::compile_falsify(&b))
                     .is_some()
             });
-        let can_zone_fold = all_aggs_zone_foldable && all_preds_zone_provable;
+        // A DISTINCT measure needs keys, but its companions can still use
+        // metadata. Request statistics only for the independent measures.
+        let can_zone_fold = (streaming || all_aggs_zone_foldable) && all_preds_zone_provable;
 
         let mut zone_cols = Vec::new();
         if can_zone_fold {
             for pred in pushed_preds {
                 zone_cols.extend_from_slice(pred.referenced_cols());
             }
-            for agg in aggs.iter() {
+            for agg in aggs.iter().filter(|agg| !agg.requires_streaming_partial()) {
                 agg.collect_referenced_cols(&mut zone_cols);
             }
             zone_cols.sort_unstable();
@@ -584,11 +621,15 @@ impl ScandalAggExec {
             for agg in aggs.iter() {
                 agg.push_agg_requests(dtype, &mut requests)?;
             }
-            Ok(Arc::new(Blueprint::compile_emit_with_session(
+            let blueprint = Blueprint::compile_emit_with_session(
                 filter,
                 Emit::Aggregate(requests),
                 source.vortex_session(),
-            )))
+            );
+            // Union preserves the set regardless of worker order or batch boundaries.
+            Ok(Arc::new(blueprint.with_commutative_aggregates(|req| {
+                req.func.is::<DistinctCount>()
+            })))
         };
         let opened = source
             .open_plan_for_custom_blueprint(
@@ -605,15 +646,21 @@ impl ScandalAggExec {
             .aggregate_builders(&source, compile)?
             .into_iter()
             .map(|builder| {
-                let scan = Arc::new(builder.start());
+                let scan = Arc::new(if streaming {
+                    builder
+                        .start_partials(partial::MAX_INPUT_ROWS)
+                        .map_err(map_agg_vortex_err)?
+                } else {
+                    builder.start()
+                });
                 // Keep pump interest between workers. The execution owns cancellation.
                 let mut lease = SharedScanLease::new(Arc::clone(&scan))
                     .with_pump(Arc::clone(&io.pump))
                     .acquire();
                 lease.mark_completed_cleanly();
-                (scan, lease)
+                Ok((scan, lease))
             })
-            .collect();
+            .collect::<DFResult<Vec<_>>>()?;
         Ok(SharedAggScanState {
             io,
             scans,
@@ -637,6 +684,10 @@ impl DisplayAs for ScandalAggExec {
             }
             match agg {
                 ScandalAggExpr::CountStar => write!(f, "COUNT(*)")?,
+                ScandalAggExpr::CountDistinct { col } => {
+                    let cname = tbl.fields().get(col.0).map_or("?", |fl| fl.name().as_str());
+                    write!(f, "COUNT(DISTINCT {cname})")?;
+                }
                 ScandalAggExpr::CountCol { col } => {
                     let cname = tbl.fields().get(col.0).map_or("?", |fl| fl.name().as_str());
                     write!(f, "COUNT({cname})")?;
@@ -730,7 +781,7 @@ impl ExecutionPlan for ScandalAggExec {
         args: &StatisticsArgs,
     ) -> DFResult<Arc<Statistics>> {
         let mut stats = Statistics::new_unknown(&self.output_schema);
-        stats.num_rows = Precision::Exact(match args.partition() {
+        let rows = match args.partition() {
             None => self.output_partitions,
             Some(p) if p < self.output_partitions => 1,
             Some(p) => {
@@ -739,7 +790,10 @@ impl ExecutionPlan for ScandalAggExec {
                     self.output_partitions
                 )));
             }
-        });
+        };
+        if !self.streams_partials() {
+            stats.num_rows = Precision::Exact(rows);
+        }
         Ok(Arc::new(stats))
     }
 
@@ -752,6 +806,19 @@ impl ExecutionPlan for ScandalAggExec {
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
+        let streaming = self.streams_partials();
+        if streaming
+            && (!matches!(self.mode, AggregateMode::Partial)
+                || !self
+                    .aggs
+                    .iter()
+                    .all(ScandalAggExpr::supports_streaming_partial)
+                || self.output_schema.fields().len() != self.aggs.len())
+        {
+            return Err(DataFusionError::Plan(
+                "Streaming DISTINCT requires a supported partial aggregate schema".into(),
+            ));
+        }
         let ticket = self
             .execution
             .claim(partition, self.output_partitions, || {
@@ -764,8 +831,11 @@ impl ExecutionPlan for ScandalAggExec {
             })?;
         let aggs = Arc::clone(&self.aggs);
         let out_schema = Arc::clone(&self.output_schema);
-        let schema = Arc::clone(&out_schema);
         let baseline = BaselineMetrics::new(&self.metrics, partition);
+        if streaming {
+            return Ok(partial::stream(ticket, aggs, out_schema, baseline));
+        }
+        let schema = Arc::clone(&out_schema);
         let stream = futures::stream::once(async move {
             let batch = if let Some(mut ticket) = ticket {
                 let shared = ticket.start().await?;
@@ -785,14 +855,14 @@ impl ExecutionPlan for ScandalAggExec {
                             .map_err(|err| ticket.fail(map_agg_vortex_err(err)))?,
                     );
                 }
-                let batch = finalize_agg_batch(&aggs, &group_outputs, &schema)
+                let batch = output_agg_batch(&aggs, &group_outputs, &schema)
                     .map_err(|err| ticket.fail(err))?;
                 ticket.check()?;
                 ticket.complete();
                 batch
             } else {
                 // A late partition still contributes one identity row to the final merge.
-                finalize_agg_batch(&aggs, &[], &schema)?
+                output_agg_batch(&aggs, &[], &schema)?
             };
             baseline.record_output(batch.num_rows());
             baseline.done();
@@ -900,7 +970,7 @@ fn sum_counts_at(slot_idx: usize, group_outputs: &[Vec<Scalar>]) -> u64 {
     total
 }
 
-fn finalize_agg_batch(
+fn output_agg_batch(
     aggs: &[ScandalAggExpr],
     group_outputs: &[Vec<Scalar>],
     output_schema: &SchemaRef,
@@ -911,13 +981,32 @@ fn finalize_agg_batch(
 
     for agg in aggs {
         match agg {
+            ScandalAggExpr::CountDistinct { .. } => {
+                // Only a single streamed partial can pass through here. Combining
+                // cardinalities across groups would double count overlapping keys.
+                let [group] = group_outputs else {
+                    return Err(DataFusionError::Internal(
+                        "Expected one DISTINCT partial".into(),
+                    ));
+                };
+                let state = group
+                    .get(req_cursor)
+                    .ok_or_else(|| DataFusionError::Internal("Missing DISTINCT state".into()))?;
+                columns.push(DistinctCount::arrow_state(
+                    state,
+                    output_schema.field(out_cursor).data_type(),
+                )?);
+                req_cursor += 1;
+                out_cursor += 1;
+            }
             ScandalAggExpr::CountStar
             | ScandalAggExpr::CountCol { .. }
             | ScandalAggExpr::CountExpr { .. } => {
                 let total = sum_counts_at(req_cursor, group_outputs);
                 req_cursor += 1;
                 out_cursor += 1;
-                let count_i64 = i64::try_from(total).unwrap_or(i64::MAX);
+                let count_i64 = i64::try_from(total)
+                    .map_err(|_| DataFusionError::Execution("COUNT overflowed i64".into()))?;
                 columns.push(Arc::new(Int64Array::from(vec![count_i64])));
             }
             ScandalAggExpr::Min { .. }

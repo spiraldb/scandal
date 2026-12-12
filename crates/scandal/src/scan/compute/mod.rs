@@ -11,6 +11,7 @@ mod fields;
 mod filter;
 mod lease_state;
 mod lists;
+mod partial;
 mod preview;
 mod project;
 mod rows;
@@ -131,6 +132,11 @@ pub struct InlineExecutor;
 
 impl WorkerExecutor for InlineExecutor {}
 
+pub(super) enum ComputeTask {
+    Lease(Box<ComputeWorkInner>),
+    Partial(Box<partial::PartialWork>),
+}
+
 pub(super) struct ComputeWorkInner {
     pub(super) runtime: LeaseRuntime,
     pub(super) state: LeaseState,
@@ -145,7 +151,7 @@ pub(super) struct ComputeWorkInner {
 pub struct ComputeWork {
     unlocks_io: bool,
     row_start: u64,
-    pub(super) inner: Box<ComputeWorkInner>,
+    pub(super) inner: ComputeTask,
 }
 
 impl fmt::Debug for ComputeWork {
@@ -170,12 +176,12 @@ impl ComputeWork {
         Self {
             unlocks_io,
             row_start,
-            inner: Box::new(ComputeWorkInner {
+            inner: ComputeTask::Lease(Box::new(ComputeWorkInner {
                 runtime,
                 state,
                 bufs,
                 kind,
-            }),
+            })),
         }
     }
 
@@ -197,7 +203,7 @@ impl ComputeWork {
 
 /// Opaque result returned by [`ComputeWork::execute`] and consumed by [`super::Worker::complete`].
 pub struct ComputeResult {
-    pub(super) _grant: Option<super::frontier::LazyScoutPermit>,
+    pub(super) grant: Option<super::frontier::LazyScoutPermit>,
     pub(crate) outcome: Box<ComputeOutcome>,
 }
 
@@ -368,6 +374,10 @@ pub(crate) enum DecodedOutput {
 }
 
 pub(crate) enum ComputeOutcome {
+    Partial {
+        batch: ArrayRef,
+        next: Option<(ComputeWork, usize)>,
+    },
     Pruned {
         row_range: Range<u64>,
         span_guard: Option<SpanGuard<DeliveryBatch>>,

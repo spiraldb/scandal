@@ -92,6 +92,13 @@ impl Worker {
                 {
                     state.pending_result_cache = None;
                 }
+                // Suspend before visiting another index. The residual lease
+                // already carries the coverage of the published measures.
+                if self.partials.is_some() && !self.ready_batches.is_empty() {
+                    self.frontier
+                        .push_lease_with_satisfaction(state.lease, state.satisfaction);
+                    return Ok(None);
+                }
                 return Ok(Some(state));
             }
             Resolution::Retire(Some(batch)) => {

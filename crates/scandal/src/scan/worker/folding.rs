@@ -79,6 +79,10 @@ impl Worker {
         let mut folded_count = 0;
         let measures = MeasureRequests::select(requests, |slot| {
             demand.outstanding(slot)
+                && self
+                    .partials
+                    .as_ref()
+                    .is_none_or(|window| window.permits(slot, Some(decision.rows.len())))
                 && bp.can_fold_slot(slot)
                 && (bp.can_reorder_slot(slot)
                     || (demand.shared() && !(selected || decision.restricted)))
@@ -119,6 +123,7 @@ impl Worker {
             }
             if inputs.changed() && (inputs.complete() || !self.planner.has_any_dynamic_conjunct()) {
                 self.agg_state.fold_partials(&inputs)?;
+                self.publish_reduction()?;
                 let residual = inputs.split(&decision.rows, demand);
                 folded_count = live_count
                     - crate::kernel::zone_set::ZoneSet::touched(bounds, &residual).count() as u64;
@@ -217,6 +222,10 @@ impl Worker {
         } else {
             FieldBatches::bind(&lease.plan, requests, |slot| {
                 inherited.outstanding(slot)
+                    && self
+                        .partials
+                        .as_ref()
+                        .is_none_or(|window| window.permits(slot, Some(lease.live_rows.len())))
                     && bp.can_fold_slot(slot)
                     && (inherited.shared() || bp.can_reorder_slot(slot))
             })?
@@ -304,6 +313,7 @@ impl Worker {
             }
             self.agg_state.merge_from(&mut local)?;
         }
+        self.publish_reduction()?;
         Ok(true)
     }
 

@@ -155,7 +155,9 @@ impl Worker {
         let Some(kv) = self.kv_cache.clone() else {
             return Ok(false);
         };
-        if self.planner.has_any_dynamic_conjunct()
+        if self.partials.as_ref().is_some_and(|window| {
+            !window.permits_tuple(lazy.has_exact_row_count().then(|| lazy.row_count()))
+        }) || self.planner.has_any_dynamic_conjunct()
             || self.bindings.crosses_segment(row_range)
             || self.output.has_row_limit()
             || self.emit_depends_on_global_row_idx()
@@ -234,7 +236,9 @@ impl Worker {
         satisfaction: &[ConjunctSatisfaction],
     ) -> Option<PendingResultCacheMeta> {
         let _ = self.kv_cache.as_ref()?;
-        if self.planner.has_any_dynamic_conjunct()
+        if self.partials.as_ref().is_some_and(|window| {
+            !window.permits_tuple(lazy.has_exact_row_count().then(|| lazy.row_count()))
+        }) || self.planner.has_any_dynamic_conjunct()
             || self.output.has_row_limit()
             || self.emit_depends_on_global_row_idx()
         {
@@ -276,7 +280,11 @@ impl Worker {
         let Some(kv) = self.kv_cache.clone() else {
             return Ok(false);
         };
-        if self.bindings.crosses_segment(&state.lease.row_range)
+        if self
+            .partials
+            .as_ref()
+            .is_some_and(|window| !window.permits_tuple(Some(state.lease.live_rows.len())))
+            || self.bindings.crosses_segment(&state.lease.row_range)
             || state.lease.has_opaque_deletes
             || self.planner.has_any_dynamic_conjunct()
             || self.emit_depends_on_global_row_idx()
@@ -649,6 +657,7 @@ impl Worker {
         for (idx, partial) in partials.iter().flatten().enumerate() {
             self.agg_state.fold_partial(idx, partial)?;
         }
+        self.publish_reduction()?;
         Ok(true)
     }
 
