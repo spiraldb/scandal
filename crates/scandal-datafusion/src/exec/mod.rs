@@ -1068,8 +1068,11 @@ impl ScandalExec {
             file_request = file_request.with_index_probes(index_probes);
         }
         let planner = Arc::new(
-            FilePlanner::new(Arc::new(file_request))
-                .with_blooms(runtime_bloom_opt, vx_bloom_idx_opt),
+            FilePlanner::new(
+                Arc::new(file_request),
+                self.config.lazy_footer_concurrency.max(1),
+            )
+            .with_blooms(runtime_bloom_opt, vx_bloom_idx_opt),
         );
 
         let (pump, all_file_plans) = if self.lazy_files {
@@ -1089,14 +1092,21 @@ impl ScandalExec {
                     obj_specs,
                 )
             };
-            let files = self.table.files();
-            if files.len() != obj_specs.len() {
-                return Err(DataFusionError::Internal(format!(
-                    "a table of {} files over {} objects",
-                    files.len(),
-                    obj_specs.len()
-                )));
-            }
+            // One unit per object when the table plan has a node per object; otherwise (one node
+            // over many objects, such as an Iceberg table) the whole plan as one unit, which no
+            // feature that addresses rows by file can use.
+            let files = match self.table.files() {
+                files if files.len() == obj_specs.len() => files,
+                _ if with_row_addr || self.config.vortex_bloom_index.is_some() => {
+                    return Err(DataFusionError::NotImplemented(format!(
+                        "row addresses and bloom sidecars need one table node per object, not \
+                         {} nodes over {} objects",
+                        self.table.files().len(),
+                        obj_specs.len()
+                    )));
+                }
+                _ => std::slice::from_ref(self.table.plan()),
+            };
             let open_futs = files.iter().enumerate().map(|(file_idx, file)| {
                 let sched = Arc::clone(&scheduler);
                 let pmp = Arc::clone(&pump);

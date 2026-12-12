@@ -19,14 +19,17 @@ use crate::rules::{RuntimeBloomAttachment, VortexZoneBloomIndex};
 /// layers on top of every file's plan.
 pub(super) struct FilePlanner {
     request: Arc<ScanRequest>,
+    /// How many files of a unit holding several expand at once.
+    concurrency: usize,
     runtime_bloom: Option<Arc<RuntimeBloomAttachment>>,
     bloom_index: Option<Arc<VortexZoneBloomIndex>>,
 }
 
 impl FilePlanner {
-    pub(super) const fn new(request: Arc<ScanRequest>) -> Self {
+    pub(super) const fn new(request: Arc<ScanRequest>, concurrency: usize) -> Self {
         Self {
             request,
+            concurrency,
             runtime_bloom: None,
             bloom_index: None,
         }
@@ -44,8 +47,8 @@ impl FilePlanner {
         self
     }
 
-    /// Plans `file`, file `file_idx` of the table, whose object the scan registered on `io`'s
-    /// scheduler.
+    /// Plans `file`, unit `file_idx` of the table (a file, or the whole table when one node
+    /// spans its objects), whose objects the scan registered on `io`'s scheduler.
     pub(super) async fn plan(
         &self,
         file_idx: usize,
@@ -53,12 +56,9 @@ impl FilePlanner {
         io: &mut IoCx<'_>,
         pump: &Arc<SharedIoPump>,
     ) -> DFResult<Arc<Plan>> {
-        let planned = match file.as_ref() {
-            Plan::Lazy(node) => drive_with_pump(node.expand(&self.request, io), pump)
-                .await
-                .map_err(vortex_to_df_err)?,
-            _ => Arc::clone(file),
-        };
+        let planned = drive_with_pump(file.expand_files(&self.request, io, self.concurrency), pump)
+            .await
+            .map_err(vortex_to_df_err)?;
         let mut plan = wrap_vortex_plan_with_bloom_index(
             planned,
             file_idx,

@@ -165,7 +165,8 @@ impl ScandalTableProvider {
         let mut kept = Vec::with_capacity(files.len());
         let formats = join_format_names(files.iter().map(|file| file.format.name()));
         let count = files.len();
-        let mut directory = Directory::new(dtype.clone());
+        // The exec rebinds each file's plan to the file's own type.
+        let mut directory = Directory::new(dtype.clone()).accepting_other_types();
         for ((file, opened), &object) in files.into_iter().zip(opened).zip(&io.objects) {
             let described = file.describe.as_ref().map(|describe| describe(&dtype));
             let Some(metadata) = opened.or(described.clone()) else {

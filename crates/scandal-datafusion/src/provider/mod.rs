@@ -275,9 +275,10 @@ impl ScandalStorage {
         matches!(self, Self::LocalFiles { .. })
     }
 
-    /// The table files' objects, in order, as a format opens them. A scan registers each with
-    /// its own coalescing before any opens, and registration keeps the first spec of an object.
-    pub(crate) fn object_specs(&self) -> Vec<ObjectSpec> {
+    /// The table files' objects, in order, as a format opens them, under the identities a scan
+    /// through `runtime` (if any) registers them with. A scan registers each with its own
+    /// coalescing before any opens, and registration keeps the first spec of an identity.
+    pub(crate) fn object_specs(&self, runtime: Option<&Arc<ScanRuntime>>) -> Vec<ObjectSpec> {
         match self {
             Self::LocalFiles { files } => files
                 .iter()
@@ -286,9 +287,15 @@ impl ScandalStorage {
                     ObjectSpec::new(identity, 128, None, Some(entry.len))
                 })
                 .collect(),
-            Self::ObjectStore { objects, .. } => objects
+            Self::ObjectStore { store, objects, .. } => objects
                 .iter()
-                .map(|entry| ObjectSpec::new(entry.object_identity(), 128, None, entry.size))
+                .map(|entry| {
+                    let identity = match entry.object_identity() {
+                        identity if identity.version.is_some() || runtime.is_none() => identity,
+                        _ => ScanRuntime::object_store_path_identity(store, &entry.path),
+                    };
+                    ObjectSpec::new(identity, 128, None, entry.size)
+                })
                 .collect(),
         }
     }
@@ -519,6 +526,10 @@ impl ScandalTableProvider {
     /// objects of `storage` in order, with pre-resolved schema, row count, and byte size. The
     /// plan may be any [`scandal::plan::Plan`] (see [`ScandalTable::new`]) or a single
     /// [`scandal::plan::LazyNode`] (see [`ScandalTable::from_node`]).
+    ///
+    /// A table with one node per object (a [`scandal::format::Directory`]) plans each file on
+    /// its own; any other is planned whole, which scans need no file-addressed feature for:
+    /// late-materialized top-k, sorted probes and bloom sidecars require one node per object.
     #[must_use]
     pub fn from_table(
         table: ScandalTable,
@@ -612,13 +623,15 @@ impl ScandalTableProvider {
             .arrow()
             .from_arrow_schema(config.arrow_schema.as_ref().unwrap_or(&schema))
             .map_err(vortex_to_df_err)?;
-        // No file is opened: each opens when a scan reaches it.
+        // No file is opened: each opens when a scan reaches it. The exec rebinds each file's
+        // plan to the file's own type, so a file need not have the schema's.
         let plan = storage
-            .object_specs()
+            .object_specs(config.runtime.as_ref())
             .into_iter()
-            .fold(Directory::new(dtype), |directory, object| {
-                directory.unopened(object, Arc::clone(&format))
-            })
+            .fold(
+                Directory::new(dtype).accepting_other_types(),
+                |directory, object| directory.unopened(object, Arc::clone(&format)),
+            )
             .into_plan();
         let table = ScandalTable::new(plan)
             .with_formats(format.name())

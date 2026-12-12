@@ -36,6 +36,7 @@ pub struct Directory {
     files: Vec<Arc<Plan>>,
     unopened_rows: u64,
     keep: Option<Arc<dyn KeepOpened>>,
+    check_types: bool,
 }
 
 impl Directory {
@@ -47,7 +48,17 @@ impl Directory {
             files: Vec::new(),
             unopened_rows: 0,
             keep: None,
+            check_types: true,
         }
+    }
+
+    /// Lets each file added unopened after this have a type other than the directory's: for a
+    /// host that rebinds each file's plan to its file's own type rather than trusting the
+    /// directory's.
+    #[must_use]
+    pub const fn accepting_other_types(mut self) -> Self {
+        self.check_types = false;
+        self
     }
 
     /// Estimates each file added unopened after this at `rows` rows, until it is open.
@@ -80,6 +91,7 @@ impl Directory {
             dtype: self.dtype.clone(),
             rows: self.unopened_rows,
             keep: self.keep.clone(),
+            check_type: self.check_types,
         }))));
         self
     }
@@ -109,6 +121,8 @@ struct UnopenedFile {
     /// The rows the file is expected to hold, until it is open.
     rows: u64,
     keep: Option<Arc<dyn KeepOpened>>,
+    /// Whether to reject the file unless it has the directory's type.
+    check_type: bool,
 }
 
 impl UnopenedFile {
@@ -118,7 +132,7 @@ impl UnopenedFile {
         io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Plan>> {
         let file = self.format.open(&self.object, io).await?;
-        if file.dtype() != &self.dtype {
+        if self.check_type && file.dtype() != &self.dtype {
             vortex_bail!(
                 "{} has type {}, which does not match the directory's type {}",
                 self.object.identity.location,
