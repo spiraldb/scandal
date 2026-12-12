@@ -166,19 +166,7 @@ impl Worker {
                             *stop = reason;
                             return false;
                         }
-                        if ahead && self.is_past_limit_cutoff(start) {
-                            return false;
-                        }
-                        if self
-                            .shared
-                            .output
-                            .order_buffer()
-                            .is_some_and(|buffer| !buffer.can_admit(start))
-                        {
-                            *stop = AdmissionStop::OrderedHead;
-                            return false;
-                        }
-                        true
+                        !(ahead && self.is_past_limit_cutoff(start))
                     });
                     if let Some((visit, hold)) = ready {
                         self.advance_visit(visit, hold, ahead)?;
@@ -213,20 +201,11 @@ impl Worker {
                         *stop = AdmissionStop::FairShare;
                         continue;
                     }
-                    if let Some(range) = run.row_range(index) {
-                        if ahead && self.is_past_limit_cutoff(range.start) {
-                            continue;
-                        }
-                        if self
-                            .shared
-                            .output
-                            .order_buffer()
-                            .is_some_and(|buffer| !buffer.can_admit(range.start))
-                        {
-                            *stop = AdmissionStop::OrderedHead;
-                            return Ok(None);
-                        }
-                    } else if ahead {
+                    if ahead
+                        && run
+                            .row_range(index)
+                            .is_none_or(|range| self.is_past_limit_cutoff(range.start))
+                    {
                         continue;
                     }
                     // A lost claim invalidates the candidate. Recompute the
@@ -239,9 +218,6 @@ impl Worker {
                     true
                 }
                 WorkSource::Discovery => {
-                    if *stop == AdmissionStop::OrderedHead {
-                        continue;
-                    }
                     if purpose == Purpose::Overlap
                         && self
                             .local_runs
@@ -253,9 +229,6 @@ impl Worker {
                     self.discover_child(purpose, admission.allow_file, stop)?
                 }
                 WorkSource::SharedRun => {
-                    if *stop == AdmissionStop::OrderedHead {
-                        continue;
-                    }
                     let claim = if self.planner.ordered_reduction {
                         self.shared
                             .frontier

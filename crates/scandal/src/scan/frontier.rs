@@ -247,14 +247,13 @@ impl FrontierState {
 }
 
 /// The output contract fixes run admission once, for root and descendants.
-/// An unbounded ordered scan can still bisect a run, but resumed visits
-/// must always offer its earliest missing delivery span first.
+/// All ordered delivery draws from one shared head. No retiring worker
+/// can strand a required cursor behind a later, backpressured tail.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Route {
     #[default]
     Independent,
     SequentialFold,
-    Ordered,
     Prefix,
 }
 
@@ -283,11 +282,7 @@ impl Frontier {
         file_limit: usize,
     ) -> Self {
         let route = if output.order_buffer().is_some() {
-            if output.has_row_limit() || output.segments().is_some() || file_limit != usize::MAX {
-                Route::Prefix
-            } else {
-                Route::Ordered
-            }
+            Route::Prefix
         } else if sequential {
             Route::SequentialFold
         } else {
@@ -352,14 +347,10 @@ impl Frontier {
             work,
             needs_grant,
         };
-        if step == RegionStep::RetryOpen {
+        if self.uses_prefix() {
+            state.prefix.offer_ready(entry.work, entry.needs_grant);
+        } else if step == RegionStep::RetryOpen {
             state.retries.push_back(entry);
-        } else if self.route == Route::Ordered {
-            let start = entry.work.context.placement.delivery().start;
-            let i = state
-                .queue
-                .partition_point(|other| other.work.context.placement.delivery().start <= start);
-            state.queue.insert(i, entry);
         } else if selected {
             state.queue.push_front(entry);
         } else if let (Some(order), Some(rank)) = (order, &entry.rank) {
@@ -429,6 +420,12 @@ impl Frontier {
         if state.closed {
             return;
         }
+        if self.uses_prefix() {
+            state.prefix.offer_run(run);
+            drop(state);
+            self.notify_waiters();
+            return;
+        }
         // Retire exhausted cursors when publishing successors. A single
         // worker may traverse the whole input without another steal attempt.
         while state.runs.last().is_some_and(|r| r.cursor.remaining() == 0) {
@@ -462,7 +459,7 @@ impl Frontier {
         let permit = self.reserve(visit.needs_grant, false)?;
         let mut work = queue.pop_front()?.work;
         if let Some(grant) = permit {
-            work.context.grant = Some(grant);
+            work.context.grant = Some(admission::FileGrant::Reserved(grant));
         }
         Some((work, self.hold(&mut state)))
     }
@@ -748,7 +745,10 @@ mod tests {
                 })));
                 let context = RegionContext {
                     placement: Placement::root(start, crate::plan::RowDomain::Exact(16), false),
-                    grant: frontier.reserve(true, false).unwrap(),
+                    grant: frontier
+                        .reserve(true, false)
+                        .unwrap()
+                        .map(super::admission::FileGrant::Reserved),
                     ..Default::default()
                 };
                 frontier.publish(

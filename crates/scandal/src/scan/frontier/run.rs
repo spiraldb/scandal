@@ -116,15 +116,7 @@ impl PartitionRun {
 
     fn new(source: Visits, context: RegionContext, seek_granularity: SeekGranularity) -> Self {
         let (count, is_lazy_parent) = match &source {
-            Visits::Children(seq) => {
-                // Only children which can themselves require a grant need discovery
-                // lanes. Descendant files are admitted when their own run is exposed.
-                let directly = match seq {
-                    RowSequence::Stored(children) => children.unopened_files() != 0,
-                    RowSequence::OnDemand(source) => source.may_open_files(),
-                };
-                (seq.region_count(), directly)
-            }
+            Visits::Children(seq) => (seq.region_count(), seq.may_open_files()),
             Visits::Spans { bounds, .. } => (bounds.len(), false),
         };
         Self {

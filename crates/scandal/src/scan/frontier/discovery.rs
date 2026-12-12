@@ -109,7 +109,7 @@ impl Frontier {
             return;
         }
         let (files, ready) = if let Some(RowSequence::Stored(children)) = run.source.children()
-            && children.unopened_files() < children.len()
+            && children.file_visits() < children.len()
         {
             let (files, ready): (Vec<_>, Vec<_>) = (first..end).partition(|&i| run.needs_grant(i));
             (

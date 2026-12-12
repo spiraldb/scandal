@@ -853,11 +853,8 @@ impl Worker {
 
     fn fail_operation(&mut self, err: VortexError) -> VortexError {
         self.flush_telemetry();
-        if self.fold_turn == FoldTurn::Bypass {
-            return err;
-        }
-        // Publish the first failed contribution before waking any peer.
-        // Cancellation alone cannot tell a host why the reduction stopped.
+        // Discovery, payload and reduction failures can all leave a hole
+        // no other worker can fill. Publish the cause before waking peers.
         let cause = self.shared.failure.get_or_init(|| err).clone();
         self.shared.cancel();
         self.abort_early();
@@ -903,6 +900,7 @@ impl Worker {
             || self.shared.output.has_row_limit()
             || (self.scheduling.coalesce_bytes.is_none()
                 && !self.shared.frontier.has_discovery()
+                && !self.shared.frontier.has_lazy_prefix()
                 && !self.local_runs.iter().any(|r| r.is_lazy_parent))
         {
             let _ = self.flush_io_if_dirty();
@@ -2298,29 +2296,7 @@ impl Worker {
         let Some(run) = self.shared.frontier.publish_run(run, true) else {
             return;
         };
-        // Within a run, the cursor already encodes visit order. Across
-        // runs only ordered output needs the earliest pioneer.
-        if self.shared.output.order_buffer().is_none() {
-            self.local_runs.push(run);
-            return;
-        }
-        let new_start = run.row_range(run.cursor.snapshot().0).map(|r| r.start);
-        let mut insert_at = self.local_runs.len();
-        if let Some(ns) = new_start {
-            while insert_at > 0 {
-                let existing = &self.local_runs[insert_at - 1];
-                let (claimed, end) = existing.cursor.snapshot();
-                if claimed < end
-                    && let Some(ex_range) = existing.row_range(claimed)
-                    && ex_range.start < ns
-                {
-                    insert_at -= 1;
-                } else {
-                    break;
-                }
-            }
-        }
-        self.local_runs.insert(insert_at, run);
+        self.local_runs.push(run);
     }
 }
 

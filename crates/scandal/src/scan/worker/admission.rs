@@ -131,9 +131,7 @@ impl Worker {
                 next = gap.end;
                 self.shared.output.mark_pruned(gap);
             }
-            if self.shared.frontier.uses_prefix() {
-                self.shared.frontier.advance_prefix(run, next);
-            }
+            self.shared.frontier.advance_prefix(run, next);
         }
         if !self.recheck_region(&mut context, &mut selection)? {
             self.shared.output.mark_pruned(child.placement.delivery());
@@ -151,6 +149,7 @@ impl Worker {
                 .into_view()
         });
         let plan = child.materialize(query.as_deref())?;
+        self.bind_placement(&mut context, selection.is_some(), &plan)?;
         if provisional && !plan.is_unopened_file() {
             context.grant = None;
         }

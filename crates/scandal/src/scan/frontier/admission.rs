@@ -89,6 +89,23 @@ impl SourcePosition {
     }
 }
 
+/// A file slot is provisional until its first in-file split. Descendants
+/// then share it, even through conservative virtual chunk descriptions.
+/// They must never wait for a second slot held by their own siblings.
+#[derive(Clone, Debug)]
+pub(crate) enum FileGrant {
+    Reserved(LazyScoutPermit),
+    InFile(LazyScoutPermit),
+}
+
+impl FileGrant {
+    pub(crate) fn permit(&self) -> &LazyScoutPermit {
+        match self {
+            Self::Reserved(g) | Self::InFile(g) => g,
+        }
+    }
+}
+
 /// Values inherited by visits, payloads, pending operations and stolen work.
 /// Only the evidence vector determines whether proofs need revalidation.
 #[derive(Clone, Debug, Default)]
@@ -104,7 +121,7 @@ pub(crate) struct RegionContext {
     /// within this particular visit when a dynamic proof advances.
     pub(crate) visit_offset: u64,
     pub(super) hints: Option<Arc<super::visits::ZoneHints>>,
-    pub(crate) grant: Option<LazyScoutPermit>,
+    pub(crate) grant: Option<FileGrant>,
     /// Retain a racing filter page only until its region is pruned or consumed.
     pub(crate) speculative: Option<Arc<crate::io::IoScope>>,
 }
@@ -160,14 +177,19 @@ impl PartitionRun {
         // A lazy manifest initially needs a file slot itself. Once it
         // reveals independent files, each child competes for its own slot.
         // Only partitions inside the same open file share its grant.
-        if self
-            .source
-            .children()
-            .is_some_and(RowSequence::may_open_files)
-        {
-            self.retained_evidence.grant = None;
-        }
-        self.grant = self.retained_evidence.grant.take().map(|grant| {
+        let permit = match self.retained_evidence.grant.take() {
+            Some(FileGrant::Reserved(_))
+                if self
+                    .source
+                    .children()
+                    .is_some_and(RowSequence::may_open_files) =>
+            {
+                None
+            }
+            Some(FileGrant::Reserved(grant) | FileGrant::InFile(grant)) => Some(grant),
+            None => None,
+        };
+        self.grant = permit.map(|grant| {
             Arc::new(Mutex::new(RunGrant {
                 remaining: self.grant_count(),
                 grant: Some(grant),
@@ -185,15 +207,16 @@ impl PartitionRun {
         context.partitioned = true;
         context.position.descend(physical);
         context.grant = match &self.grant {
-            None => permit,
+            None => permit.map(FileGrant::Reserved),
             Some(shared) => {
                 let mut run = shared.lock();
                 run.remaining -= 1;
-                if run.remaining == 0 {
+                let grant = if run.remaining == 0 {
                     run.grant.take()
                 } else {
                     run.grant.clone()
-                }
+                };
+                grant.map(FileGrant::InFile)
             }
         };
         context

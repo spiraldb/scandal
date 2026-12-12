@@ -20,10 +20,9 @@ struct Partitions {
     children: Box<[Arc<Plan>]>,
     domain: RowDomain,
     ends: Box<[u64]>,
-    /// Direct file visits determine which children need a grant at claim time.
+    /// Both files and manifests need a slot before descent. A manifest
+    /// returns its provisional slot when publishing independent children.
     files: Mask,
-    /// A manifest must release its grant even when files are several runs below it.
-    may_open_files: bool,
     may_require_nested_stage: bool,
     has_lazy_nodes: bool,
     preserves_physical_rows: bool,
@@ -53,15 +52,16 @@ impl Plan {
         }
     }
 
-    fn may_open_descendant_files(&self) -> bool {
+    fn may_open_files(&self) -> bool {
         match self {
             Self::RowSequence(seq) => seq.may_open_files(),
-            Self::Deleted { data, .. } | Self::Indexed { data, .. } => {
-                data.may_open_descendant_files()
+            Self::Deleted { data, .. } | Self::Indexed { data, .. } => data.may_open_files(),
+            Self::Lazy(node) => {
+                node.is_unopened_file()
+                    || node
+                        .file_layout()
+                        .is_some_and(|files| files.may_open_files())
             }
-            Self::Lazy(node) => node
-                .file_layout()
-                .is_some_and(|files| files.is_unopened_file() || files.may_open_descendant_files()),
             _ => false,
         }
     }
@@ -74,8 +74,7 @@ impl Plan {
         }
         let mut rows = 0_u64;
         let mut ends = Vec::with_capacity(children.len());
-        let files = Mask::from_iter(children.iter().map(|child| child.is_unopened_file()));
-        let mut may_open_files = false;
+        let files = Mask::from_iter(children.iter().map(|child| child.may_open_files()));
         let mut may_require_nested_stage = false;
         let mut has_lazy_nodes = false;
         let mut preserves_physical_rows = true;
@@ -90,15 +89,12 @@ impl Plan {
                 .ok_or_else(|| vortex_err!("partition {i} exceeds the u64 row domain"))?;
             exact &= domain.exact_count().is_some();
             ends.push(rows);
-            may_open_files =
-                may_open_files || files.true_count() != 0 || child.may_open_descendant_files();
             may_require_nested_stage |= child.may_require_nested_stage();
             has_lazy_nodes |= child.has_lazy_nodes();
             preserves_physical_rows &= child.preserves_physical_rows() && child.dtype() == &dtype;
         }
         let list = PartitionList(Arc::new(Partitions {
             files,
-            may_open_files,
             may_require_nested_stage,
             has_lazy_nodes,
             preserves_physical_rows,
@@ -166,7 +162,7 @@ impl PartitionList {
         self.0.has_lazy_nodes
     }
 
-    pub(crate) fn unopened_files(&self) -> usize {
+    pub(crate) fn file_visits(&self) -> usize {
         self.0.files.true_count()
     }
 
@@ -175,7 +171,7 @@ impl PartitionList {
     }
 
     pub(super) fn may_open_files(&self) -> bool {
-        self.0.may_open_files
+        self.file_visits() != 0
     }
 
     /// Scheduling offsets may be estimated. Only `ends` and `locate`

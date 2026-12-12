@@ -6,16 +6,20 @@ use crate::scan::planner::expansion::ZoneDemand;
 
 impl Worker {
     pub(super) fn visit_order(&self) -> Option<&PriorityOrder> {
-        self.priority_order
-            .as_ref()
-            .filter(|_| self.shared.output.order_buffer().is_none())
+        self.priority_order.as_ref()
     }
 
-    pub(super) fn resolve_placement(&self, visit: &mut Visit) -> VortexResult<()> {
-        let required = self.planner.request.needs().row_address
-            || visit.selection.is_some()
-            || !visit.context.evidence.is_empty();
-        visit.context.placement.resolve(&visit.plan, required)
+    /// Resolve each new physical input once, before it can be published.
+    /// A failed speculative open must leave the original descriptor intact.
+    pub(super) fn bind_placement(
+        &self,
+        context: &mut RegionContext,
+        selected: bool,
+        plan: &Plan,
+    ) -> VortexResult<()> {
+        let required =
+            self.planner.request.needs().row_address || selected || !context.evidence.is_empty();
+        context.placement.resolve(plan, required)
     }
 
     pub(super) fn recheck_region(
@@ -38,7 +42,6 @@ impl Worker {
         hold: DiscoveryHold,
         ahead: bool,
     ) -> VortexResult<()> {
-        self.resolve_placement(&mut visit)?;
         self.ensure_satisfaction_len(&mut visit.satisfaction);
         self.revalidate_satisfaction(&mut visit.satisfaction);
         let range = visit.context.placement.delivery();
@@ -96,7 +99,10 @@ impl Worker {
                     return Ok(());
                 }
                 Plan::Deleted { data, deletes } => {
-                    let count = data.require_row_count("positional deletes")?;
+                    let count = match visit.context.placement.count() {
+                        Some(rows) => rows,
+                        None => data.require_row_count("positional deletes")?,
+                    };
                     visit.plan = Arc::clone(data);
                     let selection = visit.selection.get_or_insert_with(|| Selection {
                         rows: RowSet::from_range(0..count),
@@ -124,6 +130,11 @@ impl Worker {
                 }
                 Plan::Indexed { data, evidence } => {
                     visit.plan = data.clone();
+                    // An index over an unresolved descriptor cannot prove
+                    // an empty input, even when its cost estimate is zero.
+                    if !data.has_exact_row_count() {
+                        continue;
+                    }
                     let bounds = evidence.zone_bounds();
                     let demand = ZoneDemand::choose(
                         data.row_count(),
@@ -196,7 +207,8 @@ impl Worker {
         if !pending_deletes && lazy.discovery().is_some() {
             // A descriptor can reject the region before a required open.
             // Speculation does not bind the query or commit a proof.
-            if !whole || !ahead || self.shared.output.order_buffer().is_some() {
+            let speculative = whole && ahead && self.shared.output.order_buffer().is_none();
+            if !speculative {
                 let query = self.planner.lazy_scan_query(
                     lazy.dtype(),
                     &visit.satisfaction,
@@ -208,7 +220,6 @@ impl Worker {
                     return Ok(());
                 }
             }
-            let speculative = whole && ahead && self.shared.output.order_buffer().is_none();
             let task = self.open_metadata(lazy.clone(), speculative);
             let step = if speculative {
                 LazyStep::Prefetch
@@ -304,7 +315,7 @@ impl Worker {
                 .placement
                 .check_discovery(&visit.plan, files)?;
             visit.plan = files.clone();
-            self.resolve_placement(&mut visit)?;
+            self.bind_placement(&mut visit.context, visit.selection.is_some(), &visit.plan)?;
             self.shared.frontier.publish(visit, None);
             return Ok(());
         }

@@ -7,6 +7,8 @@ use vortex_error::vortex_err;
 #[derive(Debug)]
 struct SelectedGroups(IoBlockingLazy);
 
+mod ordered;
+
 impl LazyNode for SelectedGroups {
     fn is_unopened_file(&self) -> bool {
         false
@@ -113,6 +115,7 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
 struct Descriptor {
     inner: Arc<Plan>,
     decision: PruneDecision,
+    exact: bool,
 }
 
 impl LazyNode for Descriptor {
@@ -120,10 +123,10 @@ impl LazyNode for Descriptor {
         Some(self)
     }
     fn row_count(&self) -> u64 {
-        4
+        if self.exact { 4 } else { 0 }
     }
     fn has_exact_row_count(&self) -> bool {
-        true
+        self.exact
     }
     fn dtype(&self) -> &DType {
         self.inner.dtype()
@@ -162,6 +165,7 @@ fn selected_descriptor(decision: PruneDecision, rows: usize) -> VortexResult<Vec
     let file = Descriptor {
         inner: leaf(&[10, 20, 30, 40][..rows]),
         decision,
+        exact: true,
     };
     let input = Arc::new(Plan::Deleted {
         data: Arc::new(Plan::Lazy(Arc::new(file))),
@@ -243,6 +247,7 @@ fn prefix_keeps_the_next_claim_until_demand_checks_its_seams() -> VortexResult<(
         }
         let scan = builder.start();
         let mut worker = scan.worker();
+        let mut peer = scan.worker();
         let mut rows = 0;
         let mut outcome = None;
         for _ in 0..16 {
@@ -266,6 +271,7 @@ fn prefix_keeps_the_next_claim_until_demand_checks_its_seams() -> VortexResult<(
         } else {
             let error = outcome.unwrap_err();
             assert!(error.to_string().contains("invalid span"), "{error}");
+            assert!(matches!(peer.step(),Err(e) if e.to_string().contains("invalid span")));
         }
     }
     Ok(())

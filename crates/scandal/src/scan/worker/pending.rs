@@ -62,6 +62,11 @@ impl Worker {
                                     .placement
                                     .check_discovery(&visit.plan, &plan)?;
                             }
+                            self.bind_placement(
+                                &mut visit.context,
+                                visit.selection.is_some(),
+                                &plan,
+                            )?;
                             Ok(plan)
                         });
                         visit.plan = match result {
@@ -71,7 +76,6 @@ impl Worker {
                             }
                             result => result?,
                         };
-                        self.resolve_placement(&mut visit)?;
                         if visit.plan.is_proven_empty() {
                             if let LazyStep::Expand(Some(meta)) = step {
                                 self.maybe_enqueue_empty_result_cache(meta);

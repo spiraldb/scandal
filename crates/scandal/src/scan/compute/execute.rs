@@ -52,7 +52,12 @@ impl ComputeWork {
             ComputeTask::Partial(work) => return work.execute(self.row_start, exec_ctx),
         };
 
-        let grant = state.lease.lease_evidence.grant.clone();
+        let grant = state
+            .lease
+            .lease_evidence
+            .grant
+            .as_ref()
+            .map(|g| Arc::clone(g.permit()));
         let outcome = match kind {
             ComputeKind::FilterStep {
                 order,

@@ -1,7 +1,9 @@
 use super::*;
 use crate::format::ScanNeeds;
+use crate::plan::RowSequence;
+use crate::scan::{DriveStep, InlineExecutor, PartitionRun};
+
 mod traversal;
-use crate::scan::{DriveStep, InlineExecutor};
 
 /// A directory knows the number of visits but no physical offsets.
 #[derive(Debug)]
@@ -83,6 +85,19 @@ fn deferred_visits_use_child_local_extents_and_delete_positions() -> VortexResul
             let scan = Scan::open(deferred.clone(), request(&deferred), OrderMode::Unordered)?;
             assert_eq!(values(&scan)?, expected);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn reverse_directory_visits_do_not_require_root_row_addresses() -> VortexResult<()> {
+    let children = vec![leaf(&[1]), leaf(&[2, 3])];
+    let sequence = RowSequence::OnDemand(Arc::new(Deferred::new(children.clone(), true)));
+    let run = PartitionRun::from_sequence(0, &sequence, true, SeekGranularity::Row);
+    for (i, expected) in children.iter().rev().enumerate() {
+        let (local, plan) = run.materialize_child(i, None)?.unwrap();
+        assert!(Arc::ptr_eq(&plan, expected));
+        assert_eq!(local, 0..expected.row_count());
     }
     Ok(())
 }

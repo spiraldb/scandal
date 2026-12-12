@@ -1,0 +1,252 @@
+//! Ordered discovery must leave a path to the earliest outstanding row.
+use super::*;
+
+fn groups(scheduler: &IoScheduler, i: usize) -> Arc<Plan> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let object = scheduler.register(ObjectSpec::nvme(format!("mem://groups/{i}"), Some(16)));
+    Arc::new(Plan::Lazy(Arc::new(SelectedGroups(IoBlockingLazy {
+        split: true,
+        object,
+        dtype,
+    }))))
+}
+
+fn complete(scheduler: &IoScheduler, read: PhysicalRead) {
+    scheduler.complete(
+        read.id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::zeroed(16)),
+            None,
+        )),
+    );
+}
+
+fn drain(scan: &Scan, worker: &mut crate::scan::Worker) -> VortexResult<Vec<i64>> {
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    let mut actual = Vec::new();
+    for _ in 0..100 {
+        match worker.step()? {
+            Progress::Batch(batch) => {
+                let fields = batch.execute::<StructArray>(&mut ctx)?;
+                let x = fields
+                    .unmasked_field(0)
+                    .clone()
+                    .execute::<PrimitiveArray>(&mut ctx)?;
+                actual.extend_from_slice(x.as_slice::<i64>());
+            }
+            Progress::Done => {
+                assert_eq!(scan.admission().active_file_count, 0);
+                assert_eq!(scan.admission().scheduler.submitted_bytes, 0);
+                return Ok(actual);
+            }
+            Progress::Blocked(_) | Progress::Yield => {}
+        }
+        let mut reads = Vec::new();
+        scan.scheduler().take_reads(16, &mut reads);
+        for read in reads {
+            complete(scan.scheduler(), read);
+        }
+    }
+    panic!("no path to the next row")
+}
+
+#[test]
+fn retiring_the_first_reader_with_a_full_reorder_buffer() -> VortexResult<()> {
+    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let children: Vec<_> = (0..8).map(|i| groups(&scheduler, i)).collect();
+        let input = Plan::from_partitions(children[0].dtype().clone(), children);
+        let scan =
+            Scan::builder_with_scheduler(input.clone(), request(&input), scheduler.clone(), mode)?
+                .with_options(ScanOptions::new().with_max_concurrent_lazy_scouts(1))
+                .start();
+        let mut owner = scan.worker();
+        let mut peer = scan.worker();
+        let buffer = owner.shared.output.order_buffer().unwrap().clone();
+        buffer.set_reorder_ceiling_bytes(1);
+        let mut reads = Vec::new();
+        assert!(matches!(owner.step()?, Progress::Blocked(_)));
+        assert_eq!(scheduler.take_reads(8, &mut reads), 1);
+        let first = reads.pop().unwrap();
+        assert!(matches!(peer.step()?, Progress::Blocked(_)));
+        assert_eq!(scheduler.take_reads(8, &mut reads), 1);
+        complete(&scheduler, reads.pop().unwrap());
+        for _ in 0..8 {
+            assert!(matches!(
+                peer.step()?,
+                Progress::Yield | Progress::Blocked(_)
+            ));
+            if buffer.buffered_bytes() > 0 {
+                break;
+            }
+        }
+        assert!(buffer.buffered_bytes() >= buffer.reorder_ceiling_bytes());
+        assert_eq!(buffer.next_expected_row(), 0);
+        drop(owner);
+        complete(&scheduler, first);
+        let expected = if mode == OrderMode::Reverse {
+            [20, 10]
+        } else {
+            [10, 20]
+        };
+        assert_eq!(drain(&scan, &mut peer)?, expected.repeat(8));
+    }
+    Ok(())
+}
+
+/// A manifest can know its single physical seam more precisely than
+/// the descriptor it materializes. The default file hint is conservative.
+#[derive(Debug)]
+struct OneChild(Arc<Plan>, u64);
+
+impl PartitionSource for OneChild {
+    fn region_count(&self) -> usize {
+        1
+    }
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
+    }
+    fn dtype(&self) -> &DType {
+        self.0.dtype()
+    }
+    fn materialize(&self, i: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        assert_eq!(i, 0);
+        Ok(self.0.clone())
+    }
+}
+
+impl PartitionIndex for OneChild {
+    fn row_count(&self) -> u64 {
+        self.1
+    }
+    fn child_row_range(&self, i: usize) -> Range<u64> {
+        assert_eq!(i, 0);
+        0..self.1
+    }
+}
+
+#[test]
+fn ancestor_seam_survives_wrapped_estimated_zero_until_file_open() -> VortexResult<()> {
+    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+        let file = Arc::new(Plan::Lazy(Arc::new(Descriptor {
+            inner: leaf(&[10, 20, 30, 40]),
+            decision: PruneDecision::Keep,
+            exact: false,
+        })));
+        let indexed = Arc::new(Plan::Indexed {
+            data: file.clone(),
+            evidence: Arc::new(FixedI64ZoneSource { zones: Vec::new() }),
+        });
+        for child in [file, indexed] {
+            let input = Arc::new(Plan::Deleted {
+                data: Plan::from_partition_source(Arc::new(OneChild(child, 4))),
+                deletes: Arc::new(StaticDeleteSource(RowSet::from_range(1..3))),
+            });
+            assert_eq!(
+                values(&Scan::open(input.clone(), request(&input), mode)?)?,
+                [10, 40]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Chunk(Arc<Plan>);
+impl LazyNode for Chunk {
+    fn is_unopened_file(&self) -> bool {
+        false
+    }
+    fn row_count(&self) -> u64 {
+        self.0.row_count()
+    }
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+    fn dtype(&self) -> &DType {
+        self.0.dtype()
+    }
+    fn expand<'a>(
+        &'a self,
+        _: &'a ScanRequest,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        ready(Ok(self.0.clone())).boxed()
+    }
+}
+
+#[test]
+fn nested_chunk_cannot_wait_for_its_own_file_grant() -> VortexResult<()> {
+    for mode in [
+        OrderMode::RowOrdered,
+        OrderMode::Reverse,
+        OrderMode::Unordered,
+    ] {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let children: Vec<_> = (0..2)
+            .map(|i| {
+                let directory =
+                    Plan::from_partition_source(Arc::new(OneChild(groups(&scheduler, i), 2)));
+                Arc::new(Plan::Lazy(Arc::new(Chunk(directory))))
+            })
+            .collect();
+        let inner = Plan::from_partitions(children[0].dtype().clone(), children);
+        let input = Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
+            dtype: inner.dtype().clone(),
+            inner,
+            recorded_filters: Arc::default(),
+        })));
+        let scan =
+            Scan::builder_with_scheduler(input.clone(), request(&input), scheduler.clone(), mode)?
+                .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+                .start();
+        let mut worker = scan.worker();
+        assert!(matches!(worker.step()?, Progress::Blocked(_)));
+        assert_eq!(scan.admission().active_file_count, 1);
+        let mut actual = drain(&scan, &mut worker)?;
+        actual.sort_unstable();
+        assert_eq!(actual, [10, 10, 20, 20]);
+        assert_eq!(scan.admission().peak_file_count, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn wrappers_compete_for_the_same_opening_capacity() -> VortexResult<()> {
+    for mode in [OrderMode::Unordered, OrderMode::RowOrdered] {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let children: Vec<_> = (0..32)
+            .map(|i| {
+                Arc::new(Plan::Indexed {
+                    data: groups(&scheduler, i),
+                    evidence: Arc::new(FixedI64ZoneSource { zones: Vec::new() }),
+                })
+            })
+            .collect();
+        let input = Plan::from_partitions(children[0].dtype().clone(), children);
+        let scan =
+            Scan::builder_with_scheduler(input.clone(), request(&input), scheduler.clone(), mode)?
+                .with_options(ScanOptions::new().with_max_concurrent_lazy_scouts(2))
+                .start();
+        let mut worker = scan.worker();
+        let mut reads = Vec::new();
+        assert!(matches!(
+            worker.step()?,
+            Progress::Blocked(_) | Progress::Yield
+        ));
+        assert!((1..=2).contains(&scheduler.take_reads(32, &mut reads)));
+        scan.cancel();
+        for read in reads {
+            complete(&scheduler, read);
+        }
+        assert!(matches!(worker.step()?, Progress::Done));
+        assert_eq!(scan.admission().scheduler.submitted_bytes, 0);
+    }
+    Ok(())
+}

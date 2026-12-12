@@ -365,13 +365,7 @@ impl BoundScan {
         } = self;
         let reduction = request.blueprint().is_reduction();
         let file_limit = config.options.max_scan_lazy_scouts;
-        let output = OutputControl::new(
-            &shape,
-            reduction,
-            &scheduler,
-            file_limit != usize::MAX,
-            segment_ends,
-        );
+        let output = OutputControl::new(&shape, reduction, &scheduler, segment_ends);
         let frontier = shape.frontier(&request, config.index.take(), &output, file_limit);
         let mut work = Work::configured(frontier, request, scheduler, output, config);
         work.partials = partials;
@@ -390,7 +384,6 @@ impl OutputControl {
         shape: &ScanShape,
         is_reduction: bool,
         scheduler: &IoScheduler,
-        file_cap: bool,
         segment_ends: Option<Arc<[u64]>>,
     ) -> Self {
         let total_rows = shape.root.row_count();
@@ -406,9 +399,7 @@ impl OutputControl {
             let buffer = OrderBuffer::new(total_rows, requested_limit);
             // Reordering is optional. Respect small host grants, while the
             // earliest required span remains eligible even at zero headroom.
-            if (requested_limit.is_some() || file_cap || segment_ends.is_some())
-                && let Some(budget) = scheduler.budget()
-            {
+            if let Some(budget) = scheduler.budget() {
                 buffer.set_reorder_ceiling_bytes(
                     buffer.reorder_ceiling_bytes().min(budget.capacity_bytes()),
                 );

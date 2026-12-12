@@ -9,6 +9,7 @@ use vortex_error::{VortexResult, vortex_bail};
 pub(crate) enum Placement {
     #[default]
     Pending,
+    ReversePending,
     Local(RowSpan),
     Root {
         span: RowSpan,
@@ -19,7 +20,11 @@ pub(crate) enum Placement {
 impl Placement {
     pub(crate) fn root(start: u64, domain: RowDomain, reverse: bool) -> Self {
         let Some(count) = domain.exact_count() else {
-            return Self::Pending;
+            return if reverse {
+                Self::ReversePending
+            } else {
+                Self::Pending
+            };
         };
         let span = RowSpan::new(start..start.saturating_add(count));
         Self::Root {
@@ -28,16 +33,16 @@ impl Placement {
         }
     }
 
-    pub(super) fn count(self) -> Option<u64> {
+    pub(crate) fn count(self) -> Option<u64> {
         match self {
-            Self::Pending => None,
+            Self::Pending | Self::ReversePending => None,
             Self::Root { span, .. } | Self::Local(span) => Some(span.row_count()),
         }
     }
 
     pub(crate) fn physical(self) -> Range<u64> {
         match self {
-            Self::Pending => 0..0,
+            Self::Pending | Self::ReversePending => 0..0,
             Self::Root { span, .. } | Self::Local(span) => span.rows(),
         }
     }
@@ -57,10 +62,11 @@ impl Placement {
     pub(super) fn reversed(self) -> bool {
         matches!(
             self,
-            Self::Root {
-                reverse: Some(_),
-                ..
-            }
+            Self::ReversePending
+                | Self::Root {
+                    reverse: Some(_),
+                    ..
+                }
         )
     }
 
@@ -69,7 +75,7 @@ impl Placement {
             return Ok(Self::Pending);
         };
         let parent = match self {
-            Self::Pending => vortex_bail!("partition has no placed parent"),
+            Self::Pending | Self::ReversePending => vortex_bail!("partition has no placed parent"),
             Self::Root { span, .. } | Self::Local(span) => span,
         };
         if local.rows().end > parent.row_count() {
@@ -101,12 +107,15 @@ impl Placement {
     /// without positional demand may instead start a new local domain.
     pub(crate) fn resolve(&mut self, plan: &Plan, required: bool) -> VortexResult<()> {
         let count = plan.row_domain().exact_count();
-        if count.is_none()
-            && self.count().is_some()
-            && matches!(plan,Plan::Lazy(node) if node.discovery().is_some())
-        {
-            // The exact directory span remains in force until metadata arrives.
-            return Ok(());
+        if count.is_none() && self.count().is_some() {
+            // Transparent wrappers cannot weaken an exact directory span.
+            let mut descriptor = plan;
+            while let Plan::Indexed { data, .. } | Plan::Deleted { data, .. } = descriptor {
+                descriptor = data.as_ref();
+            }
+            if matches!(descriptor,Plan::Lazy(node) if node.discovery().is_some()) {
+                return Ok(());
+            }
         }
         if count == Some(0) {
             return Ok(());

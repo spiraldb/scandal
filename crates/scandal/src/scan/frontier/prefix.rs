@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::{Arc, Weak};
 
-use super::{DiscoveryHold, Frontier, FrontierState, LazyScoutPermit, PartitionRun, Visit};
+use super::{DiscoveryHold, Frontier, LazyScoutPermit, PartitionRun, Visit};
 
 #[derive(Debug)]
 pub(crate) enum PrefixWork {
@@ -60,33 +60,42 @@ impl PrefixQueue {
     }
 }
 
-impl FrontierState {
-    /// Only ordered scans call this. Other scans keep the DFS queue
-    /// and bisect-on-steal policy, without paying for a heap or ordered comparisons.
-    fn index_new_work(&mut self) {
-        for visit in self.queue.drain(..) {
-            let item = visit.work;
-            let start = item.context.placement.delivery().start;
-            self.prefix.unclaimed += 1;
-            self.prefix
-                .push(start, PrefixWork::Ready(Box::new(item), visit.needs_grant));
-        }
-        for run in self.runs.drain(..) {
-            let (first, end) = run.cursor.snapshot();
-            let count = end - first;
-            if count == 0 {
-                continue;
-            }
-            // Selection may skip a prefix. Its start is known without
-            // invoking a format callback while holding the frontier lock.
-            let start = run.first_start();
-            self.prefix.unclaimed += count as u128;
-            self.prefix.push(start, PrefixWork::Run(run, first));
+impl PrefixQueue {
+    pub(super) fn offer_ready(&mut self, item: Visit, needs_grant: bool) {
+        let start = item.context.placement.delivery().start;
+        self.unclaimed += 1;
+        self.push(start, PrefixWork::Ready(Box::new(item), needs_grant));
+    }
+
+    pub(super) fn offer_run(&mut self, run: Arc<PartitionRun>) {
+        let (first, end) = run.cursor.snapshot();
+        if first < end {
+            self.unclaimed += (end - first) as u128;
+            self.push(run.first_start(), PrefixWork::Run(run, first));
         }
     }
 }
 
 impl Frontier {
+    /// Lookahead can also start before the first payload has supplied
+    /// a coalescing profile. Inspect the same head the next turn would claim.
+    pub(in crate::scan) fn has_lazy_prefix(&self) -> bool {
+        if !self.uses_prefix() {
+            return false;
+        }
+        self.state
+            .lock()
+            .prefix
+            .heads
+            .peek()
+            .is_some_and(|head| match &head.work {
+                PrefixWork::Ready(visit, _) => {
+                    matches!(visit.plan.as_ref(), crate::plan::Plan::Lazy(_))
+                }
+                PrefixWork::Run(run, _) => run.is_lazy_parent,
+            })
+    }
+
     pub(crate) fn take_prefix(
         self: &Arc<Self>,
         expected: u64,
@@ -97,7 +106,6 @@ impl Frontier {
         let pioneer;
         let (work, permit, hold) = {
             let mut state = self.state.lock();
-            state.index_new_work();
             if !allows(state.prefix.heads.peek()?.start) {
                 return None;
             }
@@ -124,7 +132,7 @@ impl Frontier {
             if let PrefixWork::Ready(item, _) = &mut head.work
                 && let Some(grant) = permit.take()
             {
-                item.context.grant = Some(grant);
+                item.context.grant = Some(super::admission::FileGrant::Reserved(grant));
             }
             state.prefix.unclaimed -= 1;
             (head.work, permit, self.hold(&mut state))
@@ -290,7 +298,10 @@ mod tests {
 
         // Restrict the real ordered run to the final three children. The
         // successor publication must carry the head across the 32-bit boundary.
-        let frontier = Arc::new(Frontier::new());
+        let frontier = Arc::new(Frontier {
+            route: super::super::Route::Prefix,
+            ..Default::default()
+        });
         let (ordered, _) = PartitionRun::from_sequence(
             0,
             &RowSequence::OnDemand(Arc::new(VirtualChunks)),
