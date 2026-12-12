@@ -12,6 +12,8 @@ use crate::plan::{ConjunctSatisfaction, IndexEvidence, RowSet, ZoneBounds};
 
 #[derive(Debug)]
 pub(in crate::scan) struct EvidenceProgress {
+    // Dense storage is justified only after the first actual rejection.
+    zone_count: usize,
     rejected: Vec<Option<ProofStrength>>,
     remaining: usize,
     satisfied: Vec<Option<Mask>>,
@@ -31,7 +33,8 @@ pub(in crate::scan) struct RegionDecision {
 impl EvidenceProgress {
     pub(in crate::scan) fn new(zones: usize, conjuncts: usize) -> Self {
         Self {
-            rejected: vec![None; zones],
+            zone_count: zones,
+            rejected: Vec::new(),
             remaining: zones,
             satisfied: vec![None; conjuncts],
             candidates: None,
@@ -58,7 +61,7 @@ impl EvidenceProgress {
         let Some(candidates) = &self.candidates else {
             return false;
         };
-        self.remaining < self.rejected.len()
+        self.remaining < self.zone_count
             && !self.rejected.iter().enumerate().any(|(z, rejection)| {
                 rejection.is_none()
                     && bounds
@@ -68,8 +71,11 @@ impl EvidenceProgress {
     }
 
     pub(in crate::scan) fn falsify(&mut self, mask: &Mask, strength: ProofStrength) {
-        if mask.len() != self.rejected.len() || mask.true_count() == 0 {
+        if mask.len() != self.zone_count || mask.true_count() == 0 {
             return;
+        }
+        if self.rejected.is_empty() {
+            self.rejected.resize(self.zone_count, None);
         }
         for (z, slot) in self.rejected.iter_mut().enumerate() {
             if slot.is_none() && mask.value(z) {
@@ -80,7 +86,7 @@ impl EvidenceProgress {
     }
 
     pub(in crate::scan) fn satisfy(&mut self, idx: usize, mask: Mask, strength: ProofStrength) {
-        if strength == ProofStrength::Static && mask.len() == self.rejected.len() {
+        if strength == ProofStrength::Static && mask.len() == self.zone_count {
             self.satisfied[idx] = Some(mask);
         }
     }
@@ -107,7 +113,7 @@ impl EvidenceProgress {
             IndexEvidence::Unknown => return,
             IndexEvidence::Candidates(rows) => rows,
             IndexEvidence::Exact(rows) => {
-                self.satisfied[idx] = Some(Mask::new_true(self.rejected.len()));
+                self.satisfied[idx] = Some(Mask::new_true(self.zone_count));
                 rows
             }
         };
@@ -116,6 +122,16 @@ impl EvidenceProgress {
             Some(previous) => previous.intersect(&rows),
             None => rows,
         });
+    }
+
+    pub(in crate::scan) fn unchanged(&self) -> bool {
+        self.rejected.is_empty()
+            && self.candidates.is_none()
+            && self
+                .satisfied
+                .iter()
+                .flatten()
+                .all(|mask| mask.true_count() == 0)
     }
 
     /// Decide against the current live rows, which can narrow while probes run.
@@ -131,7 +147,8 @@ impl EvidenceProgress {
         let mut live = Vec::with_capacity(bounds.len());
         let narrowed = self.candidates.as_ref().map(|c| active.intersect(c));
         let candidates = narrowed.as_ref().unwrap_or(active);
-        for (z, reason) in self.rejected.into_iter().enumerate() {
+        for z in 0..self.zone_count {
+            let reason = self.rejected.get(z).copied().flatten();
             let Some(span) = bounds.range(z) else {
                 // Only checked bounds reach planning.
                 unreachable!("missing physical zone");

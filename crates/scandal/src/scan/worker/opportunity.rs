@@ -213,11 +213,9 @@ impl Worker {
                 continue;
             };
             let (overlap, retained_evidence) = match pending {
-                PendingEvidence::Scout {
-                    overlap,
-                    retained_evidence,
-                    ..
-                } => (overlap, retained_evidence),
+                PendingEvidence::Scout { overlap, lease, .. } => {
+                    (overlap, &mut lease.lease_evidence)
+                }
                 PendingEvidence::Lease { overlap, state, .. } => {
                     (overlap, &mut state.lease.lease_evidence)
                 }

@@ -37,11 +37,6 @@ impl Worker {
             }
             // Keep one mask and proof set until a partition is actually claimed.
             // An ordered LIMIT may never need the rest of the selected children.
-            let priority = if self.output.order_buffer().is_none() {
-                self.priority_order.as_ref()
-            } else {
-                None
-            };
             let (run, covered) = PartitionRun::from_sequence(
                 row_range.start,
                 sequence,
@@ -56,9 +51,8 @@ impl Worker {
                 self.output.mark_pruned(covered.end..row_range.end);
             }
             let run = run
-                .prioritized(priority)
                 .with_satisfaction(satisfaction.iter().cloned().collect())
-                .with_retained_evidence(retained_evidence.clone());
+                .bind_region(retained_evidence.clone(), self.visit_order());
             self.adopt_partition_run(Arc::new(run));
             return Ok(());
         }

@@ -3,6 +3,7 @@
 use super::opportunity::Overlap;
 use super::*;
 use crate::compile::evidence::ProofBatch;
+use crate::scan::planner::expansion::ZoneDemand;
 use crate::scan::planner::fields::FieldDemand;
 use crate::scan::planner::{EvidenceBinding, EvidenceScope};
 use crate::scan::scheduling::{EvidencePlan, EvidenceQueue, IndexProbe};
@@ -29,8 +30,15 @@ pub(super) struct DeferredPath {
     plan: EvidencePlan,
 }
 
+#[derive(Debug)]
+pub(super) struct IndexScope {
+    pub(super) source: Arc<dyn EvidenceSource>,
+    pub(super) bounds: ZoneBounds,
+    pub(super) generations: Option<SmallVec<[u64; 4]>>,
+}
+
 pub(super) enum Acquisition {
-    Ready(EvidenceProgress),
+    Ready(Option<EvidenceProgress>),
     Pending {
         task: NodeTask<VortexResult<EvidenceProgress>>,
         bytes: usize,
@@ -216,16 +224,44 @@ impl Worker {
         Ok(())
     }
 
-    /// A scout and a selected lease have the same legal evidence. The caller
-    /// owns only the continuation to run once the region is resolved.
-    pub(super) fn acquire_region(
-        &mut self,
+    /// Bind before polling. Residency is checked at completion because
+    /// acquisition itself may make a cold source available for rechecks.
+    pub(super) fn index_scope(
+        &self,
         source: &Arc<dyn EvidenceSource>,
-        data: &Plan,
-        bounds: &ZoneBounds,
-        live_rows: &RowSet,
+        bounds: ZoneBounds,
+    ) -> IndexScope {
+        IndexScope {
+            source: source.clone(),
+            bounds,
+            generations: (!self.output.is_reverse_rows()
+                && self.planner.has_any_dynamic_conjunct())
+            .then(|| self.current_dyn_gens()),
+        }
+    }
+
+    pub(super) fn acquire_index(
+        &mut self,
+        lease: &Lease,
+        index: &IndexScope,
         satisfaction: &[ConjunctSatisfaction],
+        demand: ZoneDemand,
     ) -> VortexResult<Acquisition> {
+        let IndexScope { source, bounds, .. } = index;
+        if demand != ZoneDemand::Evaluate {
+            // Pure projection needs neither a rejection vector nor a live
+            // mask. Ranking can consult a sparse subset of the facts later.
+            return Ok(Acquisition::Ready(
+                self.planner.request.blueprint.is_reduction().then(|| {
+                    EvidenceProgress::new(
+                        bounds.len(),
+                        self.planner.request.blueprint.conjuncts.len(),
+                    )
+                }),
+            ));
+        }
+        let data = lease.plan.as_ref();
+        let live_rows = &lease.live_rows;
         self.refresh_all_dynamic_proofs();
         let n = self.planner.request.blueprint.conjuncts.len();
         let mut progress = EvidenceProgress::new(bounds.len(), n);
@@ -254,7 +290,7 @@ impl Worker {
             if zone_cost == EvidenceCost::InMemory {
                 self.consume_resident_proofs(idx, &mut binding, &mut batch, &mut progress)?;
                 if progress.exhausted() {
-                    return Ok(Acquisition::Ready(progress));
+                    return Ok(Acquisition::Ready(Some(progress)));
                 }
                 if progress.proven(idx) {
                     continue;
@@ -265,11 +301,11 @@ impl Worker {
             pending.push(idx, plan);
         }
         if pending.is_empty() {
-            return Ok(Acquisition::Ready(progress));
+            return Ok(Acquisition::Ready(Some(progress)));
         }
         progress.restrict_acquisition(live_rows, data.row_count());
         if progress.exhausted_in(bounds) {
-            return Ok(Acquisition::Ready(progress));
+            return Ok(Acquisition::Ready(Some(progress)));
         }
         let bytes = pending.bytes();
         let task = self.evidence_task(

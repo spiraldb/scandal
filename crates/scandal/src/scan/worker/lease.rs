@@ -1,6 +1,7 @@
 //! Refine a lease through wrappers and splits before choosing its first execution phase.
 
 use super::*;
+use crate::scan::planner::expansion::ZoneDemand;
 use crate::scan::planner::fields::FieldDemand;
 
 impl Worker {
@@ -23,6 +24,14 @@ impl Worker {
             &state.lease.lease_evidence,
             state.lease.has_opaque_deletes,
         )
+    }
+
+    /// The lease can publish a run synchronously. Until then the last
+    /// scout still owns discovery, so peers must not observe exhaustion.
+    pub(super) fn lease_from_scout(&mut self, state: LeaseState) -> VortexResult<()> {
+        let result = self.start_lease(state);
+        self.frontier.finish_scout();
+        result
     }
 
     pub(super) fn start_lease(&mut self, mut state: LeaseState) -> VortexResult<()> {
@@ -90,31 +99,18 @@ impl Worker {
                     if bounds.is_empty() || !bounds.covers_plan(data) {
                         continue;
                     }
-                    let acquisition = self.acquire_region(
-                        evidence,
-                        data,
-                        &bounds,
-                        &state.lease.live_rows,
-                        &state.satisfaction,
-                    )?;
-                    if !self.output.is_reverse_rows()
-                        && self.planner.has_any_dynamic_conjunct()
-                        && evidence.zone_stat_cost() == EvidenceCost::InMemory
-                    {
-                        state.lease.lease_evidence.evidence.push(RetainedEvidence {
-                            source: Arc::clone(evidence),
-                            base_row_offset: state.lease.row_range.start,
-                            evaluated_dyn_gens: self.current_dyn_gens(),
-                        });
-                    }
+                    let demand = ZoneDemand::choose(
+                        data.row_count(),
+                        bounds.len(),
+                        self.output.order_buffer().is_some(),
+                        || self.has_unsatisfied_conjuncts(&state.satisfaction),
+                    );
+                    let index = self.index_scope(evidence, bounds);
+                    let acquisition =
+                        self.acquire_index(&state.lease, &index, &state.satisfaction, demand)?;
                     match acquisition {
                         evidence::Acquisition::Ready(progress) => {
-                            let Some(next) = self.apply_lease_evidence(
-                                state,
-                                evidence.as_ref(),
-                                &bounds,
-                                progress,
-                            )?
+                            let Some(next) = self.apply_lease_evidence(state, index, progress)?
                             else {
                                 return Ok(());
                             };
@@ -126,10 +122,9 @@ impl Worker {
                             overlap,
                         } => {
                             let pending = PendingEvidence::Lease {
-                                evidence: Arc::clone(evidence),
+                                index,
                                 overlap,
                                 state,
-                                bounds,
                                 task,
                             };
                             self.poll_pending_evidence_slot(pending, bytes)?;
@@ -177,6 +172,16 @@ impl Worker {
                 }
                 _ => break,
             }
+        }
+
+        if let Some(order) = self.visit_order()
+            && let Some(run) = PartitionRun::ranked_spans(&mut state.lease, order)?
+        {
+            self.adopt_partition_run(Arc::new(
+                run.with_satisfaction(state.satisfaction)
+                    .with_retained_evidence(state.lease.lease_evidence),
+            ));
+            return Ok(());
         }
 
         if state.span_guard.is_none()

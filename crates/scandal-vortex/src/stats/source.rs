@@ -266,6 +266,19 @@ impl VortexZoneSource {
 }
 
 impl EvidenceSource for VortexZoneSource {
+    fn visit_bounds(&self, req: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+        let base = self.zone_base_idx?;
+        let stats = self.cached_zone_stats.get()?;
+        if !req.pure_field_path()?.parts().is_empty()
+            || req.input.as_ref()?.dtype() != &self.col_dtype
+        {
+            return None;
+        }
+        req.visit_bounds(&self.zone_bounds(), zones, |z| {
+            stats.get(base.checked_add(z)?)
+        })
+    }
+
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.zone_len,
@@ -755,6 +768,12 @@ impl VortexFileZoneSource {
 }
 
 impl EvidenceSource for VortexFileZoneSource {
+    fn visit_bounds(&self, req: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+        self.resident_zone_facts(req.input.as_ref())
+            .ok()??
+            .visit_bounds(req, &self.zone_bounds(), zones)
+    }
+
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.row_count.max(1),

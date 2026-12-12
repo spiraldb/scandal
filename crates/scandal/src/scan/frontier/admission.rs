@@ -48,6 +48,10 @@ impl Drop for RegionGrant {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RegionContext {
     pub(crate) evidence: SmallVec<[RetainedEvidence; 1]>,
+    /// A ranked span keeps its owner's row origin. Credit only zone starts
+    /// within this particular visit when a dynamic proof advances.
+    pub(crate) visit_offset: u64,
+    pub(super) hints: Option<Arc<super::visits::ZoneHints>>,
     pub(crate) grant: Option<LazyScoutPermit>,
     /// Retain a racing filter page only until its region is pruned or consumed.
     pub(crate) speculative: Option<Arc<crate::io::IoScope>>,
@@ -55,7 +59,10 @@ pub(crate) struct RegionContext {
 
 impl RegionContext {
     pub(crate) fn is_empty(&self) -> bool {
-        self.evidence.is_empty() && self.grant.is_none() && self.speculative.is_none()
+        self.evidence.is_empty()
+            && self.hints.is_none()
+            && self.grant.is_none()
+            && self.speculative.is_none()
     }
 }
 
@@ -108,13 +115,14 @@ impl PartitionRun {
 
     pub(super) fn needs_grant(&self, idx: usize) -> bool {
         self.grant.is_none()
-            && match &self.sequence {
-                RowSequence::Stored(children) => {
+            && match self.source.children() {
+                None => false,
+                Some(RowSequence::Stored(children)) => {
                     children[self.physical_index(idx)].is_unopened_file()
                 }
                 // A sequence may reveal a file only after materialization. Reserve
                 // before advancing its cursor to bound discovery on virtual tables.
-                RowSequence::OnDemand(_) => self.is_lazy_parent,
+                Some(RowSequence::OnDemand(_)) => self.is_lazy_parent,
             }
     }
 }

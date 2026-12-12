@@ -410,6 +410,10 @@ impl EvidenceSource for VortexBloomEvidenceSource {
         }
     }
 
+    fn visit_bounds(&self, req: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+        self.inner.as_ref()?.visit_bounds(req, zones)
+    }
+
     fn resident_zone_facts(
         &self,
         input: Option<&BoundExpression>,

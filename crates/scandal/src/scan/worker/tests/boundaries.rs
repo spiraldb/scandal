@@ -1,0 +1,286 @@
+use super::*;
+use crate::plan::RowSequence;
+use crate::scan::PriorityOrder;
+
+fn schema() -> DType {
+    DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    )
+}
+
+fn tracked(values: &[i64]) -> (Arc<Plan>, Arc<AtomicUsize>) {
+    let (column, _, decodes, _) =
+        TrackingLeaf::new(PrimitiveArray::from_iter(values.iter().copied()).into_array());
+    let plan = Plan::Struct {
+        row_count: values.len() as u64,
+        fields: Arc::new(VecFieldTable {
+            dtype: schema(),
+            cols: vec![column],
+        }),
+    };
+    (Arc::new(plan), decodes)
+}
+
+fn drain(input: Arc<Plan>, order: PriorityOrder) -> VortexResult<Vec<i64>> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let request = ScanRequest::new(Arc::new(Blueprint::project_all(input.dtype(), None)));
+    let scan =
+        Scan::builder_with_scheduler(input, request, scheduler.clone(), OrderMode::Unordered)
+            .with_priority_order(order.with_min_zone_rows(1))
+            .start();
+    drain_scan_i64(&scan, &scheduler)
+}
+
+#[derive(Debug)]
+struct Unranked {
+    equal: bool,
+}
+
+impl EvidenceSource for Unranked {
+    fn visit_bounds(&self, _: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+        self.equal
+            .then(|| vec![Some(Scalar::from(7_i64)); zones.len()])
+    }
+
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: 1,
+            row_count: 8,
+        }
+    }
+}
+
+#[test]
+fn deleting_first_row_does_not_fragment_unranked_terminal_decode() -> VortexResult<()> {
+    let values = [0, 1, 2, 3, 4, 5, 6, 7];
+    for (skip, equal) in [(0, false), (1, false), (0, true), (1, true)] {
+        let (data, decodes) = tracked(&values);
+        let indexed = Arc::new(Plan::Indexed {
+            data,
+            evidence: Arc::new(Unranked { equal }),
+        });
+        let input = if skip == 1 {
+            Arc::new(Plan::Deleted {
+                data: indexed,
+                deletes: Arc::new(StaticDeleteSource(RowSet::from_indices(vec![0]))),
+            })
+        } else {
+            indexed
+        };
+        let order = PriorityOrder::descending(col("x").bind(input.dtype())?);
+        assert_eq!(drain(input, order)?, values[skip..]);
+        assert_eq!(decodes.load(Ordering::Relaxed), 1, "skip={skip}");
+    }
+    Ok(())
+}
+
+// Physical children are four rows each. Zone 1 straddles children 0 and 1,
+// zone 2 spans children 1 and 2, and child 2 is entirely deleted.
+const VALUES: [i64; 16] = [0, 1, 2, 3, 4, -5, -6, -7, -8, 9, 10, 11, 12, 13, 14, 15];
+
+#[derive(Debug)]
+struct Children {
+    dtype: DType,
+    visits: Mutex<Vec<usize>>,
+}
+
+impl PartitionIndex for Children {
+    fn row_count(&self) -> u64 {
+        VALUES.len() as u64
+    }
+
+    fn child_row_range(&self, i: usize) -> Range<u64> {
+        let start = i as u64 * 4;
+        start..start + 4
+    }
+}
+
+impl PartitionSource for Children {
+    fn region_count(&self) -> usize {
+        VALUES.len() / 4
+    }
+
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
+    }
+
+    fn may_open_files(&self) -> bool {
+        false
+    }
+
+    fn materialize(&self, i: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        self.visits.lock().push(i);
+        Ok(tracked(&VALUES[i * 4..i * 4 + 4]).0)
+    }
+}
+
+#[derive(Debug)]
+struct RaggedHints {
+    descending: bool,
+    requested: Mutex<Vec<usize>>,
+}
+
+impl EvidenceSource for RaggedHints {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Ragged(vec![0..2, 2..5, 5..9, 9..11, 11..14, 14..16].into())
+    }
+
+    fn visit_bounds(&self, _: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+        self.requested.lock().extend_from_slice(zones);
+        let bounds = if self.descending {
+            [1_i64, 4, -5, 10, 13, 15]
+        } else {
+            [0_i64, 2, -8, 9, 11, 14]
+        };
+        Some(
+            zones
+                .iter()
+                .map(|&z| Some(Scalar::from(bounds[z])))
+                .collect(),
+        )
+    }
+}
+
+#[test]
+fn ragged_hints_rank_selected_children_without_splitting_them() -> VortexResult<()> {
+    for (descending, index_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let source = Arc::new(Children {
+            dtype: schema(),
+            visits: Mutex::default(),
+        });
+        let hints = Arc::new(RaggedHints {
+            descending,
+            requested: Mutex::default(),
+        });
+        let data = Arc::new(Plan::RowSequence(RowSequence::OnDemand(source.clone())));
+        let index = |data| {
+            Arc::new(Plan::Indexed {
+                data,
+                evidence: hints.clone(),
+            })
+        };
+        let delete = |data| {
+            Arc::new(Plan::Deleted {
+                data,
+                deletes: Arc::new(StaticDeleteSource(RowSet::from_indices(vec![
+                    1, 6, 8, 9, 10, 11, 13, 15,
+                ]))),
+            })
+        };
+        let input = if index_first {
+            index(delete(data))
+        } else {
+            delete(index(data))
+        };
+        let key = col("x").bind(input.dtype())?;
+        let order = if descending {
+            PriorityOrder::descending(key)
+        } else {
+            PriorityOrder::ascending(key)
+        };
+        let mut rows = drain(input, order)?;
+        let mut visits = source.visits.lock();
+        assert_eq!(visits[0], if descending { 3 } else { 1 });
+        visits.sort_unstable();
+        assert_eq!(*visits, [0, 1, 3]);
+        assert_eq!(*hints.requested.lock(), [0, 1, 2, 4, 5]);
+        rows.sort_unstable();
+        assert_eq!(rows, [-7, -5, 0, 2, 3, 4, 12, 14]);
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ColdIndex;
+impl EvidenceSource for ColdIndex {
+    fn zone_bounds(&self) -> ZoneBounds {
+        panic!("scoring a sibling forced zone discovery")
+    }
+}
+
+#[test]
+fn cold_indexed_child_remains_unopened_when_a_known_sibling_satisfies_limit() -> VortexResult<()> {
+    let cold = Arc::new(Plan::Indexed {
+        data: tracked(&[0]).0,
+        evidence: Arc::new(ColdIndex),
+    });
+    let hot = Arc::new(Plan::Indexed {
+        data: tracked(&[1]).0,
+        evidence: Arc::new(LeadingHint),
+    });
+    let input = Plan::try_from_partitions(schema(), vec![cold, hot])?;
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let scan = Scan::builder_with_scheduler(
+        input,
+        ScanRequest::new(Arc::new(Blueprint::project_all(&schema(), None))),
+        scheduler.clone(),
+        OrderMode::Unordered,
+    )
+    .with_priority_order(PriorityOrder::descending(col("x").bind(&schema())?))
+    .with_row_limit(1)
+    .start();
+    assert_eq!(drain_scan_i64(&scan, &scheduler)?, [1]);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct LeadingHint;
+impl EvidenceSource for LeadingHint {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: 1,
+            row_count: 1,
+        }
+    }
+    fn visit_bounds(&self, _: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+        Some(
+            zones
+                .iter()
+                .map(|&z| (z == 0).then(|| Scalar::from(1_i64)))
+                .collect(),
+        )
+    }
+}
+
+#[derive(Debug)]
+struct GappedRanks;
+
+impl EvidenceSource for GappedRanks {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: 1,
+            row_count: 3 * PriorityOrder::WINDOW as u64,
+        }
+    }
+    fn visit_bounds(&self, _: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+        Some(
+            zones
+                .iter()
+                .map(|&z| (z / PriorityOrder::WINDOW != 1).then(|| Scalar::from(z as i64)))
+                .collect(),
+        )
+    }
+}
+
+#[test]
+fn a_window_of_unknown_scores_keeps_later_ranking_opportunities() -> VortexResult<()> {
+    let window = PriorityOrder::WINDOW;
+    let mut expected: Vec<_> = (0..3 * window as i64).collect();
+    let input = Arc::new(Plan::Indexed {
+        data: tracked(&expected).0,
+        evidence: Arc::new(GappedRanks),
+    });
+    expected[..window].reverse();
+    expected[2 * window..].reverse();
+    let order = PriorityOrder::descending(col("x").bind(&schema())?);
+    assert_eq!(drain(input, order)?, expected);
+    Ok(())
+}

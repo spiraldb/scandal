@@ -6482,8 +6482,10 @@ fn file_grant_survives_until_last_descendant_compute_is_published() -> VortexRes
     Ok(())
 }
 
+mod boundaries;
 mod deferred;
 mod partitions;
+mod preclaim;
 mod ranked;
 
 mod list_access;

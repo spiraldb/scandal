@@ -1,0 +1,191 @@
+//! A dynamic update between claims must reach the physical index before
+//! the format constructs the next child.
+
+use vortex_mask::Mask;
+
+use super::*;
+
+const KEYS: [i64; 4] = [210, 100, 250, 300];
+
+#[derive(Debug)]
+struct UpdatingPartitions {
+    dtype: DType,
+    filter: Arc<EvolvingDynamicSource>,
+    opened: Mutex<Vec<usize>>,
+    invalid_seam: bool,
+}
+
+impl PartitionIndex for UpdatingPartitions {
+    fn row_count(&self) -> u64 {
+        KEYS.len() as u64 * 4
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        let start = idx as u64 * 4;
+        start..start + if self.invalid_seam && idx == 1 { 3 } else { 4 }
+    }
+}
+
+impl PartitionSource for UpdatingPartitions {
+    fn region_count(&self) -> usize {
+        KEYS.len()
+    }
+
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
+    }
+
+    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        self.opened.lock().push(idx);
+        if idx == 0 {
+            // Deterministic even if admission runs ahead of the first batch.
+            *self.filter.mode.lock() = 1;
+            self.filter.generation.store(1, Ordering::Release);
+        }
+        let (leaf, _, _, _) =
+            TrackingLeaf::new(PrimitiveArray::from_iter([KEYS[idx]; 4]).into_array());
+        Ok(Arc::new(Plan::Struct {
+            row_count: 4,
+            fields: Arc::new(VecFieldTable {
+                dtype: self.dtype.clone(),
+                cols: vec![leaf],
+            }),
+        }))
+    }
+}
+
+/// Count full-vector proofs, falling through to the real stats evaluator.
+#[derive(Debug)]
+struct CountedIndex {
+    stats: FixedI64ZoneSource,
+    filter: Arc<EvolvingDynamicSource>,
+    evaluations: AtomicUsize,
+}
+
+impl CountedIndex {
+    fn new(filter: &Arc<EvolvingDynamicSource>, unknown: usize) -> Arc<Self> {
+        let zones = KEYS
+            .into_iter()
+            .enumerate()
+            .map(|(idx, key)| {
+                (idx != unknown).then(|| ZoneStats {
+                    min: Some(Scalar::from(key)),
+                    max: Some(Scalar::from(key)),
+                    null_count: Some(0),
+                    nan_count: Some(0),
+                    is_exact: true,
+                })
+            })
+            .collect();
+        Arc::new(Self {
+            stats: FixedI64ZoneSource { zones },
+            filter: Arc::clone(filter),
+            evaluations: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl EvidenceSource for CountedIndex {
+    fn zone_bounds(&self) -> ZoneBounds {
+        assert_eq!(self.filter.generation(), 0, "reloaded retained bounds");
+        self.stats.zone_bounds()
+    }
+
+    fn try_cached_proof(&self, _: &BoundExpression, _: &ZoneBounds) -> Option<Mask> {
+        if self.filter.generation() == 1 {
+            self.evaluations.fetch_add(1, Ordering::Relaxed);
+        }
+        None
+    }
+
+    fn bind_zone_stat<'a>(
+        &'a self,
+        input: &'a BoundExpression,
+        agg: &'a AggregateFnRef,
+        dtype: &'a DType,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
+        self.stats.bind_zone_stat(input, agg, dtype, io)
+    }
+}
+
+#[test]
+fn changed_retained_proof_skips_materialization_but_validates_seams() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["k"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    for invalid_seam in [false, true] {
+        let source = Arc::new(UpdatingPartitions {
+            dtype: dtype.clone(),
+            filter: Arc::new(EvolvingDynamicSource {
+                generation: AtomicU64::new(0),
+                mode: Mutex::new(0),
+            }),
+            opened: Mutex::default(),
+            invalid_seam,
+        });
+        // Only the outer index can eliminate child 1 and only the inner
+        // index can eliminate child 3. Both are revisited for child 2.
+        let outer = CountedIndex::new(&source.filter, 3);
+        let inner = CountedIndex::new(&source.filter, 1);
+        let plan = Arc::new(Plan::Indexed {
+            data: Arc::new(Plan::Indexed {
+                data: Plan::from_partition_source(source.clone()),
+                evidence: inner.clone(),
+            }),
+            evidence: outer.clone(),
+        });
+        let predicate = DynamicExpression.try_new_bound_expr(
+            DynamicExpressionOptions::new(source.filter.clone()),
+            [col("k").bind(&dtype)?],
+        )?;
+        let blueprint = Blueprint::compile(
+            &dtype,
+            Some(predicate),
+            ColMask::from_indices(vec![FieldId(0)]),
+        )?
+        .with_skip_unselective_dynamic(false);
+        let scan = Scan::builder(
+            plan,
+            ScanRequest::new(Arc::new(blueprint)),
+            OrderMode::RowOrdered,
+        )
+        .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+        .start();
+        let result = collect_all_batches(&scan);
+        assert_eq!(scan.admission().active_file_count, 0);
+        if invalid_seam {
+            let Err(error) = result else {
+                panic!("pruned across a malformed physical boundary");
+            };
+            assert!(error.to_string().contains("non-contiguous span"), "{error}");
+            assert_eq!(*source.opened.lock(), [0]);
+            continue;
+        }
+        let (batches, stats) = result?;
+        assert_eq!(*source.opened.lock(), [0, 2]);
+        assert_eq!(stats.zones_pruned_dynamic, 2);
+        assert_eq!(outer.evaluations.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.evaluations.load(Ordering::Relaxed), 1);
+        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+        let mut output = Vec::new();
+        for batch in batches {
+            let fields = batch.execute::<StructArray>(&mut ctx)?;
+            let keys = fields
+                .unmasked_field(0)
+                .clone()
+                .execute::<PrimitiveArray>(&mut ctx)?;
+            output.extend_from_slice(keys.as_slice::<i64>());
+        }
+        assert_eq!(output, [210, 210, 210, 210, 250, 250, 250, 250]);
+    }
+    Ok(())
+}

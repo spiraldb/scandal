@@ -6,7 +6,9 @@ use scandal::plan::{
     AggRequest, AggregateFnVTableExt, EvidenceSource, FieldId, NumericalAggregateOpts, ValueBound,
     ValueBoundOptions, ZoneBounds, ZoneMask,
 };
+use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
@@ -182,6 +184,8 @@ fn window_facts_separate_offsets_bounds_and_complete_partials() -> VortexResult<
         ValueBound.bind(ValueBoundOptions { upper: true }),
     );
     let sum = AggRequest::root(dtype.clone(), SumV2.bind(NumericalAggregateOpts::default()));
+    let hints = all.visit_bounds(&upper, &[1, 0]).unwrap();
+    assert!(all.projected.read().is_empty());
     let max_facts = all.resident_zone_facts(max.input.as_ref())?.unwrap();
     let bound_facts = all.resident_zone_facts(upper.input.as_ref())?.unwrap();
     assert!(Arc::ptr_eq(&max_facts, &bound_facts));
@@ -192,6 +196,7 @@ fn window_facts_separate_offsets_bounds_and_complete_partials() -> VortexResult<
     let extrema = max_facts.partials(&max, &both);
     assert_eq!(extrema, [Some(Scalar::from(7_i64).into_nullable()), None]);
     let bounds = bound_facts.partials(&upper, &both);
+    assert_eq!(hints, [bounds[1].clone(), bounds[0].clone()]);
     assert_eq!(bounds[0], bounds[1]);
     assert!(bounds[0].is_some());
     assert_eq!(tail.aggregate(&upper, &one)?[0], bounds[1]);
@@ -213,6 +218,39 @@ fn window_facts_separate_offsets_bounds_and_complete_partials() -> VortexResult<
             .is_none()
     );
     Ok(())
+}
+
+#[test]
+fn sparse_visit_hints_use_window_coordinates_without_projecting_a_column() {
+    let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+    let entries: Arc<[VortexZoneStatEntry]> = (0..=5000_i64)
+        .map(|i| i64_zone(i, i, u64::from(i == 5000)))
+        .collect();
+    let window = VortexWindowZoneStats {
+        projected: Default::default(),
+        bounds: ZoneBounds::Fixed {
+            zone_len: 2,
+            row_count: 10_000,
+        },
+        zone_offset: 1,
+        struct_dtype: dtype.clone(),
+        cols: Arc::new([(FieldId(0), entries)].into_iter().collect()),
+    };
+    let upper = AggRequest::root(
+        dtype.clone(),
+        ValueBound.bind(ValueBoundOptions { upper: true }),
+    );
+    let nulls = AggRequest::root(dtype, NullCount.bind(EmptyOptions));
+    let zones = [4999, 0, 5000, 4999];
+    let values = window.visit_bounds(&upper, &zones).unwrap();
+    let counts = window.visit_bounds(&nulls, &zones).unwrap();
+    assert_eq!(values[0], Some(Scalar::from(5000_i64).into_nullable()));
+    assert_eq!(values[1], Some(Scalar::from(1_i64).into_nullable()));
+    assert_eq!(counts[0], Some(Scalar::from(1_u64)));
+    assert_eq!(counts[1], Some(Scalar::from(0_u64)));
+    assert!(values[2].is_none() && counts[2].is_none());
+    assert_eq!(values[3], values[0]);
+    assert!(window.projected.read().is_empty());
 }
 
 #[test]

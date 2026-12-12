@@ -73,35 +73,20 @@ impl Worker {
                 }
                 Poll::Ready(Ok(resolved)) => match pending {
                     PendingEvidence::Scout {
-                        row_range,
-                        data,
-                        evidence,
+                        lease,
+                        index,
                         satisfaction,
-                        retained_evidence,
-                        bounds,
                         ..
                     } => {
-                        let res = self.finish_scout_indexed(
-                            row_range,
-                            data,
-                            evidence,
-                            satisfaction,
-                            retained_evidence,
-                            &bounds,
-                            resolved,
-                        );
+                        let res =
+                            self.finish_scout_indexed(lease, index, satisfaction, Some(resolved));
                         self.frontier.finish_scout();
                         res?;
                         Ok(true)
                     }
-                    PendingEvidence::Lease {
-                        state,
-                        evidence,
-                        bounds,
-                        ..
-                    } => {
+                    PendingEvidence::Lease { state, index, .. } => {
                         if let Some(state) =
-                            self.apply_lease_evidence(state, evidence.as_ref(), &bounds, resolved)?
+                            self.apply_lease_evidence(state, index, Some(resolved))?
                         {
                             self.start_lease(state)?;
                         }
@@ -157,6 +142,9 @@ impl Worker {
         active_rows: &mut RowSet,
         satisfaction: &mut SatisfactionVec,
     ) -> bool {
+        if progress.unchanged() {
+            return !active_rows.is_empty();
+        }
         let decision = progress.finish(bounds, active_rows, satisfaction);
         self.record_evidence(&decision, false);
         *active_rows = decision.rows;
@@ -168,49 +156,5 @@ impl Worker {
                 .record_dynamic_selectivity(c_idx, generation, 0);
         }
         !active_rows.is_empty()
-    }
-
-    pub(super) fn apply_lease_evidence(
-        &mut self,
-        mut state: LeaseState,
-        source: &dyn EvidenceSource,
-        bounds: &ZoneBounds,
-        progress: EvidenceProgress,
-    ) -> VortexResult<Option<LeaseState>> {
-        let decision = progress.finish(bounds, &state.lease.live_rows, &mut state.satisfaction);
-        self.record_evidence(&decision, self.planner.request.blueprint.is_aggregate());
-        if decision.rows.is_empty() {
-            self.prune_lease(state);
-            return Ok(None);
-        }
-        // Other leases may already have reads pending. Do not let metadata
-        // for this selection overtake them for an order-sensitive aggregate.
-        if self.planner.request.blueprint.reorder_partials
-            && let Some(reduction) = self.fold_region(
-                &state.lease.plan,
-                source,
-                bounds,
-                &decision,
-                &state.satisfaction,
-            )?
-        {
-            // A partial answer cannot populate a cache entry for the original selection.
-            state.pending_result_cache = None;
-            if reduction.residual.is_empty() {
-                if let Some(batch) = reduction.batch {
-                    self.stage_folded_batch(state.lease.row_range, state.span_guard.take(), batch)?;
-                } else {
-                    self.prune_lease(state);
-                }
-                return Ok(None);
-            }
-            if let Some(batch) = reduction.batch {
-                self.push_ready_batch(batch);
-            }
-            state.lease.live_rows = reduction.residual;
-        } else {
-            state.lease.live_rows = decision.rows;
-        }
-        Ok(Some(state))
     }
 }

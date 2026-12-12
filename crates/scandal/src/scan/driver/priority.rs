@@ -126,7 +126,7 @@ impl PriorityOrder {
     }
 
     // Treating NaN as equal to every value breaks transitivity.
-    fn key(&self, bound: Option<Scalar>, nulls: Option<&Scalar>) -> Rank {
+    pub(in crate::scan) fn key(&self, bound: Option<Scalar>, nulls: Option<&Scalar>) -> Rank {
         if nulls
             .and_then(|count| u64::try_from(count).ok())
             .is_some_and(|n| n > 0)
@@ -170,12 +170,18 @@ impl PriorityOrder {
         // unrelated partitions just to decide what to visit next.
         let ask = |request: &AggRequest| match view {
             EvidenceView::Footer(node) => node.visit_summary(request, Self::WINDOW),
-            EvidenceView::Indexed { source, .. } if source.zone_bounds().len() <= Self::WINDOW => {
-                view.summary(request)
+            // Estimate an unopened partition from its leading zone. Asking
+            // even for the zone count can force page-index construction.
+            // The estimate never participates in pruning or early termination.
+            EvidenceView::Indexed { source, .. } => {
+                source.visit_bounds(request, &[0])?.pop().flatten()
             }
             _ => None,
         };
-        let bound = ask(&self.bound_request()).or_else(|| ask(&self.agg_request()));
+        let bound = ask(&self.bound_request()).or_else(|| match view {
+            EvidenceView::Footer(_) => ask(&self.agg_request()),
+            _ => None,
+        });
         let nulls = self.null_request().as_ref().and_then(ask);
         self.key(bound, nulls.as_ref())
     }
@@ -227,21 +233,19 @@ impl PriorityOrder {
         }))
     }
 
-    pub(in crate::scan) fn order_zones(
+    pub(in crate::scan) fn ordered(
         &self,
-        live: Vec<usize>,
-        mut values: Vec<Option<Scalar>>,
-        nulls: Option<&[Option<Scalar>]>,
+        candidates: impl Iterator<Item = (usize, Rank)>,
     ) -> Option<Vec<usize>> {
-        self.ordered(live.into_iter().map(|i| {
-            let count = nulls.and_then(|v| v.get(i)).and_then(Option::as_ref);
-            (i, self.key(values[i].take(), count))
-        }))
-    }
-
-    fn ordered(&self, candidates: impl Iterator<Item = (usize, Rank)>) -> Option<Vec<usize>> {
         let mut scored: Vec<_> = candidates.collect();
-        if scored.iter().all(|(_, k)| matches!(k, Rank::Unknown)) {
+        // Equal hints carry no preference. In particular they cannot
+        // justify cutting a dense, single-owner decode into separate spans.
+        let (_, first) = scored.first()?;
+        if scored
+            .iter()
+            .skip(1)
+            .all(|(_, k)| self.compare(first, k).is_eq())
+        {
             return None;
         }
         scored.sort_unstable_by(|(i, a), (j, b)| self.compare(a, b).then(i.cmp(j)));
@@ -249,7 +253,7 @@ impl PriorityOrder {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(in crate::scan) enum Rank {
     Null,
     Value(Scalar),
