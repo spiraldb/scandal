@@ -11,10 +11,10 @@ use std::task::{Context, Poll, Waker};
 use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_schema::SchemaRef;
 use scandal::compile::Blueprint;
-use scandal::format::{FileFormat, ScanRequest};
+use scandal::format::{FileFormat, ScanNeeds, ScanRequest};
 use scandal::host::HostIoDriver;
 use scandal::io::IoScheduler;
-use scandal::plan::ColMask;
+use scandal::plan::{ColMask, FieldId};
 use scandal::{IoCx, Plan};
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use scandal_tokio::ScanRuntime;
@@ -69,8 +69,8 @@ where
     }
 }
 
-/// Opens the file at `path` through `format` and plans every row of every column, ready for
-/// splitting, scanning, or probing.
+/// Opens the file at `path` through `format` and plans every row of every column, with per-zone
+/// evidence on each, ready for splitting, scanning, or probing.
 fn open_impl(rt: &ScandalRuntime, path: &str, format: &dyn FileFormat) -> FfiResult<ScandalTable> {
     let (object_lease, file_size) = rt.register_path(path)?;
     let io_driver = rt.io_driver();
@@ -88,8 +88,18 @@ fn open_impl(rt: &ScandalRuntime, path: &str, format: &dyn FileFormat) -> FfiRes
         let fut = async {
             let node = format.open(&spec, &mut io_cx).await?;
             let blueprint = Blueprint::compile(node.dtype(), None, ColMask::all())?;
-            node.expand(&ScanRequest::new(Arc::new(blueprint)), &mut io_cx)
-                .await
+            // Splits, scans and probes all reuse this plan, and probes prune zones by whatever
+            // columns they look up: keep per-zone evidence on every column.
+            let fields = node
+                .dtype()
+                .as_struct_fields_opt()
+                .map_or(0, |f| f.nfields());
+            let needs = ScanNeeds {
+                dynamic_zone_cols: (0..fields).map(FieldId).collect(),
+                ..ScanNeeds::default()
+            };
+            let request = ScanRequest::new(Arc::new(blueprint)).with_needs(needs);
+            node.expand(&request, &mut io_cx).await
         };
         drive_future_sync(scheduler, io_driver.as_ref(), fut)?
     };
