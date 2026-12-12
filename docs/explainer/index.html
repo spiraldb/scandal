@@ -3,15 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
-<title>A scan engine is a layer · The ScanDAL Explainer</title>
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>ScanDAL · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
-<style>
-#fig-same-parquet .fig-stage, #fig-mxn .fig-stage { background: var(--sp-surface); }
-#fig-mxn .line { stroke-width: 1; }
-#fig-mxn .line.is-claim { stroke-width: 1.5; }
-</style>
 </head>
 <body data-chapter="index">
 <a class="skip-link" href="#main">Skip to content</a>
@@ -20,42 +16,73 @@
   <div class="hero" data-dot-field-host>
     <div class="hero-field" aria-hidden="true"><canvas></canvas></div>
     <header class="chapter-head">
-      <p class="eyebrow">The ScanDAL Explainer</p>
-      <h1>A scan engine is a layer</h1>
-      <p class="lede">A scan’s cost is decided by planning, not decoding: which zones to skip, which byte ranges to fetch together, which column to decode first. ScanDAL makes those decisions once, for every file format and every query engine.</p>
-  </header>
+      <p class="eyebrow">Preface</p>
+      <h1>ScanDAL</h1>
+      <p class="lede">ScanDAL (Scanning Data Access Layer) is a scan engine for columnar data. It plans and executes scans independently of the query engine requesting the data and the format in which the data is stored.</p>
+    </header>
   </div>
   <section class="prose">
-    <h2 id="why">Why: every format times every engine</h2>
-    <p>Each engine reads each format through its own reader, and each reader plans its own pruning, merging and decode order. Five formats and six engines need thirty readers, each solving the same problem again.</p>
-    <p>ScanDAL plans once. Each format describes its metadata to it as a small tree of zones, statistics and byte ranges; each engine plugs in through one adapter.</p>
+    <p>Many decisions that determine the cost of a scan depend on both the query and the physical organization of the data. Implementing those decisions separately for each pairing of M query engines and N storage formats creates an M × N integration problem.</p>
+    <p>Each query engine translates the computation it needs into a common vocabulary of expressions, aggregates and ordering requirements. Each format describes its data as a <a href="interface.html">layout</a>, a tree whose children the scan can discover on demand. With one adapter per engine and one layout implementation per format, the same planning rules apply across all M × N combinations. A table format can incorporate a new file format by composing their layouts.</p>
+    <p>ScanDAL treats scanning as an incremental query optimization problem over a partially discovered physical representation of data. The <a href="execution.html">planner</a> revisits its decisions as it discovers more of the layout, observes the results of earlier computations and receives new constraints from the query engine.</p>
+    <p>Execution is <a href="hosts.html">sans-IO</a>. ScanDAL specifies the reads and computations that can advance the scan. The host provides memory, performs I/O and runs the computations, then reports their results. This separation lets an async runtime and a set of dedicated worker threads use the same planner and scheduler.</p>
+
+    <h2 id="vortex">Vortex</h2>
+    <p>ScanDAL is the scan engine in Vortex, a framework for storing, scanning and computing over compressed columnar data. Vortex’s <a href="vortex.html#functions"><code>ScalarFn</code></a> and <a href="vortex.html#state"><code>AggregateFn</code></a> interfaces describe what to compute independently of how an array encodes its values. ScanDAL can therefore compute directly on compressed arrays and preserve their encodings in the query engine’s native vectors when the engine supports them.</p>
+    <p>The Vortex file format preserves these encodings from storage through execution. Readers for existing formats such as Parquet can use the same operations by exposing their data as Vortex arrays.</p>
+    <p><a class="start-reading" href="why.html">Chapter 1 · What is a scan engine? <span aria-hidden="true">→</span></a></p>
   </section>
-
-  <figure class="fig" id="fig-mxn" data-fig="0.1" data-h="400" data-h-sm="560">
-    <div class="fig-stage" role="group" aria-label="Scanners needed for five formats and six engines, without and with a scan engine"></div>
-    <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 0.1</span>One reader per format and engine pair, or one core that each format describes itself to and each engine plugs into.</figcaption>
-  </figure>
-
-  <section class="prose">
-    <h2 id="same-file">Same files, same DataFusion, only the scan swapped</h2>
-    <p>Run the 22 TPC-H queries in DataFusion on the same Parquet files, once with its built-in reader and once with ScanDAL. ScanDAL is <span class="num" data-num="tpch.sf1.s3.ratio.total_pq_vs_df_parquet">4.09×</span> faster on simulated object storage. An older run on a local NVMe drive, with different settings, measured <span class="num" data-num="tpch.sf1.nvme.ratio.sum_pq_vs_df_parquet">1.13×</span>. The second, thinner bar is the same table written as Vortex, the columnar format of <a href="vortex.html">chapter 2</a>.</p>
-  </section>
-
-  <figure class="fig" id="fig-same-parquet" data-fig="0.2" data-h="240" data-h-sm="300">
-    <div class="fig-stage" role="group" aria-label="Speedup of ScanDAL over DataFusion's built-in Parquet scan, on simulated S3 and on local NVMe"></div>
-    <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 0.2</span>Speedup of the SF=1 TPC-H total over DataFusion’s own Parquet scan on the same files; the NVMe pair is an older run with different settings.</figcaption>
-  </figure>
-
   <section class="prose">
     <h2 id="chapters">Chapters</h2>
-    <p>Start with <a href="why.html">chapter 1</a>. Chapters 1 to 6 follow one query, TPC-H Q6, from the engine’s request to the bytes it reads; <a href="evidence.html#q6-end">chapter 8</a> reports its result.</p>
-    <ol id="chapter-list" class="chapter-list"></ol>
+    <h3 id="part-1">Part I — The architecture</h3>
+    <ol class="chapter-list">
+      <li><a href="why.html"><span class="ch-num">01</span><span class="ch-title">What is a scan engine?</span><span class="ch-promise">Pushing an expression into the scan can eliminate entire inputs.</span></a></li>
+      <li><a href="interface.html"><span class="ch-num">02</span><span class="ch-title">The anatomy of a layout</span><span class="ch-promise">A file is just another level in the layout.</span></a></li>
+      <li><a href="domains.html"><span class="ch-num">03</span><span class="ch-title">Row domains and transformations</span><span class="ch-promise">A row keeps its identity even when we skip, reorder or duplicate it.</span></a></li>
+      <li><a href="contract.html"><span class="ch-num">04</span><span class="ch-title">The query contract</span><span class="ch-promise">The scan agreement tells the optimizer which operators it can remove.</span></a></li>
+    </ol>
+    <h3 id="part-2">Part II — Planning a scan</h3>
+    <ol class="chapter-list">
+      <li><a href="vortex.html"><span class="ch-num">05</span><span class="ch-title">Expressions and computation</span><span class="ch-promise">A dictionary lets us evaluate a function once per distinct value.</span></a></li>
+      <li><a href="plan.html"><span class="ch-num">06</span><span class="ch-title">Evidence and proofs</span><span class="ch-promise">What we can deduce from a statistic depends on the query.</span></a></li>
+      <li><a href="execution.html"><span class="ch-num">07</span><span class="ch-title">Incremental query optimization</span><span class="ch-promise">We can start a scan before we know most of its physical plan.</span></a></li>
+      <li><a href="patterns.html"><span class="ch-num">08</span><span class="ch-title">Ordering, traversal and early termination</span><span class="ch-promise">The requested ordering can determine which files we open first.</span></a></li>
+    </ol>
+    <h3 id="part-3">Part III — Doing less work</h3>
+    <ol class="chapter-list">
+      <li><a href="predicates.html"><span class="ch-num">09</span><span class="ch-title">Predicate ordering and adaptive execution</span><span class="ch-promise">The cheapest predicate to evaluate isn’t necessarily the one we should evaluate first.</span></a></li>
+      <li><a href="materialization.html"><span class="ch-num">10</span><span class="ch-title">Late materialization</span><span class="ch-promise">Reading 1% of the rows can still require reading 100% of the data.</span></a></li>
+      <li><a href="aggregation.html"><span class="ch-num">11</span><span class="ch-title">Aggregation without materialization</span><span class="ch-promise">A single sum can combine stored statistics with values computed during the scan.</span></a></li>
+      <li><a href="dynamic.html"><span class="ch-num">12</span><span class="ch-title">Dynamic information</span><span class="ch-promise">A missing join key can still turn up. A score below a valid Top-K cutoff stays out.</span></a></li>
+    </ol>
+    <h3 id="part-4">Part IV — Keeping the machine busy</h3>
+    <ol class="chapter-list">
+      <li><a href="work.html"><span class="ch-num">13</span><span class="ch-title">The anatomy of work</span><span class="ch-promise">Workers can share an input buffer while each remains responsible for its own rows.</span></a></li>
+      <li><a href="scheduling.html"><span class="ch-num">14</span><span class="ch-title">Scheduling I/O</span><span class="ch-promise">An index lookup competes for a slot with the read it might save.</span></a></li>
+      <li><a href="io.html"><span class="ch-num">15</span><span class="ch-title">Physical I/O optimization</span><span class="ch-promise">Sometimes we read extra bytes to save a round trip.</span></a></li>
+      <li><a href="memory.html"><span class="ch-num">16</span><span class="ch-title">Memory and backpressure</span><span class="ch-promise">A scan needs enough free memory to finish the work it’s already started.</span></a></li>
+      <li><a href="parallel.html"><span class="ch-num">17</span><span class="ch-title">Parallelism and scalability</span><span class="ch-promise">Splitting the rows evenly can leave most of the cores idle.</span></a></li>
+    </ol>
+    <h3 id="part-5">Part V — Integration</h3>
+    <ol class="chapter-list">
+      <li><a href="hosts.html"><span class="ch-num">18</span><span class="ch-title">Sans-IO execution</span><span class="ch-promise">One scan driven by Tokio and by a thread per core.</span></a></li>
+      <li><a href="format.html"><span class="ch-num">19</span><span class="ch-title">Implementing a format</span><span class="ch-promise">A decoder is enough to get started. More structure gives the planner more choices.</span></a></li>
+      <li><a href="engine.html"><span class="ch-num">20</span><span class="ch-title">Integrating a query engine</span><span class="ch-promise">The scan contract from the perspective of a DataFusion or DuckDB adapter.</span></a></li>
+    </ol>
+    <h3 id="part-6">Part VI — Understanding performance</h3>
+    <ol class="chapter-list">
+      <li><a href="trace.html"><span class="ch-num">21</span><span class="ch-title">Observability and explainability</span><span class="ch-promise">Tracing a physical read back to the decision that required it.</span></a></li>
+      <li><a href="evidence.html"><span class="ch-num">22</span><span class="ch-title">Measuring a scan engine</span><span class="ch-promise">Reading extra data in parallel can be faster than waiting to find out which rows qualify.</span></a></li>
+    </ol>
+    <h3 id="part-7">Reference</h3>
+    <ol class="chapter-list">
+      <li><a href="matrix.html"><span class="ch-num">—</span><span class="ch-title">Which guarantees travel together?</span><span class="ch-promise">The guarantees each optimization relies on and the fallback when one is missing.</span></a></li>
+      <li><a href="glossary.html"><span class="ch-num">—</span><span class="ch-title">Terms</span><span class="ch-promise">Terms and their use in the book.</span></a></li>
+    </ol>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>
-<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="matrix.html">Appendix: what runs where</a> · <a href="glossary.html">Glossary</a></nav></noscript>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
 <script src="data.js"></script>
 <script src="glossary.js"></script>
 <script src="glossary/why.js"></script>

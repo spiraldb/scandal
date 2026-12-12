@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>Observability and explainability · The ScanDAL Explainer</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-chapter="trace">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow"><a href="index.html#part-6">Part VI — Understanding performance</a> · Chapter 21</p>
+    <h1>Observability and explainability</h1>
+    <p class="lede">To understand why a scan read a particular range of bytes, we can follow the physical transfer back to the ranges the format requested, the selection that required them and the decision that produced that selection.</p>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+  <section class="prose">
+
+    <h2 id="timeline">The scan timeline</h2>
+    <p>The first three timelines use the <a href="why.html#why"><code>orders</code> table</a> split across two files. File H contains 96 purchases by customer 50, all shipped to the UK, with the highest scores. File P contains eight rows with mixed destinations. The <a href="interface.html#bytes">byte map</a> gives the exact offsets in P. The metadata is resident and the service times are illustrative.</p>
+  </section>
+  <figure class="fig" id="fig-timeline" data-fig="21.1" data-illustrative data-h="250" data-h-sm="250">
+    <div class="fig-controls" role="group" aria-label="Trace choices">
+      <div class="seg" role="radiogroup" aria-label="Query">
+        <button type="button" role="radio" aria-checked="true" data-value="revenue">Revenue</button>
+        <button type="button" role="radio" aria-checked="false" data-value="rank">Top 100</button>
+        <button type="button" role="radio" aria-checked="false" data-value="join">NZ join</button>
+        <button type="button" role="radio" aria-checked="false" data-value="wide">Wide file</button>
+      </div>
+    </div>
+    <div class="fig-stage" role="group" aria-label="Select a trace event for details"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <pre aria-live="polite" data-detail></pre>
+    <figcaption><span class="fig-num">Figure 21.1</span>Each bar links a read or computation to the event that made it necessary. A skipped region records the evidence that excluded it.</figcaption>
+  </figure>
+  <section class="prose">
+
+    <h2 id="revenue">A filtered aggregate</h2>
+    <p>The <a href="why.html#revenue">revenue query</a> requests a sum over US shipments of more than ten units. The plan records a separate decision for each region.</p>
+    <pre><code>EXPLAIN  SUM(price * quantity)
+  H   country = UK                prune
+  A   max(quantity) = 8           prune
+  B   US, min 15, nulls 0         fold 18,750
+  C   test country and quantity   keep 5
+  D   intersect masks             empty</code></pre>
+    <p>The first read supplies the 17 bytes of filter inputs. The worker saves the value 20 from <code>quantity</code> at position 5 and releases that buffer. The price leaf maps position 5 to [64, 72), so the host can reuse the input capacity for an eight-byte read. The worker multiplies 500 by 20 and merges 10,000 with 18,750 to return <strong>28,750</strong>.</p>
+    <p>The run transfers 25 bytes in two submissions. Its peak input reservation is only 17 bytes because the two buffers have disjoint lifetimes. The sum state and scratch space have separate charges.</p>
+
+    <h2 id="rank">A Top-K gather</h2>
+    <p>One slightly surprising omission from the trace is H’s score column. We’re ranking by score, but we already know that H is sorted by descending score and that its lowest score beats P’s highest. The query only asks us to return customer IDs and descriptions, so we can deliver all 96 rows with one read covering the IDs [0, 384) and descriptions [384, 3456).</p>
+    <p>In parallel, P’s score range [120, 152) supplies eight integers. The four highest scores belong to positions [6, 5, 3, 7]. The format identifies four ranges for the IDs and descriptions. Two <a href="io.html#orders">merged reads</a> fetch 144 useful bytes plus 36 bytes of gaps, bringing total transfer to 3,456 + 32 + 180 = <strong>3,668 bytes</strong>.</p>
+    <p>At 5 ms the worker releases P’s 32 bytes of scores and reserves 180 for the gathers. H still holds 3,456, so input peaks at 3,636 bytes. A consumer that accepts H’s rows immediately releases that reservation while the worker waits for both gathers to restore P’s rank order.</p>
+
+    <h2 id="join">Reuse of join keys</h2>
+    <p>ScanDAL reads the 32-byte customer vector [88, 120) and keeps it for projection. The complete key set {10, 40} selects positions [0, 2, 5, 6]. These rows require [0, 88), [120, 152), [160, 192), [224, 256) and [320, 384). Including the key read, the scan transfers <strong>280 bytes</strong>. The counters cover the <code>orders</code> side of the join.</p>
+    <p>A grant for 128 bytes of input fits the retained 32 and the 88-byte prefix together. The worker releases the prefix after compacting the selected values into separately charged output. The next 96 bytes plus the retained 32 fill the input grant. The final 64 bytes fit once the worker releases those 96. The engine probes the hash table, attaches customer columns and emits four joined rows. Repeated customer 10 survives three times.</p>
+
+    <h2 id="explain">Physical bytes and estimated savings</h2>
+    <p>In the wide-file trace, filtering leaves 1,284 rows. The Parquet reader maps their descriptions to six page ranges. The scheduler combines those ranges into read 1842, transferring 84 KiB of gaps to save five requests. The read record links the physical span back to the six ranges and to the filter completion that made them necessary.</p>
+    <p>The same reader reports <code>MAX(quantity) = 8</code> for row group 17, so the test for more than ten units excludes it. We attribute an estimated 4.2 MiB of avoided reads to that decision, based on the projected ranges. Adding this number to the transfer counter is tempting but unsound. Another proof might have ruled out the same rows, or a nearby read might have fetched some of those bytes anyway.</p>
+
+    <h3 id="critical">The critical path</h3>
+    <p>The trace records when a selection mask becomes ready, when a slot opens, when the host submits the read and when a worker processes the completion. Queue delay and storage time are different intervals. A long read entirely hidden behind another required branch can have no effect on final delivery. A short delay on the last dependent gather can move the result by its full duration.</p>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/trace.js"></script>
+</body>
+</html>

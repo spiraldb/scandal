@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>Predicate ordering and adaptive execution · The ScanDAL Explainer</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-chapter="predicates">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow"><a href="index.html#part-3">Part III — Doing less work</a> · Chapter 9</p>
+    <h1>Predicate ordering and adaptive execution</h1>
+    <p class="lede">When we filter rows with a conjunction, we can discard a row as soon as one of the tests fails. To choose which predicate to evaluate first, we’d like to know how much it costs relative to the work it saves on the remaining tests.</p>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+  <section class="prose">
+
+    <h2 id="cost">The cost of an ordering</h2>
+    <pre><code>SELECT customer_id FROM orders
+WHERE expensive_regex(description)
+  AND country = &#x27;US&#x27;
+  AND price &gt; 100</code></pre>
+    <p>The example uses 10,000 rows already in memory. All three tests are deterministic and safe to reorder. The first estimate treats their results as independent.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Test</th><th>Cost per row</th><th>Surviving fraction</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Test">Regex</td><td data-th="Cost per row">100 ns</td><td data-th="Surviving fraction">1%</td></tr>
+          <tr><td data-th="Test">Country</td><td data-th="Cost per row">2 ns</td><td data-th="Surviving fraction">10%</td></tr>
+          <tr><td data-th="Test">Price</td><td data-th="Cost per row">1 ns</td><td data-th="Surviving fraction">50%</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The regular expression rejects 99% of the rows, but testing it first costs 1,000,000 ns. The price test rejects only half. At 10,000 ns for the batch, it eliminates 5,000 calls to the regular expression.</p>
+    <pre><code>Predicate ordering      Expected cost in ns
+Regex, price, country   10,000 × 100 +   100 × 1 +  50 ×   2 = 1,000,200
+Country, price, regex   10,000 ×   2 + 1,000 × 1 + 500 × 100 =    71,000
+Price, country, regex   10,000 ×   1 + 5,000 × 2 + 500 × 100 =    70,000</code></pre>
+    <p>Testing country and price before the regular expression leaves it 500 rows. The order of those first two tests matters less, but it still saves 1,000 ns to start with price. Either way we expect five matches.</p>
+
+    <h3 id="ratio">Cost per eliminated row</h3>
+    <p>If we test A first, we pay for A on every row and for B only on the rows that pass A. The expected cost per row is <code>cost(A) + pass(A) × cost(B)</code>. Reversing the tests gives <code>cost(B) + pass(B) × cost(A)</code>.</p>
+    <p>Writing <code>reject = 1 − pass</code>, it’s cheaper to test A first when <code>cost(A) × reject(B) &lt; cost(B) × reject(A)</code>. Dividing by both rejection rates, when nonzero, gives us a useful unit of comparison. Price costs 2 ns per rejection, country about 2.22 and regex about 101.</p>
+
+    <h2 id="conditional">Conditional selectivity</h2>
+    <p>The 500-row estimate assumes that the price test keeps half the US shipments. If all 1,000 US shipments cost more than 100, all of them reach the regex. Among the 5,000 rows with <code>price &gt; 100</code> the conditional probability of a US destination is then 20%, twice the rate in the full input.</p>
+    <p>Observing this correlation can change which test runs first. Omitting the price test altogether after a US match requires a stronger guarantee, such as a validated constraint covering every row in the region.</p>
+
+    <h2 id="availability">Shared inputs</h2>
+    <p>The ordering that minimizes CPU time can leave a worker idle. After the price test, running the regex on all 5,000 survivors takes 0.5 ms. If the country field is still 12 ms away and descriptions are resident, we can comfortably afford that extra computation during the wait. At a 1% match rate we then need just 50 country values.</p>
+    <p>The cost of obtaining those 50 values depends on the format. A resident dictionary containing only UK rules out the whole region before either comparison. If the country read is already in flight for another expression, the scheduler charges its transfer once and estimates only the remaining wait and computation for this test.</p>
+
+    <h2 id="conjunct-order">Runtime feedback</h2>
+    <p>ScanDAL records the number of inputs, survivors and CPU time for each comparison. In a partition with 99% US shipments the country test rejects only one row in a hundred. At 2 ns per comparison, country costs 200 ns per rejection. The regex still costs about 101 ns per rejection. With all three inputs resident and independent, the order changes.</p>
+    <pre><code>10,000 rows             Price   Country    Regex      Total
+Price → country → regex 10,000    10,000  495,000   515,000 ns
+Price → regex → country 10,000       100  500,000   510,100 ns</code></pre>
+    <p>Running the regex on 5,000 rows instead of 4,950 costs an extra 5,000 ns. Only 50 rows then need the country test, saving 9,900 ns. The net saving is 4,900 ns per batch under the independence assumption. ScanDAL can sample the alternative on a few batches to check whether the conditional rates justify the change.</p>
+    <p>This <a class="term" data-term="conjunct-ordering" href="glossary.html#g-conjunct-ordering">adaptive ordering</a> applies only to tests that can legally exchange places. For example, a division that raises an error on zero cannot move ahead of a guard that the engine guarantees runs first. Feedback changes the order for subsequent batches without replaying completed work.</p>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+</body>
+</html>

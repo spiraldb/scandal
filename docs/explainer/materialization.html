@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>Late materialization · The ScanDAL Explainer</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<style>
+#fig-lease-phases rect[data-cell] { fill: var(--sp-surface-raised); stroke: var(--sp-edge); stroke-width: 1; }
+#fig-lease-phases .fig-legend { min-height: 1.5rem; }
+</style>
+</head>
+<body data-chapter="materialization">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow"><a href="index.html#part-3">Part III — Doing less work</a> · Chapter 10</p>
+    <h1>Late materialization</h1>
+    <p class="lede">We can defer several different operations until we know which rows contribute to the result. Ideally we avoid fetching the discarded values altogether. Even when they share a compressed block with values we need, we may still be able to avoid decoding them or copying them into the output.</p>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+  <section class="prose">
+
+    <h2 id="late">Page coverage</h2>
+    <pre><code>SELECT description, image, metadata
+FROM products
+WHERE product_id = 42</code></pre>
+    <p>Each of two files stores the image column in eight independently compressed pages of eight rows each. The same predicate selects eight rows in each file, or 12.5%. The first file groups the matches together. The second has one match per page.</p>
+    <pre><code>Clustered
+[████████][········][········][········]
+[········][········][········][········]
+Distributed
+[█·······][·█······][··█·····][···█····]
+[····█···][·····█··][······█·][·······█]</code></pre>
+    <p>A page is the smallest unit we can decompress independently in this layout. With 64 KiB pages we read 64 KiB from the first file and 512 KiB from the second. The filters have identical selectivity. To estimate the I/O savings we also need to know which pages contain the matches.</p>
+
+    <p>On local NVMe, a separate request for each matching page can be economical if the device supports enough concurrent reads. For an object store with one request slot, each additional request adds another round trip. For example, two 64 KiB pages separated by one unused page can transfer in one 192 KiB request. At 100 MiB/s the extra page adds 0.625 ms of transfer time. This merge saves time if it removes a 12 ms wait. It costs time if the requests overlap completely and bandwidth limits throughput.</p>
+
+    <h3 id="stages">Stages of materialization</h3>
+    <p>ScanDAL tests product IDs and records the matches in a <a class="term" data-term="selection-mask" href="glossary.html#g-selection-mask">selection mask</a>. The matching positions identify the description codes and image offsets to read. An image’s start and end offsets give the byte range for its contents. ScanDAL can merge nearby ranges in the same object if the combined read fits the grant. Descriptions can stay encoded until the consumer needs the strings.</p>
+    <p>The stages of <a class="term" data-term="late-materialization" href="glossary.html#g-late-materialization">late materialization</a> can be scheduled independently. If the image offsets are cached, the format can identify the required byte ranges as soon as the selection arrives. Otherwise the offset read itself lies on the path to the image transfer. Reading offsets alongside product IDs can remove that wait at the cost of fetching offsets for products that fail the filter.</p>
+
+    <h2 id="rank">Top-K gathers</h2>
+    <p>The <a href="why.html#rank">ranking query</a> returns customer IDs and descriptions for the top 100 scores. A sorted file supplies 96 winners. The remaining four are positions [6, 5, 3, 7] in file P, in descending score order. In the <a href="interface.html#bytes">example layout</a>, descriptions occupy 32-byte slots starting at byte 160. The address of each slot is <code>160 + 32 × row</code>.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>File position</th><th>Range</th><th>Output position within P’s winners</th></tr></thead>
+        <tbody>
+          <tr><td data-th="File position">3</td><td data-th="Range">[256, 288)</td><td data-th="Output position within P’s winners">2</td></tr>
+          <tr><td data-th="File position">5</td><td data-th="Range">[320, 352)</td><td data-th="Output position within P’s winners">1</td></tr>
+          <tr><td data-th="File position">6</td><td data-th="Range">[352, 384)</td><td data-th="Output position within P’s winners">0</td></tr>
+          <tr><td data-th="File position">7</td><td data-th="Range">[384, 416)</td><td data-th="Output position within P’s winners">3</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>In file order the four descriptions occupy [256, 288) and [320, 416), a total of 128 bytes. A single read of [256, 416) includes 32 extra bytes for position 4. After dropping that gap, both strategies produce the compact array [3, 5, 6, 7]. Applying the permutation [2, 1, 0, 3] restores score order [6, 5, 3, 7].</p>
+
+    <h2 id="eager">I/O dependencies</h2>
+    <p>The two description ranges become known at the same time. With two slots and a 12 ms wait per request, we can fetch both in about 12 ms if the transfer itself is cheap. Combining them saves a request and costs 32 extra bytes. It buys us almost nothing in elapsed time.</p>
+    <p>The score read determines which descriptions to request, so its latency adds to the latency of the gather. If reading scores also takes 12 ms, waiting for them and then fetching the descriptions takes about 24 ms. Reading all descriptions in parallel with scores can reduce the time to 12 ms with enough slots and bandwidth, but transfers 256 bytes of descriptions instead of 128. The sorted file’s 96 descriptions are certain to be needed, so their transfer can start immediately without that risk.</p>
+    <h2 id="counts">Decode counts</h2>
+    <p>The <a href="plan.html#fig-zone-strip">date bounds</a> in the TPC-H Q6 layout let ScanDAL skip the date comparison in zones entirely inside the requested year. The discount test supplies one input to the product, so only extended price remains to be fetched for the surviving rows.</p>
+  </section>
+  <figure class="fig" id="fig-lease-phases" data-fig="10.1" data-h="300" data-h-sm="360" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Lease step controls"></div>
+    <div class="fig-stage" role="group" aria-label="Q6 rows alive after each filter"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 10.1</span>Each filter leaves fewer rows for the next one. We keep the discount values after testing them because we need them again for the final multiplication.</figcaption>
+  </figure>
+
+  <section class="prose">
+
+    <p>The <a href="evidence.html#method">model counts</a> describe computation. Estimating I/O also requires the format’s mapping from each selection to physical ranges, just as it does for the two image columns.</p>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/materialization.js"></script>
+</body>
+</html>

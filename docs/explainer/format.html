@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>Implementing a format · The ScanDAL Explainer</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-chapter="format">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow"><a href="index.html#part-5">Part V — Integration</a> · Chapter 19</p>
+    <h1>Implementing a format</h1>
+    <p class="lede">A format can participate in a scan with just one leaf that decodes the entire file. Each bit of structure we expose beyond that gives the planner another opportunity to avoid work.</p>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+  <section class="prose">
+
+    <h2 id="leaf">A minimal decoder</h2>
+    <p>File P contains eight rows in 416 bytes. We know the schema and row count, so we can describe the whole file as a single struct array. The simplified <code>LeafNode</code> interface separates locating the bytes from decoding them. That gives the scheduler a chance to combine reads from several leaves before any decoder runs.</p>
+    <pre><code>trait LeafNode {
+    fn extent(&amp;self) -&gt; Extent;
+    fn dtype(&amp;self) -&gt; &amp;DType;
+    fn reads(&amp;self, rows: &amp;RowSet) -&gt; Vec&lt;Range&gt;;
+    fn decode(&amp;self, rows: &amp;RowSet,
+              input: &amp;Buffers, cx: &amp;mut EvalCx)
+              -&gt; Result&lt;ArrayRef&gt;;
+}</code></pre>
+    <p>Our first implementation requests [0, 416) for any nonempty selection. The host supplies those bytes and the scratch space. We decode the struct and return the selected positions in increasing physical order. A caller that needs duplicates or a different order retains a <a href="domains.html#selection">gather permutation</a>.</p>
+
+    <h2 id="columns">Field access</h2>
+    <p>To let the planner prune fields, we can replace the single leaf with a <code>Struct</code> containing one leaf per field. ScanDAL follows the dependencies of the projection and filter expressions to find the leaves it needs. We can apply exactly the same trick to a nested struct.</p>
+    <p>The <a href="trace.html#timeline">scan timelines</a> use this byte layout for file P. The directory and country dictionary are already in memory.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Field</th><th>Span</th><th>Encoding</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Field">Country</td><td data-th="Span">[0, 8)</td><td data-th="Encoding">One dictionary code per row</td></tr>
+          <tr><td data-th="Field">Quantity</td><td data-th="Span">[8, 16) and [16, 17)</td><td data-th="Encoding">Eight integers and one validity byte</td></tr>
+          <tr><td data-th="Field">Price</td><td data-th="Span">[24, 88)</td><td data-th="Encoding">Eight 64-bit integers</td></tr>
+          <tr><td data-th="Field">Customer ID</td><td data-th="Span">[88, 120)</td><td data-th="Encoding">Eight 32-bit integers</td></tr>
+          <tr><td data-th="Field">Score</td><td data-th="Span">[120, 152)</td><td data-th="Encoding">Eight 32-bit integers</td></tr>
+          <tr><td data-th="Field">Description</td><td data-th="Span">[160, 416)</td><td data-th="Encoding">Eight fixed 32-byte slots</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The price leaf can serve <code>SELECT price FROM orders_p</code> with a single 64-byte request. For a sparse selection its address calculation depends on which positions survive. These two Rust methods implement the single-row calculation and decode for signed little-endian prices, omitting the surrounding trait and array builder.</p>
+
+    <pre><code>struct Prices;
+
+impl Prices {
+    fn bytes(row: usize) -&gt; Option&lt;std::ops::Range&lt;usize&gt;&gt; {
+        if row &gt;= 8 { return None; }
+        let start = 24 + 8 * row;
+        Some(start..start + 8)
+    }
+
+    fn decode(input: &amp;[u8]) -&gt; Result&lt;i64, std::array::TryFromSliceError&gt; {
+        Ok(i64::from_le_bytes(input.try_into()?))
+    }
+}</code></pre>
+    <p>For position 5, <code>Prices::bytes(5)</code> returns <code>Some(64..72)</code>. The scheduler can combine this range with another request. The host then supplies the exact eight-byte slice to the decoder.</p>
+    <pre><code>Offset      64 65 66 67 68 69 70 71
+Hex bytes   f4 01 00 00 00 00 00 00
+Price       244 + 1 × 256 = 500</code></pre>
+    <p>Converting the slice to an eight-byte array rejects a short read. Returning an empty array on a short read is particularly unhelpful here, since the query can finish successfully with a slightly smaller sum. The caller also treats an out-of-range position as an error.</p>
+    <p>With <a href="interface.html#bytes">block compression</a>, the leaf translates a requested position into a block read and an index within the decoded array. This changes both methods without changing the selection the planner supplies.</p>
+
+    <h2 id="lazy">Lazy metadata</h2>
+    <p>A table format exposes a sequence of lazy children, each with a file version and any known extent. To serve an ordered prefix, the scan opens only enough children to establish the first visible rows. An earlier child of unknown extent can delay delivery even if later children are ready.</p>
+    <p>A file replacement at the same path needs a new identity. Otherwise a cached byte range for an older version can silently select a different price. Object handles belong to an individual run, so two hosts can open the same version through different storage APIs.</p>
+
+    <h2 id="offers">Optional capabilities</h2>
+    <p>For the revenue query, a bound on <code>quantity</code> can exclude an entire block, while an index can narrow a selection within it. Each capability applies to a specific region. In this file, A contains quantities 1 and 8, B contains 15 and 30, and both rows in B ship to the US. The final row of the table also uses the score bounds of a second file H for the ranking query.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Format capability</th><th>New legal action</th><th>Failure case to check</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Format capability">Quantity upper bound</td><td data-th="New legal action">Prune A at 8.</td><td data-th="Failure case to check">An estimate of 8 cannot rule out 11.</td></tr>
+          <tr><td data-th="Format capability">Minimum and null count</td><td data-th="New legal action">Prove <code>quantity &gt; 10</code> for B.</td><td data-th="Failure case to check">A nullable parent can invalidate the proof.</td></tr>
+          <tr><td data-th="Format capability">Country bitmap</td><td data-th="New legal action">Restrict comparisons to US positions.</td><td data-th="Failure case to check">An approximate index keeps a residual.</td></tr>
+          <tr><td data-th="Format capability">Exposed dictionary</td><td data-th="New legal action">Evaluate country on distinct entries.</td><td data-th="Failure case to check">Plain pages outside its coverage still need filtering.</td></tr>
+          <tr><td data-th="Format capability">Product sum</td><td data-th="New legal action">Merge B’s 18,750.</td><td data-th="Failure case to check">A deleted row makes the physical sum stale.</td></tr>
+          <tr><td data-th="Format capability">Specialized aggregate kernel</td><td data-th="New legal action">Accumulate frequencies without expanding rows.</td><td data-th="Failure case to check">Respect nulls and overflow for the requested function.</td></tr>
+          <tr><td data-th="Format capability">Ordered bounds</td><td data-th="New legal action">Start ranking with H.</td><td data-th="Failure case to check">Bounds alone don’t sort the rows inside H.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The format gives the scope, precision and acquisition cost of each offer. A missing statistic simply leaves the planner with the original leaf operation. A truncated stream required by that operation is an error. Treating a failed decode as an empty selection can silently reduce the sum.</p>
+
+    <h2 id="test">A reference decoder</h2>
+    <p>The whole-file decoder supplies a reference result for each optimization. Removing the stored product sum changes the reads but preserves the result. Deleting a contributing row changes the result and tests whether the optimized path rejects a stale partial. Comparing both paths on the same snapshot distinguishes an error in coverage from a decoding error.</p>
+    <p>The <a href="engine.html#embed">engine adapter</a> sees the same price field whether it comes from the whole struct, a contiguous array or a compressed stream. It can bind the field once and leave the choice of access method to the scan.</p>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+</body>
+</html>

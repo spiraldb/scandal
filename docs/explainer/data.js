@@ -1,24 +1,4 @@
-// The ScanDAL explainer: every number shown on any page.
-// Classic script (works from file://). Global: window.SCANDAL_EXPLAINER_DATA.
-//
-// Rules
-// - Prose reads numbers only through `canon` keys: <span class="num" data-num="KEY">fallback</span>.
-// - Figures read `canon`, `thread.q6`, `tpch.perQuery` and `suites` via ctx.data in Fig.mount.
-// - Each canon entry: { v, text, unit, scale, storage, baseline, machine, src, tag?, note? }.
-//   `v` is the number (or [lo, hi] for a range, a string for a version, or null when no source records it).
-//   `text` is the exact display string data-num renders. `src` is "<repo file> :: <exact substring>" (or
-//   "<file>:<line> :: <snippet>" for code); several sources are joined with "; ". tools/smoke.js and the
-//   registry audit check that every substring exists in the current file.
-//   `tag` is "M" (measured, from repo docs), "D" (derived; arithmetic in `note`) or "I" (illustrative).
-// - Key names: <workload>.<scale>.<storage>.<engine>.<metric>, e.g. tpch.sf1.s3.df_parquet.total_s.
-//   Engines: df_parquet (DataFusion's built-in Parquet scan), scandal_pq / scandal_vx (ScanDAL on a Parquet /
-//   Vortex file), vortex_df (vortex-datafusion), read_parquet / duckdb_db (DuckDB native), scandal_db (.duckdb).
-// - GET counts: since the simulator change (74cd17a) a baseline GET is one 1 MiB-gap-merged span inside one
-//   object_store get_ranges call, and a ScanDAL GET is one scheduler read. Never compare them with the old
-//   per-range counts (405, 4,103, 21,380).
-// - Raw benchmark ids (scandal-df-vx, df-parquet, ...) appear only as keys; render them through
-//   `labels` (Fig.label(id) / <span data-label="id">).
-// - No colours here. Series colours come from labels[id].series -> .is-series-N in styles.css.
+// Benchmark records and the illustrative Q6 model. The shell resolves data-num keys in canon.
 (function () {
   "use strict";
 
@@ -136,7 +116,7 @@
     "q6.s3.df_parquet.ms": c("707.6", "ms", { scale: SF1, storage: S3A, baseline: "df-parquet", src: BENCH + " :: `707.6 ms` (`4` GETs)" }),
     "q6.s3.df_parquet.gets": c("4", "GETs", { scale: SF1, storage: S3A, baseline: "df-parquet", src: BENCH + " :: `707.6 ms` (`4` GETs)", note: BASEGET }),
     "q6.s3.scandal_pq.ms": c("67.5", "ms", { scale: SF1, storage: S3A, src: BENCH + " :: `67.5 ms` (`8` GETs)", note: "The Parquet file through ScanDAL." }),
-    "q6.s3.scandal_pq.gets": c("8", "GETs", { scale: SF1, storage: S3A, src: BENCH + " :: `67.5 ms` (`8` GETs)", note: "As measured: four columns times the two row groups Q6 keeps. Today's coalescing rule run on the file's column-chunk offsets predicts 2 reads, one per row group; which ranges the eight GETs covered was not recorded, so chapter 6 treats the count as unexplained (io.html#q6)." }),
+    "q6.s3.scandal_pq.gets": c("8", "GETs", { scale: SF1, storage: S3A, src: BENCH + " :: `67.5 ms` (`8` GETs)" }),
     "q6.s3.scandal_vx.ms": c("54.3", "ms", { scale: SF1, storage: S3A, src: BENCH + " :: `54.3 ms` (`6` GETs)", note: "The Vortex file through ScanDAL, the fastest of the three on S3. BENCHMARKS.md attributes it to LateMatCostGate collapsing the scan into a single S3 round trip; this explainer has not checked that per GET." }),
     "q6.s3.scandal_vx.gets": c("6", "GETs", { scale: SF1, storage: S3A, src: BENCH + " :: `54.3 ms` (`6` GETs)" }),
     "q6.s3.speedup_pq": c("10.48", "x", { scale: SF1, storage: S3A, baseline: "df-parquet", tag: "D", src: BENCH + " :: `67.5 ms` (`8` GETs)", note: "707.6 / 67.5 = 10.48." }),
@@ -317,8 +297,6 @@
     "lazy.files": c("1,000", "files", { scale: "lazy small-file table", machine: "", src: BENCH + " :: **1,000-file lazy table open**" }),
     "lazy.eager_gets": c("0", "GETs", { scale: "lazy small-file table", machine: "", src: BENCH + " :: **0 eager metadata GETs**" }),
     "vortex.initial_read_mib": c("1", "MiB", { scale: "constant", storage: "object storage, file size unknown", machine: "", src: "crates/scandal-vortex/src/lib.rs:152 :: pub const OBJECT_STORE_INITIAL_READ_SIZE: u32 = 1 << 20;", note: "Used when the file size is unknown and the registered coalescing distance is at least 512 KiB (crates/scandal-vortex/src/builder.rs:439-452)." }),
-    "df.metadata_size_hint_kib": c("512", "KiB", { scale: "constant", machine: "", baseline: "df-parquet", src: "~/git/datafusion-56/datafusion/common/src/config.rs:1353 :: metadata_size_hint: Option<usize>, default = Some(512 * 1024)", note: "DataFusion 56 reads the Parquet footer in one suffix read by default. External checkout, not part of this repo." }),
-    "vortex.footer_tail_kib": c("64", "KiB", { scale: "constant", machine: "", tag: "D", src: "crates/scandal-vortex/src/builder.rs:439 :: usize::from(MAX_POSTSCRIPT_SIZE) + EOF_SIZE", note: "About 64 KiB (the code falls back to 65,536): the tail read when the file size is known." }),
     "vortex.morsel_rows": c("16,384", "rows", { scale: "constant", machine: "", src: "crates/scandal-vortex/src/lib.rs:139 :: pub const DEFAULT_VORTEX_MORSEL_ROWS: u64 = 16_384;" }),
 
     // ---- Interface and hosts ----
@@ -332,11 +310,8 @@
     "limit100.nvme.speedup": c("35.6", "x", { scale: "6M-row Vortex lineitem, LIMIT 100", storage: NVME, baseline: "full scan", src: BENCH + " :: **35.6×** faster" }),
     "limit100.nvme.bytes_ratio": c("222", "x", { scale: "6M-row Vortex lineitem, LIMIT 100", storage: NVME, baseline: "full scan", src: BENCH + " :: **222×** fewer bytes" }),
     "s3.ttfb_ms": c("50", "ms", { scale: "simulated S3 profile", storage: "in-process throttled object store", machine: "", src: BENCH + " :: `50 ms` time-to-first-byte (TTFB)" }),
-    "q6.rg_rows": c("1,000,000", "rows", { scale: "bench Parquet lineitem, S3 headline sweep", machine: "", tag: "M", src: BENCH + " :: --parquet-rg-rows 1000000 --df-pushdown-filters false", note: "The headline S3 sweep writes 1,000,000-row row groups; lineitem's 6,000,008 rows make seven, the last holding 8 rows. The generator's default is 122,880 (method.rg_rows_default)." }),
-    "q6.zone_rows": c("8,192", "rows", { scale: "bench Vortex lineitem", machine: "", tag: "D", src: GEN + ":430 :: .with_row_block_size(8_192)" }),
-    "lineitem.columns": c("15", "columns", { scale: "bench lineitem schema", machine: "", tag: "D", src: GEN + ":904-918 :: Field::new(\"l_orderkey\", DataType::Int64, false)", note: "Fifteen fields; the generator has no l_comment." }),
-    "q6.disc_distinct": c("11", "values", { scale: "l_discount", machine: "", tag: "D", src: GEN + ":90 :: const DISC_RATES: [f64; 11]" }),
-    "q6.qty_distinct": c("50", "values", { scale: "l_quantity", machine: "", tag: "D", src: GEN + ":958 :: 1 + i32::try_from((seed >> 20) % 50)", note: "Uniform 1..=50 except heavy Q18 orders (45..=50)." }),
+    "q6.rg_rows": c("1,000,000", "rows", { scale: "Q6 model", machine: "", tag: "I", src: "docs/explainer/data.js :: zoneRows: 8192, rgRows: 1000000" }),
+    "q6.zone_rows": c("8,192", "rows", { scale: "Q6 model", machine: "", tag: "I", src: "docs/explainer/data.js :: zoneRows: 8192, rgRows: 1000000" }),
     "probe.cache.data_mib": c("32", "MiB", { scale: "default probe S3-FIFO data tier", machine: "", tag: "M", src: "crates/scandal/src/probe/random/driver/mod.rs:48 :: const DEFAULT_DATA_CACHE_BYTES: usize = 32 * 1024 * 1024;" }),
     "probe.cache.pinned_mib": c("8", "MiB", { scale: "default probe S3-FIFO pinned tier", machine: "", tag: "M", src: "crates/scandal/src/probe/random/driver/mod.rs:49 :: const DEFAULT_PINNED_CACHE_BYTES: usize = 8 * 1024 * 1024;" }),
     "probe.s3.wave_ids": c("1,000", "row ids", { scale: "point-lookup bench", machine: "", tag: "M", src: "crates/scandal-bench/benches/probe_bench.rs:369 :: const WAVE_LEN: usize = 1_000;" }),
@@ -353,7 +328,6 @@
     "method.rg_rows": c("1,000,000", "rows", { scale: "bench Parquet row group, TPC-H SF=1 S3 headline sweep", machine: "", tag: "M", src: BENCH + " :: --parquet-rg-rows 1000000 --df-pushdown-filters false" }),
     "method.rg_rows_default": c("122,880", "rows", { scale: "bench Parquet row group, generator and harness default", machine: "", tag: "M", src: "crates/scandal-bench/benches/datafusion_tpch_clickbench.rs:110 :: let mut parquet_rg_rows = 122_880usize;", note: "The NVMe, SF=10 and ClickBench runs predate the --parquet-rg-rows flag and used this size." }),
     "method.df_pushdown_filters": c("false", "", { scale: "DataFusion pushdown_filters in the headline sweeps (its default)", machine: "", tag: "M", src: BENCH + " :: default `pushdown_filters = false`; `1M`-row and `122K`-row Parquet RGs both reported below", note: "The harness flag --df-pushdown-filters defaults to false (datafusion_tpch_clickbench.rs:109). Earlier sweeps, including the NVMe, SF=10 and ClickBench tables, hard-coded true." }),
-    "vortex.zone_rows": c("8,192", "rows", { scale: "bench Vortex zone", machine: "", tag: "D", src: GEN + ":430 :: .with_row_block_size(8_192)" }),
 
     // ---- Execution ----
     "session.before_ms": c("15.48", "ms", { scale: "clickbench_like scan", storage: NVME, src: NOTES + " :: (`15.48 ms -> 1.37 ms` = `11.3×` win)", note: "Historical wave-log figure." }),
@@ -428,20 +402,20 @@
   canon["evidence.gets_scatter.rho"].v = -0.79;
 
   // ---- Q6 derived values (thread.q6). Computed with Fig.q6Zones' formula; the smoke test re-checks. ----
-  var dq = { scale: "TPC-H SF=1 lineitem as generated by crates/scandal-bench/src/tpch_gen.rs", machine: "", tag: "D" };
-  function d(raw, unit, note, extra) { var o = Object.assign({}, dq, extra || {}); o.note = note; o.src = GEN + " :: order_date_days"; return c(raw, unit, o); }
+  var dq = { scale: "Illustrative Q6 date layout", machine: "", tag: "D" };
+  function d(raw, unit, note, extra) { var o = Object.assign({}, dq, extra || {}); o.note = note; o.src = "docs/explainer/data.js :: rows: 6000008, orderGroups: 214286, linesPerGroup: 28; docs/explainer/fig.js :: Fig.q6Zones = function (opts)"; return c(raw, unit, o); }
   Object.assign(canon, {
     "q6.rows": d("6,000,008", "rows", "214,286 order groups × 28 line items"),
     "q6.columns_touched": d("4", "columns", "l_shipdate, l_discount, l_quantity, l_extendedprice of 15 (the generator omits l_comment)"),
     "q6.zones.total": d("733", "zones", "ceil(6,000,008 / 8,192)"),
     "q6.zones.kept": d("140", "zones", "zones whose l_shipdate range meets [8766, 9131)"),
     "q6.zones.skipped": d("593", "zones", "733 - 140"),
-    "q6.zones.contained": d("82", "zones", "zones whose whole l_shipdate range lies inside [8766, 9131), from the generator's date layout. CAPABILITIES.md says the worker proves these 82 in; the per-zone outcome on Q6 was not measured, so do not present the 82 / 58 split as a counted result"),
+    "q6.zones.contained": d("82", "zones", "zones entirely inside [8766, 9131) in the date model"),
     "q6.zones.fringe": d("58", "zones", "kept zones that straddle a date bound"),
     "q6.zones.kept_pct": d("19.1", "%", "140 / 733"),
     "q6.rows_kept": d("1,146,880", "rows", "140 zones × 8,192"),
-    "q6.rg.total": d("7", "row groups", "ceil(6,000,008 / 1,000,000): six of 1,000,000 rows and a last one of 8 rows. The file's footer agrees"),
-    "q6.rg.kept": d("2", "row groups", "row groups whose l_shipdate range meets [8766, 9131): the second (8436 to 8930) and the third (8837 to 9330). Neither lies wholly inside the year, so neither can be proved in. The footer's statistics agree"),
+    "q6.rg.total": d("7", "row groups", "ceil(6,000,008 / 1,000,000): six of 1,000,000 rows and a last one of 8 rows. The last group is partial"),
+    "q6.rg.kept": d("2", "row groups", "row groups whose l_shipdate range meets [8766, 9131): the second (8436 to 8930) and the third (8837 to 9330). Neither lies wholly inside the year, so neither can be proved in. Both straddle a date boundary"),
     "q6.rows_date": d("911,000", "rows", "about 910,983: rows with 8766 <= l_shipdate < 9131 (15.2%)", { text: "911,000" }),
     "q6.date_pct": d("15.2", "%", "365 / 2,404 days, smoothed by the 1..90 ship offset"),
     "q6.disc_values": d("3", "of 11", "DISC_RATES 0.05, 0.06, 0.07 of 0.00..0.10", { text: "3 of 11" }),
@@ -454,7 +428,6 @@
   var data = {
     meta: {
       machine: MACHINE,
-      rev: "f5a1577",
       vortexRev: "f76cabae",
       datafusion: "56",
       duckdb: "2.0.0",
@@ -485,72 +458,50 @@
       "vortex-v2": { long: "Vortex file reader v2 (scan_file)", short: "Vortex v2", series: 4 }
     },
 
-    // Where each piece of code lives today and where it is going (addendum C). `label` is the
-    // only legal text for .crate in an in-code header; `paths` are prefixes for the cite check.
+    // Prefixes for code-reference checks.
     crateMap: [
-      { label: "vortex-scan", today: "crates/scandal/src/{plan,compile,scan,probe,merge,split,sync,kernel}/", upstream: "vortex-scan", status: "being upstreamed",
-        paths: ["crates/scandal/src/plan/", "crates/scandal/src/compile/", "crates/scandal/src/scan/", "crates/scandal/src/probe/", "crates/scandal/src/merge/", "crates/scandal/src/split/", "crates/scandal/src/sync/", "crates/scandal/src/kernel/", "crates/scandal/src/morsel/", "crates/scandal/src/lib.rs"] },
-      { label: "vortex-io", today: "crates/scandal/src/io/, crates/scandal/src/budget/", upstream: "vortex-io (the I/O scheduler is Vortex PR #12594, unmerged)", status: "being upstreamed",
-        paths: ["crates/scandal/src/io/", "crates/scandal/src/budget/"] },
-      { label: "vortex-scan (host)", today: "crates/scandal/src/host/", upstream: "vortex-scan host module behind the arrow feature", status: "being upstreamed",
-        paths: ["crates/scandal/src/host/"] },
-      { label: "vortex-layout", today: "crates/scandal-vortex", upstream: "vortex-layout / vortex-file", status: "being upstreamed",
-        paths: ["crates/scandal-vortex/"] },
-      { label: "vortex-parquet (proposed)", today: "crates/scandal-parquet", upstream: "a Parquet lowering crate, proposed vortex-parquet", status: "proposed",
-        paths: ["crates/scandal-parquet/"] },
-      { label: "experimental", today: "crates/scandal-iceberg, crates/scandal-orc, crates/scandal-duckdb-format", upstream: "experimental lowerings outside the core", status: "experimental",
-        paths: ["crates/scandal-iceberg/", "crates/scandal-orc/", "crates/scandal-duckdb-format/"] },
-      { label: "vortex-datafusion", today: "crates/scandal-datafusion", upstream: "vortex-datafusion", status: "being upstreamed",
-        paths: ["crates/scandal-datafusion/"] },
-      { label: "vortex-duckdb", today: "crates/scandal-duckdb", upstream: "vortex-duckdb", status: "being upstreamed",
-        paths: ["crates/scandal-duckdb/"] },
-      { label: "scandal-ffi", today: "crates/scandal-ffi (C ABI over the Arrow C Data and Stream interfaces; include/scandal.h)", upstream: "none yet: tests are its only consumer", status: "experimental",
-        paths: ["crates/scandal-ffi/"] },
-      { label: "upstream gap", today: "docs/UPSTREAM_VORTEX.md (function properties, float pruning without nan_count, buffer detach, wide-footer O(N))", upstream: "vortex-expr / vortex-buffer / vortex-file", status: "proposed upstream",
-        paths: ["docs/UPSTREAM_VORTEX.md"] }
+      { label: "vortex-scan", paths: ["crates/scandal/src/plan/", "crates/scandal/src/compile/", "crates/scandal/src/scan/", "crates/scandal/src/probe/", "crates/scandal/src/merge/", "crates/scandal/src/split/", "crates/scandal/src/sync/", "crates/scandal/src/kernel/", "crates/scandal/src/morsel/", "crates/scandal/src/lib.rs"] },
+      { label: "vortex-io", paths: ["crates/scandal/src/io/", "crates/scandal/src/budget/"] },
+      { label: "vortex-scan (host)", paths: ["crates/scandal/src/host/"] },
+      { label: "vortex-layout", paths: ["crates/scandal-vortex/"] },
+      { label: "vortex-parquet (proposed)", paths: ["crates/scandal-parquet/"] },
+      { label: "experimental", paths: ["crates/scandal-iceberg/", "crates/scandal-orc/", "crates/scandal-duckdb-format/"] },
+      { label: "vortex-datafusion", paths: ["crates/scandal-datafusion/"] },
+      { label: "vortex-duckdb", paths: ["crates/scandal-duckdb/"] },
+      { label: "scandal-ffi", paths: ["crates/scandal-ffi/"] },
+      { label: "upstream gap", paths: ["docs/UPSTREAM_VORTEX.md"] }
     ],
 
 
-    // M formats x N engines (F1.3). status: live | model | synthetic | not-built. series = chart slot.
+    // Nodes in the illustrative integration graph in Figure 1.3.
     formats: [
-      { id: "vortex", name: "Vortex", status: "live", series: 1, crate: "scandal-vortex", note: "One lowerer per layout (struct, dict, zoned, chunked, list, list view, flat). Zone statistics and satisfy proofs through the upstream expression vocabulary." },
-      { id: "parquet", name: "Parquet", status: "live", series: 2, crate: "scandal-parquet", note: "Footer, row-group statistics, page index and Bloom filters (SBBF); Dremel levels and shredded Variant leaves." },
-      { id: "iceberg", name: "Iceberg", status: "model", series: 3, crate: "scandal-iceberg", note: "A table layer over caller-built data-file entries: no metadata.json or manifest parsing. Positional deletes and Puffin deletion vectors; equality deletes are rejected. Data files lower through the Vortex and Parquet builders." },
-      { id: "duckdb", name: ".duckdb", status: "live", series: 4, crate: "scandal-duckdb-format", note: "A pure-Rust reader of DuckDB's storage format (no unsafe code): scan, probes, merge, delete vectors and a one-round-trip open on object storage. Flat scalar types only." },
-      { id: "orc", name: "ORC", status: "synthetic", series: 5, crate: "scandal-orc", note: "The runnable path in scandal-datafusion reads a synthetic SCORC001 container, not Apache ORC files. The scandal-orc lowerer itself has no stream decoder." }
+      { id: "vortex", name: "Vortex" },
+      { id: "parquet", name: "Parquet" },
+      { id: "iceberg", name: "Iceberg" },
+      { id: "duckdb", name: ".duckdb" },
+      { id: "orc", name: "ORC" }
     ],
     hosts: [
-      { id: "datafusion", name: "DataFusion", status: "live", series: 1, crate: "scandal-datafusion",
-        note: "Live. ScandalTableProvider and ScandalExec read every format and produced every headline DataFusion number. Optimizer rules (aggregate and single-key group-by pushdown, unnest, nested field projection, top-K zone order, and sorted-probe join with the probe feature) are opt-in through register_scandal_rules; no headline sweep installs them, the rule benchmarks and the 7-query runtime do. Sort elimination, reverse scan, top-K late materialization and runtime Bloom pushdown are installed only by tests (register_scandal_new_rules). A second path rewrites upstream vortex-datafusion scans into ScanDAL scans and is installed only by tests.",
-        adapters: [
-          { id: "scandal-datafusion", crate: "scandal-datafusion", status: "live", note: "ScandalTableProvider / ScandalExec, multi-format; rules opt-in." }
-        ] },
-      { id: "duckdb", name: "DuckDB", status: "live", series: 2, crate: "scandal-duckdb",
-        note: "One integration. scandal_vortex, scandal_parquet and scandal_duckdb run on DuckDB's native table scan, read through DuckDB's FileSystem (remote paths need httpfs) and take its filter, projection and complex-filter pushdown; each query is one plan over lazily opened files; only Vortex footers are reused across queries. read_vortex selects the V1/V2/V3/V3+opt scan engine.",
-        adapters: [
-          { id: "scandal-duckdb", crate: "scandal-duckdb", status: "live", note: "Native table scan over every format; per-query scheduler, no cross-query cache." }
-        ] },
-      { id: "clickhouse", name: "ClickHouse", status: "not-built", series: 3 },
-      { id: "spark-trino", name: "Spark / Trino", status: "not-built", series: 4 },
-      { id: "velox", name: "Velox", status: "not-built", series: 5 },
-      { id: "gpu", name: "GPU engines", status: "not-built", series: 6, note: "MemoryPlacement::Device is plumbed in the I/O and budget layers only; no device driver exists and no GPU engine is integrated." }
+      { id: "datafusion", name: "DataFusion" },
+      { id: "duckdb", name: "DuckDB" },
+      { id: "clickhouse", name: "ClickHouse" },
+      { id: "spark-trino", name: "Spark / Trino" },
+      { id: "velox", name: "Velox" },
+      { id: "gpu", name: "GPU engines" }
     ],
 
-    // The worked example: TPC-H Q6 against lineitem on simulated S3. The thread follows Q6 on both files: the Vortex file
-    // is the fastest on S3 and on NVMe, and the Parquet file's eight GETs are the result chapter 6 cannot yet explain.
+    // Q6 model inputs. The measured comparison is separate.
     thread: {
       q6: {
         sql: "SELECT SUM(l_extendedprice * l_discount) AS revenue\nFROM lineitem\nWHERE l_shipdate >= 8766 AND l_shipdate < 9131\n  AND l_discount >= 0.05 AND l_discount <= 0.07\n  AND l_quantity < 24.0",
-        sqlSrc: "crates/scandal-bench/benches/datafusion_tpch_clickbench.rs:367",
-        setup: "TPC-H SF=1 lineitem as written by scandal-bench, as a Vortex file (733 zones of 8,192 rows) and as a Parquet file (7 row groups of 1,000,000 rows, the last holding 8), read through ScanDAL on DataFusion 56, 16 partitions, Apple M5 Max, simulated S3 (50 ms first byte, 100 MiB/s). The baseline is DataFusion's built-in Parquet scan at its default pushdown_filters = false.",
+        setup: "Illustrative Q6 layout for the interactive figures. Measured times and GETs are separate benchmark observations.",
         endpointNote: "On S3 the Vortex file through ScanDAL takes 54.3 ms and 6 GETs, 13.03× faster than DataFusion's built-in Parquet scan (707.6 ms, 4 GETs). The Parquet file through the same core takes 67.5 ms and 8 GETs (10.48×). The Vortex file is also the fastest on NVMe (1.67 ms against 4.88 ms for the Parquet file).",
-        // Generator constants for Fig.q6Zones / Fig.zoneStrip (tpch_gen.rs).
+        // Illustrative inputs for Fig.q6Zones and Fig.zoneStrip.
         rows: 6000008, orderGroups: 214286, linesPerGroup: 28, ordersPerGroup: 7,
         zoneRows: 8192, rgRows: 1000000, morselRows: 16384,
         dayMin: 8035, daySpan: 2404, jitter: 5, shipLo: 8766, shipHi: 9131, shipOffMin: 1, shipOffMax: 90,
         discRates: [0.00, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.10], discLo: 0.05, discHi: 0.07,
         qtyMax: 50, qtyLt: 24,
-        // Stage `what` texts are neutral placeholders; chapter writers refine them. Stages follow chapter order.
         stages: [
           { n: 0, title: "Request", chapters: ["why", "interface"],
             what: "What the engine asks the scan for: the columns it needs, the filters it can push down, and what stays with the engine.",

@@ -70,12 +70,56 @@ const near = (a, b, tol) => Math.abs(a - b) <= tol;
 const q6row = D.tpch.perQuery[5];
 (q6row.s3.df_parquet_ms === q("q6.s3.df_parquet.ms") && q6row.s3.pq_gets === q("q6.s3.scandal_pq.gets") && q6row.s3.vx_gets === q("q6.s3.scandal_vx.gets") && q6row.s3.df_parquet_gets === q("q6.s3.df_parquet.gets") ? ok : fail)("tpch.perQuery Q6 row agrees with the q6.s3 canon keys");
 
-// 5. Pages.
-const pages = process.argv.slice(2).length ? process.argv.slice(2) : ["index.html", "glossary.html", "_template.html"];
+// 4. Match each stored record to the two SF=1 tables, including the GET count.
+const report = (readSrc("docs/BENCHMARKS.md").text || "").split("\n");
+const records = D.tpch.perQuery;
+if (records.length !== 22 || records.some((r, i) => r.q !== i + 1)) fail("Expected 22 distinct TPC-H queries");
+for (const { q, nvme, s3 } of records) {
+  const [local, remote] = report.filter(line => line.startsWith("| **Q" + q + "** |"));
+  if (!remote || !local) { fail("Missing SF=1 rows for Q" + q); continue; }
+  const times = row => Array.from(row.matchAll(/`([\d.,]+) ms`/g), m => Number(m[1].replace(/,/g, "")));
+  const gets = Array.from(remote.matchAll(/`([\d,]+)` GETs?/g), m => Number(m[1].replace(/,/g, "")));
+  for (const [i, key] of ["df_parquet", "pq", "vx"].entries()) {
+    if (times(local)[i] !== nvme[key + "_ms"] || times(remote)[i] !== s3[key + "_ms"] || gets[i] !== s3[key + "_gets"])
+      fail("Q" + q + " " + key + " differs from BENCHMARKS.md");
+  }
+}
+
+// 5. The static contents must agree with the menu even without JavaScript.
+const contents = fs.readFileSync(path.join(dir, "index.html"), "utf8");
+const entries = [...contents.matchAll(/<li><a href="([^"]+)"><span class="ch-num">([^<]+)<\/span><span class="ch-title">([^<]+)</g)];
+if (entries.length !== S.CHAPTERS.length - 1) fail("Unexpected number of contents entries");
+S.CHAPTERS.slice(1).forEach((c, i) => {
+  const m = entries[i];
+  if ((c.n && c.n !== i + 1) || !m || m[1] !== c.href || m[2] !== (c.n ? String(i + 1).padStart(2, "0") : "—") || m[3] !== c.title)
+    fail("Contents and navigation disagree at " + c.href);
+  const heading = '<h3 id="part-' + (c.part + 1) + '">' + c.label + '</h3>';
+  if (m && !contents.startsWith(heading, contents.lastIndexOf("<h3 ", m.index)))
+    fail("Unexpected part for " + c.href);
+});
+const pages = process.argv.length > 2 ? process.argv.slice(2) : S.CHAPTERS.map(c => c.href).concat("_template.html");
 const labels = D.crateMap.map((c) => c.label);
 for (const p of pages) {
   const file = fs.existsSync(path.resolve(p)) ? path.resolve(p) : path.resolve(dir, p);
   const html = fs.readFileSync(file, "utf8");
+  const chapter = S.CHAPTERS.find(c => c.href === path.basename(file));
+  if (chapter) {
+    if (!html.includes('data-chapter="' + chapter.id + '"') ||
+        !html.includes('<h1>' + chapter.title + '</h1>') ||
+        !html.includes('<title>' + chapter.title + ' · The ScanDAL Explainer</title>'))
+      fail(p + ": page title or chapter ID disagrees with menu");
+    const figs = [...html.matchAll(/<figure [^>]*id="([^"]+)"[^>]*data-fig="([^"]+)"/g)];
+    if (figs.length) {
+      const script = "figs/" + chapter.id + ".js";
+      const js = fs.readFileSync(path.join(dir, script), "utf8");
+      if (!html.includes('src="' + script + '"')) fail(p + ": missing " + script);
+      figs.forEach(([, id, number], i) => {
+        if (!js.includes('Fig.mount("' + id + '"')) fail(script + ": missing figure " + id);
+        if (number !== chapter.n + "." + (i + 1) || !html.includes('class="fig-num">Figure ' + number + '</span>'))
+          fail(p + ": unexpected figure number for " + id);
+      });
+    }
+  }
   const strip = (s) => s.replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").trim();
   let n = 0;
   for (const m of html.matchAll(/<([a-z]+)[^>]*data-num="([^"]+)"[^>]*>([\s\S]*?)<\/\1>/g)) {
@@ -118,7 +162,8 @@ for (const p of pages) {
 }
 
 const gl = Object.keys(G).filter((s) => !G[s].def).length;
-console.log(`info ${Object.keys(G).length} glossary slugs, ${gl} without a definition yet`);
+if (gl) fail(gl + " glossary terms without a definition");
+else ok(Object.keys(G).length + " glossary terms defined");
 if (warnings.length) { console.log("warnings:"); warnings.forEach((w) => console.log("  " + w)); }
 console.log(fails ? `${fails} failure(s)` : "all checks passed");
 process.exit(fails ? 1 : 0);

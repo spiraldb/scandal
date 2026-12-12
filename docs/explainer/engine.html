@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>Integrating a query engine · The ScanDAL Explainer</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-chapter="engine">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow"><a href="index.html#part-5">Part V — Integration</a> · Chapter 20</p>
+    <h1>Integrating a query engine</h1>
+    <p class="lede">There are two translations involved in integrating a query engine. We translate part of the engine’s plan into a scan request, then use ScanDAL’s reply to work out which operators the engine still needs. The second translation also tells us what kind of data has to cross the boundary.</p>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+  <section class="prose">
+    <h2 id="embed">Field references</h2>
+    <p>The adapter binds field references to the schema of a particular snapshot. For <code>SELECT price FROM orders_p</code> the projection consists of one reference, and the result is a single <a class="term" data-term="vector" href="glossary.html#g-vector">vector</a> of prices. The format determines how to fetch those values.</p>
+
+    <h2 id="translation">Expression translation</h2>
+    <pre><code>SELECT SUM(price * quantity)
+FROM orders_p
+WHERE country = 'US' AND quantity &gt; 10</code></pre>
+    <p>The adapter binds three distinct fields. We only need <code>country</code> for the filter, whereas <code>quantity</code> occurs in both the comparison and the product. Binding both occurrences to the same field lets the worker reuse the quantities it decoded for the filter when it computes the three surviving products.</p>
+    <pre><code>Position        2       3       5
+Price         350     450     500
+Quantity       15      30      20
+Amount      5,250  13,500  10,000</code></pre>
+
+    <h3 id="agreement">Optimizer decisions</h3>
+    <p>The <a href="contract.html#boundary">scan agreement</a> tells the optimizer which operators it can remove. If ScanDAL applies both predicates exactly and returns <code>price * quantity</code> as a column called <code>amount</code>, the engine keeps only the sum. Its input is a single column, even though the scan reads three.</p>
+    <p>If the engine accepts <a href="aggregation.html#boundary">partial states</a>, it keeps the merge and finalization steps. It removes both only when the scan guarantees a final sum over the entire input.</p>
+    <p>In this simplified adapter, we build the rest of the plan from <code>reply.output()</code>. Using the original request here is an easy way to end up returning two partial sums to a user who asked for one total.</p>
+    <pre><code>let (plan, reply) = bind(layout, request)?;
+let input = engine.scan(plan);
+
+match reply.output() {
+    Amounts     =&gt; input.sum(amount),
+    SumPartials =&gt; input.merge_states().finalize(),
+    FinalSum    =&gt; input,
+}</code></pre>
+
+    <h2 id="drivers">Batch delivery in DataFusion and DuckDB</h2>
+    <p>When the engine keeps the sum, the adapters for DataFusion and DuckDB both request a single column of amounts. The first <a href="hosts.html#who-saves">turn</a> requests the country codes, quantities and validity bits. The format uses the resulting selection to identify the byte ranges for prices. The two adapters differ in how they wait for those bytes and how they pass the products to the aggregate.</p>
+    <p><strong>DataFusion.</strong> The adapter exposes a stream of Arrow record batches. A poll submits the first read through the host, registers a wakeup and returns pending. Once the prices arrive and the products are ready, the stream yields a three-row batch with one column. DataFusion sums that column to get <strong>28,750</strong>.</p>
+    <p><strong>DuckDB.</strong> A worker advances the scan from its local execution state. It can run the comparisons inline and let the host schedule other work during the price read. The adapter fills one vector in a data chunk and sets its cardinality to three. DuckDB’s aggregate consumes the same three products.</p>
+    <p>To share a returned buffer we need the right representation and a way to keep the allocation alive. If either is missing, the adapter copies the values into engine-owned memory. Until ownership transfers, the buffer counts against the run’s <a href="memory.html">memory grant</a>.</p>
+
+    <h2 id="rank">Ordering and join guarantees</h2>
+    <p>The <a href="why.html#rank">100 rows with the highest scores</a> may all come from one partition. A hundred sorted rows from another worker can all fall outside the result. The optimizer keeps a global ranking operation unless the scan promises global winners with matching tie and null rules. Once the engine has 100 qualifying rows it can publish their lowest score to help the scan exclude weaker regions.</p>
+    <p>For a <a href="why.html#join">join on customer ID</a>, the adapter can supply a completed set of matching keys. Membership tells the scan which rows to keep. It cannot attach the customer’s columns or reproduce duplicate matches. The join remains in the engine. The adapter disconnects the key source when the run ends so another execution can use different keys.</p>
+
+    <h2 id="metrics">The physical plan</h2>
+    <pre><code>Aggregate SUM(amount)             3 in, 1 out
+└─ Scan orders_p                  8 in, 3 out
+   Filter    country = 'US' AND quantity &gt; 10
+   Return    price * quantity AS amount</code></pre>
+    <p>In the packed copy of P, the format maps the filter inputs to [0, 17). Prices for positions 2 and 3 occupy [40, 56), and the price for position 5 occupies [64, 72). Reading those ranges separately transfers 17 + 16 + 8 = <strong>41 bytes</strong>.</p>
+    <p>If the scheduler combines the price reads, [40, 72) includes the eight bytes for position 4. The <a href="trace.html">read timeline</a> then reports 49 bytes across two requests. The scan still computes three products. The extra price crosses the storage boundary but never reaches the engine.</p>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+</body>
+</html>

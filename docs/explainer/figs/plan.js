@@ -1,5 +1,5 @@
-// plan.html figures: F4.1 fig-zone-strip (out / in / straddle), F4.2 fig-runtime-filter
-// (generations re-prune queued zones), F4.3 fig-agg-fold (a filtered aggregate folded from statistics).
+// plan.html figures: F6.2 fig-zone-strip (out / in / straddle), F6.4 fig-runtime-filter
+// (generations re-prune queued zones), F6.3 fig-agg-fold (a filtered aggregate folded from statistics).
 (function () {
   "use strict";
 
@@ -19,7 +19,7 @@
   // Three verdicts, three classes. Passed straight to Fig.zoneStrip (unknown states are used as classes).
   var CLS = { out: "is-skip", "in": "is-claim", straddle: "is-series-2" };
 
-  // ------------------------------------------------------------------ F4.1 fig-zone-strip
+  // ------------------------------------------------------------------ F6.2 fig-zone-strip
   // Fig.q6Zones gives each zone's l_shipdate range from the generator formula. "contained" zones have
   // both bounds inside the window: bounds containment proves both date conjuncts on them.
   Fig.mount("fig-zone-strip", function (ctx) {
@@ -58,7 +58,7 @@
     function draw() {
       var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
       var per = gran === "zone" ? txt(C, "q6.zone_rows", "8,192") : txt(C, "q6.rg_rows", "1,000,000");
-      fit(el("text", { x: 0, y: 12, text: "1 square = " + per + " rows, in file order" }), W);
+      fit(el("text", { x: 0, y: 12, text: "Up to " + per + " rows per square" }), W);
       Fig.zoneStrip(el.svg, {
         zones: zones, state: function (i) { return CLS[verdict(i)]; }, x: 0, y: 22, w: W, h: H - 24, onHover: show,
         label: zones.counts.total + " " + unit().toLowerCase() + "s of lineitem: " + zones.counts.skip + " out, " + zones.counts.contained + " in, " + zones.counts.fringe + " straddling"
@@ -77,7 +77,7 @@
     return draw;
   });
 
-  // ------------------------------------------------------------------ F4.2 fig-runtime-filter
+  // ------------------------------------------------------------------ F6.4 fig-runtime-filter
   // Schematic. Zones in claim order with their key ranges; the filter publishes twice. A queued zone is
   // re-tested against the newest generation before it is read; a zone already read is not recalled.
   var RF_ZONES = [[5, 22], [12, 30], [20, 41], [64, 86], [28, 47], [70, 90], [3, 18], [76, 97], [35, 56], [58, 78], [44, 63], [50, 72], [38, 52], [46, 58]];
@@ -110,7 +110,7 @@
       } else {
         el("text", { x: (left + W - right) / 2, y: 12, "text-anchor": "middle", text: "no filter published yet" });
       }
-      el("text", { x: left, y: 12, text: "read order \u2193" });
+      el("text", { x: left, y: 12, text: W < 320 ? "reads ↓" : "read order ↓" });
       RF_ZONES.forEach(function (z, i) {
         var y = top + pitch * i + (pitch - bh) / 2, stt = stateAt(i);
         var a = { x: x(z[0]), y: y, width: x(z[1]) - x(z[0]), height: bh };
@@ -143,7 +143,7 @@
     return draw;
   });
 
-  // ------------------------------------------------------------------ F4.3 fig-agg-fold
+  // ------------------------------------------------------------------ F6.3 fig-agg-fold
   // Schematic. 24 zones of one key column; WHERE key >= t. Clustered: zone z holds keys
   // [100z, 100z + 99]. Scattered: every zone spans most of the key range (seeded). A zone is out when
   // max < t, in when min >= t (folded from its summary), and straddling otherwise (scanned).
@@ -191,3 +191,48 @@
     return draw;
   });
 })();
+
+// Physical summaries stay unchanged when a position is deleted.
+// The stored sum is usable only with a full, proven pair.
+Fig.mount("fig-orders", function (ctx) {
+  var threshold = ctx.controls.querySelector("input");
+  var choice = Fig.seg(ctx.controls, function () { draw(); });
+  var prices = [200, 300, 350, 450, 100, 500, 700, 200];
+  Fig.legend(ctx.root, [
+    { label: "Stored sum", cls: "is-series-1" },
+    { label: "Gather prices", cls: "is-series-2" },
+    { label: "Skipped", cls: "is-muted" }
+  ]);
+  function draw() {
+    var mode = choice.value(), limit = Number(threshold.value);
+    var quantities = [1, 8, 15, 30, 5, 20, 15, mode === "valid" ? 15 : null];
+    ctx.controls.querySelector("code").textContent = limit;
+    var el = Fig.svg(ctx.stage), left = 38, width = el.w - left - 68;
+    var total = 0, nPrices = 0, folds = 0;
+    for (var z = 0; z < 4; z++) {
+      var a = 2 * z, b = a + 1, y = 15 + 54 * z;
+      var deleted = mode === "delete" && z === 1;
+      var all = quantities[b] !== null && Math.min(quantities[a], quantities[b]) > limit;
+      var hits = [a, b].filter(function (row) {
+        return !(deleted && row === 3) && quantities[row] !== null && quantities[row] > limit;
+      });
+      var fold = all && !deleted && mode !== "missing";
+      var value = hits.reduce(function (sum, row) { return sum + prices[row]; }, 0);
+      total += value;
+      if (fold) folds++; else nPrices += hits.length;
+      var label = !hits.length ? "Skip" : fold ? "Use sum" : "Read " + hits.length + (hits.length === 1 ? " price" : " prices");
+      el("text", { x: 10, y: y + 21, "class": "strong", text: "ABCD"[z] });
+      el("text", { x: left, y: y + 8, text: label });
+      el("rect", { x: left, y: y + 16, width: width, height: 13, "class": "is-muted" });
+      if (value) el("rect", { x: left, y: y + 16, width: width * value / 900, height: 13, "class": fold ? "is-series-1" : "is-series-2" });
+      el("text", { x: el.w - 10, y: y + 27, "text-anchor": "end", "class": "mono ink", text: value || "–" });
+    }
+    Fig.readout(ctx.readout, [
+      { label: "Sum", value: total ? Fig.fmt.int(total) : "NULL", claim: true },
+      { label: "Folds", value: folds },
+      { label: "Prices read", value: nPrices }
+    ]);
+  }
+  threshold.addEventListener("input", draw);
+  return draw;
+});

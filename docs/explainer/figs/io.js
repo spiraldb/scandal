@@ -1,4 +1,4 @@
-// io.html figure: F6.1 fig-coalesce.
+// io.html figure: F15.1 fig-coalesce.
 (function () {
   "use strict";
   var KiB = 1024, MiB = 1024 * KiB;
@@ -82,7 +82,7 @@
       console.warn("[fig-coalesce] coalesce port self-test failed", a, b);
   })();
 
-  // ======================================================================= F6.1
+  // ======================================================================= F15.1
   // Byte offsets of the four Q6 column chunks in the benchmark's Parquet lineitem file with
   // 1,000,000-row row groups (the S3 headline file), read with DuckDB's parquet_metadata
   // (dictionary page offset, total compressed size). Q6 keeps row groups 1 and 2 (0-based) of 7.

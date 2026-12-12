@@ -1,37 +1,36 @@
-// Page shell for The ScanDAL Explainer explainer. Global: window.SCANDAL_SHELL.
-// Classic script, no network. Needs data.js and glossary.js (+ glossary/*.js) loaded first.
-//
-// On DOMContentLoaded it: renders the top bar (brand + chapter links, a native <select> below 900px),
-// renders glossary.html (terms by group, each with the chapter that defines it) and the index chapter list, resolves data-num and data-label, adds Internals
-// eyebrows, renders Q6 thread tables, checks in-code crate labels, wraps h2/h3 in self-links,
-// builds the TOC, wires term popovers and renders the prev/next footer.
-// Light appearance only (owner decision 2026-12-04): no appearance switch, no sp:appearance event.
+// Page shell for The ScanDAL Explainer. Global: window.SCANDAL_SHELL.
+// Classic script, no network. Load data.js and the glossary scripts first.
+// The chapter list drives the grouped menu, previous/next links and smoke checks.
+// The landing page also lists every chapter for readers without JavaScript.
 (function () {
   "use strict";
 
   var CHAPTERS = [
-    { id: "index", n: 0, href: "index.html", short: "Overview", title: "A scan engine is a layer",
-      promise: "What a scan engine is and whether it pays." },
-    { id: "why", n: 1, href: "why.html", short: "Why", title: "The boundary between engine and table is deep",
-      promise: "Why the operators on top of a scan belong in one layer below every engine." },
-    { id: "vortex", n: 2, href: "vortex.html", short: "Vortex", title: "Vortex keeps data compressed until the engine needs a vector",
-      promise: "Why the scan computes on compressed arrays, and what Parquet keeps and loses." },
-    { id: "interface", n: 3, href: "interface.html", short: "Interface", title: "The engine sends a request down and a format sends a plan up",
-      promise: "What the engine asks for, how a format describes itself, and who does the I/O." },
-    { id: "plan", n: 4, href: "plan.html", short: "Planning", title: "Statistics prove zones out, and sometimes in",
-      promise: "How statistics prove zones out, and in, and what each proof saves." },
-    { id: "execution", n: 5, href: "execution.html", short: "Execution", title: "Workers share the work, filter first, and decode last",
-      promise: "How surviving rows become batches: shared work, filter first, decode last." },
-    { id: "io", n: 6, href: "io.html", short: "I/O", title: "The core never reads; it schedules",
-      promise: "How thousands of wanted byte ranges become a handful of requests." },
-    { id: "patterns", n: 7, href: "patterns.html", short: "Patterns", title: "Probes, merges and deletes run on the same core",
-      promise: "Semi-join probes, merges and deletes on the same plan." },
-    { id: "evidence", n: 8, href: "evidence.html", short: "Evidence", title: "What was measured, how, and what was not",
-      promise: "Where the time goes, the results and losses, and what was simulated." },
-    { id: "matrix", n: null, href: "matrix.html", short: "Appendix", title: "What runs where today",
-      promise: "Which mechanisms run by default, opt-in, only in tests, or not yet, per engine and format." },
-    { id: "glossary", n: null, href: "glossary.html", short: "Glossary", title: "Terms",
-      promise: "Every term and where it is defined." }
+    {"id": "index", "n": 0, "href": "index.html", "title": "ScanDAL", "part": 0, "label": "Part I — The architecture"},
+    {"id": "why", "n": 1, "href": "why.html", "title": "What is a scan engine?", "part": 0, "label": "Part I — The architecture"},
+    {"id": "interface", "n": 2, "href": "interface.html", "title": "The anatomy of a layout", "part": 0, "label": "Part I — The architecture"},
+    {"id": "domains", "n": 3, "href": "domains.html", "title": "Row domains and transformations", "part": 0, "label": "Part I — The architecture"},
+    {"id": "contract", "n": 4, "href": "contract.html", "title": "The query contract", "part": 0, "label": "Part I — The architecture"},
+    {"id": "vortex", "n": 5, "href": "vortex.html", "title": "Expressions and computation", "part": 1, "label": "Part II — Planning a scan"},
+    {"id": "plan", "n": 6, "href": "plan.html", "title": "Evidence and proofs", "part": 1, "label": "Part II — Planning a scan"},
+    {"id": "execution", "n": 7, "href": "execution.html", "title": "Incremental query optimization", "part": 1, "label": "Part II — Planning a scan"},
+    {"id": "patterns", "n": 8, "href": "patterns.html", "title": "Ordering, traversal and early termination", "part": 1, "label": "Part II — Planning a scan"},
+    {"id": "predicates", "n": 9, "href": "predicates.html", "title": "Predicate ordering and adaptive execution", "part": 2, "label": "Part III — Doing less work"},
+    {"id": "materialization", "n": 10, "href": "materialization.html", "title": "Late materialization", "part": 2, "label": "Part III — Doing less work"},
+    {"id": "aggregation", "n": 11, "href": "aggregation.html", "title": "Aggregation without materialization", "part": 2, "label": "Part III — Doing less work"},
+    {"id": "dynamic", "n": 12, "href": "dynamic.html", "title": "Dynamic information", "part": 2, "label": "Part III — Doing less work"},
+    {"id": "work", "n": 13, "href": "work.html", "title": "The anatomy of work", "part": 3, "label": "Part IV — Keeping the machine busy"},
+    {"id": "scheduling", "n": 14, "href": "scheduling.html", "title": "Scheduling I/O", "part": 3, "label": "Part IV — Keeping the machine busy"},
+    {"id": "io", "n": 15, "href": "io.html", "title": "Physical I/O optimization", "part": 3, "label": "Part IV — Keeping the machine busy"},
+    {"id": "memory", "n": 16, "href": "memory.html", "title": "Memory and backpressure", "part": 3, "label": "Part IV — Keeping the machine busy"},
+    {"id": "parallel", "n": 17, "href": "parallel.html", "title": "Parallelism and scalability", "part": 3, "label": "Part IV — Keeping the machine busy"},
+    {"id": "hosts", "n": 18, "href": "hosts.html", "title": "Sans-IO execution", "part": 4, "label": "Part V — Integration"},
+    {"id": "format", "n": 19, "href": "format.html", "title": "Implementing a format", "part": 4, "label": "Part V — Integration"},
+    {"id": "engine", "n": 20, "href": "engine.html", "title": "Integrating a query engine", "part": 4, "label": "Part V — Integration"},
+    {"id": "trace", "n": 21, "href": "trace.html", "title": "Observability and explainability", "part": 5, "label": "Part VI — Understanding performance"},
+    {"id": "evidence", "n": 22, "href": "evidence.html", "title": "Measuring a scan engine", "part": 5, "label": "Part VI — Understanding performance"},
+    {"id": "matrix", "n": null, "href": "matrix.html", "title": "Which guarantees travel together?", "part": 6, "label": "Reference"},
+    {"id": "glossary", "n": null, "href": "glossary.html", "title": "Terms", "part": 6, "label": "Reference"},
   ];
 
   var BRAND = "ScanDAL";
@@ -52,7 +51,7 @@
   function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, function (ch) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;" }[ch]; }); }
   function current() { return (document.body && document.body.getAttribute("data-chapter")) || "index"; }
   function chapter(id) { for (var i = 0; i < CHAPTERS.length; i++) if (CHAPTERS[i].id === id) return CHAPTERS[i]; return null; }
-  function chapterName(c) { return c.n === null ? c.short : c.n === 0 ? c.short : "Chapter " + c.n; }
+  function chapterName(c) { return c.n === null ? c.title : c.n === 0 ? "Preface" : "Chapter " + c.n; }
 
   // ---------- Numbers and labels (DOM-free helpers, also used by the smoke test) ----------
   function normalizeNum(s) {
@@ -104,53 +103,95 @@
   }
 
   // ---------- Top bar ----------
+  var icons = {
+    list: '<path d="M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1"/>',
+    close: '<path d="m6 6 12 12M18 6 6 18"/>',
+    check: '<path d="m5 12 4 4L19 6"/>',
+    system: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v3M8 20h8"/>',
+    light: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/>',
+    dark: '<path d="M20.9 14A9 9 0 0 1 10 3.1 9 9 0 1 0 20.9 14Z"/>'
+  };
+  function icon(name) {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + icons[name] + '</svg>';
+  }
+
+  function appearanceControl() {
+    var group = h("div", { "class": "appearance", role: "radiogroup", "aria-label": "Appearance" });
+    ["system", "light", "dark"].forEach(function (choice) {
+      var name = choice === "system" ? "Use system appearance" : (choice === "light" ? "Light mode" : "Dark mode");
+      var label = h("label", { title: name });
+      var radio = h("input", { type: "radio", name: "appearance", value: choice, "aria-label": name });
+      radio.checked = choice === document.documentElement.dataset.appearance;
+      label.append(radio, h("span", {}, icon(choice)));
+      group.appendChild(label);
+    });
+    return group;
+  }
+
+  function chapterPicker(bar, cur) {
+    var dialog = h("dialog", { id: "chapters-dialog", "aria-labelledby": "chapters-heading" });
+    var trigger = h("button", { type: "button", "class": "chapters-trigger", "aria-haspopup": "dialog",
+      "aria-controls": dialog.id, "aria-expanded": "false" }, icon("list") + "Chapters");
+    bar.appendChild(trigger);
+    var header = h("header", {}, '<h2 id="chapters-heading">Chapters</h2>');
+    var close = h("button", { type: "button", "aria-label": "Close chapters" }, icon("close"));
+    header.appendChild(close);
+    var nav = h("nav", { "aria-label": "Book chapters" });
+    var part, here, heading, sectionStart;
+    CHAPTERS.forEach(function (c) {
+      if (c.n !== 0 && part !== c.part) {
+        heading = h("h3", {}, esc(c.label));
+        nav.appendChild(heading);
+        part = c.part;
+      }
+      var number = c.n ? String(c.n).padStart(2, "0") : "—";
+      var link = h("a", { href: c.href }, '<span class="chapter-number">' + number + '</span><span>' +
+        esc(c.n === 0 ? "Preface" : c.title) + '</span>');
+      if (cur === c.id) {
+        here = link;
+        sectionStart = heading || here;
+        link.setAttribute("aria-current", "page");
+        link.insertAdjacentHTML("beforeend", icon("check"));
+      }
+      nav.appendChild(link);
+    });
+    dialog.append(header, nav);
+    document.body.appendChild(dialog);
+    trigger.addEventListener("click", function () {
+      if (!dialog.showModal) { location.href = "index.html#chapters"; return; }
+      dialog.showModal();
+      trigger.setAttribute("aria-expanded", "true");
+      here.focus({ preventScroll: true });
+      var top = sectionStart.offsetTop - nav.offsetTop - 10;
+      var bottom = here.offsetTop + here.offsetHeight - nav.offsetTop;
+      nav.scrollTop = bottom <= nav.clientHeight - 12 ? 0 : Math.max(top, bottom - nav.clientHeight + 12);
+    });
+    close.addEventListener("click", function () { dialog.close(); });
+    dialog.addEventListener("click", function (event) {
+      if (event.target === dialog || event.target.closest("a")) dialog.close();
+    });
+    dialog.addEventListener("close", function () {
+      trigger.setAttribute("aria-expanded", "false");
+      trigger.focus({ preventScroll: true });
+    });
+  }
+
   function renderTopbar() {
     var host = document.getElementById("sp-topbar");
     if (!host) return;
-    var cur = current();
+    var cur = current(), page = chapter(cur);
     var bar = h("div", { "class": "topbar" });
-    var brand = h("a", { "class": "topbar-brand", href: "index.html" }, GLYPH + "<span>" + BRAND + "</span>");
+    var brand = h("a", { "class": "topbar-brand", href: "index.html", "aria-label": BRAND + " preface" }, GLYPH + "<span>" + BRAND + "</span>");
     if (cur === "index") brand.setAttribute("aria-current", "page");
     bar.appendChild(brand);
-
-    var nav = h("nav", { "class": "topbar-nav", "aria-label": "Chapters" });
-    CHAPTERS.forEach(function (c) {
-      if (c.id === "index") return;
-      var a = h("a", { href: c.href, title: c.title }, (c.n ? "<span class=\"tb-num\">" + c.n + "</span>" : "") + esc(c.short));
-      if (c.id === cur) a.setAttribute("aria-current", "page");
-      nav.appendChild(a);
-    });
-    bar.appendChild(nav);
-
-    var wrap = h("div", { "class": "topbar-select" });
-    var sel = h("select", { id: "sp-chapter-select" });
-    CHAPTERS.forEach(function (c) {
-      var o = h("option", { value: c.href }, esc((c.n ? c.n + ". " : "") + (c.id === "index" ? "Overview" : c.short)));
-      if (c.id === cur) o.selected = true;
-      sel.appendChild(o);
-    });
-    sel.addEventListener("change", function () { window.location.href = sel.value; });
-    wrap.appendChild(h("label", { "for": "sp-chapter-select" }, "Chapter"));
-    wrap.appendChild(sel);
-    bar.appendChild(wrap);
+    if (page && cur !== "index") {
+      bar.appendChild(h("span", { "class": "reading-title" }, (page.n ? String(page.n).padStart(2, "0") + " · " : "") + esc(page.title)));
+    }
+    chapterPicker(bar, cur);
+    bar.appendChild(appearanceControl());
     host.appendChild(bar);
   }
 
-  // ---------- Chapter list (index) and prev/next footer ----------
-  function renderChapterList() {
-    $all("#chapter-list").forEach(function (ol) {
-      ol.classList.add("chapter-list");
-      ol.innerHTML = "";
-      CHAPTERS.forEach(function (c) {
-        if (c.id === "index") return;
-        var li = h("li");
-        li.appendChild(h("a", { href: c.href },
-          '<span class="ch-num">' + (c.n ? String(c.n).padStart(2, "0") : "—") + '</span><span class="ch-title">' + esc(c.title) +
-          '</span><span class="ch-promise">' + esc(c.promise) + "</span>"));
-        ol.appendChild(li);
-      });
-    });
-  }
   function renderFooter() {
     var host = document.getElementById("sp-chapter-foot");
     if (!host) return;
@@ -273,7 +314,16 @@
     if (heads.length < 2) return;
     toc.innerHTML = "";
     toc.appendChild(h("p", { "class": "eyebrow" }, "On this page"));
-    var ol = h("ol");
+    var ol = h("ol", { id: "sections" });
+    var toggle = h("button", { type: "button", "aria-expanded": "false", "aria-controls": ol.id }, "On this page");
+    function collapse() { toggle.setAttribute("aria-expanded", "false"); }
+    toggle.addEventListener("click", function () {
+      toggle.setAttribute("aria-expanded", String(toggle.getAttribute("aria-expanded") !== "true"));
+    });
+    ol.addEventListener("click", function (event) {
+      if (event.target.closest("a") && !event.metaKey && !event.ctrlKey && !event.shiftKey) collapse();
+    });
+    toc.appendChild(toggle);
     var links = {};
     heads.forEach(function (hd) {
       var li = h("li", { "class": hd.tagName.toLowerCase() });
@@ -319,7 +369,7 @@
       var c = chapter(e.chapter);
       var def = e.def || (c ? "Defined in " + chapterName(c) + "." : "");
       pop.innerHTML = '<span class="pop-term">' + esc(e.term) + "</span>" + esc(def) +
-        (c && e.def ? '<span class="pop-where">' + esc(chapterName(c)) + "</span>" : "");
+        (c && e.def ? '<span class="pop-where">' + esc(chapterName(chapter(e.where.split(".")[0]) || c)) + "</span>" : "");
       pop.style.left = "0px"; pop.style.top = "0px";
       pop.setAttribute("data-open", "");
       var r = a.getBoundingClientRect();
@@ -348,10 +398,37 @@
     window.addEventListener("resize", close);
   }
 
+  // Bookmarks from the shorter edition follow their sections.
+  var moved = {
+    "index.html#why": "why.html#why",
+    "index.html#revenue": "why.html#revenue",
+    "index.html#rank": "why.html#rank",
+    "index.html#join": "why.html#join",
+    "index.html#same-file": "why.html#same-file",
+    "index.html#fig-same-parquet": "evidence.html#fig-same-parquet",
+    "interface.html#domains": "domains.html#domains",
+    "interface.html#pull": "hosts.html#pull",
+    "interface.html#embed": "engine.html#embed",
+    "io.html#who-saves": "hosts.html#who-saves",
+    "io.html#drain": "hosts.html#drain",
+    "io.html#budget": "memory.html#budget",
+    "io.html#in-flight": "memory.html#in-flight",
+    "execution.html#late": "materialization.html#late",
+    "execution.html#frontier": "work.html#frontier",
+    "execution.html#conjunct-order": "predicates.html#conjunct-order",
+    "index.html#fig-mxn": "why.html#fig-mxn",
+    "interface.html#fig-pull-loop": "hosts.html#fig-pull-loop",
+    "interface.html#fig-request-anatomy": "contract.html#fig-request-anatomy",
+    "execution.html#fig-morsel-sim": "parallel.html#fig-morsel-sim",
+    "execution.html#fig-lease-phases": "materialization.html#fig-lease-phases",
+    "io.html#io-who": "hosts.html#who-saves"
+};
   function init() {
+    var target = moved[current() + ".html" + location.hash];
+    if (target) { location.replace(target); return; }
     renderTopbar();
     renderGlossaryPage();
-    renderChapterList();
+
     resolveNums(document);
     resolveLabels(document);
     renderInternals();

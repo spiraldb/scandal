@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>Dynamic information · The ScanDAL Explainer</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-chapter="dynamic">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow"><a href="index.html#part-3">Part III — Doing less work</a> · Chapter 12</p>
+    <h1>Dynamic information</h1>
+    <p class="lede">The query engine often knows more about the input halfway through a scan than it did at the beginning. To use that information safely we need to know which conclusions a later update can overturn.</p>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+  <section class="prose">
+
+    <h2 id="join">A growing set of join keys</h2>
+    <pre><code>SELECT *
+FROM orders
+JOIN customers USING (customer_id)
+WHERE customers.country = &#x27;NZ&#x27;</code></pre>
+    <p>The engine builds a hash table of customers who live in New Zealand while ScanDAL reads <code>orders</code>. All rows in file H refer to customer 50. File P contains the eight rows below. The engine can publish customer IDs as it inserts them into the table, before it knows the complete set.</p>
+    <pre><code>Block          A       B       C       D
+Position      0  1    2  3    4  5    6  7
+Customer     10 20   10 30   20 10   40 30</code></pre>
+    <p>We give each publication a version, or generation, so we can tell which set a worker used. A separate flag records whether the set is complete. Even the most recent version can be missing keys.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Generation</th><th>Publication</th><th>What the scan can do</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Generation">0</td><td data-th="Publication">No keys yet</td><td data-th="What the scan can do">Begin reading customer IDs within the input grant.</td></tr>
+          <tr><td data-th="Generation">1</td><td data-th="Publication">10 seen, build open</td><td data-th="What the scan can do">Prioritize A, B and C. Retain D.</td></tr>
+          <tr><td data-th="Generation">2</td><td data-th="Publication">10 and 40, build complete</td><td data-th="What the scan can do">Exclude other IDs. Keep rows 0, 2, 5 and 6.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The first publication makes A, B and C promising places to find matches. Discarding D at that point loses position 6, the only row for customer 40. The second publication establishes that 40 is present and 50 is absent, so the scan can exclude H.</p>
+    <p>A range of 10 through 40 that covers all build keys also excludes H. It leaves a different obligation in P. Customers 20 and 30 lie inside the range, so the engine still needs a membership test for those rows.</p>
+
+    <h3 id="resident">Pending work</h3>
+    <p>When the complete set arrives after the customer vector, ScanDAL can test membership on the eight resident integers. Position 3 fails. A queued request for its description can be withdrawn. A submitted read covering positions 2 and 3 still serves 2, but ScanDAL can skip decoding 3. If the engine already holds both rows, the join rejects 3.</p>
+    <p>The planner tracks which pending decisions depend on the set. A new generation can change the selection without invalidating anything we know about the file’s customer IDs.</p>
+  </section>
+  <section class="prose">
+
+    <h2 id="threshold">A tightening cutoff</h2>
+    <p>Once a <a href="patterns.html#hundred">Top-K scan</a> has K eligible rows, adding candidates can only improve the Kth score or leave it unchanged. For descending scores, this makes every rejection below the cutoff permanent.</p>
+    <p>If the cutoff rises from 20 to 70, a region with a maximum of 50 can be dropped from the queue. A growing join set has the opposite effect. A new key can turn a previously missing match into a valid one.</p>
+    <p>The threshold comes from distinct eligible positions, after deletes and required filtering. A worker cannot count a duplicate speculative result twice to fill the heap. Equal scores require the <a href="patterns.html#topk">ordering contract</a>. A stale, weaker cutoff causes extra work but cannot discard a winner.</p>
+
+    <h2 id="effects">Work avoided</h2>
+    <p>Two runs can reject the same four rows in P and save different amounts of I/O. ScanDAL records <a href="execution.html#timing">when the engine publishes each generation</a> alongside counts of excluded regions, queued bytes withdrawn, submitted bytes no longer needed and decodes avoided.</p>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+</body>
+</html>

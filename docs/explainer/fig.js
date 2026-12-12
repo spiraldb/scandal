@@ -1,9 +1,4 @@
-// Figure helpers for The ScanDAL Explainer explainer. Global: window.Fig.
-// Classic script, no network, no colour literals: every colour is a CSS class from styles.css or a
-// token read with getComputedStyle (Fig.tokens). Light appearance only; figures redraw on resize.
-//
-// Pure helpers (no DOM at load or call): Fig.fmt, Fig.scale, Fig.rng, Fig.q6Zones,
-// Fig.label, Fig.series, Fig.seriesClass. Everything else needs a document.
+// Shared figure helpers. Pure calculations also run in the Node smoke checks.
 (function () {
   "use strict";
   var SVGNS = "http://www.w3.org/2000/svg";
@@ -414,6 +409,7 @@
       redraw();
       var pending = false;
       var schedule = function () { if (pending) return; pending = true; requestAnimationFrame(function () { pending = false; redraw(); }); };
+      window.addEventListener("sp:appearance", function () { lastW = -1; schedule(); });
       if (typeof ResizeObserver === "function") new ResizeObserver(schedule).observe(stage);
       else window.addEventListener("resize", schedule);
     }

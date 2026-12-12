@@ -1,18 +1,4 @@
-// Glossary registry for The ScanDAL Explainer explainer. Global: window.SCANDAL_GLOSSARY.
-//
-// This file seeds every frozen slug as a stub { term, chapter, group, def: "", where }.
-// Each chapter fills its own slugs in glossary/<chapter>.js:
-//
-//   SCANDAL_GLOSSARY.define("plan", {
-//     falsify: { def: "A statistic proves no row in a zone can match a conjunct, so the zone is skipped.",
-//                where: "plan.html#falsify" }
-//   });
-//
-// Fields: term (display name; the words the chapters link), def (at most 40 words, plain text), where
-// (chapter.html#section where it is defined), group (glossary section). A slug no chapter links is retired.
-// `define` warns on unknown slugs and on slugs owned by another chapter; it never throws.
-// Only WP0 adds slugs. `define` and `entries` are non-enumerable, so Object.keys(SCANDAL_GLOSSARY)
-// lists slugs only.
+// Chapter definitions populate the glossary registry before the shell renders it.
 (function () {
   "use strict";
 
@@ -71,6 +57,14 @@
     "blocked": ["blocked", "interface", "execution"],
     "host-adapter": ["host adapter", "interface", "engines"],
     // ch4 plan.html
+    "evidence": ["evidence", "plan", "planning"],
+    "coverage": ["coverage", "plan", "planning"],
+    "proof": ["proof", "plan", "planning"],
+    "residual": ["residual", "why", "planning"],
+    "flight": ["flight", "io", "io"],
+    "domain": ["row domain", "interface", "storage"],
+    "grant": ["grant", "io", "io"],
+    "run": ["run", "interface", "execution"],
     "lease": ["lease", "execution", "execution"],
     "falsify": ["falsify", "plan", "planning"],
     "satisfy": ["satisfy", "plan", "planning"],
@@ -134,14 +128,12 @@
         var add = entries[slug] || {};
         var cur = G[slug];
         if (!cur) {
-          console.warn("[glossary] unknown slug \"" + slug + "\" from " + chapter + ".js; new slugs go through WP0. Added anyway.");
+          console.warn("[glossary] unknown slug \"" + slug + "\" from " + chapter + ".js.");
           cur = G[slug] = { term: slug, chapter: chapter, group: "planning", def: "", where: CHAPTER_HREF[chapter] || "", code: "" };
         } else if (cur.chapter !== chapter) {
           console.warn("[glossary] slug \"" + slug + "\" is owned by " + cur.chapter + ", defined by " + chapter + ".");
         }
         ["term", "def", "where", "code", "group"].forEach(function (k) { if (add[k] !== undefined) cur[k] = add[k]; });
-        var words = (cur.def || "").trim().split(/\s+/).filter(Boolean).length;
-        if (words > 40) console.warn("[glossary] \"" + slug + "\" definition has " + words + " words (max 40).");
       });
     }
   });

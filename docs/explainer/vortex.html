@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
-<title>Vortex keeps data compressed until the engine needs a vector · The ScanDAL Explainer</title>
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>Expressions and computation · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 <style>
-/* Chapter figure CSS: scoped under #fig-<slug>, --sp-* tokens and styles.css classes only, no colour literals. */
 #fig-encoding-tree .fig-stage, #fig-compressed-filter .fig-stage { background: var(--sp-surface); }
 #fig-encoding-tree .line { stroke-width: 1.25; }
 </style>
@@ -18,42 +18,83 @@
 <div id="sp-topbar"></div>
 <main id="main" class="page">
   <header class="chapter-head">
-    <p class="eyebrow">Chapter 2</p>
-    <h1>Vortex keeps data compressed until the engine needs a vector</h1>
-    <p class="lede">ScanDAL reads every format, Parquet included, into Vortex’s in-memory arrays, because a filter can only run on an encoding that is still there when it runs.</p>
+    <p class="eyebrow"><a href="index.html#part-2">Part II — Planning a scan</a> · Chapter 5</p>
+    <h1>Expressions and computation</h1>
+    <p class="lede">Vortex separates the meaning of an expression from the way we evaluate it on a particular array. With a dictionary, for instance, we can often evaluate a function once per distinct value. Whether we should depends on the cost of the function and how much repetition there is.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
-
   <section class="prose">
-    <h2 id="what">A filter can run on eleven values instead of six million rows</h2>
-    <p>Take one filter from TPC-H Q6: <code>l_discount BETWEEN 0.05 AND 0.07</code>. The column holds <span class="num" data-num="q6.rows">6,000,008</span> doubles drawn from only <span class="num" data-num="q6.disc_distinct">11</span> distinct values. Suppose it is stored as a dictionary, as a compressor would choose. A reader that decodes first builds six million doubles and compares each one. A reader that still sees the dictionary in memory compares eleven values and learns the answer for every row at once. The second reader needs an in-memory column that stays encoded, and a file layout that stores the dictionary’s values apart from its codes.</p>
 
-    <h2 id="arrays">An array is an encoding tree</h2>
-    <p>A Vortex <a class="term" data-term="array" href="glossary.html#g-array">array</a> is a column in memory: a logical type, a length, and an <a class="term" data-term="encoding" href="glossary.html#g-encoding">encoding</a>. Encodings nest. A <a class="term" data-term="dictionary" href="glossary.html#g-dictionary">dictionary</a> array has two children, the distinct values and one code per row, and the codes are themselves an array, usually <a class="term" data-term="bit-packing" href="glossary.html#g-bit-packing">bit-packed</a>. Others include <a class="term" data-term="run-end" href="glossary.html#g-run-end">run-end</a>, <a class="term" data-term="for" href="glossary.html#g-for">frame of reference</a>, <a class="term" data-term="alp" href="glossary.html#g-alp">ALP</a> for decimal-like doubles and <a class="term" data-term="fsst" href="glossary.html#g-fsst">FSST</a> for strings. Each node answers some questions about every row below it without decoding its children.</p>
-    <p>Every type also has a <a class="term" data-term="canonical" href="glossary.html#g-canonical">canonical form</a>, the fully decoded representation, and canonical arrays share Apache Arrow’s memory layout. So a decoded column reaches an Arrow-based engine without a copy.</p>
+    <h2 id="functions">Predicates on dictionary entries</h2>
+    <pre><code>SELECT country FROM orders
+WHERE length(country) = 2</code></pre>
+    <p>The country dictionary contains three strings. Each row stores the code for its string. Here <code>length</code> counts characters.</p>
+    <pre><code>Entry    String      Length   Pass
+0        US             2      1
+1        UK             2      1
+2        France         6      0
+Codes    0  1  0  2  2  1
+Keep     1  1  1  0  0  1</code></pre>
+    <p>A Vortex <code>ScalarFn</code> describes an operation on values. Binding <code>length</code> to <code>country</code> gives us an integer expression. Comparing that expression with 2 gives us a boolean expression. Neither step commits us to expanding the strings.</p>
+    <p>Both operations are deterministic and depend only on the string. On the dictionary they produce the lengths [2, 2, 6] and then the mask [1, 1, 0]. Looking up that mask with the six codes gives exactly the six row results, without expanding the strings.</p>
+    <p>There are two separate correctness questions here. Does the kernel implement the right function? The string <code>é</code> occupies two UTF-8 bytes, so counting bytes gives the wrong answer for a character length of one. And can we reuse the result across rows? Reusing one random draw for every US row, for instance, makes for a rather peculiar sample.</p>
+
+    <h3 id="state">Aggregate functions</h3>
+    <p>For the <a href="why.html#revenue">revenue query</a>, multiplication produces a value for each qualifying row. A Vortex <code>AggregateFn</code> defines how to accumulate those values, combine partial states and turn the result into a scalar.</p>
+    <p>The bound expression also identifies a statistic a format can supply, <code>Sum(Multiply(price, quantity))</code>. In block B a stored partial can replace the calculation 350 × 15 + 450 × 30 = 18,750. Separate sums of the two fields lose the pairing. Swapping the quantities leaves those sums unchanged but gives 350 × 30 + 450 × 15 = 17,250.</p>
+    <p>A custom scalar can supply a specialized kernel and safe bounds rewrites independently. A custom aggregate supplies state semantics, including empty input and legal merge order. Without a valid partial representation, the engine keeps final aggregation over exact inputs.</p>
+  </section>
+  <section class="prose">
+
+    <h2 id="what">The cost of a code lookup</h2>
+    <pre><code>SELECT id FROM orders_p WHERE quantity &gt; 10</code></pre>
+    <p>The dictionary for <code>quantity</code> in <a href="why.html#why">file P</a> contains six distinct values. The dash marks a null code.</p>
+    <pre><code>entry         0   1   2   3   4   5
+value         1   5   8  15  20  30
+passes        0   0   0   1   1   1
+row           0   1   2   3   4   5   6   7
+code          0   2   3   5   1   4   3   –
+keep          0   0   1   1   0   1   1   0</code></pre>
+    <p>With eight rows, <a class="term" data-term="dictionary" href="glossary.html#g-dictionary">dictionary encoding</a> trades eight comparisons for six comparisons and eight bit lookups. That can cost more. The balance changes when millions of rows share the same few entries or when each comparison requires a string operation.</p>
+
+    <h2 id="arrays">Array encodings</h2>
+    <p>A Vortex <a class="term" data-term="array" href="glossary.html#g-array">array</a> can represent the same logical column with different <a class="term" data-term="encoding" href="glossary.html#g-encoding">encodings</a>. A dictionary can itself have compressed codes. When an operation can work directly on compressed codes, ScanDAL avoids converting the array to <a class="term" data-term="canonical" href="glossary.html#g-canonical">canonical form</a>.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Representation</th><th>Example</th><th>Possible shortcut</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Representation"><a class="term" data-term="run-end" href="glossary.html#g-run-end">Run ends</a></td><td data-th="Example">Values 5, 20 with exclusive ends 3, 8</td><td data-th="Possible shortcut">The passing interval is [3, 8).</td></tr>
+          <tr><td data-th="Representation"><a class="term" data-term="for" href="glossary.html#g-for">Frame of reference</a></td><td data-th="Example">Store 100, 103, 101 as base 100 plus 0, 3, 1.</td><td data-th="Possible shortcut">Compare offsets with 2 for values above 102, after checking arithmetic.</td></tr>
+          <tr><td data-th="Representation"><a class="term" data-term="bit-packing" href="glossary.html#g-bit-packing">Bit packing</a></td><td data-th="Example">Eight distinct codes fit in three bits each.</td><td data-th="Possible shortcut">Read a packed block and extract just the codes needed.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Other examples include <a class="term" data-term="alp" href="glossary.html#g-alp">ALP</a> for floating-point data and <a class="term" data-term="fsst" href="glossary.html#g-fsst">FSST</a> for strings. A fallback can decode values before evaluating the same bound function. Comparing compressed bytes directly needs a proof that the encoding preserves the requested comparison.</p>
   </section>
 
-  <figure class="fig" id="fig-encoding-tree" data-fig="2.1" data-h="260" data-h-sm="380" data-illustrative>
+  <figure class="fig" id="fig-encoding-tree" data-fig="5.1" data-h="260" data-h-sm="380" data-illustrative>
     <div class="fig-stage" role="group" aria-label="l_discount as a Vortex dictionary tree beside the same column as a flat Arrow buffer"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 2.1</span>The dictionary tree holds <span class="num" data-num="q6.disc_distinct">11</span> values and a small code per row, a fraction of the flat buffer of doubles.</figcaption>
+    <figcaption><span class="fig-num">Figure 5.1</span>Eleven distinct discount rates fit in a four-bit code. The dictionary stores the floating-point values once.</figcaption>
   </figure>
 
   <section class="prose">
-    <h2 id="layouts">The scan plans over layouts, never encodings</h2>
-    <p>New encodings can be added, so the scan plans over <a class="term" data-term="layout" href="glossary.html#g-layout">layouts</a>, which say how a column’s arrays are split into row blocks and stored, and leaves encodings inside the arrays it decodes. The bytes of one stored array are one <a class="term" data-term="segment" href="glossary.html#g-segment">segment</a>, a contiguous byte range the scan fetches. A dictionary layout stores values and codes as separate segments. A <a class="term" data-term="zone-map" href="glossary.html#g-zone-map">zone map</a> is its own small segment, so the statistics for every zone of a column are fetched without its data. A <a class="term" data-term="lowerer" href="glossary.html#g-lowerer">lowerer</a> per layout type turns the file’s footer into plan nodes without reading data (<a href="interface.html#plan">chapter 3</a>), and <a href="plan.html">chapter 4</a> uses the zone statistics to prove zones out and in.</p>
 
-    <h2 id="dict">Dictionary values are filtered before codes</h2>
-    <p><a class="term" data-term="compressed-domain" href="glossary.html#g-compressed-domain">Compressed-domain evaluation</a> answers a question from an encoded array without decoding it. The scan can act on a dictionary before decoding it, because its values and codes are separate segments: a Vortex dictionary layout and a Parquet column chunk whose pages are all dictionary-encoded both keep them apart. The scan reads the values first and evaluates the filter on them alone. Three outcomes follow.</p>
-    <ul>
-      <li><strong>No value matches.</strong> No row can match, and the codes are never fetched.</li>
-      <li><strong>Every value matches.</strong> Every row matches. The filter is proved for those rows, and if nothing later needs the column, the codes are never fetched either.</li>
-      <li><strong>Some match.</strong> The codes are fetched and turned into a row mask by lookup. No doubles are built.</li>
-    </ul>
-    <p>For Q6’s discount filter, <span class="num" data-num="q6.disc_values">3 of 11</span> values match, so the codes are read and about <span class="num" data-num="q6.disc_pct">27.3%</span> of rows pass.</p>
+    <h2 id="layouts">Storage boundaries</h2>
+    <p>The <a class="term" data-term="layout" href="glossary.html#g-layout">layout</a> describes what can be reached separately. A Vortex <a class="term" data-term="lowerer" href="glossary.html#g-lowerer">lowerer</a> might expose the values in one <a class="term" data-term="segment" href="glossary.html#g-segment">segment</a>, codes in another and a <a class="term" data-term="zone-map" href="glossary.html#g-zone-map">zone map</a> with per-block bounds. If no dictionary entry matches, the scan can omit the operation that fetches the codes. A format that compresses codes and values together has to fetch both to expose the dictionary. Evaluating on the entries still saves comparisons in that case, but the bytes have already moved.</p>
+    <pre><code>Dict                  eight logical rows
+├─ values              six entries, shared
+└─ codes               eight positions, nullable</code></pre>
+    <p>The bitmap of passing entries depends on the dictionary, the predicate and any dynamic inputs. Blocks with the same dictionary can share that bitmap for the same predicate generation. Each block still needs its own codes to translate the bitmap into matching rows.</p>
+
+    <h2 id="dict">When the codes are unnecessary</h2>
+    <p>With <code>quantity &gt; 30</code> no entry passes. A null code can’t pass either, so this block is finished without reading codes if the values are separately available. For <code>quantity IS NULL</code>, row 7 qualifies even though every dictionary entry is non-null. The planner needs code validity.</p>
+    <p>The opposite shortcut also needs care. A dictionary containing 30 does not prove any selected row references it. Deleting row 3 reduces the live maximum to 20 without changing the dictionary.</p>
+    <p><code>Layout::Dict</code> can report that every entry has a reference. The planner checks which rows that promise covers before using it. A promise for the full dictionary’s original rows expires as soon as a selection can remove the last reference.</p>
+    <p>In Figure 5.2, <a class="term" data-term="compressed-domain" href="glossary.html#g-compressed-domain">encoded evaluation</a> tests eleven distinct discount rates. A range above 0.10 excludes every entry, so the code array stays unread.</p>
   </section>
 
-  <figure class="fig" id="fig-compressed-filter" data-fig="2.2" data-h="300" data-h-sm="380" data-illustrative>
+  <figure class="fig" id="fig-compressed-filter" data-fig="5.2" data-h="222" data-h-sm="240" data-illustrative>
     <div class="fig-controls" role="group" aria-label="Compressed filter controls">
       <div class="seg" role="radiogroup" aria-label="Strategy">
         <button type="button" role="radio" aria-checked="false" data-value="decode">Decode first</button>
@@ -67,24 +108,21 @@
     </div>
     <div class="fig-stage" role="group" aria-label="Eleven dictionary values above a strip of codes, with the rows each step touches"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 2.2</span>Filtering the dictionary compares <span class="num" data-num="q6.disc_distinct">11</span> values, not <span class="num" data-num="q6.rows">6,000,008</span>.</figcaption>
+    <figcaption><span class="fig-num">Figure 5.2</span>The comparison produces one bit per discount rate. If some rates pass and others fail, the codes determine which rows survive.</figcaption>
   </figure>
 
-  <aside class="thread" data-stage="1">
-    <p class="eyebrow">Worked example · Q6 · the file</p>
-    <div class="thread-body">
-      <p>Q6 runs on a Parquet file of <span class="num" data-num="q6.rg.total">7</span> row groups, and on the same table written as a Vortex file of <span class="num" data-num="q6.zones.total">733</span> zones. It names <span class="num" data-num="q6.columns_touched">4</span> columns: <code>l_shipdate</code>, whose values rise through the file so its statistics prune; <code>l_discount</code>, with <span class="num" data-num="q6.disc_distinct">11</span> values, stored as a dictionary in both files and filtered on its values first; <code>l_quantity</code>, a filter over <span class="num" data-num="q6.qty_distinct">50</span> whole numbers; and <code>l_extendedprice</code>, projected only.</p>
-    </div>
-  </aside>
-
   <section class="prose">
-    <h2 id="parquet">Parquet keeps the planning gains and loses the compressed domain</h2>
-    <p>A Parquet file is described by the same kind of plan as a Vortex file. Its row groups and pages become zones, its footer statistics and page index become zone statistics, its Bloom filters become another way to prove a zone out, and its fully dictionary-encoded chunks become dictionary nodes. Pruning, the I/O schedule, filter-first decoding and dictionary-first filtering all run on Parquet unchanged, and its pages decode straight into Vortex arrays.</p>
-    <p>What Parquet gives up is the compressed domain below the page. A Parquet page is a block of general-purpose compressed bytes, ZSTD in the benchmark files, that must be decompressed whole. Apart from dictionaries its encodings do not survive into memory, so ALP comparisons, FSST lookups and run-end searches have nothing to work on. The split shows in the totals: most of the gain over DataFusion is already there on the Parquet file, and the Vortex file adds a little more while moving about the same bytes (<a href="evidence.html#tpch">chapter 8</a>).</p>
+
+    <h2 id="parquet">Mixed encodings</h2>
+    <p>When a Parquet column chunk switches from dictionary encoding to plain values, the reader describes two regions with different operations. Only the first region can use the dictionary to answer <code>quantity = 31</code>.</p>
+    <pre><code>Dictionary       [5, 20]
+Page 0 codes     [0, 1, —]     →   [5, 20, NULL]
+Page 1 plain     [31, 8]       →   [31, 8]</code></pre>
+    <p>The dictionary excludes 31, so ScanDAL needs no codes from the first region. The second region supplies the sole match at position 3. Extending the dictionary proof across the whole column chunk loses that row.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>
-<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="index.html">Overview</a> · <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="glossary.html">Glossary</a></nav></noscript>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
 <script src="data.js"></script>
 <script src="glossary.js"></script>
 <script src="glossary/why.js"></script>

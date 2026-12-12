@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>The anatomy of work · The ScanDAL Explainer</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-chapter="work">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow"><a href="index.html#part-4">Part IV — Keeping the machine busy</a> · Chapter 13</p>
+    <h1>The anatomy of work</h1>
+    <p class="lede">A worker can process two rows, share a read with three other workers and contribute a single value to an aggregate. We want to choose the size of each read independently of how we divide the computation among workers.</p>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+  <section class="prose">
+    <h2 id="units">Units of work</h2>
+    <p>The revenue scan computes <code>price * quantity</code> for US shipments of more than ten units.</p>
+    <pre><code>SELECT SUM(price * quantity)
+FROM orders
+WHERE country = 'US' AND quantity &gt; 10</code></pre>
+    <p>The file groups eight rows into four pairs for statistics. Block C covers positions 4 and 5.</p>
+    <pre><code>Position   Destination   Units   Unit price
+       4        UK           5         $100
+       5        US          20         $500</code></pre>
+    <p>Assigning one pair to each worker gives the worker handling C two comparisons per row and one surviving product, 20 × $500 = $10,000. The assignment determines who contributes that amount to the sum. It leaves open which worker requests the input bytes.</p>
+    <p>In the <a href="interface.html#bytes">packed file</a>, a single range [0, 17) holds the country codes, quantities and validity bits for all four blocks. The price for position 5 occupies [64, 72).</p>
+    <p>If the four workers fetch the first 17 bytes independently, the host transfers 68 bytes of identical filter inputs. Giving C its own contiguous read from byte 0 through its last price costs 72 bytes and fetches both prices before the worker has evaluated either predicate.</p>
+    <p>Sharing one 17-byte read supplies all four workers. The worker for C selects position 5 and requests its eight-byte price. Setting <code>quantity</code> to 10 at position 5 eliminates that request without changing the shared read.</p>
+
+    <p>The format groups rows into regions for statistics, the scheduler groups regions into assignments, and the host issues reads that can span several assignments. Computation can have a fourth granularity. A worker can collect surviving pairs from several regions into one vector for multiplication.</p>
+
+    <h2 id="morsels">Leases</h2>
+    <p>We call a bounded assignment of work a <a class="term" data-term="morsel" href="glossary.html#g-morsel">morsel</a>. Claiming one gives a worker a <a class="term" data-term="lease" href="glossary.html#g-lease">lease</a>, the exclusive right to advance that work.</p>
+    <p>During a 15 ms wait for the price, the worker can process other rows. To resume C it saves the destination of the result, position 5, the value 20 from <code>quantity</code> and a reference to the outstanding read. Copying that value lets it release its reference to the 17-byte buffer.</p>
+    <pre><code>Discovered           The file directory identifies C.
+Admitted             The run reserves space for its selection.
+Waiting for metadata The worker needs the country dictionary.
+Ready to filter      The dictionary and the 17 bytes are ready.
+Waiting for price    Position 5 survives. Its quantity is 20.
+Ready to compute     The read returns 500.
+Delivered            The sum includes C’s 10,000.
+Retired              C has no more work or buffers to release.</code></pre>
+    <p>We don’t particularly care whether the worker that resumes C is the one that filtered it. We do care that only one worker resumes it. Otherwise two workers can each compute exactly the right product and still overstate the sum by $10,000.</p>
+
+    <h2 id="frontier">The frontier</h2>
+    <p>The <a class="term" data-term="frontier" href="glossary.html#g-frontier">frontier</a> is the work available to claim. It includes both unexplored parts of the layout and computations that can resume. While C waits, its saved state belongs to the pending read. When that read completes, C becomes available again.</p>
+    <p>A worker can split off unclaimed regions for another worker without transferring its outstanding reads. Keeping regions that share a resident dictionary together can reduce the cost of the split.</p>
+
+    <h3 id="dependencies">A lost wakeup</h3>
+    <p>A completion can arrive between the worker’s check for a result and registration of its waiter.</p>
+    <pre><code>Worker                         Host
+Checks price. Still pending.
+                               Publishes 500.
+                               Wakes all waiters. There are none.
+Registers a waiter.
+Goes to sleep.</code></pre>
+    <p>The host sends one completion for the read. A waiter registered after that notification can sleep indefinitely with the price already in memory.</p>
+    <p>To close this race, ScanDAL reads a version before checking the result, registers its waiter and checks the version again. If completion changes version 7 to 8 during registration, the worker sees the change and checks the result again. If completion happens later, the waiter receives the notification. A duplicated notification is harmless because the worker still has to claim C’s lease.</p>
+
+    <h2 id="completion">Completion and cancellation</h2>
+    <p>The queue can be empty while the scan waits for row 5’s price. An outstanding footer read can also reveal more blocks. The run can finalize the sum only when discovery is complete and every contributing region has delivered its result or been proved empty.</p>
+    <p>If the consumer cancels before the price arrives, the worker can discard the saved value. The host can still be writing into the eight-byte buffer, though. The <a href="hosts.html#drain">completion protocol</a> keeps that memory reserved until the host reports that it has finished with it.</p>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+</body>
+</html>

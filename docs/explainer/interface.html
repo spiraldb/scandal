@@ -3,79 +3,66 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
-<title>The engine sends a request down and a format sends a plan up · The ScanDAL Explainer</title>
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>The anatomy of a layout · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
-<style>
-#fig-request-anatomy text.strong { font-family: var(--sp-font-mono); }
-</style>
 </head>
 <body data-chapter="interface">
 <a class="skip-link" href="#main">Skip to content</a>
 <div id="sp-topbar"></div>
 <main id="main" class="page">
   <header class="chapter-head">
-    <p class="eyebrow">Chapter 3</p>
-    <h1>The engine sends a request down and a format sends a plan up</h1>
-    <p class="lede">A <a class="term" data-term="query-engine" href="glossary.html#g-query-engine">query engine</a> says what it wants as a request: columns, a filter, what to emit, a row limit, filters it learns while running. A format says what it has as a plan, a small tree built from its metadata. ScanDAL sits between the two and owns everything in the middle except threads and I/O, which it hands back to the engine. Request down, plan up, threads and I/O back to the engine: those three boundaries are the whole interface.</p>
+    <p class="eyebrow"><a href="index.html#part-1">Part I — The architecture</a> · Chapter 2</p>
+    <h1>The anatomy of a layout</h1>
+    <p class="lede">A layout describes a collection of rows and how to access them. We can describe an entire file with a reference to it and a way to discover its contents. This matters when the layout represents a table with millions of files.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
-
   <section class="prose">
-    <h2 id="request">The engine pushes down operators, not only predicates</h2>
-    <p>Chapter 1 argued that the operators sitting on a scan belong below the engine, because they run fast only when they can see zones, <a class="term" data-term="encoding" href="glossary.html#g-encoding">encodings</a> and byte layout. The request is how the engine hands them over. For Q6 it is small: two columns to return, two more read only for the filter, and five comparisons; the sum stays above the line.</p>
+
+    <h2 id="plan">Layouts compose</h2>
+    <pre><code>SELECT SUM(price * quantity)
+FROM orders
+WHERE country = &#x27;US&#x27;
+  AND quantity &gt; 10</code></pre>
+    <p>An Iceberg snapshot identifies a version of a table. Here a manifest lists two Parquet files. H contains 96 shipments to the UK, and P contains eight shipments with a mix of destinations. Because the manifest records H’s destination, the scan can exclude H before requesting its contents.</p>
+    <p>The <a class="term" data-term="layout" href="glossary.html#g-layout">layout</a> represents this organization as a tree. A <code>Sequence</code> describes data split into successive groups of rows. A <code>Lazy</code> node describes how to discover a child. Here the scan opens P and leaves H unexpanded.</p>
+    <pre><code>Sequence                      snapshot
+└─ Lazy                        manifest
+   └─ Sequence                 data files
+      ├─ Lazy H                UK, 96 rows
+      └─ Lazy P                Parquet, 8 rows
+         └─ Sequence           row groups
+            └─ Indexed         row group statistics
+               └─ Struct       columns
+                  ├─ Dict      country
+                  │  ├─ Leaf   codes
+                  │  └─ Leaf   values
+                  ├─ Indexed   page index for quantity
+                  │  └─ Leaf   quantity
+                  └─ Leaf      price</code></pre>
+    <p>The Iceberg reader supplies the outer sequences and a reference to P. The Parquet reader interprets P’s footer and describes each row group as a <code>Struct</code>. Only the three fields used by the query appear here.</p>
+    <p>An <code>Indexed</code> <a class="term" data-term="wrapper-node" href="glossary.html#g-wrapper-node">wrapper</a> associates an <code>EvidenceSource</code> with its child. The outer wrapper exposes statistics for the entire row group. The inner one exposes bounds for individual pages of <code>quantity</code> and the row ranges they cover. A single wrapper can describe many pages.</p>
+    <p>For <code>quantity &gt; 10</code>, the group maximum of 30 leaves the group in contention. The first page’s maximum of 8 rules out positions 0 and 1. ScanDAL can remove those positions from the price selection even though the price pages have <a href="why.html#zones">different boundaries</a>. If the group maximum were 8, the scan could skip the entire group without fetching the page index.</p>
+
+    <p>We call the translation from a format’s structures into these common nodes <a class="term" data-term="lowering" href="glossary.html#g-lowering">lowering</a>. Each format supplies its own <a class="term" data-term="lowerer" href="glossary.html#g-lowerer">lowerer</a>. A pleasant consequence is that the code that selects rows from a sequence works equally well on a list of files, a set of Parquet row groups or the chunks of a Vortex array.</p>
+
+    <h3 id="horizontal">Row partitions and field boundaries</h3>
+    <p>A <code>Sequence</code> partitions rows horizontally. To find row 5 in two successive groups of four rows, ScanDAL subtracts the first group’s extent and requests row 1 from the second. A <code>Struct</code> partitions the same rows vertically. Projecting row 5 requests position 5 from each selected field, even if their storage boundaries differ.</p>
+    <pre><code>Position    0 1 2 3 4 5 6 7
+Country    [0 1 2][3 4 5 6 7]
+Quantity   [0 1][2 3][4 5][6 7]
+Price      [0 1 2 3][4 5 6 7]</code></pre>
+    <p>Rows 2 through 5, written [2, 6), span two chunks in each of two columns. The second chunk of <code>country</code> begins at 3 and the second chunk of <code>price</code> begins at 4. Pairing their first elements gives the destination from row 3 and the price from row 4. ScanDAL can split the work at positions 3 and 4, giving [2, 3), [3, 4) and [4, 6). Each of those ranges now lies inside one chunk of every field.</p>
+
+    <h3 id="indirect">Child arrays with different coordinates</h3>
+    <p>A <code>Dict</code> stores one code per row, but its values occupy a separate array. If the code at row 5 is 1, the corresponding value is at position 1. A <code>List</code> uses two offsets to map a row to a range of elements. Both are <a href="domains.html">row transformations</a>. A nullable <code>Struct</code> keeps its children aligned but can hide a child value through its own validity bit.</p>
+    <h3 id="statistics">The scope of an index</h3>
+    <p>A Vortex zone map and a Parquet page index can both supply bounds over ranges of rows in a field. For the same bounds and coverage, ScanDAL derives the same <a href="plan.html#falsify-rules">proofs</a>. The formats can differ in where the ranges start and end, what statistics are available and what it costs to obtain them.</p>
+    <p>Removing an optional <code>Indexed</code> wrapper can change which ranges the scan reads, but it must preserve the query result. A deletion vector has a different contract. Removing it makes deleted rows visible again.</p>
   </section>
-
-  <figure class="fig" id="fig-request-anatomy" data-fig="3.1" data-h="286" data-h-sm="286">
-    <div class="fig-stage"></div>
-    <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 3.1</span>Q6 pushes four columns and five comparisons and gets two columns back; the sum stays in the engine.</figcaption>
-  </figure>
-
-  <section class="prose">
-    <p>A request can say much more than Q6 does.</p>
-    <div class="tbl-scroll">
-    <table class="tbl stack">
-      <thead><tr><th>The engine says</th><th>What the scan does with it</th></tr></thead>
-      <tbody>
-        <tr><td data-th="The engine says">Return these columns</td><td data-th="What the scan does">Reads only the named columns, down to nested fields; the rest never enter the plan.</td></tr>
-        <tr><td data-th="The engine says">Keep rows matching this filter</td><td data-th="What the scan does">Rules zones out and proves zones in from statistics, then evaluates what is left, most selective comparison first.</td></tr>
-        <tr><td data-th="The engine says">Return aggregates or groups instead of rows</td><td data-th="What the scan does">Answers whole zones from exact statistics without decoding rows.</td></tr>
-        <tr><td data-th="The engine says">Stop after n rows</td><td data-th="What the scan does">Shares one row budget across threads and cancels queued work when it is spent.</td></tr>
-        <tr><td data-th="The engine says">Read the most promising zones first</td><td data-th="What the scan does">Visits zones best-first by their statistics, for a sort with a small limit.</td></tr>
-        <tr><td data-th="The engine says">Here is a filter I learned while running</td><td data-th="What the scan does">Re-checks zones not yet read whenever the filter tightens.</td></tr>
-      </tbody>
-    </table>
-    </div>
-    <p>The filter is split on its top-level <code>AND</code> into <a class="term" data-term="conjunct" href="glossary.html#g-conjunct">conjuncts</a>. Each carries an evaluator over decoded rows and two tests over zone <a class="term" data-term="statistics" href="glossary.html#g-statistics">statistics</a>: one proving no row in a zone can match, one proving every row does (<a href="plan.html#three-states">chapter 4</a>). The scan reports which filters it applies exactly, so the engine drops its own copy.</p>
-    <p>The <a class="term" data-term="emit" href="glossary.html#g-emit">emit</a> part of the request says what comes back for the surviving rows: the rows themselves, or aggregates or groups, which take an operator away from the engine and let the scan answer from metadata. Filters the engine learns while running, such as a join’s build-side keys or a <a class="term" data-term="top-k" href="glossary.html#g-top-k">top-K</a>’s current threshold, arrive as conjuncts that change; <a href="plan.html#runtime">chapter 4</a> shows how they prune zones not yet read. Semi-join probes and merges read a table differently from a filtered scan, so the request can also name the access pattern; <a href="patterns.html">chapter 7</a> covers those.</p>
-  </section>
-
-  <section class="prose">
-    <h2 id="plan">A format lowers its footer into ten node kinds</h2>
-    <p>A <a class="term" data-term="plan" href="glossary.html#g-plan">plan</a> is a tree that says where things are. It holds no data. A format builds it from its own metadata, a Vortex layout tree or a Parquet <a class="term" data-term="footer" href="glossary.html#g-footer">footer</a>, before any column byte is fetched. That translation is called <a class="term" data-term="lowering" href="glossary.html#g-lowering">lowering</a>: describing the footer as a tree the core can read. Every node is one of ten kinds.</p>
-    <div class="tbl-scroll">
-    <table class="tbl stack">
-      <thead><tr><th>Kind</th><th>Says</th></tr></thead>
-      <tbody>
-        <tr><td data-th="Kind"><code>Concat</code></td><td data-th="Says">These children cover consecutive row ranges: chunks, <a class="term" data-term="row-group" href="glossary.html#g-row-group">row groups</a>, files.</td></tr>
-        <tr><td data-th="Kind"><code>Sequence</code></td><td data-th="Says">The same, but children are built on demand as workers claim them.</td></tr>
-        <tr><td data-th="Kind"><code>Struct</code></td><td data-th="Says">These columns sit side by side over the same rows.</td></tr>
-        <tr><td data-th="Kind"><code>Indexed</code></td><td data-th="Says">The child’s rows divide into zones, and something is known about each.</td></tr>
-        <tr><td data-th="Kind"><code>Deleted</code></td><td data-th="Says">Some of the child’s rows have been removed.</td></tr>
-        <tr><td data-th="Kind"><code>Dict</code></td><td data-th="Says">The column is a small set of values plus one code per row.</td></tr>
-        <tr><td data-th="Kind"><code>List</code></td><td data-th="Says">The column is offsets into a child of elements.</td></tr>
-        <tr><td data-th="Kind"><code>Lazy</code></td><td data-th="Says">The metadata under here has not been read yet.</td></tr>
-        <tr><td data-th="Kind"><code>Nested</code></td><td data-th="Says">A nested column the format assembles itself, with no parts the core acts on separately (contrast <code>List</code>).</td></tr>
-        <tr><td data-th="Kind"><code>Leaf</code></td><td data-th="Says">These bytes decode to this column.</td></tr>
-      </tbody>
-    </table>
-    </div>
-    <p><code>Indexed</code> and <code>Deleted</code> are <a class="term" data-term="wrapper-node" href="glossary.html#g-wrapper-node">wrappers</a>: they add knowledge to a child without changing where its rows live. <a class="term" data-term="dictionary" href="glossary.html#g-dictionary">Dictionary</a> and list encodings are the only encodings with nodes of their own, because the core acts on their parts separately: it filters a dictionary’s values before fetching its codes (<a href="vortex.html#dict">chapter 2</a>), and reads list offsets before deciding which elements to fetch. Every other encoding stays inside a leaf.</p>
-  </section>
-
-  <figure class="fig" id="fig-plan-tree" data-fig="3.2" data-h="300" data-h-sm="520" data-illustrative>
+  <figure class="fig" id="fig-plan-tree" data-fig="2.1" data-h="344" data-h-sm="568" data-illustrative>
     <div class="fig-controls" role="group" aria-label="Node kind">
       <div class="seg" role="radiogroup" aria-label="Highlight a node kind">
         <button type="button" role="radio" aria-checked="true" data-value="Indexed">Indexed</button>
@@ -85,61 +72,55 @@
     </div>
     <div class="fig-stage"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 3.2</span>Two formats, one set of node kinds: <code>Indexed</code> sits under each column in Vortex and over each row group in Parquet.</figcaption>
+    <figcaption><span class="fig-num">Figure 2.1</span>Both layouts expose bounds for <code>quantity</code>. The Parquet layout also shows the row group statistics from the footer. Each index describes the rows of its child.</figcaption>
   </figure>
 
   <section class="prose">
-    <p>In Vortex each column carries its own zone map, so <code>Indexed</code> sits under the struct; in Parquet the statistics belong to a row group, so it sits above. The pruning code never sees the difference: it asks an <code>Indexed</code> node for zone bounds and a statistic per zone, and gets an array either way. A Vortex dictionary layout and a Parquet dictionary page both become <code>Dict</code>, so one routine filters both. A reader for DuckDB’s own <code>.duckdb</code> files was the test of the idea: written against the existing core, it got zone pruning, proving zones in, aggregates from statistics and deletes by emitting nodes the core already understood.</p>
-    <p>The usual boundary between an engine and a format is a reader, a function from a projection and a predicate to a stream of batches. It hides the format, and with it the structure that pruning, coalescing and compressed execution need, so each engine re-implements them for each format. A plan shares that structure instead. The cost is that structure fitting no node kind must hide inside a leaf, where the core cannot use it.</p>
-  </section>
 
-  <aside class="thread" data-stage="1">
-    <p class="eyebrow">Worked example · Q6 · the plan</p>
-    <div class="thread-body">
-      <p>The Parquet file lowers to the right-hand tree of Figure 3.2: a concat of row groups, each an <code>Indexed</code> node over the four column chunks Q6 touches. Row groups whose footer statistics rule Q6 out are dropped when the file is opened. <code>l_discount</code> is dictionary-encoded, so it becomes a <code>Dict</code> node and its <span class="num" data-num="q6.disc_distinct">11</span> values are filtered before any code is read.</p>
-    </div>
-  </aside>
+    <h2 id="discovery">Lazy discovery</h2>
+    <p>With two files, a <code>Concat</code> can hold a reference to each child. With a billion files, even 16 bytes per reference and its associated state take 16 GB before the first file opens. A <code>Sequence</code> can instead expose a directory and construct a child only when the scan requests it.</p>
+    <p>A directly addressed directory can locate a child without visiting its predecessors. A linked directory may need to traverse every preceding page. Either representation can bound the number of descriptors in memory.</p>
+    <p>The simplified interface separates information already in the directory from operations that can require I/O.</p>
+    <pre><code>trait Sequence {
+    fn region_count(&amp;self) -&gt; usize;
+    fn extent(&amp;self, i: usize) -&gt; Extent;
+    fn child(&amp;self, i: usize) -&gt; Access&lt;Layout&gt;;
+}
+enum Access&lt;T&gt; {
+    Resident(T),
+    Discover(Recipe),
+}</code></pre>
+    <p>It’s quite reasonable for <code>region_count()</code> to return a billion while <code>extent(i)</code> returns <code>Unknown</code>. We know how many files the directory lists. We may have to open a file to find out how many rows it contains.</p>
+    <p><code>child(i)</code> returns either a description the caller can use immediately or a recipe naming the versioned object, required ranges and decode work. Returning the recipe gives the scheduler a choice about when to spend a request slot on discovery.</p>
+    <p>An unordered request for one row can open a bounded set of children and use the first match. For a complete aggregate the cursor keeps advancing until every child contributes or is ruled out. If the manifest has no country facts, even H’s footer may be necessary.</p>
 
-  <section class="prose">
-    <h2 id="traits">A leaf lists its bytes and never fetches them</h2>
-    <p>A format plugs in by supplying the behaviour behind the kinds that need it, such as an <code>Indexed</code> node’s zone statistics. The one that shapes the design is the <a class="term" data-term="leaf" href="glossary.html#g-leaf">leaf</a>. Given a set of rows, it lists the byte ranges they need; given those bytes, it decodes an array. It never fetches. Because no leaf does its own I/O, the core can collect the reads of every leaf a worker will touch, merge them across columns, and send them before any leaf decodes (<a href="io.html">chapter 6</a>).</p>
-  </section>
+    <h2 id="request">One layout, multiple queries</h2>
+    <p>For <code>ORDER BY score DESC LIMIT 100</code>, every one of H’s 96 rows qualifies. H’s scores descend from 196 to 101, and P’s highest score is 100. The ranking scan can start with H while the revenue scan skips it. In the example below P also stores <code>SUM(price * quantity)</code> for two qualifying rows.</p>
 
-  <section class="prose">
-    <h2 id="pull">The core computes and schedules; the host owns threads and I/O</h2>
-    <p>Every engine has its own idea of a thread: async tasks in DataFusion, fixed pipeline threads in DuckDB, a device queue in a GPU engine. A scan library that spawns threads, blocks on a read or owns an async runtime picks one model and fights the rest. So the core owns no threads and performs no I/O. It does the deciding, which zones, which rows, which byte ranges, and hands the doing back to the <a class="term" data-term="host-adapter" href="glossary.html#g-host-adapter">host adapter</a>, the thin layer that binds ScanDAL to one engine (“the host” from here on): CPU work to run on the engine’s threads, and reads to issue on the engine’s I/O.</p>
-    <p>The host takes a <a class="term" data-term="worker" href="glossary.html#g-worker">worker</a> from the shared scan and asks it for its next step. The worker does the cheap work inline: it walks the plan, checks zone statistics, works out which rows each leaf needs and queues their byte ranges. Then it answers with one of four things.</p>
-    <div class="tbl-scroll">
-    <table class="tbl stack">
-      <thead><tr><th>The worker answers</th><th>Meaning</th><th>The host</th></tr></thead>
-      <tbody>
-        <tr><td data-th="The worker answers">A batch</td><td data-th="Meaning">Output rows are ready.</td><td data-th="The host">Passes them up to the engine.</td></tr>
-        <tr><td data-th="The worker answers"><a class="term" data-term="compute-work" href="glossary.html#g-compute-work">CPU work</a></td><td data-th="Meaning">A decode or a filter is ready to run. It holds its own buffers and does no I/O.</td><td data-th="The host">Runs it on any thread, then hands the result back.</td></tr>
-        <tr><td data-th="The worker answers"><a class="term" data-term="blocked" href="glossary.html#g-blocked">Blocked</a></td><td data-th="Meaning">Everything left is waiting for bytes or memory.</td><td data-th="The host">Registers a wake-up and does other work.</td></tr>
-        <tr><td data-th="The worker answers">Done</td><td data-th="Meaning">The scan is finished or cancelled.</td><td data-th="The host">Stops.</td></tr>
-      </tbody>
-    </table>
-    </div>
-    <p>CPU work separates deciding from doing: the worker decides what to compute, the host decides where. Before running it, the host starts any reads the worker has queued, so the next reads are in flight while the current data decodes. When the worker is blocked, the reads run on the engine’s own runtime, and the arriving bytes wake the worker.</p>
-  </section>
+    <pre><code>                          Revenue              Top 100
+Snapshot H                UK only              Scores 196 … 101
+First demand in H         None                 IDs and descriptions
+First demand in P         Codes and quantity   Scores
+Next demand in P          Price at 5           Payload at 3, 5, 6, 7</code></pre>
+    <p>We can safely cache H’s UK destination under the snapshot and file version. Caching the decision to skip H under that same key loses 96 winners in the ranking query. That decision belongs to the <a href="contract.html#blueprint">compiled query</a>.</p>
+    <p>Each execution binds its own object handles, requests and resource account. A cached description of P survives cancellation of the sum because it belongs to the immutable snapshot. A pending request for P’s prices belongs to the sum and can be dropped without disturbing the ranking scan.</p>
 
-  <figure class="fig" id="fig-pull-loop" data-fig="3.3" data-h="260" data-h-sm="260">
-    <div class="fig-stage"></div>
-    <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 3.3</span>The core hands CPU work and reads to the host; it owns no thread.</figcaption>
-  </figure>
-
-  <section class="prose">
-    <p>So each engine keeps its threading model, and all of a scan’s I/O passes through one scheduler (<a href="io.html">chapter 6</a>). The host layer is thin: in DataFusion on local NVMe it costs <span class="num" data-num="host.stream_pct">+0.7–4.6%</span> over calling the core directly.</p>
-  </section>
-
-  <section class="prose">
-    <h2 id="embed">Embedding takes an adapter, not a reader</h2>
-    <p>An engine plugs in by writing a host adapter with four jobs: translate the engine’s expressions into a request and report which filters the scan applies exactly; open files into plans; drive workers from the engine’s threads and run the reads they queue; and hand back arrays in the engine’s own <a class="term" data-term="vector" href="glossary.html#g-vector">vector format</a>. Arrow has no slot for most encodings, so DataFusion gets decoded arrays; DuckDB’s vectors have dictionary, constant and sequence forms, so those encodings reach DuckDB without being decoded.</p>
+    <h2 id="traits">Leaf access</h2>
+    <p>A <a class="term" data-term="leaf" href="glossary.html#g-leaf">leaf</a> is where the description of a column meets its representation. For an array already in memory, projecting every price may only require sharing the existing buffer. For a file, we need to know which bytes to fetch and how to interpret them.</p>
+    <p>The <a href="trace.html">byte traces</a> use a packed, uncompressed copy of P’s eight rows. In this layout every price is independently addressable. Byte ranges include the start and exclude the end.</p>
+    <pre id="bytes"><code>Bytes       Field         Representation
+[0, 8)      country       one dictionary code per row
+[8, 17)     quantity      eight values and a validity byte
+[24, 88)    price         eight 64-bit integers
+[88, 120)   customer_id   eight 32-bit integers
+[120, 152)  score         eight 32-bit integers
+[160, 416)  description   eight 32-byte slots</code></pre>
+    <p>The gaps are padding. The price array starts at byte 24 and occupies 8 × 8 = 64 bytes. A dense scan of this column can request [24, 88) in one operation. If just position 5 survives the filter, its price starts at 24 + 5 × 8 = 64. The leaf can request [64, 72) and decode the integer 500.</p>
+    <p>If the last four prices share a compressed page with no restart point, reading position 5 requires that whole page. ScanDAL asks the leaf for the ranges because the number of selected rows alone tells us neither the size of the page nor where decoding can start.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>
-<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="index.html">Overview</a> · <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="glossary.html">Glossary</a></nav></noscript>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
 <script src="data.js"></script>
 <script src="glossary.js"></script>
 <script src="glossary/why.js"></script>

@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>Sans-IO execution · The ScanDAL Explainer</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-chapter="hosts">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow"><a href="index.html#part-5">Part V — Integration</a> · Chapter 18</p>
+    <h1>Sans-IO execution</h1>
+    <p class="lede">ScanDAL schedules I/O without performing any. The host tells the core what has happened and polls it for work. The core can ask the host to submit reads, run a computation or wait for a particular event, then return control without blocking the calling thread.</p>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+  <section class="prose">
+
+    <h2 id="pull">The poll interface</h2>
+    <p>A <a class="term" data-term="run" href="glossary.html#g-run">run</a> binds an immutable plan to an object registry, resource account and event source. Each poll gives the <a class="term" data-term="worker" href="glossary.html#g-worker">worker</a> a bounded turn to process events. The result can include several read intents together with <a class="term" data-term="compute-work" href="glossary.html#g-compute-work">CPU work</a>, an output batch or a reason to wait.</p>
+    <pre><code>struct Turn {
+    reads: Vec&lt;ReadIntent&gt;,
+    next: Step,
+}
+enum Step {
+    Compute(Job),
+    Batch(Output),
+    Blocked(Waiter),
+    Yield,
+    Done,
+}</code></pre>
+    <p>We return the reads separately from the next step so the host can submit them before starting a <code>Compute</code> job. Even if the host runs that job inline, storage and computation can then proceed concurrently.</p>
+    <p>Both <code>Yield</code> and <a class="term" data-term="blocked" href="glossary.html#g-blocked"><code>Blocked</code></a> give the worker back to the host. With <code>Yield</code> we’ve used up our allowance for this turn and another poll can make progress. With <code>Blocked</code> we need the named dependency to change first.</p>
+    <p>The host supplies buffers, scratch space and timestamps. We can update a cost estimate from the interval between submission and completion without ever reading a clock in the core. This also makes it possible to replay the same sequence of events with exactly the same timings.</p>
+  </section>
+  <figure class="fig" id="fig-pull-loop" data-fig="18.1" data-h="260" data-h-sm="260" data-illustrative>
+    <div class="fig-stage"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 18.1</span>Each completion returns to the same run. The host decides where to execute a requested computation and when to poll again.</figcaption>
+  </figure>
+
+  <section class="prose">
+
+    <h2 id="who-saves">One scan under two runtimes</h2>
+    <p>Both hosts run the <a href="trace.html#revenue">same filtered sum</a> with one I/O slot and 32 bytes of input capacity. Scratch, request records and aggregate state have separate reservations. A stored partial contributes 18,750. Computing the rest requires filtering two blocks, C and D, then fetching the surviving prices.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Turn and core result</th><th>Tokio host</th><th>Thread-per-core host</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Turn and core result">1. Request q for [0, 17). Wait for q.</td><td data-th="Tokio host">Reserve 17 bytes, submit the read and register a waker.</td><td data-th="Thread-per-core host">Reserve the same bytes, enqueue q and arm the worker’s wakeup.</td></tr>
+          <tr><td data-th="Turn and core result">2. q completes. Compute C and D masks.</td><td data-th="Tokio host">Supply the buffer and schedule bounded CPU work.</td><td data-th="Thread-per-core host">Supply the buffer and execute the comparison inline.</td></tr>
+          <tr><td data-th="Turn and core result">3. Keep only 5. Request p for [64, 72).</td><td data-th="Tokio host">Save the value 20, release q and submit p.</td><td data-th="Thread-per-core host">Return the 17-byte input credit and submit p through the worker’s I/O queue.</td></tr>
+          <tr><td data-th="Turn and core result">4. p completes. Multiply 500 by 20.</td><td data-th="Tokio host">Return the job result to the run.</td><td data-th="Thread-per-core host">Run the same kernel and return 10,000.</td></tr>
+          <tr><td data-th="Turn and core result">5. Combine the two states.</td><td data-th="Tokio host">Offer a one-value batch containing 28,750.</td><td data-th="Thread-per-core host">Make the same result available to the engine’s pipeline.</td></tr>
+          <tr><td data-th="Turn and core result">6. Sink accepts. No more children.</td><td data-th="Tokio host">Release remaining scan-owned credits and complete the task.</td><td data-th="Thread-per-core host">Retire the work record and claim another run.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The host can release the filter buffer as soon as the worker saves the one value of <code>quantity</code> it still needs. That reduces peak input from 25 bytes to 17. The core reports when the buffer is no longer needed, and the host decides how to reuse it.</p>
+
+    <h3 id="wake">Wakeups</h3>
+    <p>The host can suspend a task only once the wakeup is armed. Both drivers use the <a href="work.html#dependencies">same registration protocol</a> to catch completions that race with suspension. Tokio schedules another poll through the waker. A per-core host marks the task runnable on its owning worker.</p>
+    <p>When a worker waits for memory or output capacity, the host needs an event that can release it. If no worker can release memory and no grant change is pending, registering another waiter cannot resolve the stall.</p>
+
+    <h2 id="drain">Cancellation and late completions</h2>
+    <p>Cancellation can arrive just after the host submits the price read <code>p</code>. The run closes discovery, releases queued work and requests cancellation of the read. If the host reports eight successful bytes anyway, the run matches the ticket, discards the buffer and releases its reservation once. The cancelled run emits no further output.</p>
+    <p>A failed read has different consequences depending on which operation needed it. If position 5 still contributes, losing its price makes the sum unknowable. The run reports one terminal error and drains outstanding tickets. If an optional index is unavailable but the underlying object is intact, the planner can fall back to evaluating the data.</p>
+
+    <h3 id="tickets">Shared reads</h3>
+    <p>Two leases share ticket 41 for [64, 72). A proof eliminates the first lease, so ScanDAL detaches its waiter. The second lease still needs the price. Cancelling the entire run detaches that last waiter and lets the host cancel the transfer.</p>
+    <pre><code>Event                     Waiters   Bytes held   Output
+Submit ticket 41              2          8         —
+First lease detaches          1          8         —
+Stop, request cancellation    0          8         —
+Ticket 41 completes late      0          0         —</code></pre>
+    <p>The eight bytes remain reserved until the host guarantees it can no longer write to the buffer. Either a completion or a cancellation acknowledgement can retire ticket 41. Because the two events can race, retirement is a single state transition. A second event for an already retired ticket releases nothing. The host keeps draining these events even after the consumer stops polling for output.</p>
+
+    <h2 id="isolation">Run isolation</h2>
+    <p>Two runs can use the same snapshot and assign different local handles to the same file. Each completion carries the original registration and run identity, so a late completion releases capacity in the cancelled run’s account even if another run has reused the handle number.</p>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/hosts.js"></script>
+</body>
+</html>

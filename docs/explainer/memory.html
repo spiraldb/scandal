@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>Memory and backpressure · The ScanDAL Explainer</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-chapter="memory">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow"><a href="index.html#part-4">Part IV — Keeping the machine busy</a> · Chapter 16</p>
+    <h1>Memory and backpressure</h1>
+    <p class="lede">We sometimes need to allocate memory in order to free memory. A decoder might need 16 MiB of scratch space to release 80 MiB of compressed input. If we’ve already promised the last 16 MiB to incoming reads, the decoder can’t start.</p>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+  <section class="prose">
+
+    <h2 id="ledger">Allocations and reservations</h2>
+    <p>For delivery in file order, the first missing batch is the <strong>ordered head</strong>. In this example it still needs decoding. Later batches occupy 24 MiB, and the consumer cannot release them until that first batch arrives.</p>
+    <p>A <a class="term" data-term="grant" href="glossary.html#g-grant">grant</a> is a capacity limit shared by every worker and descendant of one run. It covers physical allocations still owned by the scan and capacity promised to operations that can finish without further permission. The rows below represent separate charges.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Charge</th><th>MiB</th><th>What releases it</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Charge">Compressed inputs</td><td data-th="MiB">80</td><td data-th="What releases it">Last consumer releases the backing allocation.</td></tr>
+          <tr><td data-th="Charge">In-flight reservations</td><td data-th="MiB">64</td><td data-th="What releases it">Completion converts a reservation to an allocation or retires it.</td></tr>
+          <tr><td data-th="Charge">Decode scratch</td><td data-th="MiB">32</td><td data-th="What releases it">The kernel returns its working space.</td></tr>
+          <tr><td data-th="Charge">Materialized arrays</td><td data-th="MiB">48</td><td data-th="What releases it">Delivery transfers ownership or releases them.</td></tr>
+          <tr><td data-th="Charge">Ordered output backlog</td><td data-th="MiB">24</td><td data-th="What releases it">The missing earlier batch arrives and the sink accepts output.</td></tr>
+          <tr><td data-th="Charge">Other state</td><td data-th="MiB">8</td><td data-th="What releases it">Work records, masks and metadata retire.</td></tr>
+          <tr><td data-th="Charge">Total</td><td data-th="MiB">256</td><td data-th="What releases it">No uncommitted capacity remains.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>We’ve committed all 256 MiB. The existing scratch belongs to other operations, so we can’t start the decoder. If those operations are themselves waiting for the missing batch and nothing else can release memory, we have a deadlock.</p>
+    <p>Even completing every outstanding read doesn’t help. A completion turns a reservation into a buffer of the same size, leaving exactly as much space for the decoder as we had before.</p>
+
+    <h3 id="reserve">Space for progress</h3>
+    <p>ScanDAL can prevent this cycle by limiting transfer reservations to 48 MiB and reserving the remaining 16 MiB for the head’s decoder. The output already has space in the 48 MiB of arrays. When the decoder finishes, it releases the scratch and the last reference to the 80 MiB input. The charge falls to 256 − 16 − 80 = 160 MiB.</p>
+    <p>If the decoder must also allocate an 8 MiB result before releasing its input, the reserve rises to <strong>24 MiB</strong>. The scheduler needs to cover the peak additional space up to the first release. Reserving just the scratch in that case lets the worker start but leaves it unable to finish.</p>
+
+    <h2 id="budget">Shared buffers</h2>
+    <p>An eight-byte slice of a one-MiB buffer keeps the entire allocation alive. Taking another 4 KiB slice costs us a reference but no more buffer space. Once only the eight-byte slice remains, a small copy can free nearly a MiB. We do, of course, have to find eight bytes for the copy first.</p>
+    <p>A zero-copy batch can outlive its run. If the receiving operator accepts ownership, the charge moves to its account. Otherwise the run remains responsible until the operator releases the batch. The same rule applies when a cache retains a buffer after the worker finishes.</p>
+
+    <h3 id="buffer">The cost of retaining a slice</h3>
+    <p>The <a href="trace.html#join">customer join</a> reads a 32-byte key vector and the preceding 88 bytes of file P. Both fit under a 128-byte input limit. A single physical read of [0, 120) changes how much memory the worker can release while it still needs the keys.</p>
+    <pre><code>After projecting the prefix          Charged   Free
+Two reads, release [0, 88)                32     96
+One read, retain [88, 120) as a view     120      8</code></pre>
+    <p>The next three requests need 96 bytes. In the first schedule 32 + 96 fits the grant exactly. In the second, only eight bytes remain free. Even making a 32-byte copy of the keys exceeds the input limit by 24 bytes.</p>
+    <p>The scheduler can avoid the merge if it knows the keys outlive the other fields. If the merged read has already finished, the worker can copy the keys to space reserved for output and release the input before requesting more. Charging only the visible slice hides the very constraint that distinguishes these schedules.</p>
+
+    <h2 id="in-flight">Consumer backpressure</h2>
+    <p>When the consumer pauses, ScanDAL limits how many later batches can wait and how many bytes they can hold. It stops admitting work that only grows the backlog. The host can still retire submitted reads within their reservations and finish the ordered head. A wakeup from the consumer resumes delivery. A <a class="term" data-term="in-flight-budget" href="glossary.html#g-in-flight-budget">request limit</a> alone cannot bound decoded arrays or a retained dictionary.</p>
+
+    <h3 id="queries">Input and output lifetimes</h3>
+    <p>A worker can release its inputs as soon as it updates a sum. Ranking retains keys and addresses until the winners are known. If the gather copies values into a compact output array, both the input buffers and that array count toward peak memory during the copy.</p>
+    <p>The join can share a customer-ID vector across matching and projection. A slow consumer can hold it after the hash lookup finishes. A scheduler choosing between another speculative lookup and completing that batch favors the operation that releases the retained allocation.</p>
+
+    <h2 id="oversize">Operations larger than the grant</h2>
+    <p>A range can split at any boundary where the format supports independent decoding. For a decode that needs more than the entire grant, the host either offers more capacity or returns a resource error. Waiting is safe only if a grant change or a release can wake the run. If all holders need the same exhausted account to finish, ScanDAL reports the cycle.</p>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+</body>
+</html>

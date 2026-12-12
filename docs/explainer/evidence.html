@@ -3,179 +3,118 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
-<title>What was measured, how, and what was not · The ScanDAL Explainer</title>
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>Measuring a scan engine · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
-<style>
-/* Chapter figure CSS: scoped under #fig-<slug>; --sp-* tokens and styles.css classes only. */
-#fig-bench-explorer .fig-stage { overflow-y: auto; overflow-x: hidden; }
-#fig-bench-explorer .bx-row { cursor: pointer; outline: none; }
-#fig-bench-explorer .bx-row:focus-visible > rect:first-child { stroke: var(--sp-focus-ring); stroke-width: 2; opacity: 1; }
-#fig-bench-explorer .halo { paint-order: stroke; stroke: var(--sp-surface-shade); stroke-width: 3px; stroke-linejoin: round; }
-</style>
 </head>
 <body data-chapter="evidence">
 <a class="skip-link" href="#main">Skip to content</a>
 <div id="sp-topbar"></div>
 <main id="main" class="page">
   <header class="chapter-head">
-    <p class="eyebrow">Chapter 8</p>
-    <h1>What was measured, how, and what was not</h1>
-    <p class="lede">Where Q6's time goes, why the gain is bytes moved, the benchmark results and losses, and the one list of what was simulated or not measured.</p>
+    <p class="eyebrow"><a href="index.html#part-6">Part VI — Understanding performance</a> · Chapter 22</p>
+    <h1>Measuring a scan engine</h1>
+    <p class="lede">A request count tells us very little about elapsed time on its own. Eight reads can cost a single round trip or eight, depending on which reads we can issue together and which ones need the results of earlier work.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
-
   <section class="prose">
-    <h2 id="q6-end">Q6 ends with both files ahead</h2>
-    <p>Chapters 1 to 6 followed TPC-H Q6 from request to I/O. ScanDAL beats DataFusion's own Parquet scan on both files and both media, and the Vortex file is the faster of the two each time.</p>
+
+    <h2 id="q6-end">Request counts and elapsed time</h2>
+    <p>The <strong>critical path</strong> is the longest chain of dependencies leading to the result. A read on that path delays delivery by its exposed duration. Another read of the same size can finish entirely within the wait for the first.</p>
+    <p>In this example the Parquet reader describes four row groups. Each has one 64 KiB page of <code>quantity</code> for the filter and one 64 KiB page of <code>price</code> for the sum. The reader maps each page to a single byte range, so the scheduler has eight potential transfers.</p>
+    <pre><code>SELECT SUM(price) FROM orders WHERE quantity &gt; 10</code></pre>
+    <p>The calculations in this chapter use illustrative timings. Each page takes 12 ms to arrive. CPU and transfer costs are negligible beside that wait. When every group contains a match, the query needs all eight pages.</p>
+    <p>If the scheduler issues all four reads of <code>quantity</code> and waits for the filter before requesting prices, two rounds take 24 ms. With eight slots and enough memory, it can submit the same eight reads together in one 12 ms round.</p>
+    <p>If only one group contains a match, filtering first brings us down to five pages but still takes two rounds. With eight slots, reading both fields up front buys us 12 ms for an extra 192 KiB. With four slots both strategies take two rounds, and we pay the same 192 KiB for no improvement at all.</p>
   </section>
-
-  <aside class="thread" data-stage="5">
-    <p class="eyebrow">Worked example · Q6 end to end · the result</p>
-    <div class="thread-body">
-      <p>On simulated S3, <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> takes <span class="num" data-num="q6.s3.df_parquet.ms">707.6</span> ms. ScanDAL takes <span class="num" data-num="q6.s3.scandal_pq.ms">67.5</span> ms on the same Parquet file, <span class="num" data-num="q6.s3.speedup_pq">10.48×</span> faster while sending <span class="num" data-num="q6.s3.scandal_pq.gets">8</span> GETs to its <span class="num" data-num="q6.s3.df_parquet.gets">4</span>, and <span class="num" data-num="q6.s3.scandal_vx.ms">54.3</span> ms on the Vortex file. In an older NVMe run with different settings, the three take <span class="num" data-num="q6.nvme.df_parquet.ms">7.39</span>, <span class="num" data-num="q6.nvme.scandal_pq.ms">4.88</span> and <span class="num" data-num="q6.nvme.scandal_vx.ms">1.67</span> ms.</p>
-    </div>
-    <div class="thread-table"></div>
-  </aside>
-
-  <section class="prose">
-    <h2 id="cost-model">Time is a transfer floor plus the round trips that do not overlap</h2>
-    <p>The simulated store makes the cost of a read simple. Every call waits <span class="num" data-num="method.ttfb_ms">50</span> ms for its first byte, concurrent calls overlap their waits, and every byte passes through one shared <span class="num" data-num="method.bandwidth_mib_s">100</span> MiB/s link. Bytes divided by bandwidth is a floor under any run, whatever the request count. Waits add to it only where one request must follow another, and decode adds where it is not hidden behind I/O. The simulated link passes the first <span class="num" data-num="method.bdp_mib">5</span> MiB or so of each query without delay; the floor ignores that, about a second over the suite.</p>
-  </section>
-
-  <div class="tbl-scroll">
-    <table class="tbl stack">
-      <thead><tr><th>TPC-H SF=1, simulated S3</th><th class="n">MiB moved</th><th class="n">Floor (s)</th><th class="n">Measured (s)</th><th class="n">Above the floor (s)</th></tr></thead>
-      <tbody>
-        <tr><td data-th="Engine"><span data-label="df-parquet" data-form="short">DataFusion Parquet</span></td><td class="n" data-th="MiB moved"><span class="num" data-num="tpch.sf1.s3.df_parquet.mib">2,018</span></td><td class="n" data-th="Floor (s)"><span class="num" data-num="evidence.transfer.df_parquet_s">20.2</span></td><td class="n" data-th="Measured (s)"><span class="num" data-num="tpch.sf1.s3.df_parquet.total_s">21.71</span></td><td class="n" data-th="Above the floor (s)">1.5</td></tr>
-        <tr><td data-th="Engine">ScanDAL on Parquet</td><td class="n" data-th="MiB moved"><span class="num" data-num="tpch.sf1.s3.scandal_pq.mib">343</span></td><td class="n" data-th="Floor (s)"><span class="num" data-num="evidence.transfer.scandal_pq_s">3.4</span></td><td class="n" data-th="Measured (s)"><span class="num" data-num="tpch.sf1.s3.scandal_pq.total_s">5.31</span></td><td class="n" data-th="Above the floor (s)">1.9</td></tr>
-        <tr><td data-th="Engine">ScanDAL on Vortex</td><td class="n" data-th="MiB moved"><span class="num" data-num="tpch.sf1.s3.scandal_vx.mib">356</span></td><td class="n" data-th="Floor (s)"><span class="num" data-num="evidence.transfer.scandal_vx_s">3.6</span></td><td class="n" data-th="Measured (s)"><span class="num" data-num="tpch.sf1.s3.scandal_vx.total_s">4.69</span></td><td class="n" data-th="Above the floor (s)">1.1</td></tr>
-      </tbody>
-    </table>
-  </div>
-  <section class="prose">
-    <p>Every engine sits within two seconds of its floor, so the suite is bandwidth-bound for all three, and the gap between them is bytes. <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> moves <span class="num" data-num="tpch.sf1.s3.ratio.mib_pq_vs_df_parquet">5.9×</span> the bytes of ScanDAL on the same Parquet files, which accounts for most of the <span class="num" data-num="tpch.sf1.s3.ratio.total_pq_vs_df_parquet">4.09×</span> in time. The two ScanDAL files move about the same bytes, and the Vortex file is faster by under a second; the runs do not separate round trips from decode in that second.</p>
-    <p>The model makes a prediction that could have failed: if the gain is the cost of I/O, the same swap should gain much less where a request is cheap. It does. ScanDAL on Parquet beats <span data-label="df-parquet" data-form="short">DataFusion Parquet</span> by <span class="num" data-num="tpch.sf1.s3.ratio.total_pq_vs_df_parquet">4.09×</span> on the simulated store and by <span class="num" data-num="tpch.sf1.nvme.ratio.sum_pq_vs_df_parquet">1.13×</span> on local NVMe, in an older run with different settings.</p>
-    <p>Request counts do not explain the gap. Across the 22 queries the rank correlation between GET reduction and speedup is <span class="num" data-num="evidence.gets_scatter.rho">−0.79</span>, and Q6 sends <span class="num" data-num="q6.s3.scandal_pq.gets">8</span> GETs where the baseline sends <span class="num" data-num="q6.s3.df_parquet.gets">4</span> and is still <span class="num" data-num="q6.s3.speedup_pq">10.48×</span> faster.</p>
-
-    <h2 id="method">How the numbers were produced</h2>
-    <p>The SF=1 simulated-S3 numbers share these conditions; the other sweeps differ as noted below.</p>
-    <ul>
-      <li><strong>Simulated S3.</strong> An in-process store adds a <span class="num" data-num="method.ttfb_ms">50</span> ms first byte to every call and shares one <span class="num" data-num="method.bandwidth_mib_s">100</span> MiB/s link between calls.</li>
-      <li><strong>A GET is one merged request on both sides.</strong> The baselines merge ranges within <span class="num" data-num="method.coalesce_mib">1</span> MiB, ScanDAL's scheduler within 256 KiB by default.</li>
-      <li><strong>Baselines.</strong> DataFusion's built-in Parquet scan, with <span class="num" data-num="method.rg_rows">1,000,000</span>-row row groups and filter pushdown <span class="num" data-num="method.df_pushdown_filters">false</span>, its default; for DuckDB, <code>read_parquet</code> and native <code>.duckdb</code> storage.</li>
-      <li><strong>Generated, date-clustered data.</strong> TPC-H-shaped tables (<span class="num" data-num="q6.rows">6,000,008</span> lineitem rows at SF=1) and ClickBench-shaped tables, each written as Parquet (Zstd, page index) and as Vortex with <span class="num" data-num="vortex.zone_rows">8,192</span>-row zones. Order dates rise with the row, so date filters prune by construction.</li>
-      <li><strong>Footers warm.</strong> An untimed run caches every engine's footers first, so counts are steady-state data GETs.</li>
-      <li><strong>One machine.</strong> An Apple M5 Max, DataFusion <span class="num" data-num="method.datafusion">56</span>, DuckDB <span class="num" data-num="method.duckdb">2.0.0</span>; three timed iterations per query, median reported.</li>
-    </ul>
-    <p>The SF=1 sweep on the simulated store uses the configuration above; the NVMe, SF=10 and ClickBench sweeps are older and ran with 122,880-row row groups and filter pushdown on, and the rewrite benchmarks below ran earlier.</p>
-
-    <h2 id="tpch">TPC-H on two media and two scales</h2>
-    <p>The TPC-H sweeps use the DataFusion adapter's default scan with no optimizer rules. On the simulated store ScanDAL wins every query on both files: <span class="num" data-num="tpch.sf1.s3.ratio.total_pq_vs_df_parquet">4.09×</span> on Parquet and <span class="num" data-num="tpch.sf1.s3.ratio.total_vx_vs_df_parquet">4.63×</span> on Vortex by total, with <span class="num" data-num="tpch.sf1.s3.ratio.mib_vx_vs_df_parquet">5.7×</span> fewer MiB on Vortex. Read the SF=10 columns as a separate, older run.</p>
-  </section>
-
-  <div class="tbl-scroll tbl-wide">
-    <table class="tbl stack">
-      <thead><tr><th>Simulated S3</th><th class="n">SF=1 total (s)</th><th class="n">Speedup</th><th class="n">GETs</th><th class="n">SF=10 total (s)</th><th class="n">Speedup</th><th class="n">GETs</th></tr></thead>
-      <tbody>
-        <tr><td data-th="Engine"><span data-label="df-parquet" data-form="short">DataFusion Parquet</span></td><td class="n" data-th="SF=1 total (s)"><span class="num" data-num="tpch.sf1.s3.df_parquet.total_s">21.71</span></td><td class="n" data-th="Speedup">baseline</td><td class="n" data-th="GETs"><span class="num" data-num="tpch.sf1.s3.df_parquet.gets">432</span></td><td class="n" data-th="SF=10 total (s)"><span class="num" data-num="tpch.sf10.s3.df_parquet.total_s">125.97</span></td><td class="n" data-th="Speedup">baseline</td><td class="n" data-th="GETs"><span class="num" data-num="tpch.sf10.s3.df_parquet.gets">18,231</span></td></tr>
-        <tr><td data-th="Engine">ScanDAL on Parquet</td><td class="n" data-th="SF=1 total (s)"><span class="num" data-num="tpch.sf1.s3.scandal_pq.total_s">5.31</span></td><td class="n" data-th="Speedup"><span class="num" data-num="tpch.sf1.s3.ratio.total_pq_vs_df_parquet">4.09×</span></td><td class="n" data-th="GETs"><span class="num" data-num="tpch.sf1.s3.scandal_pq.gets">353</span></td><td class="n" data-th="SF=10 total (s)"><span class="num" data-num="tpch.sf10.s3.scandal_pq.total_s">59.95</span></td><td class="n" data-th="Speedup"><span class="num" data-num="tpch.sf10.s3.ratio.sum_pq">2.10×</span></td><td class="n" data-th="GETs"><span class="num" data-num="tpch.sf10.s3.scandal_pq.gets">5,416</span></td></tr>
-        <tr><td data-th="Engine">ScanDAL on Vortex</td><td class="n" data-th="SF=1 total (s)"><span class="num" data-num="tpch.sf1.s3.scandal_vx.total_s">4.69</span></td><td class="n" data-th="Speedup"><span class="num" data-num="tpch.sf1.s3.ratio.total_vx_vs_df_parquet">4.63×</span></td><td class="n" data-th="GETs"><span class="num" data-num="tpch.sf1.s3.scandal_vx.gets">243</span></td><td class="n" data-th="SF=10 total (s)"><span class="num" data-num="tpch.sf10.s3.scandal_vx.total_s">36.52</span></td><td class="n" data-th="Speedup"><span class="num" data-num="tpch.sf10.s3.ratio.sum_vx">3.45×</span></td><td class="n" data-th="GETs"><span class="num" data-num="tpch.sf10.s3.scandal_vx.gets">1,665</span></td></tr>
-      </tbody>
-    </table>
-  </div>
-  <section class="prose">
-    <p>In the older NVMe sweep, with no first-byte wait, the ratios shrink to <span class="num" data-num="tpch.sf1.nvme.ratio.sum_pq_vs_df_parquet">1.13×</span> on Parquet and <span class="num" data-num="tpch.sf1.nvme.ratio.sum_vx_vs_df_parquet">1.69×</span> on Vortex by total, or <span class="num" data-num="tpch.sf1.nvme.ratio.geomean_pq_vs_df_parquet">1.29×</span> and <span class="num" data-num="tpch.sf1.nvme.ratio.geomean_vx_vs_df_parquet">1.98×</span> by <a class="term" data-term="geomean" href="glossary.html#g-geomean">geometric mean</a>. Most of the Parquet advantage is an object-store advantage; the Vortex advantage survives the medium; the runs do not say why.</p>
-  </section>
-
-  <div class="tbl-scroll tbl-wide">
-    <table class="tbl stack">
-      <thead><tr><th>Local NVMe</th><th class="n">SF=1 total (ms)</th><th class="n">Geomean (ms)</th><th class="n">Speedup, total</th><th class="n">Speedup, geomean</th><th class="n">SF=10 total (ms)</th><th class="n">Speedup, total</th><th class="n">Speedup, geomean</th></tr></thead>
-      <tbody>
-        <tr><td data-th="Engine"><span data-label="df-parquet" data-form="short">DataFusion Parquet</span></td><td class="n" data-th="SF=1 total (ms)"><span class="num" data-num="tpch.sf1.nvme.df_parquet.total_ms">382.80</span></td><td class="n" data-th="Geomean (ms)"><span class="num" data-num="tpch.sf1.nvme.df_parquet.geomean_ms">14.41</span></td><td class="n" data-th="Speedup, total">baseline</td><td class="n" data-th="Speedup, geomean">baseline</td><td class="n" data-th="SF=10 total (ms)"><span class="num" data-num="tpch.sf10.nvme.df_parquet.total_ms">3,373.6</span></td><td class="n" data-th="Speedup, total">baseline</td><td class="n" data-th="Speedup, geomean">baseline</td></tr>
-        <tr><td data-th="Engine">ScanDAL on Parquet</td><td class="n" data-th="SF=1 total (ms)"><span class="num" data-num="tpch.sf1.nvme.scandal_pq.total_ms">339.63</span></td><td class="n" data-th="Geomean (ms)"><span class="num" data-num="tpch.sf1.nvme.scandal_pq.geomean_ms">11.17</span></td><td class="n" data-th="Speedup, total"><span class="num" data-num="tpch.sf1.nvme.ratio.sum_pq_vs_df_parquet">1.13×</span></td><td class="n" data-th="Speedup, geomean"><span class="num" data-num="tpch.sf1.nvme.ratio.geomean_pq_vs_df_parquet">1.29×</span></td><td class="n" data-th="SF=10 total (ms)"><span class="num" data-num="tpch.sf10.nvme.scandal_pq.total_ms">2,713.1</span></td><td class="n" data-th="Speedup, total"><span class="num" data-num="tpch.sf10.nvme.ratio.sum_pq">1.24×</span></td><td class="n" data-th="Speedup, geomean"><span class="num" data-num="tpch.sf10.nvme.ratio.geomean_pq">1.39×</span></td></tr>
-        <tr><td data-th="Engine">ScanDAL on Vortex</td><td class="n" data-th="SF=1 total (ms)"><span class="num" data-num="tpch.sf1.nvme.scandal_vx.total_ms">226.54</span></td><td class="n" data-th="Geomean (ms)"><span class="num" data-num="tpch.sf1.nvme.scandal_vx.geomean_ms">7.29</span></td><td class="n" data-th="Speedup, total"><span class="num" data-num="tpch.sf1.nvme.ratio.sum_vx_vs_df_parquet">1.69×</span></td><td class="n" data-th="Speedup, geomean"><span class="num" data-num="tpch.sf1.nvme.ratio.geomean_vx_vs_df_parquet">1.98×</span></td><td class="n" data-th="SF=10 total (ms)"><span class="num" data-num="tpch.sf10.nvme.scandal_vx.total_ms">1,548.0</span></td><td class="n" data-th="Speedup, total"><span class="num" data-num="tpch.sf10.nvme.ratio.sum_vx">2.18×</span></td><td class="n" data-th="Speedup, geomean"><span class="num" data-num="tpch.sf10.nvme.ratio.geomean_vx">2.89×</span></td></tr>
-      </tbody>
-    </table>
-  </div>
-  <figure class="fig" id="fig-bench-explorer" data-fig="8.1" data-h="430" data-h-sm="400">
-    <div class="fig-controls" role="group" aria-label="Benchmark explorer controls">
-      <div class="seg" role="radiogroup" aria-label="Medium">
-        <button type="button" role="radio" aria-checked="true" data-value="s3">Simulated S3</button>
-        <button type="button" role="radio" aria-checked="false" data-value="nvme">Local NVMe</button>
+  <figure class="fig" id="fig-bench-explorer" data-fig="22.1" data-h="202" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Read schedule">
+      <div class="seg" role="radiogroup" aria-label="Concurrent requests">
+        <button type="button" role="radio" aria-checked="false" data-value="1">1 slot</button>
+        <button type="button" role="radio" aria-checked="false" data-value="4">4 slots</button>
+        <button type="button" role="radio" aria-checked="true" data-value="8">8 slots</button>
       </div>
-      <div class="seg" role="radiogroup" aria-label="Metric">
-        <button type="button" role="radio" aria-checked="true" data-value="time">Wall time</button>
-        <button type="button" role="radio" aria-checked="false" data-value="speed">Speedup</button>
-      </div>
+      <label class="range">Groups with matches <code>1</code><input type="range" min="0" max="4" value="1" aria-label="Groups with matches"></label>
     </div>
-    <div class="fig-stage" role="group" aria-label="Per-query wall time, one row per TPC-H query"></div>
+    <div class="fig-stage" role="img" aria-label="Elapsed time with filtering first and eager reads"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 8.1</span>Per-query wall time on TPC-H SF=1: on simulated S3 both ScanDAL files sit left of <span data-label="df-parquet">DataFusion's built-in Parquet scan</span> on every query.</figcaption>
+    <figcaption><span class="fig-num">Figure 22.1</span>Each segment is a 12 ms round of concurrent reads. A group without matches needs no price read if filtering finishes first.</figcaption>
   </figure>
-
   <section class="prose">
-    <h3 id="tpch-configs">How the baseline's configuration moves the ratio</h3>
-    <p>DataFusion's Parquet scan is sensitive to row-group size and to filter pushdown. With 122,880-row row groups ScanDAL's lead on the simulated store falls to <span class="num" data-num="tpch.sf1.s3rg122k.ratio.total_pq">3.09×</span> on Parquet and <span class="num" data-num="tpch.sf1.s3rg122k.ratio.total_vx">3.37×</span> on Vortex. Turning DataFusion's filter pushdown on as well, as the older NVMe run did, slows the baseline to <span class="num" data-num="tpch.sf1.s3.audit_pushdown.df_parquet.total_s">36.94</span> s.</p>
+    <h2 id="measure">First result and throughput</h2>
+    <p>A sum produces a single result after all contributing groups finish. A projection can return a batch as soon as one group is ready, provided the caller accepts any order. In the <a href="trace.html#rank">ranking example</a>, sorted scores establish the first 96 winners before the last four descriptions arrive. The first batch is ready at 8 ms and the last at 11 ms.</p>
+    <p>We measure time to first batch from the start of the run to delivery of the first nonempty batch. For end-to-end throughput we keep the clock running until the consumer accepts the final result.</p>
+    <p>The numerator deserves some thought too. A ranking query delivering 100 rows in 11 ms produces about 9,091 output rows per second. A global sum produces one row whether we scan a kilobyte or a terabyte. Input rows per CPU second and physical bytes per qualifying row tell us more about that computation.</p>
 
-    <h2 id="clickbench">ClickBench-shaped data</h2>
-    <p>Over 100 million rows on NVMe, the 43 queries are level on Parquet (<span class="num" data-num="cb43.nvme.ratio.sum_pq">0.99×</span> by total) and <span class="num" data-num="cb43.nvme.ratio.sum_vx">1.19×</span> faster on Vortex.</p>
+    <h2 id="cost-model">A dependent read</h2>
+    <p>In the <a href="trace.html#revenue">filtered aggregate trace</a>, the filter inputs arrive at 4 ms. Computing the selection takes 1 ms, the dependent price read takes 4 ms and the final computation takes 1 ms.</p>
+    <p>Between 4 and 5 ms the device is idle because the worker has yet to identify the required price. If the selection is ready at 5 ms but the host delays submission until 8 ms, the device remains idle for three more milliseconds. Only the second interval has a known request ready to issue. With the same service times it moves completion from 10 to 13 ms.</p>
 
-    <h2 id="duckdb">DuckDB</h2>
-    <p>Under DuckDB on NVMe, ScanDAL on Vortex is <span class="num" data-num="duckdb.suite.tpch.ratio_sum">1.85×</span> faster than <span data-label="duckdb-read-parquet" data-form="short">DuckDB read_parquet</span> over TPC-H and reaches <span class="num" data-num="duckdb.suite.tpch.vs_duckdb_db">0.83×</span> of native <code>.duckdb</code> storage. On the simulated store, on five lineitem queries, it sends <span class="num" data-num="duckdb.s3.ratio.gets_vx_vs_read_parquet">8.3×</span> fewer GETs and is slower, <span class="num" data-num="duckdb.s3.total.scandal_vx_ms">834.5</span> ms against <span class="num" data-num="duckdb.s3.total.read_parquet_ms">664.5</span> ms. These numbers predate the current integration.</p>
-
-    <h2 id="rules">Mechanisms outside the headline</h2>
-    <p>Three mechanisms need the engine's optimizer to rewrite the query and are off in the TPC-H sweeps: aggregates from statistics, top-K in zone order and the <a class="term" data-term="sorted-probe" href="glossary.html#g-sorted-probe">sorted probe</a>, whose numbers are in <a href="patterns.html">chapter 7</a>. The other two were measured against ScanDAL's default scan on the same 6-million-row table.</p>
-  </section>
-
-  <div class="tbl-scroll">
-    <table class="tbl stack">
-      <thead><tr><th>Rewrite</th><th class="n">Parquet, NVMe</th><th class="n">Vortex, NVMe</th><th class="n">Parquet, S3</th><th class="n">Fewer MiB on S3</th></tr></thead>
+    <h3 id="diagnose">Resource limits and scheduling delays</h3>
+    <div class="tbl-scroll"><table class="tbl stack">
+      <thead><tr><th>Observation</th><th>Likely cause</th><th>Comparison</th></tr></thead>
       <tbody>
-        <tr><td data-th="Rewrite">Aggregates from statistics</td><td class="n" data-th="Parquet, NVMe"><span class="num" data-num="rules.agg.pq_nvme">4.50×</span></td><td class="n" data-th="Vortex, NVMe"><span class="num" data-num="rules.agg.vx_nvme">3.30×</span></td><td class="n" data-th="Parquet, S3">—</td><td class="n" data-th="Fewer MiB on S3"><span class="num" data-num="rules.agg.s3_mib_ratio">66×</span></td></tr>
-        <tr><td data-th="Rewrite">Top-K in zone order</td><td class="n" data-th="Parquet, NVMe">—</td><td class="n" data-th="Vortex, NVMe"><span class="num" data-num="rules.topk.vx_nvme">12.62×</span></td><td class="n" data-th="Parquet, S3"><span class="num" data-num="rules.topk.pq_s3">6.32×</span></td><td class="n" data-th="Fewer MiB on S3">—</td></tr>
+        <tr><td data-th="Observation">The transfer rate reaches the device’s sustained bandwidth.</td><td data-th="Likely cause">Storage limits throughput.</td><td data-th="Comparison">Reducing the bytes read helps more than adding request slots.</td></tr>
+        <tr><td data-th="Observation">Completed inputs accumulate and every CPU is busy.</td><td data-th="Likely cause">Computation limits progress.</td><td data-th="Comparison">CPU time per decoded value distinguishes a cheaper kernel from fewer calls.</td></tr>
+        <tr><td data-th="Observation">A worker needs scratch while small views retain large buffers.</td><td data-th="Likely cause">The memory grant prevents admission.</td><td data-th="Comparison">Copying the views can reduce peak memory and unblock the worker.</td></tr>
+        <tr><td data-th="Observation">A ready read waits with an idle device, a free slot and enough memory.</td><td data-th="Likely cause">The scheduler or host delays submission.</td><td data-th="Comparison">The time from eligibility to submission isolates that delay.</td></tr>
       </tbody>
-    </table>
-  </div>
+    </table></div>
+    <p>An empty queue can also mean the consumer has stopped accepting output. Time blocked on the consumer belongs in the end-to-end total. Separating it from grant waits and device idle time explains which change can improve throughput.</p>
 
-  <section class="prose">
-    <p>Two scan shapes need no rewrite: <code>LIMIT 100</code> over the Vortex lineitem is <span class="num" data-num="limit100.nvme.speedup">35.6×</span> faster than a full scan and reads <span class="num" data-num="limit100.nvme.bytes_ratio">222×</span> fewer bytes, and five columns of a 1,000-column table arrive in <span class="num" data-num="wide_1k.s3.gets">1</span> GET on the simulated store.</p>
+    <h2 id="method">Comparable units of work</h2>
+    <p>In the TPC-H Q6 example used in the <a href="plan.html#fig-zone-strip">zone diagram</a>, the scan sums discounted sales for shipments in 1994 within a discount range and a quantity limit. The illustrative layout distributes 6,000,008 rows across 733 zones of up to 8,192 rows. The coarser layout divides the same rows into seven groups of up to a million rows.</p>
+    <p>Of the 140 zones overlapping 1994, 82 lie entirely within it. The scan needs individual date comparisons in the remaining 58. Using only row group statistics leaves two groups, both of which cross a boundary of the year. A Parquet reader with a page index can refine those bounds before filtering. Two groups can require more comparisons than 58 zones because the groups contain many more rows.</p>
+    <p>A decoder can skip comparisons while reading the same compressed input. Conversely, a merged read can transfer bytes for rows that the worker never decodes. To separate these effects, ScanDAL counts the union of demanded ranges, physical bytes transferred, values decoded and speculative bytes with no eventual consumer.</p>
 
-    <h2 id="losses">Where it does not win</h2>
-    <ul>
-      <li>On NVMe, ScanDAL on Parquet loses <span class="num" data-num="tpch.sf1.nvme.losses.pq">8</span> of the 22 TPC-H queries (Q1, Q2, Q9, Q11, Q17, Q18, Q19, Q21); the Vortex path loses only Q1. With no first-byte wait to hide, the scan layer has little left to remove.</li>
-      <li>Under DuckDB on the simulated store, fewer GETs were not faster: the Vortex file is slower than <span data-label="duckdb-read-parquet" data-form="short">DuckDB read_parquet</span>, and slower than the Parquet file on Q6.</li>
-      <li>Native <code>.duckdb</code> storage is faster than ScanDAL on NVMe: ScanDAL reaches <span class="num" data-num="duckdb.suite.tpch.vs_duckdb_db">0.83×</span> of it.</li>
-      <li>One loss came from outside the scan. With no statistics from it, DataFusion's join selection picked the wrong build side; supplying row counts and column bounds fixed the join order; Q21 is still one of the eight losses above.</li>
-    </ul>
-
-    <h2 id="correctness">Correctness</h2>
-    <p>Every DataFusion benchmark run compares each engine's result rows with the first engine's and fails on any difference.</p>
+    <h3 id="tpch-configs">Page coverage</h3>
+    <p>Eight matching rows on one 64 KiB page require 64 KiB. The same eight rows on eight different pages require 512 KiB. A gather can also read gaps when it combines distant requests. The figure isolates the cost of transferring consecutive pages in a single request at 100 MiB/s with no cache hits.</p>
   </section>
-
-  <section class="limits">
-    <h2 id="limits">What was simulated, and what was not measured</h2>
-    <ul>
-      <li><strong>Simulated store.</strong> One first-byte wait and one shared link: no throttling, connection limits or tail latency, and no run on a real bucket.</li>
-      <li><strong>Synthetic, date-clustered data.</strong> Date filters prune by construction; tables not ordered by the filter column were not measured.</li>
-      <li><strong>GET counts compare merge rules</strong> (1 MiB against 256 KiB) as well as engines.</li>
-      <li><strong>One machine, no variance.</strong> ScanDAL on the unchanged Vortex file took <span class="num" data-num="tpch.sf1.s3.scandal_vx.total_s">4.69</span> s in one sweep and <span class="num" data-num="tpch.sf1.s3rg122k.scandal_vx.total_s">7.75</span> s in another.</li>
-      <li><strong>No ablation.</strong> No gain is attributed to pruning, the scheduler or the Vortex arrays alone, and nothing isolates the run-ahead window or work sharing between workers; the floor and the time above it are derived from totals.</li>
-      <li><strong>Q6 zone counts</strong> are derived from the generator, not counted by the engine.</li>
-      <li><strong>Q6's eight GETs</strong> on the Parquet file, where the coalescing rule predicts two, are unexplained (<a href="io.html#q6">chapter 6</a>).</li>
-      <li><strong>DuckDB numbers predate its current integration.</strong></li>
-      <li><strong>Outside the headline.</strong> Optimizer rewrites, probes, merges and deletes have their own benchmarks or only tests; the <a href="matrix.html">appendix</a> grids, read from the code rather than run, say which.</li>
-    </ul>
-  </section>
-
+  <figure class="fig" id="fig-same-parquet" data-fig="22.2" data-h="202" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Transfer model">
+      <div class="seg" role="radiogroup" aria-label="First-byte delay">
+        <button type="button" role="radio" aria-checked="true" data-value="0">No delay</button>
+        <button type="button" role="radio" aria-checked="false" data-value="50">50 ms delay</button>
+      </div>
+      <label class="range">Pages needed <code>1</code><input type="range" min="1" max="8" value="1" aria-label="Consecutive pages needed"></label>
+    </div>
+    <div class="fig-stage" role="img" aria-label="Transfer time for selected pages and for a full column"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 22.2</span>At 100 MiB/s, omitting seven 64 KiB pages saves 4.375 ms of transfer time. A fixed first-byte delay applies to both requests.</figcaption>
+  </figure>
   <section class="prose">
-    <h2 id="related">Related work</h2>
-    <p>The readers compared here already do much of what chapter 1 lists, for one format inside one engine. DataFusion's Parquet scan prunes row groups by statistics and Bloom filter and pages by the page index, can decode filter columns first, and lets top-K and join filters re-prune row groups as they tighten. DuckDB's Parquet reader skips row groups by statistics and Bloom filter, reads filter columns first in an order adapted to observed selectivity, and answers <code>COUNT(*)</code>, <code>MIN</code> and <code>MAX</code> from metadata. Both open and plan each file on its own, and the planning is written again for each format they read. ScanDAL's difference is scope: one plan and one I/O scheduler across every file, column and worker of a scan, for any format that describes itself to it. Vectorised scans go back to MonetDB/X100, morsel-driven parallelism to Leis et al. (SIGMOD 2014), and coalescing nearby byte ranges to Arrow's read-range cache.</p>
+    <p>One page takes 0.625 ms to transfer. Eight take 5 ms. Adding a 50 ms wait changes the ratio from 8 to about 1.09, even though the smaller read still saves 448 KiB. If finding the selection adds another 50 ms request that cannot overlap anything else, the full read finishes first.</p>
+
+    <h2 id="tpch">Results across queries</h2>
+    <p>Total elapsed time and the <a class="term" data-term="geomean" href="glossary.html#g-geomean">geometric mean</a> of speedups answer different questions. In this example one query drops from 100 to 50 ms and a second rises from 10 to 20 ms. Running the pair in sequence takes 70 ms instead of 110. The geometric mean of the two ratios is √(2 × 0.5) = 1. The longer query accounts for most of the time saved.</p>
+
+    <h3 id="clickbench">Metadata costs</h3>
+    <p>A scan can answer <code>COUNT(*)</code> from exact visible row counts. Zero data reads is consistent with a cold start that opens every footer. The trace distinguishes metadata requests from data requests and records actual transferred bytes separately from object size. A simulator that charges the full file size for a metadata lookup can make the cost of discovery dominate the comparison.</p>
+
+    <h3 id="duckdb">Host overhead and scaling</h3>
+    <p>Replaying the same request and completion sequence with equal grants helps isolate the cost of driving the scan under two hosts. Comparing complete SQL queries answers a broader question because expression translation, output conversion and the operators that remain in each engine can all change elapsed time.</p>
+    <p>A drop in <a href="parallel.html#scale">scaling efficiency</a> has several possible causes. One busy worker at the end of a trace points to skew or a serial merge. Four workers waiting for the same read point to a shared dependency.</p>
+
+    <h2 id="rules">The cost of an optimization</h2>
+    <p>A comparison between a Bloom lookup and a direct scan holds the snapshot, predicate, cache state, memory grant and storage conditions fixed. The fraction of negative lookups tells us how often the index avoids data reads. A possible hit still requires a data read. Its timing shows how much delay the lookup adds when it fails to exclude the block. Repeating the comparison with a busy queue and an empty one separates the work saved from the latency hidden.</p>
+
+    <h3 id="losses">Planning overhead</h3>
+    <p>A contiguous read with the same decoder is a useful control for a dense projection. Holding bytes fixed while increasing the number of blocks exposes per-block overhead. A lazy table needs a different control. Holding the first matching file fixed while adding unopened files tests whether initial planning depends on the entire directory. A growing allocation count before the first submission suggests eager construction of layout or work records.</p>
+
+    <h3 id="correctness">Result equivalence</h3>
+    <p>We check multiplicity in every comparison and ordering whenever the query requires it. Checking the final sum alone can miss a duplicated $500 purchase and an omitted $500 purchase. Comparing qualifying positions catches the error.</p>
+
+    <h3 id="limits">Limits of the model</h3>
+    <p>The examples isolate one cost at a time. In an end-to-end run, requests can compete for bandwidth, decompression can overlap storage, and the consumer can retain output. Repeated runs with the same input and sink expose variation in both median and tail latency.</p>
+
+    <h3 id="related">Avoided reads</h3>
+    <p>Two runs can exclude the same regions and transfer different numbers of bytes. Comparing the time of each proof with the <a href="execution.html#timing">submission and decode times</a> distinguishes avoided transfers from avoided computation. A shared transfer counts as avoided only if all of its consumers release it before submission.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>
-<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="index.html">Overview</a> · <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="matrix.html">Appendix: what runs where</a> · <a href="glossary.html">Glossary</a></nav></noscript>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
 <script src="data.js"></script>
 <script src="glossary.js"></script>
 <script src="glossary/why.js"></script>
