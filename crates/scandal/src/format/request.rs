@@ -1,0 +1,133 @@
+//! [`FileScanRequest`]: what an engine asks of one file's scan.
+
+use std::sync::Arc;
+
+use crate::compile::{Blueprint, CompiledConjunct};
+use crate::plan::{FieldId, ScanQuery};
+
+/// One query's request to scan a file: the compiled query plus the engine's [`ScanHints`].
+///
+/// The [`Blueprint`] carries the projection, the filter the scan evaluates (including dynamic
+/// conjuncts that tighten while it runs), and the emitted shape. A format prunes at open time with
+/// [`Self::open_conjuncts`]. A format must return the same rows for a
+/// request whatever its hints say; hints only change how the plan is laid out.
+#[derive(Clone, Debug)]
+pub struct FileScanRequest {
+    /// The compiled projection, filter and emit.
+    pub blueprint: Arc<Blueprint>,
+    /// The query's static conjuncts, known before the scan started.
+    pub static_conjuncts: Arc<[CompiledConjunct]>,
+    /// The conjuncts to prune with at open time: the static ones plus a snapshot of the dynamic
+    /// ones as they stand when the file opens.
+    pub open_conjuncts: Arc<[CompiledConjunct]>,
+    /// Whether [`Self::open_conjuncts`] holds dynamic conjuncts beyond the static ones, so zones
+    /// it prunes past [`Self::static_conjuncts`] count as dynamically pruned.
+    pub has_open_dynamic_conjuncts: bool,
+    /// The blueprint as a [`ScanQuery`] resolved against the table's type, when the engine has
+    /// one; a format resolves it against the file's type otherwise.
+    pub scan_query: Option<Arc<ScanQuery>>,
+    /// How the engine will consume the plan.
+    pub hints: ScanHints,
+}
+
+impl FileScanRequest {
+    /// A request for `blueprint` with default hints that prunes with all its conjuncts.
+    #[must_use]
+    pub fn new(blueprint: Arc<Blueprint>) -> Self {
+        let conjuncts: Arc<[CompiledConjunct]> = Arc::from(blueprint.conjuncts.as_slice());
+        Self {
+            blueprint,
+            static_conjuncts: Arc::clone(&conjuncts),
+            open_conjuncts: conjuncts,
+            has_open_dynamic_conjuncts: false,
+            scan_query: None,
+            hints: ScanHints::default(),
+        }
+    }
+
+    /// Prunes at open time with `static_conjuncts` and `open_conjuncts` rather than the
+    /// blueprint's conjuncts; `has_open_dynamic_conjuncts` says whether `open_conjuncts` adds
+    /// dynamic ones.
+    #[must_use]
+    pub fn with_pruning(
+        mut self,
+        static_conjuncts: Arc<[CompiledConjunct]>,
+        open_conjuncts: Arc<[CompiledConjunct]>,
+        has_open_dynamic_conjuncts: bool,
+    ) -> Self {
+        self.static_conjuncts = static_conjuncts;
+        self.open_conjuncts = open_conjuncts;
+        self.has_open_dynamic_conjuncts = has_open_dynamic_conjuncts;
+        self
+    }
+
+    /// Resolves projection masks with `scan_query` rather than against the file's type.
+    #[must_use]
+    pub fn with_scan_query(mut self, scan_query: Arc<ScanQuery>) -> Self {
+        self.scan_query = Some(scan_query);
+        self
+    }
+
+    /// Replaces the request's hints.
+    #[must_use]
+    pub fn with_hints(mut self, hints: ScanHints) -> Self {
+        self.hints = hints;
+        self
+    }
+}
+
+/// What the engine knows about how it will consume a plan, which the format cannot derive from
+/// the [`Blueprint`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanHints {
+    /// Workers that will scan the plan concurrently; formats size morsels to keep them busy.
+    pub expected_workers: usize,
+    /// Rows per morsel the engine prefers, overriding the format's default.
+    pub target_morsel_rows: Option<u64>,
+    /// Reads are expensive per request (object storage), so prefer few large morsels over many
+    /// small ones.
+    pub coarse_morsels: bool,
+    /// The engine answers aggregates zone by zone from per-zone statistics where it can, so a
+    /// format may keep zones whole in their own morsels.
+    pub zone_aggregation: bool,
+    /// The engine probes each zone with a run-time membership index (such as a join's bloom
+    /// filter), so per-zone evidence must stay addressable.
+    pub index_probe: bool,
+    /// Columns whose dynamic filters (join keys, top-k thresholds) tighten during the scan; the
+    /// plan must keep per-zone evidence for them even when the open-time conjuncts need none.
+    pub dynamic_zone_cols: Vec<FieldId>,
+    /// Extra columns to keep dictionary-encoded, such as a group-by key.
+    pub dict_cols: Vec<FieldId>,
+    /// The engine reads rows in this order, so zones must come out in it.
+    pub ordered: Option<OrderedScanHint>,
+    /// The engine reorders zones by this column (top-k), so zones must be fine-grained on it.
+    pub zone_order: Option<ZoneOrderHint>,
+    /// Emit each row's address in the file; implies no open-time pruning, because addresses must
+    /// cover the whole file.
+    pub row_address: bool,
+}
+
+/// An ordered scan: zones come out sorted on `column`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct OrderedScanHint {
+    /// The leading sort column.
+    pub column: FieldId,
+    /// Descending rather than ascending.
+    pub descending: bool,
+    /// Rows within a zone are not known to be sorted, so the engine checks each zone.
+    pub verify_within_zones: bool,
+    /// The order was proven on the format's finest zones (Parquet pages rather than row groups),
+    /// so the plan may split morsels at those zones.
+    pub fine_zones: bool,
+}
+
+/// A top-k zone reordering on `column`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ZoneOrderHint {
+    /// The ordering column.
+    pub column: FieldId,
+    /// Descending rather than ascending.
+    pub descending: bool,
+    /// Nulls sort first.
+    pub nulls_first: bool,
+}
