@@ -150,7 +150,7 @@ impl Fixture {
         let session = DuckDbSession::new();
         let scan = Scan::open_with_scheduler(
             plan,
-            blueprint,
+            ScanRequest::new(blueprint),
             Arc::clone(&self.scheduler),
             OrderMode::RowOrdered,
         )

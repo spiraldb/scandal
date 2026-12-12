@@ -57,7 +57,6 @@ mod stream;
 
 pub(crate) use announce::infer_plan_dtype;
 use announce::*;
-pub(crate) use open_file::CreditPruned;
 use open_file::FilePlanner;
 pub use shared::ScandalExecTelemetry;
 pub(crate) use shared::{ExecStreamTicket, GlobalScanCounters, SharedScanState, StreamSlotTracker};
@@ -80,6 +79,28 @@ impl OrderedScanSpec {
     fn descending(&self) -> bool {
         self.output_ordering.first().options.descending
     }
+}
+
+/// Compiles a scan's blueprint for rows of a type, filtered by pushed predicates.
+type CompileBlueprint<'a> =
+    dyn Fn(&DType, &[PushedPredicate]) -> DFResult<Arc<Blueprint>> + Send + Sync + 'a;
+
+/// The table planned for one scan: the plans of its parts in its row domain, the plan the scan
+/// runs over them, and the request both were planned for.
+pub(crate) struct OpenedPlan {
+    /// The plan the scan runs.
+    pub(crate) root: Arc<Plan>,
+    /// The plans of the table's parts that kept rows, in row order.
+    pub(crate) parts: Vec<Arc<Plan>>,
+    /// The request the parts were planned for, which the scan runs: its blueprint, hints and
+    /// pruned-zone counter.
+    pub(crate) request: Arc<ScanRequest>,
+    /// The columns the plan opened.
+    pub(crate) open_cols: ColMask,
+    pub(crate) scheduler: Arc<IoScheduler>,
+    pub(crate) pump: Arc<SharedIoPump>,
+    /// Whether reads coalesce over cloud-sized gaps.
+    pub(crate) is_cloud_coalesced: bool,
 }
 
 #[derive(Debug)]
@@ -688,43 +709,26 @@ impl ScandalExec {
         }
     }
 
-    /// Lowers all backing files/partitions into a root [`Plan`] + [`IoScheduler`] + [`SharedIoPump`],
-    /// attaching per-zone statistics for `extra_zone_cols` and optionally using 1-zone morsels.
+    /// Plans the table for one scan, attaching per-zone statistics for `extra_zone_cols` and
+    /// optionally using 1-zone morsels.
     pub(crate) async fn open_plan_with_zone_cols(
         &self,
         extra_zone_cols: &[FieldId],
         one_zone_per_morsel: bool,
-    ) -> DFResult<(
-        Arc<Plan>,
-        Arc<Blueprint>,
-        ColMask,
-        Arc<IoScheduler>,
-        Arc<SharedIoPump>,
-        bool,
-    )> {
-        let (root_plan, blueprint, open_cols, scheduler, pump, is_cloud_coalesced, _) = self
-            .open_plan_with_zone_cols_and_dyn_pruning(
-                extra_zone_cols,
-                &[],
-                one_zone_per_morsel,
-                &OpenTimeDynamicPruning::default(),
-                None,
-            )
-            .await?;
-        Ok((
-            root_plan,
-            blueprint,
-            open_cols,
-            scheduler,
-            pump,
-            is_cloud_coalesced,
-        ))
+    ) -> DFResult<OpenedPlan> {
+        self.open_plan_with_zone_cols_and_dyn_pruning(
+            extra_zone_cols,
+            &[],
+            one_zone_per_morsel,
+            &OpenTimeDynamicPruning::default(),
+            None,
+        )
+        .await
     }
 
-    /// Lowers all backing files/partitions into a root [`Plan`] + [`Blueprint`] + [`IoScheduler`] +
-    /// [`SharedIoPump`] using a custom `compile_bp` closure (e.g. `Emit::GroupBy` or `Emit::Unnest`),
-    /// forwarding `ScanQuery` into Vortex layout lowerers and `extra_dict_cols` into Parquet dict
-    /// pushdown.
+    /// Plans the table for one scan of a blueprint `compile_bp` compiles (e.g. `Emit::GroupBy`
+    /// or `Emit::Unnest`), forwarding `ScanQuery` into Vortex layout lowerers and
+    /// `extra_dict_cols` into Parquet dict pushdown.
     pub(crate) async fn open_plan_for_custom_blueprint<F>(
         &self,
         extra_zone_cols: &[FieldId],
@@ -732,15 +736,7 @@ impl ScandalExec {
         one_zone_per_morsel: bool,
         open_dyn: &OpenTimeDynamicPruning,
         compile_bp: F,
-    ) -> DFResult<(
-        Arc<Plan>,
-        Arc<Blueprint>,
-        ColMask,
-        Arc<IoScheduler>,
-        Arc<SharedIoPump>,
-        bool,
-        Arc<PrunedZones>,
-    )>
+    ) -> DFResult<OpenedPlan>
     where
         F: Fn(&DType, &[PushedPredicate]) -> DFResult<Arc<Blueprint>> + Send + Sync,
     {
@@ -754,25 +750,14 @@ impl ScandalExec {
         .await
     }
 
-    #[expect(clippy::type_complexity)]
     async fn open_plan_with_zone_cols_and_dyn_pruning(
         &self,
         extra_zone_cols: &[FieldId],
         extra_dict_cols: &[FieldId],
         one_zone_per_morsel: bool,
         open_dyn: &OpenTimeDynamicPruning,
-        custom_compile_bp: Option<
-            &(dyn Fn(&DType, &[PushedPredicate]) -> DFResult<Arc<Blueprint>> + Send + Sync),
-        >,
-    ) -> DFResult<(
-        Arc<Plan>,
-        Arc<Blueprint>,
-        ColMask,
-        Arc<IoScheduler>,
-        Arc<SharedIoPump>,
-        bool,
-        Arc<PrunedZones>,
-    )> {
+        custom_compile_bp: Option<&CompileBlueprint<'_>>,
+    ) -> DFResult<OpenedPlan> {
         let mut zone_cols = extra_zone_cols.to_vec();
         if let Some((sort_col, _)) = self.zone_sort_order
             && !zone_cols.contains(&sort_col)
@@ -1017,19 +1002,16 @@ impl ScandalExec {
             } else {
                 self.total_rows.div_ceil(8192).max(1)
             };
-            return Ok((
-                empty_plan,
-                blueprint,
+            pruned.record(0, pruned_est);
+            return Ok(OpenedPlan {
+                root: empty_plan,
+                parts: Vec::new(),
+                request: Arc::new(ScanRequest::new(blueprint).with_pruned(pruned)),
                 open_cols,
                 scheduler,
                 pump,
                 is_cloud_coalesced,
-                {
-                    let pruned = PrunedZones::default();
-                    pruned.record(0, pruned_est);
-                    Arc::new(pruned)
-                },
-            ));
+            });
         }
 
         let mut file_request = ScanRequest::new(Arc::clone(&blueprint))
@@ -1065,9 +1047,10 @@ impl ScandalExec {
         if has_runtime_bloom {
             file_request = file_request.with_index_probes(index_probes);
         }
+        let file_request = Arc::new(file_request);
         let planner = Arc::new(
             FilePlanner::new(
-                Arc::new(file_request),
+                Arc::clone(&file_request),
                 // Files opened at registration all expand at once; unopened ones a bounded
                 // number at a time, since each reads its footer first.
                 if self.lazy_files {
@@ -1108,6 +1091,7 @@ impl ScandalExec {
             .into_iter()
             .filter(|p| p.row_count() > 0)
             .collect();
+        let parts = live_file_plans.clone();
         let mut root_plan = if live_file_plans.is_empty() {
             Arc::new(Plan::Leaf(Arc::new(EmptyVortexLeaf {
                 dtype: fallback_dtype,
@@ -1169,15 +1153,23 @@ impl ScandalExec {
                     .await;
         }
 
-        Ok((
-            root_plan,
-            blueprint,
+        // The scan runs the request the parts were planned for, recompiled when the plan's
+        // type turned out to differ, so a node it expands late sees the same hints and counts
+        // its pruned zones in the same place.
+        let request = if Arc::ptr_eq(&blueprint, &file_request.blueprint) {
+            file_request
+        } else {
+            Arc::new((*file_request).clone().with_blueprint(blueprint))
+        };
+        Ok(OpenedPlan {
+            root: root_plan,
+            parts,
+            request,
             open_cols,
             scheduler,
             pump,
             is_cloud_coalesced,
-            pruned,
-        ))
+        })
     }
 
     async fn init_shared_state(&self) -> DFResult<SharedScanState> {
@@ -1208,14 +1200,16 @@ impl ScandalExec {
         } else {
             raw_open_dyn
         };
-        let (root_plan, blueprint, open_cols, scheduler, pump, is_cloud_coalesced, planning_pruned) =
-            self.open_plan_with_zone_cols_and_dyn_pruning(
-                &dyn_field_ids,
-                &[],
-                false,
-                &open_dyn,
-                None,
-            )
+        let OpenedPlan {
+            root: root_plan,
+            request,
+            open_cols,
+            scheduler,
+            pump,
+            is_cloud_coalesced,
+            ..
+        } = self
+            .open_plan_with_zone_cols_and_dyn_pruning(&dyn_field_ids, &[], false, &open_dyn, None)
             .await?;
 
         let should_announce = is_cloud_coalesced
@@ -1227,7 +1221,7 @@ impl ScandalExec {
         let should_cloud_prefetch_all = should_announce
             && is_cloud_coalesced
             && !open_dyn.has_unresolved
-            && blueprint.conjuncts.is_empty()
+            && request.blueprint.conjuncts.is_empty()
             && self.config.runtime.is_none()
             && self.config.segment_budget_bytes.is_none();
         let announce_scope = if should_announce {
@@ -1264,15 +1258,11 @@ impl ScandalExec {
         if let Some(kv) = self.kv_cache.as_ref() {
             scan_options = scan_options.with_kv_cache(Arc::clone(kv));
         }
-        let mut scan = Scan::open_with_scheduler(
-            root_plan,
-            blueprint,
-            Arc::clone(&scheduler),
-            self.order_mode,
-        )
-        .with_options(scan_options)
-        .with_session(self.vortex_session.clone())
-        .with_expected_workers(expected_workers);
+        let mut scan =
+            Scan::open_with_scheduler(root_plan, request, Arc::clone(&scheduler), self.order_mode)
+                .with_options(scan_options)
+                .with_session(self.vortex_session.clone())
+                .with_expected_workers(expected_workers);
         if self
             .ordered_sort_spec
             .as_ref()
@@ -1285,7 +1275,6 @@ impl ScandalExec {
         if let Some(lim) = self.limit {
             scan = scan.with_row_limit(u64::try_from(lim).unwrap_or(u64::MAX));
         }
-        planning_pruned.credit(&scan);
         let scan = Arc::new(scan);
 
         Ok(SharedScanState {

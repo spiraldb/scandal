@@ -212,7 +212,7 @@ impl Fixture {
     fn scan(&self, plan: &FilePlan, blueprint: &Arc<Blueprint>) -> VortexResult<Vec<ArrayRef>> {
         let scan = Scan::open_with_scheduler(
             Arc::clone(&plan.plan),
-            Arc::clone(blueprint),
+            ScanRequest::new(Arc::clone(blueprint)),
             Arc::clone(&self.scheduler),
             OrderMode::RowOrdered,
         );

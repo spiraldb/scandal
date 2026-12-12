@@ -74,6 +74,7 @@ use vortex_session::VortexSession;
 
 // Strictly public `scandal` imports (compiled as an external integration test crate):
 use scandal::compile::{Blueprint, ZoneStats};
+use scandal::format::ScanRequest;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
@@ -679,7 +680,7 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     for sp in splits {
         let sp_scan = Arc::new(Scan::open_with_scheduler(
             sp.plan,
-            Arc::clone(&bp_split),
+            ScanRequest::new(Arc::clone(&bp_split)),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         ));
@@ -745,7 +746,7 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     )?);
     let dyn_scan = Arc::new(Scan::open_with_scheduler(
         custom_plan,
-        bp_dyn,
+        ScanRequest::new(bp_dyn),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
     ));

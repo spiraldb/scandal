@@ -67,6 +67,7 @@ use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{MergePolicy, SortOrder};
@@ -385,8 +386,13 @@ async fn read_with_scandal_vortex(
 
     let gets_after_open = driver.total_gets();
     let scan = Arc::new(
-        Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered)
-            .with_session(session.clone()),
+        Scan::open_with_scheduler(
+            plan,
+            ScanRequest::new(bp),
+            Arc::clone(&scheduler),
+            OrderMode::RowOrdered,
+        )
+        .with_session(session.clone()),
     );
     let mut w = scan.worker();
     let mut ctx = session.create_execution_ctx();

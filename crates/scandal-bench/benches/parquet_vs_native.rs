@@ -29,6 +29,7 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::io::ReadBatchBuilder;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
@@ -936,7 +937,7 @@ async fn run_single_scandal_parquet(
     if is_agg {
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            blueprint,
+            ScanRequest::new(blueprint),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));
@@ -1021,7 +1022,7 @@ async fn run_single_scandal_parquet(
 
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
-        blueprint,
+        ScanRequest::new(blueprint),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     ));

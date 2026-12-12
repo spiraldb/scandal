@@ -45,7 +45,7 @@ use vortex_expr::{Expression, and_collect};
 
 use super::rule::PostUnnestTransform;
 use crate::exec::{
-    CreditPruned, GlobalScanCounters, ScandalExec, ScandalExecTelemetry, SharedScanState,
+    GlobalScanCounters, OpenedPlan, ScandalExec, ScandalExecTelemetry, SharedScanState,
     reconcile_column_array,
 };
 use crate::expr::{
@@ -289,7 +289,13 @@ impl ScandalUnnestExec {
             self.source.vortex_session(),
         );
 
-        let (root_plan, blueprint, _open_cols, scheduler, pump, _cloud, planning_pruned) = self
+        let OpenedPlan {
+            root,
+            request,
+            scheduler,
+            pump,
+            ..
+        } = self
             .source
             .open_plan_for_custom_blueprint(&dyn_field_ids, &[], false, &open_dyn, |dt, preds| {
                 self.compile_blueprint_for_dtype(dt, preds)
@@ -300,10 +306,9 @@ impl ScandalUnnestExec {
         if let Some(kv) = self.source.kv_cache() {
             scan_options = scan_options.with_kv_cache(Arc::clone(kv));
         }
-        let scan = Scan::open_with_scheduler(root_plan, blueprint, scheduler, OrderMode::Unordered)
+        let scan = Scan::open_with_scheduler(root, request, scheduler, OrderMode::Unordered)
             .with_options(scan_options)
             .with_session(self.source.vortex_session().clone());
-        planning_pruned.credit(&scan);
         let scan = Arc::new(scan);
 
         Ok(SharedScanState {

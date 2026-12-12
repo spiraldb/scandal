@@ -155,7 +155,12 @@ fn measure_full_parquet_scan_io(
         drive_sans_io(&scheduler, file_bytes, file.expand(&request, &mut io_cx))?;
     total_io.add(plan_io.gets, plan_io.bytes);
 
-    let scan = Scan::open_with_scheduler(planned, bp, Arc::clone(&scheduler), OrderMode::Unordered);
+    let scan = Scan::open_with_scheduler(
+        planned,
+        ScanRequest::new(bp),
+        Arc::clone(&scheduler),
+        OrderMode::Unordered,
+    );
     let mut worker = scan.worker();
     let mut rows = 0usize;
 

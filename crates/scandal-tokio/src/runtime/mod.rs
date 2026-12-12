@@ -25,6 +25,7 @@ use crate::shared_pump::PartitionLease;
 use scandal::budget::{S3FifoStats, SegmentBudget};
 use scandal::cache::{CacheWriterGuard, ScanKvCache};
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::host::HostIoDriver;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::Plan;
@@ -319,8 +320,12 @@ impl ScanRuntime {
         order_mode: OrderMode,
     ) -> Scan {
         self.io_router.ensure_kv_writer_started();
-        let mut scan =
-            Scan::open_with_scheduler(plan, blueprint, Arc::clone(&self.scheduler), order_mode);
+        let mut scan = Scan::open_with_scheduler(
+            plan,
+            ScanRequest::new(blueprint),
+            Arc::clone(&self.scheduler),
+            order_mode,
+        );
         if let Some(kv) = &self.kv_cache {
             scan = scan.with_kv_cache(Arc::clone(kv));
         }

@@ -1846,7 +1846,7 @@ mod tests {
 
             let scan = Scan::open_with_scheduler(
                 plan,
-                Arc::clone(qp_a.blueprint()),
+                scandal::format::ScanRequest::new(Arc::clone(qp_a.blueprint())),
                 Arc::clone(&scheduler),
                 OrderMode::Unordered,
             )
@@ -1968,10 +1968,14 @@ mod tests {
 
             let plan =
                 VortexQueryPlan::build_ordered_table_plan_with_priority(lazy_files, root_dt, None);
-            let scan =
-                Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered)
-                    .with_session(session.clone())
-                    .with_expected_workers(4);
+            let scan = Scan::open_with_scheduler(
+                plan,
+                scandal::format::ScanRequest::new(bp),
+                Arc::clone(&scheduler),
+                OrderMode::Unordered,
+            )
+            .with_session(session.clone())
+            .with_expected_workers(4);
 
             let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
             let mut done = [false; 4];

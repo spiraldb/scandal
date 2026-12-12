@@ -15,6 +15,7 @@ use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::host::HostIoDriver;
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectSpec, PhysicalRead, ReadResult,
@@ -301,8 +302,13 @@ async fn run_aggregate_scan_s3(
 ) -> VortexResult<(Vec<Scalar>, u64)> {
     let reqs = blueprint.aggregates().to_vec();
     let scan = Arc::new(
-        Scan::open_with_scheduler(plan, blueprint, scheduler, OrderMode::Unordered)
-            .with_session(DuckDbSession::new()),
+        Scan::open_with_scheduler(
+            plan,
+            ScanRequest::new(blueprint),
+            scheduler,
+            OrderMode::Unordered,
+        )
+        .with_session(DuckDbSession::new()),
     );
 
     let mut handles = Vec::with_capacity(workers);
@@ -338,8 +344,13 @@ where
     M: FnMut(&mut Acc, Acc),
 {
     let scan = Arc::new(
-        Scan::open_with_scheduler(plan, blueprint, scheduler, OrderMode::Unordered)
-            .with_session(DuckDbSession::new()),
+        Scan::open_with_scheduler(
+            plan,
+            ScanRequest::new(blueprint),
+            scheduler,
+            OrderMode::Unordered,
+        )
+        .with_session(DuckDbSession::new()),
     );
 
     // Pre-split root `Plan::Concat` onto `Frontier` so all `workers` pop RowGroups concurrently!

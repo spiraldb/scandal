@@ -122,7 +122,7 @@ impl Store {
     fn scan_ids(&mut self, plan: Arc<Plan>, blueprint: Arc<Blueprint>) -> VortexResult<Vec<i64>> {
         let scan = Scan::open_with_scheduler(
             plan,
-            blueprint,
+            ScanRequest::new(blueprint),
             Arc::clone(&self.scheduler),
             OrderMode::RowOrdered,
         );

@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
+use scandal::format::ScanRequest;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
     ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
@@ -428,7 +429,12 @@ fn external_scalar_fn_in_filter_and_project_with_compound_expr_and_dynamic_sourc
         }),
     });
 
-    let scan = Scan::open_with_scheduler(root, bp, Arc::clone(&sched), OrderMode::RowOrdered);
+    let scan = Scan::open_with_scheduler(
+        root,
+        ScanRequest::new(bp),
+        Arc::clone(&sched),
+        OrderMode::RowOrdered,
+    );
     let (batches, _) = drive_scan(&scan, &sched)?;
 
     assert!(flt_calls.load(Ordering::Relaxed) >= 1);
@@ -615,7 +621,12 @@ fn run_indexed_scan_case(
         evidence: idx,
     });
 
-    let scan = Scan::open_with_scheduler(root, bp, Arc::clone(&sched), OrderMode::RowOrdered);
+    let scan = Scan::open_with_scheduler(
+        root,
+        ScanRequest::new(bp),
+        Arc::clone(&sched),
+        OrderMode::RowOrdered,
+    );
     let (batches, phys_ranges) = drive_scan(&scan, &sched)?;
     let k_phys_gets = phys_ranges
         .iter()
@@ -989,7 +1000,7 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
     )?);
     let scan_concat = Scan::open_with_scheduler(
         wrapped_concat,
-        bp_concat,
+        ScanRequest::new(bp_concat),
         Arc::clone(&sched),
         OrderMode::RowOrdered,
     );
@@ -1021,7 +1032,7 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
     let bp_prim = Arc::new(Blueprint::project_all(&prim_dt, Some(pred_prim)));
     let scan_prim = Scan::open_with_scheduler(
         bare_prim,
-        bp_prim,
+        ScanRequest::new(bp_prim),
         Arc::clone(&sched),
         OrderMode::RowOrdered,
     );
@@ -1051,7 +1062,7 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
     )?);
     let scan_bare_st = Scan::open_with_scheduler(
         bare_struct_leaf,
-        bp_bare_st,
+        ScanRequest::new(bp_bare_st),
         Arc::clone(&sched),
         OrderMode::RowOrdered,
     );
@@ -1102,7 +1113,7 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
     )?);
     let scan_nested = Scan::open_with_scheduler(
         nested_plan,
-        bp_nested,
+        ScanRequest::new(bp_nested),
         Arc::clone(&sched_nested),
         OrderMode::RowOrdered,
     );
@@ -1174,7 +1185,7 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
     });
     let scan_ok = Scan::open_with_scheduler(
         outer_del,
-        Arc::clone(&bp),
+        ScanRequest::new(Arc::clone(&bp)),
         Arc::clone(&sched1),
         OrderMode::RowOrdered,
     );
@@ -1201,7 +1212,7 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
     });
     let scan_fail = Scan::open_with_scheduler(
         fail_plan,
-        Arc::clone(&bp),
+        ScanRequest::new(Arc::clone(&bp)),
         Arc::clone(&sched1),
         OrderMode::RowOrdered,
     );
@@ -1243,7 +1254,12 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
         data: leaf_zero,
         deletes: Arc::new(ZeroIoPendingDeleteSource),
     });
-    let scan_zero = Scan::open_with_scheduler(zero_plan, bp, sched_zero, OrderMode::RowOrdered);
+    let scan_zero = Scan::open_with_scheduler(
+        zero_plan,
+        ScanRequest::new(bp),
+        sched_zero,
+        OrderMode::RowOrdered,
+    );
     let mut w_zero = scan_zero.worker();
     let err_zero = w_zero
         .step()

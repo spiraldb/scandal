@@ -19,6 +19,7 @@ use crate::error::{FfiResult, ScandalError, ScandalStatus, cstr_to_str, ffi_guar
 use crate::runtime::ScandalRuntime;
 use crate::split::ScandalSplits;
 use crate::table::ScandalTable;
+use scandal::format::ScanRequest;
 
 struct ScandalStreamReader {
     scanner: SyncArrayScanner,
@@ -200,7 +201,12 @@ fn open_scan_stream(
         })?,
     );
     let scheduler = Arc::clone(rt.inner.scheduler());
-    let mut scan = Scan::open_with_scheduler(plan, blueprint, scheduler, OrderMode::Unordered);
+    let mut scan = Scan::open_with_scheduler(
+        plan,
+        ScanRequest::new(blueprint),
+        scheduler,
+        OrderMode::Unordered,
+    );
     if limit >= 0 {
         let lim = u64::try_from(limit).unwrap_or(u64::MAX);
         scan = scan.with_row_limit(lim);

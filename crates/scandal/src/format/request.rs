@@ -116,6 +116,20 @@ impl ScanRequest {
                 .all(|request| node.summarize(request).is_some())
     }
 
+    /// The request for `blueprint` instead, pruning with all its conjuncts and resolving its
+    /// query against each node's type, while keeping the hints, deletes, index probes and
+    /// pruned-zone counter: for a host that recompiles its blueprint once the plan's type is known.
+    #[must_use]
+    pub fn with_blueprint(self, blueprint: Arc<Blueprint>) -> Self {
+        Self {
+            index_probes: self.index_probes,
+            hints: self.hints,
+            deletes: self.deletes,
+            pruned: self.pruned,
+            ..Self::new(blueprint)
+        }
+    }
+
     /// Counts the zones nodes prune while expanding in `pruned`.
     #[must_use]
     pub fn with_pruned(mut self, pruned: Arc<PrunedZones>) -> Self {

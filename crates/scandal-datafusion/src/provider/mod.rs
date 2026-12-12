@@ -1199,10 +1199,11 @@ mod tests {
             .ok_or("expected attached kv_cache")?;
         assert!(Arc::ptr_eq(attached_kv, &kv));
 
-        let (lowered_plan, _, _, _, _, _) =
-            scandal_exec.open_plan_with_zone_cols(&[], false).await?;
+        let opened = scandal_exec.open_plan_with_zone_cols(&[], false).await?;
         let mut ids = Vec::new();
-        collect_cache_identities(&lowered_plan, &mut ids);
+        for part in &opened.parts {
+            collect_cache_identities(part, &mut ids);
+        }
         assert!(
             !ids.is_empty(),
             "lowered Parquet plan from ScandalExec must carry PlanCacheIdentity"

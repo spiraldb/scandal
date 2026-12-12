@@ -4,9 +4,8 @@
 use std::sync::Arc;
 
 use datafusion::common::{DataFusionError, Result as DFResult};
-use scandal::format::{PlanPart, PrunedZones, ScanRequest};
+use scandal::format::{PlanPart, ScanRequest};
 use scandal::plan::{IoCx, Plan};
-use scandal::scan::Scan;
 use scandal_tokio::SharedIoPump;
 
 use crate::provider::{drive_with_pump, vortex_to_df_err};
@@ -83,18 +82,5 @@ impl FilePlanner {
             )));
         }
         wrap_plan_with_row_address(plan, part.rows.start).map_err(vortex_to_df_err)
-    }
-}
-
-/// Credits zones pruned while planning to a scan's telemetry.
-pub(crate) trait CreditPruned {
-    /// Credits the zones pruned so far to `scan`'s telemetry.
-    fn credit(&self, scan: &Scan);
-}
-
-impl CreditPruned for PrunedZones {
-    fn credit(&self, scan: &Scan) {
-        scan.record_static_zones_pruned(self.static_zones());
-        scan.record_dynamic_zones_pruned(self.dynamic_zones());
     }
 }

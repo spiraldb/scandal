@@ -30,6 +30,7 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::kernel::LateMaterializationMode;
 use scandal::plan::{col, lit, lt};
 use scandal::{
@@ -305,9 +306,14 @@ async fn bench_scandal_vortex(
             ColMask::from_indices(vec![FieldId(1)]),
         )?);
         let scan = Arc::new(
-            Scan::open_with_scheduler(plan, bp, Arc::clone(&sched), OrderMode::Unordered)
-                .with_session(session.clone())
-                .with_options(ScanOptions::new().with_late_materialization_mode(late_mat_mode)),
+            Scan::open_with_scheduler(
+                plan,
+                ScanRequest::new(bp),
+                Arc::clone(&sched),
+                OrderMode::Unordered,
+            )
+            .with_session(session.clone())
+            .with_options(ScanOptions::new().with_late_materialization_mode(late_mat_mode)),
         );
         let mut stream = PartitionStream::new(scan, Arc::clone(&pump));
         let mut rows = 0usize;
@@ -384,8 +390,13 @@ async fn bench_scandal_parquet(
             ColMask::from_indices(vec![FieldId(1)]),
         )?);
         let scan = Arc::new(
-            Scan::open_with_scheduler(plan, bp, Arc::clone(&sched), OrderMode::Unordered)
-                .with_session(pq_session.clone()),
+            Scan::open_with_scheduler(
+                plan,
+                ScanRequest::new(bp),
+                Arc::clone(&sched),
+                OrderMode::Unordered,
+            )
+            .with_session(pq_session.clone()),
         );
         let mut stream = PartitionStream::new(scan, Arc::clone(&pump));
         let mut rows = 0usize;

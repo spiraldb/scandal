@@ -31,6 +31,7 @@ use crate::builder::collect_plan_targets;
 use crate::{VortexPlanBuilder, VortexQueryPlan, VortexSharedState};
 
 use super::{ObjectStoreIoPump, make_vortex_session, slice_in_memory_read};
+use scandal::format::ScanRequest;
 
 /// Deep nested `StructLayout` leaf pruning via `&[FieldMask]`.
 ///
@@ -137,8 +138,12 @@ fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> 
         let bp = Arc::new(Blueprint::compile_masks(plan.dtype(), None, &masks)?);
         assert_eq!(bp.slot_for_path(&zip_path), Some(SlotId(0)));
 
-        let scan =
-            Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
+        let scan = Scan::open_with_scheduler(
+            plan,
+            ScanRequest::new(bp),
+            Arc::clone(&scheduler),
+            OrderMode::RowOrdered,
+        );
         let mut worker = scan.worker();
         let mut read_ranges = Vec::new();
         let mut batches = Vec::new();
@@ -315,7 +320,7 @@ fn multi_morsel_nested_list_scan_survives_transient_cache_eviction() -> VortexRe
 
         let scan = Scan::open_with_scheduler(
             plan,
-            Arc::clone(qplan.blueprint()),
+            ScanRequest::new(Arc::clone(qplan.blueprint())),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )
@@ -485,7 +490,7 @@ fn vortex_file_unnest_prunes_element_zones_and_preserves_run_end_parents() -> Vo
 
         let scan = Scan::open_with_scheduler(
             plan,
-            Arc::clone(qplan.blueprint()),
+            ScanRequest::new(Arc::clone(qplan.blueprint())),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         )
@@ -696,7 +701,7 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
         //    pruned via `VortexZoneSource` with ZERO physical reads on dead leaf segments!
         let scan = Scan::open_with_scheduler(
             plan,
-            Arc::clone(qplan.blueprint()),
+            ScanRequest::new(Arc::clone(qplan.blueprint())),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         )
@@ -927,7 +932,7 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
         //    is physically read ONLY ONCE across all 4 sibling parent morsels!
         let scan = Scan::open_with_scheduler(
             plan,
-            Arc::clone(qplan.blueprint()),
+            ScanRequest::new(Arc::clone(qplan.blueprint())),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         )

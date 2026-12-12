@@ -40,6 +40,7 @@ use object_store::local::LocalFileSystem;
 use parquet::file::reader::FileReader;
 use scandal::budget::{CacheTier, PinnedKind, S3FifoCache, SegmentBudget};
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::host::HostIoDriver;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoScheduler, MemoryPlacement, ObjectIdentity, ObjectSpec,
@@ -504,7 +505,7 @@ fn run_sync_pull_scan(
                     Arc::new(Blueprint::compile(plan.dtype(), None, ColMask::all()).expect("bp"));
                 Arc::new(Scan::open_with_scheduler(
                     plan,
-                    bp,
+                    ScanRequest::new(bp),
                     sched,
                     OrderMode::Unordered,
                 ))
@@ -533,7 +534,7 @@ fn run_sync_pull_scan(
             let bp = Arc::new(Blueprint::compile(plan.dtype(), None, ColMask::all()).expect("bp"));
             Arc::new(Scan::open_with_scheduler(
                 plan,
-                bp,
+                ScanRequest::new(bp),
                 sched,
                 OrderMode::Unordered,
             ))

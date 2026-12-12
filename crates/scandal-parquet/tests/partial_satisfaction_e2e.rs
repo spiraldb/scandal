@@ -27,6 +27,7 @@ use parquet::basic::Compression;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead,
@@ -236,8 +237,12 @@ mod tests {
             ColMask::from_indices(vec![FieldId(1)]),
         )?);
 
-        let scan1 =
-            Scan::open_with_scheduler(plan1, bp1, Arc::clone(&sched1), OrderMode::RowOrdered);
+        let scan1 = Scan::open_with_scheduler(
+            plan1,
+            ScanRequest::new(bp1),
+            Arc::clone(&sched1),
+            OrderMode::RowOrdered,
+        );
         let mut worker1 = scan1.worker();
         let mut scan1_read_ranges: Vec<Range<u64>> = Vec::new();
         let mut scan1_batches = Vec::new();
@@ -324,8 +329,12 @@ mod tests {
             )?
         };
 
-        let scan2 =
-            Scan::open_with_scheduler(plan2, bp2, Arc::clone(&sched2), OrderMode::RowOrdered);
+        let scan2 = Scan::open_with_scheduler(
+            plan2,
+            ScanRequest::new(bp2),
+            Arc::clone(&sched2),
+            OrderMode::RowOrdered,
+        );
         let mut worker2 = scan2.worker();
         let mut scan2_read_ranges: Vec<Range<u64>> = Vec::new();
         let mut scan2_batches = Vec::new();

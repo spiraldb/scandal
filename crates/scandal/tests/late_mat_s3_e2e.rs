@@ -33,6 +33,7 @@ use vortex_buffer::{Buffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
 use scandal::compile::{Blueprint, EvidenceEvaluator};
+use scandal::format::ScanRequest;
 use scandal::host::HostScanTelemetry;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId,
@@ -230,7 +231,7 @@ fn drive_simulated_scan(
 ) -> VortexResult<RunOutcome> {
     let scan = Scan::open_with_scheduler(
         plan,
-        blueprint,
+        ScanRequest::new(blueprint),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
     )
@@ -912,9 +913,13 @@ mod tests {
                             sched: Arc<IoScheduler>,
                             opts: ScanOptions|
          -> VortexResult<(usize, usize)> {
-            let scan =
-                Scan::open_with_scheduler(plan, bp, Arc::clone(&sched), OrderMode::RowOrdered)
-                    .with_options(opts);
+            let scan = Scan::open_with_scheduler(
+                plan,
+                ScanRequest::new(bp),
+                Arc::clone(&sched),
+                OrderMode::RowOrdered,
+            )
+            .with_options(opts);
             let mut worker = scan.worker();
             let mut waves = 0usize;
             let mut rows = 0usize;

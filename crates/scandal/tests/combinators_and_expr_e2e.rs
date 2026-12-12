@@ -49,6 +49,7 @@ use scandal::compile::{
     Blueprint, DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason,
     ZoneStats,
 };
+use scandal::format::ScanRequest;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
     ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
@@ -465,7 +466,7 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
     )?);
     let scan_proj = Scan::open_with_scheduler(
         Arc::clone(&root_plan),
-        bp_proj,
+        ScanRequest::new(bp_proj),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
     );
@@ -506,7 +507,12 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
         Some(pred),
         vec![AggRequest::row_count()],
     ));
-    let scan_cnt = Scan::open_with_scheduler(root_plan, bp_cnt, scheduler, OrderMode::Unordered);
+    let scan_cnt = Scan::open_with_scheduler(
+        root_plan,
+        ScanRequest::new(bp_cnt),
+        scheduler,
+        OrderMode::Unordered,
+    );
     let mut w = scan_cnt.worker();
     for _ in 0..64 {
         if matches!(w.step()?, Progress::Done) {
@@ -769,7 +775,12 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
         ]),
     )?);
 
-    let scan = Scan::open_with_scheduler(root_plan, bp, scheduler, OrderMode::RowOrdered);
+    let scan = Scan::open_with_scheduler(
+        root_plan,
+        ScanRequest::new(bp),
+        scheduler,
+        OrderMode::RowOrdered,
+    );
     let (batches, pruned) = drive_scan_with_mem_io(&scan, 4)?;
     assert_eq!(
         pruned, 2,
@@ -1125,7 +1136,12 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
         Some(pred),
         ColMask::from_indices(vec![FieldId(2)]),
     )?);
-    let scan = Scan::open_with_scheduler(root_plan, bp, scheduler, OrderMode::RowOrdered);
+    let scan = Scan::open_with_scheduler(
+        root_plan,
+        ScanRequest::new(bp),
+        scheduler,
+        OrderMode::RowOrdered,
+    );
     let (batches, pruned) = drive_scan_with_mem_io(&scan, 2)?;
 
     assert_eq!(pruned, 1, "Morsel 0 must be pruned by falsify proof");
@@ -1398,7 +1414,12 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
         vec![plan_struct(m_a_ft, 4), plan_struct(m_b_ft, 5)],
         schema_dt,
     );
-    let scan = Scan::open_with_scheduler(root_plan, bp, scheduler, OrderMode::RowOrdered);
+    let scan = Scan::open_with_scheduler(
+        root_plan,
+        ScanRequest::new(bp),
+        scheduler,
+        OrderMode::RowOrdered,
+    );
     let (batches, _) = drive_scan_with_mem_io(&scan, 2)?;
 
     assert_eq!(m_a_vals_reads.load(Ordering::Relaxed), 1);

@@ -20,6 +20,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{Compression, Encoding};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
@@ -110,7 +111,12 @@ fn read_with_scandal(
     };
     let bound_filter = filter.map(|f| f.clone().bind(plan.dtype())).transpose()?;
     let bp = Arc::new(Blueprint::project_all(plan.dtype(), bound_filter));
-    let scan = Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::RowOrdered);
+    let scan = Scan::open_with_scheduler(
+        plan,
+        ScanRequest::new(bp),
+        Arc::clone(&scheduler),
+        OrderMode::RowOrdered,
+    );
     let mut w = scan.worker();
     let mut batches = Vec::new();
     let mut done = false;

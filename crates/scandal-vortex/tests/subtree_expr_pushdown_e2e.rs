@@ -83,6 +83,7 @@ use vortex_session::registry::CachedId;
 
 use scandal::ScanQuery;
 use scandal::compile::{Blueprint, EvidenceEvaluator, ZoneStats};
+use scandal::format::ScanRequest;
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
@@ -509,7 +510,7 @@ fn run_scan_collect(
     let is_agg = matches!(blueprint.emit, Emit::Aggregate(_));
     let scan = Scan::open_with_scheduler(
         plan,
-        blueprint,
+        ScanRequest::new(blueprint),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
     );
@@ -1603,7 +1604,7 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
         //    enabled) only materializes and reads the leading chunks and returns exact rows `0..130`.
         let scan = Scan::open_with_scheduler(
             plan,
-            Arc::clone(qplan.blueprint()),
+            ScanRequest::new(Arc::clone(qplan.blueprint())),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         )

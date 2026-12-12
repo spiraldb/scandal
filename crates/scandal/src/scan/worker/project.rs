@@ -35,12 +35,10 @@ impl Worker {
     /// node, the one that gets its deletes.
     pub(in crate::scan) fn expanding(
         mut self,
-        request: Option<Arc<ScanRequest>>,
+        request: Arc<ScanRequest>,
         root: Option<Arc<dyn LazyNode>>,
     ) -> Self {
-        if let Some(request) = request {
-            self.request = request;
-        }
+        self.request = request;
         self.root = root;
         self
     }

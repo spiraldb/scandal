@@ -207,8 +207,6 @@ impl V3FileScan {
                 return Ok(Self::finished(empty_plan, &request, io));
             }
         };
-        let blueprint = Arc::clone(&request.blueprint);
-
         let registered_object = io.register_object(file_spec(path));
         let request = Arc::new(request);
         // The file is planned now, unless the scan folds it from its metadata alone.
@@ -240,13 +238,12 @@ impl V3FileScan {
         let scan = Arc::new(
             Scan::open_with_scheduler(
                 plan,
-                blueprint,
+                request,
                 Arc::clone(io.scheduler()),
                 OrderMode::Unordered,
             )
             .with_session(SESSION.clone())
-            .with_expected_workers(expected_workers)
-            .with_request(request),
+            .with_expected_workers(expected_workers),
         );
         Ok(Self {
             scan,
@@ -269,7 +266,7 @@ impl V3FileScan {
         let scan = Arc::new(
             Scan::open_with_scheduler(
                 plan,
-                Arc::clone(&request.blueprint),
+                request.clone(),
                 Arc::clone(io.scheduler()),
                 OrderMode::Unordered,
             )
@@ -450,13 +447,12 @@ impl V3TableScan {
         let scan = Arc::new(
             Scan::open_with_scheduler(
                 plan,
-                Arc::clone(&request.blueprint),
+                request,
                 Arc::clone(io.scheduler()),
                 OrderMode::Unordered,
             )
             .with_session(SESSION.clone())
-            .with_expected_workers(expected_workers.max(1))
-            .with_request(request),
+            .with_expected_workers(expected_workers.max(1)),
         );
         Self {
             scan,
@@ -911,7 +907,6 @@ mod tests {
         //    the worker cap to `max_workers` once expansion reveals multiple chunks.
         let lazy_io = test_duckdb_io(4);
         let registered = lazy_io.register_object(ObjectSpec::nvme(path.as_str(), None));
-        let blueprint = Arc::clone(&request.blueprint);
         let lazy_node =
             vortex_file_node(&path, file.footer(), &*file.scan_file().segments).unwrap();
         let lazy_plan = Arc::new(Plan::Lazy(lazy_node));
@@ -919,13 +914,12 @@ mod tests {
         let scan = Arc::new(
             Scan::open_with_scheduler(
                 lazy_plan,
-                blueprint,
+                request,
                 Arc::clone(lazy_io.scheduler()),
                 OrderMode::Unordered,
             )
             .with_session(SESSION.clone())
-            .with_expected_workers(4)
-            .with_request(Arc::new(request)),
+            .with_expected_workers(4),
         );
         let lazy_v3 = V3FileScan {
             scan,

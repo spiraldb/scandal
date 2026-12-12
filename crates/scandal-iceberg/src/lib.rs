@@ -191,7 +191,7 @@ mod tests {
         let deletes = Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![1, 3])));
         let deleted_plan = Arc::new(Plan::Deleted { data, deletes });
         let bp = Arc::new(Blueprint::project_all(&dtype, None));
-        let scan = Scan::open(deleted_plan, bp, OrderMode::RowOrdered);
+        let scan = Scan::open(deleted_plan, ScanRequest::new(bp), OrderMode::RowOrdered);
         let mut w = scan.worker();
         let mut got = Vec::new();
         let mut ctx = ExecutionCtx::new(vortex_session::VortexSession::empty());

@@ -43,6 +43,7 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use roaring::RoaringTreemap;
 use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 use scandal::host::HostIoDriver;
 use scandal::io::{ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::merge::{CombineMode, Merge, MergeProgress};
@@ -1086,7 +1087,7 @@ async fn bench_full_scan_vortex(
         let bp = Arc::new(Blueprint::compile(&dtype, None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            bp,
+            ScanRequest::new(bp),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));
@@ -1204,7 +1205,7 @@ async fn bench_full_scan_parquet(
         let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            bp,
+            ScanRequest::new(bp),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));
@@ -2179,7 +2180,7 @@ async fn bench_puffin_dv_vortex_nvme(
         let bp = Arc::new(Blueprint::compile(&dtype, None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
             deleted_plan,
-            bp,
+            ScanRequest::new(bp),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));
@@ -2413,7 +2414,7 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
         let field = build_arrow_target_field_fast(vx_session, &dt, &[0, 1, 2])?;
         let scan = Arc::new(Scan::open_with_scheduler(
             surv_root,
-            Arc::clone(&bp),
+            ScanRequest::new(Arc::clone(&bp)),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         ));

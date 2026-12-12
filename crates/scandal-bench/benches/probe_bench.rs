@@ -318,6 +318,7 @@ where
     }
 }
 
+use scandal::format::ScanRequest;
 use vortex_error::VortexResult;
 
 async fn drive_single_probe_wave(
@@ -764,8 +765,13 @@ async fn bench_full_scan_single_pass(
 
     let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask)?);
     let scan = Arc::new(
-        Scan::open_with_scheduler(plan, bp, Arc::clone(&scheduler), OrderMode::Unordered)
-            .with_session(session.clone()),
+        Scan::open_with_scheduler(
+            plan,
+            ScanRequest::new(bp),
+            Arc::clone(&scheduler),
+            OrderMode::Unordered,
+        )
+        .with_session(session.clone()),
     );
 
     let num_workers = 8usize;
