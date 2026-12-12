@@ -8,6 +8,7 @@ pub mod unnest;
 
 mod chunk_deletes;
 mod is_sorted_desc;
+mod pieces;
 mod runs;
 mod value_bound;
 mod work_units;

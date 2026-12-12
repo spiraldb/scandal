@@ -1019,44 +1019,32 @@ pub(crate) fn wrap_plan_with_row_address(
     plan: Arc<Plan>,
     first_row: u64,
 ) -> VortexResult<Arc<Plan>> {
-    wrap_plan_at_offset(plan, 0, first_row)
+    if plan.row_count() == 0 {
+        // Nothing to address, so no piece to carry the extended type.
+        return Ok(Arc::new(Plan::Leaf(Arc::new(EmptyExtendedLeaf {
+            dtype: extend_dtype_with_row_address(plan.dtype()),
+        }))));
+    }
+    plan.map_pieces(|piece, at| wrap_piece_with_row_address(piece, first_row + at))
 }
 
-fn wrap_plan_at_offset(plan: Arc<Plan>, file_id: u32, base_row: u64) -> VortexResult<Arc<Plan>> {
-    match plan.as_ref() {
-        Plan::Concat {
-            row_count,
-            dtype,
-            children,
-        } => {
-            let mut cursor = base_row;
-            let mut wrapped = Vec::with_capacity(children.len());
-            for child in children {
-                let c_rows = child.row_count();
-                wrapped.push(wrap_plan_at_offset(Arc::clone(child), file_id, cursor)?);
-                cursor = cursor.saturating_add(c_rows);
-            }
-            Ok(Arc::new(Plan::Concat {
-                row_count: *row_count,
-                dtype: extend_dtype_with_row_address(dtype),
-                children: wrapped,
-            }))
-        }
+fn wrap_piece_with_row_address(piece: Arc<Plan>, base_row: u64) -> VortexResult<Arc<Plan>> {
+    let file_id = 0;
+    match piece.as_ref() {
         Plan::Sequence(seq) => {
             let ext_dtype = extend_dtype_with_row_address(seq.dtype());
             Ok(Arc::new(Plan::Sequence(Arc::new(RowAddressSequence {
                 inner: Arc::clone(seq),
                 extended_dtype: ext_dtype,
-                file_id,
                 base_row,
             }))))
         }
         Plan::Indexed { data, evidence } => Ok(Arc::new(Plan::Indexed {
-            data: wrap_plan_at_offset(Arc::clone(data), file_id, base_row)?,
+            data: wrap_plan_with_row_address(Arc::clone(data), base_row)?,
             evidence: Arc::clone(evidence),
         })),
         Plan::Deleted { data, deletes } => Ok(Arc::new(Plan::Deleted {
-            data: wrap_plan_at_offset(Arc::clone(data), file_id, base_row)?,
+            data: wrap_plan_with_row_address(Arc::clone(data), base_row)?,
             deletes: Arc::clone(deletes),
         })),
         Plan::Struct { row_count, fields } => {
@@ -1093,7 +1081,6 @@ fn wrap_plan_at_offset(plan: Arc<Plan>, file_id: u32, base_row: u64) -> VortexRe
 struct RowAddressSequence {
     inner: Arc<dyn PlanSequence>,
     extended_dtype: DType,
-    file_id: u32,
     base_row: u64,
 }
 
@@ -1128,7 +1115,7 @@ impl PlanSequence for RowAddressSequence {
             copy
         });
         let child = self.inner.materialize(idx, stripped_query.as_ref())?;
-        wrap_plan_at_offset(child, self.file_id, self.base_row.saturating_add(r.start))
+        wrap_plan_with_row_address(child, self.base_row + r.start)
     }
 }
 

@@ -24,16 +24,8 @@ use crate::provider::drive_with_pump;
 
 pub(crate) fn infer_plan_dtype(plan: &Plan) -> VortexResult<DType> {
     match plan {
-        Plan::Leaf(l) => Ok(l.dtype().clone()),
-        Plan::Struct { fields, .. } => Ok(fields.dtype().clone()),
-        Plan::Concat { dtype, .. } => Ok(dtype.clone()),
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => infer_plan_dtype(data),
-        Plan::Dict { values, .. } => infer_plan_dtype(values),
-        Plan::Nested(node) => Ok(node.dtype().clone()),
-        Plan::Sequence(seq) => Ok(seq.dtype().clone()),
-        Plan::List { dtype, .. } => Ok(dtype.clone()),
         Plan::Lazy(_) => Err(vortex_err!("Plan::Lazy has no synchronous DType")),
-        Plan::Empty { dtype } => Ok(dtype.clone()),
+        _ => Ok(plan.dtype().clone()),
     }
 }
 
@@ -45,10 +37,7 @@ pub(super) fn flatten_multi_file_morsels(
     let mut total_morsels = 0usize;
     let mut max_morsels = 0usize;
     for fp in file_plans {
-        let morsels = match fp.as_ref() {
-            Plan::Concat { children, .. } if !children.is_empty() => children.clone(),
-            _ => vec![fp],
-        };
+        let morsels = fp.pieces();
         total_morsels += morsels.len();
         max_morsels = max_morsels.max(morsels.len());
         per_file.push(morsels);
@@ -71,7 +60,7 @@ pub(super) fn flatten_multi_file_morsels(
 }
 
 pub(super) fn announce_generic_plan_reads(
-    plan: &Plan,
+    plan: &Arc<Plan>,
     cols: &ColMask,
     scheduler: &IoScheduler,
     session: &mut scandal::io::IoSession,
@@ -81,7 +70,7 @@ pub(super) fn announce_generic_plan_reads(
 }
 
 pub(super) fn stage_generic_plan_reads(
-    plan: &Plan,
+    plan: &Arc<Plan>,
     cols: &ColMask,
     intent: IoIntent,
     scheduler: &IoScheduler,
@@ -106,7 +95,7 @@ pub(super) fn stage_generic_plan_reads(
 }
 
 pub(super) fn collect_generic_plan_targets(
-    plan: &Plan,
+    plan: &Arc<Plan>,
     cols: &ColMask,
     out: &mut Vec<IoRequest>,
 ) -> VortexResult<()> {
@@ -117,6 +106,14 @@ pub(super) fn collect_generic_plan_targets(
 }
 
 pub(super) fn collect_generic_plan_targets_masks(
+    plan: &Arc<Plan>,
+    masks: &[FieldMask],
+    out: &mut Vec<IoRequest>,
+) -> VortexResult<()> {
+    plan.for_each_piece(|piece, _| collect_piece_targets(piece, masks, out))
+}
+
+fn collect_piece_targets(
     plan: &Plan,
     masks: &[FieldMask],
     out: &mut Vec<IoRequest>,
@@ -131,7 +128,7 @@ pub(super) fn collect_generic_plan_targets_masks(
         }
         Plan::Sequence(seq) => {
             for i in 0..seq.len() {
-                collect_generic_plan_targets_masks(seq.materialize(i, None)?.as_ref(), masks, out)?;
+                collect_generic_plan_targets_masks(&seq.materialize(i, None)?, masks, out)?;
             }
             Ok(())
         }
@@ -177,16 +174,11 @@ pub(super) fn collect_generic_plan_targets_masks(
             }
             Ok(())
         }
-        Plan::Concat { children, .. } => {
-            for child in children {
-                collect_generic_plan_targets_masks(child, masks, out)?;
-            }
-            Ok(())
-        }
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_generic_plan_targets_masks(data, masks, out)
         }
-        Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(()),
+        // `for_each_piece` hands over no concatenation; the others read nothing up front.
+        Plan::Concat { .. } | Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(()),
     }
 }
 
@@ -303,22 +295,21 @@ pub(super) async fn reorder_plan_zones_for_topk(
     scheduler: &Arc<IoScheduler>,
     pump: &Arc<SharedIoPump>,
 ) -> Arc<Plan> {
+    /// The plan's pieces, each sequence's children materialized in its place.
     fn collect_leaf_plans(p: &Arc<Plan>, out: &mut Vec<Arc<Plan>>) {
-        match p.as_ref() {
-            Plan::Concat { children, .. } => {
-                for c in children {
-                    collect_leaf_plans(c, out);
-                }
-            }
-            Plan::Sequence(seq) => {
-                for idx in 0..seq.len() {
-                    if let Ok(child) = seq.materialize(idx, None) {
-                        collect_leaf_plans(&child, out);
+        let _ = p.for_each_piece(|piece, _| {
+            match piece.as_ref() {
+                Plan::Sequence(seq) => {
+                    for idx in 0..seq.len() {
+                        if let Ok(child) = seq.materialize(idx, None) {
+                            collect_leaf_plans(&child, out);
+                        }
                     }
                 }
+                _ => out.push(Arc::clone(piece)),
             }
-            _ => out.push(Arc::clone(p)),
-        }
+            Ok::<_, std::convert::Infallible>(())
+        });
     }
 
     let mut units = Vec::new();
@@ -472,11 +463,5 @@ pub(super) async fn reorder_plan_zones_for_topk(
     });
 
     let sorted_children: Vec<Arc<Plan>> = keyed.into_iter().map(|(_, _, _, u)| u).collect();
-    let total_rows: u64 = sorted_children.iter().map(|c| c.row_count()).sum();
-    let dtype = infer_plan_dtype(&plan).unwrap_or(DType::Null);
-    Arc::new(Plan::Concat {
-        row_count: total_rows,
-        dtype,
-        children: sorted_children,
-    })
+    Plan::concat(root_dtype, sorted_children)
 }
