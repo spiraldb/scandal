@@ -994,6 +994,67 @@ mod kv_cache_e2e_suite {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn checked_sum_cache_requires_an_unsplit_input() -> VortexResult<()> {
+        let fixture = FourColFixture::build(2_000, "etag-sum-domain");
+        let bp = Arc::new(Blueprint::compile_aggregates(
+            None,
+            vec![AggRequest::column(
+                &fixture.dtype,
+                &FieldPath::from_name("c"),
+                SumV2.bind(NumericalAggregateOpts::default()),
+            )?],
+        ));
+        let cache = Arc::new(ScanKvCache::new(Arc::new(MemoryKvCache::new(1 << 20))));
+        let run = async |plan| {
+            let scan = Scan::builder_with_scheduler(
+                plan,
+                ScanRequest::new(Arc::clone(&bp)),
+                Arc::clone(&fixture.scheduler),
+                OrderMode::Unordered,
+            )
+            .with_kv_cache(Arc::clone(&cache))
+            .start();
+            let result = run_scan_aggregates(&fixture, &scan).await?;
+            result[0]
+                .as_primitive_opt()
+                .and_then(|p| p.as_::<i64>())
+                .ok_or_else(|| vortex_err!("expected an i64 sum"))
+        };
+        let total: i64 = (0..2_000_i64).map(|i| 10 * i + 3).sum();
+        assert_eq!(run(Arc::clone(&fixture.plan)).await?, total);
+        cache.drain_writes_for_test().await;
+        assert_eq!(run(Arc::clone(&fixture.plan)).await?, total);
+        let warm = cache.stats();
+        assert_eq!(warm.hits, 1);
+
+        // Each sibling has the warm root's identity. The lazy child has
+        // only an estimated extent, so ordinal isolation matters after open.
+        let lazy = Arc::new(Plan::Lazy(Arc::new(CountingLazyNode {
+            inner: Arc::clone(&fixture.plan),
+            cache_id: fixture
+                .plan
+                .cache_identity()
+                .ok_or_else(|| vortex_err!("no identity"))?,
+            expand_calls: Arc::new(AtomicUsize::new(0)),
+        })));
+        let siblings =
+            Plan::from_partitions(fixture.dtype.clone(), vec![lazy, Arc::clone(&fixture.plan)]);
+        assert_eq!(run(siblings).await?, 2 * total);
+        let excluded = RowSet::from_range(1..2_000);
+        let prefix = Arc::new(Plan::Deleted {
+            data: Arc::clone(&fixture.plan),
+            deletes: Arc::new(VersionedDeleteMask {
+                digest: Some(CanonicalFingerprint::delete_rowset_digest(&excluded, false)),
+                excluded,
+            }),
+        });
+        assert_eq!(run(prefix).await?, 3);
+        assert_eq!(cache.stats().lookups, warm.lookups);
+        assert_eq!(cache.stats().writes_admitted, warm.writes_admitted);
+        Ok(())
+    }
+
     #[derive(Debug)]
     struct VersionedDeleteMask {
         excluded: RowSet,

@@ -586,8 +586,7 @@ pub enum PushedAggregate {
     Max,
     Sum,
     Mean,
-    // Also used for ANY_VALUE() which is allowed by definition
-    First,
+    AnyValue,
     // Valid values in column
     Count,
 }
@@ -599,7 +598,7 @@ impl Display for PushedAggregate {
             PushedAggregate::Max => f.write_str("max"),
             PushedAggregate::Sum => f.write_str("sum"),
             PushedAggregate::Mean => f.write_str("mean"),
-            PushedAggregate::First => f.write_str("first"),
+            PushedAggregate::AnyValue => f.write_str("any_value"),
             PushedAggregate::Count => f.write_str("count"),
         }
     }
@@ -614,7 +613,7 @@ impl FromStr for PushedAggregate {
             "max" => PushedAggregate::Max,
             "sum" => PushedAggregate::Sum,
             "mean" => PushedAggregate::Mean,
-            "first" => PushedAggregate::First,
+            "any_value" => PushedAggregate::AnyValue,
             "count" => PushedAggregate::Count,
             _ => vortex_bail!("unknown pushed aggregate: {s}"),
         })
@@ -638,7 +637,7 @@ impl PushedAggregate {
                 PairOptions(opts, opts),
                 dtype,
             )?),
-            Self::First => Box::new(Accumulator::try_new(First, AggregateEmptyOptions, dtype)?),
+            Self::AnyValue => Box::new(Accumulator::try_new(First, AggregateEmptyOptions, dtype)?),
             Self::Count => Box::new(Accumulator::try_new(Count, opts, dtype)?),
         })
     }
@@ -654,7 +653,7 @@ impl PushedAggregate {
             Self::Max => Max.bind(opts),
             Self::Sum => SumV2.bind(opts),
             Self::Mean => Mean::combined().bind(PairOptions(opts, opts)),
-            Self::First => First.bind(AggregateEmptyOptions),
+            Self::AnyValue => First.bind(AggregateEmptyOptions),
             Self::Count => Count.bind(opts),
         }
     }
@@ -675,7 +674,8 @@ pub fn try_from_projection_aggregate(
         "max" => PushedAggregate::Max,
         "sum" | "sum_no_overflow" => PushedAggregate::Sum,
         "avg" | "mean" => PushedAggregate::Mean,
-        "first" | "any_value" => PushedAggregate::First,
+        // Vortex First skips nulls. DuckDB FIRST retains a leading null.
+        "any_value" => PushedAggregate::AnyValue,
         "count" => PushedAggregate::Count,
         _ => return Ok(None),
     }))

@@ -1,14 +1,41 @@
 //! Aggregate partials are indexed by output measure, even for repeated inputs.
 
-use crate::plan::{AggRequest, DynamicExprUpdates, Emit};
+use crate::plan::{AggRequest, DynamicExprUpdates, Emit, LazyNode, SumBounds};
+use vortex_array::aggregate_fn::fns::first::First;
+use vortex_array::aggregate_fn::fns::last::Last;
+use vortex_array::scalar::Scalar;
 
 use super::Blueprint;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MergeLaw {
+    Commutative,
+    /// Source order is part of the state during execution. Untagged
+    /// Vortex partials must still be combined in physical order.
+    Positioned,
+    Ordered,
+    NeedsProof,
+}
+
+impl MergeLaw {
+    fn for_request(req: &AggRequest, accepts: impl FnOnce(&AggRequest) -> bool) -> Self {
+        if req.permits_reordered_partials() || accepts(req) {
+            Self::Commutative
+        } else if req.func.is::<First>() || req.func.is::<Last>() {
+            Self::Positioned
+        } else if req.permits_concatenated_partials() {
+            Self::Ordered
+        } else {
+            Self::NeedsProof
+        }
+    }
+}
 
 /// Merge order and input stability are independent. Even a commutative
 /// accumulator cannot reuse a partial computed for a different generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PartialPolicy {
-    reorderable: bool,
+    merge: MergeLaw,
     stable_input: bool,
 }
 
@@ -17,7 +44,7 @@ impl PartialPolicy {
         Blueprint::aggregate_requests(emit)
             .iter()
             .map(|req| Self {
-                reorderable: req.permits_reordered_partials(),
+                merge: MergeLaw::for_request(req, |_| false),
                 stable_input: req
                     .input
                     .as_ref()
@@ -32,25 +59,72 @@ impl Blueprint {
     /// Declare additional host aggregates that can combine partial states in
     /// arbitrary order, including across a mix of metadata and decoded rows.
     /// The declaration must preserve values, nulls and overflow behavior for
-    /// the bound input and function options. Unrecognized functions default
-    /// to requiring complete coverage. Replacing the emit resets this decision.
+    /// the bound input and function options. Replacing the emit resets this decision.
     #[must_use]
     pub fn with_commutative_aggregates(mut self, accepts: impl Fn(&AggRequest) -> bool) -> Self {
         let requests = Self::aggregate_requests(&self.emit);
         for (policy, req) in self.partials.iter_mut().zip(requests) {
-            policy.reorderable = req.permits_reordered_partials() || accepts(req);
+            policy.merge = MergeLaw::for_request(req, &accepts);
         }
         self
     }
 
     /// A single measure may mix partials with decoded rows out of order.
     pub(crate) fn can_reorder_slot(&self, slot: usize) -> bool {
-        self.partials[slot].reorderable
+        self.partials[slot].merge == MergeLaw::Commutative
     }
 
     /// Traversal reorders all measures together, including grouped reductions.
     pub(crate) fn can_reorder_all(&self) -> bool {
-        self.is_reduction() && self.partials.iter().all(|policy| policy.reorderable)
+        self.is_reduction()
+            && self
+                .partials
+                .iter()
+                .all(|p| p.merge == MergeLaw::Commutative)
+    }
+
+    pub(crate) fn needs_source_positions(&self) -> bool {
+        self.is_aggregate()
+            && self
+                .partials
+                .iter()
+                .any(|p| p.merge == MergeLaw::Positioned)
+    }
+
+    pub(crate) fn needs_sequential_fold(&self) -> bool {
+        self.is_aggregate()
+            && self
+                .partials
+                .iter()
+                .any(|p| matches!(p.merge, MergeLaw::Ordered | MergeLaw::NeedsProof))
+    }
+
+    pub(crate) fn merge_law(&self, slot: usize) -> MergeLaw {
+        self.partials[slot].merge
+    }
+
+    pub(crate) fn can_concatenate_all(&self) -> bool {
+        self.is_reduction()
+            && self
+                .partials
+                .iter()
+                .all(|p| p.merge != MergeLaw::NeedsProof)
+    }
+
+    /// The format and the driver must agree on whether opening a whole
+    /// subtree can be skipped, including host-provided merge guarantees.
+    pub(crate) fn summary_partial(&self, slot: usize, node: &dyn LazyNode) -> Option<Scalar> {
+        if !self.can_fold_slot(slot) {
+            return None;
+        }
+        let request = &self.aggregates()[slot];
+        let value = node.summarize(request)?;
+        if self.merge_law(slot) == MergeLaw::NeedsProof
+            && !SumBounds::for_request(request)?.permits_summary(node)
+        {
+            return None;
+        }
+        Some(value)
     }
 
     /// The input admits metadata substitution, subject to order and coverage.
@@ -61,8 +135,11 @@ impl Blueprint {
 
 #[cfg(test)]
 mod tests {
+    use vortex_array::aggregate_fn::combined::PairOptions;
     use vortex_array::aggregate_fn::fns::all_null::AllNull;
     use vortex_array::aggregate_fn::fns::first::First;
+    use vortex_array::aggregate_fn::fns::mean::Mean;
+    use vortex_array::aggregate_fn::fns::sum::Sum;
     use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
     use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions, NumericalAggregateOpts};
     use vortex_array::dtype::{DType, Nullability, PType};
@@ -72,6 +149,41 @@ mod tests {
 
     use super::Blueprint;
     use crate::plan::{AggRequest, CompareOperator, Emit, dynamic, gt, lit};
+
+    #[test]
+    fn ordered_merges_preserve_first_but_can_hide_sum_overflow() {
+        let opts = NumericalAggregateOpts::default();
+        let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+        let mut measures = vec![
+            AggRequest::root(dtype.clone(), First.bind(EmptyOptions)),
+            AggRequest::row_count(),
+            AggRequest::root(
+                DType::Primitive(PType::U64, Nullability::Nullable),
+                Sum.bind(opts),
+            ),
+        ];
+        let ordered = Blueprint::compile_aggregates(None, measures.clone());
+        assert!(ordered.can_concatenate_all());
+        assert!(!ordered.can_reorder_all());
+        assert!(ordered.can_reorder_slot(2));
+        measures.extend([
+            AggRequest::root(dtype.clone(), Sum.bind(opts)),
+            AggRequest::root(dtype.clone(), SumV2.bind(opts)),
+            AggRequest::root(dtype, Mean::combined().bind(PairOptions(opts, opts))),
+            AggRequest::root(
+                DType::Primitive(PType::F64, Nullability::Nullable),
+                Sum.bind(opts),
+            ),
+        ]);
+        let mixed = Blueprint::compile_aggregates(None, measures);
+        assert!(!mixed.can_concatenate_all());
+        for slot in 0..7 {
+            assert_eq!(
+                mixed.merge_law(slot) != super::MergeLaw::NeedsProof,
+                slot < 3
+            );
+        }
+    }
 
     #[test]
     fn declarations_follow_measures_across_filter_changes_only() -> VortexResult<()> {

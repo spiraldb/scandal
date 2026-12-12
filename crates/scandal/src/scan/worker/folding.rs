@@ -2,9 +2,11 @@
 //! every partial for a contributing zone has been accounted for.
 
 use super::*;
+use crate::compile::blueprint::MergeLaw;
+use crate::plan::SumBounds;
 use crate::scan::group_by::build_zone_folded_group_batch;
 use crate::scan::planner::fold::{
-    AggregateInputs, FieldBatches, GroupRequest, MeasureRequests, SumBounds, ZoneFold,
+    AggregateInputs, FieldBatches, GroupRequest, MeasureRequests, ZoneFold,
 };
 
 type Columns = Vec<Vec<Option<Scalar>>>;
@@ -36,6 +38,40 @@ impl Worker {
             return Ok(None);
         }
         Ok(Some(columns))
+    }
+
+    /// A partial's coverage establishes which rows it answers. Its merge
+    /// law independently decides whether those rows can be regrouped at
+    /// their position, or combined with residual rows in any order.
+    fn merge_permission(
+        &mut self,
+        slot: usize,
+        request: &AggRequest,
+        source: &dyn EvidenceSource,
+        fold: &ZoneFold<'_>,
+        whole_domain: Option<&ZoneSelection>,
+    ) -> VortexResult<MergeLaw> {
+        let law = self.planner.request.blueprint.merge_law(slot);
+        if law != MergeLaw::NeedsProof {
+            return Ok(law);
+        }
+        let Some(proof) = SumBounds::for_request(request) else {
+            return Ok(MergeLaw::NeedsProof);
+        };
+        let selected = whole_domain.unwrap_or_else(|| fold.selection());
+        let Some(columns) = self.resident_partials(source, &proof.requests, selected)? else {
+            return Ok(MergeLaw::NeedsProof);
+        };
+        if whole_domain.is_some() && proof.permits_reordering(&columns, fold.bounds(), selected) {
+            return Ok(MergeLaw::Commutative);
+        }
+        Ok(
+            if proof.permits_concatenation(&columns, fold.bounds(), selected) {
+                MergeLaw::Ordered
+            } else {
+                MergeLaw::NeedsProof
+            },
+        )
     }
 
     pub(super) fn fold_region(
@@ -80,50 +116,40 @@ impl Worker {
         let measures = MeasureRequests::select(requests, |slot| {
             demand.outstanding(slot)
                 && self
-                    .partials
-                    .as_ref()
+                    .reduction
+                    .window()
                     .is_none_or(|window| window.permits(slot, Some(decision.rows.len())))
                 && bp.can_fold_slot(slot)
                 && (bp.can_reorder_slot(slot)
-                    || (demand.shared() && !(selected || decision.restricted)))
+                    || (demand.needs_whole(slot) && !(selected || decision.restricted)))
         });
         if fold.possible(false)
             && !measures.requests.is_empty()
             && let Some(columns) =
                 self.resident_partials(source, &measures.requests, fold.selection())?
         {
-            // No worker-local queue snapshot proves that earlier reads have
-            // retired. An opaque measure may only replace the original, whole
-            // reduction. Mixing requires independent proof of merge order.
-            let whole = measures.requests.len() == requests.len()
-                && fold.possible(true)
-                && columns
-                    .iter()
-                    .all(|column| column.iter().all(Option::is_some));
+            // A local overflow bound cannot justify reordering across
+            // siblings. Include every live zone for a whole-domain proof.
+            let whole_domain = self
+                .reduction_row_count
+                .filter(|&rows| data.row_domain().exact_count() == Some(rows))
+                .map(|_| ZoneSelection::new(bounds.len(), decision.live.clone()));
             let mut inputs = AggregateInputs::new(requests.len(), demand, &decision.rows);
             for (slot, column) in measures.slots().zip(columns) {
-                let mut reorder = bp.can_reorder_slot(slot);
-                if !reorder
-                    && !whole
-                    // Local nonnegative extrema say nothing about an earlier
-                    // negative term still outstanding in a sibling domain.
-                    && self.reduction_row_count.is_some_and(|rows| data.row_domain().exact_count() == Some(rows))
-                    && column.iter().any(Option::is_some)
-                    && let Some(proof) =
-                        SumBounds::for_requests(std::slice::from_ref(&requests[slot]))
-                {
-                    let live = ZoneSelection::new(bounds.len(), decision.live.clone());
-                    if let Some(extrema) = self.resident_partials(source, &proof.requests, &live)? {
-                        reorder = proof.permits_reordering(&extrema, bounds, &live);
-                    }
-                }
-                if reorder || whole {
-                    inputs.offer(slot, &fold, column, reorder);
+                if column.iter().any(Option::is_some) {
+                    let permission = self.merge_permission(
+                        slot,
+                        &requests[slot],
+                        source,
+                        &fold,
+                        whole_domain.as_ref(),
+                    )?;
+                    inputs.offer(slot, &fold, column, permission);
                 }
             }
             if inputs.changed() && (inputs.complete() || !self.planner.has_any_dynamic_conjunct()) {
-                self.agg_state.fold_partials(&inputs)?;
-                self.publish_reduction()?;
+                let position = lease.lease_evidence.position.at_row(lease.row_range.start);
+                self.reduce_ready(&position, None, |state, _| state.fold_partials(&inputs))?;
                 let residual = inputs.split(&decision.rows, demand);
                 folded_count = live_count
                     - crate::kernel::zone_set::ZoneSet::touched(bounds, &residual).count() as u64;
@@ -223,11 +249,11 @@ impl Worker {
             FieldBatches::bind(&lease.plan, requests, |slot| {
                 inherited.outstanding(slot)
                     && self
-                        .partials
-                        .as_ref()
+                        .reduction
+                        .window()
                         .is_none_or(|window| window.permits(slot, Some(lease.live_rows.len())))
                     && bp.can_fold_slot(slot)
-                    && (inherited.shared() || bp.can_reorder_slot(slot))
+                    && (inherited.needs_whole(slot) || bp.can_reorder_slot(slot))
             })?
             .filter(|f| !f.batches.is_empty())
         };
@@ -261,8 +287,24 @@ impl Worker {
                 else {
                     continue;
                 };
-                for (slot, column) in field.slots.into_iter().zip(columns) {
-                    inputs.offer(slot, &fold, column, bp.can_reorder_slot(slot));
+                for ((slot, request), column) in
+                    field.slots.into_iter().zip(&field.requests).zip(columns)
+                {
+                    if column.iter().any(Option::is_some) {
+                        let permission = self.merge_permission(
+                            slot,
+                            request,
+                            field.source.as_ref(),
+                            &fold,
+                            self.reduction_row_count
+                                .filter(|&rows| {
+                                    lease.plan.row_domain().exact_count() == Some(rows)
+                                        && lease.live_rows.len() == rows
+                                })
+                                .map(|_| fold.selection()),
+                        )?;
+                        inputs.offer(slot, &fold, column, permission);
+                    }
                 }
             }
         }
@@ -274,14 +316,8 @@ impl Worker {
                 }
                 inputs = AggregateInputs::new(requests.len(), inherited, &lease.live_rows);
             }
-            // Terminal states are combined after decoding. Regrouping a
-            // checked sum can still mask an overflow within a zone.
-            for slot in 0..requests.len() {
-                if !bp.can_reorder_slot(slot) && !inputs.partials[slot].is_empty() {
-                    inputs.partials[slot].clear();
-                    inputs.remaining[slot] = lease.live_rows.clone();
-                }
-            }
+            // AggregateInputs accepted each partial under that slot's merge
+            // law. Decoding a companion cannot revoke an accepted state.
             if !inherited.shared()
                 || inputs
                     .partials
@@ -300,20 +336,12 @@ impl Worker {
             }
             return Ok(false);
         }
-        let mut cache_state = state
+        let position = lease.lease_evidence.position.at_row(lease.row_range.start);
+        let cache = state
             .pending_result_cache
-            .as_ref()
-            .map(|_| ScanAggState::try_new(requests))
-            .transpose()?;
-        let target = cache_state.as_mut().unwrap_or(&mut self.agg_state);
-        target.fold_partials(&inputs)?;
-        if let (Some(rc), Some(mut local)) = (state.pending_result_cache.take(), cache_state) {
-            if let Ok(partials) = local.export_partials() {
-                self.maybe_enqueue_agg_partials_cache(rc, partials, lease.live_rows.len());
-            }
-            self.agg_state.merge_from(&mut local)?;
-        }
-        self.publish_reduction()?;
+            .take()
+            .map(|meta| (meta, lease.live_rows.len()));
+        self.reduce_ready(&position, cache, |state, _| state.fold_partials(&inputs))?;
         Ok(true)
     }
 

@@ -2,11 +2,13 @@
 
 mod admission;
 mod discovery;
+mod fold;
 pub(crate) use discovery::DiscoveryClaim;
+pub(super) use fold::FoldTurn;
 mod prefix;
 mod run;
 mod visits;
-pub(crate) use admission::{LazyScoutPermit, RegionContext};
+pub(crate) use admission::{LazyScoutPermit, RegionContext, SourcePosition};
 pub(crate) use prefix::PrefixWork;
 pub use run::PartitionRun;
 
@@ -140,6 +142,7 @@ struct ReadyVisit {
 
 #[derive(Debug, Default)]
 struct FrontierState {
+    fold: fold::FoldOwner,
     prefix: prefix::PrefixQueue,
     discovery: discovery::Discovery,
     queue: VecDeque<ReadyVisit>,
@@ -157,6 +160,7 @@ struct FrontierState {
 impl FrontierState {
     fn is_exhausted(&self) -> bool {
         (self.closed || self.active_scouts == 0)
+            && !self.fold.needs_driver()
             && self.output.is_empty()
             && self.returned.is_empty()
             && self.prefix.unclaimed == 0
@@ -531,7 +535,7 @@ impl Frontier {
     /// Discard queued references before waking peers. Grant destructors
     /// can wake host executors and must run outside the queue lock.
     pub(crate) fn close(&self) {
-        let discarded = {
+        let (fold, discarded) = {
             let mut state = self.state.lock();
             if state.closed {
                 return;
@@ -540,14 +544,18 @@ impl Frontier {
             self.has_discovery.store(false, Ordering::Release);
             self.has_returned.store(false, Ordering::Release);
             (
-                std::mem::take(&mut state.queue),
-                std::mem::take(&mut state.retries),
-                std::mem::take(&mut state.runs),
-                std::mem::take(&mut state.discovery),
-                std::mem::take(&mut state.prefix),
-                std::mem::take(&mut state.returned),
+                std::mem::take(&mut state.fold),
+                (
+                    std::mem::take(&mut state.queue),
+                    std::mem::take(&mut state.retries),
+                    std::mem::take(&mut state.runs),
+                    std::mem::take(&mut state.discovery),
+                    std::mem::take(&mut state.prefix),
+                    std::mem::take(&mut state.returned),
+                ),
             )
         };
+        fold.wake_peers();
         drop(discarded);
         self.notify_waiters();
     }
@@ -579,7 +587,8 @@ impl Frontier {
             + state.prefix.unclaimed
             + state.discovery.unclaimed()
             + state.returned.len() as u128
-            + state.output.len() as u128;
+            + state.output.len() as u128
+            + u128::from(state.fold.needs_driver());
         let queued = usize::try_from(queued).unwrap_or(usize::MAX);
         state.runs.iter().fold(queued, |count, run| {
             count.saturating_add(run.cursor.remaining())

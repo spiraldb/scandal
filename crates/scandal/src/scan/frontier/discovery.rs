@@ -79,6 +79,7 @@ impl Discovery {
 }
 
 pub(crate) struct MetadataClaim {
+    pub index: usize,
     pub run: Arc<PartitionRun>,
     pub rows: Range<u64>,
     pub node: Arc<dyn LazyNode>,
@@ -170,6 +171,7 @@ impl Frontier {
         self.has_discovery
             .store(state.discovery.unclaimed != 0, Ordering::Release);
         Some(MetadataClaim {
+            index,
             run,
             rows,
             node,
@@ -252,6 +254,37 @@ mod tests {
         fn child_row_range(&self, idx: usize) -> Range<u64> {
             idx as u64..idx as u64 + 1
         }
+    }
+
+    #[test]
+    fn nested_reduction_orders_sparse_visits_by_source_then_slice() {
+        let sequence = RowSequence::OnDemand(Arc::new(SparseDirectory));
+        let run = || PartitionRun::from_sequence(0, &sequence, false, SeekGranularity::Row);
+        let last = 1_usize << 32;
+        let (reverse, _) = PartitionRun::from_sequence(0, &sequence, true, SeekGranularity::Row)
+            .with_selection(RowSet::from_indices(vec![0, last as u64]), false)
+            .unwrap();
+        let context = crate::scan::frontier::RegionContext {
+            position: crate::scan::frontier::SourcePosition::root(),
+            ..Default::default()
+        };
+        let reverse = reverse.with_retained_evidence(context.clone());
+        let later = reverse.child_context(0, None);
+        let earlier = reverse.child_context(1, None);
+        assert!(!earlier.is_empty());
+        assert_eq!(
+            later.position,
+            run()
+                .with_retained_evidence(context)
+                .child_context(last, None)
+                .position
+        );
+        let first_file = run().with_retained_evidence(earlier);
+        let second_file = run().with_retained_evidence(later);
+        let a = first_file.child_context(last, None).position;
+        let b = second_file.child_context(0, None).position;
+        assert!(a.at_row(0) < a.at_row(u64::MAX));
+        assert!(a.at_row(u64::MAX) < b.at_row(0));
     }
 
     #[test]

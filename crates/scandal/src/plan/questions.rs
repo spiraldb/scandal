@@ -142,6 +142,11 @@ fn combine(
         return Some(Scalar::from(total));
     }
     let first = parts.next()??;
+    // Concatenating states is a separate capability from knowing that
+    // each individual answer covers all of its rows.
+    if !request.permits_concatenated_partials() {
+        return parts.next().is_none().then_some(first);
+    }
     let mut accumulator = request.func.accumulator(&request.input_dtype()).ok()?;
     accumulator.combine_partials(&first).ok()?;
     for part in parts {

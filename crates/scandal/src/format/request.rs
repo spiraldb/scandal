@@ -273,9 +273,7 @@ impl ScanRequest {
     pub fn folds_from(&self, node: &dyn LazyNode) -> bool {
         self.summary_requests(self.blueprint.residuals(&[]), self.deletes.is_some())
             .is_some_and(|requests| {
-                requests.iter().enumerate().all(|(slot, req)| {
-                    self.blueprint.can_fold_slot(slot) && node.summarize(req).is_some()
-                })
+                (0..requests.len()).all(|slot| self.blueprint.summary_partial(slot, node).is_some())
             })
     }
 

@@ -19,7 +19,10 @@ struct Partitions {
     children: Box<[Arc<Plan>]>,
     domain: RowDomain,
     ends: Box<[u64]>,
+    /// Direct file visits determine which children need a grant at claim time.
     files: usize,
+    /// A manifest must release its grant even when files are several runs below it.
+    may_open_files: bool,
     may_require_nested_stage: bool,
     has_lazy_nodes: bool,
     preserves_physical_rows: bool,
@@ -49,6 +52,19 @@ impl Plan {
         }
     }
 
+    fn may_open_descendant_files(&self) -> bool {
+        match self {
+            Self::RowSequence(seq) => seq.may_open_files(),
+            Self::Deleted { data, .. } | Self::Indexed { data, .. } => {
+                data.may_open_descendant_files()
+            }
+            Self::Lazy(node) => node
+                .file_layout()
+                .is_some_and(|files| files.is_unopened_file() || files.may_open_descendant_files()),
+            _ => false,
+        }
+    }
+
     /// Concatenate like-typed partitions in physical order. Keep singleton boundaries
     /// (a host may address a file by ordinal). An empty input has the supplied type.
     pub fn try_from_partitions(dtype: DType, children: Vec<Arc<Self>>) -> VortexResult<Arc<Self>> {
@@ -72,6 +88,7 @@ impl Plan {
         let mut rows = 0_u64;
         let mut ends = Vec::with_capacity(children.len());
         let mut files = 0;
+        let mut may_open_files = false;
         let mut may_require_nested_stage = false;
         let mut has_lazy_nodes = false;
         let mut preserves_physical_rows = true;
@@ -84,12 +101,14 @@ impl Plan {
             exact &= domain.exact_count().is_some();
             ends.push(rows);
             files += usize::from(child.is_unopened_file());
+            may_open_files = may_open_files || files != 0 || child.may_open_descendant_files();
             may_require_nested_stage |= child.may_require_nested_stage();
             has_lazy_nodes |= child.has_lazy_nodes();
             preserves_physical_rows &= child.preserves_physical_rows() && child.dtype() == &dtype;
         }
         let list = PartitionList(Arc::new(Partitions {
             files,
+            may_open_files,
             may_require_nested_stage,
             has_lazy_nodes,
             preserves_physical_rows,
@@ -159,6 +178,10 @@ impl PartitionList {
 
     pub(crate) fn unopened_files(&self) -> usize {
         self.0.files
+    }
+
+    pub(super) fn may_open_files(&self) -> bool {
+        self.0.may_open_files
     }
 
     /// Scheduling offsets may be estimated. Only `ends` and `locate`

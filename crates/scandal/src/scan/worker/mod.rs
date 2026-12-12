@@ -27,6 +27,8 @@ mod pending;
 mod project;
 mod reads;
 mod reduction;
+mod reduction_output;
+use reduction_output::ReductionOutput;
 mod retained;
 mod slicing;
 mod unnest_offsets;
@@ -91,7 +93,8 @@ use super::compute::{
 };
 use super::driver::{OutputControl, PriorityOrder, Progress, Work};
 use super::frontier::{
-    Frontier, Lease, PartitionRun, RegionContext, RetainedEvidence, SatisfactionVec, Scout,
+    FoldTurn, Frontier, Lease, PartitionRun, RegionContext, RetainedEvidence, SatisfactionVec,
+    Scout,
 };
 use super::steal::{StealPool, StealableSlot, WorkerDeque};
 
@@ -432,7 +435,8 @@ pub struct Worker {
     local_runs: Vec<Arc<PartitionRun>>,
     ready_batches: VecDeque<ArrayRef>,
     stats: WorkerStats,
-    partials: Option<Arc<PartialWindow>>,
+    fold_turn: FoldTurn,
+    reduction: ReductionOutput,
     agg_state: ScanAggState,
     session: VortexSession,
     exec_ctx: ExecutionCtx,
@@ -487,6 +491,11 @@ impl Worker {
             } else {
                 None
             },
+            fold_turn: if planner.ordered_reduction {
+                FoldTurn::AwaitOwner
+            } else {
+                FoldTurn::Independent
+            },
             planner,
             scheduler: Arc::clone(&work.scheduler),
             io_session,
@@ -515,7 +524,7 @@ impl Worker {
             local_runs: Vec::with_capacity(2),
             ready_batches: VecDeque::new(),
             stats: WorkerStats::default(),
-            partials: work.partials.clone(),
+            reduction: ReductionOutput::new(blueprint, work.partials.clone()),
             agg_state: ScanAggState::new(blueprint.aggregates()),
             exec_ctx,
             session,
@@ -726,7 +735,10 @@ impl Worker {
         &self.agg_state
     }
 
-    /// Takes ownership of the worker's accumulated pushdown aggregate state.
+    /// Takes the worker's partial after it reports completion. A host retiring an
+    /// independent worker early must collect its accumulated partial before dropping
+    /// it. A sequential fold transfers automatically at a clean turn boundary.
+    /// Always return outstanding host computations before retiring a worker.
     pub fn take_agg_state(&mut self) -> crate::scan::ScanAggState {
         std::mem::take(&mut self.agg_state)
     }
@@ -851,7 +863,14 @@ impl Worker {
     }
 
     fn poll_turn(&mut self) -> VortexResult<Option<Step>> {
+        if let Some(step) = self
+            .fold_turn
+            .before_poll(&self.frontier, &mut self.agg_state)?
+        {
+            return Ok(Some(step));
+        }
         let res = self.poll_inner();
+        self.fold_turn.after_poll(&self.frontier, &res);
         match &res {
             Ok(Some(Step::Batch(arr))) => {
                 let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
@@ -877,6 +896,7 @@ impl Worker {
             return Ok(None);
         }
         let out = self.complete_inner(result);
+        self.fold_turn.completed(&self.frontier, out.is_ok());
         if let Ok(Some(arr)) = &out {
             let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
             self.stats.batches_emitted += 1;
@@ -896,7 +916,7 @@ impl Worker {
     /// no background wave is currently in flight (skipping row-limit scans or pure in-memory
     /// zero-I/O mocks), overlapping next-chunk reads with downstream CPU even on dynamic-filter scans.
     fn stage_pre_batch_lookahead(&mut self) -> VortexResult<()> {
-        if self.partials.is_some()
+        if self.reduction.window().is_some()
             || self.cancelled.load(Ordering::Acquire)
             || self.output.is_done()
             || self.output.has_row_limit()
@@ -944,7 +964,9 @@ impl Worker {
                     if self.scheduler.has_formable_io() {
                         exec.kick_io();
                     }
-                    let res = exec.execute_compute(work, exec_ctx)?;
+                    let res = exec
+                        .execute_compute(work, exec_ctx)
+                        .inspect_err(|_| self.fold_turn.completed(&self.frontier, false))?;
                     if let Some(arr) = self.complete(res)? {
                         if self.scheduler.has_formable_io() {
                             exec.kick_io();
@@ -973,7 +995,9 @@ impl Worker {
             Step::Batch(arr) => Ok(Progress::Batch(arr)),
             Step::Compute(work) => {
                 let mut ctx = ExecutionCtx::new(self.session.clone());
-                let res = work.execute_with(&mut ctx)?;
+                let res = work
+                    .execute_with(&mut ctx)
+                    .inspect_err(|_| self.fold_turn.completed(&self.frontier, false))?;
                 match self.complete(res)? {
                     Some(arr) => Ok(Progress::Batch(arr)),
                     None => {
@@ -1209,16 +1233,6 @@ impl Worker {
             }
             return Ok(Some(Step::Blocked(wake_waiter)));
         }
-    }
-
-    /// Transfer metadata and cache contributions at the point where
-    /// the corresponding row obligations are retired.
-    fn publish_reduction(&mut self) -> VortexResult<()> {
-        if let Some(window) = &self.partials {
-            let batch = window.flush(&mut self.agg_state)?;
-            self.push_ready_batch(batch);
-        }
-        Ok(())
     }
 
     fn complete_inner(&mut self, result: ComputeResult) -> VortexResult<Option<ArrayRef>> {
@@ -1637,11 +1651,12 @@ impl Worker {
                         }
                         Ok(None)
                     }
-                    DecodedOutput::AggregateBatch(agg_arr) => {
+                    DecodedOutput::AggregateBatch(agg_arr, position) => {
                         let bp = Arc::clone(&self.planner.request.blueprint);
                         let reqs = bp.aggregates();
-                        self.agg_state
-                            .fold_inputs(&agg_arr, reqs, &mut self.exec_ctx)?;
+                        self.reduce_ready(&position, None, |state, ctx| {
+                            state.fold_inputs(&agg_arr, reqs, ctx)
+                        })?;
                         self.after_unnest_offsets_resolved(
                             state,
                             target,
@@ -1673,30 +1688,16 @@ impl Worker {
                     Ok(None)
                 }
                 DecodedOutput::AggregateRows(count) => {
-                    if let Some(rc) = result_cache {
-                        let reqs = self.planner.request.blueprint.aggregates();
-                        let mut lease_agg = ScanAggState::try_new(reqs)?;
-                        lease_agg.fold_row_count(count)?;
-                        if let Ok(partials) = lease_agg.export_partials() {
-                            self.maybe_enqueue_agg_partials_cache(rc, partials, count);
-                        }
-                        self.agg_state.merge_from(&mut lease_agg)?;
-                    } else {
-                        self.agg_state.fold_row_count(count)?;
-                    }
-                    if let Some(guard) = span_guard {
-                        drop(guard);
-                    } else {
-                        self.output.mark_pruned(row_range);
-                    }
-                    self.partials
-                        .as_ref()
-                        .map(|window| window.flush(&mut self.agg_state))
-                        .transpose()
+                    let batch = self.reduce(
+                        &super::frontier::SourcePosition::default(),
+                        result_cache.map(|rc| (rc, count)),
+                        |state, _| state.fold_row_count(count),
+                    )?;
+                    self.retire_aggregate(row_range, span_guard);
+                    Ok(batch)
                 }
-                DecodedOutput::AggregateBatch(agg_arr) => {
-                    // Only a whole lease can populate the result cache.
-                    if let Some(window) = &self.partials
+                DecodedOutput::AggregateBatch(agg_arr, position) => {
+                    if let Some(window) = self.reduction.window()
                         && (result_cache.is_none() || agg_arr.row_count() > window.max_rows as u64)
                     {
                         let (work, est_bytes) = ComputeWork::partial(
@@ -1711,28 +1712,13 @@ impl Worker {
                         return Ok(None);
                     }
                     let bp = Arc::clone(&self.planner.request.blueprint);
-                    let reqs = bp.aggregates();
-                    if let Some(rc) = result_cache {
-                        let mut lease_agg = ScanAggState::try_new(reqs)?;
-                        lease_agg.fold_inputs(&agg_arr, reqs, &mut self.exec_ctx)?;
-                        let rows_out = agg_arr.row_count();
-                        if let Ok(partials) = lease_agg.export_partials() {
-                            self.maybe_enqueue_agg_partials_cache(rc, partials, rows_out);
-                        }
-                        self.agg_state.merge_from(&mut lease_agg)?;
-                    } else {
-                        self.agg_state
-                            .fold_inputs(&agg_arr, reqs, &mut self.exec_ctx)?;
-                    }
-                    if let Some(guard) = span_guard {
-                        drop(guard);
-                    } else {
-                        self.output.mark_pruned(row_range);
-                    }
-                    self.partials
-                        .as_ref()
-                        .map(|window| window.flush(&mut self.agg_state))
-                        .transpose()
+                    let batch = self.reduce(
+                        &position,
+                        result_cache.map(|rc| (rc, agg_arr.row_count())),
+                        |state, ctx| state.fold_inputs(&agg_arr, bp.aggregates(), ctx),
+                    )?;
+                    self.retire_aggregate(row_range, span_guard);
+                    Ok(batch)
                 }
                 DecodedOutput::AcrossSegments(arr, rows) => {
                     let guard = span_guard
@@ -2065,7 +2051,7 @@ impl Worker {
                     }
                 }
             }
-            if self.partials.is_some() && !self.ready_batches.is_empty() {
+            if self.reduction.window().is_some() && !self.ready_batches.is_empty() {
                 self.slots.extend(iter);
                 return Ok(true);
             }
@@ -2313,7 +2299,10 @@ impl Worker {
     }
 
     fn adopt_partition_run(&mut self, run: Arc<PartitionRun>) {
-        if self.output.order_buffer().is_none() && run.needs_admission() {
+        if !self.planner.ordered_reduction
+            && self.output.order_buffer().is_none()
+            && run.needs_admission()
+        {
             self.frontier.push_discovery(run);
             return;
         }
@@ -2403,6 +2392,7 @@ impl Drop for Worker {
         }
         self.release_all_slots();
         self.steal_pool.unregister(&self.deque);
+        self.fold_turn.retire(&self.frontier, &mut self.agg_state);
         // A surviving Scan handle can outlive every worker. Release its
         // announcements only after staging and handoff are complete and no
         // replacement worker can still need those in-flight reads.

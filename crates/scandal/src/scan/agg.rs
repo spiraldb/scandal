@@ -2,10 +2,14 @@
 //! with 0-I/O `EvidenceSource::eval_aggregate` / `LazyNode::summarize` partial folding,
 //! automatic per-zone leaf-decode fallback, expression evaluation, and cross-worker merge.
 
+mod checked;
 mod cursor;
 mod partials;
+mod position;
 pub(in crate::scan) use cursor::PartialCursor;
 pub(in crate::scan) use partials::PartialWindow;
+pub(in crate::scan) use position::SelectorScratch;
+use position::Winner;
 
 use std::fmt;
 
@@ -59,9 +63,38 @@ pub enum ScanAggSlot {
         partial_dtype: Option<DType>,
         overflow_check: SumOverflowCheck,
         acc: AccumulatorRef,
+        winner: Winner,
     },
     /// Deferred initialization error surfaced cleanly on first step/finish (keeps `Scan::worker` infallible).
     Invalid(String),
+}
+
+impl ScanAggSlot {
+    fn new(req: &AggRequest) -> Self {
+        if req.is_row_count() {
+            return ScanAggSlot::CountStar(0);
+        }
+        let input_dtype = req.input_dtype();
+        let partial_dtype = req.partial_dtype();
+        let overflow_check = if req.func.is::<SumV2>() {
+            SumOverflowCheck::SqlSumV2
+        } else if req.func.is::<Sum>() {
+            SumOverflowCheck::LegacySum
+        } else {
+            SumOverflowCheck::None
+        };
+        match Self::accumulator(&req.func, &input_dtype) {
+            Ok(acc) => ScanAggSlot::Accumulator {
+                func: req.func.clone(),
+                input_dtype,
+                partial_dtype,
+                overflow_check,
+                acc,
+                winner: Winner::default(),
+            },
+            Err(e) => ScanAggSlot::Invalid(e.to_string()),
+        }
+    }
 }
 
 impl fmt::Debug for ScanAggSlot {
@@ -90,33 +123,7 @@ impl ScanAggState {
     /// Initializes empty accumulators for `requests` (deferring any unsupported-dtype errors into `ScanAggSlot::Invalid`).
     #[must_use]
     pub fn new(requests: &[AggRequest]) -> Self {
-        let slots = requests
-            .iter()
-            .map(|req| {
-                if req.is_row_count() {
-                    return ScanAggSlot::CountStar(0);
-                }
-                let input_dtype = req.input_dtype();
-                let partial_dtype = req.partial_dtype();
-                let overflow_check = if req.func.is::<SumV2>() {
-                    SumOverflowCheck::SqlSumV2
-                } else if req.func.is::<Sum>() {
-                    SumOverflowCheck::LegacySum
-                } else {
-                    SumOverflowCheck::None
-                };
-                match req.func.accumulator(&input_dtype) {
-                    Ok(acc) => ScanAggSlot::Accumulator {
-                        func: req.func.clone(),
-                        input_dtype,
-                        partial_dtype,
-                        overflow_check,
-                        acc,
-                    },
-                    Err(e) => ScanAggSlot::Invalid(e.to_string()),
-                }
-            })
-            .collect();
+        let slots = requests.iter().map(ScanAggSlot::new).collect();
         Self { slots }
     }
 
@@ -177,7 +184,11 @@ impl ScanAggState {
                 Ok(())
             }
             ScanAggSlot::Accumulator {
-                partial_dtype, acc, ..
+                partial_dtype,
+                acc,
+                winner,
+                func,
+                ..
             } => {
                 if let Some(expected_dt) = partial_dtype
                     && partial.dtype() != expected_dt
@@ -185,10 +196,14 @@ impl ScanAggState {
                     && (!partial.is_null() || expected_dt.is_nullable())
                 {
                     let aligned = align_scalar_nullability(partial, expected_dt)?;
-                    acc.combine_partials(&aligned)
+                    acc.combine_partials(&aligned)?;
                 } else {
-                    acc.combine_partials(partial)
+                    acc.combine_partials(partial)?;
                 }
+                if winner.can_be_replaced(func) && !partial.is_null() {
+                    *winner = Winner::default();
+                }
+                Ok(())
             }
             ScanAggSlot::Invalid(msg) => vortex_bail!("{msg}"),
         }
@@ -280,7 +295,11 @@ impl ScanAggState {
                 *total = total.saturating_add(n);
             }
             ScanAggSlot::Accumulator {
-                input_dtype, acc, ..
+                input_dtype,
+                acc,
+                winner,
+                func,
+                ..
             } => {
                 let Some(expr) = &req.input else {
                     return Ok(());
@@ -297,7 +316,11 @@ impl ScanAggState {
                 } else {
                     evaluated
                 };
-                acc.accumulate(&typed_batch, ctx)?;
+                let replaces = winner.can_be_replaced(func) && !typed_batch.all_invalid(ctx)?;
+                ScanAggSlot::accumulate(func, acc, typed_batch, ctx)?;
+                if replaces {
+                    *winner = Winner::default();
+                }
             }
             ScanAggSlot::Invalid(msg) => vortex_bail!("{msg}"),
         }
@@ -305,9 +328,11 @@ impl ScanAggState {
     }
 
     /// Drains and merges `other` into `self` across workers via `AccumulatorRef::merge_from`.
+    /// FIRST/LAST order worker contributions within one scan by physical position.
+    /// Append completed scans and unpositioned contributions in caller order.
     pub fn merge_from(&mut self, other: &mut Self) -> VortexResult<()> {
         for (dst, src) in self.slots.iter_mut().zip(&mut other.slots) {
-            merge_single_slot(dst, src)?;
+            dst.merge_slot(src, None)?;
         }
         Ok(())
     }
@@ -325,7 +350,7 @@ impl ScanAggState {
         let Some(src) = other.slots.get_mut(src_idx) else {
             vortex_bail!("Source aggregate slot {src_idx} out of bounds");
         };
-        merge_single_slot(dst, src)
+        dst.merge_slot(src, None)
     }
 
     /// Expected partial scalar [`DType`]s aligned 1-to-1 with `requests` (for decoding cached
@@ -363,6 +388,7 @@ impl ScanAggState {
                 }
                 ScanAggSlot::Accumulator {
                     overflow_check,
+                    winner,
                     acc,
                     ..
                 } => {
@@ -386,29 +412,13 @@ impl ScanAggState {
                         SumOverflowCheck::None => {}
                     }
                     out.push(acc.finish()?);
+                    *winner = Winner::default();
                 }
                 ScanAggSlot::Invalid(msg) => vortex_bail!("{msg}"),
             }
         }
         Ok(out)
     }
-}
-
-fn merge_single_slot(dst: &mut ScanAggSlot, src: &mut ScanAggSlot) -> VortexResult<()> {
-    match (dst, src) {
-        (ScanAggSlot::CountStar(a), ScanAggSlot::CountStar(b)) => {
-            *a = a.saturating_add(*b);
-            *b = 0;
-        }
-        (ScanAggSlot::Accumulator { acc: a, .. }, ScanAggSlot::Accumulator { acc: b, .. }) => {
-            a.merge_from(b.as_mut())?;
-        }
-        (ScanAggSlot::Invalid(msg), _) | (_, ScanAggSlot::Invalid(msg)) => {
-            vortex_bail!("{msg}");
-        }
-        _ => vortex_bail!("Mismatched ScanAggSlot variants in merge_from"),
-    }
-    Ok(())
 }
 
 fn align_scalar_nullability(scalar: &Scalar, expected_dt: &DType) -> VortexResult<Scalar> {

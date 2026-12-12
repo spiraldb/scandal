@@ -10,6 +10,7 @@ use vortex_array::scalar::Scalar;
 use super::ZoneFold;
 use super::projections::{AggregateProjection, ProjectionLayout};
 use crate::compile::QueryMasks;
+use crate::compile::blueprint::MergeLaw;
 use crate::kernel::zone_set::ZoneSet;
 use crate::plan::{AggRequest, ColMask, Plan, RowSet, RowSpan};
 
@@ -130,8 +131,11 @@ impl AggregateInputs {
         slot: usize,
         fold: &ZoneFold<'_>,
         column: Vec<Option<Scalar>>,
-        reorder: bool,
+        law: MergeLaw,
     ) {
+        if law == MergeLaw::NeedsProof {
+            return;
+        }
         let selected = fold.selection();
         let remaining = &self.remaining[slot];
         if remaining.is_empty()
@@ -158,7 +162,7 @@ impl AggregateInputs {
         } else {
             remaining.intersect(&residual)
         };
-        if !reorder && !residual.is_empty() {
+        if law != MergeLaw::Commutative && !residual.is_empty() {
             return;
         }
         self.remaining[slot] = residual;

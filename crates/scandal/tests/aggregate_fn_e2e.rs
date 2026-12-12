@@ -816,7 +816,7 @@ fn lazy_counts_do_not_repeat_when_other_measures_descend() -> VortexResult<()> {
     )?;
     let query = Blueprint::compile_aggregates(
         None,
-        vec![count.clone(), max, count, AggRequest::row_count()],
+        vec![count.clone(), max.clone(), count, AggRequest::row_count()],
     );
     let request = ScanRequest::new(Arc::new(query));
     let builder = || {
@@ -845,6 +845,27 @@ fn lazy_counts_do_not_repeat_when_other_measures_descend() -> VortexResult<()> {
     let consumer = ScanAggState::try_new(streaming.blueprint().aggregates())?;
     let (merged, _) = drive_reduction(&streaming, 2, Some(consumer))?;
     assert_eq!(merged, out);
+
+    // A proven monotone checked sum can use the same footer even though
+    // its unrelated companion still has to visit both physical children.
+    let sum = AggRequest::top_field(
+        &dtype,
+        FieldId(1),
+        SumV2.bind(NumericalAggregateOpts::default()),
+    )?;
+    let query = Blueprint::compile_aggregates(None, vec![sum, max]);
+    let mixed = Scan::open_with_scheduler(
+        plan,
+        ScanRequest::new(Arc::new(query)),
+        scheduler,
+        OrderMode::Unordered,
+    );
+    let (result, reads) = drive_aggregate_scan(&mixed, 2)?;
+    assert_eq!(
+        result,
+        vec![Scalar::primitive(4_i64, Nullability::Nullable); 2]
+    );
+    assert_eq!(reads.len(), 2);
     for (reads, decodes) in covered {
         assert_eq!(reads.load(Ordering::Relaxed), 0);
         assert_eq!(decodes.load(Ordering::Relaxed), 0);

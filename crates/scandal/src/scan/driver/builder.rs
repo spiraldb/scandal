@@ -335,7 +335,7 @@ impl ScanBuilder {
                 && (shape.requested_limit.is_some() || reduction || request.blueprint.is_unnest()))
             .then_some("output segments require a projection without a scan-level limit")
         });
-        let frontier = shape.frontier(reduction);
+        let frontier = shape.frontier(&request.blueprint);
         let file_limit = config.options.max_scan_lazy_scouts;
         if file_limit != usize::MAX {
             frontier.set_lazy_scout_limit(file_limit);

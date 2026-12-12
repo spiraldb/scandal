@@ -65,8 +65,16 @@ impl Worker {
         admitted: usize,
         purpose: Purpose,
     ) -> VortexResult<bool> {
-        self.frontier.begin_scout();
-        self.start_claimed_child(run, run.cursor.claim_at(admitted), purpose, None)
+        let permit = if self.planner.ordered_reduction {
+            let Some(permit) = self.frontier.begin_fold_child(run, admitted) else {
+                return Ok(false);
+            };
+            permit
+        } else {
+            self.frontier.begin_scout();
+            None
+        };
+        self.start_claimed_child(run, run.cursor.claim_at(admitted), purpose, permit)
     }
 
     pub(super) fn discover_child(
@@ -91,7 +99,7 @@ impl Worker {
                     task,
                     row_range: claim.rows,
                     satisfaction: claim.run.satisfaction.clone(),
-                    retained_evidence: claim.run.child_context(claim.grant),
+                    retained_evidence: claim.run.child_context(claim.index, claim.grant),
                     step: LazyStep::Prefetch(claim.node),
                 },
                 0,
@@ -135,7 +143,7 @@ impl Worker {
         if let Some(i) = claimed {
             self.advance_window(run);
             let provisional = permit.is_some() && run.sequence_dtype().is_some();
-            let mut run_ev = run.child_context(permit);
+            let mut run_ev = run.child_context(i, permit);
             let mut restricted = !run_ev.evidence.is_empty();
             let mut selected = None;
             if self.output.order_buffer().is_some()

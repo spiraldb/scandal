@@ -63,10 +63,11 @@ impl RowSequence {
         }
     }
 
+    /// Whether visiting this sequence can open files, including through nested runs.
     #[must_use]
     pub fn may_open_files(&self) -> bool {
         match self {
-            Self::Stored(children) => children.unopened_files() != 0,
+            Self::Stored(children) => children.may_open_files(),
             Self::OnDemand(source) => source.may_open_files(),
         }
     }

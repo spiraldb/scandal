@@ -255,9 +255,8 @@ impl RunScheduler {
         resources: Resources,
         cold_filter: impl FnOnce() -> bool,
     ) -> Result<Admission, AdmissionStop> {
-        // An open claims a visit and republishes it in completion order.
-        // Until a claim has a separate retirement position even metadata
-        // lookahead can let a later contribution win FIRST.
+        // A checked prefix must consume the earlier input before a later
+        // one can contribute. Positional selectors can retire independently.
         if demand.ordered_reduction && !pipeline.idle() {
             return Err(AdmissionStop::ReductionOrder);
         }

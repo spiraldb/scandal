@@ -6,8 +6,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use vortex_array::aggregate_fn::combined::Combined;
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::mean::Mean;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
@@ -1370,9 +1372,8 @@ impl AggRequest {
         self.input.is_none()
     }
 
-    /// Mixing earlier decoded rows with later metadata partials can change
-    /// merge order. Vortex permits order-dependent functions, so an unknown
-    /// function only participates when we can consume the complete selection.
+    /// A partial may precede earlier decoded rows only for functions known
+    /// to preserve the result under permutation.
     pub(crate) fn permits_reordered_partials(&self) -> bool {
         self.func.is::<Count>()
             || self.func.is::<NullCount>()
@@ -1384,6 +1385,16 @@ impl AggRequest {
             // irreversible even when the sum in physical order fits.
             || ((self.func.is::<Sum>() || self.func.is::<SumV2>())
                 && self.input_dtype().is_unsigned_int())
+    }
+
+    /// Vortex partials normally merge in input order. Regrouping even
+    /// adjacent inputs can hide a transient overflow or change rounding in
+    /// a sum (including the sum inside Mean). Those need a separate proof.
+    pub(crate) fn permits_concatenated_partials(&self) -> bool {
+        if self.func.is::<Sum>() || self.func.is::<SumV2>() || self.func.is::<Combined<Mean>>() {
+            return self.input_dtype().is_unsigned_int();
+        }
+        self.partial_dtype().is_some()
     }
 
     /// Input element `DType` fed into `self.func` (`DType::Null` for `COUNT(*)`).
