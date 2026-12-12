@@ -5,6 +5,7 @@ mod dynamic;
 pub mod eq_set;
 mod intervals;
 mod partials;
+pub(crate) use partials::MergeLaw;
 mod residual;
 pub(crate) use residual::ResidualConjuncts;
 #[cfg(test)]

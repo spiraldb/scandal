@@ -86,6 +86,28 @@ fn assert_same(conn: &ConnectionRef, source: &str, query: &str) -> VortexResult<
 }
 
 #[test]
+fn first_and_any_value_differ_on_leading_null() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    conn.query("SET threads=1")?;
+    conn.query("CREATE TABLE native AS SELECT * FROM (VALUES (NULL), (42), (NULL)) t(x)")?;
+    let path = dir.path().join("nullable.vortex");
+    let path = path.display();
+    conn.query(&format!("COPY native TO '{path}' (FORMAT vortex)"))?;
+
+    // The optimizer pushes all aggregates together, so exercise each one independently.
+    for reader in ["scandal_vortex", "read_vortex"] {
+        let source = format!("{reader}('{path}')");
+        for function in ["first", "any_value", "last"] {
+            assert_same(&conn, &source, &format!("SELECT {function}(x) FROM {{t}}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn local_metadata_eviction() -> Result<(), Box<dyn std::error::Error>> {
     // Isolate the process cache and bound the wait if eviction deadlocks.
     const CHILD: &str = "SCANDAL_EVICTION_CHILD";

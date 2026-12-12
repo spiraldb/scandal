@@ -1,3 +1,4 @@
+use crate::compile::blueprint::MergeLaw;
 use crate::plan::ConjunctSatisfaction;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
@@ -81,23 +82,33 @@ fn coverage_is_local_to_the_slot_and_exact_selection() {
     let exact = ZoneFold::selected(&aligned, 9, &rows).unwrap();
     let partial = ZoneFold::selected(&cut, 9, &rows).unwrap();
     let value = Some(Scalar::from(42_u64));
-    inputs.offer(0, &exact, vec![value.clone(), value.clone()], false);
-    inputs.offer(1, &partial, vec![value.clone()], false);
-    inputs.offer(2, &exact, vec![value.clone(), None], false);
-    inputs.offer(3, &exact, vec![value], false);
+    inputs.offer(
+        0,
+        &exact,
+        vec![value.clone(), value.clone()],
+        MergeLaw::Ordered,
+    );
+    inputs.offer(1, &partial, vec![value.clone()], MergeLaw::Ordered);
+    inputs.offer(2, &exact, vec![value.clone(), None], MergeLaw::Ordered);
+    inputs.offer(3, &exact, vec![value], MergeLaw::Ordered);
     assert_eq!(
         inputs.partials[0].as_slice(),
         &[Scalar::from(42_u64), Scalar::from(42_u64)]
     );
     assert!(inputs.partials[1..4].iter().all(Vec::is_empty));
 
-    inputs.offer(1, &partial, vec![Some(Scalar::from(42_u64))], true);
+    inputs.offer(
+        1,
+        &partial,
+        vec![Some(Scalar::from(42_u64))],
+        MergeLaw::Commutative,
+    );
     assert_eq!(inputs.remaining[1], RowSet::from_ranges([0..2, 5..6]));
     inputs.offer(
         1,
         &exact,
         vec![Some(Scalar::from(5_u64)), Some(Scalar::from(9_u64))],
-        true,
+        MergeLaw::Commutative,
     );
     assert_eq!(inputs.remaining[1], RowSet::from_range(5..6));
     assert_eq!(

@@ -253,7 +253,12 @@ impl Worker {
                     if *stop == AdmissionStop::OrderedHead {
                         continue;
                     }
-                    let Some((run, stolen)) = self.frontier.steal_run() else {
+                    let claim = if self.planner.ordered_reduction {
+                        self.frontier.resume_fold_run().map(|run| (run, false))
+                    } else {
+                        self.frontier.steal_run()
+                    };
+                    let Some((run, stolen)) = claim else {
                         continue;
                     };
                     self.stats.steals += u64::from(stolen);

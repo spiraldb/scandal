@@ -166,9 +166,6 @@ fn check(region: Facts, fields: Facts, a_rows: &[u64], b_rows: &[u64]) -> Vortex
 
 impl Facts {
     fn table(self, a: &Arc<Column>, b: &Arc<Column>) -> Arc<Plan> {
-        let names = ["a", "b"].into_iter().collect::<FieldNames>();
-        let types = vec![a.dtype().clone(), b.dtype().clone()];
-        let dtype = DType::Struct(StructFields::new(names, types), Nullability::NonNullable);
         let a_stats = Facts {
             min_a: self.min_a,
             ..Facts::default()
@@ -177,15 +174,21 @@ impl Facts {
             max_b: self.max_b,
             ..Facts::default()
         };
+        Fields::table([
+            a_stats.attach(Arc::new(Plan::Leaf(Arc::<Column>::clone(a)))),
+            b_stats.attach(Arc::new(Plan::Leaf(Arc::<Column>::clone(b)))),
+        ])
+    }
+}
+
+impl Fields {
+    fn table(columns: [Arc<Plan>; 2]) -> Arc<Plan> {
+        let names = ["a", "b"].into_iter().collect::<FieldNames>();
+        let types = vec![columns[0].dtype().clone(), columns[1].dtype().clone()];
+        let dtype = DType::Struct(StructFields::new(names, types), Nullability::NonNullable);
         Arc::new(Plan::Struct {
-            row_count: a.row_count(),
-            fields: Arc::new(Fields {
-                dtype,
-                columns: [
-                    a_stats.attach(Arc::new(Plan::Leaf(Arc::<Column>::clone(a)))),
-                    b_stats.attach(Arc::new(Plan::Leaf(Arc::<Column>::clone(b)))),
-                ],
-            }),
+            row_count: columns[0].row_count(),
+            fields: Arc::new(Self { dtype, columns }),
         })
     }
 }
@@ -208,6 +211,18 @@ fn check_aggregates(plan: Arc<Plan>, measure: AggregateFnRef, expected: i64) -> 
             )?,
         ],
     );
+    assert_eq!(
+        run_aggregates(plan, query)?,
+        [
+            Scalar::from(6_u64),
+            Scalar::primitive(expected, Nullability::Nullable),
+            Scalar::primitive(90_i64, Nullability::Nullable),
+        ]
+    );
+    Ok(())
+}
+
+fn run_aggregates(plan: Arc<Plan>, query: Blueprint) -> VortexResult<Vec<Scalar>> {
     let scan = Scan::open(
         plan,
         ScanRequest::new(Arc::new(query)),
@@ -216,15 +231,7 @@ fn check_aggregates(plan: Arc<Plan>, measure: AggregateFnRef, expected: i64) -> 
     let mut worker = scan.worker();
     for _ in 0..256 {
         if matches!(worker.step()?, Progress::Done) {
-            assert_eq!(
-                worker.take_agg_state().finish()?,
-                [
-                    Scalar::from(6_u64),
-                    Scalar::primitive(expected, Nullability::Nullable),
-                    Scalar::primitive(90_i64, Nullability::Nullable),
-                ]
-            );
-            return Ok(());
+            return worker.take_agg_state().finish();
         }
     }
     vortex_bail!("in-memory scan did not finish")
@@ -402,7 +409,19 @@ fn signed_sum_preserves_input_order_without_reading_a_covered_max() -> VortexRes
 }
 
 #[derive(Debug)]
-struct PairSums;
+struct PairSums {
+    values: [i64; 6],
+    with_max: bool,
+}
+
+impl PairSums {
+    fn attach(self, data: Arc<Plan>) -> Arc<Plan> {
+        Arc::new(Plan::Indexed {
+            data,
+            evidence: Arc::new(self),
+        })
+    }
+}
 
 impl EvidenceSource for PairSums {
     fn zone_bounds(&self) -> ZoneBounds {
@@ -422,12 +441,24 @@ impl EvidenceSource for PairSums {
             zones
                 .ordinals()
                 .map(|z| {
+                    let (a, b) = (self.values[2 * z], self.values[2 * z + 1]);
                     if request.func.is::<SumV2>() {
                         SumV2::partial_from_sum(
-                            Scalar::primitive([i64::MAX, 0, 0][z], Nullability::Nullable),
+                            Scalar::primitive(a + b, Nullability::Nullable),
                             false,
                         )
                         .map(Some)
+                    } else if self.with_max
+                        && request.func.is::<Max>()
+                        && request.top_field_id() == Some(FieldId(1))
+                    {
+                        Ok(Some(Scalar::from([40_i64, 70, 90][z])))
+                    } else if request.top_field_id() != Some(FieldId(1)) && request.func.is::<Min>()
+                    {
+                        Ok(Some(Scalar::from(a.min(b))))
+                    } else if request.top_field_id() != Some(FieldId(1)) && request.func.is::<Max>()
+                    {
+                        Ok(Some(Scalar::from(a.max(b))))
                     } else {
                         Ok(None)
                     }
@@ -438,27 +469,92 @@ impl EvidenceSource for PairSums {
 }
 
 #[test]
+fn a_covered_checked_sum_survives_an_uncovered_companion() -> VortexResult<()> {
+    let values = [4, 3, -7, -2, 10, 9];
+    for region in [true, false] {
+        let a = Column::new(values);
+        let b = Column::new([40, 30, 70, 60, 90, 80]);
+        let facts = PairSums {
+            values,
+            with_max: false,
+        };
+        let table = if region {
+            facts.attach(Facts::default().table(&a, &b))
+        } else {
+            Fields::table([
+                facts.attach(Arc::new(Plan::Leaf(Arc::<Column>::clone(&a)))),
+                Arc::new(Plan::Leaf(Arc::<Column>::clone(&b))),
+            ])
+        };
+        check_aggregates(table, SumV2.bind(NumericalAggregateOpts::default()), 17)?;
+        a.assert_rows(&[]);
+        b.assert_rows(&[0, 1, 2, 3, 4, 5]);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_complete_sum_column_must_not_hide_intermediate_overflow() -> VortexResult<()> {
     // The second pair has sum zero but its first element overflows the
     // running accumulator. A complete column of states cannot prove safety.
-    let a = Column::new([i64::MAX, 0, 1, -1, 0, 0]);
+    let values = [i64::MAX, 0, 1, -1, 0, 0];
+    let a = Column::new(values);
     let b = Column::new([40, 30, 70, 60, 90, 80]);
     let table = Facts::default().table(&a, &b);
-    for plan in [
-        Arc::clone(&table),
-        Arc::new(Plan::Indexed {
-            data: table,
-            evidence: Arc::new(PairSums),
-        }),
+    let incomplete = PairSums {
+        values,
+        with_max: false,
+    }
+    .attach(Arc::clone(&table));
+    let region = PairSums {
+        values,
+        with_max: true,
+    }
+    .attach(Arc::clone(&table));
+    let fields = Fields::table([
+        PairSums {
+            values,
+            with_max: false,
+        }
+        .attach(Arc::new(Plan::Leaf(a))),
+        Facts {
+            max_b: [Some(40), Some(70), Some(90)],
+            ..Facts::default()
+        }
+        .attach(Arc::new(Plan::Leaf(b))),
+    ]);
+    let sum = AggRequest::top_field(
+        table.dtype(),
+        FieldId(0),
+        SumV2.bind(NumericalAggregateOpts::default()),
+    )?;
+    let max = AggRequest::top_field(
+        table.dtype(),
+        FieldId(1),
+        Max.bind(NumericalAggregateOpts::default()),
+    )?;
+    for (source, plan) in [
+        ("raw", table),
+        ("region", region),
+        ("fields", fields),
+        ("region without MAX", incomplete),
     ] {
-        let Err(err) = check_aggregates(
-            plan,
-            SumV2.bind(NumericalAggregateOpts::default()),
-            i64::MAX,
-        ) else {
-            vortex_bail!("signed SUM must report overflow")
-        };
-        assert!(err.to_string().to_lowercase().contains("overflow"), "{err}");
+        for requests in [
+            vec![sum.clone()],
+            vec![sum.clone(), max.clone()],
+            vec![AggRequest::row_count(), sum.clone(), max.clone()],
+        ] {
+            let measures = requests.len();
+            let query = Blueprint::compile_aggregates(None, requests);
+            let result = run_aggregates(Arc::clone(&plan), query);
+            let Err(err) = result else {
+                vortex_bail!("{source}, {measures} measures hid signed SUM overflow: {result:?}")
+            };
+            assert!(
+                err.to_string().to_lowercase().contains("overflow"),
+                "{source}, {measures} measures: {err}"
+            );
+        }
     }
     Ok(())
 }

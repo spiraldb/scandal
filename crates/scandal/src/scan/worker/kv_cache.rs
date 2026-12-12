@@ -26,7 +26,7 @@ use crate::cache::{
 use crate::plan::{BoundExpression, ConjunctSatisfaction, LazyNode, Plan, ReadBuffers, RowSet};
 use crate::scan::ScanAggState;
 use crate::scan::compute::{LeaseState, PendingResultCacheMeta};
-use crate::scan::frontier::{RegionContext, SatisfactionVec};
+use crate::scan::frontier::{RegionContext, SatisfactionVec, SourcePosition};
 use crate::split::WindowedPlan;
 
 use super::{PendingNode, PipelineSlot, Worker};
@@ -79,6 +79,29 @@ pub(super) enum KvLookupContinuation {
 }
 
 impl Worker {
+    // Both a cache hit and computing a cacheable value on a miss
+    // replace consecutive inputs by one partial for the whole tuple.
+    // A checked sum may hide intermediate overflow after a prefix. Only
+    // the entire input can reuse its state without a concatenation proof.
+    fn cacheable_result(&self, rows: Option<u64>, whole_input: bool) -> bool {
+        let bp = &self.planner.request.blueprint;
+        (!bp.is_aggregate() || bp.can_concatenate_all() || whole_input)
+            && self
+                .reduction
+                .window()
+                .is_none_or(|window| window.permits_tuple(rows))
+            && !self.planner.has_any_dynamic_conjunct()
+            && !self.emit_depends_on_global_row_idx()
+    }
+
+    fn cacheable_lazy_result(&self, lazy: &Arc<dyn LazyNode>, region: &RegionContext) -> bool {
+        // A root can represent the entire scan before its extent is known.
+        self.cacheable_result(
+            lazy.has_exact_row_count().then(|| lazy.row_count()),
+            !region.partitioned && self.is_lazy_root(lazy),
+        )
+    }
+
     /// Resolves the storage RTT (`ns`) for a plan slice, consulting `plan_id.object`, registered
     /// `ObjectId`s inside `plan`, `self.scheduling.rtt_ns`, and `scheduler.object_rtt_ns_hint()`
     /// so cold Tier-1 / Tier-2 cache lookups know S3 is `50 ms` BEFORE the first physical GET!
@@ -155,12 +178,9 @@ impl Worker {
         let Some(kv) = self.kv_cache.clone() else {
             return Ok(false);
         };
-        if self.partials.as_ref().is_some_and(|window| {
-            !window.permits_tuple(lazy.has_exact_row_count().then(|| lazy.row_count()))
-        }) || self.planner.has_any_dynamic_conjunct()
+        if !self.cacheable_lazy_result(lazy, retained_evidence)
             || self.bindings.crosses_segment(row_range)
             || self.output.has_row_limit()
-            || self.emit_depends_on_global_row_idx()
         {
             return Ok(false);
         }
@@ -234,14 +254,10 @@ impl Worker {
         &self,
         lazy: &Arc<dyn LazyNode>,
         satisfaction: &[ConjunctSatisfaction],
+        retained_evidence: &RegionContext,
     ) -> Option<PendingResultCacheMeta> {
         let _ = self.kv_cache.as_ref()?;
-        if self.partials.as_ref().is_some_and(|window| {
-            !window.permits_tuple(lazy.has_exact_row_count().then(|| lazy.row_count()))
-        }) || self.planner.has_any_dynamic_conjunct()
-            || self.output.has_row_limit()
-            || self.emit_depends_on_global_row_idx()
-        {
+        if !self.cacheable_lazy_result(lazy, retained_evidence) || self.output.has_row_limit() {
             return None;
         }
         let plan_id = lazy.cache_identity()?;
@@ -280,14 +296,13 @@ impl Worker {
         let Some(kv) = self.kv_cache.clone() else {
             return Ok(false);
         };
-        if self
-            .partials
-            .as_ref()
-            .is_some_and(|window| !window.permits_tuple(Some(state.lease.live_rows.len())))
+        let lease = &state.lease;
+        let whole_input = !lease.lease_evidence.partitioned
+            && lease.row_range == (0..lease.plan.row_count())
+            && lease.live_rows.len() == lease.plan.row_count();
+        if !self.cacheable_result(Some(lease.live_rows.len()), whole_input)
             || self.bindings.crosses_segment(&state.lease.row_range)
             || state.lease.has_opaque_deletes
-            || self.planner.has_any_dynamic_conjunct()
-            || self.emit_depends_on_global_row_idx()
         {
             return Ok(false);
         }
@@ -548,7 +563,11 @@ impl Worker {
             } => {
                 if let Some(bytes) = hit_opt
                     && self
-                        .try_apply_cached_scan_output_scout(row_range.clone(), bytes)
+                        .try_apply_cached_scan_output_scout(
+                            row_range.clone(),
+                            &retained_evidence.position,
+                            bytes,
+                        )
                         .inspect_err(|_| self.frontier.finish_scout())?
                 {
                     self.frontier.finish_scout();
@@ -641,7 +660,11 @@ impl Worker {
             && partials.iter().all(Option::is_some)
     }
 
-    fn try_fold_cached_aggregate(&mut self, bytes: ByteBuffer) -> VortexResult<bool> {
+    fn try_fold_cached_aggregate(
+        &mut self,
+        position: &SourcePosition,
+        bytes: ByteBuffer,
+    ) -> VortexResult<bool> {
         let requests = self.planner.request.blueprint.aggregates();
         let Some(dtypes) = ScanAggState::expected_partial_dtypes(requests) else {
             return Ok(false);
@@ -654,20 +677,23 @@ impl Worker {
         if !self.is_complete_aggregate_result(&partials) {
             return Ok(false);
         }
-        for (idx, partial) in partials.iter().flatten().enumerate() {
-            self.agg_state.fold_partial(idx, partial)?;
-        }
-        self.publish_reduction()?;
+        self.reduce_ready(position, None, |state, _| {
+            for (idx, partial) in partials.iter().flatten().enumerate() {
+                state.fold_partial(idx, partial)?;
+            }
+            Ok(())
+        })?;
         Ok(true)
     }
 
     fn try_apply_cached_scan_output_scout(
         &mut self,
         row_range: Range<u64>,
+        position: &SourcePosition,
         bytes: ByteBuffer,
     ) -> VortexResult<bool> {
         if self.planner.request.blueprint.is_aggregate() {
-            if !self.try_fold_cached_aggregate(bytes)? {
+            if !self.try_fold_cached_aggregate(&position.at_row(row_range.start), bytes)? {
                 return Ok(false);
             }
             self.output.mark_pruned(row_range);
@@ -690,7 +716,12 @@ impl Worker {
         bytes: ByteBuffer,
     ) -> VortexResult<bool> {
         if self.planner.request.blueprint.is_aggregate() {
-            if !self.try_fold_cached_aggregate(bytes)? {
+            let position = state
+                .lease
+                .lease_evidence
+                .position
+                .at_row(state.lease.row_range.start);
+            if !self.try_fold_cached_aggregate(&position, bytes)? {
                 return Ok(false);
             }
             if let Some(guard) = state.span_guard.take() {

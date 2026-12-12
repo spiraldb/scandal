@@ -5,11 +5,14 @@ use std::sync::Arc;
 
 use vortex_error::{VortexResult, vortex_bail};
 
+use crate::compile::Blueprint;
 use crate::format::{Layout, ScanRequest, ScanSpec};
 use crate::io::IoScheduler;
 use crate::plan::{Emit, Plan, RowDomain};
 use crate::scan::compute::expr_contains_row_idx;
-use crate::scan::frontier::{Frontier, PartitionRun, Scout};
+use crate::scan::frontier::{
+    Frontier, PartitionRun, RegionContext, SatisfactionVec, Scout, SourcePosition,
+};
 
 use super::builder::RequestSource;
 use super::{OrderMode, PriorityOrder, Scan, ScanBuilder};
@@ -157,7 +160,12 @@ impl ScanShape {
         }
     }
 
-    pub(super) fn frontier(&self, reduction: bool) -> Arc<Frontier> {
+    pub(super) fn frontier(&self, bp: &Blueprint) -> Arc<Frontier> {
+        let reduction = bp.is_reduction();
+        let mut context = RegionContext::default();
+        if bp.needs_source_positions() {
+            context.position = SourcePosition::root();
+        }
         let plan = &self.root;
         let reverse_rows = self.order_mode == OrderMode::Reverse && !reduction;
         let frontier = Arc::new(Frontier::new());
@@ -167,16 +175,24 @@ impl ScanShape {
         if let Some(run) =
             PartitionRun::for_plan(0, plan, reverse_rows, self.priority_order.as_ref())
         {
-            if (reduction || !self.order_mode.requires_order_buffer()) && run.needs_admission() {
+            let run = run.with_retained_evidence(context);
+            if !bp.needs_sequential_fold()
+                && (reduction || !self.order_mode.requires_order_buffer())
+                && run.needs_admission()
+            {
                 frontier.push_discovery(Arc::new(run));
             } else {
                 frontier.push_partition_run(Arc::new(run));
             }
         } else {
-            frontier.push_scout(Scout {
-                row_range: 0..plan.row_count(),
-                plan: Arc::clone(plan),
-            });
+            frontier.push_scout_with_context(
+                Scout {
+                    row_range: 0..plan.row_count(),
+                    plan: Arc::clone(plan),
+                },
+                SatisfactionVec::new(),
+                context,
+            );
         }
         frontier
     }

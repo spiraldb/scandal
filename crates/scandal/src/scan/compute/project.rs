@@ -77,6 +77,11 @@ pub(crate) fn execute_decode_lease(
 
     if runtime.bindings.blueprint.is_aggregate() {
         let bp = &runtime.bindings.blueprint;
+        let position = state
+            .lease
+            .lease_evidence
+            .position
+            .at_row(state.lease.row_range.start);
         let mut rows = live_rows_orig;
         let inputs = state.aggregate_inputs.take();
         if !residual && let Some(inputs) = inputs {
@@ -94,11 +99,14 @@ pub(crate) fn execute_decode_lease(
                     )
                 })
                 .collect::<VortexResult<Vec<_>>>()?;
-            return Ok(DecodedOutput::AggregateBatch(AggregateBatch::Projected {
-                inputs,
-                batches,
-                row_count: rows.len(),
-            }));
+            return Ok(DecodedOutput::AggregateBatch(
+                AggregateBatch::Projected {
+                    inputs,
+                    batches,
+                    row_count: rows.len(),
+                },
+                position,
+            ));
         }
         let count_only = inputs.is_none()
             && bp.masks.agg_cols.is_empty()
@@ -145,7 +153,7 @@ pub(crate) fn execute_decode_lease(
                 }
             }
         };
-        return Ok(DecodedOutput::AggregateBatch(output));
+        return Ok(DecodedOutput::AggregateBatch(output, position));
     }
 
     let slot0 = runtime.bindings.blueprint.slot_for_field_id(FieldId(0));

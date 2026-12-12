@@ -244,44 +244,43 @@ impl Worker {
                     .request
                     .summary_requests(self.planner.residuals(&satisfaction), pending_deletes)
                 {
-                    let summaries: Vec<_> = requests
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(slot, req)| {
+                    let mut summaries: Vec<_> = (0..requests.len())
+                        .filter_map(|slot| {
                             if demand.needs_whole(slot)
-                                && bp.can_fold_slot(slot)
-                                && self.partials.as_ref().is_none_or(|window| {
+                                && self.reduction.window().is_none_or(|window| {
                                     window.permits(
                                         slot,
                                         lazy.has_exact_row_count().then(|| lazy.row_count()),
                                     )
                                 })
                             {
-                                lazy.summarize(req).map(|partial| (slot, partial))
+                                bp.summary_partial(slot, lazy.as_ref())
+                                    .map(|partial| (slot, partial))
                             } else {
                                 None
                             }
                         })
                         .collect();
-                    let whole = summaries.len() == requests.len();
-                    let mut contributed = false;
-                    for (slot, partial) in summaries {
-                        if whole
-                            || (bp.can_reorder_slot(slot)
-                                && !self.planner.has_any_dynamic_conjunct())
-                        {
-                            self.agg_state
-                                .fold_partial(slot, &partial)
-                                .inspect_err(|_| self.frontier.finish_scout())?;
-                            demand.consume_whole(slot, requests.len());
-                            contributed = true;
-                        }
+                    // Each summary covers this slot's entire subtree. Its merge
+                    // law was checked above, independently of missing siblings.
+                    // Only a generation change could retract a partial answer.
+                    if summaries.len() != requests.len() && self.planner.has_any_dynamic_conjunct()
+                    {
+                        summaries.clear();
                     }
-                    let complete = !(0..requests.len()).any(|slot| demand.outstanding(slot));
-                    if contributed {
-                        self.publish_reduction()
-                            .inspect_err(|_| self.frontier.finish_scout())?;
+                    let count = requests.len();
+                    if !summaries.is_empty() {
+                        let position = retained_evidence.position.at_row(scout.row_range.start);
+                        self.reduce_ready(&position, None, |state, _| {
+                            for (slot, partial) in summaries {
+                                state.fold_partial(slot, &partial)?;
+                                demand.consume_whole(slot, count);
+                            }
+                            Ok(())
+                        })
+                        .inspect_err(|_| self.frontier.finish_scout())?;
                     }
+                    let complete = !(0..count).any(|slot| demand.outstanding(slot));
                     if complete {
                         self.stats.zones_folded_zero_io += 1;
                         self.flush_telemetry();
@@ -329,7 +328,11 @@ impl Worker {
                 let lazy_cache_meta = if pending_deletes || !retained_evidence.aggregates.shared() {
                     None
                 } else {
-                    self.build_scout_lazy_fallback_cache_meta(lazy, &satisfaction)
+                    self.build_scout_lazy_fallback_cache_meta(
+                        lazy,
+                        &satisfaction,
+                        &retained_evidence,
+                    )
                 };
                 let task = self.spawn_lazy_task(Arc::clone(lazy), query);
                 let pending = PendingNode::ScoutLazy {

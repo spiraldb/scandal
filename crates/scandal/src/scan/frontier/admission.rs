@@ -44,11 +44,59 @@ impl Drop for RegionGrant {
     }
 }
 
+/// Input order is independent of claim order. Siblings can each start at
+/// row zero when file extents are unknown, so compare physical ordinals
+/// before comparing slices within the same leaf. Cloning a slice key only
+/// shares its path. Ordinary scans never allocate one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SourcePosition {
+    path: Option<Arc<SourcePath>>,
+    row: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct SourcePath {
+    scan: Arc<()>,
+    ordinals: SmallVec<[usize; 4]>,
+}
+
+impl SourcePosition {
+    pub(crate) fn root() -> Self {
+        Self {
+            path: Some(Arc::default()),
+            row: 0,
+        }
+    }
+
+    pub(crate) fn same_scan(&self, other: &Self) -> bool {
+        self.path
+            .as_ref()
+            .zip(other.path.as_ref())
+            .is_some_and(|(a, b)| Arc::ptr_eq(&a.scan, &b.scan))
+    }
+
+    fn descend(&mut self, physical_index: usize) {
+        if let Some(path) = &mut self.path {
+            Arc::make_mut(path).ordinals.push(physical_index);
+        }
+    }
+
+    pub(crate) fn at_row(&self, start: u64) -> Self {
+        Self {
+            path: self.path.clone(),
+            row: start,
+        }
+    }
+}
+
 /// Values inherited by scouts, leases, pending operations and stolen work.
 /// Only the evidence vector determines whether proofs need revalidation.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RegionContext {
     pub(crate) aggregates: AggregateDemand,
+    pub(crate) position: SourcePosition,
+    /// A physical child may have its own exact extent without covering the scan.
+    pub(crate) partitioned: bool,
     pub(crate) evidence: SmallVec<[RetainedEvidence; 1]>,
     /// A ranked span keeps its owner's row origin. Credit only zone starts
     /// within this particular visit when a dynamic proof advances.
@@ -62,6 +110,8 @@ pub(crate) struct RegionContext {
 impl RegionContext {
     pub(crate) fn is_empty(&self) -> bool {
         self.aggregates.shared()
+            && !self.partitioned
+            && self.position.path.is_none()
             && self.evidence.is_empty()
             && self.hints.is_none()
             && self.grant.is_none()
@@ -82,7 +132,11 @@ impl PartitionRun {
         // A lazy manifest initially needs a file slot itself. Once it
         // reveals independent files, each child competes for its own slot.
         // Only partitions inside the same open file share its grant.
-        if self.is_lazy_parent {
+        if self
+            .source
+            .children()
+            .is_some_and(RowSequence::may_open_files)
+        {
             context.grant = None;
         }
         self.grant = context.grant.take().map(|grant| {
@@ -95,8 +149,14 @@ impl PartitionRun {
         self
     }
 
-    pub(crate) fn child_context(&self, permit: Option<LazyScoutPermit>) -> RegionContext {
+    pub(crate) fn child_context(
+        &self,
+        ordinal: usize,
+        permit: Option<LazyScoutPermit>,
+    ) -> RegionContext {
         let mut context = self.retained_evidence.clone();
+        context.partitioned = true;
+        context.position.descend(self.physical_index(ordinal));
         context.grant = match &self.grant {
             None => permit,
             Some(shared) => {

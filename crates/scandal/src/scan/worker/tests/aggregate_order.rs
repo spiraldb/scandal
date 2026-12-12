@@ -2,13 +2,16 @@
 
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::fns::first::First;
+use vortex_array::aggregate_fn::fns::last::Last;
 use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 
 use super::*;
+use crate::scan::Worker;
 
 #[derive(Debug)]
 enum LaterFact {
-    First,
+    Selectors,
     Max,
 }
 
@@ -27,8 +30,11 @@ impl EvidenceSource for LaterFact {
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let partial = match self {
-            Self::First if request.func.is::<First>() => {
+            Self::Selectors if request.func.is::<First>() => {
                 Some(Scalar::primitive(7_i64, Nullability::Nullable))
+            }
+            Self::Selectors if request.func.is::<Last>() => {
+                Some(Scalar::primitive(8_i64, Nullability::Nullable))
             }
             Self::Max if request.func.is::<Max>() => Some(Scalar::from(9_i64)),
             _ => None,
@@ -38,8 +44,12 @@ impl EvidenceSource for LaterFact {
 }
 
 fn leaf(object: Option<ObjectId>, values: [i64; 2]) -> Arc<Plan> {
+    array_leaf(object, PrimitiveArray::from_iter(values).into_array())
+}
+
+fn array_leaf(object: Option<ObjectId>, arr: ArrayRef) -> Arc<Plan> {
     Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
-        arr: PrimitiveArray::from_iter(values).into_array(),
+        arr,
         object,
         byte_len: 4096,
         decodes: Arc::default(),
@@ -65,7 +75,12 @@ impl Siblings {
         }
     }
 
-    fn run(&self, plan: Arc<Plan>, measures: Vec<AggRequest>) -> VortexResult<Vec<ObjectId>> {
+    fn run(
+        &self,
+        plan: Arc<Plan>,
+        measures: Vec<AggRequest>,
+        completion_order: &[ObjectId],
+    ) -> VortexResult<()> {
         let query = Blueprint::compile_aggregates(None, measures);
         let scan = Scan::open_with_scheduler(
             plan,
@@ -81,14 +96,18 @@ impl Siblings {
                 Progress::Yield => {}
                 Progress::Batch(_) => panic!("unexpected batch from scalar reduction"),
                 Progress::Blocked(_) => {
-                    // Allow lookahead but complete just one payload in physical
-                    // order per turn. A later MAX may avoid its read entirely.
                     self.scheduler.take_reads(2, &mut pending);
-                    let expected = [self.early, self.late][completed.len()];
+                    let expected = completion_order[completed.len()];
+                    if completed.is_empty() && expected == self.late {
+                        assert!(
+                            pending.iter().any(|r| r.object == self.early),
+                            "the prefix read must already be in flight"
+                        );
+                    }
                     let index = pending
                         .iter()
                         .position(|r| r.object == expected)
-                        .expect("blocked without a read for the next physical partition");
+                        .expect("blocked without the requested read in flight");
                     let read = pending.swap_remove(index);
                     let buf = BufferHandle::new_host(ByteBuffer::zeroed(read.read.len()));
                     self.scheduler
@@ -100,10 +119,13 @@ impl Siblings {
                         worker.finish_aggregates()?,
                         [
                             Scalar::primitive(3_i64, Nullability::Nullable),
+                            Scalar::primitive(8_i64, Nullability::Nullable),
                             Scalar::primitive(9_i64, Nullability::Nullable),
                         ]
                     );
-                    return Ok(completed);
+                    assert_eq!(completed, completion_order);
+                    assert!(pending.is_empty());
+                    return Ok(());
                 }
             }
         }
@@ -114,19 +136,26 @@ impl Siblings {
 #[test]
 fn later_sibling_partial_cannot_overtake_blocked_first() -> VortexResult<()> {
     let io = Siblings::new();
-    let earlier = leaf(Some(io.early), [3, 1]);
+    let earlier = leaf(Some(io.early), [3, 9]);
     let later = Arc::new(Plan::Indexed {
-        data: leaf(Some(io.late), [7, 9]),
-        evidence: Arc::new(LaterFact::First),
+        data: leaf(Some(io.late), [7, 8]),
+        evidence: Arc::new(LaterFact::Selectors),
     });
     let dtype = earlier.dtype().clone();
-    let measures = vec![
-        AggRequest::root(dtype.clone(), First.bind(EmptyOptions)),
-        AggRequest::root(dtype.clone(), Max.bind(NumericalAggregateOpts::default())),
-    ];
-    let reads = io.run(Plan::from_partitions(dtype, vec![earlier, later]), measures)?;
-    assert_eq!(reads, [io.early, io.late]);
-    Ok(())
+    let measures = selectors_and_max(&dtype);
+    let plan = Plan::from_partitions(dtype, vec![earlier, later]);
+    io.run(plan, measures, &[io.early, io.late])
+}
+
+#[test]
+fn selectors_overlap_file_reads_and_reduce_reverse_completions() -> VortexResult<()> {
+    let io = Siblings::new();
+    let earlier = leaf(Some(io.early), [3, 9]);
+    let later = leaf(Some(io.late), [7, 8]);
+    let dtype = earlier.dtype().clone();
+    let measures = selectors_and_max(&dtype);
+    let plan = Plan::from_partitions(dtype, vec![earlier, later]);
+    io.run(plan, measures, &[io.late, io.early])
 }
 
 #[test]
@@ -157,13 +186,315 @@ fn later_sibling_residual_cannot_overtake_blocked_first() -> VortexResult<()> {
     });
     let measures = vec![
         AggRequest::top_field(&dtype, FieldId(0), First.bind(EmptyOptions))?,
+        AggRequest::top_field(&dtype, FieldId(0), Last.bind(EmptyOptions))?,
         AggRequest::top_field(
             &dtype,
             FieldId(1),
             Max.bind(NumericalAggregateOpts::default()),
         )?,
     ];
-    let reads = io.run(Plan::from_partitions(dtype, vec![earlier, later]), measures)?;
-    assert_eq!(reads, [io.early]);
+    let plan = Plan::from_partitions(dtype, vec![earlier, later]);
+    io.run(plan, measures, &[io.early])
+}
+
+fn selectors_and_max(dtype: &DType) -> Vec<AggRequest> {
+    vec![
+        AggRequest::root(dtype.clone(), First.bind(EmptyOptions)),
+        AggRequest::root(dtype.clone(), Last.bind(EmptyOptions)),
+        AggRequest::root(dtype.clone(), Max.bind(NumericalAggregateOpts::default())),
+    ]
+}
+
+fn selector_scan(plan: Arc<Plan>) -> Scan {
+    let mut measures = selectors_and_max(plan.dtype());
+    measures.push(AggRequest::row_count());
+    let query = Blueprint::compile_aggregates(None, measures);
+    Scan::open(
+        plan,
+        ScanRequest::new(Arc::new(query)),
+        OrderMode::Unordered,
+    )
+}
+
+fn expected(rows: u64) -> [Scalar; 4] {
+    [
+        Scalar::primitive(3_i64, Nullability::Nullable),
+        Scalar::primitive(8_i64, Nullability::Nullable),
+        Scalar::primitive(9_i64, Nullability::Nullable),
+        Scalar::from(rows),
+    ]
+}
+
+#[test]
+fn selectors_skip_null_extremes_around_nested_lazy_prefix_and_resident_suffix() -> VortexResult<()>
+{
+    let nullable = |values: [Option<i64>; 2]| {
+        array_leaf(None, PrimitiveArray::from_option_iter(values).into_array())
+    };
+    let last = nullable([Some(9), Some(8)]);
+    let dtype = last.dtype().clone();
+    let lazy = |value| {
+        Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
+            dtype: dtype.clone(),
+            inner: nullable([Some(value), Some(1)]),
+            recorded_filters: Arc::default(),
+        })))
+    };
+    let prefix = Plan::from_partitions(dtype.clone(), vec![lazy(3), lazy(4)]);
+    let scan = selector_scan(Plan::from_partitions(
+        dtype,
+        vec![nullable([None; 2]), prefix, last, nullable([None; 2])],
+    ));
+    let mut worker = scan.worker();
+    for _ in 0..256 {
+        match worker.step()? {
+            Progress::Yield | Progress::Blocked(_) => {}
+            Progress::Batch(_) => panic!("unexpected batch from scalar reduction"),
+            Progress::Done => {
+                assert_eq!(worker.finish_aggregates()?, expected(10));
+                return Ok(());
+            }
+        }
+    }
+    panic!("nested reduction failed to finish")
+}
+
+#[test]
+fn selectors_survive_reverse_worker_completion_and_registration_order_merge() -> VortexResult<()> {
+    let prefix = leaf(None, [3, 1]);
+    let plan = Plan::from_partitions(prefix.dtype().clone(), vec![prefix, leaf(None, [9, 8])]);
+    let scan = selector_scan(plan);
+    // A host merges accumulators in registration order. The last worker
+    // happens to poll first, then stalls while its peer can run the suffix.
+    let mut peer = scan.worker();
+    let mut owner = scan.worker();
+    let Step::Compute(work) = owner.poll()? else {
+        panic!("expected resident prefix computation");
+    };
+    let mut peer_done = false;
+    match peer.poll()? {
+        Step::Compute(suffix) => assert!(peer.complete(suffix.execute()?)?.is_none()),
+        Step::Blocked(_) => {} // Serializing an ordered reduction is also legal.
+        Step::Done => peer_done = true,
+        Step::Batch(_) => panic!("unexpected batch from scalar reduction"),
+    }
+    assert!(owner.complete(work.execute()?)?.is_none());
+    assert_eq!(finish_pair(owner, peer, peer_done)?, expected(4));
+    Ok(())
+}
+
+fn finish_pair(
+    mut owner: Worker,
+    mut peer: Worker,
+    mut peer_done: bool,
+) -> VortexResult<Vec<Scalar>> {
+    let mut owner_done = false;
+    for _ in 0..256 {
+        for (worker, done) in [(&mut owner, &mut owner_done), (&mut peer, &mut peer_done)] {
+            if !*done {
+                match worker.step()? {
+                    Progress::Yield | Progress::Blocked(_) => {}
+                    Progress::Batch(_) => panic!("unexpected batch from scalar reduction"),
+                    Progress::Done => *done = true,
+                }
+            }
+        }
+        if owner_done && peer_done {
+            let mut state = peer.take_agg_state();
+            state.merge_from(&mut owner.take_agg_state())?;
+            return state.finish();
+        }
+    }
+    panic!("two-worker reduction failed to finish")
+}
+
+fn singleton(value: i64) -> Arc<Plan> {
+    array_leaf(None, PrimitiveArray::from_iter([value]).into_array())
+}
+
+fn checked_sum_scan(parts: Vec<Arc<Plan>>) -> Scan {
+    let dtype = parts[0].dtype().clone();
+    let sum = AggRequest::root(dtype.clone(), SumV2.bind(NumericalAggregateOpts::default()));
+    let query = Blueprint::compile_aggregates(None, vec![sum]);
+    Scan::open(
+        Plan::from_partitions(dtype, parts),
+        ScanRequest::new(Arc::new(query)),
+        OrderMode::Unordered,
+    )
+}
+
+fn assert_sum_overflow(result: VortexResult<Vec<Scalar>>) {
+    let err = result.expect_err("the resident -1 masked an earlier signed overflow");
+    assert!(
+        err.to_string()
+            .contains("Arithmetic overflow in SUM aggregate"),
+        "{err}"
+    );
+}
+
+#[test]
+fn checked_sum_finishes_both_lazy_siblings_before_resident_suffix() -> VortexResult<()> {
+    let lazy = |value| {
+        let inner = singleton(value);
+        Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
+            dtype: inner.dtype().clone(),
+            inner,
+            recorded_filters: Arc::default(),
+        })))
+    };
+    let suffix = singleton(-1);
+    let prefix = Plan::from_partitions(suffix.dtype().clone(), vec![lazy(i64::MAX), lazy(1)]);
+    let scan = checked_sum_scan(vec![prefix, suffix]);
+    let mut worker = scan.worker();
+    for _ in 0..256 {
+        match worker.step()? {
+            Progress::Yield | Progress::Blocked(_) => {}
+            Progress::Batch(_) => panic!("unexpected batch from scalar reduction"),
+            Progress::Done => {
+                assert_sum_overflow(worker.finish_aggregates());
+                return Ok(());
+            }
+        }
+    }
+    panic!("nested checked sum failed to finish")
+}
+
+#[test]
+fn checked_sum_cannot_dispatch_past_outstanding_compute() -> VortexResult<()> {
+    let scan = checked_sum_scan(vec![singleton(i64::MAX), singleton(1), singleton(-1)]);
+    let mut peer = scan.worker();
+    let mut owner = scan.worker();
+    let Step::Compute(first) = owner.poll()? else {
+        panic!("expected resident prefix computation");
+    };
+    // Reducing [1, -1] separately would yield zero and hide MAX + 1.
+    assert!(matches!(owner.poll()?, Step::Blocked(_)));
+    let Step::Blocked(turnover) = peer.poll()? else {
+        panic!("peer overtook outstanding checked sum")
+    };
+    assert!(owner.complete(first.execute()?)?.is_none());
+    assert!(
+        !turnover.has_advanced(),
+        "ordinary work must not wake parked peers"
+    );
+    assert_sum_overflow(finish_pair(owner, peer, false));
+    assert!(turnover.has_advanced());
+    Ok(())
+}
+
+#[test]
+fn checked_sum_handoff_preserves_prior_prefix() -> VortexResult<()> {
+    let scan = checked_sum_scan(vec![singleton(i64::MAX), singleton(1), singleton(-1)]);
+    let mut owner = scan.worker();
+    let mut peer = scan.worker();
+    assert!(matches!(owner.step()?, Progress::Yield));
+    let Step::Blocked(waiter) = peer.poll()? else {
+        panic!("scan still has an owner")
+    };
+    drop(owner);
+    assert!(waiter.has_advanced());
+    for _ in 0..32 {
+        if let Progress::Done = peer.step()? {
+            assert_sum_overflow(peer.finish_aggregates());
+            return Ok(());
+        }
+    }
+    panic!("replacement worker failed to finish")
+}
+
+#[test]
+fn checked_sum_releases_manifest_grant_before_nested_files() -> VortexResult<()> {
+    let lazy = |inner: Arc<Plan>| {
+        Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
+            dtype: inner.dtype().clone(),
+            inner,
+            recorded_filters: Arc::default(),
+        })))
+    };
+    let suffix = singleton(-1);
+    let dtype = suffix.dtype().clone();
+    let prefix = Plan::from_partitions(
+        dtype.clone(),
+        vec![lazy(singleton(i64::MAX)), lazy(singleton(1))],
+    );
+    // Neither direct child needs a grant. Retaining the manifest grant until
+    // the suffix is claimed would prevent the prefix from ever opening a file.
+    let manifest = lazy(Plan::from_partitions(dtype.clone(), vec![prefix, suffix]));
+    let sum = AggRequest::root(dtype, SumV2.bind(NumericalAggregateOpts::default()));
+    let query = Blueprint::compile_aggregates(None, vec![sum]);
+    let scan = Scan::builder(
+        manifest,
+        ScanRequest::new(Arc::new(query)),
+        OrderMode::Unordered,
+    )
+    .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+    .start();
+    let mut worker = scan.worker();
+    for _ in 0..256 {
+        match worker.step()? {
+            Progress::Yield | Progress::Blocked(_) => {}
+            Progress::Batch(_) => panic!("unexpected batch from scalar reduction"),
+            Progress::Done => {
+                assert_eq!(scan.admission().peak_file_count, 1);
+                assert_eq!(scan.admission().active_file_count, 0);
+                assert_sum_overflow(worker.finish_aggregates());
+                return Ok(());
+            }
+        }
+    }
+    panic!("nested checked sum stalled with a single file grant")
+}
+
+#[test]
+fn cancellation_wakes_the_compute_owner_and_its_peer() -> VortexResult<()> {
+    let scan = checked_sum_scan(vec![singleton(1), singleton(2)]);
+    let mut owner = scan.worker();
+    let mut peer = scan.worker();
+    let Step::Compute(_first) = owner.poll()? else {
+        panic!("missing first compute")
+    };
+    let Step::Blocked(a) = owner.poll()? else {
+        panic!("compute still outstanding")
+    };
+    let Step::Blocked(b) = peer.poll()? else {
+        panic!("scan still owned")
+    };
+    scan.cancel();
+    assert!(a.has_advanced() && b.has_advanced());
+    assert!(matches!(peer.poll()?, Step::Done));
+    assert!(matches!(owner.poll()?, Step::Done));
+    Ok(())
+}
+
+#[test]
+fn abandoned_compute_cannot_publish_a_truncated_sum() -> VortexResult<()> {
+    let scan = checked_sum_scan(vec![singleton(17)]);
+    let mut owner = scan.worker();
+    assert!(matches!(owner.poll()?, Step::Compute(_)));
+    drop(owner);
+    assert!(scan.has_unclaimed_work());
+    assert_eq!(scan.unclaimed_work(), 1);
+    assert!(scan.worker().poll().is_err());
+    assert!(!scan.has_unclaimed_work());
+    Ok(())
+}
+
+#[test]
+fn final_prefix_remains_available_until_collected() -> VortexResult<()> {
+    let scan = checked_sum_scan(vec![singleton(17)]);
+    let mut owner = scan.worker();
+    assert!(matches!(owner.step()?, Progress::Yield));
+    drop(owner);
+    assert!(scan.has_unclaimed_work());
+    assert_eq!(scan.unclaimed_work(), 1);
+    let mut replacement = scan.worker();
+    assert!(matches!(replacement.poll()?, Step::Done));
+    assert_eq!(
+        replacement.finish_aggregates()?[0]
+            .as_primitive()
+            .as_::<i64>(),
+        Some(17)
+    );
+    assert!(!scan.has_unclaimed_work());
     Ok(())
 }

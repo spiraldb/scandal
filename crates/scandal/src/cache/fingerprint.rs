@@ -458,8 +458,9 @@ fn hash_emit(h: &mut Hasher, emit: &Emit) -> bool {
             hash_bound_expr(h, proj)
         }
         Emit::Aggregate(reqs) => {
-            // Tag 2 could cache literal expressions as empty row-count states.
-            h.update(&[6u8]);
+            // Earlier versions could hide intermediate overflow by grouping
+            // signed sums before merging them into a running prefix.
+            h.update(&[7u8]);
             hash_usize(h, reqs.len());
             for req in reqs {
                 if !hash_agg_request(h, req) {

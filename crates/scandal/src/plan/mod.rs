@@ -1,5 +1,7 @@
 //! Core Plan IR (`Chunking`, `Plan`) and sub-plan helpers.
 
+mod aggregate_order;
+pub(crate) use aggregate_order::SumBounds;
 pub mod combinators;
 pub mod query;
 mod questions;
