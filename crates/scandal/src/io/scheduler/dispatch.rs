@@ -5,14 +5,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use smallvec::SmallVec;
 use vortex_array::buffer::BufferHandle;
-use vortex_error::SharedVortexResult;
+use vortex_error::{SharedVortexResult, vortex_err};
 
 use crate::io::session::{CompletionSink, SessionId};
 use crate::io::types::{Completion, PhysicalRead, Priority};
 
 use self::offer::{Admission, ReadOffer};
 use super::IoScheduler;
-use super::demand::{BatchDeliveries, FetchWaiter, SessionDeliveries};
+use super::demand::{
+    BatchDeliveries, Demand, DemandKey, EntryState, FetchWaiter, SessionDeliveries,
+};
 
 mod offer;
 
@@ -135,7 +137,12 @@ impl IoScheduler {
                     && limit != 0
                     && offer.seed.key.0.len() > limit
                 {
-                    offer.seed.decline_hint(&mut demand);
+                    Self::decline_hint(
+                        &mut demand,
+                        offer.seed.key,
+                        &mut rejected_inboxes,
+                        &mut rejected_batches,
+                    );
                     continue;
                 }
                 // The dense unmetered case stays under one guard. The host
@@ -161,7 +168,12 @@ impl IoScheduler {
                             break;
                         }
                         Admission::DeclineHint => {
-                            offer.seed.decline_hint(&mut demand);
+                            Self::decline_hint(
+                                &mut demand,
+                                offer.seed.key,
+                                &mut rejected_inboxes,
+                                &mut rejected_batches,
+                            );
                             continue;
                         }
                         Admission::Denied(error) => {
@@ -181,7 +193,7 @@ impl IoScheduler {
                 } else {
                     offer.unmetered()
                 };
-                match self.try_admit_read(&shard, charge, offer.seed.priority) {
+                match self.try_admit_read(&shard, charge, offer.can_borrow_bytes()) {
                     Ok(reservation) => {
                         out.push(offer.commit(&mut demand, &shard, sub_idx, reservation))
                     }
@@ -232,6 +244,38 @@ impl IoScheduler {
         }
 
         out.len() - start_len
+    }
+
+    /// A declined seed can still be a passive coalescing target. Only
+    /// subscribers need a terminal response, delivered after unlocking.
+    fn decline_hint(
+        demand: &mut Demand,
+        key: DemandKey,
+        inboxes: &mut SessionDeliveries,
+        batches: &mut BatchDeliveries,
+    ) {
+        let Some(entry) = demand.entries.get_mut(&key) else {
+            return;
+        };
+        entry.state = EntryState::Wanted { seed_key: None };
+        if !entry.fetches.is_empty() {
+            debug_assert!(
+                entry
+                    .fetches
+                    .iter()
+                    .all(|fetch| fetch.priority == Priority::Prefetch)
+            );
+            Self::queue_rejected_fetches(
+                entry.fetches.drain(..),
+                &Err(Arc::new(vortex_err!("optional I/O declined"))),
+                inboxes,
+                batches,
+            );
+        }
+        if !entry.has_consumers() {
+            demand.entries.remove(&key);
+            demand.remove_wanted(key);
+        }
     }
 
     pub(super) fn queue_rejected_fetches(

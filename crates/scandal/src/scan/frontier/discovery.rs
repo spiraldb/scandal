@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::{Frontier, LazyScoutPermit, PartitionRun};
-use crate::plan::RowSequence;
+use crate::plan::{LazyNode, RowSequence};
 
 #[derive(Debug)]
 enum Ordinals {
@@ -56,6 +56,17 @@ impl Discovery {
         self.unclaimed
     }
 
+    fn take(lane: &mut Vec<Source>) -> Option<(Arc<PartitionRun>, usize)> {
+        let source = lane.last_mut()?;
+        let index = source.indices.first()?;
+        source.indices.advance();
+        let run = Arc::clone(&source.run);
+        if source.indices.first().is_none() {
+            lane.pop();
+        }
+        Some((run, index))
+    }
+
     fn ready_first(&self) -> bool {
         let Some(ready) = self.ready.last() else {
             return false;
@@ -65,6 +76,13 @@ impl Discovery {
                 < (Reverse(files.rank), files.indices.first())
         })
     }
+}
+
+pub(crate) struct MetadataClaim {
+    pub run: Arc<PartitionRun>,
+    pub rows: Range<u64>,
+    pub node: Arc<dyn LazyNode>,
+    pub grant: Option<LazyScoutPermit>,
 }
 
 pub(crate) enum DiscoveryClaim {
@@ -124,6 +142,41 @@ impl Frontier {
         self.has_discovery.load(Ordering::Acquire)
     }
 
+    /// Inspect a single descriptor without holding the frontier across format
+    /// code. Revalidate its ordinal under the same lock as grant acquisition.
+    /// An unknown descriptor leaves the visit untouched for demand.
+    pub(crate) fn discover_metadata(&self) -> Option<MetadataClaim> {
+        let (run, index) = {
+            let state = self.state.lock();
+            if !state.queue.is_empty() || !state.retries.is_empty() {
+                return None;
+            }
+            let source = state.discovery.files.last()?;
+            (Arc::clone(&source.run), source.indices.first()?)
+        };
+        let (rows, node) = run.descriptor(index)?;
+        let mut state = self.state.lock();
+        if state.closed || !state.queue.is_empty() || !state.retries.is_empty() {
+            return None;
+        }
+        let source = state.discovery.files.last_mut()?;
+        if !Arc::ptr_eq(&run, &source.run) || source.indices.first() != Some(index) {
+            return None;
+        }
+        let grant = self.reserve(true, false)?;
+        Discovery::take(&mut state.discovery.files)?;
+        state.discovery.unclaimed -= 1;
+        state.active_scouts += 1;
+        self.has_discovery
+            .store(state.discovery.unclaimed != 0, Ordering::Release);
+        Some(MetadataClaim {
+            run,
+            rows,
+            node,
+            grant,
+        })
+    }
+
     /// Reserve and advance together, then let the caller invoke the format
     /// outside the lock. A saturated pool can never hide a known ready child.
     pub(crate) fn discover(&self, allow_file: bool) -> DiscoveryClaim {
@@ -131,6 +184,11 @@ impl Frontier {
             return DiscoveryClaim::Empty;
         }
         let mut state = self.state.lock();
+        // Failed speculation pauses further discovery until a required
+        // visit consumes the retry, bounding this lane by outstanding opens.
+        if !state.retries.is_empty() {
+            return DiscoveryClaim::Empty;
+        }
         let queue = &mut state.discovery;
         if queue.unclaimed == 0 {
             return DiscoveryClaim::Empty;
@@ -144,17 +202,9 @@ impl Frontier {
         } else {
             return DiscoveryClaim::Blocked;
         };
-        let Some(source) = lane.last_mut() else {
+        let Some((run, index)) = Discovery::take(lane) else {
             return DiscoveryClaim::Empty;
         };
-        let Some(index) = source.indices.first() else {
-            return DiscoveryClaim::Empty;
-        };
-        source.indices.advance();
-        let run = Arc::clone(&source.run);
-        if source.indices.first().is_none() {
-            lane.pop();
-        }
         queue.unclaimed -= 1;
         if queue.unclaimed == 0 {
             self.has_discovery.store(false, Ordering::Release);

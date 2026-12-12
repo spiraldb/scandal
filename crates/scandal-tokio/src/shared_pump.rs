@@ -17,7 +17,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::AbortHandle;
 use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 
-use crate::stream::PumpExecutor;
+use crate::stream::{COMPUTE_PER_TURN, PumpExecutor};
 use scandal::budget::SegmentBudget;
 use scandal::io::{IoScheduler, PhysicalRead, PhysicalReadId, ReadResult};
 use scandal::scan::{DriveStep, Scan, ScanAggState};
@@ -328,11 +328,20 @@ impl SharedIoPump {
     pub(crate) async fn drive_partial(self: &Arc<Self>, scan: &Scan) -> VortexResult<ScanAggState> {
         let mut worker = scan.worker();
         let mut ctx = ExecutionCtx::new(scan.session().clone());
-        let mut executor = PumpExecutor(self);
+        let mut remaining = COMPUTE_PER_TURN;
         loop {
-            match worker.drive(&mut ctx, &mut executor)? {
+            let executor = PumpExecutor {
+                pump: self,
+                remaining: &mut remaining,
+            };
+            match executor.drive(&mut worker, &mut ctx)? {
                 DriveStep::Batch(_) => {
                     return Err(vortex_err!("Expected an aggregate scan, got a row batch"));
+                }
+                DriveStep::Yield => {
+                    self.kick();
+                    tokio::task::yield_now().await;
+                    remaining = COMPUTE_PER_TURN;
                 }
                 DriveStep::Blocked(waiter) => {
                     self.kick();

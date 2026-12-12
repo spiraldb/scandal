@@ -1,6 +1,7 @@
 //! On-demand diagnostics for a blocked driver. No clock or event sink in the poll path.
 
 use super::{PendingNode, PipelineSlot, Worker};
+use crate::scan::{AdmissionStop, WorkSource};
 
 /// Local dependencies behind the latest poll. Several can be active at once.
 /// Counts describe logical work. Physical reads may be shared across workers.
@@ -16,6 +17,9 @@ pub struct WorkerDependencies {
     pub waiting_for_file_grant: bool,
     pub ordered_head: Option<u64>,
     pub runahead_capped: bool,
+    /// Most recent successful claim and latest reason for ending admission.
+    pub last_source: Option<WorkSource>,
+    pub admission_stop: Option<AdmissionStop>,
 }
 
 impl Worker {
@@ -26,12 +30,14 @@ impl Worker {
         let mut result = WorkerDependencies {
             read_batch_count: deque.pending_count,
             ready_compute_count: deque.ready_count,
-            waiting_for_file_grant: self.lazy_scout_blocked,
+            waiting_for_file_grant: self.scheduling.stopped == Some(AdmissionStop::FileGrant),
             ordered_head: self
                 .output
                 .order_buffer()
                 .map(|buffer| buffer.next_expected_row()),
-            runahead_capped: self.runahead_capped,
+            runahead_capped: self.scheduling.stopped == Some(AdmissionStop::Window),
+            last_source: self.scheduling.last_source,
+            admission_stop: self.scheduling.stopped,
             ..WorkerDependencies::default()
         };
         for slot in &self.slots {

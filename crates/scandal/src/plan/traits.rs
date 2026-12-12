@@ -1930,6 +1930,20 @@ pub enum PruneDecision {
     Prune,
 }
 
+/// Open a file's physical metadata independently of query planning.
+/// Only the host's metadata observer crosses this boundary. Filters, deletes
+/// and projections belong to the subsequent expansion, which may use a
+/// newer generation of the query.
+pub trait FileDiscovery: Send + Sync + fmt::Debug {
+    /// Return an opened node in the directory's row domain. It must not ask
+    /// for discovery again. The caller retains the file grant across this step.
+    fn open<'a>(
+        &'a self,
+        keep: Option<&'a dyn crate::format::KeepOpened>,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>>;
+}
+
 /// A part of a plan not planned yet: a file, a directory of files, a table, or a sub-layout of
 /// one, which plans itself when the scan reaches it.
 ///
@@ -1939,6 +1953,12 @@ pub enum PruneDecision {
 /// [`Plan::zone_aggregates`]) rather than inspecting footers or manifests. [`Self::expand`]
 /// plans the node for one query's [`ScanRequest`], reading what metadata it needs.
 pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
+    /// A separate metadata step, when supported. Direct callers of
+    /// [`Self::expand`] may still open and plan in one operation.
+    fn discovery(&self) -> Option<&dyn FileDiscovery> {
+        None
+    }
+
     /// Like [`FieldTable::preview_reads`], without expansion. Only return
     /// targets already bound to this scan's host and physical row domain.
     fn preview_reads(
@@ -2089,6 +2109,15 @@ pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
     /// must keep the default. A positional index alone is insufficient.
     fn preserves_physical_rows(&self) -> bool {
         false
+    }
+
+    /// A query-independent descriptor for the same physical child, if available.
+    /// This is a cheap, repeatable lookup with no I/O. Returning a descriptor
+    /// allows its metadata to be opened before a runtime query is chosen.
+    /// It must retain all schema, visibility and row-domain obligations of
+    /// `materialize`. Wrappers that cannot do so leave this unavailable.
+    fn file_descriptor(&self, _ordinal: usize) -> Option<Arc<dyn LazyNode>> {
+        None
     }
 
     /// Materializes child `idx` on demand, optionally narrowing with a runtime [`super::ScanQuery`]

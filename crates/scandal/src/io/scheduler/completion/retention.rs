@@ -45,7 +45,7 @@ impl Interest {
                 || entry
                     .retainers
                     .iter()
-                    .any(|scope| !entry.fetches.iter().any(|fetch| fetch.scope_id == *scope))
+                    .any(|r| !entry.fetches.iter().any(|fetch| fetch.scope_id == r.scope))
             {
                 interest.slices.push((index, entry.alignment));
                 retained = retained.saturating_add(key.0.len());
@@ -168,6 +168,7 @@ impl Retention {
         for &scope in entry
             .retainers
             .iter()
+            .map(|r| &r.scope)
             .chain(&entry.shared_scopes)
             .chain(entry.fetches.iter().map(|fetch| &fetch.scope_id))
         {

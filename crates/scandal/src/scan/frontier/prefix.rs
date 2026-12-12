@@ -69,7 +69,8 @@ impl FrontierState {
     /// Only ordered scans with a row limit call this. Other scans keep the DFS queue
     /// and bisect-on-steal policy, without paying for a heap or ordered comparisons.
     fn index_new_work(&mut self) {
-        for item in self.queue.drain(..) {
+        for visit in self.queue.drain(..) {
+            let item = visit.work;
             let start = match &item.0 {
                 FrontierWork::Lease(lease) => lease.row_range.start,
                 FrontierWork::Scout(scout) => scout.row_range.start,

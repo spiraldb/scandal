@@ -54,6 +54,27 @@ impl Worker {
                 PendingNode::ScoutLazy { task, .. } => match task.poll(&mut cx) {
                     Poll::Pending => (task.flushed_fetches() > 0, "LazyNode::expand"),
                     Poll::Ready(Err(e)) => {
+                        if let PendingNode::ScoutLazy {
+                            step: LazyStep::Prefetch(descriptor),
+                            row_range,
+                            satisfaction,
+                            retained_evidence,
+                            ..
+                        } = pending
+                        {
+                            // An optional open has no authority to fail a scan.
+                            // Put the original visit back for a normal demand open.
+                            self.frontier.retry_open(
+                                Scout {
+                                    row_range,
+                                    plan: Arc::new(Plan::Lazy(descriptor)),
+                                },
+                                satisfaction,
+                                retained_evidence,
+                            );
+                            self.frontier.finish_scout();
+                            return Ok(true);
+                        }
                         self.frontier.finish_scout();
                         return Err(e);
                     }
@@ -62,11 +83,15 @@ impl Worker {
                             row_range,
                             satisfaction,
                             retained_evidence,
-                            lazy_cache_meta,
+                            step,
                             ..
                         } = pending
                         else {
                             vortex_bail!("PendingNode variant mismatch");
+                        };
+                        let lazy_cache_meta = match step {
+                            LazyStep::Metadata | LazyStep::Prefetch(_) => None,
+                            LazyStep::Expand(cache) => cache,
                         };
                         self.check_scout_domain(&expanded, &row_range, &retained_evidence)
                             .inspect_err(|_| self.frontier.finish_scout())?;

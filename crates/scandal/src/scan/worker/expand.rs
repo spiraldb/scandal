@@ -233,6 +233,26 @@ impl Worker {
                 Ok(())
             }
             Plan::Lazy(lazy) => {
+                // Neither the node's summary nor its cache identity includes
+                // deletes supplied by the caller at expansion time.
+                let pending_deletes =
+                    self.planner.request.deletes.is_some() && self.is_lazy_root(lazy);
+                if !pending_deletes && lazy.discovery().is_some() {
+                    let speculative = is_lookahead && self.output.order_buffer().is_none();
+                    let pending = PendingNode::ScoutLazy {
+                        row_range: scout.row_range,
+                        satisfaction,
+                        retained_evidence,
+                        step: if speculative {
+                            LazyStep::Prefetch(Arc::clone(lazy))
+                        } else {
+                            LazyStep::Metadata
+                        },
+                        task: self.open_metadata(Arc::clone(lazy), speculative),
+                    };
+                    self.poll_pending_node_slot(pending, 0)?;
+                    return Ok(());
+                }
                 if lazy
                     .summarize(&AggRequest::row_count())
                     .and_then(|s| s.as_primitive_opt()?.as_::<u64>())
@@ -242,10 +262,6 @@ impl Worker {
                     self.frontier.finish_scout();
                     return Ok(());
                 }
-                // Neither the node's summary nor its cache identity includes
-                // deletes supplied by the caller at expansion time.
-                let pending_deletes =
-                    self.planner.request.deletes.is_some() && self.is_lazy_root(lazy);
                 if let Some(reqs) = self
                     .planner
                     .request
@@ -311,7 +327,7 @@ impl Worker {
                     row_range: scout.row_range,
                     satisfaction,
                     retained_evidence,
-                    lazy_cache_meta,
+                    step: LazyStep::Expand(lazy_cache_meta),
                     task,
                 };
                 let _ = self.poll_pending_node_slot(pending, 0)?;

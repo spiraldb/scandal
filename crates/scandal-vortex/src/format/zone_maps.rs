@@ -217,15 +217,21 @@ impl VortexFileNode {
         array.execute::<StructArray>(ctx)
     }
 
-    /// Reads the zone-map segment of every zoned top-level column in one batch.
+    /// Keep only zone maps from the footer tail and fetch missing maps in one batch.
     pub(super) async fn prefetch_zone_segments(
         footer: &Footer,
         object: ObjectId,
+        mut tail: FxHashMap<u32, BufferHandle>,
         io: &mut IoCx<'_>,
     ) -> VortexResult<FxHashMap<u32, BufferHandle>> {
+        let mut segments = FxHashMap::default();
         let wanted: Vec<(u32, ReadTarget)> = Self::zone_segment_ids(footer)?
             .into_iter()
             .filter_map(|raw_id| {
+                if let Some(handle) = tail.remove(&raw_id) {
+                    segments.insert(raw_id, handle);
+                    return None;
+                }
                 let spec = usize::try_from(raw_id)
                     .ok()
                     .and_then(|i| footer.segment_map().get(i))?;
@@ -242,12 +248,13 @@ impl VortexFileNode {
                 ))
             })
             .collect();
-        if wanted.is_empty() {
-            return Ok(FxHashMap::default());
+        drop(tail);
+        if !wanted.is_empty() {
+            let targets = wanted.iter().map(|&(_, target)| target);
+            let handles = io.submit_fetch(targets, Priority::Pioneer).wait().await?;
+            segments.extend(wanted.into_iter().map(|(id, _)| id).zip(handles));
         }
-        let targets = wanted.iter().map(|&(_, target)| target);
-        let handles = io.submit_fetch(targets, Priority::Pioneer).wait().await?;
-        Ok(wanted.into_iter().map(|(id, _)| id).zip(handles).collect())
+        Ok(segments)
     }
 
     /// Requests the zone-map segment of every zoned top-level column from `segments`.

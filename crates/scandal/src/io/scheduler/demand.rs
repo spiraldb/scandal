@@ -65,12 +65,22 @@ pub(super) enum EntryState {
 }
 
 pub(super) struct FetchWaiter {
+    /// The highest priority among live subscribers determines the credit
+    /// available to a queued transfer.
+    pub(super) priority: Priority,
     /// A device might be unable to satisfy a stronger sibling or hint.
     pub(super) alignment: Alignment,
     pub(super) session_id: SessionId,
     pub(super) scope_id: ScopeId,
     pub(super) request_id: IoRequestId,
     pub(super) sink: CompletionSink,
+}
+
+/// A one-shot cache interest. Announcements may piggyback on another
+/// transfer, whereas a prefetch may also start one.
+pub(super) struct Retainer {
+    pub scope: ScopeId,
+    pub prefetch: bool,
 }
 
 pub(super) struct DemandEntry {
@@ -80,7 +90,7 @@ pub(super) struct DemandEntry {
     pub(super) fetches: SmallVec<[FetchWaiter; 2]>,
     /// One-shot retaining scopes (`Announce` or `Prefetch`) keeping coalesced hits in `EntryState::Held`
     /// until the first `Fetch` from that scope consumes them.
-    pub(super) retainers: SmallVec<[ScopeId; 2]>,
+    pub(super) retainers: SmallVec<[Retainer; 2]>,
     /// Multi-consumer retaining scopes (`IoRequest::scope_retain`) keeping shared segments (e.g.
     /// multi-morsel column chunks, `Dict::values`, straddled `List` elements, zone stats) in
     /// `EntryState::Held` across sibling workers sharing one `IoScope` until budget-evicted or dropped.
@@ -88,6 +98,37 @@ pub(super) struct DemandEntry {
 }
 
 impl DemandEntry {
+    pub(super) fn retain(&mut self, hint: Retainer) {
+        match self.retainers.iter_mut().find(|r| r.scope == hint.scope) {
+            Some(previous) => previous.prefetch |= hint.prefetch,
+            None => self.retainers.push(hint),
+        }
+    }
+
+    pub(super) fn live_priority(&self) -> Option<Priority> {
+        self.fetches
+            .iter()
+            .map(|fetch| fetch.priority)
+            .min()
+            .or_else(|| {
+                self.retainers
+                    .iter()
+                    .any(|r| r.prefetch)
+                    .then_some(Priority::Prefetch)
+            })
+    }
+
+    /// A passive announcement and a speculative seed both need speculative
+    /// credit when they enlarge another subscriber's transfer.
+    pub(super) fn has_required_seed(&self) -> bool {
+        matches!(
+            self.state,
+            EntryState::Wanted {
+                seed_key: Some((Priority::Pioneer | Priority::Demand, _)),
+            }
+        )
+    }
+
     pub(super) fn has_consumers(&self) -> bool {
         !self.fetches.is_empty() || !self.retainers.is_empty() || !self.shared_scopes.is_empty()
     }

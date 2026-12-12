@@ -9,7 +9,7 @@ use vortex_error::VortexResult;
 
 use super::{FileFormat, FileSchema, FileSource, Layout, UnopenedFile};
 use crate::io::ObjectSpec;
-use crate::plan::{PartitionSource, Plan, ScanQuery};
+use crate::plan::{LazyNode, PartitionSource, Plan, ScanQuery};
 
 /// Immutable physical descriptors from a known snapshot. Both operations
 /// must be synchronous metadata lookups. A descriptor may point at another
@@ -44,7 +44,7 @@ impl Layout {
                 dtype: partitions.dtype,
             }),
             // File-relative deletes belong directly to this node.
-            1 => partitions.unopened(0),
+            1 => Arc::new(Plan::Lazy(partitions.unopened(0))),
             _ => Plan::from_partition_source(Arc::new(partitions)),
         };
         Self::from_directory(plan, count)
@@ -60,18 +60,22 @@ impl PartitionSource for CatalogPartitions {
         &self.dtype
     }
 
+    fn file_descriptor(&self, ordinal: usize) -> Option<Arc<dyn LazyNode>> {
+        Some(self.unopened(ordinal))
+    }
+
     fn materialize(&self, ordinal: usize, _query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
-        Ok(self.unopened(ordinal))
+        Ok(Arc::new(Plan::Lazy(self.unopened(ordinal))))
     }
 }
 
 impl CatalogPartitions {
-    fn unopened(&self, ordinal: usize) -> Arc<Plan> {
-        Arc::new(Plan::Lazy(Arc::new(UnopenedFile {
+    fn unopened(&self, ordinal: usize) -> Arc<dyn LazyNode> {
+        Arc::new(UnopenedFile {
             source: FileSource::Catalog(Arc::clone(&self.catalog), ordinal),
             dtype: self.dtype.clone(),
             rows: 0,
             schema: Some(self.schema),
-        })))
+        })
     }
 }

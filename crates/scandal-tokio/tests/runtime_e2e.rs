@@ -27,11 +27,13 @@
 mod runtime_suite {
     use scandal::format::ScanRequest;
     use std::future::poll_fn;
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::task::Poll;
+    use std::task::{Context, Poll, Wake, Waker};
 
     use bytes::Bytes;
+    use futures::Stream;
     use futures::future::{BoxFuture, try_join3};
     use parking_lot::RwLock;
     use rustc_hash::FxHashMap;
@@ -45,7 +47,7 @@ mod runtime_suite {
     };
     use scandal::plan::{
         ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers,
-        RowSet,
+        RowSet, col, lit, lt,
     };
     use scandal::scan::{OrderMode, Progress, Scan};
     use scandal::{HostMemoryAccountant, SegmentBudget};
@@ -961,7 +963,7 @@ mod runtime_suite {
         use vortex_array::scalar_fn::builtin::operators::CompareOperator;
         use vortex_array::validity::Validity;
         use vortex_buffer::Buffer;
-        use vortex_expr::{and, col, gt_eq, lit, lt};
+        use vortex_expr::{and, gt_eq};
 
         #[derive(Debug)]
         struct CountingI64Leaf {
@@ -1431,6 +1433,63 @@ mod runtime_suite {
             Ok(())
         })
     }
+
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn partition_stream_self_wakes_even_when_every_row_is_filtered() -> VortexResult<()> {
+        let runtime = ScanRuntime::new(4 * 1024 * 1024);
+        let payload = encode_i64_payload(1, 64 * 128);
+        let obj = runtime.register_memory_object(
+            ObjectSpec::new(
+                ObjectIdentity::named("mem://filtered_yield.bin"),
+                8,
+                None,
+                Some(payload.len() as u64),
+            ),
+            payload,
+        );
+        let (plan, _) = SingleI64Table::build_morsel_plan(obj, 64, 128);
+        let dtype = plan.dtype().clone();
+        let bp = Blueprint::compile(
+            &dtype,
+            Some(lt(col("val"), lit(0_i64)).bind(&dtype)?),
+            ColMask::from_indices(vec![FieldId(0)]),
+        )?;
+        let scan = Arc::new(runtime.open_scan(plan, Arc::new(bp), OrderMode::Unordered));
+        let mut stream =
+            scandal_tokio::ScanArrayStream::new(scan, Arc::clone(runtime.pump()), dtype)
+                .with_yield_next(false);
+        let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+        for turn in 0..128 {
+            let before = wakes.0.load(Ordering::SeqCst);
+            match Pin::new(&mut stream).poll_next(&mut cx) {
+                Poll::Pending => assert_eq!(wakes.0.load(Ordering::SeqCst), before + 1),
+                Poll::Ready(None) => {
+                    assert!(turn > 0, "one poll consumed the entire filtered scan");
+                    return Ok(());
+                }
+                Poll::Ready(Some(batch)) => {
+                    let rows = batch?.len();
+                    return Err(vortex_err!("unexpected filtered batch of {rows} rows"));
+                }
+            }
+        }
+        Err(vortex_err!("filtered scan failed to finish"))
+    }
+
     /// A synchronous driver lets a partition read and compute without ever returning `Pending`.
     /// `PartitionStream` must still yield to the executor (wake itself, return `Pending`) on its
     /// first poll and, with a zero yield interval, after every batch, or a sibling task parked in
@@ -1438,21 +1497,6 @@ mod runtime_suite {
     /// scanned everything.
     #[test]
     fn partition_stream_yields_before_first_batch_and_after_every_batch() -> VortexResult<()> {
-        use std::pin::Pin;
-        use std::task::{Context, Wake, Waker};
-
-        use futures::Stream;
-
-        struct CountingWaker(AtomicUsize);
-        impl Wake for CountingWaker {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-            fn wake_by_ref(self: &Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
         const MORSELS: usize = 16;
         const ROWS_PER_MORSEL: u64 = 1_024;
         let runtime = ScanRuntime::new(4 * 1024 * 1024);
