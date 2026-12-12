@@ -155,9 +155,9 @@ fn changed_retained_proof_skips_materialization_but_validates_seams() -> VortexR
         .with_skip_unselective_dynamic(false);
         let scan = Scan::builder(
             plan,
-            ScanRequest::new(Arc::new(blueprint)),
+            ScanSpec::new(Arc::new(blueprint)),
             OrderMode::RowOrdered,
-        )
+        )?
         .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
         .start();
         let result = collect_all_batches(&scan);

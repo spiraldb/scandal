@@ -8,7 +8,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use scandal::compile::Blueprint;
-use scandal::format::{OrderedScanHint, ScanNeeds, ScanRequest};
+use scandal::format::{OrderedScanHint, ScanNeeds, ScanSpec};
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, bound};
 use scandal::scan::{OrderMode, Scan};
@@ -61,7 +61,7 @@ fn ordered_verification_keeps_filter_page_evidence() -> VortexResult<()> {
         let filter = bound::gt_eq(bound::col("f", file.dtype().clone()), bound::lit(2_u64));
         let projection = ColMask::from_indices(vec![FieldId(0)]);
         let query = Blueprint::compile(file.dtype(), Some(filter), projection)?;
-        let request = ScanRequest::new(Arc::new(query)).with_needs(ScanNeeds {
+        let request = ScanSpec::new(Arc::new(query)).with_needs(ScanNeeds {
             ordered: Some(OrderedScanHint {
                 column: FieldId(0),
                 descending: false,
@@ -70,7 +70,16 @@ fn ordered_verification_keeps_filter_page_evidence() -> VortexResult<()> {
             }),
             ..ScanNeeds::default()
         });
-        let (plan, _, _) = run_sans_io(&scheduler, &bytes, file.plan_file(&request, &mut io))?;
+        let (plan, _, _) = run_sans_io(
+            &scheduler,
+            &bytes,
+            file.plan_file(
+                &request
+                    .clone()
+                    .into_request(scandal::compile::EvidenceEvaluator::default_session()),
+                &mut io,
+            ),
+        )?;
         assert_eq!(plan.plan.row_count(), 48);
         let Plan::Indexed { evidence, .. } = plan.plan.as_ref() else {
             return Err(vortex_err!("expected a single indexed row group"));
@@ -82,7 +91,7 @@ fn ordered_verification_keeps_filter_page_evidence() -> VortexResult<()> {
             request,
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
-        );
+        )?;
         let trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;
         assert_eq!(trace.payload, (32..48).collect::<Vec<_>>());
         assert_eq!(scan.telemetry().zones_pruned_static, 2);

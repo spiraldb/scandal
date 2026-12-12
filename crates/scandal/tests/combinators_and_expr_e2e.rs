@@ -51,7 +51,7 @@ use scandal::compile::{
     Blueprint, DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason,
     ZoneStats,
 };
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
     ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
@@ -510,10 +510,10 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
     )?);
     let scan_proj = Scan::open_with_scheduler(
         Arc::clone(&root_plan),
-        ScanRequest::new(bp_proj),
+        ScanSpec::new(bp_proj),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
-    );
+    )?;
     let (batches, pruned) = drive_scan_with_mem_io(&scan_proj, 2)?;
     assert_eq!(pruned, 1, "Partition B must be pruned statically");
     assert_eq!(
@@ -553,10 +553,10 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
     ));
     let scan_cnt = Scan::open_with_scheduler(
         root_plan,
-        ScanRequest::new(bp_cnt),
+        ScanSpec::new(bp_cnt),
         scheduler,
         OrderMode::Unordered,
-    );
+    )?;
     let mut w = scan_cnt.worker();
     for _ in 0..64 {
         if matches!(w.step()?, Progress::Done) {
@@ -821,10 +821,10 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
 
     let scan = Scan::open_with_scheduler(
         root_plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         scheduler,
         OrderMode::RowOrdered,
-    );
+    )?;
     let (batches, pruned) = drive_scan_with_mem_io(&scan, 4)?;
     assert_eq!(
         pruned, 2,
@@ -1182,10 +1182,10 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
     )?);
     let scan = Scan::open_with_scheduler(
         root_plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         scheduler,
         OrderMode::RowOrdered,
-    );
+    )?;
     let (batches, pruned) = drive_scan_with_mem_io(&scan, 2)?;
 
     assert_eq!(pruned, 1, "Morsel 0 must be pruned by falsify proof");
@@ -1460,10 +1460,10 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
     );
     let scan = Scan::open_with_scheduler(
         root_plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         scheduler,
         OrderMode::RowOrdered,
-    );
+    )?;
     let (batches, _) = drive_scan_with_mem_io(&scan, 2)?;
 
     assert_eq!(m_a_vals_reads.load(Ordering::Relaxed), 1);

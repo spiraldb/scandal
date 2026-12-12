@@ -14,12 +14,12 @@ impl Worker {
         elem_rows: RowSet,
         bufs: &ReadBuffers,
     ) -> VortexResult<()> {
-        let Some(cu) = self.planner.request.blueprint.compiled_unnest().cloned() else {
+        let Some(cu) = self.planner.request.blueprint().compiled_unnest().cloned() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
         let mut reqs = Vec::new();
         state.collect_reads_with_masks(
-            &self.planner.request.blueprint,
+            self.planner.request.blueprint(),
             &target.elements,
             &elem_rows,
             &cu.masks.elem_filter_masks,
@@ -44,7 +44,7 @@ impl Worker {
         if ReadGoal::Collect.needs_stage(&target.elements, &cu.masks.elem_filter_masks) {
             let mut uncached = Vec::new();
             state.collect_uncached_nested_nodes(
-                &self.planner.request.blueprint,
+                self.planner.request.blueprint(),
                 &target.elements,
                 &elem_rows,
                 &cu.masks.elem_filter_masks,
@@ -66,7 +66,7 @@ impl Worker {
             }
         }
         let kind = if state.has_ready_unresolved_lists(
-            &self.planner.request.blueprint,
+            self.planner.request.blueprint(),
             &target.elements,
             &elem_rows,
             &cu.masks.elem_filter_masks,
@@ -111,14 +111,14 @@ impl Worker {
         bufs: &ReadBuffers,
         check_missing_reads: bool,
     ) -> VortexResult<()> {
-        let Some(cu) = self.planner.request.blueprint.compiled_unnest().cloned() else {
+        let Some(cu) = self.planner.request.blueprint().compiled_unnest().cloned() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
 
         let parent_has_lists = !cu.masks.parent_masks.is_empty()
             && !final_plan.surviving_parent_rows.is_empty()
             && state.has_ready_unresolved_lists(
-                &self.planner.request.blueprint,
+                self.planner.request.blueprint(),
                 &state.lease.plan,
                 &final_plan.surviving_parent_rows,
                 &cu.masks.parent_masks,
@@ -128,7 +128,7 @@ impl Worker {
         let elem_has_lists = !cu.masks.elem_remaining_project_masks.is_empty()
             && !final_plan.final_elem_rows.is_empty()
             && state.has_ready_unresolved_lists(
-                &self.planner.request.blueprint,
+                self.planner.request.blueprint(),
                 &target.elements,
                 &final_plan.final_elem_rows,
                 &cu.masks.elem_remaining_project_masks,
@@ -152,7 +152,7 @@ impl Worker {
             let mut reqs = Vec::new();
             super::unnest::collect_unnest_project_reads(
                 &state,
-                &self.planner.request.blueprint,
+                self.planner.request.blueprint(),
                 &state.lease.plan,
                 &target,
                 &final_plan,
@@ -176,7 +176,7 @@ impl Worker {
         let mut uncached_nested = Vec::new();
         if !cu.masks.parent_masks.is_empty() && !final_plan.surviving_parent_rows.is_empty() {
             state.collect_uncached_nested_nodes(
-                &self.planner.request.blueprint,
+                self.planner.request.blueprint(),
                 &state.lease.plan,
                 &final_plan.surviving_parent_rows,
                 &cu.masks.parent_masks,
@@ -188,7 +188,7 @@ impl Worker {
             && !final_plan.final_elem_rows.is_empty()
         {
             state.collect_uncached_nested_nodes(
-                &self.planner.request.blueprint,
+                self.planner.request.blueprint(),
                 &target.elements,
                 &final_plan.final_elem_rows,
                 &cu.masks.elem_remaining_project_masks,

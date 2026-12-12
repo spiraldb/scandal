@@ -31,7 +31,7 @@ use scandal::cache::{
     SecondHitPolicy,
 };
 use scandal::compile::Blueprint;
-use scandal::format::{FileFormat, ScanRequest};
+use scandal::format::{FileFormat, ScanSpec};
 use scandal::host::HostIoDriver;
 use scandal::plan::{
     AggRequest, BoundExpression, Emit, IoCx, NumericalAggregateOpts, col, lit, lt,
@@ -254,10 +254,10 @@ async fn run_scan_once(
 
     let mut builder = Scan::builder_with_scheduler(
         Arc::clone(plan),
-        ScanRequest::new(Arc::clone(bp)),
+        ScanSpec::new(Arc::clone(bp)),
         Arc::clone(&sched),
         OrderMode::Unordered,
-    )
+    )?
     .with_session(vx_session.clone());
     if let Some(kv_cache) = kv {
         builder = builder.with_kv_cache(Arc::clone(kv_cache));

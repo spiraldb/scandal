@@ -7,7 +7,7 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use scandal::compile::Blueprint;
-use scandal::format::{FileFormat, ScanRequest};
+use scandal::format::{FileFormat, ScanRequest, ScanSpec};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::LazyNode;
@@ -150,10 +150,10 @@ impl Fixture {
         let session = DuckDbSession::new();
         let scan = Scan::builder_with_scheduler(
             plan,
-            ScanRequest::new(blueprint),
+            ScanSpec::new(blueprint),
             Arc::clone(&self.scheduler),
             OrderMode::RowOrdered,
-        )
+        )?
         .with_session(session.clone())
         .start();
         let mut worker = scan.worker();

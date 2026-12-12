@@ -137,11 +137,14 @@ impl IndexedPruneDriver {
         while c_idx < self.request.open_conjuncts().len() {
             if let Some(proof) = &self.request.open_conjuncts()[c_idx].falsify_proof {
                 let ev = Arc::clone(&self.evidence);
-                let arg = (proof.clone(), self.bounds.clone());
-                let task = NodeTask::new(ev, arg, scheduler, |src, (pf, bnds), io_cx| {
+                let arg = (
+                    proof.clone(),
+                    self.bounds.clone(),
+                    self.request.session().clone(),
+                );
+                let task = NodeTask::new(ev, arg, scheduler, |src, (pf, bnds, session), io_cx| {
                     Box::pin(async move {
-                        let mut exec_ctx =
-                            ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+                        let mut exec_ctx = ExecutionCtx::new(session.clone());
                         EvidenceEvaluator::eval_compiled_proof(pf, src, bnds, io_cx, &mut exec_ctx)
                             .await
                     })

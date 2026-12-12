@@ -969,7 +969,6 @@ pub struct ParquetLazyFileNode {
     exact_rows: bool,
     dtype: DType,
     session: VortexSession,
-    expected_workers: Option<usize>,
 }
 
 impl ParquetLazyFileNode {
@@ -1003,7 +1002,6 @@ impl ParquetLazyFileNode {
             exact_rows: false,
             dtype,
             session,
-            expected_workers: None,
         }
     }
 
@@ -1027,7 +1025,6 @@ impl ParquetLazyFileNode {
             row_count,
             dtype,
             session,
-            expected_workers: None,
         }
     }
 
@@ -1045,7 +1042,6 @@ impl ParquetLazyFileNode {
             exact_rows: false,
             dtype,
             session,
-            expected_workers: None,
         }
     }
 
@@ -1060,17 +1056,6 @@ impl ParquetLazyFileNode {
     #[must_use]
     pub fn with_object_identity_opt(mut self, identity: Option<ObjectIdentity>) -> Self {
         self.object_identity = identity;
-        self
-    }
-
-    /// Sets the expected worker count used for row-group splitting during expansion.
-    #[must_use]
-    pub const fn with_expected_workers(mut self, expected_workers: usize) -> Self {
-        self.expected_workers = Some(if expected_workers == 0 {
-            1
-        } else {
-            expected_workers
-        });
         self
     }
 }
@@ -1133,12 +1118,6 @@ impl LazyNode for ParquetLazyFileNode {
                     self.dtype
                 );
             }
-            let tuned = self.expected_workers.map(|workers| {
-                let mut tuning = request.tuning.clone();
-                tuning.expected_workers = workers;
-                request.clone().with_tuning(tuning)
-            });
-            let request = tuned.as_ref().unwrap_or(request);
             let plan = file
                 .plan_bound(
                     self.object_id,

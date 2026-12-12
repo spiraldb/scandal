@@ -51,7 +51,7 @@ impl ParquetFile {
     }
 
     fn builder(&self, object: ObjectId, request: &ScanRequest) -> ParquetPlanBuilder {
-        let (needs, tuning) = (&request.needs, &request.tuning);
+        let (needs, tuning) = (request.needs(), request.tuning());
         let blueprint = request.blueprint();
         let one_zone = tuning.zone_aggregation || needs.ordered.is_some();
         let skip_runtime_zones = needs.dynamic_zone_cols.is_empty()
@@ -70,7 +70,7 @@ impl ParquetFile {
             .with_dynamic_zone_cols(needs.dynamic_zone_cols.clone())
             .with_skip_runtime_zone_index(skip_runtime_zones)
             .with_file_len(self.file_len)
-            .with_file_deletes(request.deletes.clone());
+            .with_file_deletes(request.deletes().cloned());
         if let Some(ordered) = needs.ordered {
             builder = if ordered.fine_zones {
                 builder.with_sorted_key_col(ordered.column)
@@ -95,7 +95,7 @@ impl ParquetFile {
     /// The projected columns plus every column the needs ask zone evidence on.
     pub(super) fn open_cols(&self, request: &ScanRequest) -> ColMask {
         let total = request.physical_columns();
-        let zone_cols = &request.needs.dynamic_zone_cols;
+        let zone_cols = &request.needs().dynamic_zone_cols;
         if zone_cols.is_empty() {
             return total;
         }
@@ -122,7 +122,7 @@ impl ParquetFile {
     /// independent of permission to compact rows while opening the file.
     fn membership_leaves(&self, request: &ScanRequest) -> Vec<usize> {
         let dynamic = request
-            .needs
+            .needs()
             .dynamic_zone_cols
             .iter()
             .filter_map(|&field| ParquetBloomStore::leaf(&self.schema_map, field));
@@ -198,7 +198,7 @@ impl ParquetFile {
             (self.zones_outside(&open_rgs), 0)
         };
         let fold_zones =
-            prune && request.tuning.zone_aggregation && !request.requires_field_tables();
+            prune && request.tuning().zone_aggregation && !request.requires_field_tables();
         // Page cuts remain useful to the worker even when the file's
         // physical coordinates must survive lowering unchanged.
         let builder = if fold_zones || (!prune && predicates.is_empty()) {
@@ -275,7 +275,7 @@ impl ParquetFile {
     /// Prefer newly read page indexes, falling back to the resident ones
     /// only for a plan of every row group in file order.
     fn file_zones(&self, request: &ScanRequest, planned: Option<Self>) -> Option<Self> {
-        if request.needs.finest_zones.is_empty() {
+        if request.needs().finest_zones.is_empty() {
             return None;
         }
         Some(planned.unwrap_or_else(|| self.clone()))

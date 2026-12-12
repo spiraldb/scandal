@@ -18,7 +18,6 @@ use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use scandal::plan::FieldId;
-use scandal::scan::OrderMode;
 use vortex_array::dtype::DType;
 use vortex_expr::Expression;
 
@@ -153,24 +152,19 @@ impl ScandalGroupByExec {
 
         let extra_dict_cols: Vec<FieldId> = self.key_col.into_iter().collect();
 
-        let opened = self
-            .source
-            .open_plan_for_custom_blueprint(
-                &zone_cols,
-                &extra_dict_cols,
-                self.output_partitions,
-                &OpenTimeDynamicPruning::default(),
-                |dtype, preds| {
-                    self.source
-                        .compile_aggregates(dtype, preds, &self.aggs, Some(&self.key_expr))
-                },
-            )
-            .await?;
+        let opened = self.source.open_plan_for_custom_blueprint(
+            &zone_cols,
+            &extra_dict_cols,
+            self.output_partitions,
+            &OpenTimeDynamicPruning::default(),
+            |dtype, preds| {
+                self.source
+                    .compile_aggregates(dtype, preds, &self.aggs, Some(&self.key_expr))
+            },
+        )?;
 
-        let scan = opened
-            .scan_builder(&self.source, OrderMode::Unordered)?
-            .start();
-        Ok(SharedScanState::new(Arc::new(scan), opened.io, None))
+        let scan = opened.builder.start();
+        Ok(SharedScanState::new(Arc::new(scan), opened.io))
     }
 
     fn clone_for_stream(&self) -> Self {

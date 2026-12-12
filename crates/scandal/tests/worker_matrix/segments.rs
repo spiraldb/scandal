@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::plan::{Plan, RowIdLeaf, RowSet, gt, lit, lt, or, root};
 use scandal::scan::{OrderMode, Progress, Scan};
 use scandal::split::ResolvedDeleteSource;
@@ -31,7 +31,7 @@ fn ordered_groups_survive_independent_partitioning_and_filtering() -> VortexResu
             ]))),
         });
         let keep = or(lt(root(), lit(7_u64)), gt(root(), lit(14_u64))).bind(&ID)?;
-        let request = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, Some(keep))));
+        let request = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, Some(keep))));
         for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
             let mut expected = vec![
                 vec![0, 1],
@@ -48,10 +48,9 @@ fn ordered_groups_survive_independent_partitioning_and_filtering() -> VortexResu
             }
             for host in [Host::Tokio, Host::Fixed] {
                 for peers in [1, 3] {
-                    let scan = Scan::builder(Arc::clone(&plan), request.clone(), mode)
-                        .with_output_segments(widths.into_iter())?
+                    let scan = Scan::builder(Arc::clone(&plan), request.clone(), mode)?
                         .with_expected_workers(peers)
-                        .start();
+                        .start_segments(widths.into_iter())?;
                     let mut ctx = ExecutionCtx::new(scan.session().clone());
                     let mut actual = Vec::new();
                     for batch in host.run(&scan, (0..peers).map(|_| Rendezvous::Solo).collect()) {
@@ -82,11 +81,10 @@ fn one_lease_keeps_its_remaining_segments_available_to_a_replacement_worker() ->
     let width = 65_536;
     let scan = Scan::builder(
         RowIdLeaf::new(0, width).into_plan(),
-        ScanRequest::new(Arc::new(Blueprint::project_all(&ID, None))),
+        ScanSpec::new(Arc::new(Blueprint::project_all(&ID, None))),
         OrderMode::Reverse,
-    )
-    .with_output_segments((0..width).map(|_| 1))?
-    .start();
+    )?
+    .start_segments((0..width).map(|_| 1))?;
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     for position in 0..3 {
         let mut worker = scan.worker();

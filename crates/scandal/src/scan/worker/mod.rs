@@ -453,8 +453,8 @@ impl Worker {
         priority_order: Option<PriorityOrder>,
         root: &Plan,
     ) -> Self {
-        let blueprint = &work.request.blueprint;
-        let session = work.session.clone();
+        let blueprint = work.request.blueprint();
+        let session = work.request.session().clone();
         let worker_idx = work.active_workers.fetch_add(1, Ordering::AcqRel);
         let deque = work.steal_pool.register();
         let io_session = work.io_scope.session();
@@ -493,7 +493,7 @@ impl Worker {
             io_dirty: false,
             scheduling: RunScheduler::default(),
             bindings: Arc::new(LeaseBindings {
-                blueprint: Arc::clone(&work.request.blueprint),
+                blueprint: Arc::clone(work.request.blueprint()),
                 canonical_slots: Arc::clone(&work.canonical_slots),
                 ewma: Arc::clone(&work.ewma),
                 dict_filter_cache: Arc::clone(&work.dict_filter_cache),
@@ -524,7 +524,7 @@ impl Worker {
 
     pub(super) fn refresh_all_dynamic_proofs(&mut self) {
         self.planner.refresh(
-            &self.shared.session,
+            self.shared.request.session(),
             &mut self.exec_ctx,
             |idx, generation| {
                 self.bindings.ewma.advance_dyn_gen(idx, generation);
@@ -585,7 +585,7 @@ impl Worker {
 
     #[inline]
     fn ensure_satisfaction_len(&self, sat: &mut SatisfactionVec) {
-        let want = self.planner.request.blueprint.conjuncts.len();
+        let want = self.planner.request.blueprint().conjuncts.len();
         if sat.len() < want {
             sat.resize(want, ConjunctSatisfaction::None);
         }
@@ -616,7 +616,7 @@ impl Worker {
 
     #[inline]
     fn is_past_limit_cutoff(&self, row_start: u64) -> bool {
-        if self.planner.request.blueprint.is_unnest() {
+        if self.planner.request.blueprint().is_unnest() {
             // Under `Emit::Unnest`, parent row ordinals do not 1:1 bound unnested output rows
             // (early parent rows can unnest to 0 rows), so disable speculative parent cutoff.
             return self.shared.output.is_done();
@@ -640,7 +640,7 @@ impl Worker {
         if total == 0 {
             return Ok(());
         }
-        if self.planner.request.blueprint.is_unnest() {
+        if self.planner.request.blueprint().is_unnest() {
             if let Some(chunked) = arr.as_opt::<Chunked>() {
                 let mut rem = total;
                 for sub_chunk in chunked.chunks() {
@@ -1018,7 +1018,7 @@ impl Worker {
         match step {
             Step::Batch(arr) => Ok(Progress::Batch(arr)),
             Step::Compute(work) => {
-                let mut ctx = ExecutionCtx::new(self.shared.session.clone());
+                let mut ctx = ExecutionCtx::new(self.shared.request.session().clone());
                 let res = work
                     .execute_with(&mut ctx)
                     .map_err(|err| self.fail_operation(err))?;
@@ -1037,9 +1037,6 @@ impl Worker {
 
     fn poll_inner(&mut self) -> VortexResult<Option<Step>> {
         let mut fuel = dispatch::PLANNING_QUANTUM;
-        if let Some(message) = self.shared.binding_error {
-            vortex_error::vortex_bail!("{message}");
-        }
         self.agg_state.check_valid()?;
 
         if self.shared.cancelled.load(Ordering::Acquire) {
@@ -1693,7 +1690,7 @@ impl Worker {
                         Ok(None)
                     }
                     DecodedOutput::AggregateBatch(agg_arr, position) => {
-                        let bp = Arc::clone(&self.planner.request.blueprint);
+                        let bp = Arc::clone(self.planner.request.blueprint());
                         let reqs = bp.aggregates();
                         self.reduce_ready(&position, None, |state, ctx| {
                             state.fold_inputs(&agg_arr, reqs, ctx)
@@ -1752,7 +1749,7 @@ impl Worker {
                             .push(PipelineSlot::ReadyCompute { work, est_bytes });
                         return Ok(None);
                     }
-                    let bp = Arc::clone(&self.planner.request.blueprint);
+                    let bp = Arc::clone(self.planner.request.blueprint());
                     let batch = self.reduce(
                         &position,
                         result_cache.map(|rc| (rc, agg_arr.row_count())),
@@ -1784,7 +1781,7 @@ impl Worker {
                             remaining: None, ..
                         } => {
                             if self.ready_batches.is_empty()
-                                && (!self.planner.request.blueprint.is_unnest()
+                                && (!self.planner.request.blueprint().is_unnest()
                                     || arr.len() <= self.unnest_chunk_max_rows())
                             {
                                 return Ok(Some(arr));
@@ -1855,7 +1852,7 @@ impl Worker {
                         self.shared.telemetry.mark_cancelled_early();
                     }
                     let take_usize = usize::try_from(claimed).unwrap_or(arr.len());
-                    if self.planner.request.blueprint.is_unnest() {
+                    if self.planner.request.blueprint().is_unnest() {
                         return Ok(Some(super::unnest::slice_unnest_batch(
                             &arr,
                             0..take_usize,
@@ -2191,9 +2188,9 @@ impl Worker {
             return Ok(());
         }
         let order = self.bindings.ewma.ordered_conjuncts_with_priors(
-            self.planner.request.blueprint.conjuncts.len(),
+            self.planner.request.blueprint().conjuncts.len(),
             0,
-            &self.planner.request.blueprint.conjunct_priors,
+            &self.planner.request.blueprint().conjunct_priors,
         );
         let active_rows = state.lease.live_rows.clone();
         self.advance_filter_step(state, order.to_vec(), 0, active_rows, bufs)

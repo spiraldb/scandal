@@ -8,11 +8,11 @@
 //! [`BoundExpression`], [`ScalarFnVTable`], [`AggregateFnRef`], [`FieldMask`], and
 //! [`BufferHandle`](vortex_array::buffer::BufferHandle).
 //!
-//! Freeze a [`format::Directory`] into a [`Layout`] to share format metadata.
-//! [`Layout::plan`] binds a query and ordering to that snapshot. Each
-//! [`ScanPlan::start`] creates an independent [`Scan`] on a host scheduler.
-//! The host drives its workers and completes reads. Hosts with an already
-//! expanded tree enter the same driver at [`Scan::open_with_scheduler`].
+//! An engine supplies a root [Plan], a [ScanSpec] and host resources to
+//! [Scan::builder_with_scheduler]. Binding validates the original physical
+//! domain before a worker can discover, compact or publish any rows.
+//! [Layout::plan] accepts the same query for reusable metadata. Each
+//! [ScanPlan::start] allocates a fresh execution over the shared root.
 
 #![allow(
     clippy::absolute_paths,
@@ -84,7 +84,7 @@ pub use cache::{
     decode_aggregate_partials, decode_array, decode_row_set, encode_aggregate_partials,
     encode_array, encode_row_set,
 };
-pub use format::Layout;
+pub use format::{Layout, ScanSpec};
 pub use io::{
     ByteRead, Completion, DeviceId, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
     IoScope, IoSession, MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead,

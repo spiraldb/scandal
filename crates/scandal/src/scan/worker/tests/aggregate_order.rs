@@ -84,10 +84,10 @@ impl Siblings {
         let query = Blueprint::compile_aggregates(None, measures);
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanRequest::new(Arc::new(query)),
+            ScanSpec::new(Arc::new(query)),
             Arc::clone(&self.scheduler),
             OrderMode::Unordered,
-        );
+        )?;
         let mut worker = scan.worker();
         let mut pending = Vec::new();
         let mut completed = Vec::new();
@@ -155,10 +155,10 @@ fn floating_sum_permission_releases_the_suffix_while_the_prefix_is_blocked() -> 
             .with_reorderable_aggregates(|r| parallel && r.is_floating_sum());
         let scan = Scan::open_with_scheduler(
             Plan::from_partitions(dtype, vec![part(io.early, 0.25_f64), part(io.late, 0.5)]),
-            ScanRequest::new(Arc::new(query)),
+            ScanSpec::new(Arc::new(query)),
             io.scheduler.clone(),
             OrderMode::Unordered,
-        );
+        )?;
         let mut worker = scan.worker();
         let mut pending = Vec::new();
         let mut completed = 0;
@@ -281,11 +281,7 @@ fn selector_scan(plan: Arc<Plan>) -> Scan {
     let mut measures = selectors_and_max(plan.dtype());
     measures.push(AggRequest::row_count());
     let query = Blueprint::compile_aggregates(None, measures);
-    Scan::open(
-        plan,
-        ScanRequest::new(Arc::new(query)),
-        OrderMode::Unordered,
-    )
+    Scan::open(plan, ScanSpec::new(Arc::new(query)), OrderMode::Unordered).expect("valid scan")
 }
 
 fn expected(rows: u64) -> [Scalar; 4] {
@@ -390,9 +386,10 @@ fn checked_sum_scan(parts: Vec<Arc<Plan>>) -> Scan {
     let query = Blueprint::compile_aggregates(None, vec![sum]);
     Scan::open(
         Plan::from_partitions(dtype, parts),
-        ScanRequest::new(Arc::new(query)),
+        ScanSpec::new(Arc::new(query)),
         OrderMode::Unordered,
     )
+    .expect("valid scan")
 }
 
 fn assert_sum_overflow(result: VortexResult<Vec<Scalar>>) {
@@ -498,9 +495,9 @@ fn checked_sum_releases_manifest_grant_before_nested_files() -> VortexResult<()>
     let query = Blueprint::compile_aggregates(None, vec![sum]);
     let scan = Scan::builder(
         manifest,
-        ScanRequest::new(Arc::new(query)),
+        ScanSpec::new(Arc::new(query)),
         OrderMode::Unordered,
-    )
+    )?
     .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
     .start();
     let mut worker = scan.worker();
@@ -610,7 +607,7 @@ fn failed_compute_invalidates_all_workers() -> VortexResult<()> {
     for scan in final_sums() {
         let mut owner = scan.worker();
         let mut peer = scan.worker();
-        let mut ctx = ExecutionCtx::new(owner.shared.session.clone());
+        let mut ctx = ExecutionCtx::new(owner.shared.request.session().clone());
         assert!(owner.drive(&mut ctx, &mut RejectCompute).is_err());
         assert!(owner.take_agg_state().is_err());
         drop(owner);

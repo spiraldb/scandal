@@ -94,10 +94,10 @@ fn strongest_zone_runs_first_without_rescoring_sibling_partitions() -> VortexRes
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scan = Scan::builder_with_scheduler(
             input,
-            ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
+            ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
-        )
+        )?
         .with_priority_order(
             PriorityOrder::descending(col("x").bind(&dtype)?).with_min_zone_rows(1),
         )
@@ -125,9 +125,9 @@ fn selected_lazy_partition_cannot_renumber_its_survivors() -> VortexResult<()> {
         });
         let scan = Scan::open(
             input,
-            ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
+            ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))),
             order,
-        );
+        )?;
         let Err(err) = collect_all_batches(&scan) else {
             panic!("applied a positional mask after compaction");
         };
@@ -229,10 +229,10 @@ fn ranked_claims_bound_startup_and_visit_unknowns_once_across_windows() -> Vorte
             let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
             let builder = Scan::builder_with_scheduler(
                 input,
-                ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
+                ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))),
                 scheduler.clone(),
                 OrderMode::Unordered,
-            )
+            )?
             .with_priority_order(PriorityOrder::descending(col("x").bind(&dtype)?));
             let limited = count == 1_000_000_000;
             let scan = if limited {
@@ -305,10 +305,10 @@ fn ranked_window_handoff_releases_the_only_file_grant() -> VortexResult<()> {
         .collect();
     let scan = Scan::builder_with_scheduler(
         Plan::try_from_partitions(dtype.clone(), files)?,
-        ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
+        ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))),
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
         OrderMode::Unordered,
-    )
+    )?
     .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
     .with_priority_order(PriorityOrder::descending(col("x").bind(&dtype)?))
     .with_expected_workers(2)
@@ -425,10 +425,10 @@ fn ranked_resident_zones_bound_startup_like_partition_summaries() -> VortexResul
             let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
             let builder = Scan::builder_with_scheduler(
                 input,
-                ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
+                ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))),
                 scheduler.clone(),
                 OrderMode::Unordered,
-            )
+            )?
             .with_priority_order(PriorityOrder::descending(key).with_min_zone_rows(1));
             let scan = if limited {
                 builder.with_row_limit(1)
@@ -520,10 +520,10 @@ fn ranked_ragged_zones_preserve_sparse_physical_rows_across_windows() -> VortexR
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scan = Scan::builder_with_scheduler(
         input,
-        ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
+        ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))),
         scheduler.clone(),
         OrderMode::Unordered,
-    )
+    )?
     .with_priority_order(PriorityOrder::descending(key).with_min_zone_rows(1))
     .start();
     let mut rows = drain_scan_i64(&scan, &scheduler)?;
@@ -596,10 +596,10 @@ fn billion_indexed_positions_start_with_and_without_a_pending_threshold() -> Vor
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scan = Scan::builder_with_scheduler(
             input,
-            ScanRequest::new(Arc::new(query)),
+            ScanSpec::new(Arc::new(query)),
             scheduler.clone(),
             OrderMode::Unordered,
-        )
+        )?
         .with_priority_order(PriorityOrder::descending(key).with_min_zone_rows(1))
         .with_row_limit(1)
         .start();

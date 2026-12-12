@@ -229,10 +229,10 @@ impl VortexV3DataSource {
             let plan = VortexLazyTableFile::build_table_plan(lazy_files, self.dtype.clone());
             let mut builder = Scan::builder_with_scheduler(
                 plan,
-                scandal::format::ScanRequest::new(blueprint),
+                scandal::format::ScanSpec::new(blueprint),
                 scheduler,
                 OrderMode::Unordered,
-            )
+            )?
             .with_session(self.session.clone());
             if let Some(limit) = scan_request.limit {
                 builder = builder.with_row_limit(limit);
@@ -458,10 +458,10 @@ impl Partition for VortexV3OrderedFilePartition {
         };
         let mut builder = Scan::builder_with_scheduler(
             plan,
-            scandal::format::ScanRequest::new(self.blueprint),
+            scandal::format::ScanSpec::new(self.blueprint),
             scheduler,
             order_mode,
-        )
+        )?
         .with_session(self.session);
         if let Some(limit) = self.limit {
             builder = builder.with_row_limit(limit);

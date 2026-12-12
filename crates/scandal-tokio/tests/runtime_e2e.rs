@@ -25,7 +25,7 @@
 )]
 
 mod runtime_suite {
-    use scandal::format::ScanRequest;
+    use scandal::format::ScanSpec;
     use std::future::poll_fn;
     use std::pin::Pin;
     use std::sync::Arc;
@@ -425,7 +425,7 @@ mod runtime_suite {
         blueprint: Arc<Blueprint>,
         partitions: usize,
     ) -> VortexResult<Vec<i64>> {
-        let scan = Arc::new(runtime.open_scan(plan, blueprint, OrderMode::Unordered));
+        let scan = Arc::new(runtime.open_scan(plan, blueprint, OrderMode::Unordered)?);
         let mut futs = Vec::with_capacity(partitions);
         for _ in 0..partitions {
             let rt = Arc::clone(runtime);
@@ -579,7 +579,7 @@ mod runtime_suite {
                     SingleI64Table::build_morsel_plan(obj_id, MORSELS, ROWS_PER_MORSEL);
                 let scan = Arc::new(
                     runtime
-                        .scan_builder(plan, bp, OrderMode::RowOrdered)
+                        .scan_builder(plan, bp, OrderMode::RowOrdered)?
                         .with_row_limit(10)
                         .start(),
                 );
@@ -596,7 +596,7 @@ mod runtime_suite {
             {
                 let (plan, bp) =
                     SingleI64Table::build_morsel_plan(obj_id, MORSELS, ROWS_PER_MORSEL);
-                let scan = Arc::new(runtime.open_scan(plan, bp, OrderMode::Unordered));
+                let scan = Arc::new(runtime.open_scan(plan, bp, OrderMode::Unordered)?);
                 let vals = drive_worker_values(&runtime, Arc::clone(&scan), Some(1)).await?;
                 vortex_ensure!(!vals.is_empty(), "Expected at least one batch before drop");
                 scan.cancel();
@@ -1106,12 +1106,8 @@ mod runtime_suite {
         )?);
 
         let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let scan = Scan::open_with_scheduler(
-            root_plan,
-            ScanRequest::new(bp),
-            sched,
-            OrderMode::RowOrdered,
-        );
+        let scan =
+            Scan::open_with_scheduler(root_plan, ScanSpec::new(bp), sched, OrderMode::RowOrdered)?;
         let mut worker = scan.worker();
         let mut exec_ctx = scan.session().create_execution_ctx();
         let mut out_vals = Vec::new();
@@ -1466,7 +1462,7 @@ mod runtime_suite {
             Some(lt(col("val"), lit(0_i64)).bind(&dtype)?),
             ColMask::from_indices(vec![FieldId(0)]),
         )?;
-        let scan = Arc::new(runtime.open_scan(plan, Arc::new(bp), OrderMode::Unordered));
+        let scan = Arc::new(runtime.open_scan(plan, Arc::new(bp), OrderMode::Unordered)?);
         let mut stream =
             scandal_tokio::ScanArrayStream::new(scan, Arc::clone(runtime.pump()), dtype)
                 .with_yield_next(false);
@@ -1512,7 +1508,7 @@ mod runtime_suite {
             payload,
         );
         let (plan, bp) = SingleI64Table::build_morsel_plan(obj, MORSELS, ROWS_PER_MORSEL);
-        let scan = Arc::new(runtime.open_scan(plan, bp, OrderMode::Unordered));
+        let scan = Arc::new(runtime.open_scan(plan, bp, OrderMode::Unordered)?);
         let mut stream = scandal_tokio::ScanArrayStream::new(
             scan,
             Arc::clone(runtime.pump()),

@@ -12,7 +12,7 @@ use vortex_mask::Mask;
 impl Worker {
     #[inline]
     pub(super) fn current_dyn_gens(&self) -> SmallVec<[u64; 4]> {
-        (0..self.planner.request.blueprint.conjuncts.len())
+        (0..self.planner.request.blueprint().conjuncts.len())
             .map(|c_idx| self.conjunct_dyn_gen(c_idx))
             .collect()
     }
@@ -37,7 +37,7 @@ impl Worker {
 
         self.refresh_all_dynamic_proofs();
         let mut combined: Option<Mask> = None;
-        let num_conjuncts = self.planner.request.blueprint.conjuncts.len();
+        let num_conjuncts = self.planner.request.blueprint().conjuncts.len();
         let mut batch = ProofBatch::new(zones.source.as_ref(), &zones.bounds, num_conjuncts > 1);
         for c_idx in 0..num_conjuncts {
             let Some(proof) = self

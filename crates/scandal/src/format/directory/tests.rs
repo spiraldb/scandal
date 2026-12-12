@@ -10,7 +10,7 @@ use vortex_error::VortexResult;
 
 use super::{Directory, KeepOpened};
 use crate::compile::Blueprint;
-use crate::format::{FileFormat, ScanRequest, ScanTuning};
+use crate::format::{FileFormat, ScanRequest, ScanSpec, ScanTuning};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::plan::{IoCx, LazyNode, Plan, RowSet};
 use crate::scan::{OrderMode, Progress};
@@ -55,7 +55,7 @@ impl LazyNode for StubFile {
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.workers
-            .store(request.tuning.expected_workers, Ordering::Relaxed);
+            .store(request.tuning().expected_workers, Ordering::Relaxed);
         let plan = Arc::new(Plan::Empty {
             dtype: self.dtype.clone(),
         });
@@ -106,7 +106,8 @@ fn expand(plan: &Arc<Plan>, kept: &Arc<CountKept>) -> VortexResult<Arc<Plan>> {
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
-    let mut request = ScanRequest::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
+    let request = ScanSpec::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
+    let mut request = request.into_request(crate::compile::EvidenceEvaluator::default_session());
     request.keep_opened = Some(Arc::clone(kept) as Arc<dyn KeepOpened>);
     plan.expand_files(&request, &mut io, 4)
         .now_or_never()
@@ -127,10 +128,7 @@ fn direct_and_reusable_roots_validate_schema_extent_and_lifetime() -> VortexResu
     let layout = Directory::new(dtype.clone())
         .opened(opened(dtype.clone(), 1, true))
         .into_layout()?;
-    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
-    let child = request.for_file(&dtype, true);
-    assert!(!child.allows_open_pruning());
-    assert!(layout.plan(child, OrderMode::Unordered).is_err());
+    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
     layout.plan(request, OrderMode::Unordered)?;
 
     let transient = || Directory::new(dtype.clone()).opened(opened(dtype.clone(), 1, false));
@@ -164,7 +162,7 @@ fn lazy_partitioning_uses_each_executions_worker_count() -> VortexResult<()> {
         .opened(file.clone())
         .into_layout()?;
     let request =
-        ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))).with_tuning(ScanTuning {
+        ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))).with_tuning(ScanTuning {
             expected_workers: 3,
             ..Default::default()
         });
@@ -203,7 +201,7 @@ fn layout_releases_each_execution_cache_independently() -> VortexResult<()> {
         .unopened(ObjectSpec::nvme("f", None), format)
         .into_layout()?;
 
-    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
     let plan = layout.plan(request, OrderMode::Unordered)?;
     for _ in 0..2 {
         let kept = Arc::new(CountKept::default());
@@ -318,7 +316,7 @@ fn splitting_distinguishes_empty_from_unopened_files() -> VortexResult<()> {
                     }),
                 )
                 .into_layout()?;
-            let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
+            let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
             for order in [OrderMode::RowOrdered, OrderMode::Reverse] {
                 assert!(layout.plan(request.clone(), order).is_err());
             }
@@ -369,7 +367,7 @@ fn singleton_catalog_defers_its_descriptor_and_preserves_file_relative_deletes()
     ));
     let layout =
         super::Layout::from_catalog(dtype.clone(), catalog.clone(), super::FileSchema::Exact);
-    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))).with_deletes(
+    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))).with_deletes(
         Arc::new(ResolvedDeleteSource::new(RowSet::from_range(1..3))),
     );
     let plan = layout.plan(request, OrderMode::Unordered)?;

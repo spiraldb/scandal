@@ -8,7 +8,7 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use scandal::compile::Blueprint;
-use scandal::format::{Directory, ScanRequest};
+use scandal::format::{Directory, ScanSpec};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::{ColMask, CompareOperator, FieldId, IoCx, LazyNode, Plan, bound, col, dynamic};
@@ -117,7 +117,7 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         );
         let projection = ColMask::from_indices(vec![field]);
         let bp = Blueprint::compile(&dtype, Some(filter), projection)?;
-        layout.plan(ScanRequest::new(Arc::new(bp)), order)
+        layout.plan(ScanSpec::new(Arc::new(bp)), order)
     };
     let early = query(3, 35, FieldId(1), OrderMode::RowOrdered)?;
     let late = query(93, 121, FieldId(0), OrderMode::RowOrdered)?;
@@ -151,10 +151,10 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
     )?;
     let scan = Scan::open_with_scheduler(
         Arc::new(Plan::Lazy(Arc::new(direct))),
-        ScanRequest::new(Arc::new(bp)),
+        ScanSpec::new(Arc::new(bp)),
         Arc::clone(&a),
         OrderMode::RowOrdered,
-    );
+    )?;
     assert_eq!(
         collect(&scan, id_a, &spec, &bytes)?,
         (99..128).collect::<Vec<_>>()
@@ -190,7 +190,7 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         Some(filter),
         ColMask::from_indices(vec![FieldId(0)]),
     )?;
-    let live = layout.plan(ScanRequest::new(Arc::new(bp)), OrderMode::Unordered)?;
+    let live = layout.plan(ScanSpec::new(Arc::new(bp)), OrderMode::Unordered)?;
     for (scheduler, id, cutoff) in [(&a, id_a, 120), (&b, id_b, 10), (&a, id_a, 85)] {
         let scan = live.start(Arc::clone(scheduler));
         limit.store(cutoff, Ordering::Relaxed);
@@ -209,10 +209,7 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         bound::lit(120_i64),
     )));
     let replaced = layout
-        .plan(
-            ScanRequest::new(Arc::new(replacement)),
-            OrderMode::Unordered,
-        )?
+        .plan(ScanSpec::new(Arc::new(replacement)), OrderMode::Unordered)?
         .start(a);
     for (scan, object, expected) in [
         (

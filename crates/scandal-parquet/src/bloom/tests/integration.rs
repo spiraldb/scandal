@@ -17,7 +17,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
 use scandal::compile::Blueprint;
-use scandal::format::{IndexProbeCounters, IndexProbeCounts, ScanNeeds, ScanRequest, ZoneGrain};
+use scandal::format::{IndexProbeCounters, IndexProbeCounts, ScanNeeds, ScanSpec, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::LazyNode;
 use scandal::plan::{
@@ -113,11 +113,12 @@ impl BloomFile {
         let blueprint = Blueprint::compile(&self.dtype(), filter, ColMask::all())?;
         // The probe arrives after planning. Name the physical column whose
         // evidence must remain available, independently of instrumentation.
-        let request = ScanRequest::new(Arc::new(blueprint))
+        let request = ScanSpec::new(Arc::new(blueprint))
             .with_needs(ScanNeeds {
                 dynamic_zone_cols: vec![FieldId(0)],
                 ..Default::default()
             })
+            .into_request(scandal::compile::EvidenceEvaluator::default_session())
             .with_index_probes(Arc::clone(counters));
         let scope = self.scheduler.scope();
         let mut session = scope.session();
@@ -135,12 +136,13 @@ impl BloomFile {
         table: &DType,
         counters: &Arc<IndexProbeCounters>,
     ) -> VortexResult<Arc<Plan>> {
-        let request = ScanRequest::new(Arc::new(Blueprint::project_all(table, None)))
+        let request = ScanSpec::new(Arc::new(Blueprint::project_all(table, None)))
             .with_table_dtype(table.clone())
             .with_needs(ScanNeeds {
                 dynamic_zone_cols: vec![FieldId(1)],
                 ..Default::default()
             })
+            .into_request(scandal::compile::EvidenceEvaluator::default_session())
             .with_index_probes(Arc::clone(counters));
         let file: Arc<dyn LazyNode> = Arc::new(self.file.clone());
         let scope = self.scheduler.scope();
@@ -346,7 +348,9 @@ fn selective_lazy_open_preserves_reordered_physical_schema() -> VortexResult<()>
         ParquetSession::new(),
     ));
     let query = Blueprint::compile(&table, None, ColMask::from_indices(vec![FieldId(1)]))?;
-    let request = ScanRequest::new(Arc::new(query)).with_table_dtype(table.clone());
+    let request = ScanSpec::new(Arc::new(query))
+        .with_table_dtype(table.clone())
+        .into_request(scandal::compile::EvidenceEvaluator::default_session());
     let scope = file.scheduler.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);

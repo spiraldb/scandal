@@ -14,7 +14,7 @@ use roaring::RoaringTreemap;
 use rustc_hash::FxHashMap;
 use scandal::compile::{Blueprint, ZoneStats};
 use scandal::format::FilePlan;
-use scandal::format::{FileFormat, ScanNeeds, ScanRequest, ZoneGrain};
+use scandal::format::{FileFormat, ScanNeeds, ScanRequest, ScanSpec, ZoneGrain};
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
@@ -122,10 +122,10 @@ impl Store {
     fn scan_ids(&mut self, plan: Arc<Plan>, blueprint: Arc<Blueprint>) -> VortexResult<Vec<i64>> {
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanRequest::new(blueprint),
+            ScanSpec::new(blueprint),
             Arc::clone(&self.scheduler),
             OrderMode::RowOrdered,
-        );
+        )?;
         let mut worker = scan.worker();
         let mut ctx = ExecutionCtx::new(ParquetSession::new());
         let mut ids = Vec::new();
@@ -234,7 +234,8 @@ fn manifest() -> IcebergManifestEntry {
 
 fn request(dtype: &DType, min_id: i64) -> ScanRequest {
     let filter = bound::gt_eq(bound::col("id", dtype.clone()), bound::lit(min_id));
-    ScanRequest::new(Arc::new(Blueprint::project_all(dtype, Some(filter))))
+    ScanSpec::new(Arc::new(Blueprint::project_all(dtype, Some(filter))))
+        .into_request(scandal::compile::EvidenceEvaluator::default_session())
 }
 
 fn parquet() -> Arc<dyn FileFormat> {
@@ -253,7 +254,8 @@ fn renamed_nullable_column_needs_iceberg_identity() -> VortexResult<()> {
     let file = IcebergDataFile::new(data_spec(&bytes), manifest(), dtype.clone(), parquet());
     let mut store = Store::new();
     store.put(data_spec(&bytes), bytes);
-    let query = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let query = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)))
+        .into_request(scandal::compile::EvidenceEvaluator::default_session());
     let Err(error) = store.plan(&file, &query) else {
         vortex_bail!("missing name incorrectly accepted as a column of nulls");
     };
@@ -428,7 +430,7 @@ fn count_star_observes_puffin_deletes_under_row_group_evidence() -> VortexResult
             dtype.clone(),
             Arc::clone(&format),
         );
-        let mut request = ScanRequest::new(Arc::new(Blueprint::compile_aggregates(
+        let mut request = ScanSpec::new(Arc::new(Blueprint::compile_aggregates(
             None,
             vec![AggRequest::row_count()],
         )));
@@ -442,14 +444,21 @@ fn count_star_observes_puffin_deletes_under_row_group_evidence() -> VortexResult
         } else if lazy {
             Arc::new(Plan::Lazy(Arc::new(file)))
         } else {
-            store.plan(&file, &request)?.plan
+            store
+                .plan(
+                    &file,
+                    &request
+                        .clone()
+                        .into_request(scandal::compile::EvidenceEvaluator::default_session()),
+                )?
+                .plan
         };
         let scan = Scan::open_with_scheduler(
             plan,
             request,
             Arc::clone(&store.scheduler),
             OrderMode::Unordered,
-        );
+        )?;
         let mut worker = scan.worker();
         loop {
             match worker.step()? {
@@ -584,7 +593,7 @@ fn table_expands_only_addressed_files() -> VortexResult<()> {
     assert!(table.locate_rows(&[0, 9996 * n]).is_none());
     let plan = Arc::new(Plan::Lazy(Arc::new(table)));
     let request =
-        ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))).with_needs(ScanNeeds {
+        ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))).with_needs(ScanNeeds {
             row_address: true,
             ..ScanNeeds::default()
         });
@@ -608,8 +617,13 @@ fn table_expands_only_addressed_files() -> VortexResult<()> {
     let parts = drive(
         &scheduler,
         &mut store.objects,
-        plan.expand_addressed_parts(&winners, &request, &mut io, 2)
-            .boxed(),
+        plan.expand_addressed_parts(
+            &winners,
+            &request.into_request(scandal::compile::EvidenceEvaluator::default_session()),
+            &mut io,
+            2,
+        )
+        .boxed(),
     )??;
     assert_eq!(
         parts
@@ -742,10 +756,10 @@ fn streaming_table_limit_opens_only_the_admitted_file() -> VortexResult<()> {
     let table = IcebergTable::new(dtype.clone(), files);
     let scan = Scan::builder_with_scheduler(
         Arc::new(Plan::Lazy(Arc::new(table))),
-        ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
+        ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))),
         Arc::clone(&store.scheduler),
         OrderMode::Unordered,
-    )
+    )?
     .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
     .with_row_limit(1)
     .start();

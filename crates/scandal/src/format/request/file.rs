@@ -48,9 +48,9 @@ impl ScanRequest {
     pub fn physical_columns(&self) -> ColMask {
         match &self.region {
             Some(view) => {
-                QueryMasks::masks_to_col_mask(view.field_masks(), self.table_dtype.as_ref())
+                QueryMasks::masks_to_col_mask(view.field_masks(), self.spec.table_dtype.as_ref())
             }
-            _ => self.blueprint.masks().total_cols.clone(),
+            _ => self.spec.blueprint.masks().total_cols.clone(),
         }
     }
 
@@ -61,7 +61,8 @@ impl ScanRequest {
         projection: &SchemaProjection,
     ) -> VortexResult<Self> {
         let query = self.query_for(table);
-        let mut child = self.clone().with_materialized_fields();
+        let mut child = self.clone();
+        child.spec.require_field_tables = true;
         let ids = |columns: &mut Vec<FieldId>| {
             *columns = columns
                 .iter()

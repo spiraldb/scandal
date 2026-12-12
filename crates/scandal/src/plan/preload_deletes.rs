@@ -75,7 +75,7 @@ mod tests {
     use vortex_error::VortexResult;
 
     use crate::compile::Blueprint;
-    use crate::format::{OrderedScanHint, ScanNeeds, ScanRequest};
+    use crate::format::{OrderedScanHint, ScanNeeds, ScanSpec};
     use crate::io::{IoLimits, IoScheduler};
     use crate::plan::combinators::ConstantLeaf;
     use crate::plan::{DeleteSource, FieldId, IoCx, Plan, PreloadedDeletes, RowSet};
@@ -113,22 +113,24 @@ mod tests {
         let mut session = scope.session();
         let mut io = IoCx::new(&scope, &mut session);
         for preload_deletes in [false, true] {
-            let request = ScanRequest::new(Arc::clone(&blueprint)).with_needs(ScanNeeds {
-                ordered: Some(OrderedScanHint {
-                    column: FieldId(0),
-                    descending: false,
-                    verify_within_zones: false,
-                    fine_zones: true,
-                }),
-                preload_deletes,
-                ..ScanNeeds::default()
-            });
+            let request = ScanSpec::new(Arc::clone(&blueprint))
+                .with_needs(ScanNeeds {
+                    ordered: Some(OrderedScanHint {
+                        column: FieldId(0),
+                        descending: false,
+                        verify_within_zones: false,
+                        fine_zones: true,
+                    }),
+                    preload_deletes,
+                    ..ScanNeeds::default()
+                })
+                .into_request(crate::compile::EvidenceEvaluator::default_session());
             let bound = request
                 .bind_file_deletes(Arc::clone(&source) as Arc<dyn DeleteSource>, 6, &mut io)
                 .now_or_never()
                 .unwrap_or_else(|| unreachable!("in-memory source"))?;
             for (start, local) in [(0, 1), (3, 2)] {
-                let plan = Arc::clone(&chunk).with_file_deletes(bound.deletes.as_ref(), start);
+                let plan = Arc::clone(&chunk).with_file_deletes(bound.deletes(), start);
                 let Plan::Deleted { deletes, .. } = plan.as_ref() else {
                     unreachable!("both chunks contain a delete")
                 };

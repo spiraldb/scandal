@@ -14,7 +14,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail};
 
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::io::IoRequest;
 use scandal::plan::{
     AggRequest, BoundExpression, EvalCx, EvidenceCost, EvidenceSource, IndexEvidence, IoCx,
@@ -127,7 +127,7 @@ fn two_hits_have_the_same_physical_work_at_any_distance() -> VortexResult<()> {
                 }
                 _ => Blueprint::project_all(&ID, Some(filter)),
             };
-            let scan = Scan::open(plan, ScanRequest::new(Arc::new(query)), order);
+            let scan = Scan::open(plan, ScanSpec::new(Arc::new(query)), order)?;
             let mut ctx = ExecutionCtx::new(scan.session().clone());
             let mut worker = scan.worker();
             let mut values = Vec::new();

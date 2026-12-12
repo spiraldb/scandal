@@ -31,7 +31,7 @@ use scandal::scan::{OrderMode, Progress, Scan};
 use crate::{SelectionDeletes, VortexLowerCx, VortexPlanBuilder, VortexSharedState};
 
 use super::{ObjectStoreIoPump, make_vortex_session, slice_in_memory_read};
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 
 /// Deep nested `StructLayout` leaf pruning via `&[FieldMask]`.
 ///
@@ -140,10 +140,10 @@ fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> 
 
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanRequest::new(bp),
+            ScanSpec::new(bp),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
-        );
+        )?;
         let mut worker = scan.worker();
         let mut read_ranges = Vec::new();
         let mut batches = Vec::new();
@@ -294,7 +294,7 @@ fn multi_morsel_nested_list_scan_survives_transient_cache_eviction() -> VortexRe
             Nullability::NonNullable,
         )
         .bind(&root_dt)?;
-        let qplan = ScanRequest::new(Arc::new(Blueprint::compile_emit_with_session(
+        let qplan = ScanSpec::new(Arc::new(Blueprint::compile_emit_with_session(
             Some(filter),
             Emit::Project(proj),
             &session,
@@ -314,17 +314,24 @@ fn multi_morsel_nested_list_scan_survives_transient_cache_eviction() -> VortexRe
         let plan = VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
             .lower_selected(
                 vxf.footer().layout(),
-                qplan.query_for(vxf.footer().dtype()),
+                qplan
+                    .clone()
+                    .into_request(scandal::compile::EvidenceEvaluator::default_session())
+                    .query_for(vxf.footer().dtype()),
                 None,
                 SelectionDeletes::KeepAll,
                 Arc::clone(&shared_state),
             )?;
 
-        let scan =
-            Scan::builder_with_scheduler(plan, qplan, Arc::clone(&scheduler), OrderMode::Unordered)
-                .with_session(session.clone())
-                .with_expected_workers(4)
-                .start();
+        let scan = Scan::builder_with_scheduler(
+            plan,
+            qplan,
+            Arc::clone(&scheduler),
+            OrderMode::Unordered,
+        )?
+        .with_session(session.clone())
+        .with_expected_workers(4)
+        .start();
 
         let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
         let mut done = [false; 4];
@@ -464,7 +471,7 @@ fn vortex_file_unnest_prunes_element_zones_and_preserves_run_end_parents() -> Vo
         )
         .bind(&vrow_dt)?;
         let spec = UnnestSpec::new(list_path, proj).with_element_filter(elem_filter);
-        let qplan = ScanRequest::new(Arc::new(Blueprint::compile_emit_with_session(
+        let qplan = ScanSpec::new(Arc::new(Blueprint::compile_emit_with_session(
             None,
             Emit::unnest(spec),
             &session,
@@ -483,7 +490,10 @@ fn vortex_file_unnest_prunes_element_zones_and_preserves_run_end_parents() -> Vo
         let plan = VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
             .lower_selected(
                 vxf.footer().layout(),
-                qplan.query_for(vxf.footer().dtype()),
+                qplan
+                    .clone()
+                    .into_request(scandal::compile::EvidenceEvaluator::default_session())
+                    .query_for(vxf.footer().dtype()),
                 None,
                 SelectionDeletes::KeepAll,
                 Arc::clone(&shared_state),
@@ -494,7 +504,7 @@ fn vortex_file_unnest_prunes_element_zones_and_preserves_run_end_parents() -> Vo
             qplan,
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
-        )
+        )?
         .with_session(session.clone())
         .start();
 
@@ -590,7 +600,7 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
             Nullability::NonNullable,
         )
         .bind(&root_dt)?;
-        let qplan = ScanRequest::new(Arc::new(Blueprint::compile_emit_with_session(
+        let qplan = ScanSpec::new(Arc::new(Blueprint::compile_emit_with_session(
             Some(filter),
             Emit::Project(proj),
             &session,
@@ -607,7 +617,10 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
         let plan = VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
             .lower_selected(
                 vxf.footer().layout(),
-                qplan.query_for(vxf.footer().dtype()),
+                qplan
+                    .clone()
+                    .into_request(scandal::compile::EvidenceEvaluator::default_session())
+                    .query_for(vxf.footer().dtype()),
                 None,
                 SelectionDeletes::KeepAll,
                 Arc::clone(&shared_state),
@@ -617,9 +630,15 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
         //    `a.b` (nested child 3) MUST wrap in `Plan::Indexed` (`VortexZoneSource`), whereas
         //    `a.f0` (nested child 0, same index as root `a`!) MUST NOT wrap in `Plan::Indexed`!
         let first_win = match plan.as_ref() {
-            Plan::RowSequence(RowSequence::OnDemand(seq)) => {
-                seq.materialize(0, Some(&qplan.query_for(&root_dt)))?
-            }
+            Plan::RowSequence(RowSequence::OnDemand(seq)) => seq.materialize(
+                0,
+                Some(
+                    &qplan
+                        .clone()
+                        .into_request(scandal::compile::EvidenceEvaluator::default_session())
+                        .query_for(&root_dt),
+                ),
+            )?,
             other => Arc::new(other.clone()),
         };
         let Plan::Struct {
@@ -710,7 +729,7 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
             qplan,
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
-        )
+        )?
         .with_session(session.clone())
         .start();
         let mut worker = scan.worker();
@@ -849,7 +868,7 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
             Nullability::NonNullable,
         )
         .bind(&root_dt)?;
-        let qplan = ScanRequest::new(Arc::new(Blueprint::compile_emit_with_session(
+        let qplan = ScanSpec::new(Arc::new(Blueprint::compile_emit_with_session(
             None,
             Emit::Project(proj),
             &session,
@@ -873,7 +892,10 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
         let plan = VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
             .lower_selected(
                 vxf.footer().layout(),
-                qplan.query_for(vxf.footer().dtype()),
+                qplan
+                    .clone()
+                    .into_request(scandal::compile::EvidenceEvaluator::default_session())
+                    .query_for(vxf.footer().dtype()),
                 None,
                 SelectionDeletes::KeepAll,
                 Arc::clone(&shared_state),
@@ -945,7 +967,7 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
             qplan,
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
-        )
+        )?
         .with_session(session.clone())
         .start();
         let mut worker = scan.worker();

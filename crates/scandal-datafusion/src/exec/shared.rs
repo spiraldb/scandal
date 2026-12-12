@@ -16,7 +16,6 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{Stream, TryStreamExt, stream};
 use parking_lot::Mutex;
 use scandal::host::HostScanTelemetry;
-use scandal::io::IoScope;
 use scandal::scan::{Scan, ScanAdmission};
 use scandal_tokio::{IoPumpMetrics, ScanArrayStream, SharedScanLease, StreamLease};
 use vortex_array::{ExecutionCtx, dtype::DType};
@@ -97,14 +96,13 @@ impl Metrics {
 
 pub(crate) struct SharedScanState {
     pub(super) scan: Arc<Scan>,
-    pub(super) announce_scope: Option<IoScope>,
     _lease: StreamLease,
     // Release routes only after cancelling interests and dropping the lease.
     io: TableIo,
 }
 
 impl SharedScanState {
-    pub(crate) fn new(scan: Arc<Scan>, io: TableIo, announce_scope: Option<IoScope>) -> Self {
+    pub(crate) fn new(scan: Arc<Scan>, io: TableIo) -> Self {
         // Keep the pump alive across a gap between the last polled worker
         // dropping and an already claimed sibling first being polled.
         let mut lease = SharedScanLease::new(Arc::clone(&scan))
@@ -114,7 +112,6 @@ impl SharedScanState {
         Self {
             scan,
             io,
-            announce_scope,
             _lease: lease,
         }
     }
@@ -149,9 +146,6 @@ impl RunState for ActiveScan {
     }
 
     fn finish(&self) {
-        if let Some(scope) = &self.state.announce_scope {
-            scope.clear();
-        }
         *self.metrics.last.lock() = self.snapshot();
     }
 }

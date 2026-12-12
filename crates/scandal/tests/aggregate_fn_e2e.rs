@@ -48,7 +48,7 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use scandal::compile::{Blueprint, ZoneStats};
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
     ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
@@ -755,10 +755,10 @@ fn streaming_count_star_keeps_the_zero_read_fast_path() -> VortexResult<()> {
     let query = Blueprint::compile_aggregates(None, vec![AggRequest::row_count()]);
     let scan = Scan::builder_with_scheduler(
         leaf,
-        ScanRequest::new(Arc::new(query)),
+        ScanSpec::new(Arc::new(query)),
         scheduler,
         OrderMode::Unordered,
-    )
+    )?
     .start_partials(NonZeroUsize::MIN)?;
     let consumer = ScanAggState::try_new(scan.blueprint().aggregates())?;
     let (out, _) = drive_reduction(&scan, 1, Some(consumer))?;
@@ -818,7 +818,7 @@ fn lazy_counts_do_not_repeat_when_other_measures_descend() -> VortexResult<()> {
         None,
         vec![count.clone(), max.clone(), count, AggRequest::row_count()],
     );
-    let request = ScanRequest::new(Arc::new(query));
+    let request = ScanSpec::new(Arc::new(query));
     let builder = || {
         Scan::builder_with_scheduler(
             Arc::clone(&plan),
@@ -826,6 +826,7 @@ fn lazy_counts_do_not_repeat_when_other_measures_descend() -> VortexResult<()> {
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )
+        .expect("valid scan")
     };
     let (out, reads) = drive_aggregate_scan(&builder().start(), 2)?;
     assert_eq!(
@@ -856,10 +857,10 @@ fn lazy_counts_do_not_repeat_when_other_measures_descend() -> VortexResult<()> {
     let query = Blueprint::compile_aggregates(None, vec![sum, max]);
     let mixed = Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(Arc::new(query)),
+        ScanSpec::new(Arc::new(query)),
         scheduler,
         OrderMode::Unordered,
-    );
+    )?;
     let (result, reads) = drive_aggregate_scan(&mixed, 2)?;
     assert_eq!(
         result,
@@ -1053,10 +1054,10 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
     ));
     let scan_aligned = Scan::open_with_scheduler(
         Arc::clone(&zoned_plan),
-        ScanRequest::new(bp_aligned),
+        ScanSpec::new(bp_aligned),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
-    );
+    )?;
 
     let (aligned_out, aligned_reads) = drive_aggregate_scan(&scan_aligned, 2)?;
     assert!(
@@ -1090,10 +1091,10 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
     let bp_unfiltered = Arc::new(Blueprint::compile_aggregates(None, aggs.clone()));
     let scan_unfiltered = Scan::open_with_scheduler(
         full_unfiltered,
-        ScanRequest::new(bp_unfiltered),
+        ScanSpec::new(bp_unfiltered),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
-    );
+    )?;
     let (unfiltered_out, unfiltered_reads) = drive_aggregate_scan(&scan_unfiltered, 2)?;
     assert!(unfiltered_reads.is_empty());
     assert_eq!(
@@ -1125,10 +1126,10 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
     let bp_boundary = Arc::new(Blueprint::compile_aggregates(Some(pred_boundary), aggs));
     let scan_boundary = Scan::open_with_scheduler(
         zoned_plan,
-        ScanRequest::new(bp_boundary),
+        ScanSpec::new(bp_boundary),
         scheduler,
         OrderMode::Unordered,
-    );
+    )?;
     let (boundary_out, boundary_reads) = drive_aggregate_scan(&scan_boundary, 2)?;
     assert_eq!(
         z0_k_r.load(Ordering::Relaxed) + z0_v_r.load(Ordering::Relaxed),
@@ -1278,10 +1279,10 @@ fn expression_aggregate_decodes_only_referenced_paths_with_zero_payload_io() -> 
     ));
     let scan = Scan::open_with_scheduler(
         concat_plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         scheduler,
         OrderMode::Unordered,
-    );
+    )?;
     let (results, _) = drive_aggregate_scan(&scan, 2)?;
 
     // Referenced leaves (`a`, `b`, `meta.weight`) are read via descriptor (possibly once for
@@ -1478,8 +1479,7 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
             req.func.is::<XorHash>() || req.func.is::<SumOfSquares>()
         }),
     );
-    let scan =
-        Scan::open_with_scheduler(root, ScanRequest::new(bp), scheduler, OrderMode::Unordered);
+    let scan = Scan::open_with_scheduler(root, ScanSpec::new(bp), scheduler, OrderMode::Unordered)?;
     let (out, _) = drive_aggregate_scan(&scan, 3)?;
 
     // Zone 0 & Lazy folded in 0 I/O (`combine_partials`); ONLY Zone 1 read leaf data (`accumulate`)!
@@ -1570,10 +1570,10 @@ fn overlapping_field_zones_require_decoding_the_missing_maximum() -> VortexResul
             row_count: 4,
             fields,
         }),
-        ScanRequest::new(Arc::new(Blueprint::compile_aggregates(None, vec![max]))),
+        ScanSpec::new(Arc::new(Blueprint::compile_aggregates(None, vec![max]))),
         scheduler,
         OrderMode::Unordered,
-    );
+    )?;
     let (values, _) = drive_aggregate_scan(&scan, 1)?;
     assert_eq!(values[0].as_primitive().as_::<i64>(), Some(99));
     assert_eq!(decodes.load(Ordering::Relaxed), 1);

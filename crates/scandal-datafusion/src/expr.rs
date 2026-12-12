@@ -859,7 +859,6 @@ pub fn extract_dynamic_field_ids(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OpenTimeDynamicPruning {
     pub always_false: bool,
-    pub has_unresolved: bool,
 }
 
 #[must_use]
@@ -869,11 +868,9 @@ pub(crate) fn extract_open_time_dynamic_pruning(
     let mut out = OpenTimeDynamicPruning::default();
     for expr in dynamic_exprs {
         if snapshot_generation(expr) == 0 {
-            out.has_unresolved = true;
             continue;
         }
         let Ok(snapshot) = snapshot_physical_expr(Arc::clone(expr)) else {
-            out.has_unresolved = true;
             continue;
         };
         if let Some(lit) = expr_any(&snapshot).downcast_ref::<PhysicalLiteral>()
@@ -882,7 +879,6 @@ pub(crate) fn extract_open_time_dynamic_pruning(
             out.always_false = true;
             return out;
         }
-        out.has_unresolved |= contains_dynamic_filter(&snapshot);
     }
     out
 }

@@ -89,7 +89,7 @@ use crate::{
 };
 use scandal::ScanQuery;
 use scandal::compile::{Blueprint, EvidenceEvaluator, ZoneStats};
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
@@ -529,10 +529,10 @@ fn run_scan_collect(
     let is_agg = blueprint.is_aggregate();
     let scan = Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(blueprint),
+        ScanSpec::new(blueprint),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
-    );
+    )?;
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     let mut read_ranges = Vec::new();
@@ -747,7 +747,7 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
         )
         .bind(&root_dtype)?;
 
-        let qplan_1a = ScanRequest::new(Arc::new(Blueprint::compile_project(
+        let qplan_1a = ScanSpec::new(Arc::new(Blueprint::compile_project(
             Some(filter_1a),
             proj_1a,
         )));
@@ -887,7 +887,7 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
         ))));
 
         let filter_1c = gt_eq(get_item("val", col("payload")), lit(200_i64)).bind(&root_dtype)?;
-        let qplan_1c = ScanRequest::new(Arc::new(Blueprint::compile_project(
+        let qplan_1c = ScanSpec::new(Arc::new(Blueprint::compile_project(
             Some(filter_1c),
             col("region").bind(&root_dtype)?,
         )));
@@ -1168,7 +1168,7 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
         let pred_lambda = Lambda::new(["x"], gt_eq(get_item("weight", var("x")), lit(500_i64)))?;
         let filter_2a = list_contains(list_transform(col("items"), pred_lambda), lit(true))
             .bind(&root_dtype)?;
-        let qplan_2a = ScanRequest::new(Arc::new(Blueprint::compile_project(
+        let qplan_2a = ScanSpec::new(Arc::new(Blueprint::compile_project(
             Some(filter_2a),
             col("doc_id").bind(&root_dtype)?,
         )));
@@ -1233,7 +1233,7 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
         // pass. The delete is in document coordinates, before the filter.
         let any = Lambda::new(["x"], gt_eq(get_item("weight", var("x")), lit(501_i64)))?;
         let project = Lambda::new(["x"], get_item("weight", var("x")))?;
-        let request = ScanRequest::new(Arc::new(Blueprint::compile_project(
+        let request = ScanSpec::new(Arc::new(Blueprint::compile_project(
             Some(list_contains(list_transform(col("items"), any), lit(true)).bind(&root_dtype)?),
             list_transform(col("items"), project).bind(&root_dtype)?,
         )));
@@ -1286,7 +1286,7 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
         let per_row_sum_expr =
             list_sum(list_transform(col("items"), weight_lambda)).bind(&root_dtype)?;
         let sum_fn = SumV2.bind(NumericalAggregateOpts::default());
-        let qplan_agg = ScanRequest::new(Arc::new(Blueprint::compile_emit(
+        let qplan_agg = ScanSpec::new(Arc::new(Blueprint::compile_emit(
             None,
             Emit::Aggregate(vec![AggRequest::expr(per_row_sum_expr, sum_fn.clone())]),
         )));
@@ -1314,7 +1314,7 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
 
         // Query 2 on the EXACT SAME `shared_state`: `SELECT items` (`Emit::Project`)!
         // `VortexSharedState` MUST NOT serve the folded `[600, 600]` aggregate element plan!
-        let qplan_proj_items = ScanRequest::new(Arc::new(Blueprint::compile_project(
+        let qplan_proj_items = ScanSpec::new(Arc::new(Blueprint::compile_project(
             None,
             col("items").bind(&root_dtype)?,
         )));
@@ -1405,13 +1405,15 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
 
     // 2. `Mask(Select::Exclude(["c"], Root), IsNotNull(Root))` includes `a` & `b` and excludes `c`.
     let masked_select = mask(select_exclude(["c"], root()), is_not_null(root())).bind(&root_dt)?;
-    let sq_proj = ScanRequest::new(Arc::new(Blueprint::compile_emit(
+    let sq_proj = ScanSpec::new(Arc::new(Blueprint::compile_emit(
         Some(vortex_expr::bound::and(
             f_single_a.clone(),
             vortex_expr::bound::and(f_single_b.clone(), f_cross),
         )),
         Emit::Project(masked_select),
     )))
+    .clone()
+    .into_request(scandal::compile::EvidenceEvaluator::default_session())
     .query_for(&root_dt);
 
     let narrowed_a = sq_proj.narrow_struct_field("a", &a_dt);
@@ -1438,10 +1440,12 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
     );
 
     // `Select::Include(["b"])` includes `b` and excludes `a`.
-    let sq_inc = ScanRequest::new(Arc::new(Blueprint::compile_emit(
+    let sq_inc = ScanSpec::new(Arc::new(Blueprint::compile_emit(
         None,
         Emit::Project(select(["b"], root()).bind(&root_dt)?),
     )))
+    .clone()
+    .into_request(scandal::compile::EvidenceEvaluator::default_session())
     .query_for(&root_dt);
     assert!(!sq_inc.narrow_struct_field("b", &b_dt).has_opaque_filters());
     assert_eq!(sq_inc.narrow_struct_field("a", &a_dt).emit(), None);
@@ -1456,7 +1460,7 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
     //      ungrouped `Emit::Aggregate`!
     //    - `c` is unreferenced -> `None`!
     let sum_fn = SumV2.bind(NumericalAggregateOpts::default());
-    let sq_gb = ScanRequest::new(Arc::new(Blueprint::compile_emit(
+    let sq_gb = ScanSpec::new(Arc::new(Blueprint::compile_emit(
         None,
         Emit::GroupBy {
             keys: vec![get_item("k", col("a")).bind(&root_dt)?],
@@ -1466,6 +1470,8 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
             ],
         },
     )))
+    .clone()
+    .into_request(scandal::compile::EvidenceEvaluator::default_session())
     .query_for(&root_dt);
 
     let gb_a = sq_gb.narrow_struct_field("a", &a_dt);
@@ -1493,7 +1499,7 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
     assert_eq!(sq_gb.narrow_struct_field("c", &i64_dt).emit(), None);
 
     // Multi-struct `GROUP BY a.k, b.y` -> partial keys on `a` MUST downgrade to `Emit::Project`!
-    let sq_multi_gb = ScanRequest::new(Arc::new(Blueprint::compile_emit(
+    let sq_multi_gb = ScanSpec::new(Arc::new(Blueprint::compile_emit(
         None,
         Emit::GroupBy {
             keys: vec![
@@ -1503,6 +1509,8 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
             aggs: Vec::new(),
         },
     )))
+    .clone()
+    .into_request(scandal::compile::EvidenceEvaluator::default_session())
     .query_for(&root_dt);
     assert_eq!(
         sq_multi_gb.narrow_struct_field("a", &a_dt).emit(),
@@ -1513,13 +1521,15 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
     // 4. `ListView` / nullable / windowed / filtered `List` MUST downgrade `ListSum -> Sum`
     //    aggregate pushdown to `Emit::Project` (`has_opaque_filters == true`).
     let list_i64_dt = DType::List(Arc::new(i64_dt.clone()), Nullability::NonNullable);
-    let sq_list_sum = ScanRequest::new(Arc::new(Blueprint::compile_emit(
+    let sq_list_sum = ScanSpec::new(Arc::new(Blueprint::compile_emit(
         None,
         Emit::Aggregate(vec![AggRequest::expr(
             list_sum(root()).bind(&list_i64_dt)?,
             sum_fn.clone(),
         )]),
     )))
+    .clone()
+    .into_request(scandal::compile::EvidenceEvaluator::default_session())
     .query_for(&list_i64_dt);
     let clean_list_elem = sq_list_sum.narrow_list_elements_for_layout(&i64_dt, true);
     assert!(!clean_list_elem.has_opaque_filters());
@@ -1538,10 +1548,12 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
         Some(&Emit::Project(BoundExpression::new_root(i64_dt.clone())))
     );
 
-    let sq_filtered_list_sum = ScanRequest::new(Arc::new(Blueprint::compile_emit(
+    let sq_filtered_list_sum = ScanSpec::new(Arc::new(Blueprint::compile_emit(
         Some(list_contains(root(), lit(10_i64)).bind(&list_i64_dt)?),
         sq_list_sum.emit().unwrap().clone(),
     )))
+    .clone()
+    .into_request(scandal::compile::EvidenceEvaluator::default_session())
     .query_for(&list_i64_dt);
     let filtered_list_elem = sq_filtered_list_sum.narrow_list_elements_for_layout(&i64_dt, true);
     assert!(filtered_list_elem.has_opaque_filters());
@@ -1606,7 +1618,7 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
 
         // 1. Lowering an 80-chunk file emits a zero-threshold `Plan::RowSequence` (O(1) at open())!
         let proj = col("id").bind(&root_dtype)?;
-        let qplan = ScanRequest::new(Arc::new(Blueprint::compile_emit_with_session(
+        let qplan = ScanSpec::new(Arc::new(Blueprint::compile_emit_with_session(
             None,
             Emit::Project(proj),
             &session,
@@ -1621,7 +1633,10 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
         let plan = VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
             .lower_selected(
                 vxf.footer().layout(),
-                qplan.query_for(vxf.footer().dtype()),
+                qplan
+                    .clone()
+                    .into_request(scandal::compile::EvidenceEvaluator::default_session())
+                    .query_for(vxf.footer().dtype()),
                 None,
                 SelectionDeletes::KeepAll,
                 Arc::new(VortexSharedState::new()),
@@ -1652,7 +1667,7 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
             qplan,
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
-        )
+        )?
         .with_row_limit(130)
         .start();
         let mut worker = scan.worker();
@@ -1735,7 +1750,7 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
             None,
             Some(alt_bytes.len() as u64),
         ));
-        let qplan_alt = ScanRequest::new(Arc::new(Blueprint::compile_aggregates(
+        let qplan_alt = ScanSpec::new(Arc::new(Blueprint::compile_aggregates(
             None,
             vec![AggRequest::expr(
                 col("val").bind(custom_alt_root.dtype())?,

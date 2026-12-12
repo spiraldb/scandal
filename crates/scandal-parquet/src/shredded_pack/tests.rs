@@ -25,7 +25,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use crate::metadata::pq_err;
 use crate::{ParquetIoPump, ParquetPlanBuilder, ParquetSession};
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, Expression, FieldId, NumericalAggregateOpts, Plan, RowSet,
@@ -85,10 +85,10 @@ fn scan_parquet_bytes(
     let bp = bp.unwrap_or_else(|| Arc::new(Blueprint::project_all(plan.dtype(), None)));
     let scan = Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
-    );
+    )?;
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     let mut gets = 0usize;
@@ -688,10 +688,10 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
                     let bp = Arc::new(Blueprint::project_all(plan.dtype(), bound_pred));
                     let scan = Scan::open_with_scheduler(
                         plan,
-                        ScanRequest::new(bp),
+                        ScanSpec::new(bp),
                         Arc::clone(&scheduler),
                         OrderMode::RowOrdered,
-                    );
+                    )?;
                     let mut worker = scan.worker();
                     let mut rbs = Vec::new();
                     for _ in 0..1024 {

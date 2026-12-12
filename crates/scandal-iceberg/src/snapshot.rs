@@ -385,7 +385,7 @@ impl IcebergSnapshotNode {
         }
 
         let data = Plan::try_from_partitions(self.dtype.clone(), surviving)?;
-        Ok(match &request.deletes {
+        Ok(match request.deletes() {
             Some(deletes) => Arc::new(Plan::Deleted {
                 data,
                 deletes: ValidatedDeleteSource::try_new(Arc::clone(deletes), self.row_count)?,

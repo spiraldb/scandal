@@ -83,7 +83,7 @@ impl Worker {
         decision: &RegionDecision,
         satisfaction: &[ConjunctSatisfaction],
     ) -> VortexResult<Option<Reduction>> {
-        let bp = &self.planner.request.blueprint;
+        let bp = self.planner.request.blueprint();
         let data = &lease.plan;
         if !bp.is_reduction() || source.zone_stat_cost() != EvidenceCost::InMemory {
             return Ok(None);
@@ -237,7 +237,7 @@ impl Worker {
         residual_filter: bool,
     ) -> VortexResult<bool> {
         let lease = &state.lease;
-        let bp = Arc::clone(&self.planner.request.blueprint);
+        let bp = Arc::clone(self.planner.request.blueprint());
         let requests = bp.aggregates();
         let inherited = &lease.lease_evidence.aggregates;
         if requests.is_empty() || lease.live_rows.is_empty() {
@@ -349,7 +349,7 @@ impl Worker {
         &mut self,
         state: &mut LeaseState,
     ) -> VortexResult<bool> {
-        let bp = Arc::clone(&self.planner.request.blueprint);
+        let bp = Arc::clone(self.planner.request.blueprint());
         let Some(group) = GroupRequest::new(&bp) else {
             return Ok(false);
         };

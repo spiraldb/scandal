@@ -278,7 +278,7 @@ impl DuckDbFile {
             let object = io.bind_object(&self.object)?;
             // A table's row groups are not placed in table rows when planned, so deletes from
             // outside the file cannot be sliced; its own deleted tuples are applied as usual.
-            if request.deletes.is_some() {
+            if request.deletes().is_some() {
                 vortex_bail!("DuckDB tables cannot apply deletes from outside the file");
             }
             let builder = DuckDbPlanBuilder::new(

@@ -103,7 +103,7 @@ mod tests {
     use vortex_expr::root;
 
     use super::Blueprint;
-    use crate::format::ScanRequest;
+    use crate::format::ScanSpec;
     use crate::plan::{AggRequest, CompareOperator, Emit, dynamic, gt, lit};
 
     #[test]
@@ -118,8 +118,8 @@ mod tests {
                 Sum.bind(opts),
             ),
         ];
-        let ordered =
-            ScanRequest::new(Blueprint::compile_aggregates(None, measures.clone()).into());
+        let ordered = ScanSpec::new(Blueprint::compile_aggregates(None, measures.clone()).into())
+            .into_request(crate::compile::EvidenceEvaluator::default_session());
         assert!(ordered.can_concatenate_all());
         assert!(!ordered.can_reorder_all());
         assert!(ordered.can_reorder_slot(2));
@@ -132,7 +132,8 @@ mod tests {
                 Sum.bind(opts),
             ),
         ]);
-        let mixed = ScanRequest::new(Blueprint::compile_aggregates(None, measures).into());
+        let mixed = ScanSpec::new(Blueprint::compile_aggregates(None, measures).into())
+            .into_request(crate::compile::EvidenceEvaluator::default_session());
         assert!(!mixed.can_concatenate_all());
         for slot in 0..7 {
             assert_eq!(
@@ -161,13 +162,18 @@ mod tests {
             let bp = Blueprint::compile_emit(None, emit.clone())
                 .with_reorderable_aggregates(|req| req.func.is::<AllNull>())
                 .with_filter(Some(gt(root(), lit(0_i64)).bind(&dtype)?));
-            let request = ScanRequest::new(bp.clone().into());
+            let request = ScanSpec::new(bp.clone().into())
+                .into_request(crate::compile::EvidenceEvaluator::default_session());
             assert!(!request.can_reorder_all());
             assert!(!request.can_reorder_slot(0));
             assert!(request.can_reorder_slot(1));
             assert!(request.can_reorder_slot(2));
             assert!(!request.can_reorder_slot(3));
-            assert!(!ScanRequest::new(bp.with_emit(emit).into()).can_reorder_slot(2));
+            assert!(
+                !ScanSpec::new(bp.with_emit(emit).into())
+                    .into_request(crate::compile::EvidenceEvaluator::default_session())
+                    .can_reorder_slot(2)
+            );
         }
         Ok(())
     }
@@ -191,7 +197,11 @@ mod tests {
             ],
         )
         .with_reorderable_aggregates(|req| req.func.is::<AllNull>());
-        assert!(ScanRequest::new(bp.clone().into()).can_reorder_all());
+        assert!(
+            ScanSpec::new(bp.clone().into())
+                .into_request(crate::compile::EvidenceEvaluator::default_session())
+                .can_reorder_all()
+        );
         assert!(!bp.can_fold_slot(0));
         assert!(bp.can_fold_slot(1));
         Ok(())

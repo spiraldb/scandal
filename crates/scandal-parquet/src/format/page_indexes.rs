@@ -69,8 +69,8 @@ impl ParquetFile {
             ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?
         } else {
             let mut extra = Self::indexed_hint_cols(request);
-            extra.extend_from_slice(&request.needs.finest_zones);
-            extra.extend_from_slice(&request.tuning.dict_cols);
+            extra.extend_from_slice(&request.needs().finest_zones);
+            extra.extend_from_slice(&request.tuning().dict_cols);
             ParquetSchemaMap::for_scan(
                 &metadata,
                 &request.physical_columns(),
@@ -246,7 +246,7 @@ impl ParquetFile {
                 .collect()
         };
         let mut finest: Vec<usize> = request
-            .needs
+            .needs()
             .finest_zones
             .iter()
             .filter_map(|&col| self.single_leaf(col))
@@ -315,7 +315,7 @@ impl ParquetFile {
     /// Columns the needs keep per-page evidence on though no conjunct filters them: those
     /// dynamic filters tighten on, and the columns zones are ordered or reordered by.
     fn indexed_hint_cols(request: &ScanRequest) -> Vec<FieldId> {
-        let needs = &request.needs;
+        let needs = request.needs();
         let mut cols = needs.dynamic_zone_cols.clone();
         cols.extend(needs.ordered.map(|ordered| ordered.column));
         cols.sort_unstable();

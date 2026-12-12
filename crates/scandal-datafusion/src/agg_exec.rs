@@ -34,7 +34,7 @@ use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, Emit, FieldId,
     IntegerSum, NumericalAggregateOpts, SumWidth, TotalOrderFloatExtremum, TotalOrderFloatOpts,
 };
-use scandal::scan::{OrderMode, Scan};
+use scandal::scan::Scan;
 use scandal_tokio::{SharedScanLease, StreamLease};
 use vortex_array::aggregate_fn::fns::{count::Count as VxCount, max::Max, min::Min, sum_v2::SumV2};
 use vortex_array::dtype::{DType, PType};
@@ -586,17 +586,15 @@ impl ScandalAggExec {
             zone_cols.dedup();
         }
 
-        let opened = source
-            .open_plan_for_custom_blueprint(
-                &zone_cols,
-                &[],
-                output_partitions,
-                &OpenTimeDynamicPruning::default(),
-                |dtype, preds| source.compile_aggregates(dtype, preds, &aggs, None),
-            )
-            .await?;
+        let opened = source.open_plan_for_custom_blueprint(
+            &zone_cols,
+            &[],
+            output_partitions,
+            &OpenTimeDynamicPruning::default(),
+            |dtype, preds| source.compile_aggregates(dtype, preds, &aggs, None),
+        )?;
 
-        let builder = opened.scan_builder(&source, OrderMode::Unordered)?;
+        let builder = opened.builder;
         let scan = Arc::new(if streaming {
             builder
                 .start_partials(partial::MAX_INPUT_ROWS)

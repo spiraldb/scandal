@@ -47,7 +47,7 @@ use crate::{
     ParquetPlanBuilder, ParquetSchemaMap, ParquetSession, ParquetStatsExtractor, ParquetZoneSource,
     is_all_dictionary_encoded,
 };
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 
 /// Drives an async sans-IO future to completion against an in-memory `Bytes` buffer via `ParquetIoPump`.
 pub(super) fn run_sans_io<T, F: Future<Output = VortexResult<T>>>(
@@ -627,10 +627,10 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
     let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
     let scan = Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
-    );
+    )?;
     let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
     let mut emitted_rows = 0usize;
     loop {
@@ -699,10 +699,10 @@ fn eager_int96_timestamp_decode() -> VortexResult<()> {
     let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
     let scan = Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
-    );
+    )?;
     let mut worker = scan.worker();
     let mut total = 0usize;
     for _ in 0..16 {

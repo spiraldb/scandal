@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::plan::{
     ColMask, DeleteSource, FieldId, IoCx, LazyNode, Plan, PreloadedDeletes, RowSet, bound,
@@ -51,7 +51,7 @@ fn membership_keeps_original_delete_offsets_and_empty_vectors_do_no_extra_io() -
             Some(filter),
             ColMask::from_indices(vec![FieldId(1)]),
         )?;
-        let mut request = ScanRequest::new(Arc::new(blueprint));
+        let mut request = ScanSpec::new(Arc::new(blueprint));
         let deleted = deletes
             .as_ref()
             .is_some_and(|mask| mask == &RowSet::from_range(67..68));
@@ -63,7 +63,7 @@ fn membership_keeps_original_delete_offsets_and_empty_vectors_do_no_extra_io() -
             request,
             scheduler,
             OrderMode::RowOrdered,
-        )
+        )?
         .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::AlwaysWait))
         .with_session(crate::ParquetSession::new())
         .start();

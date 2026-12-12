@@ -38,71 +38,63 @@ use super::{OrderMode, OutputControl, PriorityOrder, Scan, ScanOptions, ScanShap
 #[must_use = "call start to create a scan"]
 pub struct ScanBuilder {
     shape: ScanShape,
-    source: RequestSource,
+    spec: Arc<ScanSpec>,
+    index_probes: Option<Arc<IndexProbeCounters>>,
     scheduler: Arc<IoScheduler>,
     keep_opened: Option<Arc<dyn KeepOpened>>,
     config: WorkConfig,
-    segment_ends: Option<Arc<[u64]>>,
 }
 
-#[derive(Debug)]
-pub(super) enum RequestSource {
-    /// Host expansion may already have credited counters on this request.
-    Direct(Arc<ScanRequest>),
-    /// Capture dynamic inputs and allocate fresh counters at start.
-    Reusable {
-        spec: Arc<ScanSpec>,
-        probe_indexes: bool,
-    },
+/// A single execution with its session, snapshot, traversal and merge laws
+/// fixed. Output validation precedes frontier publication.
+#[must_use = "start the bound execution"]
+struct BoundScan {
+    shape: ScanShape,
+    request: Arc<ScanRequest>,
+    scheduler: Arc<IoScheduler>,
+    config: WorkConfig,
 }
 
 impl Scan {
     /// Configure a direct scan with a default scheduler.
     pub fn builder(
         plan: Arc<Plan>,
-        request: impl Into<Arc<ScanRequest>>,
+        spec: ScanSpec,
         order_mode: OrderMode,
-    ) -> ScanBuilder {
+    ) -> VortexResult<ScanBuilder> {
         Self::builder_with_scheduler(
             plan,
-            request,
+            spec,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
             order_mode,
         )
     }
 
-    /// Configure a direct scan, retaining any host bindings on the request.
-    /// Invalid positional and delete bindings fail on the first worker poll.
+    /// Validate a direct input before opening any file or publishing work.
     pub fn builder_with_scheduler(
         plan: Arc<Plan>,
-        request: impl Into<Arc<ScanRequest>>,
+        mut spec: ScanSpec,
         scheduler: Arc<IoScheduler>,
         order_mode: OrderMode,
-    ) -> ScanBuilder {
-        ScanBuilder::new(
+    ) -> VortexResult<ScanBuilder> {
+        spec.validate_root(&plan, order_mode)?;
+        Ok(ScanBuilder::new(
             ScanShape::new(plan, order_mode),
-            RequestSource::Direct(request.into()),
+            Arc::new(spec),
             scheduler,
-        )
+        ))
     }
 }
 
 impl ScanBuilder {
-    pub(super) fn new(
-        shape: ScanShape,
-        source: RequestSource,
-        scheduler: Arc<IoScheduler>,
-    ) -> Self {
-        let workers = match &source {
-            RequestSource::Direct(request) => request.tuning.expected_workers,
-            RequestSource::Reusable { spec, .. } => spec.tuning.expected_workers,
-        };
+    pub(super) fn new(shape: ScanShape, spec: Arc<ScanSpec>, scheduler: Arc<IoScheduler>) -> Self {
+        let workers = spec.tuning.expected_workers;
         Self {
             shape,
-            source,
+            spec,
             scheduler,
             keep_opened: None,
-            segment_ends: None,
+            index_probes: None,
             config: WorkConfig {
                 options: ScanOptions::new().with_expected_workers(workers),
                 ..WorkConfig::default()
@@ -110,56 +102,23 @@ impl ScanBuilder {
         }
     }
 
-    /// Prefer promising files and zones for unordered Top-K scans.
-    pub fn with_priority_order(mut self, order: PriorityOrder) -> Self {
-        if self.shape.order_mode == OrderMode::Unordered {
-            self.shape.priority_order = Some(order);
-        }
+    /// Offer an index over the root's physical row coordinates. Unplaced
+    /// partitions remain scannable without using the index.
+    pub fn with_region_index(mut self, index: Arc<dyn crate::plan::RegionIndex>) -> Self {
+        self.config.index = Some(index);
         self
     }
 
-    /// Deliver the surviving rows of each physical segment as one batch.
-    ///
-    /// Supply positive counts in physical input order. Reverse scans reverse
-    /// both the segments and the rows within them. Empty results advance the
-    /// physical frontier without producing a batch. This is for ordered
-    /// projections whose consumer can process a complete segment at a time.
-    /// Workers claim segments in order. Use one output consumer when
-    /// returning batches to a host that needs global delivery order.
-    /// Bound segment sizes to the consumer's working set and apply LIMIT after
-    /// the segment operation. A scan-level limit could truncate its input.
-    pub fn with_output_segments(
-        mut self,
-        counts: impl DoubleEndedIterator<Item = u64>,
-    ) -> VortexResult<Self> {
-        vortex_ensure!(
-            self.shape.order_mode.requires_order_buffer(),
-            "output segments require ordered delivery"
-        );
-        let total = self.shape.root.require_row_count("output segments")?;
-        let mut end = 0u64;
-        let mut add = |rows: u64| {
-            vortex_ensure!(rows != 0, "empty physical output segment");
-            end = end
-                .checked_add(rows)
-                .ok_or_else(|| vortex_err!("output extent overflow"))?;
-            vortex_ensure!(
-                end <= total,
-                "output segments exceed physical extent {total}"
-            );
-            Ok(end)
-        };
-        let ends: Vec<u64> = if self.shape.order_mode == OrderMode::Reverse {
-            counts.rev().map(&mut add).collect::<VortexResult<_>>()?
-        } else {
-            counts.map(&mut add).collect::<VortexResult<_>>()?
-        };
-        vortex_ensure!(
-            end == total,
-            "output segments cover {end} physical rows, expected {total}"
-        );
-        self.segment_ends = Some(ends.into());
-        Ok(self)
+    /// Share membership telemetry with this execution's host.
+    pub fn with_index_probes(mut self, probes: Arc<IndexProbeCounters>) -> Self {
+        self.index_probes = Some(probes);
+        self
+    }
+
+    /// Prefer promising files and zones for unordered Top-K scans.
+    pub fn with_priority_order(mut self, order: PriorityOrder) -> Self {
+        self.shape.priority_order = Some(order);
+        self
     }
 
     /// Limit emitted rows. Reductions retain their full input.
@@ -259,6 +218,23 @@ impl ScanBuilder {
         self
     }
 
+    /// Deliver the surviving rows of each physical segment as one batch.
+    ///
+    /// Supply positive counts in physical input order. Reverse scans reverse
+    /// both the segments and the rows within them. Empty results advance the
+    /// physical frontier without producing a batch. This is for ordered
+    /// projections whose consumer can process a complete segment at a time.
+    /// Workers claim segments in order. Use one output consumer when
+    /// returning batches to a host that needs global delivery order.
+    /// Bound segment sizes to the consumer's working set and apply LIMIT after
+    /// the segment operation. A scan-level limit could truncate its input.
+    pub fn start_segments(
+        self,
+        counts: impl DoubleEndedIterator<Item = u64>,
+    ) -> VortexResult<Scan> {
+        self.bind().start_segments(counts)
+    }
+
     /// Deliver scalar reductions as a pull stream of one-row partial state
     /// batches instead of retaining the final state on each worker. All
     /// measures must support arbitrary merge order. The host merges each
@@ -271,94 +247,124 @@ impl ScanBuilder {
     /// not a byte quota for arbitrary functions, source batches or the
     /// consumer's final merge.
     pub fn start_partials(self, max_input_rows: NonZeroUsize) -> VortexResult<Scan> {
-        vortex_ensure!(
-            self.shape.order_mode == OrderMode::Unordered,
-            "Streamed partials require unordered delivery"
-        );
-        let (shape, mut work) = self.bind();
-        if let Some(message) = work.binding_error {
-            return Err(vortex_err!("{message}"));
-        }
-        work.partials = Some(PartialWindow::bind(&work.request, max_input_rows)?);
-        Ok(Scan {
-            shape,
-            work: Arc::new(work),
-        })
+        self.bind().start_partials(max_input_rows)
     }
 
-    /// Bind this execution and seed its work exactly once.
+    /// Bind and publish this execution.
     #[must_use]
     pub fn start(self) -> Scan {
-        let (shape, work) = self.bind();
-        Scan {
-            shape,
-            work: Arc::new(work),
-        }
+        self.bind().seed(None, None)
     }
 
-    fn bind(self) -> (ScanShape, Work) {
+    /// Resolve traversal and reduction contracts on the original root.
+    fn bind(self) -> BoundScan {
         let Self {
             mut shape,
-            source,
+            spec,
             scheduler,
             keep_opened,
             mut config,
-            segment_ends,
+            index_probes,
         } = self;
         config.options.expected_workers = config.options.expected_workers.max(1);
         config.options.max_concurrent_lazy_scouts =
             config.options.max_concurrent_lazy_scouts.max(1);
         config.options.max_scan_lazy_scouts = config.options.max_scan_lazy_scouts.max(1);
-        let (mut request, binding_error) = match source {
-            RequestSource::Direct(mut request) => {
-                let error = Arc::make_mut(&mut request)
-                    .bind_root(&shape.root, shape.order_mode)
-                    .err();
-                (request, error)
-            }
-            RequestSource::Reusable {
-                spec,
-                probe_indexes,
-            } => {
-                let mut request = Arc::unwrap_or_clone(spec).bind();
-                request.index_probes =
-                    probe_indexes.then(|| Arc::new(IndexProbeCounters::default()));
-                (Arc::new(request), None)
-            }
-        };
-        let bindings = Arc::make_mut(&mut request);
-        // Only future expansions can adapt their partitioning to this host.
-        bindings.spec.tuning.expected_workers = config.options.expected_workers;
-        if let Some(cache) = keep_opened {
-            bindings.keep_opened = Some(cache);
-        }
-        bindings
-            .pruned
-            .get_or_insert_with(|| Arc::new(PrunedZones::default()));
+
+        let session = config
+            .session
+            .take()
+            .unwrap_or_else(|| crate::scan::worker::WORKER_SESSION.clone());
+        let mut spec = Arc::unwrap_or_clone(spec);
+        spec.tuning.expected_workers = config.options.expected_workers;
+        let mut bindings = spec.for_execution(&session);
+        bindings.keep_opened = keep_opened;
+        bindings.index_probes = index_probes;
+        bindings.pruned = Some(Arc::new(PrunedZones::default()));
 
         // Only legal preferences may reach either the format or the
         // frontier. Changing the order of partials can change overflow or
         // which value a First accumulator sees.
         bindings.bind_reduction(&shape.root);
-        let reduction = bindings.blueprint.is_reduction();
+        let reduction = bindings.blueprint().is_reduction();
         if shape.order_mode != OrderMode::Unordered || (reduction && !bindings.can_reorder_all()) {
             shape.priority_order = None;
-            bindings.spec.tuning.zone_order = None;
+            bindings.clear_zone_order();
         } else if shape.priority_order.is_some() {
             // An explicitly bound expression takes precedence over a column hint.
-            bindings.spec.tuning.zone_order = None;
-        } else if let Some(hint) = bindings.tuning.zone_order {
+            bindings.clear_zone_order();
+        } else if let Some(hint) = bindings.tuning().zone_order {
             shape.priority_order = PriorityOrder::bind(shape.root.dtype(), hint);
             if shape.priority_order.is_none() {
-                bindings.spec.tuning.zone_order = None;
+                bindings.clear_zone_order();
             }
         }
-        let binding_error = binding_error.or_else(|| {
-            (segment_ends.is_some()
-                && (shape.requested_limit.is_some() || reduction || request.blueprint.is_unnest()))
-            .then_some("output segments require a projection without a scan-level limit")
-        });
-        let frontier = shape.frontier(&request);
+
+        BoundScan {
+            shape,
+            request: Arc::new(bindings),
+            scheduler,
+            config,
+        }
+    }
+}
+
+impl BoundScan {
+    fn start_segments(self, counts: impl DoubleEndedIterator<Item = u64>) -> VortexResult<Scan> {
+        vortex_ensure!(
+            self.shape.requested_limit.is_none()
+                && !self.request.blueprint().is_reduction()
+                && !self.request.blueprint().is_unnest(),
+            "output segments require a projection without a scan-level limit"
+        );
+        vortex_ensure!(
+            self.shape.order_mode.requires_order_buffer(),
+            "output segments require ordered delivery"
+        );
+        let total = self.shape.root.require_row_count("output segments")?;
+        let mut end = 0u64;
+        let mut add = |rows: u64| {
+            vortex_ensure!(rows != 0, "empty physical output segment");
+            end = end
+                .checked_add(rows)
+                .ok_or_else(|| vortex_err!("output extent overflow"))?;
+            vortex_ensure!(
+                end <= total,
+                "output segments exceed physical extent {total}"
+            );
+            Ok(end)
+        };
+        let ends: Vec<u64> = if self.shape.order_mode == OrderMode::Reverse {
+            counts.rev().map(&mut add).collect::<VortexResult<_>>()?
+        } else {
+            counts.map(&mut add).collect::<VortexResult<_>>()?
+        };
+        vortex_ensure!(
+            end == total,
+            "output segments cover {end} physical rows, expected {total}"
+        );
+        Ok(self.seed(Some(ends.into()), None))
+    }
+
+    /// Publish mergeable partial states in windows of at most the supplied size.
+    fn start_partials(self, max_input_rows: NonZeroUsize) -> VortexResult<Scan> {
+        vortex_ensure!(
+            self.shape.order_mode == OrderMode::Unordered,
+            "Streamed partials require unordered delivery"
+        );
+        let partials = PartialWindow::bind(&self.request, max_input_rows)?;
+        Ok(self.seed(None, Some(partials)))
+    }
+
+    fn seed(self, segment_ends: Option<Arc<[u64]>>, partials: Option<Arc<PartialWindow>>) -> Scan {
+        let Self {
+            shape,
+            request,
+            scheduler,
+            mut config,
+        } = self;
+        let reduction = request.blueprint().is_reduction();
+        let frontier = shape.frontier(&request, config.index.take());
         let file_limit = config.options.max_scan_lazy_scouts;
         if file_limit != usize::MAX {
             frontier.set_lazy_scout_limit(file_limit);
@@ -370,11 +376,15 @@ impl ScanBuilder {
             file_limit != usize::MAX,
             segment_ends,
         );
-        let work = Work::configured(frontier, request, scheduler, output, config, binding_error);
+        let mut work = Work::configured(frontier, request, scheduler, output, config);
+        work.partials = partials;
         if !reduction && shape.requested_limit == Some(0) && shape.root.row_count() > 0 {
             work.telemetry.mark_cancelled_early();
         }
-        (shape, work)
+        Scan {
+            shape,
+            work: Arc::new(work),
+        }
     }
 }
 

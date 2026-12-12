@@ -42,7 +42,7 @@ use parquet::arrow::arrow_reader::{ArrowPredicateFn, ArrowReaderOptions, RowFilt
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
 use parquet::file::metadata::PageIndexPolicy;
 use scandal::compile::Blueprint;
-use scandal::format::{ScanRequest, ScanTuning};
+use scandal::format::{ScanSpec, ScanTuning};
 use scandal::io::ReadBatchBuilder;
 use scandal::plan::LazyNode;
 use scandal::plan::{
@@ -253,10 +253,10 @@ async fn verify_and_bench_s3_coalescing() -> BenchResult {
         let bp = Arc::new(Blueprint::project_all(&struct_dt, None));
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            ScanRequest::new(bp),
+            ScanSpec::new(bp),
             sched,
             OrderMode::Unordered,
-        ));
+        )?);
 
         let metrics = ScandalRunner::run(
             scan,
@@ -429,10 +429,10 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
     let bp = Arc::new(Blueprint::project_all(&struct_dt, None));
     let scan = Scan::builder_with_scheduler(
         Plan::from_partitions(struct_dt, children),
-        scandal::format::ScanRequest::new(bp),
+        scandal::format::ScanSpec::new(bp),
         Arc::clone(&sched),
         OrderMode::RowOrdered,
-    )
+    )?
     .with_row_limit(100)
     .start();
     let mut worker = scan.worker();
@@ -548,10 +548,10 @@ async fn verify_and_bench_rung2_http_fault_recovery() -> BenchResult {
     let plan = Plan::try_from_partitions(struct_dt, children)?;
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         sched,
         OrderMode::Unordered,
-    ));
+    )?);
 
     let run_m =
         ScandalRunner::run(scan, Arc::clone(&client) as Arc<dyn ObjectStore>, loc, 4, 8).await?;
@@ -1056,7 +1056,7 @@ async fn run_scandal_parquet_once(
                         Some(bp) => Arc::clone(bp),
                         None => Arc::new(Blueprint::compile(dtype, None, proj_mask.clone())?),
                     };
-                    Ok(ScanRequest::new(blueprint).with_tuning(ScanTuning {
+                    Ok(ScanSpec::new(blueprint).with_tuning(ScanTuning {
                         target_morsel_rows: Some(65_536),
                         ..ScanTuning::default()
                     }))
@@ -1090,10 +1090,10 @@ async fn run_scandal_parquet_once(
     let workers_n = 8usize.min(morsels);
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(blueprint),
+        ScanSpec::new(blueprint),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
-    ));
+    )?);
     let rows = drive_scan_to_arrow(&scan, session, None, &store, &location, workers_n, 32).await?;
     drop(retain_scope);
     Ok(rows)
@@ -1121,7 +1121,11 @@ async fn run_scandal_vortex_once(
                 None => Arc::new(Blueprint::compile(node.dtype(), None, proj_mask)?),
             };
             let plan = node
-                .expand(&ScanRequest::new(Arc::clone(&blueprint)), &mut io_cx)
+                .expand(
+                    &ScanSpec::new(Arc::clone(&blueprint))
+                        .into_request(scandal::compile::EvidenceEvaluator::default_session()),
+                    &mut io_cx,
+                )
                 .await?;
             Ok((node.footer().clone(), blueprint, plan))
         };
@@ -1153,10 +1157,10 @@ async fn run_scandal_vortex_once(
     let workers_n = 8usize.min(morsels);
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(blueprint),
+        ScanSpec::new(blueprint),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
-    ));
+    )?);
     let rows = drive_scan_to_arrow(
         &scan,
         session,

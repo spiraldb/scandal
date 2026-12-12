@@ -74,7 +74,7 @@ use crate::{
     FlatLowerer, VortexLayoutLowerer, VortexLazyTableFile, VortexLowerCx, VortexLowererRegistry,
 };
 use scandal::compile::{Blueprint, ZoneStats};
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
@@ -616,7 +616,7 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     )?);
 
     let mut splitter = Scan::splitter(Arc::clone(&custom_plan), 4)
-        .with_request(ScanRequest::new(Arc::clone(&bp_split)))
+        .with_spec(ScanSpec::new(Arc::clone(&bp_split)))
         .with_scheduler(Arc::clone(&scheduler));
     let splits = loop {
         match splitter.step()? {
@@ -649,10 +649,10 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     for sp in splits {
         let sp_scan = Arc::new(Scan::open_with_scheduler(
             sp.plan,
-            ScanRequest::new(Arc::clone(&bp_split)),
+            ScanSpec::new(Arc::clone(&bp_split)),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
-        ));
+        )?);
         let batches: Vec<vortex_array::ArrayRef> = rt.block_on(async {
             let pump = SharedIoPump::new(Arc::clone(sp_scan.scheduler()), Arc::clone(&driver) as _);
             let mut st = ScanArrayStream::new(sp_scan, pump, vortex_array::dtype::DType::Null);
@@ -715,10 +715,10 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     )?);
     let dyn_scan = Arc::new(Scan::open_with_scheduler(
         custom_plan,
-        ScanRequest::new(bp_dyn),
+        ScanSpec::new(bp_dyn),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
-    ));
+    )?);
 
     let (dyn_rows, dyn_tel) = rt.block_on(async {
         let pump = SharedIoPump::new(Arc::clone(dyn_scan.scheduler()), Arc::clone(&driver) as _);

@@ -93,6 +93,9 @@ impl SourcePosition {
 /// Only the evidence vector determines whether proofs need revalidation.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RegionContext {
+    /// Unbound while traversing exact partitions. Consumed once before
+    /// any operation that can compact or select rows.
+    pub(crate) index: Option<Arc<dyn crate::plan::RegionIndex>>,
     pub(crate) aggregates: AggregateDemand,
     pub(crate) position: SourcePosition,
     /// A physical child may have its own exact extent without covering the scan.
@@ -109,7 +112,8 @@ pub(crate) struct RegionContext {
 
 impl RegionContext {
     pub(crate) fn is_empty(&self) -> bool {
-        self.aggregates.shared()
+        self.index.is_none()
+            && self.aggregates.shared()
             && !self.partitioned
             && self.position.path.is_none()
             && self.evidence.is_empty()

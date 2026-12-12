@@ -117,18 +117,6 @@ impl ScandalTable {
         }
     }
 
-    /// A directory or a table with a resident file layout can let the scan
-    /// bind each file independently. Keep the enclosing node for its summaries.
-    pub(crate) fn incremental_root(&self) -> Option<&Arc<Plan>> {
-        match &self.root {
-            TableRoot::Directory(layout) => Some(layout.root()),
-            TableRoot::Prebound(plan) | TableRoot::Metadata(plan) => match plan.as_ref() {
-                Plan::Lazy(node) if node.file_layout().is_some() => Some(plan),
-                _ => None,
-            },
-        }
-    }
-
     /// The table's plan.
     #[must_use]
     pub const fn plan(&self) -> &Arc<Plan> {

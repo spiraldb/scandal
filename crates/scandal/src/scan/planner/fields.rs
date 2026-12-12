@@ -173,7 +173,7 @@ mod tests {
 
     use super::{FieldDemand, Projection};
     use crate::compile::{Blueprint, EvidenceEvaluator};
-    use crate::format::ScanRequest;
+    use crate::format::ScanSpec;
     use crate::plan::{AggRequest, ConjunctSatisfaction, Emit, Plan, RowSet, col, eq, lit};
     use crate::scan::Lease;
     use crate::scan::planner::Planner;
@@ -204,7 +204,10 @@ mod tests {
         ));
         let session = EvidenceEvaluator::default_session();
         let mut planner = Planner::new(
-            Arc::new(ScanRequest::new(Arc::clone(&bp))),
+            Arc::new(
+                ScanSpec::new(Arc::clone(&bp))
+                    .into_request(crate::compile::EvidenceEvaluator::default_session()),
+            ),
             session,
             &mut ExecutionCtx::new(session.clone()),
         );

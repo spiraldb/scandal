@@ -48,7 +48,7 @@ use crate::{
 };
 
 use super::run_sans_io;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 
 #[test]
 fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> VortexResult<()> {
@@ -318,10 +318,10 @@ fn s1_variant_and_canonical_extension_types_uuid_json() -> VortexResult<()> {
     let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
     let scan = Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
-    );
+    )?;
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     for _ in 0..32 {
@@ -466,10 +466,10 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
 
     let scan = Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
-    );
+    )?;
     let mut worker = scan.worker();
     let mut total = 0usize;
     for _ in 0..256 {
@@ -673,10 +673,10 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
     let bp = Arc::new(Blueprint::compile_masks(plan.dtype(), None, &masks)?);
     let scan = Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
-    );
+    )?;
     let mut worker = scan.worker();
     let mut read_ranges = Vec::new();
     let mut batches = Vec::new();

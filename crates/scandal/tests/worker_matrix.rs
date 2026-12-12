@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::{ScanRequest, ScanSpec};
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectSpec, Priority,
     ReadResult, ReadTarget,
@@ -224,7 +224,8 @@ impl Host {
     fn check(self, plan: Arc<Plan>, limit: Option<u64>) {
         let expected = limit.unwrap_or_else(|| plan.row_count());
         let blueprint = Arc::new(Blueprint::project_all(plan.dtype(), None));
-        let builder = Scan::builder(plan, ScanRequest::new(blueprint), OrderMode::RowOrdered);
+        let builder = Scan::builder(plan, ScanSpec::new(blueprint), OrderMode::RowOrdered)
+            .expect("valid scan");
         let (builder, roles) = if let Some(limit) = limit {
             (
                 builder.with_row_limit(limit).with_expected_workers(4),
@@ -283,7 +284,8 @@ fn ordered_limit_skips_deleted_children_without_opening_the_tail() {
         )),
     });
     let blueprint = Arc::new(Blueprint::project_all(plan.dtype(), None));
-    let scan = Scan::builder(plan, ScanRequest::new(blueprint), OrderMode::RowOrdered)
+    let scan = Scan::builder(plan, ScanSpec::new(blueprint), OrderMode::RowOrdered)
+        .expect("valid scan")
         .with_row_limit(CHILD_ROWS)
         .start();
     let mut ctx = ExecutionCtx::new(scan.session().clone());
@@ -306,7 +308,8 @@ fn empty_concat_retires_its_declared_span_and_reopens_the_limit_window() {
         let sequence: Arc<dyn PartitionSource> = Arc::<MillionChildren>::clone(&children);
         let plan = Plan::from_partition_source(sequence);
         let blueprint = Arc::new(Blueprint::project_all(plan.dtype(), None));
-        let scan = Scan::builder(plan, ScanRequest::new(blueprint), OrderMode::RowOrdered)
+        let scan = Scan::builder(plan, ScanSpec::new(blueprint), OrderMode::RowOrdered)
+            .expect("valid scan")
             .with_expected_workers(2)
             .with_row_limit(1)
             .start();
@@ -420,13 +423,13 @@ fn file_grants_follow_pending_data_on_both_hosts() -> VortexResult<()> {
             let filter = limited
                 .then(|| eq(root(), lit(1_u64)).bind(&ID))
                 .transpose()?;
-            let request = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, filter)));
+            let request = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, filter)));
             let mut builder = Scan::builder_with_scheduler(
                 plan,
                 request,
                 Arc::clone(&scheduler),
                 OrderMode::Unordered,
-            )
+            )?
             .with_options(
                 ScanOptions::new()
                     .with_expected_workers(4)
@@ -497,8 +500,8 @@ fn ordered_handoff_wakes_a_parked_peer_without_a_limit() -> VortexResult<()> {
             pages: [page; 2],
             opens: Arc::new(AtomicUsize::new(0)),
         })));
-        let query = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, None)));
-        let scan = Scan::open_with_scheduler(file, query, Arc::clone(&scheduler), mode);
+        let query = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, None)));
+        let scan = Scan::open_with_scheduler(file, query, Arc::clone(&scheduler), mode)?;
         let mut owner = scan.worker();
         let mut peer = scan.worker();
         assert!(matches!(owner.poll()?, Step::Blocked(_)));
@@ -533,6 +536,9 @@ fn ordered_handoff_wakes_a_parked_peer_without_a_limit() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[path = "worker_matrix/region_index.rs"]
+mod region_index;
 
 #[path = "worker_matrix/discovery.rs"]
 mod discovery;
@@ -587,10 +593,9 @@ fn indexed_zero_estimate_still_discovers_rows_on_both_hosts() -> VortexResult<()
         data: Arc::new(Plan::Lazy(Arc::new(Unopened))),
         evidence: Arc::new(Unopened),
     });
-    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, None)));
+    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, None)));
     for order in [OrderMode::RowOrdered, OrderMode::Reverse] {
-        let scan = Scan::open(Arc::clone(&plan), request.clone(), order);
-        assert!(scan.worker().poll().is_err());
+        assert!(Scan::open(Arc::clone(&plan), request.clone(), order).is_err());
     }
     let deletes = Arc::new(scandal::split::ResolvedDeleteSource::new(
         RowSet::from_range(0..1),
@@ -599,10 +604,10 @@ fn indexed_zero_estimate_still_discovers_rows_on_both_hosts() -> VortexResult<()
         data: Arc::clone(&plan),
         deletes,
     });
-    let scan = Scan::open(deleted, request.clone(), OrderMode::Unordered);
+    let scan = Scan::open(deleted, request.clone(), OrderMode::Unordered)?;
     assert!(scan.worker().poll().is_err());
     for host in [Host::Fixed, Host::Tokio] {
-        let scan = Scan::open(Arc::clone(&plan), request.clone(), OrderMode::Unordered);
+        let scan = Scan::open(Arc::clone(&plan), request.clone(), OrderMode::Unordered)?;
         let mut ctx = ExecutionCtx::new(scan.session().clone());
         let batches = host.run(&scan, vec![Rendezvous::Solo]);
         assert_eq!(batches.len(), 1);

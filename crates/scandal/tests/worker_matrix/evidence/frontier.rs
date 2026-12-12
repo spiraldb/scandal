@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalRead, ReadResult, ReadTarget,
 };
@@ -170,9 +170,9 @@ impl Case {
         });
         let plan = with_fallback(first, self.manifest);
         let filter = gt(root(), lit(0_u64)).bind(&ID)?;
-        let request = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, Some(filter))));
+        let request = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, Some(filter))));
         let mut builder =
-            Scan::builder_with_scheduler(plan, request, Arc::clone(&io), OrderMode::RowOrdered)
+            Scan::builder_with_scheduler(plan, request, Arc::clone(&io), OrderMode::RowOrdered)?
                 .with_options(ScanOptions::new().with_evidence_policy(self.policy))
                 .with_row_limit(1);
         if trace {

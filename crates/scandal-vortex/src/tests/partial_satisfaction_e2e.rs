@@ -35,7 +35,7 @@ use std::sync::Arc;
 use crate::VortexPlanBuilder;
 use bytes::Bytes;
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::plan::{ColMask, FieldId, IoCx, bound};
@@ -240,10 +240,10 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
 
     let scan1 = Scan::builder_with_scheduler(
         plan1,
-        ScanRequest::new(bp_unproj),
+        ScanSpec::new(bp_unproj),
         Arc::clone(&sched1),
         OrderMode::RowOrdered,
-    )
+    )?
     .with_session(session.clone())
     .start();
     let mut worker1 = scan1.worker();
@@ -351,10 +351,10 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
 
     let scan2 = Scan::builder_with_scheduler(
         plan2,
-        ScanRequest::new(bp_proj),
+        ScanSpec::new(bp_proj),
         Arc::clone(&sched2),
         OrderMode::RowOrdered,
-    )
+    )?
     .with_session(session.clone())
     .start();
     let mut worker2 = scan2.worker();
@@ -541,10 +541,10 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
 
     let scan = Scan::builder_with_scheduler(
         plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         Arc::clone(&sched),
         OrderMode::RowOrdered,
-    )
+    )?
     .with_session(session.clone())
     .start();
     let mut worker = scan.worker();

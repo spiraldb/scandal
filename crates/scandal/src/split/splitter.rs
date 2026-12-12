@@ -13,7 +13,8 @@ use std::task::{Context, Poll, Wake, Waker};
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::compile::Blueprint;
-use crate::format::ScanRequest;
+use crate::compile::EvidenceEvaluator;
+use crate::format::{ScanRequest, ScanSpec};
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::RowSet;
 use crate::plan::{
@@ -22,6 +23,7 @@ use crate::plan::{
 };
 use crate::scan::OrderMode;
 use crate::sync::{WaitQueue, Waiter};
+use vortex_session::VortexSession;
 
 use super::prune::IndexedPruneDriver;
 use super::window::{ResolvedDeleteSource, WindowedDeleteSource, WindowedPlan};
@@ -159,7 +161,8 @@ impl std::fmt::Debug for SplitterPhase {
 pub struct Splitter {
     target_splits: usize,
     scheduler: Arc<IoScheduler>,
-    request: Option<Arc<ScanRequest>>,
+    spec: Option<ScanSpec>,
+    session: VortexSession,
     child_sources: Vec<Arc<str>>,
     lazy_expansion: LazyExpansion,
     respect_seek_granularity: bool,
@@ -180,7 +183,8 @@ impl Splitter {
         Self {
             target_splits: target_splits.max(1),
             scheduler: Arc::new(IoScheduler::new(IoLimits::default(), None)),
-            request: None,
+            spec: None,
+            session: EvidenceEvaluator::default_session().clone(),
             child_sources: Vec::new(),
             lazy_expansion: LazyExpansion::ToConcretePlans,
             respect_seek_granularity: true,
@@ -201,8 +205,15 @@ impl Splitter {
     /// Bind the query used for physical expansion and pruning. One snapshot
     /// governs the entire split, including children opened after an I/O wait.
     #[must_use]
-    pub fn with_request(mut self, request: impl Into<Arc<ScanRequest>>) -> Self {
-        self.request = Some(request.into());
+    pub fn with_spec(mut self, spec: ScanSpec) -> Self {
+        self.spec = Some(spec);
+        self
+    }
+
+    /// Use the same host session for expansion and split evidence.
+    #[must_use]
+    pub fn with_session(mut self, session: VortexSession) -> Self {
+        self.session = session;
         self
     }
 
@@ -278,23 +289,17 @@ impl Splitter {
                 std::mem::replace(&mut self.phase, SplitterPhase::Done)
         {
             let total = Self::require_extent(&root_plan)?;
-            let mut root = self
-                .request
-                .take()
-                .map(Arc::unwrap_or_clone)
-                .unwrap_or_else(|| {
-                    ScanRequest::new(Arc::new(Blueprint::project_all(root_plan.dtype(), None)))
-                });
-            root.spec.needs.row_address = true;
-            if let Err(message) = root.bind_root(&root_plan, OrderMode::Unordered) {
-                vortex_bail!("{message}");
-            }
+            let mut spec = self.spec.take().unwrap_or_else(|| {
+                ScanSpec::new(Arc::new(Blueprint::project_all(root_plan.dtype(), None)))
+            });
+            spec.needs.row_address = true;
+            spec.validate_root(&root_plan, OrderMode::Unordered)?;
             if total == 0 {
                 return Ok(SplitProgress::Done(Vec::new()));
             }
             // Transfer file-relative deletes exactly once into the split's
             // physical domain. Descending into a child cannot reapply them.
-            let plan = if let Some(deletes) = root.spec.deletes.take() {
+            let plan = if let Some(deletes) = spec.deletes.take() {
                 Arc::new(Plan::Deleted {
                     data: root_plan,
                     deletes,
@@ -302,11 +307,9 @@ impl Splitter {
             } else {
                 root_plan
             };
-            let request = Arc::new(
-                crate::format::Expansion::snapshot(&root, plan.dtype())
-                    .residual(&root.blueprint.residuals(&[]), false)
-                    .into_request(),
-            );
+            let mut request = spec.into_request(&self.session);
+            request.bind_reduction(&plan);
+            let request = Arc::new(request);
             let (slots, source_count) = self.seed_initial_slots(&plan, total, &request)?;
             self.phase = SplitterPhase::Expanding {
                 request,
@@ -647,7 +650,7 @@ impl Splitter {
                                 data: Arc::clone(data),
                                 driver: Box::new(driver),
                             });
-                        } else if request.blueprint.is_aggregate()
+                        } else if request.blueprint().is_aggregate()
                             && seg.estimated_rows <= ideal_split_rows
                             && !Self::contains_unresolved_inner(data, false, !can_stop_lazy)
                         {

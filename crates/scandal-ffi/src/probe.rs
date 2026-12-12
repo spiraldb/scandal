@@ -75,12 +75,17 @@ pub extern "C" fn scandal_probe_open(
         let proj = parsed.col_mask.unwrap_or_else(ColMask::all);
 
         let scheduler = Arc::clone(rt.inner.scheduler());
-        let probe = Probe::open(Arc::clone(&tbl.plan), proj, Arc::clone(&scheduler));
+        let session = VortexSession::default();
+        let probe = Probe::open(
+            tbl.probe_plan(proj.clone(), &session)?,
+            proj,
+            Arc::clone(&scheduler),
+        );
         let handle = ScandalProbe {
             probe,
             scheduler,
             io_driver: rt.io_driver(),
-            session: VortexSession::default(),
+            session,
             schema: parsed.projected_schema,
             col_perm: parsed.col_perm,
             is_identity_perm: parsed.is_identity_perm,
