@@ -807,6 +807,18 @@ async fn default_rules_unnest_nested_structs_filters_and_joins_parity_vortex_par
             nested_proj_plan.contains("nested_masks="),
             "Expected nested_masks= on {tbl}, got:\n{nested_proj_plan}"
         );
+
+        // Struct predicates are pushed exactly into the scan on every format: no DataFusion
+        // filter is left above it.
+        for pred in ["profile IS NULL", "profile['zip'] > 94110"] {
+            let plan =
+                physical_plan_string(&scandal_ctx, &format!("SELECT id FROM {tbl} WHERE {pred}"))
+                    .await?;
+            assert!(
+                !plan.contains("FilterExec"),
+                "Expected `{pred}` pushed exactly on {tbl}, got:\n{plan}"
+            );
+        }
     }
 
     let queries: &[(&str, bool)] = &[
