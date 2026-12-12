@@ -19,6 +19,7 @@
 //! Every method answers from metadata already in memory except the two that take an [`IoCx`]; the
 //! sync ones run inside engine optimizer rules, which cannot wait for I/O.
 
+mod index;
 mod request;
 mod zones;
 
@@ -30,10 +31,11 @@ use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
+pub use self::index::{IndexProbeCounters, IndexProbeCounts};
 pub use self::request::{FileScanRequest, OrderedScanHint, ScanHints, ZoneOrderHint};
 pub use self::zones::{FileZone, FileZones, ZoneAnswer, ZoneAnswers, ZoneGrain};
 use crate::io::ObjectId;
-use crate::plan::{AggRequest, IoCx, Plan};
+use crate::plan::{AggRequest, FieldId, IoCx, Plan};
 
 /// A file format: opens files and plans scans of them.
 pub trait FileFormat: Send + Sync + fmt::Debug + 'static {
@@ -62,6 +64,13 @@ pub trait FileMetadata: Send + Sync + fmt::Debug + 'static {
     /// Answers a whole-file aggregate (`min`, `max`, `null_count`, `count`, ...) from metadata, or
     /// `None` when the metadata cannot answer it exactly.
     fn summarize(&self, request: &AggRequest) -> Option<Scalar>;
+
+    /// Whether the file keeps a membership index (such as a bloom filter) on top-level column
+    /// `column` that [`FileScanRequest::index_probes`] would attach.
+    fn has_membership_index(&self, column: FieldId) -> bool {
+        let _ = column;
+        false
+    }
 
     /// Answers `requests` zone by zone at `grain`: each zone's exact result of each request, or
     /// `None` when the metadata cannot describe every zone.

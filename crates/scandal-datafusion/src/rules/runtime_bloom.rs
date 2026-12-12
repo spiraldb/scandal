@@ -1,8 +1,9 @@
 //! [`RuntimeBloomFilterPushdown`], [`RuntimeBloomAttachment`], and [`VortexZoneBloomIndex`]:
 //! runtime discrete-set (`IN`-list) and `HashJoinExec` build-side Bloom filter pushdown into
-//! [`ScandalExec`]'s [`EvidenceSource::eval_index`] pipeline (Parquet Split-Block Bloom Filters
-//! via [`ParquetBloomStore`] and Vortex per-zone SBBF secondary indexes), gated by ScanDAL's
-//! two-factor Bloom I/O ROI check.
+//! [`ScandalExec`]'s [`EvidenceSource::eval_index`] pipeline, gated by ScanDAL's two-factor
+//! Bloom I/O ROI check. Formats attach their own membership indexes (Parquet bloom filters) when
+//! a [`FileScanRequest`](scandal::format::FileScanRequest) asks for index probes; Vortex files
+//! use the host-built [`VortexZoneBloomIndex`] sidecar.
 //!
 //! Non-monotonic join keys (UUIDs, SHA-256 / xxHash64 IDs) typically span the entire domain
 //! `[0000..., ffff...]` in every zone, causing min-max zone maps to prune **0** zones. Forwarding
@@ -40,40 +41,31 @@ use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::Stream;
 use futures::future::BoxFuture;
-use parking_lot::{Mutex, RwLock};
-use parquet::DecodeResult;
-use parquet::arrow::arrow_reader::ArrowReaderOptions;
-use parquet::basic::{LogicalType, Type as PhysicalType};
-use parquet::bloom_filter::{Sbbf, SbbfPushDecoder};
-use parquet::file::metadata::ParquetMetaData;
-use parquet::schema::types::ColumnDescriptor;
+use parking_lot::Mutex;
+use parquet::bloom_filter::Sbbf;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::ScanQuery;
-use scandal::io::{IoScheduler, ObjectId, Priority};
+use scandal::compile::MembershipClause;
+use scandal::format::IndexProbeCounters;
 use scandal::plan::{
-    AggRequest, AggregateFnRef, BooleanOperator, BoundExpression, CompareOperator, EvidenceCost,
-    EvidenceSource, FieldId, FieldMaskOps, FloatOrder, IndexEvidence, IoCx, Plan, PlanSequence,
-    RowSet, ScalarCompareMode, ZoneBounds, ZoneMask, dynamic_expression, get_item, lit, root,
+    AggRequest, AggregateFnRef, BoundExpression, EvidenceCost, EvidenceSource, FieldId, FloatOrder,
+    IndexEvidence, IoCx, Plan, PlanSequence, RowSet, ScalarCompareMode, ZoneBounds, ZoneMask,
+    dynamic_expression, get_item, lit, root,
 };
-use scandal_parquet::{ParquetMetadataLoader, ParquetRangeSlicer, ParquetSchemaMap};
 use vortex::functions::dynamic_expression::{DynamicExpressionSource, input_field_name};
 use vortex::functions::expr::in_list_of_with_mode;
-use vortex::functions::list_contains::{InList, ListContains, PreparedSet};
 use vortex::mask::Mask;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::{DecimalValue, PValue, Scalar};
-use vortex_array::scalar_fn::builtin::boolean::Boolean;
-use vortex_array::scalar_fn::builtin::compare::Compare;
-use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::exec::ScandalExec;
 use crate::expr::{PushedPredicate, extract_dynamic_field_ids};
-use crate::provider::{CachedFileMetadata, ScandalFormat};
+use crate::provider::CachedFileMetadata;
 
 /// Default maximum number of distinct build-side join keys collected into a runtime discrete
 /// `IN`-list predicate for secondary-index (`Sbbf`) zone pruning.
@@ -88,27 +80,12 @@ pub struct RuntimeBloomTelemetry {
     pub zones_pruned_by_index: u64,
 }
 
-#[derive(Debug, Default)]
-struct AtomicBloomCounters {
-    index_probes: AtomicU64,
-    zones_pruned_by_index: AtomicU64,
-}
-
-impl AtomicBloomCounters {
-    fn snapshot(&self) -> RuntimeBloomTelemetry {
-        RuntimeBloomTelemetry {
-            index_probes: self.index_probes.load(Ordering::Acquire),
-            zones_pruned_by_index: self.zones_pruned_by_index.load(Ordering::Acquire),
-        }
-    }
-}
-
 /// Runtime Bloom secondary-index attachment carried by [`ScandalExec`].
 #[derive(Debug)]
 pub struct RuntimeBloomAttachment {
     monitored_cols: Vec<FieldId>,
     build_collectors: Vec<Arc<RuntimeDiscreteKeyCollector>>,
-    counters: Arc<AtomicBloomCounters>,
+    counters: Arc<IndexProbeCounters>,
 }
 
 impl RuntimeBloomAttachment {
@@ -121,7 +98,7 @@ impl RuntimeBloomAttachment {
         Self {
             monitored_cols,
             build_collectors: Vec::new(),
-            counters: Arc::new(AtomicBloomCounters::default()),
+            counters: Arc::new(IndexProbeCounters::default()),
         }
     }
 
@@ -165,7 +142,16 @@ impl RuntimeBloomAttachment {
     /// Returns a live [`RuntimeBloomTelemetry`] snapshot of secondary-index probes and pruned zones.
     #[must_use]
     pub fn telemetry(&self) -> RuntimeBloomTelemetry {
-        self.counters.snapshot()
+        let counts = self.counters.snapshot();
+        RuntimeBloomTelemetry {
+            index_probes: counts.probes,
+            zones_pruned_by_index: counts.zones_pruned,
+        }
+    }
+
+    /// The counters format-owned indexes record their probes in.
+    pub(crate) fn index_probes(&self) -> Arc<IndexProbeCounters> {
+        Arc::clone(&self.counters)
     }
 
     pub(crate) fn monitored_cols(&self) -> Vec<FieldId> {
@@ -260,46 +246,26 @@ fn downcast_plan<T: 'static>(plan: &Arc<dyn ExecutionPlan>) -> Option<&T> {
     (plan.as_ref() as &dyn Any).downcast_ref::<T>()
 }
 
+/// Whether any file of the scan could answer a membership probe: a format-owned index in its
+/// cached metadata, or the host-built Vortex sidecar.
 fn supports_bloom_format(scandal: &ScandalExec) -> bool {
-    match scandal.format() {
-        ScandalFormat::Parquet => scandal.cached_metadata().is_some(),
-        ScandalFormat::Vortex => scandal.config().vortex_bloom_index.is_some(),
-        _ => false,
-    }
+    scandal.cached_metadata().is_some() || scandal.config().vortex_bloom_index.is_some()
 }
 
+/// Whether some file keeps a membership index on `col`.
 fn has_bloom_index_for_col(scandal: &ScandalExec, col: FieldId) -> bool {
-    match scandal.format() {
-        ScandalFormat::Parquet => {
-            let Some(cached_files) = scandal.cached_metadata() else {
-                return false;
-            };
-            cached_files.iter().any(|item| {
-                let CachedFileMetadata::Parquet(file) = item else {
-                    return false;
-                };
-                let (metadata, schema_map) = (file.metadata(), file.schema_map());
-                let Some(leaf_r) = schema_map.leaf_range(col) else {
-                    return false;
-                };
-                if leaf_r.len() != 1 {
-                    return false;
-                }
-                let leaf_idx = leaf_r.start;
-                (0..metadata.num_row_groups()).any(|rg_idx| {
-                    metadata
-                        .column_chunk(rg_idx, leaf_idx)
-                        .is_ok_and(|col_meta| col_meta.bloom_filter_offset().is_some())
-                })
-            })
-        }
-        ScandalFormat::Vortex => scandal
-            .config()
-            .vortex_bloom_index
-            .as_ref()
-            .is_some_and(|idx| idx.files.iter().any(|f| f.columns.contains_key(&col))),
-        _ => false,
-    }
+    let format_owned = scandal.cached_metadata().is_some_and(|files| {
+        files
+            .iter()
+            .filter_map(CachedFileMetadata::file_metadata)
+            .any(|meta| meta.has_membership_index(col))
+    });
+    let sidecar = scandal
+        .config()
+        .vortex_bloom_index
+        .as_ref()
+        .is_some_and(|idx| idx.files.iter().any(|f| f.columns.contains_key(&col)));
+    format_owned || sidecar
 }
 
 fn is_bloom_eligible_arrow_type(dt: &DataType) -> bool {
@@ -343,11 +309,9 @@ fn try_attach_standalone_bloom(scandal: &ScandalExec) -> Option<Arc<dyn Executio
     if let Some(ref root_dt) = table_dtype {
         for pred in scandal.pushed_predicates() {
             if let Ok(bound) = pred.bind(root_dt) {
-                let mut clauses = Vec::new();
-                extract_eq_clauses(&bound, &mut clauses);
-                for c in clauses {
-                    if !cols.contains(&c.col) {
-                        cols.push(c.col);
+                for c in MembershipClause::extract_all(&bound) {
+                    if !cols.contains(&c.column) {
+                        cols.push(c.column);
                     }
                 }
             }
@@ -1349,403 +1313,6 @@ impl RecordBatchStream for BloomTapStream {
 }
 
 // ---------------------------------------------------------------------------
-// Parquet Split-Block Bloom Filter (`ParquetBloomStore`) EvidenceSource wrapper
-// ---------------------------------------------------------------------------
-
-type SbbfSlotMap = FxHashMap<(usize, usize), Option<Arc<Sbbf>>>;
-
-#[derive(Debug)]
-struct LazyParquetMetaCache {
-    object_id: ObjectId,
-    session: VortexSession,
-    loaded: RwLock<Option<(Arc<ParquetMetaData>, ParquetSchemaMap)>>,
-    sbbf_cache: RwLock<SbbfSlotMap>,
-}
-
-impl LazyParquetMetaCache {
-    fn from_cached(
-        object_id: ObjectId,
-        session: VortexSession,
-        cached_item: Option<&CachedFileMetadata>,
-    ) -> Self {
-        let preloaded = match cached_item {
-            Some(CachedFileMetadata::Parquet(file)) => {
-                Some((Arc::clone(file.metadata()), file.schema_map().clone()))
-            }
-            _ => None,
-        };
-        Self {
-            object_id,
-            session,
-            loaded: RwLock::new(preloaded),
-            sbbf_cache: RwLock::new(FxHashMap::default()),
-        }
-    }
-
-    fn get_sync(&self) -> Option<(Arc<ParquetMetaData>, ParquetSchemaMap)> {
-        self.loaded.read().clone()
-    }
-
-    async fn get_or_load_with_scheduler(
-        &self,
-        scheduler: &Arc<IoScheduler>,
-    ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap)> {
-        if let Some(existing) = self.loaded.read().clone() {
-            return Ok(existing);
-        }
-        let file_len = scheduler
-            .registration(self.object_id)
-            .and_then(|s| s.len)
-            .unwrap_or(0);
-        let scope = scheduler.scope();
-        let mut io_sess = scheduler.session(&scope);
-        let mut io_cx = IoCx::new(scheduler, &mut io_sess, Some(&scope));
-        let loader = ParquetMetadataLoader::new(self.object_id, file_len);
-        let meta = loader.load_footer(&mut io_cx).await?;
-        let schema_map =
-            ParquetSchemaMap::try_new(&meta, ArrowReaderOptions::new(), &self.session)?;
-        let mut guard = self.loaded.write();
-        let entry = guard.get_or_insert_with(|| (meta, schema_map));
-        Ok(entry.clone())
-    }
-
-    async fn get_or_load_sbbf(
-        &self,
-        metadata: &ParquetMetaData,
-        rg_idx: usize,
-        leaf_idx: usize,
-        scheduler: &Arc<IoScheduler>,
-    ) -> VortexResult<Option<Arc<Sbbf>>> {
-        let key = (rg_idx, leaf_idx);
-        if let Some(cached) = self.sbbf_cache.read().get(&key).cloned() {
-            return Ok(cached);
-        }
-        let col_meta = metadata
-            .column_chunk(rg_idx, leaf_idx)
-            .map_err(|e| vortex_err!("{e}"))?;
-        let Some(mut decoder) =
-            SbbfPushDecoder::try_new(col_meta).map_err(|e| vortex_err!("{e}"))?
-        else {
-            self.sbbf_cache.write().insert(key, None);
-            return Ok(None);
-        };
-        let scope = scheduler.scope();
-        let mut io_sess = scheduler.session(&scope);
-        let sbbf = loop {
-            match decoder.try_decode().map_err(|e| vortex_err!("{e}"))? {
-                DecodeResult::Data(filter) => break Arc::new(filter),
-                DecodeResult::NeedsData(ranges) => {
-                    let bufs = ParquetRangeSlicer::fetch_ranges(
-                        self.object_id,
-                        &ranges,
-                        Priority::Demand,
-                        scheduler,
-                        &mut io_sess,
-                        Some(&scope),
-                    )
-                    .await?;
-                    decoder
-                        .push_ranges(ranges, bufs)
-                        .map_err(|e| vortex_err!("{e}"))?;
-                }
-                DecodeResult::Finished => {
-                    self.sbbf_cache.write().insert(key, None);
-                    return Ok(None);
-                }
-            }
-        };
-        let mut guard = self.sbbf_cache.write();
-        let entry = guard.entry(key).or_insert_with(|| Some(Arc::clone(&sbbf)));
-        Ok(entry.clone())
-    }
-}
-
-pub(crate) fn wrap_parquet_plan_with_sbbf_index(
-    plan: Arc<Plan>,
-    object_id: ObjectId,
-    cached_item: Option<&CachedFileMetadata>,
-    attachment: &Arc<RuntimeBloomAttachment>,
-) -> Arc<Plan> {
-    let plan_total_rows = plan.row_count();
-    // Guard against misaligned RowGroup indices when static pruning dropped leading RowGroups
-    // before wrapping (same invariant as `wrap_vortex_plan_with_bloom_index`).
-    if let Some(CachedFileMetadata::Parquet(file)) = cached_item {
-        let metadata = file.metadata();
-        let file_total_rows: u64 = (0..metadata.num_row_groups())
-            .map(|rg| u64::try_from(metadata.row_group(rg).num_rows()).unwrap_or(0))
-            .sum();
-        if plan_total_rows != file_total_rows {
-            return plan;
-        }
-    }
-    let meta_cache = Arc::new(LazyParquetMetaCache::from_cached(
-        object_id,
-        crate::provider::default_scandal_session(),
-        cached_item,
-    ));
-    let mut base_row = 0_u64;
-    wrap_parquet_node(
-        plan,
-        &meta_cache,
-        &attachment.counters,
-        plan_total_rows,
-        &mut base_row,
-    )
-}
-
-fn wrap_parquet_node(
-    plan: Arc<Plan>,
-    meta_cache: &Arc<LazyParquetMetaCache>,
-    counters: &Arc<AtomicBloomCounters>,
-    plan_total_rows: u64,
-    base_row: &mut u64,
-) -> Arc<Plan> {
-    match plan.as_ref() {
-        Plan::Concat {
-            row_count,
-            dtype,
-            children,
-        } => {
-            let mut wrapped = Vec::with_capacity(children.len());
-            for child in children {
-                wrapped.push(wrap_parquet_node(
-                    Arc::clone(child),
-                    meta_cache,
-                    counters,
-                    plan_total_rows,
-                    base_row,
-                ));
-            }
-            Arc::new(Plan::Concat {
-                row_count: *row_count,
-                dtype: dtype.clone(),
-                children: wrapped,
-            })
-        }
-        Plan::Deleted { data, deletes } => {
-            let mut sub_base = *base_row;
-            let wrapped_data = wrap_parquet_node(
-                Arc::clone(data),
-                meta_cache,
-                counters,
-                plan_total_rows,
-                &mut sub_base,
-            );
-            *base_row = sub_base;
-            Arc::new(Plan::Deleted {
-                data: wrapped_data,
-                deletes: Arc::clone(deletes),
-            })
-        }
-        Plan::Indexed { data, evidence } => {
-            let win_rows = data.row_count();
-            let file_row_start = *base_row;
-            *base_row = base_row.saturating_add(win_rows);
-            Arc::new(Plan::Indexed {
-                data: Arc::clone(data),
-                evidence: Arc::new(ParquetSbbfEvidenceSource {
-                    inner: Arc::clone(evidence),
-                    meta_cache: Arc::clone(meta_cache),
-                    file_row_start,
-                    win_rows,
-                    plan_total_rows,
-                    counters: Arc::clone(counters),
-                }),
-            })
-        }
-        _ => {
-            *base_row = base_row.saturating_add(plan.row_count());
-            plan
-        }
-    }
-}
-
-#[derive(Debug)]
-struct ParquetSbbfEvidenceSource {
-    inner: Arc<dyn EvidenceSource>,
-    meta_cache: Arc<LazyParquetMetaCache>,
-    file_row_start: u64,
-    win_rows: u64,
-    plan_total_rows: u64,
-    counters: Arc<AtomicBloomCounters>,
-}
-
-impl ParquetSbbfEvidenceSource {
-    fn resolve_row_group_idx(&self, metadata: &ParquetMetaData) -> Option<usize> {
-        let file_total_rows: u64 = (0..metadata.num_row_groups())
-            .map(|rg| u64::try_from(metadata.row_group(rg).num_rows()).unwrap_or(0))
-            .sum();
-        if self.plan_total_rows != file_total_rows {
-            return None;
-        }
-        let mut cursor = 0_u64;
-        for rg_idx in 0..metadata.num_row_groups() {
-            let rg_rows = u64::try_from(metadata.row_group(rg_idx).num_rows()).unwrap_or(0);
-            let rg_end = cursor.saturating_add(rg_rows);
-            if self.file_row_start >= cursor && self.file_row_start < rg_end {
-                return Some(rg_idx);
-            }
-            cursor = rg_end;
-        }
-        (metadata.num_row_groups() == 1).then_some(0)
-    }
-}
-
-impl EvidenceSource for ParquetSbbfEvidenceSource {
-    fn zone_bounds(&self) -> ZoneBounds {
-        self.inner.zone_bounds()
-    }
-
-    fn bind_zone_stat<'a>(
-        &'a self,
-        input: &'a BoundExpression,
-        agg: &'a AggregateFnRef,
-        stat_dtype: &'a DType,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
-        self.inner.bind_zone_stat(input, agg, stat_dtype, io)
-    }
-
-    fn try_cached_proof(&self, proof: &BoundExpression, bounds: &ZoneBounds) -> Option<Mask> {
-        self.inner.try_cached_proof(proof, bounds)
-    }
-
-    fn eval_proof_cached<'a>(
-        &'a self,
-        proof: &'a BoundExpression,
-        bounds: &'a ZoneBounds,
-        io: &'a mut IoCx<'_>,
-        ctx: &'a mut vortex_array::ExecutionCtx,
-    ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
-        self.inner.eval_proof_cached(proof, bounds, io, ctx)
-    }
-
-    fn eval_aggregate<'a>(
-        &'a self,
-        req: &'a AggRequest,
-        live_zones: &'a ZoneMask,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        self.inner.eval_aggregate(req, live_zones, io)
-    }
-
-    fn zone_stat_cost(&self) -> EvidenceCost {
-        self.inner.zone_stat_cost()
-    }
-
-    fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
-        let mut clauses = Vec::new();
-        extract_eq_clauses(predicate, &mut clauses);
-        if clauses.is_empty() {
-            return None;
-        }
-        if let Some((meta, schema_map)) = self.meta_cache.get_sync() {
-            let rg_idx = self.resolve_row_group_idx(&meta)?;
-            let mut total_bytes = 0_usize;
-            let mut any_bloom = false;
-            for clause in &clauses {
-                let Some(leaf_r) = schema_map.leaf_range(clause.col) else {
-                    continue;
-                };
-                if leaf_r.len() != 1 {
-                    continue;
-                }
-                if let Ok(col_meta) = meta.column_chunk(rg_idx, leaf_r.start)
-                    && col_meta.bloom_filter_offset().is_some()
-                {
-                    any_bloom = true;
-                    let est = col_meta
-                        .bloom_filter_length()
-                        .and_then(|l| usize::try_from(l).ok())
-                        .unwrap_or(2_048);
-                    total_bytes = total_bytes.saturating_add(est);
-                }
-            }
-            return any_bloom.then_some(EvidenceCost::IoIndex {
-                estimated_bytes: total_bytes,
-            });
-        }
-        // When metadata was opened lazily without `CachedFileMetadata`, advertise a conservative
-        // default SBBF header/bitset footprint (2 KiB) so the two-factor ROI gate still guards tiny leaves.
-        Some(EvidenceCost::IoIndex {
-            estimated_bytes: 2_048,
-        })
-    }
-
-    fn eval_index(
-        &self,
-        conjunct: &BoundExpression,
-        _row_range: Range<u64>,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
-        let mut clauses = Vec::new();
-        extract_eq_clauses(conjunct, &mut clauses);
-        if clauses.is_empty() || self.win_rows == 0 {
-            return Box::pin(async { Ok(IndexEvidence::Unknown) });
-        }
-        let scheduler = Arc::clone(io.scheduler());
-        let meta_cache = Arc::clone(&self.meta_cache);
-        let counters = Arc::clone(&self.counters);
-        let file_row_start = self.file_row_start;
-        let nzones = u64::try_from(self.inner.zone_bounds().len().max(1)).unwrap_or(1);
-
-        Box::pin(async move {
-            let (meta, schema_map) = meta_cache.get_or_load_with_scheduler(&scheduler).await?;
-            let Some(rg_idx) = ({
-                let mut cursor = 0_u64;
-                let mut found = None;
-                for idx in 0..meta.num_row_groups() {
-                    let rg_rows = u64::try_from(meta.row_group(idx).num_rows()).unwrap_or(0);
-                    let rg_end = cursor.saturating_add(rg_rows);
-                    if file_row_start >= cursor && file_row_start < rg_end {
-                        found = Some(idx);
-                        break;
-                    }
-                    cursor = rg_end;
-                }
-                found.or_else(|| (meta.num_row_groups() == 1).then_some(0))
-            }) else {
-                return Ok(IndexEvidence::Unknown);
-            };
-
-            counters.index_probes.fetch_add(1, Ordering::Relaxed);
-            let parquet_schema = meta.file_metadata().schema_descr();
-            for clause in &clauses {
-                let Some(leaf_r) = schema_map.leaf_range(clause.col) else {
-                    continue;
-                };
-                if leaf_r.len() != 1 {
-                    continue;
-                }
-                let leaf_idx = leaf_r.start;
-                let col_descr = parquet_schema.column(leaf_idx);
-                if col_descr.max_rep_level() > 0 {
-                    continue;
-                }
-                let Some(sbbf) = meta_cache
-                    .get_or_load_sbbf(&meta, rg_idx, leaf_idx, &scheduler)
-                    .await?
-                else {
-                    continue;
-                };
-                if all_parquet_scalars_absent(
-                    &sbbf,
-                    col_descr.as_ref(),
-                    &clause.literals,
-                    clause.float_order,
-                ) {
-                    counters
-                        .zones_pruned_by_index
-                        .fetch_add(nzones, Ordering::Relaxed);
-                    return Ok(IndexEvidence::Candidates(RowSet::empty()));
-                }
-            }
-            Ok(IndexEvidence::Unknown)
-        })
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Vortex Per-Zone Split-Block Bloom Filter Secondary Index (`VortexZoneBloomIndex`)
 // ---------------------------------------------------------------------------
 
@@ -2109,7 +1676,7 @@ pub(crate) fn wrap_vortex_plan_with_bloom_index(
         return plan;
     }
     let counters = attachment.map_or_else(
-        || Arc::new(AtomicBloomCounters::default()),
+        || Arc::new(IndexProbeCounters::default()),
         |att| Arc::clone(&att.counters),
     );
     let mut base_row = 0_u64;
@@ -2120,7 +1687,7 @@ fn wrap_vortex_node(
     plan: Arc<Plan>,
     file_idx: usize,
     index: &Arc<VortexZoneBloomIndex>,
-    counters: &Arc<AtomicBloomCounters>,
+    counters: &Arc<IndexProbeCounters>,
     base_row: &mut u64,
 ) -> Arc<Plan> {
     match plan.as_ref() {
@@ -2217,7 +1784,7 @@ struct VortexBloomSequence {
     file_idx: usize,
     base_row: u64,
     index: Arc<VortexZoneBloomIndex>,
-    counters: Arc<AtomicBloomCounters>,
+    counters: Arc<IndexProbeCounters>,
 }
 
 impl PlanSequence for VortexBloomSequence {
@@ -2259,7 +1826,7 @@ struct VortexBloomEvidenceSource {
     file_idx: usize,
     file_row_start: u64,
     win_rows: u64,
-    counters: Arc<AtomicBloomCounters>,
+    counters: Arc<IndexProbeCounters>,
 }
 
 impl EvidenceSource for VortexBloomEvidenceSource {
@@ -2324,8 +1891,7 @@ impl EvidenceSource for VortexBloomEvidenceSource {
 
     fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
         let file_bloom = self.index.files.get(self.file_idx)?;
-        let mut clauses = Vec::new();
-        extract_eq_clauses(predicate, &mut clauses);
+        let clauses = MembershipClause::extract_all(predicate);
         if clauses.is_empty() {
             return None;
         }
@@ -2340,7 +1906,7 @@ impl EvidenceSource for VortexBloomEvidenceSource {
         let mut total_bytes = 0_u64;
         let mut any_col = false;
         for clause in &clauses {
-            if let Some(&per_z) = file_bloom.bytes_per_zone.get(&clause.col) {
+            if let Some(&per_z) = file_bloom.bytes_per_zone.get(&clause.column) {
                 any_col = true;
                 total_bytes = total_bytes.saturating_add(per_z.saturating_mul(touched_zones));
             }
@@ -2366,13 +1932,12 @@ impl EvidenceSource for VortexBloomEvidenceSource {
         let Some(file_bloom) = self.index.files.get(self.file_idx) else {
             return Box::pin(async { Ok(IndexEvidence::Unknown) });
         };
-        let mut clauses = Vec::new();
-        extract_eq_clauses(conjunct, &mut clauses);
+        let clauses = MembershipClause::extract_all(conjunct);
         if clauses.is_empty() || self.win_rows == 0 {
             return Box::pin(async { Ok(IndexEvidence::Unknown) });
         }
 
-        self.counters.index_probes.fetch_add(1, Ordering::Relaxed);
+        self.counters.record_probe();
         let z_rows = self.index.zone_rows;
         let win_start = self.file_row_start;
         let win_end = win_start.saturating_add(self.win_rows);
@@ -2394,7 +1959,7 @@ impl EvidenceSource for VortexBloomEvidenceSource {
 
             let mut zone_falsified = false;
             for clause in &clauses {
-                let Some(col_filters) = file_bloom.columns.get(&clause.col) else {
+                let Some(col_filters) = file_bloom.columns.get(&clause.column) else {
                     continue;
                 };
                 let Some(Some(sbbf)) = col_filters.get(z_idx) else {
@@ -2415,9 +1980,7 @@ impl EvidenceSource for VortexBloomEvidenceSource {
         }
 
         if pruned_zones > 0 {
-            self.counters
-                .zones_pruned_by_index
-                .fetch_add(pruned_zones, Ordering::Relaxed);
+            self.counters.record_pruned(pruned_zones);
         }
 
         let evidence = if any_pruned {
@@ -2430,246 +1993,8 @@ impl EvidenceSource for VortexBloomEvidenceSource {
 }
 
 // ---------------------------------------------------------------------------
-// Equality / InList / ListContains / Or-of-Eq clause extraction & SBBF probing
+// Vortex sidecar SBBF probing
 // ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug)]
-struct BloomEqClause {
-    col: FieldId,
-    float_order: FloatOrder,
-    literals: Vec<Scalar>,
-}
-
-fn extract_eq_clauses(pred: &BoundExpression, out: &mut Vec<BloomEqClause>) {
-    if let Some(clause) = extract_single_eq_clause(pred) {
-        out.push(clause);
-        return;
-    }
-    match pred.as_opt::<Boolean>() {
-        Some(BooleanOperator::And) if pred.children().len() == 2 => {
-            extract_eq_clauses(pred.child(0), out);
-            extract_eq_clauses(pred.child(1), out);
-        }
-        Some(BooleanOperator::Or) if pred.children().len() == 2 => {
-            if let Some(clause) = extract_same_col_or_clause(pred.child(0), pred.child(1)) {
-                out.push(clause);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn extract_single_eq_clause(expr: &BoundExpression) -> Option<BloomEqClause> {
-    if let Some(cmp) = expr.as_opt::<Compare>()
-        && cmp.operator() == CompareOperator::Eq
-        && expr.children().len() == 2
-    {
-        let float_order = cmp.compare_mode().float_order();
-        for (col_side, lit_side) in [
-            (expr.child(0), expr.child(1)),
-            (expr.child(1), expr.child(0)),
-        ] {
-            if FieldMaskOps::pure_field_path(col_side).is_some_and(|fp| fp.parts().len() <= 1)
-                && let Some(col) = FieldMaskOps::top_field_id(col_side)
-                && let Some(lit_val) = lit_side.as_opt::<Literal>()
-                && !lit_val.is_null()
-            {
-                return Some(BloomEqClause {
-                    col,
-                    float_order,
-                    literals: vec![lit_val.clone()],
-                });
-            }
-        }
-    }
-    let membership = expr
-        .as_opt::<ListContains>()
-        .filter(|_| expr.children().len() == 2)
-        .map(|mode| (*mode, expr.child(0), expr.child(1)))
-        .or_else(|| {
-            expr.as_opt::<InList>()
-                .filter(|_| expr.children().len() == 2)
-                .map(|mode| (*mode, expr.child(1), expr.child(0)))
-        });
-    if let Some((compare_mode, list_child, needle_child)) = membership
-        && let Some(list_lit) = list_child
-            .as_opt::<Literal>()
-            .or_else(|| list_child.as_opt::<PreparedSet>().map(|set| set.list()))
-        && let Some(list_sc) = list_lit.as_list_opt()
-        && let Some(elems) = list_sc.elements()
-        && !elems.is_empty()
-        && elems.iter().all(|s| !s.is_null())
-        && FieldMaskOps::pure_field_path(needle_child).is_some_and(|fp| fp.parts().len() <= 1)
-        && let Some(col) = FieldMaskOps::top_field_id(needle_child)
-    {
-        return Some(BloomEqClause {
-            col,
-            float_order: compare_mode.float_order(),
-            literals: elems,
-        });
-    }
-    None
-}
-
-fn extract_same_col_or_clause(
-    lhs: &BoundExpression,
-    rhs: &BoundExpression,
-) -> Option<BloomEqClause> {
-    let mut lits = Vec::new();
-    let mut target: Option<(FieldId, FloatOrder)> = None;
-    collect_or_eq_leaves(lhs, &mut target, &mut lits)?;
-    collect_or_eq_leaves(rhs, &mut target, &mut lits)?;
-    let (col, float_order) = target?;
-    Some(BloomEqClause {
-        col,
-        float_order,
-        literals: lits,
-    })
-}
-
-fn collect_or_eq_leaves(
-    expr: &BoundExpression,
-    target: &mut Option<(FieldId, FloatOrder)>,
-    lits: &mut Vec<Scalar>,
-) -> Option<()> {
-    if let Some(clause) = extract_single_eq_clause(expr) {
-        match *target {
-            None => *target = Some((clause.col, clause.float_order)),
-            Some((c, fo)) if c == clause.col && fo == clause.float_order => {}
-            Some(_) => return None,
-        }
-        lits.extend(clause.literals);
-        return Some(());
-    }
-    if expr.as_opt::<Boolean>() == Some(&BooleanOperator::Or) && expr.children().len() == 2 {
-        collect_or_eq_leaves(expr.child(0), target, lits)?;
-        return collect_or_eq_leaves(expr.child(1), target, lits);
-    }
-    None
-}
-
-fn all_parquet_scalars_absent(
-    sbbf: &Sbbf,
-    col_descr: &ColumnDescriptor,
-    literals: &[Scalar],
-    float_order: FloatOrder,
-) -> bool {
-    if literals.is_empty() {
-        return false;
-    }
-    for lit_sc in literals {
-        if lit_sc.is_null() {
-            return false;
-        }
-        let Some(might_contain) = probe_parquet_scalar(sbbf, col_descr, lit_sc, float_order) else {
-            return false;
-        };
-        if might_contain {
-            return false;
-        }
-    }
-    true
-}
-
-fn probe_parquet_scalar(
-    sbbf: &Sbbf,
-    col_descr: &ColumnDescriptor,
-    scalar: &Scalar,
-    float_order: FloatOrder,
-) -> Option<bool> {
-    let storage = match scalar.as_extension_opt() {
-        Some(ext) => ext.to_storage_scalar(),
-        None => scalar.clone(),
-    };
-    let is_unsigned = matches!(
-        col_descr.logical_type_ref(),
-        Some(LogicalType::Integer(int_ty)) if !int_ty.is_signed
-    );
-    match col_descr.physical_type() {
-        PhysicalType::BOOLEAN => Some(sbbf.check(&storage.as_bool_opt()?.value()?)),
-        PhysicalType::INT32 => {
-            let pval = storage.as_primitive_opt()?.pvalue()?;
-            let phys = if is_unsigned {
-                let u: u32 = match pval {
-                    PValue::U8(v) => u32::from(v),
-                    PValue::U16(v) => u32::from(v),
-                    PValue::U32(v) => v,
-                    PValue::U64(v) => u32::try_from(v).ok()?,
-                    PValue::I8(v) => u32::try_from(v).ok()?,
-                    PValue::I16(v) => u32::try_from(v).ok()?,
-                    PValue::I32(v) => u32::try_from(v).ok()?,
-                    PValue::I64(v) => u32::try_from(v).ok()?,
-                    _ => return None,
-                };
-                i32::from_ne_bytes(u.to_ne_bytes())
-            } else {
-                match pval {
-                    PValue::I8(v) => i32::from(v),
-                    PValue::I16(v) => i32::from(v),
-                    PValue::I32(v) => v,
-                    PValue::I64(v) => i32::try_from(v).ok()?,
-                    PValue::U8(v) => i32::from(v),
-                    PValue::U16(v) => i32::from(v),
-                    PValue::U32(v) => i32::try_from(v).ok()?,
-                    PValue::U64(v) => i32::try_from(v).ok()?,
-                    _ => return None,
-                }
-            };
-            Some(sbbf.check(&phys))
-        }
-        PhysicalType::INT64 => {
-            let pval = storage.as_primitive_opt()?.pvalue()?;
-            let phys = if is_unsigned {
-                let u: u64 = match pval {
-                    PValue::U8(v) => u64::from(v),
-                    PValue::U16(v) => u64::from(v),
-                    PValue::U32(v) => u64::from(v),
-                    PValue::U64(v) => v,
-                    PValue::I8(v) => u64::try_from(v).ok()?,
-                    PValue::I16(v) => u64::try_from(v).ok()?,
-                    PValue::I32(v) => u64::try_from(v).ok()?,
-                    PValue::I64(v) => u64::try_from(v).ok()?,
-                    _ => return None,
-                };
-                i64::from_ne_bytes(u.to_ne_bytes())
-            } else {
-                match pval {
-                    PValue::I8(v) => i64::from(v),
-                    PValue::I16(v) => i64::from(v),
-                    PValue::I32(v) => i64::from(v),
-                    PValue::I64(v) => v,
-                    PValue::U8(v) => i64::from(v),
-                    PValue::U16(v) => i64::from(v),
-                    PValue::U32(v) => i64::from(v),
-                    PValue::U64(v) => i64::try_from(v).ok()?,
-                    _ => return None,
-                }
-            };
-            Some(sbbf.check(&phys))
-        }
-        PhysicalType::FLOAT => probe_vortex_scalar(sbbf, &storage, float_order),
-        PhysicalType::DOUBLE => probe_vortex_scalar(sbbf, &storage, float_order),
-        PhysicalType::BYTE_ARRAY => probe_vortex_scalar(sbbf, &storage, float_order),
-        PhysicalType::FIXED_LEN_BYTE_ARRAY => {
-            let type_len = usize::try_from(col_descr.type_length()).ok()?;
-            if let Some(b) = storage.as_binary_opt() {
-                let val = b.value()?;
-                if val.len() != type_len {
-                    return None;
-                }
-                return Some(sbbf.check(val.as_slice()));
-            }
-            if let Some(bytes) = extract_fixed_u8_list_bytes(&storage) {
-                if bytes.len() != type_len {
-                    return None;
-                }
-                return Some(sbbf.check(bytes.as_slice()));
-            }
-            None
-        }
-        PhysicalType::INT96 => None,
-    }
-}
 
 fn all_vortex_scalars_absent(sbbf: &Sbbf, literals: &[Scalar], float_order: FloatOrder) -> bool {
     if literals.is_empty() {
