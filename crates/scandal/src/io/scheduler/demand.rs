@@ -18,6 +18,8 @@ use crate::io::types::{
     ByteRead, CoalesceConfig, Completion, IoRequestId, MemoryPlacement, PhysicalReadId, Priority,
 };
 
+use super::reservation::ReadReservation;
+
 pub(super) type DemandKey = (ByteRead, MemoryPlacement);
 pub(super) type WantedRangeItem = (MemoryPlacement, u64, u32, Alignment);
 pub(super) type SessionDeliveries = SmallVec<[(SessionId, Arc<SessionInbox>, Vec<Completion>); 2]>;
@@ -66,8 +68,7 @@ pub(super) struct DemandEntry {
 pub(super) struct InFlightGroup {
     pub(super) physical_read: ByteRead,
     pub(super) placement: MemoryPlacement,
-    pub(super) byte_len: usize,
-    pub(super) budget_reserved: bool,
+    pub(super) reservation: ReadReservation,
     pub(super) members: Vec<DemandKey>,
 }
 

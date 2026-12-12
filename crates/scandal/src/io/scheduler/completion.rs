@@ -16,12 +16,52 @@ use crate::io::types::{
     ByteRead, Completion, MemoryPlacement, PhysicalReadId, Priority, ReadResult,
 };
 
-use super::IoScheduler;
 use super::demand::{
     BatchDeliveries, CoalescedSlab, Demand, DemandKey, EntryState, SessionDeliveries,
 };
+use super::{IoScheduler, ObjectShard};
 
 impl IoScheduler {
+    // Removal is the exactly-once boundary, including a duplicate completion
+    // after a cancellation acknowledgement. Never wake a driver under this lock.
+    fn complete_retired(&self, id: PhysicalReadId) {
+        let reservation = self.retired_reads.lock().remove(&id);
+        if let Some(reservation) = reservation {
+            let owner = reservation.release(self);
+            self.wake_after_release(owner, None);
+        }
+    }
+
+    // Only the current generation can have dispatchable seeds. A release
+    // racing unregister can find its replacement even on the live group path.
+    fn wake_after_release(&self, owner: Option<ObjectId>, live: Option<&Arc<ObjectShard>>) {
+        let replacement;
+        let shard = match owner {
+            Some(id) if live.is_some_and(|shard| shard.id == id) => live,
+            Some(id) => {
+                replacement = self.shard(id);
+                replacement.as_ref()
+            }
+            None => None,
+        };
+        if let Some(shard) = shard
+            && shard.slots.available(shard)
+        {
+            let seeded = shard.seeded_mask.load(Ordering::Acquire);
+            let pioneer = shard.pioneer_mask.load(Ordering::Acquire) & seeded;
+            for mut mask in [pioneer, seeded & !pioneer] {
+                while mask != 0 {
+                    let index = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    self.enqueue_formable(shard, index);
+                }
+            }
+        }
+        if self.may_have_waiting_demand(1) {
+            self.notify_driver();
+        }
+    }
+
     /// Completes an in-flight [`PhysicalReadId`], slicing member ranges with **Detach-on-Retain**
     /// (`slice_len * 4 < parent_len`, `R4`, `S9`) when retaining into `EntryState::Held` and
     /// delivering completions in batched per-session calls (`R12`, `S2`).
@@ -29,10 +69,6 @@ impl IoScheduler {
         let object_id = id.object();
         let read_seq = id.read_seq();
         let sub_idx = (read_seq as usize) & (super::NUM_SUB_SHARDS - 1);
-
-        let Some(shard) = self.shard(object_id) else {
-            return;
-        };
 
         // Keep `has_pending_io()` true across slicing + completion delivery so no concurrent
         // worker observes `in_flight_reads == 0` before its batch/inbox waiter has been woken.
@@ -45,28 +81,36 @@ impl IoScheduler {
         self.forming_reads.0.fetch_add(1, Ordering::AcqRel);
         let _completing = CompletingGuard(&self.forming_reads.0);
 
+        let Some(shard) = self.shard(object_id) else {
+            self.complete_retired(id);
+            return;
+        };
+
         let mut per_session_deliveries: SessionDeliveries = SmallVec::new();
         let mut per_batch_deliveries: BatchDeliveries = SmallVec::new();
-        let mut become_formable = false;
-        let new_in_flight;
+        let owner;
 
         {
             let mut demand = shard.sub_shards[sub_idx].demand.lock();
             let Some(group) = demand.in_flight.remove(&read_seq) else {
+                if demand.retired {
+                    drop(demand);
+                    self.complete_retired(id);
+                }
                 return;
             };
 
             demand.in_flight_count = demand.in_flight_count.saturating_sub(1);
-            let prev_in_flight = shard.in_flight_count.fetch_sub(1, Ordering::AcqRel);
-            new_in_flight = prev_in_flight.saturating_sub(1);
-            self.in_flight_bytes
-                .0
-                .fetch_sub(group.byte_len, Ordering::AcqRel);
-            self.in_flight_reads.0.fetch_sub(1, Ordering::AcqRel);
-            if group.budget_reserved
-                && let Some(budget) = &self.budget
-            {
-                budget.release_for(group.byte_len, group.placement);
+            // Keep entries in flight so new subscribers can still join. Release
+            // before attempting to cache slices, since they may need these bytes.
+            // A budget waker can synchronously retire the shard while unlocked.
+            drop(demand);
+            owner = group.reservation.release(self);
+            let mut demand = shard.sub_shards[sub_idx].demand.lock();
+            if demand.retired {
+                drop(demand);
+                self.wake_after_release(owner, Some(&shard));
+                return;
             }
 
             if let Ok(read_ok) = &result
@@ -328,36 +372,8 @@ impl IoScheduler {
                 demand.has_seeds(),
                 !demand.seeds[Priority::Pioneer as usize].is_empty(),
             );
-            if demand.has_seeds() && new_in_flight < shard.spec.concurrency {
-                become_formable = true;
-            }
         }
-
-        let mut any_enqueued = false;
-        if become_formable {
-            self.enqueue_formable(&shard, sub_idx);
-            any_enqueued = true;
-        }
-        if new_in_flight < shard.spec.concurrency {
-            let seeded = shard.seeded_mask.load(Ordering::Acquire);
-            if seeded != 0 {
-                let pioneer = shard.pioneer_mask.load(Ordering::Acquire) & seeded;
-                for mask in [pioneer, seeded & !pioneer] {
-                    let mut m = mask;
-                    while m != 0 {
-                        let s = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        if !(become_formable && s == sub_idx) {
-                            self.enqueue_formable(&shard, s);
-                            any_enqueued = true;
-                        }
-                    }
-                }
-            }
-        }
-        if any_enqueued || self.may_have_waiting_demand(1) {
-            let _ = self.driver_queue.notify_all();
-        }
+        self.wake_after_release(owner, Some(&shard));
 
         // Deliver batched completions outside ALL shard locks!
         for (_, batch, mut slots) in per_batch_deliveries {

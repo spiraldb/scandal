@@ -243,7 +243,8 @@ impl Plan {
 
     /// A materialized child may be empty even though its declared span was nonempty.
     /// An unopened file estimating zero rows still requires discovery.
-    pub(crate) fn is_proven_empty(&self) -> bool {
+    #[must_use]
+    pub fn is_proven_empty(&self) -> bool {
         self.row_count() == 0 && self.has_exact_row_count()
     }
 

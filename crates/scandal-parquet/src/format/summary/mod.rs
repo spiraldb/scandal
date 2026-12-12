@@ -31,7 +31,7 @@ impl ParquetFile {
         } else {
             return None;
         };
-        let field = request.top_field_id()?;
+        let field = request.physical_field(self.schema_map.vortex_dtype())?;
         if self.metadata.num_row_groups() == 0 {
             return None;
         }

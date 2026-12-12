@@ -12,7 +12,7 @@ use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::arrays::ConstantArray;
-use vortex_array::dtype::{DType, Field};
+use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, IntoArray};
@@ -110,12 +110,7 @@ impl ManifestBounds {
 
     /// The top-level column `input` reads, when it is a plain column reference.
     fn column_index(&self, input: &BoundExpression) -> Option<FieldId> {
-        let path = FieldMaskOps::pure_field_path(input)?;
-        match path.parts() {
-            [Field::Name(name)] => self.dtype.as_struct_fields_opt()?.find(name).map(FieldId),
-            [] if !self.dtype.is_struct() => Some(FieldId(0)),
-            _ => None,
-        }
+        FieldMaskOps::physical_field(input, &self.dtype)
     }
 }
 

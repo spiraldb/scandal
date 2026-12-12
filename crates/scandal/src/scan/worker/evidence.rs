@@ -8,6 +8,7 @@ use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_error::vortex_bail;
 
+use super::opportunity::Overlap;
 use super::*;
 use crate::scan::group_by::{
     build_zone_folded_group_batch, finalize_zone_agg_partials, try_fold_constant_zone_group,
@@ -362,7 +363,7 @@ impl Worker {
             Plan::Indexed { data, evidence } => {
                 let bounds = evidence.zone_bounds();
                 let total_rows = data.row_count();
-                let nzones = if bounds.covers(total_rows) {
+                let nzones = if bounds.covers(total_rows) && data.has_exact_row_count() {
                     bounds.len()
                 } else {
                     0
@@ -450,7 +451,7 @@ impl Worker {
                     return res;
                 }
 
-                let (task, est_bytes) = self.spawn_evidence_task(
+                let (task, est_bytes, overlap) = self.spawn_evidence_task(
                     Arc::clone(evidence),
                     data,
                     &bounds,
@@ -464,7 +465,7 @@ impl Worker {
                     evidence: Arc::clone(evidence),
                     satisfaction,
                     retained_evidence,
-                    overlap: self.overlap_candidate(data, est_bytes),
+                    overlap,
                     bounds,
                     task,
                 };
@@ -472,6 +473,12 @@ impl Worker {
                 Ok(())
             }
             Plan::Deleted { data, deletes } => {
+                if !data.has_exact_row_count() {
+                    self.frontier.finish_scout();
+                    vortex_error::vortex_bail!(
+                        "positional deletes require exact physical row counts"
+                    );
+                }
                 let delete_digest = deletes.cache_digest();
                 let is_opaque_del = delete_digest.is_none();
                 let len = scout.row_range.end.saturating_sub(scout.row_range.start);
@@ -574,6 +581,20 @@ impl Worker {
                 );
                 if query.is_empty() || lazy.prune(&query) == crate::plan::PruneDecision::Prune {
                     self.output.mark_pruned(scout.row_range);
+                    self.frontier.finish_scout();
+                    return Ok(());
+                }
+                if !pending_deletes && let Some(files) = lazy.file_layout() {
+                    // Keep the same domain, proofs and visibility. Each file
+                    // will claim its own grant when discovery reaches it.
+                    self.frontier.push_scout_with_context(
+                        Scout {
+                            row_range: scout.row_range,
+                            plan: Arc::clone(files),
+                        },
+                        satisfaction,
+                        retained_evidence,
+                    );
                     self.frontier.finish_scout();
                     return Ok(());
                 }
@@ -1191,7 +1212,15 @@ impl Worker {
         let Some(mut plan) = binding.plan_path(
             zones,
             |predicate| evidence.index_cost(predicate),
-            || self.opportunity(data, Some(&state.lease.plan), active_rows, &ColMask::all()),
+            || {
+                self.opportunity(
+                    data,
+                    Some(&state.lease.plan),
+                    active_rows,
+                    &ColMask::all(),
+                    None,
+                )
+            },
         ) else {
             return Ok(None);
         };
@@ -1263,7 +1292,7 @@ impl Worker {
         source: &Arc<dyn EvidenceSource>,
         data: &Plan,
         live_rows: &RowSet,
-    ) -> EvidencePlan {
+    ) -> (EvidencePlan, Option<IoRequest>) {
         let prepared = if binding.can_prepare {
             self.planner.get_or_prepare_index(source, idx)
         } else {
@@ -1273,10 +1302,21 @@ impl Worker {
             Some((cost, index)) => (Some(cost), Some(index)),
             None => (source.index_cost(&binding.predicate), None),
         };
-        let columns = binding.columns.clone();
-        binding.plan_acquisition(source.zone_stat_cost(), cost, prepared, || {
-            self.opportunity(data, None, live_rows, &columns)
-        })
+        let mut candidate = None;
+        let plan = binding.plan_acquisition(
+            source.zone_stat_cost(),
+            cost,
+            prepared,
+            |predicate, columns| {
+                let offer = self.opportunity(data, None, live_rows, columns, Some(predicate));
+                candidate = offer.overlap;
+                offer
+            },
+        );
+        if plan.deferred_bytes.unwrap_or_default() == 0 {
+            candidate = None;
+        }
+        (plan, candidate)
     }
 
     /// None means a proof yielded. Otherwise report whether every zone was falsified.
@@ -1374,7 +1414,7 @@ impl Worker {
                 Err(err) => return Some(Err(err)),
             }
             // Keep preparation lazy: a falsified span never needs an index.
-            let plan = self.plan_index(c_idx, binding, evidence, data, live_rows);
+            let (plan, _) = self.plan_index(c_idx, binding, evidence, data, live_rows);
             match self
                 .try_probe_now(evidence.as_ref(), &plan, row_range.clone())
                 .transpose()?
@@ -1397,14 +1437,17 @@ impl Worker {
     ) -> (
         PinnedNodeFuture<dyn EvidenceSource, EvidenceTaskArgs, VortexResult<ResolvedEvidence>>,
         usize,
+        Overlap,
     ) {
         self.refresh_all_dynamic_proofs();
+        let mut candidate = None;
         let mut shared = 0;
         let mut probes = 0usize;
         let specs = (0..self.planner.request.blueprint.conjuncts.len())
             .map(|idx| {
                 let binding = self.evidence_binding(idx, None, satisfaction)?;
-                let plan = self.plan_index(idx, binding, &evidence, data, live_rows);
+                let (plan, read) = self.plan_index(idx, binding, &evidence, data, live_rows);
+                candidate = candidate.or(read);
                 shared = shared.max(plan.zone_bytes);
                 probes = probes.saturating_add(
                     plan.deferred_bytes
@@ -1417,6 +1460,7 @@ impl Worker {
         (
             self.evidence_task(evidence, bounds, row_range, specs),
             shared.saturating_add(probes),
+            candidate.map_or(Overlap::Disabled, Overlap::Offered),
         )
     }
 
@@ -1824,6 +1868,7 @@ impl Worker {
         if let Plan::Sequence(seq) = plan.as_ref() {
             if let RowSet::Indices(idxs) = &live_rows
                 && seq.len() > 16
+                && (!seq.may_open_files() || retained_evidence.grant.is_some())
                 && self.output.order_buffer().is_none()
             {
                 let mut sub_leases: Vec<(Range<u64>, Arc<Plan>, RowSet, SatisfactionVec)> =

@@ -31,16 +31,10 @@ impl VortexFileNode {
         &self,
         requests: &[AggRequest],
     ) -> VortexResult<Option<ZoneAnswers>> {
-        let Some(col) = requests.first().and_then(|r| self.physical_field(r)) else {
+        let Some(col) = AggRequest::shared_physical_field(requests, self.footer.layout().dtype())
+        else {
             return Ok(None);
         };
-        if !requests
-            .iter()
-            .skip(1)
-            .all(|r| self.physical_field(r) == Some(col))
-        {
-            return Ok(None);
-        }
         let Some(dtype) = self.column_dtype(col) else {
             return Ok(None);
         };

@@ -18,9 +18,9 @@ impl EvidenceBinding {
         zones: EvidenceCost,
         index: Option<EvidenceCost>,
         prepared: Option<Arc<dyn PreparedIndex>>,
-        opportunity: impl FnOnce() -> Opportunity,
+        opportunity: impl FnOnce(&BoundExpression, &crate::plan::ColMask) -> Opportunity,
     ) -> EvidencePlan {
-        let offer = std::cell::LazyCell::new(opportunity);
+        let offer = std::cell::LazyCell::new(|| opportunity(&self.predicate, &self.columns));
         let price = || *offer;
         let mut action = IndexAction::choose(index, price);
         let mut zone_bytes = None;
@@ -56,7 +56,7 @@ impl EvidenceBinding {
         opportunity: impl FnOnce() -> Opportunity,
     ) -> Option<EvidencePlan> {
         let index = index_cost(&self.predicate);
-        let plan = self.plan_acquisition(zones, index, None, opportunity);
+        let plan = self.plan_acquisition(zones, index, None, |_, _| opportunity());
         (plan.index.is_some() || plan.falsify.is_some() || plan.satisfy.is_some()).then_some(plan)
     }
 }

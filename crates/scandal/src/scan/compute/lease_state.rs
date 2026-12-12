@@ -328,6 +328,18 @@ impl LeaseState {
         self.collect_reads_with_masks(blueprint, plan, rows, &[FieldMask::All], false, out)
     }
 
+    /// The same mask gate applies before a lease exists and during execution.
+    pub(crate) fn collect_leaf_reads_masked(
+        leaf: &dyn LeafNode,
+        rows: &RowSet,
+        masks: &[FieldMask],
+        out: &mut Vec<IoRequest>,
+    ) {
+        if !rows.is_empty() && !masks.is_empty() {
+            leaf.reads(rows, out);
+        }
+    }
+
     pub(crate) fn collect_reads_masked(
         &self,
         blueprint: &Blueprint,
@@ -385,8 +397,8 @@ impl LeaseState {
                         .col_cache
                         .get(blueprint.slot_for_field_id(FieldId(0)), rows)
                         .is_some();
-                if !masks.is_empty() && !cached {
-                    leaf.reads(rows, out);
+                if !cached {
+                    Self::collect_leaf_reads_masked(leaf.as_ref(), rows, masks, out);
                 }
                 Ok(())
             }

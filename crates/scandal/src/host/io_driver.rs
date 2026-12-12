@@ -52,6 +52,43 @@ impl Drop for SubmittedRead<'_> {
     }
 }
 
+impl IoScheduler {
+    /// Drive one batch of reads, acknowledging every issued ID even if the
+    /// batch is dropped mid-flight. Dropping a read future must cancel its I/O.
+    pub async fn drive_reads<F>(
+        &self,
+        max_batch: usize,
+        execute: impl Fn(PhysicalRead) -> F,
+    ) -> usize
+    where
+        F: Future<Output = SharedVortexResult<ReadResult>>,
+    {
+        let mut reads = Vec::new();
+        self.take_reads(max_batch, &mut reads);
+        let count = reads.len();
+        if count == 0 {
+            return 0;
+        }
+        let execute = &execute;
+        let mut pending: FuturesUnordered<_> = reads
+            .into_iter()
+            .map(|read| {
+                let submission = SubmittedRead {
+                    scheduler: self,
+                    id: read.id,
+                    completed: false,
+                };
+                async move {
+                    let result = execute(read).await;
+                    submission.complete(result);
+                }
+            })
+            .collect();
+        while pending.next().await.is_some() {}
+        count
+    }
+}
+
 /// Host I/O execution adapter bridging `scandal`'s sans-IO [`IoScheduler`] to async or blocking storage.
 pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
     /// Returns `true` when this driver satisfies reads synchronously on the calling thread in minimal
@@ -114,30 +151,9 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
         scheduler: &'a Arc<IoScheduler>,
         max_batch: usize,
     ) -> BoxFuture<'a, usize> {
-        Box::pin(async move {
-            let mut reads = Vec::new();
-            scheduler.take_reads(max_batch, &mut reads);
-            let count = reads.len();
-            if count == 0 {
-                return 0;
-            }
-            let mut futs: FuturesUnordered<_> = reads
-                .into_iter()
-                .map(|pr| {
-                    let submission = SubmittedRead {
-                        scheduler,
-                        id: pr.id,
-                        completed: false,
-                    };
-                    async move {
-                        let res = self.execute_read_with_scheduler(pr, Some(scheduler)).await;
-                        submission.complete(res);
-                    }
-                })
-                .collect();
-            while futs.next().await.is_some() {}
-            count
-        })
+        Box::pin(scheduler.drive_reads(max_batch, |read| {
+            self.execute_read_with_scheduler(read, Some(scheduler))
+        }))
     }
 }
 
@@ -598,8 +614,10 @@ mod tests {
         let scheduler = Arc::new(IoScheduler::default());
         let scope = scheduler.scope();
         let mut session = scheduler.session(&scope);
+        let mut objects = Vec::new();
         for path in ["pending-a", "pending-b"] {
             let object = scheduler.register(ObjectSpec::nvme(path, Some(64)));
+            objects.push(object);
             let _ = session.submit(
                 ReadTarget::new(object, ByteRead::range(0, 64)),
                 IoIntent::Fetch(Priority::Demand),
@@ -615,6 +633,8 @@ mod tests {
         );
         let before = scheduler.admission();
         assert_eq!((before.submitted_reads, before.submitted_bytes), (2, 128));
+        assert!(scheduler.unregister(objects[0]));
+        assert_eq!(scheduler.in_flight_reads(), 2);
         drop(drive);
         let after = scheduler.admission();
         assert_eq!((after.submitted_reads, after.submitted_bytes), (0, 0));

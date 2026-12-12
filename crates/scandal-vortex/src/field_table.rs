@@ -282,6 +282,10 @@ impl VortexFieldTable {
 }
 
 impl FieldTable for VortexFieldTable {
+    fn resident_field(&self, field: scandal::plan::FieldId) -> Option<Arc<Plan>> {
+        self.cached_fields.try_read()?.get(&field.0).cloned()
+    }
+
     fn dtype(&self) -> &DType {
         self.layout.dtype()
     }

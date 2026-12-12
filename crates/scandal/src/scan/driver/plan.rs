@@ -50,6 +50,27 @@ impl Emit {
     }
 }
 
+impl ScanRequest {
+    /// Establish the same positional contract for reusable and direct roots.
+    pub(super) fn bind_root(&mut self, root: &Plan, order: OrderMode) -> Result<(), &'static str> {
+        if self.deletes.is_some() && !matches!(root, Plan::Lazy(_)) {
+            return Err("file-relative deletes require an unexpanded file root");
+        }
+        if self.needs.row_address
+            || matches!(order, OrderMode::RowOrdered | OrderMode::Reverse)
+            || self.blueprint.emit.depends_on_row_idx()
+        {
+            if !root.has_exact_row_count() {
+                return Err(
+                    "positional scans require exact physical row counts; open file metadata first",
+                );
+            }
+            self.spec.needs.row_address = true;
+        }
+        Ok(())
+    }
+}
+
 impl Layout {
     /// Bind a query without opening files or reserving host resources.
     /// Positional order requires exact input boundaries. File-relative deletes
@@ -63,18 +84,8 @@ impl Layout {
         if request.deletes.is_some() && self.file_count() != 1 {
             vortex_bail!("file-relative deletes require a single file layout");
         }
-        if matches!(order_mode, OrderMode::RowOrdered | OrderMode::Reverse)
-            || request.needs.row_address
-            || request.blueprint.emit.depends_on_row_idx()
-        {
-            if self.root().row_domain().exact_count().is_none() {
-                vortex_bail!(
-                    "positional scans require exact physical row counts; open file metadata first"
-                );
-            }
-            // The order buffer must see every physical ordinal, even in a
-            // fully refuted zone. Keep the zone until its skip can be reported.
-            request.spec.needs.row_address = true;
+        if let Err(message) = request.bind_root(self.root(), order_mode) {
+            vortex_bail!("{message}");
         }
         let probe_indexes = request.index_probes.is_some();
         Ok(ScanPlan {
@@ -148,25 +159,25 @@ impl ScanShape {
         let plan = &self.root;
         let reverse_rows = self.order_mode == OrderMode::Reverse && !reduction;
         let frontier = Arc::new(Frontier::new());
+        let publish = |run: Arc<ConcatRun>| {
+            if (reduction || !self.order_mode.requires_order_buffer()) && run.needs_admission() {
+                frontier.push_discovery(run);
+            } else {
+                frontier.push_concat_run(run);
+            }
+        };
         if let Some(order) = &self.priority_order
             && let Plan::Concat { children, .. } = plan.as_ref()
             && let Some(ordered) = order.order_concat_children(0, children)
         {
-            frontier.push_concat_run(Arc::new(ConcatRun::from_ordered_children(
+            publish(Arc::new(ConcatRun::from_ordered_children(
                 ordered,
                 SeekGranularity::Row,
             )));
             return frontier;
         }
         let rows = plan.row_count();
-        let has_lazy_work = match plan.as_ref() {
-            Plan::Lazy(_) => true,
-            Plan::Concat { children, .. } => {
-                children.iter().any(|c| matches!(c.as_ref(), Plan::Lazy(_)))
-            }
-            _ => false,
-        };
-        if rows > 0 || has_lazy_work {
+        if !plan.is_proven_empty() {
             if let Plan::Sequence(seq) = plan.as_ref()
                 && seq.len() > 1
             {
@@ -175,7 +186,7 @@ impl ScanShape {
                 } else {
                     Arc::clone(seq)
                 };
-                frontier.push_concat_run(Arc::new(ConcatRun::from_sequence(
+                publish(Arc::new(ConcatRun::from_sequence(
                     0,
                     eff_seq,
                     SeekGranularity::Row,
@@ -188,7 +199,7 @@ impl ScanShape {
                 } else {
                     children.clone()
                 };
-                frontier.push_concat_run(Arc::new(ConcatRun::new(
+                publish(Arc::new(ConcatRun::new(
                     0,
                     eff_children,
                     SeekGranularity::Row,

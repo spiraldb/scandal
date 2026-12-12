@@ -124,6 +124,11 @@ impl IcebergDataFile {
         request: &ScanRequest,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Plan>> {
+        if request.deletes.is_some() {
+            vortex_bail!(
+                "combine external and Iceberg file deletes in the same physical domain before expansion"
+            );
+        }
         let inner = Arc::clone(self.inner(io).await?);
         let request = request
             .clone()

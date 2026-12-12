@@ -461,7 +461,7 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
         &file_bytes,
         ParquetPlanBuilder::new(session, obj_id)
             .with_target_morsel_rows(Some(1_000))
-            .open_pruned(file_len, &bp.masks.total_cols, &bp.conjuncts, &mut io_cx),
+            .open_pruned(file_len, &bp.masks().total_cols, bp.conjuncts(), &mut io_cx),
     )?;
 
     let scan = Scan::open_with_scheduler(
@@ -562,7 +562,12 @@ fn three_tier_bloom_waterfall_skips_page_index_and_handles_u64_high_bit() -> Vor
     let ((meta, _map, surviving), _gets, _bytes) = run_sans_io(
         &scheduler,
         &file_bytes,
-        loader.load_pruned(&bp.masks.project_cols, &bp.conjuncts, &session, &mut io_cx),
+        loader.load_pruned(
+            &bp.masks().project_cols,
+            bp.conjuncts(),
+            &session,
+            &mut io_cx,
+        ),
     )?;
     assert!(
         surviving.is_empty(),

@@ -12,7 +12,8 @@ use vortex_error::VortexResult;
 
 use crate::IcebergDataFile;
 
-/// The concurrency of a table's file expansions.
+/// Concurrency for callers explicitly collecting all parts. Streaming scans
+/// use the scan frontier and its shared per-file admission window.
 const EXPAND_CONCURRENCY: usize = 16;
 
 /// An Iceberg table of the data files its manifests list, all of type `dtype`.
@@ -80,6 +81,10 @@ impl IcebergTable {
 }
 
 impl LazyNode for IcebergTable {
+    fn file_layout(&self) -> Option<&Arc<Plan>> {
+        Some(&self.files)
+    }
+
     fn has_exact_row_count(&self) -> bool {
         true
     }

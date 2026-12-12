@@ -675,8 +675,9 @@ fn release_wakes_a_drain_while_its_only_seed_is_off_queue() {
 }
 
 #[test]
-fn retirement_wakes_driver_for_other_objects_at_global_capacity() {
-    let sched = Arc::new(IoScheduler::new(IoLimits::new(64, 1), None));
+fn retirement_retains_physical_credit_until_host_completion() {
+    let budget = SegmentBudget::new(64).with_host_io_reservation(true);
+    let sched = Arc::new(IoScheduler::new(IoLimits::new(64, 1), Some(budget.clone())));
     let a = sched.register(ObjectSpec::nvme("a", Some(64)));
     let b = sched.register(ObjectSpec::nvme("b", Some(64)));
     let scope = sched.scope();
@@ -694,28 +695,87 @@ fn retirement_wakes_driver_for_other_objects_at_global_capacity() {
     assert_eq!(sched.take_reads(1, &mut physical), 0);
     assert!(!waiter.has_advanced());
     assert!(sched.unregister(a));
-    assert!(waiter.has_advanced());
-    assert_eq!(sched.take_reads(1, &mut physical), 1);
-    assert_eq!(physical[1].object, b);
+    let mut done = Vec::new();
+    assert_eq!(session.poll_completions(&mut done), 1);
+    assert_eq!(done[0].request_id, first);
+    assert!(done[0].result.is_err());
+    assert!(sched.registration(a).is_none());
+    assert_eq!(sched.in_flight_reads(), 1);
+    assert_eq!(sched.in_flight_bytes(), 64);
+    assert_eq!(budget.in_use_bytes(), 64);
+    assert_eq!(sched.take_reads(1, &mut physical), 0);
 
-    // Late completion of A cannot release B's credit or deliver A twice.
-    for read in physical {
-        assert_eq!(sched.in_flight_reads(), 1);
+    let waiter = sched.driver_waiter();
+    let finish = |id| {
         sched.complete(
-            read.id,
+            id,
             Ok(ReadResult::new(
                 BufferHandle::new_host(ByteBuffer::full(42, 64)),
                 None,
             )),
-        );
-    }
-    let mut done = Vec::new();
-    assert_eq!(session.poll_completions(&mut done), 2);
-    assert_eq!(done[0].request_id, first);
-    assert!(done[0].result.is_err());
-    assert_eq!(done[1].request_id, second);
-    assert!(done[1].result.is_ok());
+        )
+    };
+    finish(physical[0].id);
+    assert!(waiter.has_advanced());
+    assert_eq!(budget.in_use_bytes(), 0);
+    assert_eq!(sched.take_reads(1, &mut physical), 1);
+    assert_eq!(physical[1].object, b);
+
+    // Duplicate completion of A cannot release B's credit or deliver A twice.
+    finish(physical[0].id);
+    assert_eq!(sched.in_flight_reads(), 1);
+    assert_eq!(budget.in_use_bytes(), 64);
+    finish(physical[1].id);
+    assert_eq!(budget.in_use_bytes(), 0);
+    done.clear();
+    assert_eq!(session.poll_completions(&mut done), 1);
+    assert_eq!(done[0].request_id, second);
+    assert!(done[0].result.is_ok());
     assert!(!sched.has_pending_io());
+}
+
+#[test]
+fn retirement_and_host_cancellation_release_each_stripe_once() {
+    let budget = SegmentBudget::new(256).with_host_io_reservation(true);
+    let sched = Arc::new(IoScheduler::new(
+        IoLimits::new(256, 4),
+        Some(budget.clone()),
+    ));
+    let spec = ObjectSpec::nvme("striped", Some(32 << 20));
+    let scope = sched.scope();
+    let mut session = sched.session(&scope);
+    for _ in 0..16 {
+        let id = sched.register(spec.clone());
+        for stripe in 0..3 {
+            let _ = session.submit(
+                ReadTarget::new(id, ByteRead::range(stripe << 23, 64)),
+                IoIntent::Fetch(Priority::Demand),
+            );
+        }
+        sched.flush(&mut session, Some(&scope));
+        let mut reads = Vec::new();
+        assert_eq!(sched.take_reads(4, &mut reads), 3);
+        let cancel =
+            |rid| sched.complete(rid, Err(Arc::new(vortex_error::vortex_err!("cancelled"))));
+        thread::scope(|threads| {
+            threads.spawn(|| cancel(reads[0].id));
+            assert!(sched.unregister(id));
+        });
+        let replacement = sched.register(spec.clone());
+        assert_ne!(id, replacement);
+        assert_eq!(sched.in_flight_reads(), 2);
+        assert_eq!(budget.in_use_bytes(), 128);
+        cancel(reads[2].id);
+        cancel(reads[0].id);
+        assert_eq!(sched.in_flight_bytes(), 64);
+        cancel(reads[1].id);
+        assert_eq!(budget.in_use_bytes(), 0);
+        assert!(!sched.has_pending_io());
+        let mut done = Vec::new();
+        assert_eq!(session.poll_completions(&mut done), 3);
+        assert!(done.iter().all(|c| c.result.is_err()));
+        assert!(sched.retired_reads.lock().is_empty());
+    }
 }
 
 #[test]

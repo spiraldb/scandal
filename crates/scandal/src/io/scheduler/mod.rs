@@ -5,6 +5,7 @@ mod completion;
 mod demand;
 mod dispatch;
 mod flush;
+mod reservation;
 mod shards;
 #[cfg(test)]
 mod tests;
@@ -25,12 +26,13 @@ use crate::budget::SegmentBudget;
 use crate::io::object::{ObjectId, ObjectIdentity, ObjectSpec};
 use crate::io::scope::{IoScope, ScopeId};
 use crate::io::session::{IoSession, SessionId};
-use crate::io::types::{ByteRead, IoLimits, MemoryPlacement};
+use crate::io::types::{ByteRead, IoLimits, MemoryPlacement, PhysicalReadId};
 use crate::kernel::ObjectLatencyProfile;
 use crate::sync::{WaitQueue, Waiter};
 
 pub use self::admission::IoAdmission;
 use self::demand::{BatchDeliveries, Demand, EntryState, SessionDeliveries};
+use self::reservation::{ReadReservation, ReadSlots};
 use self::shards::ShardIndex;
 
 pub(super) const NUM_SUB_SHARDS: usize = 16;
@@ -94,7 +96,7 @@ struct ObjectShard {
     stripe_shift: u32,
     latency_rtt_ns: CachePadded<AtomicU64>,
     latency_bw_bps: CachePadded<AtomicU64>,
-    in_flight_count: CachePadded<AtomicUsize>,
+    slots: Arc<ReadSlots>,
     seeded_mask: CachePadded<AtomicU16>,
     pioneer_mask: CachePadded<AtomicU16>,
     object_len: CachePadded<AtomicU64>,
@@ -136,7 +138,7 @@ impl ObjectShard {
 
 struct Registry {
     by_id: HashMap<ObjectId, Arc<ObjectShard>, FxBuildHasher>,
-    by_identity: HashMap<ObjectIdentity, ObjectId, FxBuildHasher>,
+    by_identity: HashMap<ObjectIdentity, Arc<ReadSlots>, FxBuildHasher>,
     next_id: u32,
 }
 
@@ -146,7 +148,7 @@ impl Registry {
         identity: &ObjectIdentity,
         profile: Option<ObjectLatencyProfile>,
     ) -> Option<ObjectId> {
-        let &id = self.by_identity.get(identity)?;
+        let id = self.by_identity.get(identity)?.current()?;
         if let Some(p) = profile {
             let shard = &self.by_id[&id];
             shard.latency_rtt_ns.store(p.rtt_ns, Ordering::Relaxed);
@@ -181,6 +183,7 @@ pub struct IoScheduler {
     budget: Option<SegmentBudget>,
     registry: RwLock<Registry>,
     shards: ShardIndex,
+    retired_reads: Mutex<HashMap<PhysicalReadId, ReadReservation, FxBuildHasher>>,
     formable: [PaddedFormable; NUM_SUB_SHARDS],
     pioneer_formable: PaddedFormable,
     pioneer_formable_len: PaddedUsize,
@@ -232,6 +235,7 @@ impl IoScheduler {
                 next_id: 1,
             }),
             shards: ShardIndex::default(),
+            retired_reads: Mutex::new(HashMap::with_hasher(FxBuildHasher)),
             formable: std::array::from_fn(|_| PaddedFormable(Mutex::new(VecDeque::new()))),
             pioneer_formable: PaddedFormable(Mutex::new(VecDeque::new())),
             pioneer_formable_len: PaddedUsize(AtomicUsize::new(0)),
@@ -299,21 +303,26 @@ impl IoScheduler {
         if let Some(id) = reg.existing(&spec.identity, explicit_profile) {
             return id;
         }
+        assert_ne!(reg.next_id, 0, "scheduler object IDs exhausted");
         let id = ObjectId(reg.next_id);
         reg.next_id = reg.next_id.wrapping_add(1);
+        let slots = reg
+            .by_identity
+            .entry(spec.identity.clone())
+            .or_insert_with(|| Arc::new(ReadSlots::new(spec.identity.clone())));
+        slots.activate(id);
         let shard = Arc::new(ObjectShard {
             id,
             sub_shards: std::array::from_fn(|_| SubShard::new(spec.len)),
-            spec: spec.clone(),
             latency_rtt_ns: CachePadded(AtomicU64::new(profile.rtt_ns)),
             latency_bw_bps: CachePadded(AtomicU64::new(profile.bandwidth_bytes_per_sec)),
-            in_flight_count: CachePadded(AtomicUsize::new(0)),
+            slots: Arc::clone(slots),
             seeded_mask: CachePadded(AtomicU16::new(0)),
             pioneer_mask: CachePadded(AtomicU16::new(0)),
             object_len: CachePadded(AtomicU64::new(spec.len.unwrap_or(u64::MAX))),
             stripe_shift: stripe_shift_for_coalesce(spec.coalesce.map_or(1 << 20, |c| c.max_size)),
+            spec,
         });
-        reg.by_identity.insert(spec.identity, id);
         reg.by_id.insert(id, Arc::clone(&shard));
         self.shards.publish(id, Some(shard));
         id
@@ -358,7 +367,7 @@ impl IoScheduler {
     ) -> Option<ObjectLatencyProfile> {
         let clean = identity.without_latency_hint();
         let reg = self.registry.read();
-        let &id = reg.by_identity.get(&clean)?;
+        let id = reg.by_identity.get(&clean)?.current()?;
         let shard = reg.by_id.get(&id)?;
         Some(ObjectLatencyProfile::new(
             shard.latency_rtt_ns.load(Ordering::Relaxed),
@@ -462,20 +471,22 @@ impl IoScheduler {
     }
 
     /// Unregisters an `ObjectId` from the scheduler, releasing any retained `Held` buffers,
-    /// gap slabs, in-flight reservations, and parked fetch waiters cleanly.
+    /// gap slabs and parked fetch waiters. The host must still call [`Self::complete`]
+    /// for each issued read, including a read whose cancellation it acknowledges.
     pub fn unregister(&self, id: ObjectId) -> bool {
         self.unregister_guarded(id, ())
     }
 
     /// Retires the last host lease under the same guard used for registration and counting.
-    /// Releases the guard after removing the identity, before draining buffers or waking
+    /// Releases the guard after deactivating the ID, before draining buffers or waking
     /// waiters. A concurrent registration of that identity then gets a fresh object ID.
     pub fn unregister_guarded<G>(&self, id: ObjectId, lease_guard: G) -> bool {
         let removed = {
             let mut reg = self.registry.write();
             if let Some(shard) = reg.by_id.remove(&id) {
-                let _ = reg.by_identity.remove(&shard.spec.identity);
-                self.shards.publish(id, None);
+                if shard.slots.retire() {
+                    reg.by_identity.remove(&shard.spec.identity);
+                }
                 Some(shard)
             } else {
                 None
@@ -491,18 +502,36 @@ impl IoScheduler {
         let unreg_err: SharedVortexResult<BufferHandle> =
             Err(Arc::new(vortex_err!("ObjectId {:?} unregistered", id)));
 
-        let (
-            mut drained_slab_bytes,
-            mut drained_held_bytes,
-            mut drained_if_reads,
-            mut drained_if_bytes,
-        ) = (0usize, 0usize, 0usize, 0usize);
+        // Keep the old slot reachable by completions until every demand lock
+        // has transferred its charges. Object IDs are never reused. A caller
+        // that pinned the slot sees either the live group or a retired demand.
+        let mut drained_slab_bytes = 0usize;
+        let mut drained_held_bytes = 0usize;
         for (sub_idx, sub) in shard.sub_shards.iter().enumerate() {
             let mut demand = sub.demand.lock();
             demand.retired = true;
-            let slabs: usize = demand.gap_slabs.drain(..).map(|s| s.buffer.len()).sum();
+            let slabs = std::mem::take(&mut demand.gap_slabs);
+            let entries = std::mem::take(&mut demand.entries);
+            demand.wanted_ranges.clear();
+            for ring in &mut demand.seeds {
+                ring.clear();
+            }
+
+            if !demand.in_flight.is_empty() {
+                let mut retired = self.retired_reads.lock();
+                for (seq, group) in demand.in_flight.drain() {
+                    retired.insert(PhysicalReadId::pack(id, seq), group.reservation);
+                }
+            }
+            shard.update_seed_masks(sub_idx, false, false);
+            demand.in_flight_count = 0;
+            drop(demand);
+            self.remove_formable_if_present(&shard, sub_idx);
+            // Cached permits can wake a host that reenters complete(). Settle
+            // them only after the ID handoff and outside every demand lock.
+            let slabs: usize = slabs.into_iter().map(|s| s.buffer.len()).sum();
             let mut held = 0usize;
-            for (k, mut entry) in demand.entries.drain() {
+            for (k, mut entry) in entries {
                 if !entry.fetches.is_empty() {
                     Self::queue_rejected_fetches(
                         &mut entry,
@@ -517,31 +546,10 @@ impl IoScheduler {
                     held = held.saturating_add(buffer.len());
                 }
             }
-            demand.wanted_ranges.clear();
-            for ring in &mut demand.seeds {
-                ring.clear();
-            }
-
-            let mut if_reads = 0usize;
-            let mut if_bytes = 0usize;
-            for (_, group) in demand.in_flight.drain() {
-                if_reads += 1;
-                if_bytes = if_bytes.saturating_add(group.byte_len);
-                if group.budget_reserved
-                    && let Some(budget) = &self.budget
-                {
-                    budget.release_for(group.byte_len, group.placement);
-                }
-            }
-            demand.in_flight_count = 0;
             drained_slab_bytes = drained_slab_bytes.saturating_add(slabs);
             drained_held_bytes = drained_held_bytes.saturating_add(held);
-            drained_if_reads = drained_if_reads.saturating_add(if_reads);
-            drained_if_bytes = drained_if_bytes.saturating_add(if_bytes);
-            drop(demand);
-            self.remove_formable_if_present(&shard, sub_idx);
         }
-        shard.in_flight_count.store(0, Ordering::Release);
+        self.shards.publish(id, None);
 
         if drained_slab_bytes > 0 {
             self.gap_slab_bytes
@@ -553,21 +561,7 @@ impl IoScheduler {
                 .0
                 .fetch_sub(drained_held_bytes, Ordering::Relaxed);
         }
-        if drained_if_reads > 0 {
-            self.in_flight_reads
-                .0
-                .fetch_sub(drained_if_reads, Ordering::AcqRel);
-        }
-        if drained_if_bytes > 0 {
-            self.in_flight_bytes
-                .0
-                .fetch_sub(drained_if_bytes, Ordering::AcqRel);
-        }
-        // A late completion for this ID cannot wake the driver once its shard is gone.
-        // Other objects may now fit the global concurrency or byte limit.
-        if (drained_if_reads > 0 || drained_slab_bytes > 0 || drained_held_bytes > 0)
-            && self.may_have_waiting_demand(0)
-        {
+        if (drained_slab_bytes > 0 || drained_held_bytes > 0) && self.may_have_waiting_demand(0) {
             self.notify_driver();
         }
         for (_, batch, mut slots) in rejected_batches {

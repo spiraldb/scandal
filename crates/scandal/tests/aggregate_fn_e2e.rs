@@ -54,9 +54,9 @@ use scandal::io::{
 };
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
-    AggregateFnVTable, AggregateFnVTableExt, BoundExpression, Emit, EvalCx, EvidenceSource,
-    FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, LazyNode, LeafNode, NumericalAggregateOpts,
-    Plan, ReadBuffers, RowSet, ZoneBounds, ZoneMask, bound,
+    AggregateFnVTable, AggregateFnVTableExt, BoundExpression, EvalCx, EvidenceSource, FieldId,
+    FieldMask, FieldMaskOps, FieldTable, IoCx, LazyNode, LeafNode, NumericalAggregateOpts, Plan,
+    ReadBuffers, RowSet, ZoneBounds, ZoneMask, bound,
 };
 use scandal::scan::{OrderMode, Progress, Scan, ScanAggState};
 
@@ -902,14 +902,16 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
 
     // Part A: `WHERE k >= 4` over `zoned_plan` -> Zone 0 pruned, Zones 1 & 2 100% satisfied -> ZERO I/O!
     let pred_aligned = bound::gt_eq(bound::col("k", schema_dt.clone()), bound::lit(4_i64));
-    let bp_proj = Arc::new(Blueprint::project_all(&schema_dt, Some(pred_aligned)));
+    let bp_aligned = Arc::new(Blueprint::compile_aggregates(
+        Some(pred_aligned),
+        aggs.clone(),
+    ));
     let scan_aligned = Scan::open_with_scheduler(
         Arc::clone(&zoned_plan),
-        ScanRequest::new(bp_proj),
+        ScanRequest::new(bp_aligned),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
-    )
-    .with_emit(Emit::Aggregate(aggs.clone()));
+    );
 
     let (aligned_out, aligned_reads) = drive_aggregate_scan(&scan_aligned, 2)?;
     assert!(
@@ -1380,5 +1382,58 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
 
     // Also verify `StructArray` batch sanity check isn't hiding unused imports:
     let _empty = StructArray::try_new(FieldNames::default(), Vec::new(), 0, Validity::NonNullable)?;
+    Ok(())
+}
+
+/// These two zones each contain two rows, but their union omits the maximum.
+/// Their individual maxima are correct, so folding both would return three.
+#[derive(Debug)]
+struct OverlappingZones;
+
+impl EvidenceSource for OverlappingZones {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Ragged(Arc::from([0..2, 1..3]))
+    }
+
+    fn eval_aggregate<'a>(
+        &'a self,
+        _: &'a AggRequest,
+        _: &'a ZoneMask,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+        Box::pin(async { Ok(vec![Some(Scalar::from(2_i64)), Some(Scalar::from(3_i64))]) })
+    }
+}
+
+#[test]
+fn overlapping_field_zones_require_decoding_the_missing_maximum() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let (leaf, _, decodes) = TrackedLeaf::new(
+        register_obj(&scheduler, "overlap"),
+        0,
+        PrimitiveArray::from_iter([1_i64, 2, 3, 99]).into_array(),
+    );
+    let column = Arc::new(Plan::Indexed {
+        data: leaf,
+        evidence: Arc::new(OverlappingZones),
+    });
+    let fields = StaticStructTable::new(&["v"], vec![column]);
+    let max = AggRequest::top_field(
+        fields.dtype(),
+        FieldId(0),
+        Max.bind(NumericalAggregateOpts::default()),
+    )?;
+    let scan = Scan::open_with_scheduler(
+        Arc::new(Plan::Struct {
+            row_count: 4,
+            fields,
+        }),
+        ScanRequest::new(Arc::new(Blueprint::compile_aggregates(None, vec![max]))),
+        scheduler,
+        OrderMode::Unordered,
+    );
+    let (values, _) = drive_aggregate_scan(&scan, 1)?;
+    assert_eq!(values[0].as_primitive().as_::<i64>(), Some(99));
+    assert_eq!(decodes.load(Ordering::Relaxed), 1);
     Ok(())
 }

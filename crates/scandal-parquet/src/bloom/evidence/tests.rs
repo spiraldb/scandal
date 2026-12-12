@@ -8,16 +8,21 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::ColumnPath;
+use vortex_array::ExecutionCtx;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::expr::BoundExpression;
+use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
 use scandal::compile::Blueprint;
-use scandal::format::{IndexProbeCounters, IndexProbeCounts, ScanRequest};
+use scandal::format::{IndexProbeCounters, IndexProbeCounts, ScanRequest, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::LazyNode;
 use scandal::plan::{
-    ColMask, EvidenceCost, EvidenceSource, FieldId, IndexEvidence, IoCx, Plan, bound,
+    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, ColMask, EvidenceCost, EvidenceSource,
+    FieldId, IndexEvidence, IoCx, NumericalAggregateOpts, Plan, bound,
 };
 
 use crate::ParquetSession;
@@ -224,6 +229,42 @@ fn planned_zones_probe_their_own_row_group_bloom_filter() -> VortexResult<()> {
         counters.snapshot().probes,
         u64::try_from(GROUPS).unwrap_or(0)
     );
+    Ok(())
+}
+
+#[test]
+fn reordered_aggregates_use_file_names_for_footer_and_zones() -> VortexResult<()> {
+    let file = BloomFile::write()?.file;
+    let int = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let table = DType::Struct(
+        StructFields::new(FieldNames::from(["v", "k"]), vec![int.clone(), int]),
+        Nullability::NonNullable,
+    );
+    let max = Max.bind(NumericalAggregateOpts::default());
+    let k = AggRequest::top_field(&table, FieldId(1), max.clone())?;
+    let v = AggRequest::top_field(file.dtype(), FieldId(1), max)?;
+    let expected = [3_i64, 103, 203];
+    assert_eq!(
+        file.summarize(&k),
+        Some(Scalar::from(203_i64).into_nullable())
+    );
+    let grain = ZoneGrain::Reorderable;
+    let zones = file
+        .zone_aggregates(std::slice::from_ref(&k), grain)
+        .ok_or_else(|| vortex_err!("missing row group maxima"))?;
+    assert_eq!(zones.zone_count(), expected.len());
+    let mut ctx = ExecutionCtx::new(ParquetSession::new());
+    for (i, value) in expected.into_iter().enumerate() {
+        assert_eq!(
+            zones.column(0)?.execute_scalar(i, &mut ctx)?,
+            Scalar::from(value).into_nullable()
+        );
+    }
+    // Both inputs have ordinal one, but they describe different physical columns.
+    assert!(file.zone_aggregates(&[k, v], grain).is_none());
+    let root = AggRequest::root(table, NullCount.bind(AggregateEmptyOptions));
+    assert!(file.summarize(&root).is_none());
+    assert!(file.zone_aggregates(&[root], grain).is_none());
     Ok(())
 }
 

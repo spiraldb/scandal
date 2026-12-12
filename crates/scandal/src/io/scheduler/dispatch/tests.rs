@@ -108,3 +108,102 @@ fn coalescing_charges_gaps_and_only_pioneers_bypass_a_full_window() {
     assert_eq!(reads[3].priority, Priority::Pioneer);
     assert_eq!(sched.in_flight_bytes(), 16);
 }
+
+#[test]
+fn replacement_waits_for_retired_object_credit_across_generations() {
+    let budget = SegmentBudget::new(1024).with_host_io_reservation(true);
+    let sched = Arc::new(IoScheduler::new(
+        IoLimits::unlimited(),
+        Some(budget.clone()),
+    ));
+    let identity = ObjectIdentity::versioned("file", "snapshot");
+    let spec = |limit| ObjectSpec::new(identity.clone(), limit, None, None);
+    let scope = sched.scope();
+    let mut session = sched.session(&scope);
+    let mut reads = Vec::new();
+    let first = sched.register(spec(2));
+    let intent = IoIntent::Fetch(Priority::Demand);
+    for offset in [0, 1 << 23] {
+        let _ = session.submit(ReadTarget::new(first, ByteRead::range(offset, 64)), intent);
+    }
+    sched.flush(&mut session, Some(&scope));
+    assert_eq!(sched.take_reads(2, &mut reads), 2);
+    assert!(sched.unregister(first));
+    let intermediate = sched.register(spec(1));
+    assert!(sched.unregister(intermediate));
+    let current = sched.register(spec(1));
+    let _ = session.submit(ReadTarget::new(current, ByteRead::range(0, 64)), intent);
+    sched.flush(&mut session, Some(&scope));
+    assert_eq!(sched.take_reads(2, &mut reads), 0);
+    assert!(!sched.has_formable_io());
+
+    let cancel = |id| sched.complete(id, Err(Arc::new(vortex_error::vortex_err!("cancelled"))));
+    cancel(reads[0].id);
+    assert_eq!(sched.take_reads(2, &mut reads), 0);
+    assert_eq!(budget.in_use_bytes(), 64);
+    let waiter = sched.driver_waiter();
+    thread::scope(|threads| {
+        threads.spawn(|| cancel(reads[1].id));
+        cancel(reads[1].id);
+    });
+    assert!(waiter.has_advanced());
+    assert_eq!(sched.take_reads(2, &mut reads), 1);
+    assert_eq!(reads[2].object, current);
+    cancel(reads[1].id);
+    assert_eq!(sched.in_flight_reads(), 1);
+    assert_eq!(budget.in_use_bytes(), 64);
+    assert!(sched.unregister(current));
+    cancel(reads[2].id);
+    assert_eq!(budget.in_use_bytes(), 0);
+    assert!(!sched.has_pending_io());
+    assert!(!sched.registry.read().by_identity.contains_key(&identity));
+}
+
+#[test]
+fn completion_before_retirement_drain_wakes_replacement() {
+    let sched = Arc::new(IoScheduler::default());
+    let spec = ObjectSpec::new(ObjectIdentity::named("replacement"), 1, None, None);
+    let first = sched.register(spec.clone());
+    let scope = sched.scope();
+    let mut session = sched.session(&scope);
+    let mut reads = Vec::new();
+    let intent = IoIntent::Fetch(Priority::Demand);
+    let target = |id| ReadTarget::new(id, ByteRead::range(0, 64));
+    let _ = session.submit(target(first), intent);
+    sched.flush(&mut session, Some(&scope));
+    assert_eq!(sched.take_reads(1, &mut reads), 1);
+
+    // Pin retirement exactly between clearing the active ID and draining
+    // the old demand. The terminal event still finds a live in-flight group.
+    let barrier = Barrier::new(2);
+    let guard = RetirementBarrier(&barrier);
+    let cancel = |id| sched.complete(id, Err(Arc::new(vortex_error::vortex_err!("cancelled"))));
+    thread::scope(|threads| {
+        threads.spawn(|| assert!(sched.unregister_guarded(first, guard)));
+        barrier.wait();
+        let current = sched.register(spec);
+        let _ = session.submit(target(current), intent);
+        sched.flush(&mut session, Some(&scope));
+        let blocked = sched.take_reads(1, &mut reads);
+        let waiter = sched.driver_waiter();
+        cancel(reads[0].id);
+        barrier.wait();
+        assert_eq!(blocked, 0);
+        assert!(waiter.has_advanced());
+        assert_eq!(sched.take_reads(1, &mut reads), 1);
+        assert_eq!(reads[1].object, current);
+    });
+    cancel(reads[0].id);
+    assert_eq!(sched.in_flight_reads(), 1);
+    cancel(reads[1].id);
+    assert!(!sched.has_pending_io());
+}
+
+struct RetirementBarrier<'a>(&'a Barrier);
+
+impl Drop for RetirementBarrier<'_> {
+    fn drop(&mut self) {
+        self.0.wait();
+        self.0.wait();
+    }
+}

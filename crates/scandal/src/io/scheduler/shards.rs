@@ -38,7 +38,8 @@ impl ShardIndex {
         Some(&self.segments[segment].get()?[offset])
     }
 
-    /// Called under the registry write lock for both insertion and removal.
+    /// Each monotonically assigned ID has a single publisher. Registration installs
+    /// its slot under the registry lock. Retirement clears it after demand drains.
     pub(super) fn publish(&self, id: ObjectId, shard: Option<Arc<ObjectShard>>) {
         let (segment, offset) = Self::position(id);
         let slots = self.segments[segment].get_or_init(|| {

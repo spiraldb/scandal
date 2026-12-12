@@ -35,7 +35,7 @@ impl DuckDbFile {
         } else {
             return None;
         };
-        let col = request.top_field_id()?;
+        let col = request.physical_field(&self.table.struct_dtype)?;
         let dtype = self.column_dtype(col)?;
         let zones = self.row_group_zones(col)?;
         let answers = zones.iter().map(|zone| zone.answer(request, dtype));

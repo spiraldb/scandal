@@ -3,7 +3,7 @@
 use super::{LeaseState, Worker};
 use crate::plan::RowSet;
 use crate::scan::frontier::{
-    ConcatRun, FrontierWork, LazyRunClaim, LazyScoutPermit, Lease, PrefixWork, Scout,
+    ConcatRun, DiscoveryClaim, FrontierWork, LazyScoutPermit, Lease, PrefixWork, Scout,
 };
 use std::sync::Arc;
 use vortex_error::VortexResult;
@@ -28,7 +28,7 @@ impl Worker {
         };
         match work {
             PrefixWork::Run(run, index) => {
-                self.start_claimed_child(&run, Some(index), lookahead, permit)
+                self.start_claimed_child(&run, Some(index as usize), lookahead, permit)
             }
             PrefixWork::Ready(item) => {
                 let (work, proofs, evidence) = *item;
@@ -53,34 +53,42 @@ impl Worker {
         run: &Arc<ConcatRun>,
         is_lookahead: bool,
     ) -> VortexResult<bool> {
-        let (claimed, permit) =
-            if run.needs_admission() && self.frontier.lazy_scout_limit() != usize::MAX {
-                match self.frontier.claim_lazy_run(run) {
-                    LazyRunClaim::Blocked => {
-                        self.lazy_scout_blocked = true;
-                        return Ok(false);
-                    }
-                    LazyRunClaim::Exhausted => return Ok(false),
-                    LazyRunClaim::Claimed(idx, permit) => (Some(idx), permit),
-                }
-            } else {
-                self.frontier.begin_scout();
-                (run.cursor.claim_next(), None)
-            };
-        self.start_claimed_child(run, claimed, is_lookahead, permit)
+        self.frontier.begin_scout();
+        self.start_claimed_child(
+            run,
+            run.cursor.claim_next().map(|i| i as usize),
+            is_lookahead,
+            None,
+        )
+    }
+
+    pub(super) fn discover_child(
+        &mut self,
+        lookahead: bool,
+        allow_file: bool,
+    ) -> VortexResult<bool> {
+        match self.frontier.discover(allow_file) {
+            DiscoveryClaim::Empty => Ok(false),
+            DiscoveryClaim::Blocked => {
+                self.lazy_scout_blocked = allow_file;
+                Ok(false)
+            }
+            DiscoveryClaim::Child(run, index, permit) => {
+                self.start_claimed_child(&run, Some(index), lookahead, permit)
+            }
+        }
     }
 
     fn start_claimed_child(
         &mut self,
         run: &ConcatRun,
-        claimed: Option<u32>,
+        claimed: Option<usize>,
         is_lookahead: bool,
         permit: Option<LazyScoutPermit>,
     ) -> VortexResult<bool> {
         let mut run_sat = run.satisfaction.clone();
 
-        if let Some(idx) = claimed {
-            let i = usize::try_from(idx).unwrap_or(usize::MAX);
+        if let Some(i) = claimed {
             let provisional = permit.is_some() && run.sequence_dtype().is_some();
             let mut run_ev = run.child_context(permit);
             let mut restricted = !run_ev.evidence.is_empty();

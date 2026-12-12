@@ -43,12 +43,12 @@ use crate::plan::{
     AggRequest, AggregateFnRef, Chunking, ColMask, CompareOperator, DeleteSource,
     DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvalCx,
     EvidenceCost, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable,
-    IndexEvidence, IoCx, LazyNode, LeafNode, Plan, ReadBuffers, RowSet, ScalarFnExprExt,
-    ScalarFnVTable, SeekGranularity, ShareId, UnnestNullHandling, UnnestSpec, ZoneBounds, ZoneMask,
-    and, cast, col, dynamic, eq, get_item, gt, gt_eq, is_null, lit, lt, lt_eq, not_eq, or, pack,
-    root,
+    IndexEvidence, IoCx, LazyNode, LeafNode, Plan, PlanSequence, ReadBuffers, RowSet,
+    ScalarFnExprExt, ScalarFnVTable, ScanQuery, SeekGranularity, ShareId, UnnestNullHandling,
+    UnnestSpec, ZoneBounds, ZoneMask, and, cast, col, dynamic, eq, get_item, gt, gt_eq, is_null,
+    lit, lt, lt_eq, not_eq, or, pack, root,
 };
-use crate::scan::{OrderMode, Progress, Scan, Step};
+use crate::scan::{EvidencePolicy, OrderMode, Progress, Scan, ScanOptions, Step};
 
 #[derive(Debug)]
 struct CountingLeaf {
@@ -438,6 +438,10 @@ struct EphemeralDictLazyNode {
 }
 
 impl LazyNode for EphemeralDictLazyNode {
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+
     fn row_count(&self) -> u64 {
         2
     }
@@ -2333,6 +2337,10 @@ struct QueryRecordingLazyFile {
 }
 
 impl LazyNode for QueryRecordingLazyFile {
+    fn has_exact_row_count(&self) -> bool {
+        self.inner.has_exact_row_count()
+    }
+
     fn row_count(&self) -> u64 {
         self.inner.row_count()
     }
@@ -4901,11 +4909,11 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
             Some(pred_eq),
             Emit::Project(proj_d),
         ));
-        let (batches_d, _) = collect_all_batches(&Scan::open(
-            root_plan,
-            ScanRequest::new(bp_d),
-            OrderMode::RowOrdered,
-        ))?;
+        // TrackingLeaf is resident. Force the optional remote probe so this
+        // exercises both proof paths even when reading directly would be cheaper.
+        let scan = Scan::open(root_plan, ScanRequest::new(bp_d), OrderMode::RowOrdered)
+            .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::AlwaysWait));
+        let (batches_d, _) = collect_all_batches(&scan)?;
         assert_eq!(
             b_rows_d.load(Ordering::Relaxed),
             2,
@@ -5334,7 +5342,7 @@ fn reverse_row_idx_preserves_physical_positions_across_uneven_files() -> VortexR
 }
 
 #[test]
-fn wave1_with_emit_reduction_ignores_limit_and_restores_on_project() -> VortexResult<()> {
+fn row_limit_applies_to_ordered_projections_but_not_reductions() -> VortexResult<()> {
     let dt = DType::Struct(
         StructFields::new(
             FieldNames::from(["k", "v"]),
@@ -5357,42 +5365,38 @@ fn wave1_with_emit_reduction_ignores_limit_and_restores_on_project() -> VortexRe
         }),
     });
 
-    // Start with `RowOrdered` + `with_row_limit(2)` on `Project`, then swap to `GroupBy` (`is_reduction`):
-    // `GroupBy` MUST NOT truncate input/groups at 2 rows (`P0-5`)!
-    let bp_proj = Arc::new(Blueprint::compile_emit(
+    let grouped = Blueprint::compile_emit(
         None,
-        Emit::Project(root().bind(&dt)?),
-    ));
-    let scan_gb = Scan::open(
-        Arc::clone(&plan),
-        ScanRequest::new(Arc::clone(&bp_proj)),
-        OrderMode::RowOrdered,
-    )
-    .with_row_limit(2)
-    .with_emit(Emit::GroupBy {
-        keys: vec![col("k").bind(&dt)?],
-        aggs: Vec::new(),
-    });
-    assert!(scan_gb.blueprint().is_reduction());
-    let (gb_batches, _) = collect_all_batches(&scan_gb)?;
-    let gb_rows: usize = gb_batches.iter().map(ArrayRef::len).sum();
-    assert_eq!(
-        gb_rows, 4,
-        "GroupBy reduction must see all 4 distinct groups, ignoring row_limit=2"
-    );
-
-    // Chaining `Project -> GroupBy -> Project` on a fresh `Scan` builder MUST restore `RowOrdered` and `row_limit = 2`!
-    let scan_restored = Scan::open(plan, ScanRequest::new(bp_proj), OrderMode::RowOrdered)
-        .with_row_limit(2)
-        .with_emit(Emit::GroupBy {
+        Emit::GroupBy {
             keys: vec![col("k").bind(&dt)?],
             aggs: Vec::new(),
-        })
-        .with_emit(Emit::Project(root().bind(&dt)?));
-    assert_eq!(scan_restored.order_mode(), OrderMode::RowOrdered);
-    let (restored_batches, _) = collect_all_batches(&scan_restored)?;
-    let restored_rows: usize = restored_batches.iter().map(ArrayRef::len).sum();
-    assert_eq!(restored_rows, 2);
+        },
+    );
+    let projected = grouped.with_emit(Emit::Project(col("k").bind(&dt)?));
+    let scan_gb = Scan::open(
+        Arc::clone(&plan),
+        ScanRequest::new(Arc::new(grouped)),
+        OrderMode::RowOrdered,
+    )
+    .with_row_limit(2);
+    let (gb_batches, _) = collect_all_batches(&scan_gb)?;
+    let gb_rows: usize = gb_batches.iter().map(ArrayRef::len).sum();
+    assert_eq!(gb_rows, 4, "GroupBy must see all distinct groups");
+
+    let request = Arc::new(ScanRequest::new(Arc::new(projected)));
+    let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+    for (order, expected) in [
+        (OrderMode::RowOrdered, [1, 2]),
+        (OrderMode::Reverse, [4, 3]),
+    ] {
+        let scan = Scan::open(Arc::clone(&plan), Arc::clone(&request), order).with_row_limit(2);
+        let mut keys = Vec::new();
+        for batch in collect_all_batches(&scan)?.0 {
+            let array = batch.execute::<PrimitiveArray>(&mut ctx)?;
+            keys.extend_from_slice(array.as_slice::<i64>());
+        }
+        assert_eq!(keys, expected);
+    }
     Ok(())
 }
 
@@ -6145,7 +6149,7 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
 }
 
 #[test]
-fn limit_can_use_second_file_while_first_footer_stalls() -> VortexResult<()> {
+fn sole_poller_can_use_last_granted_file_while_other_footers_stall() -> VortexResult<()> {
     let dtype = DType::Struct(
         StructFields::new(
             FieldNames::from(["x"]),
@@ -6154,7 +6158,7 @@ fn limit_can_use_second_file_while_first_footer_stalls() -> VortexResult<()> {
         Nullability::NonNullable,
     );
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    let objects: Vec<_> = (0..8)
+    let objects: Vec<_> = (0..4)
         .map(|i| scheduler.register(ObjectSpec::nvme(format!("mem://stall/{i}"), Some(16))))
         .collect();
     let children = objects
@@ -6179,13 +6183,20 @@ fn limit_can_use_second_file_while_first_footer_stalls() -> VortexResult<()> {
     let scan =
         Scan::open_with_scheduler(root, request, Arc::clone(&scheduler), OrderMode::Unordered)
             .with_row_limit(1)
-            .with_options(crate::scan::ScanOptions::new().with_max_concurrent_lazy_scouts(2));
+            // Only one partition is polled. It must be able to fill the
+            // shared window even if three more were expected by the host.
+            .with_expected_workers(4)
+            .with_options(
+                crate::scan::ScanOptions::new()
+                    .with_max_concurrent_lazy_scouts(4)
+                    .with_max_scan_lazy_scouts(4),
+            );
     let mut worker = scan.worker();
     assert!(matches!(worker.step()?, Progress::Blocked(_)));
     let mut reads = Vec::new();
     scheduler.take_reads(8, &mut reads);
-    assert_eq!(reads.len(), 2);
-    let ready = reads.iter().find(|r| r.object == objects[1]).unwrap();
+    assert_eq!(reads.len(), 4);
+    let ready = reads.iter().find(|r| r.object == objects[3]).unwrap();
     scheduler.complete(
         ready.id,
         Ok(ReadResult::new(
@@ -6207,14 +6218,15 @@ fn limit_can_use_second_file_while_first_footer_stalls() -> VortexResult<()> {
         }
     };
     assert_eq!(batch.len(), 1);
-    let stalled = reads.iter().find(|r| r.object == objects[0]).unwrap();
-    scheduler.complete(
-        stalled.id,
-        Ok(ReadResult::new(
-            BufferHandle::new_host(ByteBuffer::zeroed(16)),
-            None,
-        )),
-    );
+    for stalled in reads.iter().filter(|r| r.object != objects[3]) {
+        scheduler.complete(
+            stalled.id,
+            Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::zeroed(16)),
+                None,
+            )),
+        );
+    }
     assert!(matches!(worker.step()?, Progress::Done));
     Ok(())
 }
@@ -6310,7 +6322,7 @@ fn lazy_footer_admission_is_shared_and_refills_across_workers() -> VortexResult<
 }
 
 #[test]
-fn busy_footer_permit_does_not_hide_ready_child_between_lazy_files() -> VortexResult<()> {
+fn saturated_discovery_cannot_hide_a_ready_child_behind_another_file() -> VortexResult<()> {
     let dtype = DType::Struct(
         StructFields::new(
             FieldNames::from(["x"]),
@@ -6340,7 +6352,7 @@ fn busy_footer_permit_does_not_hide_ready_child_between_lazy_files() -> VortexRe
         }),
     });
     let plan = Arc::new(Plan::Concat {
-        children: vec![lazy(0), eager, lazy(1)],
+        children: vec![lazy(0), lazy(1), eager],
         row_count: 1,
         dtype: dtype.clone(),
     });
@@ -6471,5 +6483,89 @@ fn file_grant_survives_until_last_descendant_compute_is_published() -> VortexRes
     assert_eq!(drained.active_file_count, 0);
     assert_eq!(drained.peak_file_count, 1);
     assert_eq!(drained.scheduler.submitted_bytes, 0);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct VirtualManifest {
+    dtype: DType,
+    first_directory: Arc<Plan>,
+    materializations: AtomicUsize,
+}
+
+impl PlanSequence for VirtualManifest {
+    fn len(&self) -> usize {
+        1_000_000
+    }
+    fn row_count(&self) -> u64 {
+        1_000_000
+    }
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        idx as u64..idx as u64 + 1
+    }
+    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        self.materializations.fetch_add(1, Ordering::Relaxed);
+        if idx != 0 {
+            return Err(vortex_error::vortex_err!(
+                "read past the first directory before opening a file"
+            ));
+        }
+        Ok(Arc::clone(&self.first_directory))
+    }
+}
+
+#[test]
+fn discovery_opens_a_file_before_enumerating_sibling_directories() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let file = |i| {
+        Arc::new(Plan::Lazy(Arc::new(IoBlockingLazy {
+            split: false,
+            object: scheduler.register(ObjectSpec::nvme(format!("mem://manifest/{i}"), Some(16))),
+            dtype: dtype.clone(),
+        })))
+    };
+    let manifest = Arc::new(VirtualManifest {
+        dtype: dtype.clone(),
+        first_directory: Arc::new(Plan::Concat {
+            children: vec![file(0), file(1)],
+            row_count: 1,
+            dtype: dtype.clone(),
+        }),
+        materializations: AtomicUsize::new(0),
+    });
+    let scan = Scan::open_with_scheduler(
+        Arc::new(Plan::Sequence(manifest.clone())),
+        ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
+        Arc::clone(&scheduler),
+        OrderMode::WorkerOrdered,
+    )
+    .with_row_limit(1)
+    .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1));
+    let mut first = scan.worker();
+    let mut second = scan.worker();
+    assert!(matches!(first.step()?, Progress::Blocked(_)));
+    assert!(matches!(second.step()?, Progress::Blocked(_)));
+    let mut reads = vec![];
+    assert_eq!(scheduler.take_reads(4, &mut reads), 1);
+    assert_eq!(manifest.materializations.load(Ordering::Relaxed), 1);
+    assert_eq!(scan.admission().active_file_count, 1);
+    scan.cancel();
+    scheduler.complete(
+        reads[0].id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::zeroed(16)),
+            None,
+        )),
+    );
     Ok(())
 }

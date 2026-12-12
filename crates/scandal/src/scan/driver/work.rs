@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use vortex_session::VortexSession;
 
 use crate::cache::ScanKvCache;
-use crate::compile::Blueprint;
 use crate::format::ScanRequest;
 use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{IoScheduler, IoScope};
@@ -23,6 +22,7 @@ use crate::scan::worker::SharedDictFilterCache;
 use super::{OutputControl, Scan};
 
 pub(in crate::scan) struct Work {
+    pub(in crate::scan) binding_error: Option<&'static str>,
     pub(in crate::scan) frontier: Arc<Frontier>,
     pub(in crate::scan) steal_pool: Arc<StealPool>,
     pub(in crate::scan) scheduler: Arc<IoScheduler>,
@@ -54,6 +54,7 @@ impl Work {
     ) -> Self {
         let io_scope = Arc::new(scheduler.scope());
         Self {
+            binding_error: None,
             frontier,
             steal_pool: StealPool::new(),
             scheduler,
@@ -75,10 +76,5 @@ impl Work {
             max_concurrent_lazy_scouts: 1,
             request,
         }
-    }
-
-    /// Replace evaluation and lazy lowering atomically before attaching workers.
-    pub(super) fn rebind(&mut self, blueprint: Blueprint) {
-        self.request = Arc::new((*self.request).clone().with_blueprint(Arc::new(blueprint)));
     }
 }

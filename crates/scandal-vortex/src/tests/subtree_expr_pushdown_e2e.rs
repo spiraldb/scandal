@@ -507,7 +507,7 @@ fn run_scan_collect(
     scheduler: Arc<IoScheduler>,
     file_bytes: &ByteBuffer,
 ) -> VortexResult<(Vec<ArrayRef>, Option<Vec<Scalar>>, Vec<Range<u64>>)> {
-    let is_agg = matches!(blueprint.emit, Emit::Aggregate(_));
+    let is_agg = blueprint.is_aggregate();
     let scan = Scan::open_with_scheduler(
         plan,
         ScanRequest::new(blueprint),

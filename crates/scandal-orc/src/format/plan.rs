@@ -13,7 +13,7 @@ use scandal::plan::{
     ZoneBounds, ZoneMask,
 };
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::dtype::{DType, Field};
+use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx};
@@ -130,12 +130,8 @@ impl StrideEvidence {
 
     /// The statistics of the top-level column `input` reads, if it reads one.
     fn column_stats(&self, input: &BoundExpression) -> Option<&ZoneStats> {
-        let path = FieldMaskOps::pure_field_path(input)?;
-        let [Field::Name(name)] = path.parts() else {
-            return None;
-        };
-        let idx = self.dtype.as_struct_fields_opt()?.find(name)?;
-        self.columns.get(idx)?.as_ref()
+        let col = FieldMaskOps::physical_field(input, &self.dtype)?;
+        self.columns.get(col.0)?.as_ref()
     }
 }
 
@@ -179,7 +175,7 @@ impl EvidenceSource for StrideEvidence {
             req.try_satisfy_from_zone_stats(None, self.rows, None)
         } else {
             let dtype = req.input.as_ref().map(BoundExpression::dtype);
-            req.top_field_id()
+            req.physical_field(&self.dtype)
                 .and_then(|col| self.columns.get(col.0)?.as_ref())
                 .and_then(|stats| req.try_satisfy_from_zone_stats(Some(stats), self.rows, dtype))
         };

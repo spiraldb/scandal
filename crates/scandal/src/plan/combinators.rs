@@ -30,7 +30,7 @@ use super::Plan;
 use super::traits::{
     AggRequest, AggregateFnRef, BoundExpression, EvalCx, EvidenceSource, FieldId, FieldMask,
     FieldMaskOps, FieldTable, IoCx, IoRequest, LeafNode, ReadBuffers, RowSet, SeekGranularity,
-    ZoneBounds, ZoneMask, extract_top_field_id,
+    ZoneBounds, ZoneMask,
 };
 
 // ============================================================================
@@ -109,20 +109,26 @@ impl LeafNode for ConstantLeaf {
 ///    `satisfy`!
 #[derive(Clone, Debug)]
 pub struct ConstantEvidenceSource {
+    dtype: DType,
     row_count: u64,
     cols: FxHashMap<FieldId, (Scalar, ZoneStats)>,
 }
 
 impl ConstantEvidenceSource {
-    /// Creates a [`ConstantEvidenceSource`] over `row_count` rows for the given `(FieldId, Scalar)` pairs.
+    /// Bind constant columns to the field ordinals and row domain of `data`.
     #[must_use]
-    pub fn new(row_count: u64, columns: impl IntoIterator<Item = (FieldId, Scalar)>) -> Self {
+    pub fn new(data: &Plan, columns: impl IntoIterator<Item = (FieldId, Scalar)>) -> Self {
+        let row_count = data.row_count();
         let mut cols = FxHashMap::default();
         for (id, val) in columns {
             let stats = scalar_to_exact_zone_stats(&val, row_count);
             cols.insert(id, (val, stats));
         }
-        Self { row_count, cols }
+        Self {
+            dtype: data.dtype().clone(),
+            row_count,
+            cols,
+        }
     }
 
     /// Wraps `data` in `Plan::Indexed` with a [`ConstantEvidenceSource`] over `data.row_count()`.
@@ -131,7 +137,7 @@ impl ConstantEvidenceSource {
         data: Arc<Plan>,
         columns: impl IntoIterator<Item = (FieldId, Scalar)>,
     ) -> Arc<Plan> {
-        let evidence = Arc::new(Self::new(data.row_count(), columns));
+        let evidence = Arc::new(Self::new(&data, columns));
         Arc::new(Plan::Indexed { data, evidence })
     }
 
@@ -160,12 +166,15 @@ impl EvidenceSource for ConstantEvidenceSource {
         if self.row_count == 0 {
             return ready(Ok(None)).boxed();
         }
-        let Some(col) = extract_top_field_id(input) else {
+        let Some(col) = FieldMaskOps::physical_field(input, &self.dtype) else {
             return ready(Ok(None)).boxed();
         };
         let Some((val, st)) = self.cols.get(&col) else {
             return ready(Ok(None)).boxed();
         };
+        if !val.dtype().eq_ignore_nullability(input.dtype()) {
+            return ready(Ok(None)).boxed();
+        }
         let bounds = self.zone_bounds();
         let res = ZoneStats::bind_stat_array(
             std::slice::from_ref(&Some(st.clone())),
@@ -195,8 +204,14 @@ impl EvidenceSource for ConstantEvidenceSource {
             let cnt = req.try_satisfy_from_zone_stats(None, self.row_count, None);
             return ready(Ok(vec![cnt])).boxed();
         }
-        let partial = req.top_field_id().and_then(|col| {
+        let partial = req.physical_field(&self.dtype).and_then(|col| {
             let (val, st) = self.cols.get(&col)?;
+            if !val
+                .dtype()
+                .eq_ignore_nullability(req.input.as_ref()?.dtype())
+            {
+                return None;
+            }
             req.try_satisfy_from_zone_stats(Some(st), self.row_count, Some(val.dtype()))
         });
         ready(Ok(vec![partial])).boxed()

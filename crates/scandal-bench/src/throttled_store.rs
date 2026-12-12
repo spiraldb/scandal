@@ -173,8 +173,17 @@ impl ObjectStore for ThrottledObjectStore {
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         let _guard = self.enter_in_flight(1);
-        let res = self.inner.get_opts(location, options).await;
-        if let Ok(ref r) = res {
+        let head = options.head;
+        let mut res = self.inner.get_opts(location, options).await;
+        if let Ok(r) = &mut res {
+            // LocalFileSystem can return a full file range and an open descriptor
+            // on HEAD. Keep metadata and request latency, but never transfer data
+            // or expose a descriptor that would bypass future throttling.
+            if head {
+                r.range = 0..0;
+                r.payload =
+                    object_store::GetResultPayload::Stream(Box::pin(futures::stream::empty()));
+            }
             let len = r.range.end.saturating_sub(r.range.start);
             self.throttle(1, len).await;
         }
@@ -205,6 +214,7 @@ impl ObjectStore for ThrottledObjectStore {
 mod tests {
     use super::*;
     use object_store::ObjectStoreExt;
+    use object_store::local::LocalFileSystem;
     use object_store::memory::InMemory;
     use std::ops::Range;
 
@@ -231,5 +241,31 @@ mod tests {
             "50 adjacent 4 KiB ranges must coalesce to 1 GET"
         );
         assert!(snap.bytes >= 49 * 8192 + 4096);
+    }
+
+    #[tokio::test]
+    async fn local_head_preserves_size_without_charging_a_payload()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let fs = Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
+        let path = Path::from("metadata.bin");
+        fs.put(&path, vec![1; 8192].into()).await?;
+        let store = ThrottledObjectStore::new(fs, Duration::ZERO, 100 * 1024 * 1024);
+        let result = store
+            .get_opts(
+                &path,
+                GetOptions {
+                    head: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(result.meta.size, 8192);
+        assert!(result.bytes().await?.is_empty());
+        assert_eq!(store.metrics().gets, 1);
+        assert_eq!(store.metrics().bytes, 0);
+        assert_eq!(store.get_range(&path, 4..12).await?.len(), 8);
+        assert_eq!(store.metrics().bytes, 8);
+        Ok(())
     }
 }

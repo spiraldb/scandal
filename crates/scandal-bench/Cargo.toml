@@ -129,3 +129,10 @@ path = "src/bin/r2_proxy.rs"
 [[bench]]
 name = "directory_bench"
 harness = false
+
+[features]
+taxi-s3 = ["object_store/aws", "datafusion/math_expressions"]
+
+[[example]]
+name = "taxi_df"
+required-features = ["taxi-s3"]

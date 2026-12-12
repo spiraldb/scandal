@@ -413,6 +413,7 @@ pub(crate) static WORKER_SESSION: LazyLock<VortexSession> =
 
 /// Multi-slot sans-IO scan worker with deterministic RAII `Drop`.
 pub struct Worker {
+    binding_error: Option<&'static str>,
     frontier: Arc<Frontier>,
     steal_pool: Arc<StealPool>,
     deque: Arc<WorkerDeque>,
@@ -536,6 +537,7 @@ impl Worker {
         let mut exec_ctx = ExecutionCtx::new(session.clone());
         let planner = Planner::new(Arc::clone(&work.request), &session, &mut exec_ctx);
         Self {
+            binding_error: work.binding_error,
             frontier: Arc::clone(&work.frontier),
             steal_pool: Arc::clone(&work.steal_pool),
             deque,
@@ -963,6 +965,7 @@ impl Worker {
             || self.output.is_done()
             || self.output.has_row_limit()
             || (self.last_coalesce_max_size.is_none()
+                && !self.frontier.has_discovery()
                 && !self.local_runs.iter().any(|r| r.is_lazy_parent))
         {
             let _ = self.flush_io_if_dirty();
@@ -1036,6 +1039,9 @@ impl Worker {
     }
 
     fn poll_inner(&mut self) -> VortexResult<Step> {
+        if let Some(message) = self.binding_error {
+            vortex_error::vortex_bail!("{message}");
+        }
         self.agg_state.check_valid()?;
 
         if self.cancelled.load(Ordering::Acquire) {
@@ -2469,47 +2475,6 @@ impl Worker {
                     break;
                 }
 
-                // 1-ahead `Plan::Lazy` overlap: when we have a parent run beneath the current
-                // chunk run, the current run has `<= 1` unclaimed chunk left, and no `ScoutLazy`
-                // is already in flight, open the next lazy child from the immediate non-empty
-                // parent (guarding against `RowOrdered` `LIMIT` cutoffs!).
-                if !self.output.has_row_limit()
-                    && active_lazy_scouts < self.max_concurrent_lazy_scouts
-                    && in_flight_bytes < fair_share
-                    && self.local_runs.len() >= 2
-                    && self
-                        .local_runs
-                        .last()
-                        .is_some_and(|top| top.cursor.remaining() <= 1)
-                {
-                    let parent_opt = self.local_runs[..self.local_runs.len() - 1]
-                        .iter()
-                        .rev()
-                        .find(|r| r.cursor.remaining() > 0)
-                        .cloned();
-                    if let Some(parent) = parent_opt {
-                        let (claimed, end) = parent.cursor.snapshot();
-                        let rem = end.saturating_sub(claimed);
-                        let next_i = usize::try_from(claimed).unwrap_or(usize::MAX);
-                        let blocked = parent.row_range(next_i).is_some_and(|r| {
-                            self.is_past_limit_cutoff(r.start)
-                                || self
-                                    .output
-                                    .order_buffer()
-                                    .is_some_and(|ob| ob.try_admit(r.start).is_err())
-                        });
-                        if rem > 0
-                            && parent.is_lazy_child(next_i)
-                            && !blocked
-                            && (peer_floor == 1 || rem >= 2)
-                            && self.claim_from_run(&parent, true)?
-                        {
-                            admitted_any = true;
-                            continue;
-                        }
-                    }
-                }
-
                 // LIMIT suppresses speculative payloads, but a stalled footer
                 // must not prevent another admitted file from producing the
                 // first result. With only lazy scouts pending, allow a bounded
@@ -2617,6 +2582,40 @@ impl Worker {
                     continue;
                 }
 
+                // The frontier owns unopened files. Overlap one with the tail
+                // of a local run, subject to the same byte and grant gates.
+                if self.frontier.has_discovery()
+                    && self.priority_order.is_none()
+                    && !self.planner.has_any_dynamic_conjunct()
+                    && (self.local_runs.is_empty()
+                        || (!self.output.has_row_limit()
+                            && self
+                                .local_runs
+                                .last()
+                                .is_some_and(|run| run.cursor.remaining() <= 1)))
+                    && self.discover_child(
+                        true,
+                        active_lazy_scouts < self.max_concurrent_lazy_scouts,
+                    )?
+                {
+                    // A cache hit must still yield to a ready batch. A virtual
+                    // directory can have millions of such children.
+                    let now_pending = self
+                        .slots
+                        .iter()
+                        .filter(|s| s.is_pending())
+                        .count()
+                        .saturating_add(self.deque.summary().pending_count);
+                    if now_pending == pending_count {
+                        zero_io_lookahead_admits += 1;
+                    } else if has_ready_emit && !initial_has_pending_io {
+                        launched_bg_wave = true;
+                    }
+                    admitted_any = true;
+                    wave_lookahead_claims += 1;
+                    continue;
+                }
+
                 // Claim next lookahead chunk into our stealable `WorkerDeque` so contiguous small
                 // chunks coalesce into 1 `PhysicalRead` while remaining stealable by idle peers!
                 let Some(top_run) = self.local_runs.last().cloned() else {
@@ -2628,16 +2627,10 @@ impl Worker {
                     continue;
                 }
                 if peer_floor > 1 {
-                    // When an outer `Plan::Lazy` multi-file run still has unclaimed files
-                    // (`self.local_runs.len() >= 2 && self.local_runs[0].cursor.remaining() > 0`),
-                    // each worker owns its own file and should stage full `target_wave_bytes`
-                    // coalesced reads across its file's chunks. Otherwise (`local_runs.len() == 1`
-                    // or tail files after the outer table run empties), cap per-wave lookahead
-                    // claims using the run's original `initial_len` (preserved across `try_split`)
-                    // rather than double-dividing an already-bisected sub-run's `rem`.
-                    let outer_has_files =
-                        self.local_runs.len() >= 2 && self.local_runs[0].cursor.remaining() > 0;
-                    if !outer_has_files {
+                    // While peers can discover independent files, coalesce
+                    // chunks locally. Share the tail once discovery runs dry.
+                    let outer_has_files = self.frontier.has_discovery();
+                    if !outer_has_files && !discovering {
                         let peers_u64 = peer_floor as u64;
                         let mut max_wave_claims = u64::from(top_run.initial_len)
                             .div_ceil(peers_u64)
@@ -2670,9 +2663,7 @@ impl Worker {
                 }
                 // Cap concurrent `Plan::Lazy` scouts per worker according to `ScanOptions`
                 // (default `1`, configurable higher for high-RTT object stores).
-                if active_lazy_scouts >= self.max_concurrent_lazy_scouts
-                    && (top_run.is_lazy_parent || top_run.sequence_dtype().is_some())
-                {
+                if active_lazy_scouts >= self.max_concurrent_lazy_scouts && top_run.is_lazy_parent {
                     break;
                 }
 
@@ -2754,19 +2745,15 @@ impl Worker {
                     admitted_any = true;
                     continue;
                 }
-                if self.lazy_scout_blocked && top_run.cursor.remaining() > 0 {
-                    // Keep the unclaimed run in place. Re-adopting it here would spin.
-                    let Some((run, stolen)) = self.frontier.steal_non_lazy_run() else {
-                        break;
-                    };
-                    if stolen {
-                        self.stats.steals += 1;
-                    }
-                    self.local_runs.push(run);
-                    continue;
-                }
                 // `top_run` was concurrently drained by a peer; pop it and fall through to steal!
                 self.local_runs.pop();
+                continue;
+            }
+
+            // Claim one new file before splitting another worker's chunks.
+            // If admission is blocked, help that worker release its grant.
+            if !self.order_buffer_backpressured && self.discover_child(false, true)? {
+                admitted_any = true;
                 continue;
             }
 
@@ -2792,12 +2779,16 @@ impl Worker {
     }
 
     fn adopt_concat_run(&mut self, run: Arc<ConcatRun>) {
+        if self.output.order_buffer().is_none() && run.needs_admission() {
+            self.frontier.push_discovery(run);
+            return;
+        }
         if self.uses_ordered_prefix() {
             self.frontier.push_concat_run(run);
             return;
         }
-        // Mark owned on this worker and register in `Frontier` so idle peers can still bisect-steal
-        // via `Cursor::try_split()`, while preserving Pioneer order on `local_runs`: if an
+        // Register the run so peers can split
+        // expanded work. Preserve Pioneer order on `local_runs`. If an
         // existing unexhausted run on top of `local_runs` has an earlier unclaimed `row_range.start`,
         // insert `run` beneath it so the earliest row range always stays on top!
         run.owned.store(true, Ordering::Release);

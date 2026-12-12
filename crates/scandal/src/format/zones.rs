@@ -17,7 +17,7 @@ use vortex_buffer::{Buffer, BufferAllocatorRef};
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::compile::ZoneStats;
-use crate::plan::{AggRequest, AggregateFnRef, DynamicExprUpdates, FieldId, IsSortedDescending};
+use crate::plan::{AggRequest, AggregateFnRef, DynamicExprUpdates, IsSortedDescending};
 
 /// Which zones a [`LazyNode::zone_aggregates`](crate::plan::LazyNode::zone_aggregates) answer
 /// covers.
@@ -266,18 +266,5 @@ impl FileZone {
             return sorted(true, opts.strict);
         }
         request.try_satisfy_from_zone_stats(Some(&self.stats), self.rows, Some(dtype))
-    }
-}
-
-impl AggRequest {
-    /// The top-level column every request in `requests` aggregates, or `None` when they differ,
-    /// any is not a plain column reference, or there are none.
-    #[must_use]
-    pub fn shared_top_field(requests: &[Self]) -> Option<FieldId> {
-        let (first, rest) = requests.split_first()?;
-        let col = first.top_field_id()?;
-        rest.iter()
-            .all(|r| r.top_field_id() == Some(col))
-            .then_some(col)
     }
 }

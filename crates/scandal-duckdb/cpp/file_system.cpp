@@ -58,8 +58,15 @@ extern "C" duckdb_vx_fs_file duckdb_vx_fs_open(duckdb_client_context client_cont
     const duckdb_state state = TryWrap(error_out, [&] {
         auto &context = *reinterpret_cast<ClientContext *>(client_context);
         auto &fs = FileSystem::GetFileSystem(context);
-        auto handle =
-            fs.OpenFile(string(path, path_len), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_PARALLEL_ACCESS);
+        const string name(path, path_len);
+        auto flags = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_PARALLEL_ACCESS;
+        if (FileSystem::IsRemoteFile(name)) {
+            // DuckDB owns cache capacity, validation and opt-out. Preserve the ranges
+            // coalesced by Scandal unless the host explicitly overrides request sizing.
+            flags.SetCachingMode(CachingMode::CACHE_REMOTE_ONLY);
+            flags.SetRequestSizing(RequestSizing::BY_READER);
+        }
+        auto handle = fs.OpenFile(name, flags);
         result = new VortexFsFile {std::move(handle)};
     });
     if (state != DuckDBSuccess) {

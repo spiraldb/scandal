@@ -231,6 +231,14 @@ impl ScanRequest {
         self
     }
 
+    /// Use after a format has incorporated this file's deletes into its physical plan.
+    /// Reapplying the mask to a compacted child would use the wrong coordinates.
+    #[must_use]
+    pub fn after_file_expansion(mut self) -> Self {
+        self.spec.deletes = None;
+        self
+    }
+
     /// The request for a node below the one this request was made for, that the scan needs only
     /// `query` of: the same needs, tuning and counters, without deletes, which address the rows of the
     /// node the request was made for.

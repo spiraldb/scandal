@@ -223,6 +223,13 @@ impl LazyNode for DuckDbLazyRowGroup {
         request: &'a scandal::format::ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        if request.deletes.is_some() {
+            return Box::pin(async {
+                vortex_error::vortex_bail!(
+                    "DuckDB lazy plans cannot apply an external file delete mask"
+                )
+            });
+        }
         let query = &*request.query_for(self.dtype());
         let col_indices =
             FieldMaskOps::resolve_struct_indices(&self.table.struct_dtype, &query.field_masks);
@@ -355,9 +362,16 @@ impl LazyNode for DuckDbLazyTable {
 
     fn expand<'a>(
         &'a self,
-        _request: &'a scandal::format::ScanRequest,
+        request: &'a scandal::format::ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        if request.deletes.is_some() {
+            return Box::pin(async {
+                vortex_error::vortex_bail!(
+                    "DuckDB lazy plans cannot apply an external file delete mask"
+                )
+            });
+        }
         if let Some(existing) = self.cached_plan.read().as_ref() {
             let plan = Arc::clone(existing);
             return Box::pin(async move { Ok(plan) });

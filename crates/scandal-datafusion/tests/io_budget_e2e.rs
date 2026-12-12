@@ -46,6 +46,9 @@ use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
+#[path = "io_budget_e2e/skew.rs"]
+mod skew;
+
 fn make_vortex_writer_session() -> VortexSession {
     let session = VortexSession::empty()
         .with::<DTypeSession>()
@@ -129,6 +132,7 @@ fn write_vortex_bytes(
 #[derive(Debug)]
 struct CountingObjectStore {
     inner: InMemory,
+    gate: Option<Arc<skew::FooterGate>>,
     gets: AtomicUsize,
     heads: AtomicUsize,
     recorded_ranges: parking_lot::Mutex<Vec<(String, Range<u64>)>>,
@@ -138,6 +142,7 @@ impl CountingObjectStore {
     fn new() -> Self {
         Self {
             inner: InMemory::new(),
+            gate: None,
             gets: AtomicUsize::new(0),
             heads: AtomicUsize::new(0),
             recorded_ranges: parking_lot::Mutex::new(Vec::new()),
@@ -205,6 +210,9 @@ impl ObjectStore for CountingObjectStore {
             return self.inner.get_opts(location, options).await;
         }
         self.gets.fetch_add(1, Ordering::AcqRel);
+        if let Some(gate) = &self.gate {
+            gate.before_read(location).await;
+        }
         let res = self.inner.get_opts(location, options).await?;
         self.recorded_ranges
             .lock()
@@ -218,13 +226,17 @@ impl ObjectStore for CountingObjectStore {
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
         self.gets.fetch_add(ranges.len(), Ordering::AcqRel);
+        if let Some(gate) = &self.gate {
+            gate.before_read(location).await;
+        }
+        let data = self.inner.get_ranges(location, ranges).await?;
         {
             let mut guard = self.recorded_ranges.lock();
             for r in ranges {
                 guard.push((location.to_string(), r.clone()));
             }
         }
-        self.inner.get_ranges(location, ranges).await
+        Ok(data)
     }
 
     fn delete_stream(

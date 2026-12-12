@@ -1,6 +1,8 @@
 //! Coarse lock-amortized `Frontier` (`Scout` back / pruned `Lease` front) with `ConcatRun` bisect-on-steal.
 
 mod admission;
+mod discovery;
+pub(crate) use discovery::DiscoveryClaim;
 mod prefix;
 pub(super) use admission::is_file;
 pub(crate) use admission::{LazyScoutPermit, RegionContext};
@@ -126,6 +128,7 @@ pub(crate) struct SequenceSelection {
 pub struct ConcatRun {
     pub cursor: Cursor,
     pub initial_len: u32,
+    /// At least one child may need a discovery grant before expansion.
     pub is_lazy_parent: bool,
     source: RunSource,
     pub owned: AtomicBool,
@@ -181,7 +184,7 @@ impl ConcatRun {
         Self {
             cursor: Cursor::new(0, count, seek_granularity),
             initial_len: count,
-            is_lazy_parent: false,
+            is_lazy_parent: sequence.may_open_files(),
             source: RunSource::Sequence {
                 base_offset,
                 sequence,
@@ -336,6 +339,7 @@ impl ConcatRun {
 #[derive(Debug, Default)]
 struct FrontierState {
     prefix: prefix::PrefixQueue,
+    discovery: discovery::Discovery,
     queue: VecDeque<(FrontierWork, SatisfactionVec, RegionContext)>,
     runs: Vec<Arc<ConcatRun>>,
     active_scouts: usize,
@@ -343,12 +347,6 @@ struct FrontierState {
     returned: Vec<super::worker::Handoff>,
     output: VecDeque<vortex_array::ArrayRef>,
     cancelled: bool,
-}
-
-pub(crate) enum LazyRunClaim {
-    Blocked,
-    Exhausted,
-    Claimed(u32, Option<LazyScoutPermit>),
 }
 
 /// Coarse lock-amortized `Frontier` (`Lease`s at front, `Scout`s at back, `ConcatRun`s for bisect-on-steal).
@@ -359,6 +357,7 @@ pub(crate) enum LazyRunClaim {
 #[derive(Debug, Default)]
 pub struct Frontier {
     state: Mutex<FrontierState>,
+    has_discovery: AtomicBool,
     waiters: WaitQueue,
     admission: Arc<admission::Admission>,
     has_returned: AtomicBool,
@@ -520,6 +519,7 @@ impl Frontier {
     /// maximum remaining items (`>= 2`), strictly preferring outer `is_lazy_parent` file runs
     /// over already-open intra-file chunk runs so multi-file scans preserve per-worker file
     /// locality (`GroupValuesBytesView`) until the end-of-table tail!
+    /// Unordered discovery has a separate queue and never participates in stealing.
     /// Returns `(ConcatRun, was_stolen)`.
     #[must_use]
     pub fn steal_run(&self) -> Option<(Arc<ConcatRun>, bool)> {
@@ -547,7 +547,9 @@ impl Frontier {
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, r)| {
-                    if r.is_lazy_parent != lazy_tier {
+                    if r.is_lazy_parent != lazy_tier
+                        || r.cursor.granularity() == SeekGranularity::RowGroup
+                    {
                         return None;
                     }
                     let rem = r.cursor.remaining();
@@ -579,25 +581,6 @@ impl Frontier {
         runs.iter()
             .find(|r| r.is_lazy_parent == lazy_tier && r.cursor.remaining() > 0)
             .map(|r| (Arc::clone(r), r.owned.swap(true, Ordering::AcqRel)))
-    }
-
-    /// All admissions use the same lock as cursor splitting. A blocked
-    /// claim leaves the cursor untouched.
-    pub(crate) fn claim_lazy_run(&self, run: &ConcatRun) -> LazyRunClaim {
-        let mut state = self.state.lock();
-        let (head, end) = run.cursor.snapshot();
-        if state.closed || head >= end {
-            return LazyRunClaim::Exhausted;
-        }
-        let Some(permit) = self.reserve(run.needs_grant(head as usize), false) else {
-            return LazyRunClaim::Blocked;
-        };
-        if run.cursor.claim_at(head).is_none() {
-            drop(state);
-            return LazyRunClaim::Exhausted;
-        }
-        state.active_scouts += 1;
-        LazyRunClaim::Claimed(head, permit)
     }
 
     pub(super) fn return_output(&self, batches: &mut VecDeque<vortex_array::ArrayRef>) {
@@ -660,36 +643,18 @@ impl Frontier {
                 return;
             }
             state.closed = true;
+            self.has_discovery.store(false, Ordering::Release);
             self.has_returned.store(false, Ordering::Release);
             (
                 std::mem::take(&mut state.queue),
                 std::mem::take(&mut state.runs),
+                std::mem::take(&mut state.discovery),
                 std::mem::take(&mut state.prefix),
                 std::mem::take(&mut state.returned),
             )
         };
         drop(discarded);
         self.notify_waiters();
-    }
-
-    /// Let workers waiting for a lazy open help process already expanded files.
-    pub(crate) fn steal_non_lazy_run(&self) -> Option<(Arc<ConcatRun>, bool)> {
-        let mut state = self.state.lock();
-        state.runs.retain(|r| r.cursor.remaining() > 0);
-        state
-            .runs
-            .iter()
-            .find_map(|r| {
-                (r.grant.is_some() && r.cursor.remaining() > 0).then(|| (Arc::clone(r), true))
-            })
-            .or_else(|| {
-                // A mixed run inherits the lazy-parent tag after splitting. Sharing
-                // its eager head lets a peer make progress behind a held footer.
-                state.runs.iter().find_map(|run| {
-                    let (head, end) = run.cursor.snapshot();
-                    (head < end && !run.needs_grant(head as usize)).then(|| (Arc::clone(run), true))
-                })
-            })
     }
 
     /// Marks a `Scout` expansion as started.
@@ -717,6 +682,7 @@ impl Frontier {
             .queue
             .len()
             .saturating_add(state.prefix.unclaimed)
+            .saturating_add(state.discovery.unclaimed())
             .saturating_add(state.returned.len())
             .saturating_add(state.output.len());
         let run_rem: usize = state
@@ -741,6 +707,7 @@ impl Frontier {
             && state.output.is_empty()
             && state.returned.is_empty()
             && state.prefix.unclaimed == 0
+            && state.discovery.unclaimed() == 0
             && state.queue.is_empty()
             && state.runs.iter().all(|r| r.cursor.remaining() == 0)
     }
@@ -749,13 +716,12 @@ impl Frontier {
 #[cfg(all(test, not(all(loom, feature = "loom"))))]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
 
     use futures::future::BoxFuture;
     use vortex_array::dtype::{DType, Nullability, PType};
     use vortex_error::VortexResult;
 
-    use super::{ConcatRun, Frontier};
+    use super::{ConcatRun, DiscoveryClaim, Frontier};
     use crate::plan::{IoCx, LazyNode, Plan, SeekGranularity};
 
     #[derive(Debug)]
@@ -823,9 +789,9 @@ mod tests {
     }
 
     #[test]
-    fn steal_run_prefers_outer_lazy_files_over_expanded_inner_chunk_runs() {
+    fn discovery_never_steals_or_strands_the_next_file() {
         let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        let lazy_files: Vec<Arc<Plan>> = (0..100)
+        let children = (0..100)
             .map(|_| {
                 Arc::new(Plan::Lazy(Arc::new(DummyLazyFile {
                     dtype: dtype.clone(),
@@ -833,59 +799,49 @@ mod tests {
             })
             .collect();
         let frontier = Frontier::new();
-        let outer_run = Arc::new(ConcatRun::new(0, lazy_files, SeekGranularity::Row));
-        assert!(outer_run.is_lazy_parent);
-        frontier.push_concat_run(outer_run);
-
-        // Worker 0 claims the outer lazy run, pops `hits_0`, and registers an expanded 16-chunk
-        // inner run (`is_lazy_parent == false`, `remaining == 16`) on the frontier.
-        let (w0_outer, was_stolen) = frontier.steal_run().expect("outer run");
-        assert!(!was_stolen);
-        assert!(w0_outer.is_lazy_parent);
-        assert_eq!(w0_outer.cursor.claim_next(), Some(0));
-
-        let inner_chunks: Vec<Arc<Plan>> = (0..16)
-            .map(|_| {
-                Arc::new(Plan::Concat {
-                    row_count: 1,
-                    dtype: dtype.clone(),
-                    children: Vec::new(),
-                })
-            })
-            .collect();
-        let inner_run = Arc::new(ConcatRun::new(0, inner_chunks, SeekGranularity::Row));
-        assert!(!inner_run.is_lazy_parent);
-        inner_run.owned.store(true, Ordering::Release);
-        let _ = inner_run.cursor.claim_next(); // 15 chunks remaining (> 5..6 lazy files per worker!)
-        frontier.push_concat_run(Arc::clone(&inner_run));
-
-        // Even after bisecting down to 5..6 files per worker (well below `inner_run`'s 15 chunks),
-        // all 17 arriving workers + subsequent steals MUST receive `is_lazy_parent` runs until all
-        // 99 remaining lazy files are claimed!
-        let mut claimed_lazy_files = 1_u32;
-        while claimed_lazy_files < 100 {
-            let (run, _) = frontier.steal_run().expect("lazy file run available");
-            assert!(
-                run.is_lazy_parent,
-                "stole intra-file chunk run while {} lazy files remained unclaimed!",
-                100 - claimed_lazy_files
-            );
-            assert_eq!(
-                inner_run.cursor.remaining(),
-                15,
-                "inner chunk run must stay untouched while outer lazy files remain"
-            );
-            while run.cursor.claim_next().is_some() {
-                claimed_lazy_files += 1;
+        frontier.set_lazy_scout_limit(2);
+        frontier.push_discovery(Arc::new(ConcatRun::new(0, children, SeekGranularity::Row)));
+        let DiscoveryClaim::Child(_, 0, held) = frontier.discover(true) else {
+            panic!("first file")
+        };
+        frontier.finish_scout();
+        for next in 1..100 {
+            assert!(frontier.steal_run().is_none());
+            let DiscoveryClaim::Child(_, index, _grant) = frontier.discover(true) else {
+                panic!("next file")
+            };
+            assert_eq!(index, next);
+            if next < 99 {
+                assert!(matches!(frontier.discover(true), DiscoveryClaim::Blocked));
             }
+            frontier.finish_scout();
         }
-        assert_eq!(claimed_lazy_files, 100);
+        drop(held);
+        assert!(frontier.is_exhausted());
+        assert_eq!(frontier.lazy_scout_counts(), (0, 2));
+    }
 
-        // Once zero lazy files remain, idle workers seamlessly bisect the straggler inner chunk run.
-        let (tail_run, tail_stolen) = frontier.steal_run().expect("inner straggler run");
-        assert!(!tail_run.is_lazy_parent);
-        assert!(tail_stolen);
-        assert!(tail_run.cursor.remaining() > 0);
+    #[test]
+    fn unsplittable_run_shares_its_head_with_a_peer() {
+        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let chunk = Arc::new(Plan::Concat {
+            row_count: 1,
+            dtype,
+            children: Vec::new(),
+        });
+        let frontier = Frontier::new();
+        frontier.push_concat_run(Arc::new(ConcatRun::new(
+            0,
+            vec![chunk; 4],
+            SeekGranularity::RowGroup,
+        )));
+        let (owner, _) = frontier.steal_run().expect("owner");
+        assert_eq!(owner.cursor.claim_next(), Some(0));
+        let (peer, shared) = frontier.steal_run().expect("peer");
+        assert!(shared && Arc::ptr_eq(&owner, &peer));
+        assert_eq!(peer.cursor.claim_next(), Some(1));
+        assert_eq!(owner.cursor.claim_batch(4), Some((2, 4)));
+        assert!(frontier.is_exhausted());
     }
 }
 

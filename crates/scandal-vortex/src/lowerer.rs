@@ -65,6 +65,10 @@ impl fmt::Debug for VortexStructSequence {
 }
 
 impl PlanSequence for VortexStructSequence {
+    fn may_open_files(&self) -> bool {
+        false
+    }
+
     fn len(&self) -> usize {
         self.indices.len()
     }

@@ -5,7 +5,7 @@
 mod tests;
 
 use scandal::format::FileZone;
-use scandal::plan::{AggRequest, Field, FieldId, ValueBound};
+use scandal::plan::{AggRequest, ValueBound};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
@@ -28,7 +28,7 @@ impl VortexFileNode {
         {
             return None;
         }
-        let col = self.physical_field(request)?;
+        let col = request.physical_field(self.footer.layout().dtype())?;
         let dtype = self.column_dtype(col)?;
         FileZone {
             rows,
@@ -36,21 +36,5 @@ impl VortexFileNode {
             sorted_descending: None,
         }
         .answer(request, &dtype)
-    }
-
-    pub(super) fn physical_field(&self, request: &AggRequest) -> Option<FieldId> {
-        let root = self.footer.layout().dtype();
-        let col = match request.pure_field_path()?.parts() {
-            [] if !root.is_struct() => FieldId(0),
-            [Field::Name(name)] if !root.is_nullable() => {
-                FieldId(root.as_struct_fields_opt()?.find(name)?)
-            }
-            _ => return None,
-        };
-        let dtype = self.column_dtype(col)?;
-        if request.input_dtype() != dtype {
-            return None;
-        }
-        Some(col)
     }
 }

@@ -45,7 +45,7 @@ impl PlanPart {
         let mut children: Vec<Arc<Plan>> = parts
             .into_iter()
             .map(|part| part.plan)
-            .filter(|plan| plan.row_count() > 0 || matches!(plan.as_ref(), Plan::Lazy(_)))
+            .filter(|plan| !plan.is_proven_empty())
             .collect();
         match children.len() {
             0 => Arc::new(Plan::Empty {
@@ -77,8 +77,11 @@ impl Plan {
             Self::Empty { .. } => Ok(Vec::new()),
             Self::Concat { children, .. } => {
                 let scheduler = Arc::clone(io.scheduler());
-                let mut request = request.clone();
-                request.spec.deletes = None;
+                if request.deletes.is_some() {
+                    vortex_error::vortex_bail!(
+                        "attach file-relative deletes before concatenating files"
+                    );
+                }
                 let mut start = 0_u64;
                 let placed: Vec<(Arc<Self>, u64)> = children
                     .iter()
@@ -88,7 +91,7 @@ impl Plan {
                         (Arc::clone(child), at)
                     })
                     .collect();
-                expand_placed(placed, &request, &scheduler, concurrency).await
+                expand_placed(placed, request, &scheduler, concurrency).await
             }
             _ => Ok(vec![PlanPart::whole(Arc::clone(self), self.row_count())]),
         }

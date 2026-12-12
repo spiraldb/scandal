@@ -33,7 +33,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
+use futures::FutureExt;
 use futures::future::BoxFuture;
+use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray, VarBinViewArray};
@@ -55,11 +57,11 @@ use scandal::io::{
     ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
 };
 use scandal::plan::{
-    AggRequest, AggregateFnRef, ArrayExprExt, BoundExpression, CastLeaf, ColMask,
-    ConstantEvidenceSource, ConstantLeaf, DeleteSource, EvalCx, EvidenceSource, FieldId,
-    FieldMapping, FieldMaskOps, FieldTable, IoCx, LeafNode, NumericOperator, Plan, ReadBuffers,
-    RemapFieldTable, RowSet, ShareId, ZoneBounds, and, col, eq, gt, gt_eq, is_null, like, lit, not,
-    numeric, root,
+    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, ArrayExprExt,
+    BoundExpression, CastLeaf, ColMask, ConstantEvidenceSource, ConstantLeaf, DeleteSource, EvalCx,
+    EvidenceSource, FieldId, FieldMapping, FieldMaskOps, FieldPath, FieldTable, IoCx, LeafNode,
+    NumericOperator, Plan, ReadBuffers, RemapFieldTable, RowSet, ShareId, ZoneBounds, ZoneMask,
+    and, col, eq, gt, gt_eq, is_null, like, lit, not, numeric, root,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -389,6 +391,53 @@ fn drive_scan_with_mem_io(scan: &Scan, nworkers: usize) -> VortexResult<(Vec<Arr
 // Test 1: Hive Partition `ConstantLeaf` + `ConstantEvidenceSource`
 //         (`falsify` 0-I/O prune + `satisfy` filter elision + 0-I/O `COUNT(*)`)
 // ============================================================================
+
+#[test]
+fn partition_null_counts_require_the_same_physical_column() -> VortexResult<()> {
+    let int = DType::Primitive(PType::I64, Nullability::Nullable);
+    let a = Scalar::null(int.clone());
+    let b = Scalar::from(7_i64).into_nullable();
+    let fields = VecFieldTable::new(
+        &["a", "b"],
+        vec![
+            plan_leaf(Arc::new(ConstantLeaf::new(a.clone(), 4))),
+            plan_leaf(Arc::new(ConstantLeaf::new(b.clone(), 4))),
+        ],
+        vec![int.clone(), int.clone()],
+    );
+    let data = plan_struct(fields, 4);
+    let evidence = ConstantEvidenceSource::new(&data, [(FieldId(0), a), (FieldId(1), b)]);
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let scope = scheduler.scope();
+    let mut session = scheduler.session(&scope);
+    let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+    let mask = ZoneMask { live: vec![true] };
+    let mut answer = |req: AggRequest| {
+        evidence
+            .eval_aggregate(&req, &mask, &mut io)
+            .now_or_never()
+            .unwrap()
+    };
+    let count = NullCount.bind(AggregateEmptyOptions);
+    let table = DType::Struct(
+        StructFields::new(FieldNames::from(["b", "a"]), vec![int.clone(), int]),
+        Nullability::NonNullable,
+    );
+    let b = AggRequest::top_field(&table, FieldId(0), count.clone())?;
+    assert_eq!(answer(b)?, vec![Some(Scalar::from(0_u64))]);
+    let nullable = AggRequest::top_field(&table.as_nullable(), FieldId(0), count.clone())?;
+    let nested = DType::Struct(
+        StructFields::new(FieldNames::from(["a"]), vec![table]),
+        Nullability::NonNullable,
+    );
+    let path = FieldPath::from_name("a").push("b");
+    let child = AggRequest::column(&nested, &path, count.clone())?;
+    let wrong_type = AggRequest::top_field(&nested, FieldId(0), count)?;
+    for unsupported in [nullable, child, wrong_type] {
+        assert_eq!(answer(unsupported)?, vec![None]);
+    }
+    Ok(())
+}
 
 #[test]
 fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_io()

@@ -7,7 +7,6 @@ use std::sync::atomic::AtomicU64;
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use futures::stream::{FuturesUnordered, StreamExt};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 #[cfg(test)]
@@ -955,6 +954,10 @@ struct EmptyPlanSequence {
 }
 
 impl PlanSequence for EmptyPlanSequence {
+    fn may_open_files(&self) -> bool {
+        false
+    }
+
     fn len(&self) -> usize {
         0
     }
@@ -1001,6 +1004,10 @@ impl DeleteSource for StaticLiveRowsDeleteSource {
 }
 
 impl PlanSequence for ParquetRowGroupSequence {
+    fn may_open_files(&self) -> bool {
+        false
+    }
+
     fn len(&self) -> usize {
         self.rg_indices.len()
     }
@@ -1237,25 +1244,11 @@ impl ParquetIoPump {
         store: &Arc<dyn ObjectStore>,
         max_in_flight: usize,
     ) -> usize {
-        let mut reads = Vec::new();
-        scheduler.take_reads(max_in_flight, &mut reads);
-        if reads.is_empty() {
-            return 0;
-        }
-        let mut futs = FuturesUnordered::new();
-        for pr in reads {
-            let store = Arc::clone(store);
-            futs.push(async move {
-                let res = Self::exec_store_read(&store, &pr).await;
-                (pr.id, res)
-            });
-        }
-        let mut done = 0usize;
-        while let Some((id, res)) = futs.next().await {
-            scheduler.complete(id, res);
-            done += 1;
-        }
-        done
+        scheduler
+            .drive_reads(max_in_flight, |read| async move {
+                Self::exec_store_read(store, &read).await
+            })
+            .await
     }
 
     async fn exec_store_read(

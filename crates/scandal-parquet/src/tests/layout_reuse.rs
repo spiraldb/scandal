@@ -202,13 +202,21 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
     // Unordered scans can discard entire row groups during file expansion.
     let early = query(3, 35, FieldId(1), OrderMode::Unordered)?;
     let late = query(93, 121, FieldId(0), OrderMode::Unordered)?;
-    let replaced = early.start(Arc::clone(&a)).with_filter(bound::gt_eq(
+    let early_scan = early.start(Arc::clone(&a));
+    // The new filter needs groups the original query can discard.
+    let replacement = early_scan.blueprint().with_filter(Some(bound::gt_eq(
         bound::col("k", dtype.clone()),
         bound::lit(120_i64),
-    ));
+    )));
+    let replaced = layout
+        .plan(
+            ScanRequest::new(Arc::new(replacement)),
+            OrderMode::Unordered,
+        )?
+        .start(a);
     for (scan, object, expected) in [
         (
-            early.start(a),
+            early_scan,
             id_a,
             (3..=35).map(|k| k * 7).collect::<Vec<_>>(),
         ),

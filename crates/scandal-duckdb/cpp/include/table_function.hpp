@@ -20,6 +20,8 @@ bool is_vortex_scan(const BoundTableFunction &function);
 bool is_table_scan(const BoundTableFunction &function);
 bool is_scandal_scan(const BoundTableFunction &function);
 void *table_scan_ffi_bind(const FunctionData *bind_data);
+void serialize_scan_state(Serializer &serializer, void *ffi_bind);
+void deserialize_scan_state(void *ffi_bind, const string &state, vector<LogicalType> &types);
 bool is_multi_file_metadata_col(const LogicalGet &get, idx_t storage_idx);
 
 constexpr inline idx_t COUNT_STAR_PROJ_IDX = std::numeric_limits<idx_t>::max();

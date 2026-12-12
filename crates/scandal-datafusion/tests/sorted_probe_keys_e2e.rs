@@ -210,10 +210,10 @@ async fn assert_sorted_probe(
     partitions: usize,
     formats: &[ScandalFormat],
 ) -> VortexResult<()> {
-    check_sorted_probe(name, fact, dim, partitions, formats, true, SPLIT_CHECKED).await
+    check_sorted_probe(name, fact, dim, partitions, formats, None, SPLIT_CHECKED).await
 }
 
-/// [`assert_sorted_probe`], asserting `zones_skipped > 0` only when `expect_skips`. With more than
+/// [`assert_sorted_probe`], checking either zone skipping or native float fallback. With more than
 /// one partition and `fmt` in `split_checked` it also asserts the probe's matches come from more
 /// than one partition, i.e. the file was split into several runs.
 async fn check_sorted_probe(
@@ -222,9 +222,10 @@ async fn check_sorted_probe(
     dim: &RecordBatch,
     partitions: usize,
     formats: &[ScandalFormat],
-    expect_skips: bool,
+    native_sql: Option<&str>,
     split_checked: &[ScandalFormat],
 ) -> VortexResult<()> {
+    let sql = native_sql.unwrap_or(SEMI_SQL);
     let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
     let pq_path = tmp.path().join(format!("{name}.parquet"));
     let vx_path = tmp.path().join(format!("{name}.vortex"));
@@ -242,7 +243,7 @@ async fn check_sorted_probe(
         .map_err(|e| vortex_err!("{e}"))?;
     let expected = canonical_rows(
         &oracle
-            .sql(SEMI_SQL)
+            .sql(sql)
             .await
             .map_err(|e| vortex_err!("{e}"))?
             .collect()
@@ -269,7 +270,7 @@ async fn check_sorted_probe(
             .map_err(|e| vortex_err!("{e}"))?;
 
         let plan = ctx
-            .sql(SEMI_SQL)
+            .sql(sql)
             .await
             .map_err(|e| vortex_err!("{e}"))?
             .create_physical_plan()
@@ -303,8 +304,12 @@ async fn check_sorted_probe(
         }
         let tel = probes[0].telemetry();
         vortex_ensure!(
-            !expect_skips || tel.zones_skipped > 0,
-            "{name}/{fmt:?}/cached={cached} (partitions={partitions}): expected skipped zones, got {tel:?}\n{}",
+            if native_sql.is_some() {
+                tel.physical_gets > 0
+            } else {
+                tel.zones_skipped > 0
+            },
+            "{name}/{fmt:?}/cached={cached} (partitions={partitions}): unexpected probe counters {tel:?}\n{}",
             displayable(plan.as_ref()).indent(true)
         );
     }
@@ -413,14 +418,15 @@ async fn sorted_probe_keys_multi_run_split_keeps_parity_and_skips() -> VortexRes
     assert_sorted_probe("f64_split", &fact, &dim, 8, BOTH).await
 }
 
-/// Sorted floats ending in 500 `NaN` rows (`NaN` sorts last), probed with `NaN` among the keys:
-/// the result matches DataFusion's, whatever it decides `NaN = NaN` means. A file whose zones may
-/// hold `NaN` gets no key spans, so nothing is skipped and skipping is not asserted.
+/// DataFusion distinguishes NaN payloads. Only the first half of the NaN tail matches.
+/// The native fallback does not promise any zone skipping.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "probe key extraction drops NaN keys, while DataFusion matches NaN = NaN"]
 async fn sorted_probe_keys_float_nan_tail_keeps_parity() -> VortexResult<()> {
     let finite = (0..ROWS - 500).map(|i| f64::from(u32::try_from(i).unwrap_or(0)) - 4_000.0);
-    let keys = finite.chain(std::iter::repeat_n(f64::NAN, 500));
+    let other_nan = f64::from_bits(f64::NAN.to_bits() + 1);
+    let keys = finite
+        .chain(std::iter::repeat_n(f64::NAN, 250))
+        .chain(std::iter::repeat_n(other_nan, 250));
     let fact = fact_batch(Arc::new(Float64Array::from_iter_values(keys)))?;
     let dim = dim_batch(Arc::new(Float64Array::from(vec![
         Some(f64::NAN),
@@ -429,7 +435,12 @@ async fn sorted_probe_keys_float_nan_tail_keeps_parity() -> VortexResult<()> {
         Some(1.0e12),
     ])))?;
     for partitions in [1, 8] {
-        check_sorted_probe("f64_nan", &fact, &dim, partitions, BOTH, false, &[]).await?;
+        for sql in [
+            SEMI_SQL,
+            "SELECT COUNT(*) FROM sorted_fact WHERE k NOT IN (SELECT b_key FROM probe_dim)",
+        ] {
+            check_sorted_probe("f64_nan", &fact, &dim, partitions, BOTH, Some(sql), &[]).await?;
+        }
     }
     Ok(())
 }

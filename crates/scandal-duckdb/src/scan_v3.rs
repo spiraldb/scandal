@@ -169,14 +169,18 @@ impl V3FileScan {
         // those any node it leaves lazy prunes later.
         let request = Arc::new(request.with_pruned(Arc::new(PrunedZones::default())));
         // The file is planned now, unless the scan folds it from its metadata alone.
-        let plan = if request.folds_from(metadata.as_ref()) {
-            Arc::new(Plan::Lazy(metadata))
+        let (plan, request) = if request.folds_from(metadata.as_ref()) {
+            (Arc::new(Plan::Lazy(metadata)), request)
         } else {
             let scheduler = Arc::clone(io.scheduler());
             let scope = scheduler.scope();
             let mut session = scheduler.session(&scope);
             let mut cx = IoCx::new(&scheduler, &mut session, Some(&scope));
-            io.block_on(metadata.expand(&request, &mut cx))?
+            let expanded = io.block_on(metadata.expand(&request, &mut cx))?;
+            (
+                expanded,
+                Arc::new(Arc::unwrap_or_clone(request).after_file_expansion()),
+            )
         };
 
         let max_workers = max_threads.max(1);

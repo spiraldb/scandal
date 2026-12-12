@@ -1357,6 +1357,10 @@ impl ParquetRowGroupFieldTable {
 }
 
 impl FieldTable for ParquetRowGroupFieldTable {
+    fn resident_field(&self, field: scandal::plan::FieldId) -> Option<Arc<Plan>> {
+        self.cached_fields.try_read()?.get(&field.0).cloned()
+    }
+
     fn dtype(&self) -> &DType {
         self.shared.schema_map.vortex_dtype()
     }

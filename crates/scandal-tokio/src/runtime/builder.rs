@@ -289,7 +289,7 @@ impl ScanRuntimeBuilder {
             io_router,
             pump,
             sentinel_scan,
-            lease_counts: Arc::new(Mutex::new(FxHashMap::default())),
+            registrations: Arc::new(Mutex::new(FxHashMap::default())),
             io_limits: self.io_limits,
         })
     }

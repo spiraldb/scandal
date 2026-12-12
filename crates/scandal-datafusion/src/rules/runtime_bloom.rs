@@ -1802,6 +1802,10 @@ struct VortexBloomSequence {
 }
 
 impl PlanSequence for VortexBloomSequence {
+    fn may_open_files(&self) -> bool {
+        self.inner.may_open_files()
+    }
+
     fn len(&self) -> usize {
         self.inner.len()
     }

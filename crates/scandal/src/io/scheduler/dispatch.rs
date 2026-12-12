@@ -14,57 +14,14 @@ use crate::io::types::{
     ByteRead, CoalesceConfig, Completion, MemoryPlacement, PhysicalRead, PhysicalReadId, Priority,
 };
 
+use super::IoScheduler;
 use super::demand::{BatchDeliveries, DemandEntry, EntryState, InFlightGroup, SessionDeliveries};
-use super::{IoScheduler, ObjectShard};
+use super::reservation::ReadCharge;
 
 #[cfg(test)]
 mod tests;
 
 impl IoScheduler {
-    // Shard locks protect demand, but other sub-shards can consume either limit while
-    // we form the read. Claim the object last so a provisional object slot never
-    // suppresses a sibling's requeue without a corresponding completion.
-    fn try_admit_read(&self, shard: &ObjectShard, bytes: usize, priority: Priority) -> bool {
-        let reads = &self.in_flight_reads.0;
-        let previous = if self.limits.concurrency == usize::MAX {
-            reads.fetch_add(1, Ordering::AcqRel)
-        } else {
-            match reads.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < self.limits.concurrency).then(|| n + 1)
-            }) {
-                Ok(previous) => previous,
-                Err(_) => return false,
-            }
-        };
-        let limit = self.limits.in_flight_bytes;
-        let in_flight = &self.in_flight_bytes.0;
-        if limit == 0 || priority == Priority::Pioneer {
-            in_flight.fetch_add(bytes, Ordering::AcqRel);
-        } else if in_flight
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                let total = used.checked_add(bytes)?;
-                (total <= limit || (previous == 0 && used == 0)).then_some(total)
-            })
-            .is_err()
-        {
-            reads.fetch_sub(1, Ordering::AcqRel);
-            return false;
-        }
-
-        if shard
-            .in_flight_count
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < shard.spec.concurrency).then(|| n + 1)
-            })
-            .is_ok()
-        {
-            return true;
-        }
-        in_flight.fetch_sub(bytes, Ordering::AcqRel);
-        reads.fetch_sub(1, Ordering::AcqRel);
-        false
-    }
-
     /// Pulls up to `max` coalesced [`PhysicalRead`]s ready for execution, respecting per-object
     /// concurrency, global `IoLimits::concurrency`, and `IoLimits::in_flight_bytes` (with Pioneer
     /// priority ordering `(Priority::{Pioneer, Demand, Prefetch}, seq)`).
@@ -181,7 +138,7 @@ impl IoScheduler {
             {
                 let mut demand = shard.sub_shards[sub_idx].demand.lock();
                 while out.len() - start_len < max
-                    && shard.in_flight_count.load(Ordering::Acquire) < shard.spec.concurrency
+                    && shard.slots.available(&shard)
                     && self.in_flight_reads.0.load(Ordering::Acquire) < self.limits.concurrency
                 {
                     let available_bytes = (self.limits.in_flight_bytes > 0
@@ -493,19 +450,30 @@ impl IoScheduler {
                         }
                     }
 
-                    if !self.try_admit_read(&shard, phys_bytes, prio) {
-                        capacity_race = true;
-                        if budget_reserved {
-                            refund = Some((phys_bytes, seed_placement));
+                    let charge = ReadCharge {
+                        bytes: phys_bytes,
+                        reserved: budget_reserved.then_some(seed_placement),
+                    };
+                    let reservation = match self.try_admit_read(&shard, charge, prio) {
+                        Ok(reservation) => reservation,
+                        Err(charge) => {
+                            capacity_race = true;
+                            refund = Some(charge);
+                            demand.seeds[prio as usize].insert(seed_idx, (seq, seed_key));
+                            requeue = true;
+                            break;
                         }
-                        demand.seeds[prio as usize].insert(seed_idx, (seq, seed_key));
-                        requeue = true;
-                        break;
-                    }
+                    };
 
-                    let sub_seq = demand.next_read_seq;
-                    demand.next_read_seq = demand.next_read_seq.wrapping_add(1);
-                    let read_seq = (sub_seq << 4) | (sub_idx as u32 & 0xF);
+                    // Four stripe bits leave 28 sequence bits. A long-lived
+                    // read may still own its slot after the counter wraps.
+                    let read_seq = loop {
+                        let seq = (demand.next_read_seq << 4) | (sub_idx as u32 & 0xF);
+                        demand.next_read_seq = demand.next_read_seq.wrapping_add(1);
+                        if !demand.in_flight.contains_key(&seq) {
+                            break seq;
+                        }
+                    };
                     let phys_id = PhysicalReadId::pack(shard.id, read_seq);
 
                     demand.commit_coalesced_members(&members, phys_id);
@@ -516,8 +484,7 @@ impl IoScheduler {
                         InFlightGroup {
                             physical_read: phys_byte_read,
                             placement: seed_placement,
-                            byte_len: phys_bytes,
-                            budget_reserved,
+                            reservation,
                             members,
                         },
                     );
@@ -541,9 +508,7 @@ impl IoScheduler {
                     if !demand.has_seeds() {
                         self.remove_formable_if_present(&shard, sub_idx);
                     }
-                } else if demand.has_seeds()
-                    && shard.in_flight_count.load(Ordering::Acquire) < shard.spec.concurrency
-                {
+                } else if demand.has_seeds() && shard.slots.should_requeue(&shard) {
                     requeue = true;
                 }
             }
@@ -552,10 +517,8 @@ impl IoScheduler {
             if session_filter.is_none() && requeue {
                 self.enqueue_formable(&shard, sub_idx);
             }
-            if let Some((bytes, placement)) = refund
-                && let Some(budget) = &self.budget
-            {
-                budget.release_for(bytes, placement);
+            if let Some(charge) = refund {
+                charge.refund(self);
             }
             if requeue && capacity_race && self.in_flight_reads() == 0 {
                 self.notify_driver();
