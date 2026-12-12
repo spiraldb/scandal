@@ -184,19 +184,6 @@ pub(super) struct UnnestElemZonesTaskArgs {
     pub(super) session: VortexSession,
 }
 
-#[derive(Debug)]
-pub(super) enum LeaseNestedContinuation {
-    DecodeLease,
-    DistinctDictValues {
-        values_plan: Arc<Plan>,
-        key_dtype: DType,
-    },
-    UnnestDecode {
-        target: super::unnest::UnnestListTarget,
-        final_plan: super::unnest::UnnestFinalPlan,
-    },
-}
-
 /// Only an independent open can race other work without binding a query.
 /// A cache entry belongs to a specific expansion, never to an open.
 #[derive(Debug)]
@@ -238,7 +225,7 @@ enum PendingNode {
         state: LeaseState,
         carried_bufs: ReadBuffers,
         tasks: Vec<(NestedCacheKey, NodeTask<VortexResult<ArrayRef>>)>,
-        continuation: LeaseNestedContinuation,
+        phase: LeasePhase,
     },
     NestedFilter {
         generation: Option<u64>,
@@ -1977,7 +1964,7 @@ impl Worker {
                     pending.state.read_ahead = Some(ahead);
                 }
                 let bufs = ReadBuffers::from_placed_entries(entries);
-                self.on_pending_io_ready(pending.state, pending.phase, bufs)
+                self.resume_phase(pending.state, pending.phase, bufs)
             }
             ReadBatchStep::Ready(Err(e)) => Err(vortex_error::vortex_err!("{e}")),
             ReadBatchStep::Blocked(_) => {
@@ -2139,7 +2126,7 @@ impl Worker {
         self.advance_filter_step(state, order.to_vec(), 0, active_rows, bufs)
     }
 
-    fn on_pending_io_ready(
+    fn resume_phase(
         &mut self,
         state: LeaseState,
         phase: LeasePhase,

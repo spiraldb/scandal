@@ -5,7 +5,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 use vortex_array::ArrayRef;
 use vortex_array::dtype::FieldPath;
-use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
@@ -23,6 +22,8 @@ use crate::scan::unnest::UnnestResume;
 use crate::sync::SpanGuard;
 
 use super::fields::ProjectedFields;
+use super::lists::{ListMetadata, ResolvedList};
+use super::preview::preview_elements;
 use super::{dtype_contains_list, masks_for_plan, step_list_element_masks};
 
 /// Speculative Wave-1 element prefetch candidate for one unresolved [`Plan::List`] node.
@@ -31,16 +32,6 @@ pub(crate) struct SpeculativeListCandidate {
     pub(crate) list_row_count: u64,
     pub(crate) single_segment_elements: bool,
     pub(crate) reqs: Vec<IoRequest>,
-}
-
-/// Wave-1 resolved state for one [`Plan::List`] node within a lease: holds the exact
-/// element rows to fetch in Wave 2 alongside pre-rebased/compacted offsets and validity so Wave 2
-/// coalesces all list elements into one `ReadBatch` and final decode just calls `ListArray::try_new`.
-#[derive(Clone, Debug)]
-pub(crate) struct ResolvedListOffsets {
-    pub(crate) elem_rows: RowSet,
-    pub(crate) offsets: ArrayRef,
-    pub(crate) validity: Validity,
 }
 
 /// Structural step down a [`Plan`] tree within a single [`Lease`], allowing [`LeaseState`]
@@ -58,6 +49,7 @@ pub(crate) enum PlanStep {
     DictCodes,
     DictValues,
     ListOffsets,
+    ListSizes,
     ListValidity,
     ListElements,
 }
@@ -246,7 +238,7 @@ pub(crate) struct LeaseState {
     pub(crate) span_guard: Option<SpanGuard<DeliveryBatch>>,
     pub(crate) col_cache: ColumnCache,
     pub(crate) nested_cache: Vec<(NestedCacheKey, ArrayRef)>,
-    pub(crate) list_resolved: FxHashMap<PlanPath, Vec<(RowSet, ResolvedListOffsets)>>,
+    list_resolved: FxHashMap<PlanPath, Vec<(RowSet, ResolvedList)>>,
     pub(crate) evaluated_col_evidence: FxHashSet<(usize, FieldPath, u64)>,
     pub(crate) unnest_resume: Option<UnnestResume>,
     pub(crate) pending_unnest_subpages: Vec<ArrayRef>,
@@ -297,12 +289,19 @@ impl LeaseState {
         }
     }
 
+    /// Physical selections and nested values are valid for a single output
+    /// page. A split parent can have many pages within one lease.
+    pub(crate) fn finish_unnest_page(&mut self) {
+        self.nested_cache.clear();
+        self.list_resolved.clear();
+    }
+
     #[inline]
     pub(crate) fn get_resolved_list(
         &self,
         plan_path: &PlanPath,
         rows: &RowSet,
-    ) -> Option<&ResolvedListOffsets> {
+    ) -> Option<&ResolvedList> {
         self.list_resolved
             .get(plan_path)
             .and_then(|entries| entries.iter().find(|(r, _)| r == rows).map(|(_, v)| v))
@@ -313,7 +312,7 @@ impl LeaseState {
         &mut self,
         plan_path: PlanPath,
         rows: RowSet,
-        resolved: ResolvedListOffsets,
+        resolved: ResolvedList,
     ) {
         let entries = self.list_resolved.entry(plan_path).or_default();
         if let Some((_, existing)) = entries.iter_mut().find(|(r, _)| r == &rows) {
@@ -511,7 +510,7 @@ impl LeaseState {
             }
             Plan::List {
                 row_count,
-                offsets,
+                mapping,
                 elements,
                 validity,
                 ..
@@ -536,38 +535,9 @@ impl LeaseState {
                     }
                     return Ok(());
                 }
-                let Some(bounds) = rows.bounds() else {
-                    return Ok(());
-                };
-                let lo = bounds.start.min(*row_count);
-                let hi = bounds.end.min(*row_count);
-                if lo >= hi {
-                    return Ok(());
-                }
-                let offsets_rows = RowSet::from_range(lo..(hi + 1));
-                let offsets_path = plan_path.push(PlanStep::ListOffsets);
-                self.collect_reads_at_plan_path(
-                    blueprint,
-                    offsets,
-                    &offsets_rows,
-                    &[FieldMask::All],
-                    &offsets_path,
-                    None,
-                    out,
-                )?;
-                if let Some(val_plan) = validity {
-                    let val_rows = RowSet::from_range(lo..hi);
-                    let val_path = plan_path.push(PlanStep::ListValidity);
-                    self.collect_reads_at_plan_path(
-                        blueprint,
-                        val_plan,
-                        &val_rows,
-                        &[FieldMask::All],
-                        &val_path,
-                        None,
-                        out,
-                    )?;
-                }
+                let selected = mapping.select(rows, *row_count)?;
+                ListMetadata::new(mapping, &selected, validity.as_deref())
+                    .collect(self, blueprint, plan_path, out)?;
                 Ok(())
             }
             _ => Ok(()),
@@ -681,19 +651,10 @@ impl LeaseState {
                     }
                     return Ok(());
                 }
-                let elem_total = elements.row_count();
-                if elem_total == 0 {
-                    return Ok(());
-                }
-                let all_elem_rows = RowSet::from_range(0..elem_total);
-                let mut elem_reqs = Vec::new();
-                let single_segment_elements = collect_all_nested_leaf_reads(
-                    elements,
-                    &all_elem_rows,
-                    &elem_masks,
-                    &mut elem_reqs,
-                )?;
-                if !elem_reqs.is_empty() {
+                if let Some(count) = elements.row_domain().exact_count()
+                    && let Some((single_segment_elements, elem_reqs)) =
+                        preview_elements(elements, &RowSet::from_range(0..count), &elem_masks)
+                {
                     out.push(SpeculativeListCandidate {
                         live_rows_len: rows.len(),
                         list_row_count: *row_count,
@@ -821,13 +782,22 @@ impl LeaseState {
                     out,
                 )
             }
-            Plan::List { elements, .. } => {
+            Plan::List {
+                row_count,
+                mapping,
+                elements,
+                validity,
+                ..
+            } => {
                 if masks.is_empty() || rows.is_empty() {
                     return Ok(());
                 }
-                if let Some(resolved) = self.get_resolved_list(plan_path, rows)
-                    && !resolved.elem_rows.is_empty()
-                {
+                let Some(resolved) = self.get_resolved_list(plan_path, rows) else {
+                    let selected = mapping.select(rows, *row_count)?;
+                    return ListMetadata::new(mapping, &selected, validity.as_deref())
+                        .collect_nested(self, blueprint, plan_path, out);
+                };
+                if !resolved.elem_rows.is_empty() {
                     let elem_rows = resolved.elem_rows.clone();
                     let elem_masks = step_list_element_masks(masks);
                     let elem_path = plan_path.push(PlanStep::ListElements);
@@ -978,19 +948,11 @@ impl LeaseState {
             }
             Plan::List {
                 row_count,
-                offsets,
+                mapping,
                 elements,
                 validity,
                 ..
             } => {
-                let Some(bounds) = rows.bounds() else {
-                    return Ok(false);
-                };
-                let lo = bounds.start.min(*row_count);
-                let hi = bounds.end.min(*row_count);
-                if lo >= hi {
-                    return Ok(false);
-                }
                 if let Some(existing) = self.get_resolved_list(plan_path, rows) {
                     if existing.elem_rows.is_empty() {
                         return Ok(false);
@@ -1007,127 +969,10 @@ impl LeaseState {
                         bufs,
                     );
                 }
-                let offsets_rows = RowSet::from_range(lo..(hi + 1));
-                let mut offset_reqs = Vec::new();
-                let offsets_path = plan_path.push(PlanStep::ListOffsets);
-                self.collect_reads_at_plan_path(
-                    blueprint,
-                    offsets,
-                    &offsets_rows,
-                    &[FieldMask::All],
-                    &offsets_path,
-                    None,
-                    &mut offset_reqs,
-                )?;
-                if let Some(val_plan) = validity {
-                    let val_rows = RowSet::from_range(lo..hi);
-                    let val_path = plan_path.push(PlanStep::ListValidity);
-                    self.collect_reads_at_plan_path(
-                        blueprint,
-                        val_plan,
-                        &val_rows,
-                        &[FieldMask::All],
-                        &val_path,
-                        None,
-                        &mut offset_reqs,
-                    )?;
-                }
-                Ok(offset_reqs.iter().all(|r| bufs.get_request(r).is_some()))
+                let selected = mapping.select(rows, *row_count)?;
+                ListMetadata::new(mapping, &selected, validity.as_deref())
+                    .ready(self, blueprint, plan_path, bufs)
             }
         }
-    }
-}
-
-/// Recursively collects every physical leaf [`IoRequest`] required by `plan` over `rows` & `masks`,
-/// stepping through nested `Plan::Struct`, `Plan::Dict`, `Plan::RowSequence`, and
-/// inner `Plan::List` (`offsets` + `validity` + `elements`) so doubly-nested lists can collapse
-/// into a single S3 RTT when approved by [`crate::kernel::LateMatCostGate`].
-///
-/// Reports whether each column fits in one segment while collecting the requests. Accumulate
-/// with `&=` so a split column never short-circuits collection of later reads.
-fn collect_all_nested_leaf_reads(
-    plan: &Plan,
-    rows: &RowSet,
-    masks: &[FieldMask],
-    out: &mut Vec<IoRequest>,
-) -> VortexResult<bool> {
-    if masks.is_empty() || rows.is_empty() {
-        return Ok(true);
-    }
-    match plan {
-        Plan::Empty { .. } => Ok(true),
-        Plan::Leaf(leaf) => {
-            let start = out.len();
-            leaf.reads(rows, out);
-            Ok(out.len() <= start + 1)
-        }
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
-            collect_all_nested_leaf_reads(data, rows, masks, out)
-        }
-        Plan::Dict { codes, values, .. } => {
-            let codes_single = collect_all_nested_leaf_reads(codes, rows, &[FieldMask::All], out)?;
-            let val_rows = values.dictionary_value_rows()?;
-            let values_single = collect_all_nested_leaf_reads(values, &val_rows, masks, out)?;
-            Ok(codes_single && values_single)
-        }
-        Plan::Struct { fields, .. } => {
-            let mut single = true;
-            let sf_opt = fields.dtype().as_struct_fields_opt();
-            for (idx, child) in fields.fields(masks)? {
-                let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
-                    Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
-                    None => vec![FieldMask::All],
-                };
-                single &= collect_all_nested_leaf_reads(&child, rows, &child_masks, out)?;
-            }
-            if fields.dtype().is_nullable()
-                && let Some(val_plan) = fields.validity()?
-            {
-                single &= collect_all_nested_leaf_reads(&val_plan, rows, &[FieldMask::All], out)?;
-            }
-            Ok(single)
-        }
-        Plan::RowSequence(seq) => {
-            let mut single = seq.region_count() <= 1;
-            for part in seq.selected(rows) {
-                let part = part?;
-                let child = part.materialize(None)?;
-                single &= collect_all_nested_leaf_reads(&child, &part.rows, masks, out)?;
-            }
-            Ok(single)
-        }
-        Plan::List {
-            row_count,
-            offsets,
-            elements,
-            validity,
-            ..
-        } => {
-            let Some(bounds) = rows.bounds() else {
-                return Ok(true);
-            };
-            let mut single = true;
-            let lo = bounds.start.min(*row_count);
-            let hi = bounds.end.min(*row_count);
-            if lo < hi {
-                let off_rows = RowSet::from_range(lo..(hi + 1));
-                single &=
-                    collect_all_nested_leaf_reads(offsets, &off_rows, &[FieldMask::All], out)?;
-                if let Some(val_plan) = validity {
-                    let val_rows = RowSet::from_range(lo..hi);
-                    single &=
-                        collect_all_nested_leaf_reads(val_plan, &val_rows, &[FieldMask::All], out)?;
-                }
-            }
-            let elem_total = elements.row_count();
-            if elem_total > 0 {
-                let elem_masks = step_list_element_masks(masks);
-                let all_elem_rows = RowSet::from_range(0..elem_total);
-                single &=
-                    collect_all_nested_leaf_reads(elements, &all_elem_rows, &elem_masks, out)?;
-            }
-            Ok(single)
-        }
-        Plan::Nested(_) | Plan::Lazy(_) => Ok(false),
     }
 }

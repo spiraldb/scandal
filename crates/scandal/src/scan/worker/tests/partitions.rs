@@ -351,7 +351,7 @@ fn zero_prefetch_grant_skips_unrequested_list_elements() -> VortexResult<()> {
         row_count: 2,
         dtype: list_type,
         elements: Plan::from_partition_source(parts.clone()),
-        offsets,
+        mapping: ListMapping::Offsets(offsets),
         validity: None,
     });
     let data = Arc::new(Plan::Struct {

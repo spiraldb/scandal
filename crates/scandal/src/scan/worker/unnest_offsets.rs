@@ -1,6 +1,6 @@
 //! Resolve parent offsets, page the element domain and prune elements with zone proofs.
 
-use vortex_error::{vortex_bail, vortex_err};
+use vortex_error::vortex_bail;
 
 use super::*;
 use crate::compile::evidence::CompiledProof;
@@ -62,20 +62,6 @@ impl Worker {
         }
         self.prune_lease(state);
         Ok(())
-    }
-
-    fn on_empty_unnest_page(
-        &mut self,
-        mut state: LeaseState,
-        target: super::unnest::UnnestListTarget,
-        rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
-        bufs: &ReadBuffers,
-    ) -> VortexResult<()> {
-        if let Some(next_offsets) = rem_offsets {
-            state.nested_cache.clear();
-            return self.after_unnest_offsets_resolved(state, target, *next_offsets, bufs);
-        }
-        self.finish_terminal_empty_unnest(state)
     }
 
     pub(super) fn after_unnest_offsets_resolved(
@@ -181,42 +167,42 @@ impl Worker {
         let Some(cu) = self.planner.request.blueprint.compiled_unnest().cloned() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
+        if elem_rows.is_empty() && rem_offsets.is_none() && !offsets_plan.has_any_synth_null {
+            return self.finish_terminal_empty_unnest(state);
+        }
+
+        if !elem_rows.is_empty()
+            && cu.elem_conjuncts.is_empty()
+            && let Some(mut final_plan) = super::unnest::build_unnest_final_plan(
+                &offsets_plan,
+                elem_rows.clone(),
+                None,
+                true,
+            )?
+        {
+            final_plan.remaining_offsets = rem_offsets;
+            return self.start_unnest_project_phase(state, target, final_plan, bufs);
+        }
+
+        // Even a fully pruned page must evaluate potential synthetic NULLs.
+        // Resume remaining pages through compute completion so a run of
+        // immediately available proofs consumes bounded worker turns.
         if elem_rows.is_empty() {
-            if !offsets_plan.has_any_synth_null {
-                return self.on_empty_unnest_page(state, target, rem_offsets, bufs);
-            }
-            let raw_elem_dtype = target
-                .list_dtype
-                .as_list_element_opt()
-                .map(|d| d.as_ref().clone())
-                .ok_or_else(|| vortex_err!("expected List DType on UnnestListTarget"))?;
-            let keep_synth_nulls = super::unnest::synth_null_passes_elem_filter(
-                &raw_elem_dtype,
-                &cu.elem_conjuncts,
-                &mut self.exec_ctx,
-            )?;
-            if !keep_synth_nulls {
-                return self.on_empty_unnest_page(state, target, rem_offsets, bufs);
-            }
-            let Some(mut final_plan) =
-                super::unnest::build_unnest_final_plan(&offsets_plan, RowSet::empty(), None, true)?
-            else {
-                return self.on_empty_unnest_page(state, target, rem_offsets, bufs);
-            };
-            final_plan.remaining_offsets = rem_offsets;
-            return self.start_unnest_project_phase(state, target, final_plan, bufs);
+            let work = ComputeWork::new(
+                true,
+                self.lease_runtime(),
+                state,
+                bufs.clone(),
+                ComputeKind::UnnestEvalElemFilter {
+                    target,
+                    offsets_plan,
+                    elem_rows,
+                    rem_offsets,
+                },
+            );
+            self.push_ready_compute(work, bufs.total_bytes());
+            return Ok(());
         }
-
-        if cu.elem_conjuncts.is_empty() {
-            let Some(mut final_plan) =
-                super::unnest::build_unnest_final_plan(&offsets_plan, elem_rows, None, true)?
-            else {
-                return self.on_empty_unnest_page(state, target, rem_offsets, bufs);
-            };
-            final_plan.remaining_offsets = rem_offsets;
-            return self.start_unnest_project_phase(state, target, final_plan, bufs);
-        }
-
         self.finish_unnest_elem_filter_io(state, target, offsets_plan, rem_offsets, elem_rows, bufs)
     }
 }

@@ -1,6 +1,6 @@
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{BoolArray, ChunkedArray, DictArray, ListArray, StructArray};
+use vortex_array::arrays::{BoolArray, ChunkedArray, DictArray, StructArray};
 use vortex_array::dtype::{FieldName, FieldNames, FieldPath};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
@@ -8,6 +8,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::morsel::CanonicalSlots;
 use crate::plan::{ColMask, EvalCx, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet};
+use crate::scan::planner::expansion::DeleteAction;
 
 use super::fields::ProjectedFields;
 use super::{
@@ -111,7 +112,8 @@ pub(crate) fn decode_plan_at_plan_path(
         Plan::Empty { dtype } => Ok(vortex_array::Canonical::empty(dtype).into_array()),
         Plan::Leaf(leaf) => {
             let mut cx = EvalCx::new(&runtime.bindings.canonical_slots, &mut state.col_cache);
-            leaf.decode(rows, bufs, &mut cx)
+            let array = leaf.decode(rows, bufs, &mut cx)?;
+            FieldMaskOps::project_leaf(array, masks, is_root, exec_ctx)
         }
         Plan::Struct { fields, row_count } => {
             let projected = ProjectedFields::resolve(
@@ -228,6 +230,14 @@ pub(crate) fn decode_plan_at_plan_path(
             };
             let field_names: FieldNames = names.into_iter().collect();
             Ok(StructArray::try_new(field_names, cols, len, validity)?.into_array())
+        }
+        Plan::Deleted { deletes, .. }
+            if !matches!(
+                DeleteAction::choose(deletes.preloaded(), rows),
+                DeleteAction::Keep(kept) if kept.len() == rows.len()
+            ) =>
+        {
+            vortex_bail!("Nested deletes cannot remove or shift selected positions within a column")
         }
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => decode_plan_at_plan_path(
             state,
@@ -424,10 +434,7 @@ pub(crate) fn decode_plan_at_plan_path(
                     exec_ctx,
                 )?
             };
-            Ok(
-                ListArray::try_new(elements_arr, resolved.offsets, resolved.validity, exec_ctx)?
-                    .into_array(),
-            )
+            resolved.assemble(elements_arr, exec_ctx)
         }
         Plan::Nested(_) => {
             if let Some((_, arr)) = state
@@ -440,7 +447,7 @@ pub(crate) fn decode_plan_at_plan_path(
             vortex_bail!("Internal error: NestedNode cache miss in ComputeWork::execute")
         }
         Plan::Lazy(_) => {
-            vortex_bail!("Internal error: unexpanded Plan::Lazy in ComputeWork::execute")
+            vortex_bail!("A lazy child must be expanded before positional column decoding")
         }
     }
 }
