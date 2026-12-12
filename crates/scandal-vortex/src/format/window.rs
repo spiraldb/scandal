@@ -148,6 +148,11 @@ impl EvidenceSource for VortexWindowZoneStats {
         self.bounds.clone()
     }
 
+    fn visit_bounds(&self, req: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+        let entries = self.entries(self.column(req.input.as_ref()?)?)?;
+        req.visit_bounds(&self.bounds, zones, |z| Some(&entries.get(z)?.zone_stats))
+    }
+
     fn resident_zone_facts(
         &self,
         input: Option<&BoundExpression>,

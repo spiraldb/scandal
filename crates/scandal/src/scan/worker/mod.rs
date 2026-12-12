@@ -54,7 +54,6 @@ use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_expr::bound::lit as bound_lit;
-use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::cache::ScanKvCache;
@@ -72,8 +71,8 @@ use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{
     AggRequest, Chunking, ColMask, ConjunctSatisfaction, DeleteSource, EvidenceCost,
     EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, IndexEvidence, IoCx,
-    LazyNode, NestedNode, NodeTask, PinnedArcKey, Plan, ReadBuffers, RowSet, SeekGranularity,
-    ShareId, ZoneBounds, ZoneMask,
+    LazyNode, NestedNode, NodeTask, Plan, ReadBuffers, RowSet, SeekGranularity, ShareId,
+    ZoneBounds, ZoneMask,
 };
 use crate::scan::ScanAggState;
 use crate::scan::driver::DeliveryBatch;
@@ -142,20 +141,16 @@ struct PreFilterEvidenceTask {
 #[derive(Debug)]
 enum PendingEvidence {
     Scout {
-        row_range: Range<u64>,
-        data: Arc<Plan>,
-        evidence: Arc<dyn EvidenceSource>,
+        lease: Lease,
+        index: evidence::IndexScope,
         satisfaction: SatisfactionVec,
-        retained_evidence: RegionContext,
         overlap: opportunity::Overlap,
-        bounds: ZoneBounds,
         task: NodeTask<VortexResult<EvidenceProgress>>,
     },
     Lease {
         state: LeaseState,
-        evidence: Arc<dyn EvidenceSource>,
+        index: evidence::IndexScope,
         overlap: opportunity::Overlap,
-        bounds: ZoneBounds,
         task: NodeTask<VortexResult<EvidenceProgress>>,
     },
     Column {
@@ -425,8 +420,6 @@ pub struct Worker {
     flushed_telemetry: HostScanTelemetry,
     cancelled: Arc<AtomicBool>,
     slots: Vec<PipelineSlot>,
-    cached_dynamic_zone_falsify:
-        Option<(PinnedArcKey<dyn EvidenceSource>, SmallVec<[u64; 4]>, Mask)>,
     wake_queue: WaitQueue,
     wake_bridge: Arc<WorkerWakeBridge>,
     /// LIFO stack of claimed `PartitionRun`s: top is the deepest active run (e.g. current file's
@@ -504,7 +497,6 @@ impl Worker {
             flushed_telemetry: HostScanTelemetry::default(),
             cancelled: Arc::clone(&work.cancelled),
             slots: Vec::with_capacity(4),
-            cached_dynamic_zone_falsify: None,
             wake_queue,
             wake_bridge,
             local_runs: Vec::with_capacity(2),
@@ -2278,8 +2270,8 @@ impl Worker {
         }
         run.owned.store(true, Ordering::Release);
         self.frontier.push_partition_run(Arc::clone(&run));
-        // Unordered reductions publish ranked zones worst first. Keep that
-        // stack order. Only ordered output needs the earliest pioneer.
+        // Within a run, the cursor already encodes visit order. Across
+        // runs only ordered output needs the earliest pioneer.
         if self.output.order_buffer().is_none() {
             self.local_runs.push(run);
             return;

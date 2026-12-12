@@ -43,7 +43,7 @@ use scandal::io::{IoLimits, IoScheduler};
 #[cfg(feature = "probe")]
 use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use scandal::plan::{
-    ColMask, DynamicExprUpdates, EvidenceCost, EvidenceSource, FieldId, FieldMaskOps,
+    AggRequest, ColMask, DynamicExprUpdates, EvidenceCost, EvidenceSource, FieldId, FieldMaskOps,
     IndexEvidence, IoCx, RowSet, ZoneBounds,
 };
 #[cfg(feature = "probe")]
@@ -1168,6 +1168,30 @@ impl ParquetZoneSource {
         self.extract_single_rg_stat_for_leaf(idx, field)
     }
 
+    fn resolve_stat_leaf(
+        &self,
+        input: &BoundExpression,
+    ) -> VortexResult<Option<(usize, Arc<Field>)>> {
+        let Some(path) = FieldMaskOps::pure_field_path(input) else {
+            return Ok(None);
+        };
+        // Resolve by physical name. A projected table schema can renumber
+        // fields of the same type, and a struct root has no scalar statistics.
+        let Some((leaf, field)) = self
+            .schema_map
+            .resolve_leaf_for_path(&path, self.metadata.file_metadata().schema_descr())
+        else {
+            return Ok(None);
+        };
+        let physical = super::metadata::arrow_field_to_vortex_dtype(&field, &self.session)?;
+        if (physical.is_nullable() && !input.dtype().is_nullable())
+            || !physical.eq_ignore_nullability(input.dtype())
+        {
+            return Ok(None);
+        }
+        Ok(Some((leaf, field)))
+    }
+
     fn get_or_extract_leaf(
         &self,
         leaf_idx: usize,
@@ -1595,6 +1619,29 @@ impl EvidenceSource for ParquetZoneSource {
         }))
     }
 
+    fn visit_bounds(&self, req: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+        // Don't build the page partition or run the whole-column Arrow
+        // converter just to rank visits. A prior proof can warm either cache.
+        let resolved = self.resolved_bounds.get()?;
+        let (leaf, _) = self.resolve_stat_leaf(req.input.as_ref()?).ok()??;
+        // A leaf omitted from the cuts could require merging arbitrarily
+        // many pages to answer a single hint.
+        if self
+            .relevant_leaves
+            .as_ref()
+            .is_some_and(|leaves| leaves.binary_search(&leaf).is_err())
+        {
+            return None;
+        }
+        let data = self.shared_cache.leaf_cache.read().get(&leaf).cloned()?;
+        if matches!(data, ColumnZoneData::Unavailable) {
+            return None;
+        }
+        req.visit_bounds(&resolved.bounds, zones, |z| {
+            Self::stats_for_subrange(&data, &resolved.orig_subrange(z)?, self.rg_rows)
+        })
+    }
+
     fn resident_zone_facts(
         &self,
         input: Option<&BoundExpression>,
@@ -1602,27 +1649,13 @@ impl EvidenceSource for ParquetZoneSource {
         let Some(input) = input else {
             return Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))));
         };
-        let Some(path) = FieldMaskOps::pure_field_path(input) else {
-            return Ok(None);
-        };
         let key = input.clone();
         if let Some(hit) = self.projected.read().get(&key) {
             return Ok(Some(Arc::clone(hit)));
         }
-        // Resolve by physical name. A projected table schema can renumber
-        // fields of the same type, and a struct root has no scalar statistics.
-        let Some((leaf, field)) = self
-            .schema_map
-            .resolve_leaf_for_path(&path, self.metadata.file_metadata().schema_descr())
-        else {
+        let Some((leaf, field)) = self.resolve_stat_leaf(input)? else {
             return Ok(None);
         };
-        let physical = super::metadata::arrow_field_to_vortex_dtype(&field, &self.session)?;
-        if (physical.is_nullable() && !input.dtype().is_nullable())
-            || !physical.eq_ignore_nullability(input.dtype())
-        {
-            return Ok(None);
-        }
         let data = self.get_or_extract_leaf(leaf, &field)?;
         if matches!(data, ColumnZoneData::Unavailable) {
             return Ok(None);

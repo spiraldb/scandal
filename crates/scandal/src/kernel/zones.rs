@@ -1,0 +1,145 @@
+//! Seek into a retained source's validated partition from descendant coordinates.
+
+use std::convert::Infallible;
+use std::ops::Range;
+
+use vortex_mask::{AllOr, Mask};
+
+use super::RowSet;
+use crate::plan::ZoneBounds;
+
+impl ZoneBounds {
+    /// Zone ordinals intersecting a source span. Ragged partitions must
+    /// already have been checked with `covers` at acquisition.
+    pub(crate) fn overlapping(&self, rows: Range<u64>) -> Range<usize> {
+        if rows.is_empty() {
+            return 0..0;
+        }
+        match self {
+            Self::Fixed {
+                zone_len,
+                row_count,
+            } => {
+                if *zone_len == 0 || rows.start >= *row_count {
+                    return 0..0;
+                }
+                let start = usize::try_from(rows.start / zone_len).unwrap_or(usize::MAX);
+                let end = usize::try_from(rows.end.min(*row_count).div_ceil(*zone_len))
+                    .unwrap_or(usize::MAX);
+                start..end
+            }
+            Self::Ragged(ranges) => {
+                let start = ranges.partition_point(|zone| zone.end <= rows.start);
+                let len = ranges[start..].partition_point(|zone| zone.start < rows.end);
+                start..start + len
+            }
+        }
+    }
+}
+
+/// A child interval in source coordinates. Each descendant borrows the same
+/// proof mask and partition, even if a zone straddles many descendants.
+pub(crate) struct ZoneWindow<'a> {
+    bounds: &'a ZoneBounds,
+    falsified: &'a Mask,
+    child: Range<u64>,
+}
+
+impl<'a> ZoneWindow<'a> {
+    pub(crate) fn new(
+        bounds: &'a ZoneBounds,
+        falsified: &'a Mask,
+        origin: u64,
+        global: &Range<u64>,
+    ) -> Option<Self> {
+        let child = global.start.checked_sub(origin)?..global.end.checked_sub(origin)?;
+        if child.is_empty() || falsified.len() != bounds.len() {
+            return None;
+        }
+        let last = bounds.range(bounds.len().checked_sub(1)?)?;
+        (child.end <= last.end).then_some(Self {
+            bounds,
+            falsified,
+            child,
+        })
+    }
+
+    fn all_falsified(&self, zones: Range<usize>) -> bool {
+        match self.falsified.bit_buffer() {
+            AllOr::All => true,
+            AllOr::None => false,
+            AllOr::Some(bits) => bits.slice(zones.clone()).true_count() == zones.len(),
+        }
+    }
+
+    /// Scouts retire only as a whole. Credit a split zone to the child
+    /// containing its first physical row, even when this child gets zero credit.
+    pub(crate) fn fully_pruned(&self) -> Option<u64> {
+        let zones = self.bounds.overlapping(self.child.clone());
+        let split = self.bounds.range(zones.start)?.start < self.child.start;
+        let credit = zones.len() as u64 - u64::from(split);
+        self.all_falsified(zones).then_some(credit)
+    }
+
+    /// Subtract the union once. Candidate windows may contain holes, so test
+    /// actual membership for telemetry and clip removals to the candidate
+    /// before subtracting (a sparse Roaring selection may span enormous zones).
+    pub(crate) fn prune(&self, live: &mut RowSet, visit_offset: u64) -> u64 {
+        let credit_from = self.child.start.saturating_add(visit_offset);
+        let len = self.child.end - self.child.start;
+        let exact = !matches!(live, RowSet::Bitmap { .. } | RowSet::Roaring(_));
+        let mut removed: Vec<Range<u64>> = Vec::new();
+        let mut remove = |local: Range<u64>| {
+            if let Some(last) = removed.last_mut()
+                && last.end == local.start
+            {
+                last.end = local.end;
+            } else {
+                removed.push(local);
+            }
+        };
+        let mut credited = None;
+        let mut count = 0;
+        let Ok(()) = live.try_visit_candidate_spans(|span| {
+            let end = span.end.min(len);
+            if span.start >= end {
+                return Ok::<_, Infallible>(());
+            }
+            let rows = self.child.start + span.start..self.child.start + end;
+            let zones = self.bounds.overlapping(rows.clone());
+            if exact
+                && self.all_falsified(zones.clone())
+                && let Some(first) = self.bounds.range(zones.start)
+            {
+                let split = first.start < credit_from || credited == Some(zones.start);
+                count += zones.len() as u64 - u64::from(split);
+                credited = zones.end.checked_sub(1);
+                remove(span.start..end);
+                return Ok(());
+            }
+            for z in zones {
+                if !self.falsified.value(z) {
+                    continue;
+                }
+                let Some(zone) = self.bounds.range(z) else {
+                    continue;
+                };
+                let local = zone.start.max(rows.start) - self.child.start
+                    ..zone.end.min(rows.end) - self.child.start;
+                if credited != Some(z)
+                    && zone.start >= credit_from
+                    && (exact || live.overlaps_range(local.clone()))
+                {
+                    count += 1;
+                    credited = Some(z);
+                }
+                remove(local);
+            }
+            Ok(())
+        });
+        if !removed.is_empty() {
+            *live = live.difference(&RowSet::from_sorted_disjoint_runs(removed));
+        }
+        count
+    }
+}

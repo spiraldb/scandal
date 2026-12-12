@@ -111,7 +111,7 @@ impl Worker {
                             {
                                 self.adopt_partition_run(Arc::new(
                                     run.with_satisfaction(satisfaction)
-                                        .with_retained_evidence(retained_evidence),
+                                        .bind_region(retained_evidence, self.visit_order()),
                                 ));
                             } else if let Some(rc) = lazy_cache_meta
                                 && expanded.cache_identity().is_none()
@@ -134,8 +134,7 @@ impl Worker {
                                     satisfaction,
                                 );
                                 state.pending_result_cache = Some(rc);
-                                self.frontier.finish_scout();
-                                self.start_lease(state)?;
+                                self.lease_from_scout(state)?;
                                 return Ok(true);
                             } else {
                                 self.frontier.push_opened(

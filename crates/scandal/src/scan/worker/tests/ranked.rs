@@ -1,4 +1,5 @@
 use super::*;
+use crate::compile::evidence::ZoneFacts;
 use crate::scan::PriorityOrder;
 
 #[derive(Debug)]
@@ -12,13 +13,13 @@ impl EvidenceSource for RankedZones {
         }
     }
 
-    fn eval_aggregate<'a>(
-        &'a self,
-        _: &'a AggRequest,
-        _: &'a ZoneMask,
-        _: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        ready(Ok([2_i64, 1, 3].map(|x| Some(Scalar::from(x))).to_vec())).boxed()
+    fn visit_bounds(&self, _: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+        Some(
+            zones
+                .iter()
+                .map(|&z| Some(Scalar::from([2_i64, 1, 3][z])))
+                .collect(),
+        )
     }
 }
 
@@ -140,6 +141,8 @@ struct RankedSource {
     count: usize,
     dtype: DType,
     owner: std::sync::Weak<Self>,
+    positions: AtomicUsize,
+    complete: bool,
     scored: AtomicUsize,
     built: AtomicUsize,
     files: bool,
@@ -150,6 +153,7 @@ impl PartitionIndex for RankedSource {
         self.count as u64
     }
     fn child_row_range(&self, i: usize) -> Range<u64> {
+        self.positions.fetch_add(1, Ordering::Relaxed);
         i as u64..i as u64 + 1
     }
 }
@@ -176,7 +180,7 @@ impl PartitionSource for RankedSource {
         Some(
             ordinals
                 .iter()
-                .map(|&i| (i % 7 != 0).then(|| Scalar::from(i as i64)))
+                .map(|&i| (self.complete || i % 7 != 0).then(|| Scalar::from(i as i64)))
                 .collect(),
         )
     }
@@ -213,6 +217,8 @@ fn ranked_claims_bound_startup_and_visit_unknowns_once_across_windows() -> Vorte
                 owner: owner.clone(),
                 count,
                 dtype: dtype.clone(),
+                positions: AtomicUsize::default(),
+                complete: false,
                 scored: AtomicUsize::default(),
                 built: AtomicUsize::default(),
                 files,
@@ -270,6 +276,8 @@ fn ranked_window_handoff_releases_the_only_file_grant() -> VortexResult<()> {
         owner: owner.clone(),
         count,
         dtype: dtype.clone(),
+        positions: AtomicUsize::default(),
+        complete: false,
         scored: AtomicUsize::default(),
         built: AtomicUsize::default(),
         files: false,
@@ -339,4 +347,269 @@ fn ranked_window_handoff_releases_the_only_file_grant() -> VortexResult<()> {
         }
     }
     panic!("ranked scan stalled after {} rows", rows.len());
+}
+
+#[derive(Debug)]
+struct ResidentRanks {
+    bounds: ZoneBounds,
+    facts: Arc<ZoneFacts>,
+    probes: AtomicUsize,
+}
+
+impl EvidenceSource for ResidentRanks {
+    fn zone_bounds(&self) -> ZoneBounds {
+        self.bounds.clone()
+    }
+
+    fn visit_bounds(&self, req: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+        self.probes.fetch_add(zones.len(), Ordering::Relaxed);
+        self.facts.visit_bounds(req, &self.bounds, zones)
+    }
+}
+
+#[test]
+fn ranked_resident_zones_bound_startup_like_partition_summaries() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let window = PriorityOrder::WINDOW;
+    for limited in [true, false] {
+        let count = if limited { 4096 } else { 3 * window + 5 };
+        for indexed in [false, true] {
+            let source = Arc::new_cyclic(|owner| RankedSource {
+                owner: owner.clone(),
+                count,
+                dtype: dtype.clone(),
+                positions: AtomicUsize::default(),
+                complete: true,
+                scored: AtomicUsize::default(),
+                built: AtomicUsize::default(),
+                files: false,
+            });
+            let data = Arc::new(Plan::RowSequence(crate::plan::RowSequence::OnDemand(
+                source.clone(),
+            )));
+            let bounds = ZoneBounds::Fixed {
+                zone_len: 1,
+                row_count: count as u64,
+            };
+            let key = col("x").bind(&dtype)?;
+            let zones = (0..count as i64)
+                .map(|x| {
+                    Some(ZoneStats {
+                        min: Some(Scalar::from(x)),
+                        max: Some(Scalar::from(x)),
+                        null_count: Some(0),
+                        nan_count: Some(0),
+                        is_exact: true,
+                    })
+                })
+                .collect();
+            let evidence = Arc::new(ResidentRanks {
+                facts: Arc::new(ZoneFacts::column(bounds.clone(), key.clone(), zones)?),
+                bounds,
+                probes: AtomicUsize::default(),
+            });
+            let input = if indexed {
+                Arc::new(Plan::Indexed {
+                    data,
+                    evidence: evidence.clone(),
+                })
+            } else {
+                data
+            };
+            let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+            let builder = Scan::builder_with_scheduler(
+                input,
+                ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
+                scheduler.clone(),
+                OrderMode::Unordered,
+            )
+            .with_priority_order(PriorityOrder::descending(key).with_min_zone_rows(1));
+            let scan = if limited {
+                builder.with_row_limit(1)
+            } else {
+                builder
+            }
+            .start();
+            let rows = drain_scan_i64(&scan, &scheduler)?;
+            let positions = source.positions.load(Ordering::Relaxed);
+            let built = source.built.load(Ordering::Relaxed);
+            let scored = source.scored.load(Ordering::Relaxed);
+            let probes = evidence.probes.load(Ordering::Relaxed);
+            if limited {
+                eprintln!(
+                    "indexed={indexed} first={rows:?} positions={positions} built={built} scored={scored} probes={probes}"
+                );
+                assert!(positions < 128, "{positions} positional lookups");
+                assert!(built <= window);
+                if indexed {
+                    assert_eq!(scored, 0);
+                    assert_eq!(probes, window);
+                } else {
+                    assert_eq!(scored, window);
+                }
+                assert_eq!(rows, [window as i64 - 1]);
+            } else {
+                let mut expected: Vec<_> = (0..count as i64).collect();
+                for chunk in expected.chunks_mut(window) {
+                    chunk.reverse();
+                }
+                assert_eq!(rows, expected, "indexed={indexed}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ranked_ragged_zones_preserve_sparse_physical_rows_across_windows() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let key = col("x").bind(&dtype)?;
+    let mut count = 0_u64;
+    let mut ranges = Vec::new();
+    let mut zones = Vec::new();
+    for i in 0..(4 * PriorityOrder::WINDOW + 3) {
+        let start = count;
+        count += 1 + (i % 5) as u64;
+        ranges.push(start..count);
+        zones.push(Some(ZoneStats {
+            min: Some(Scalar::from(start as i64)),
+            max: Some(Scalar::from((count - 1) as i64)),
+            null_count: Some(0),
+            nan_count: Some(0),
+            is_exact: true,
+        }));
+    }
+    let bounds = ZoneBounds::Ragged(ranges.into());
+    let (column, _, _, _) =
+        TrackingLeaf::new(PrimitiveArray::from_iter(0..count as i64).into_array());
+    let data = Arc::new(Plan::Struct {
+        row_count: count,
+        fields: Arc::new(VecFieldTable {
+            dtype: dtype.clone(),
+            cols: vec![column],
+        }),
+    });
+    let indexed = Arc::new(Plan::Indexed {
+        data,
+        evidence: Arc::new(ResidentRanks {
+            facts: Arc::new(ZoneFacts::column(bounds.clone(), key.clone(), zones)?),
+            bounds,
+            probes: AtomicUsize::default(),
+        }),
+    });
+    // Entirely absent zones alternate with partially visible ones. Keep both
+    // ends of the physical domain and occasional adjacent rows in a single zone.
+    let visible = |i: &u64| i % 9 < 2 || *i == count - 1;
+    let deleted = (0..count).filter(|i| !visible(i)).collect();
+    let input = Arc::new(Plan::Deleted {
+        data: indexed,
+        deletes: Arc::new(StaticDeleteSource(RowSet::from_indices(deleted))),
+    });
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let scan = Scan::builder_with_scheduler(
+        input,
+        ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))),
+        scheduler.clone(),
+        OrderMode::Unordered,
+    )
+    .with_priority_order(PriorityOrder::descending(key).with_min_zone_rows(1))
+    .start();
+    let mut rows = drain_scan_i64(&scan, &scheduler)?;
+    rows.sort_unstable();
+    let expected: Vec<_> = (0..count).filter(visible).map(|i| i as i64).collect();
+    assert_eq!(rows, expected);
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct VirtualZones(AtomicUsize);
+
+impl EvidenceSource for VirtualZones {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: 1,
+            row_count: 1_000_000_000,
+        }
+    }
+
+    fn visit_bounds(&self, _: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+        self.0.fetch_add(zones.len(), Ordering::Relaxed);
+        Some(
+            zones
+                .iter()
+                .map(|&i| Some(Scalar::from(i as i64)))
+                .collect(),
+        )
+    }
+}
+
+#[test]
+fn billion_indexed_positions_start_with_and_without_a_pending_threshold() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    for dynamic in [false, true] {
+        let source = Arc::new_cyclic(|owner| RankedSource {
+            owner: owner.clone(),
+            count: 1_000_000_000,
+            dtype: dtype.clone(),
+            positions: AtomicUsize::default(),
+            complete: true,
+            scored: AtomicUsize::default(),
+            built: AtomicUsize::default(),
+            files: false,
+        });
+        let evidence = Arc::new(VirtualZones::default());
+        let input = Arc::new(Plan::Indexed {
+            data: Plan::from_partition_source(source.clone()),
+            evidence: evidence.clone(),
+        });
+        let key = col("x").bind(&dtype)?;
+        let predicate = dynamic
+            .then(|| {
+                DynamicExpression.try_new_bound_expr(
+                    DynamicExpressionOptions::new(Arc::new(EvolvingDynamicSource {
+                        generation: AtomicU64::new(0),
+                        mode: Mutex::new(0),
+                    })),
+                    [key.clone()],
+                )
+            })
+            .transpose()?;
+        let query = Blueprint::compile(&dtype, predicate, ColMask::from_indices(vec![FieldId(0)]))?;
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let scan = Scan::builder_with_scheduler(
+            input,
+            ScanRequest::new(Arc::new(query)),
+            scheduler.clone(),
+            OrderMode::Unordered,
+        )
+        .with_priority_order(PriorityOrder::descending(key).with_min_zone_rows(1))
+        .with_row_limit(1)
+        .start();
+        assert_eq!(
+            drain_scan_i64(&scan, &scheduler)?,
+            [PriorityOrder::WINDOW as i64 - 1]
+        );
+        assert_eq!(evidence.0.load(Ordering::Relaxed), PriorityOrder::WINDOW);
+        assert!(source.positions.load(Ordering::Relaxed) < 128);
+        assert_eq!(source.built.load(Ordering::Relaxed), 1);
+    }
+    Ok(())
 }

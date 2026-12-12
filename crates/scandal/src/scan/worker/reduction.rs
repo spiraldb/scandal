@@ -1,130 +1,132 @@
 //! Apply a planned zone reduction and publish residual work in the required order.
 
+use super::evidence::IndexScope;
 use super::*;
+
+/// The same obligations apply before and after selecting rows. Only
+/// retirement differs between a scout and a lease already in execution.
+enum Resolution {
+    Retire(Option<ArrayRef>),
+    Continue,
+}
+
 impl Worker {
-    #[expect(clippy::too_many_arguments)]
-    pub(super) fn finish_scout_indexed(
+    fn resolve_index(
         &mut self,
-        row_range: Range<u64>,
-        data: Arc<Plan>,
-        evidence: Arc<dyn EvidenceSource>,
-        mut satisfaction: SatisfactionVec,
-        mut retained_evidence: RegionContext,
-        bounds: &ZoneBounds,
-        resolved: EvidenceProgress,
-    ) -> VortexResult<()> {
-        if !self.output.is_reverse_rows()
-            && self.planner.has_any_dynamic_conjunct()
+        lease: &mut Lease,
+        satisfaction: &mut SatisfactionVec,
+        index: &IndexScope,
+        progress: Option<EvidenceProgress>,
+        selected: bool,
+    ) -> VortexResult<Resolution> {
+        let IndexScope {
+            source: evidence,
+            bounds,
+            generations,
+        } = index;
+        let total_rows = lease.plan.row_count();
+        if let Some(progress) = progress
+            && (self.planner.request.blueprint.is_reduction() || !progress.unchanged())
+        {
+            let decision = progress.finish(bounds, &lease.live_rows, satisfaction);
+            self.record_evidence(&decision, self.planner.request.blueprint.is_aggregate());
+            if decision.rows.is_empty() {
+                return Ok(Resolution::Retire(None));
+            }
+            // Earlier leases may still have reads pending. A selected
+            // reduction must not overtake an order-sensitive aggregate.
+            if (!selected || self.planner.request.blueprint.reorder_partials)
+                && let Some(reduction) = self.fold_region(
+                    &lease.plan,
+                    evidence.as_ref(),
+                    bounds,
+                    &decision,
+                    satisfaction,
+                )?
+            {
+                if reduction.residual.is_empty() {
+                    return Ok(Resolution::Retire(reduction.batch));
+                }
+                if let Some(batch) = reduction.batch {
+                    self.push_ready_batch(batch);
+                }
+                lease.live_rows = reduction.residual;
+            } else {
+                lease.live_rows = decision.rows;
+            }
+        }
+        if let Some(gens) = generations
             && evidence.zone_stat_cost() == EvidenceCost::InMemory
         {
-            retained_evidence.evidence.push(RetainedEvidence {
-                source: Arc::clone(&evidence),
-                base_row_offset: row_range.start,
-                evaluated_dyn_gens: self.current_dyn_gens(),
-            });
+            lease.lease_evidence.evidence.push(RetainedEvidence::new(
+                evidence.clone(),
+                bounds.clone(),
+                lease.row_range.start,
+                gens.clone(),
+            ));
         }
-        let nzones = bounds.len();
-        let total_rows = data.row_count();
-        let decision = resolved.finish(
-            bounds,
-            &RowSet::from_range(0..total_rows),
-            &mut satisfaction,
-        );
-        self.record_evidence(&decision, self.planner.request.blueprint.is_aggregate());
-        if decision.rows.is_empty() {
-            self.output.mark_pruned(row_range);
-            return Ok(());
+        if let Some(order) = self.visit_order() {
+            lease
+                .lease_evidence
+                .offer_order(order, evidence, bounds, total_rows);
         }
-        if let Some(reduction) =
-            self.fold_region(&data, evidence.as_ref(), bounds, &decision, &satisfaction)?
-        {
-            if reduction.residual.is_empty() {
-                if let Some(batch) = reduction.batch {
-                    self.stage_folded_batch(row_range, None, batch)?;
-                } else {
-                    self.output.mark_pruned(row_range);
+        Ok(Resolution::Continue)
+    }
+
+    pub(super) fn apply_lease_evidence(
+        &mut self,
+        mut state: LeaseState,
+        index: IndexScope,
+        progress: Option<EvidenceProgress>,
+    ) -> VortexResult<Option<LeaseState>> {
+        let original = state.lease.live_rows.len();
+        match self.resolve_index(
+            &mut state.lease,
+            &mut state.satisfaction,
+            &index,
+            progress,
+            true,
+        )? {
+            Resolution::Continue => {
+                if original != state.lease.live_rows.len() {
+                    state.pending_result_cache = None;
                 }
+                return Ok(Some(state));
+            }
+            Resolution::Retire(Some(batch)) => {
+                self.stage_folded_batch(state.lease.row_range, state.span_guard.take(), batch)?
+            }
+            Resolution::Retire(None) => self.prune_lease(state),
+        }
+        Ok(None)
+    }
+
+    pub(super) fn finish_scout_indexed(
+        &mut self,
+        mut lease: Lease,
+        index: IndexScope,
+        mut satisfaction: SatisfactionVec,
+        progress: Option<EvidenceProgress>,
+    ) -> VortexResult<()> {
+        match self.resolve_index(&mut lease, &mut satisfaction, &index, progress, false)? {
+            Resolution::Retire(Some(batch)) => {
+                return self.stage_folded_batch(lease.row_range, None, batch);
+            }
+            Resolution::Retire(None) => {
+                self.output.mark_pruned(lease.row_range);
                 return Ok(());
             }
-            if let Some(batch) = reduction.batch {
-                self.push_ready_batch(batch);
-            }
-            return self.push_sliced_leases(
-                row_range,
-                &data,
-                reduction.residual,
-                &satisfaction,
-                &retained_evidence,
-            );
+            Resolution::Continue => {}
         }
-        let RegionDecision {
-            live: zone_live,
-            rows: live_rs,
+        let bounds = &index.bounds;
+        let Lease {
+            row_range,
+            plan: data,
+            live_rows: live_rs,
+            lease_evidence: retained_evidence,
             ..
-        } = decision;
-
-        // Advisory best-first zone scheduling (`PriorityOrder`) for `OrderMode::Unordered`:
-        // when `>= 2` surviving zones meet `min_zone_rows` and `eval_aggregate` resolves from
-        // in-memory zone stats without extra I/O, push zones best-first onto `Frontier`.
-        if nzones >= 2
-            && self.output.order_buffer().is_none()
-            && let Some(po) = self.priority_order.clone()
-        {
-            let surviving_zones: Vec<usize> = (0..nzones).filter(|&z| zone_live[z]).collect();
-            let avg_zone_rows = total_rows / u64::try_from(nzones.max(1)).unwrap_or(1);
-            if surviving_zones.len() >= 2 && avg_zone_rows >= po.min_zone_rows {
-                let live_mask = ZoneMask {
-                    live: zone_live.clone(),
-                };
-                let mut io_cx = IoCx::new(&self.io_scope, &mut self.io_session);
-                let waker = Waker::noop();
-                let mut cx = Context::from_waker(waker);
-                let bound = po.bound_request();
-                let resident = evidence
-                    .resident_zone_facts(bound.input.as_ref())
-                    .ok()
-                    .flatten()
-                    .filter(|facts| facts.matches_bounds(bounds));
-                let nulls = resident.as_ref().and_then(|facts| {
-                    po.null_request()
-                        .map(|req| facts.partials(&req, &live_mask))
-                });
-                let poll_res = if let Some(facts) = resident {
-                    Poll::Ready(Ok(facts.partials(&bound, &live_mask)))
-                } else if evidence.zone_stat_cost() == EvidenceCost::InMemory {
-                    // A legacy source may only implement exact Min / Max.
-                    let req = po.agg_request();
-                    let mut fut = evidence.eval_aggregate(&req, &live_mask, &mut io_cx);
-                    fut.as_mut().poll(&mut cx)
-                } else {
-                    Poll::Pending
-                };
-                if let Poll::Ready(Ok(vals)) = poll_res
-                    && vals.len() == nzones
-                    && let Some(ordered_zones) =
-                        po.order_zones(surviving_zones, vals, nulls.as_deref())
-                {
-                    // `Frontier::push_lease` pushes to the front (LIFO), so push in reverse order
-                    // so the best-scoring zone is claimed first.
-                    for z in ordered_zones.into_iter().rev() {
-                        if let Some(zr) = bounds.range(z) {
-                            let z_live = live_rs.intersect(&RowSet::from_range(zr));
-                            if !z_live.is_empty() {
-                                self.push_sliced_leases(
-                                    row_range.clone(),
-                                    &data,
-                                    z_live,
-                                    &satisfaction,
-                                    &retained_evidence,
-                                )?;
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
-            }
-        }
-
+        } = lease;
+        let total_rows = data.row_count();
         // Reverse-scan multi-zone `Plan::Indexed`: emit zones back-to-front with exact
         //    reversed `OrderBuffer` ranges while keeping `data` and `live_rs` in original coords.
         if self.output.is_reverse_rows() && self.output.segments().is_none() && bounds.len() > 1 {
