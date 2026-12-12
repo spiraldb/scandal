@@ -80,7 +80,14 @@ struct Leaf<'a> {
 impl ParquetFileMetadata {
     /// Column `col`'s zone table at the grain [`column_zones`](Self::column_zones) picks, or
     /// `None` when the column needs the scalar path (no row groups, nested, unconvertible).
-    pub(super) fn zone_table(&self, col: FieldId, finest: bool) -> Option<ZoneTable> {
+    /// With `bounds_suffice` (see [`ZoneTable::bounds_suffice`]) pages qualify though their
+    /// bounds may be truncated, as byte-array page bounds always may be.
+    pub(super) fn zone_table(
+        &self,
+        col: FieldId,
+        finest: bool,
+        bounds_suffice: bool,
+    ) -> Option<ZoneTable> {
         let num_rgs = self.metadata().num_row_groups();
         if num_rgs == 0 {
             return None;
@@ -92,7 +99,7 @@ impl ParquetFileMetadata {
         self.single_leaf(col)?;
         if let Some(raw) = self.raw_page_zones(col) {
             let table = ZoneTable::new(raw, true, dtype.clone())?;
-            if table.describes_every_zone() {
+            if table.describes_every_zone(bounds_suffice) {
                 return Some(table);
             }
         }
@@ -368,9 +375,20 @@ impl ZoneTable {
         })
     }
 
+    /// Whether `requests` read zone bounds only as bounds (`ValueBound`), besides null and `NaN`
+    /// counts: a truncated bound still bounds its zone, so inexact zones answer them.
+    pub(super) fn bounds_suffice(requests: &[AggRequest]) -> bool {
+        requests.iter().all(|request| {
+            request.func.is::<ValueBound>()
+                || request.func.is::<NullCount>()
+                || request.func.is::<NanCount>()
+        })
+    }
+
     /// Whether every zone is described completely (`describes` in the scalar path): a known
-    /// null count, no `NaN`s, and exact bounds unless every row is null.
-    fn describes_every_zone(&self) -> bool {
+    /// null count, no `NaN`s, and both bounds unless every row is null, exact unless
+    /// `bounds_suffice`.
+    fn describes_every_zone(&self, bounds_suffice: bool) -> bool {
         let float = self.dtype.is_float();
         (0..self.rows.len()).all(|z| {
             let rows = self.rows[z];
@@ -380,7 +398,10 @@ impl ZoneTable {
             if float && self.nan_counts[z] != Some(0) {
                 return false;
             }
-            nulls == rows || (self.exact[z] && self.lower.is_valid(z) && self.upper.is_valid(z))
+            nulls == rows
+                || ((bounds_suffice || self.exact[z])
+                    && self.lower.is_valid(z)
+                    && self.upper.is_valid(z))
         })
     }
 

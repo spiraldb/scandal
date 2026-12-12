@@ -38,14 +38,10 @@ use scandal::compile::CompiledConjunct;
 use scandal::io::{
     ByteRead, IoRequest, IoScheduler, ObjectId, ObjectIdentity, PhysicalRead, ReadResult,
 };
-#[cfg(feature = "probe")]
-use scandal::kernel::{ProbeKey, SortOrder};
 use scandal::plan::{
     ColMask, DeleteSource, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode,
     Plan, PlanSequence, ReadBuffers, RowSet, SeekGranularity,
 };
-#[cfg(feature = "probe")]
-use scandal::probe::sorted::{SemiJoin, SemiJoinOrderMode};
 
 use crate::bloom::ParquetBloomStore;
 use crate::chunk::{ParquetRowGroupFieldTable, ParquetRowGroupShared, SharedRowGroupDictCache};
@@ -394,110 +390,6 @@ impl ParquetPlanBuilder {
         self.sorted_key_col = Some(key_col);
         self.page_granular_key_zones = true;
         self
-    }
-
-    /// Opens a sorted Parquet file into Driver 2 [`SemiJoin<K>`] via two-phase sans-IO metadata +
-    /// selective `ColumnIndex` (`key_col` only) + `OffsetIndex` (`key_col ∪ proj_cols` only) reads,
-    /// reusing the initial footer tail slice whenever `PageIndex` fits in the prefetched tail!
-    #[cfg(feature = "probe")]
-    #[expect(clippy::too_many_arguments)]
-    pub async fn open_semi_join<K: ProbeKey>(
-        self,
-        file_len: u64,
-        key_col: FieldId,
-        proj_cols: ColMask,
-        order: SortOrder,
-        order_mode: SemiJoinOrderMode,
-        scheduler: Arc<IoScheduler>,
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<SemiJoin<K>> {
-        let mut loader = ParquetMetadataLoader::new(self.object_id, file_len);
-        if let Some(tail) = self.tail_prefetch_bytes {
-            loader = loader.with_tail_prefetch(tail);
-        }
-
-        let (enriched_meta, schema_map, pruned_rgs) = loader
-            .load_pruned_with_extra_cols(
-                &proj_cols,
-                &self.conjuncts,
-                &[key_col],
-                !self.skip_offset_index,
-                &self.session,
-                io,
-            )
-            .await?;
-
-        let surviving_rgs = match self.surviving_row_groups.clone() {
-            Some(explicit) => explicit
-                .into_iter()
-                .filter(|rg| pruned_rgs.contains(rg))
-                .collect(),
-            None => pruned_rgs,
-        };
-
-        self.with_file_len(file_len)
-            .with_surviving_row_groups(surviving_rgs)
-            .build_semi_join_with_schema_map(
-                enriched_meta,
-                schema_map,
-                key_col,
-                proj_cols,
-                order,
-                order_mode,
-                scheduler,
-            )
-    }
-
-    /// Synchronously builds a Driver 2 [`SemiJoin<K>`] from an already-loaded `Arc<ParquetMetaData>`,
-    /// attaching page-level `ColumnIndex` (or RowGroup fallback) `ZoneKeySpan<K>`s for `ZoneGallop`.
-    #[cfg(feature = "probe")]
-    pub fn build_semi_join<K: ProbeKey>(
-        self,
-        metadata: Arc<ParquetMetaData>,
-        key_col: FieldId,
-        proj_cols: ColMask,
-        order: SortOrder,
-        order_mode: SemiJoinOrderMode,
-        scheduler: Arc<IoScheduler>,
-    ) -> VortexResult<SemiJoin<K>> {
-        let schema_map =
-            ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &self.session)?;
-        self.build_semi_join_with_schema_map(
-            metadata, schema_map, key_col, proj_cols, order, order_mode, scheduler,
-        )
-    }
-
-    /// Synchronously builds a Driver 2 [`SemiJoin<K>`] from `(metadata, schema_map)`.
-    #[cfg(feature = "probe")]
-    #[expect(clippy::too_many_arguments)]
-    pub fn build_semi_join_with_schema_map<K: ProbeKey>(
-        self,
-        metadata: Arc<ParquetMetaData>,
-        schema_map: ParquetSchemaMap,
-        key_col: FieldId,
-        proj_cols: ColMask,
-        order: SortOrder,
-        order_mode: SemiJoinOrderMode,
-        scheduler: Arc<IoScheduler>,
-    ) -> VortexResult<SemiJoin<K>> {
-        let surviving_opt = self.surviving_row_groups.clone();
-        let spans = ParquetStatsExtractor::extract_semi_join_spans_for_row_groups::<K>(
-            &metadata,
-            &schema_map,
-            key_col,
-            surviving_opt.as_deref(),
-            order,
-            &self.session,
-        )?;
-        let plan = self
-            .with_sorted_key_col(key_col)
-            .build_with_schema_map(metadata, schema_map)?;
-        let sj = SemiJoin::open(plan, key_col, proj_cols, order, order_mode, scheduler);
-        if spans.is_empty() {
-            Ok(sj)
-        } else {
-            Ok(sj.with_zone_spans(spans))
-        }
     }
 
     /// Runs two-phase sans-IO metadata + selective page-index + Bloom/page pruning via `IoCx`

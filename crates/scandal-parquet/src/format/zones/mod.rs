@@ -6,6 +6,7 @@ use scandal::format::{FileZone, FileZones, ZoneAnswers, ZoneGrain};
 use scandal::plan::{AggRequest, FieldId};
 use vortex_array::dtype::DType;
 
+use self::table::ZoneTable;
 use super::ParquetFileMetadata;
 use crate::ParquetStatsExtractor;
 
@@ -26,7 +27,8 @@ impl ParquetFileMetadata {
             let dtype = self.column_dtype(col)?;
             self.column_zones(col, grain)?.answer(requests, &dtype).ok()
         };
-        let Some(table) = self.zone_table(col, grain == ZoneGrain::Finest) else {
+        let bounds_suffice = ZoneTable::bounds_suffice(requests);
+        let Some(table) = self.zone_table(col, grain == ZoneGrain::Finest, bounds_suffice) else {
             return scalar();
         };
         let Ok(columns) = table.answer(requests, &self.session) else {
@@ -68,7 +70,7 @@ impl ParquetFileMetadata {
     }
 
     /// The column's only leaf, if it has exactly one.
-    fn single_leaf(&self, col: FieldId) -> Option<usize> {
+    pub(super) fn single_leaf(&self, col: FieldId) -> Option<usize> {
         let leaves = self.schema_map().leaf_range(col)?;
         (leaves.len() == 1).then_some(leaves.start)
     }

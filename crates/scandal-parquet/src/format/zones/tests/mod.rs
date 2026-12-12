@@ -32,7 +32,7 @@ use vortex_array::scalar::Scalar;
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_err};
 
-use super::super::ParquetFileMetadata;
+use super::super::{PageIndexes, ParquetFileMetadata};
 use crate::metadata::pq_err;
 use crate::{ParquetSchemaMap, ParquetSession};
 
@@ -153,6 +153,7 @@ fn read_back(bytes: Bytes, n: usize, page_index: bool) -> VortexResult<Written> 
         file_len: u64::try_from(bytes.len()).unwrap_or(0),
         row_count: u64::try_from(n).unwrap_or(0),
         session,
+        page_indexes: PageIndexes::All,
         zone_answers: Arc::default(),
     };
     Ok((file, row_groups, pages))
@@ -588,4 +589,5 @@ fn float_zone_with_zero_min_does_not_answer_min() -> VortexResult<()> {
     Ok(())
 }
 
+mod bounds;
 mod differential;

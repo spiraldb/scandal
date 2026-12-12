@@ -186,7 +186,7 @@ fn table_answers_equal_the_scalar_path() -> VortexResult<()> {
                         .ok_or_else(|| vortex_err!("{case}: no scalar zones"))?
                         .answer(&requests, &dtype)?;
                     let table = file
-                        .zone_table(FieldId(0), grain == ZoneGrain::Finest)
+                        .zone_table(FieldId(0), grain == ZoneGrain::Finest, false)
                         .ok_or_else(|| vortex_err!("{case}: no zone table"))?;
                     // Bounds and counts never take the scalar path, nor do non-float extrema.
                     let vectorized = table.answer(&requests, &file.session)?;

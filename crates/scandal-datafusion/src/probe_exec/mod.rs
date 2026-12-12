@@ -33,15 +33,12 @@ use datafusion::physical_plan::{
 use futures::TryStreamExt;
 use futures::future::try_join_all;
 use parking_lot::Mutex;
-use scandal::io::{IoLimits, IoScheduler, Priority, ReadBatchBuilder, ReadBatchStep};
+use scandal::format::FileOpenOptions;
+use scandal::io::{IoLimits, IoScheduler};
 use scandal::kernel::{ProbeKey, SortDirection, SortOrder, ZoneKeySpan};
-use scandal::plan::{ColMask, FieldId, IoCx, Plan};
-use scandal::probe::sorted::{
-    MatchMode, SortedProbe, SortedProbeOrderMode, SortedProbeProgress, SortedProbeStats,
-};
-use scandal_parquet::ParquetPlanBuilder;
+use scandal::plan::{ColMask, FieldId, IoCx};
+use scandal::probe::sorted::{MatchMode, SortedProbe, SortedProbeProgress, SortedProbeStats};
 use scandal_tokio::SharedIoPump;
-use scandal_vortex::{VortexPlanBuilder, VortexSemiJoinZones, VortexSortedProbeExt};
 use tokio::sync::OnceCell;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, ExecuteArrowExt};
@@ -49,9 +46,9 @@ use vortex_session::VortexSession;
 
 mod cached;
 
-use crate::exec::{ScandalExec, UnreachableVortexSegSource, reconcile_batch};
+use crate::exec::{ScandalExec, reconcile_batch};
 use crate::provider::{
-    CachedFileMetadata, ScandalFormat, drive_with_pump, register_storage_objects, vortex_to_df_err,
+    CachedFileMetadata, drive_with_pump, register_storage_objects, vortex_to_df_err,
 };
 
 /// Telemetry snapshot recorded by [`ScandalSortedProbeExec`].
@@ -383,189 +380,48 @@ impl ScandalSortedProbeExec {
 
         let mut all_probes: Vec<SortedProbe<K>> = Vec::with_capacity(target_parts);
 
-        for (file_idx, &(obj_id, file_len, ref obj_ident)) in obj_specs.iter().enumerate() {
-            let cached_item = self
+        let file_format = self.probe_source.format().file_format(session);
+        for (file_idx, &(obj_id, _, _)) in obj_specs.iter().enumerate() {
+            let cached = self
                 .probe_source
                 .cached_metadata()
-                .and_then(|arr| arr.get(file_idx).cloned());
-            if let Some(file) = cached_item
-                .as_ref()
-                .and_then(CachedFileMetadata::file_metadata)
-            {
-                let probes = self
-                    .plan_cached_probes::<K>(
-                        file,
-                        obj_id,
-                        &proj_mask,
-                        &sorted_keys,
-                        src_cfg.target_morsel_rows,
-                        splits_per_file,
-                        &scheduler,
-                        &pump,
-                    )
-                    .await?;
-                all_probes.extend(probes);
-                continue;
-            }
-            match self.probe_source.format() {
-                ScandalFormat::Parquet => {
-                    let len = file_len.unwrap_or(0);
-                    let builder = ParquetPlanBuilder::new(session.clone(), obj_id)
-                        .with_object_identity(obj_ident.clone())
-                        .with_file_len(len)
-                        .with_sorted_key_col(self.probe_key_col);
-                    let io_scope = scheduler.scope();
-                    let mut io_sess = scheduler.session(&io_scope);
-                    let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&io_scope));
-                    let probe = drive_with_pump(
-                        builder.open_semi_join::<K>(
-                            len,
-                            self.probe_key_col,
-                            proj_mask.clone(),
-                            self.sort_order,
-                            SortedProbeOrderMode::Unordered,
-                            Arc::clone(&scheduler),
-                            &mut io_cx,
-                        ),
-                        &pump,
-                    )
-                    .await
-                    .map_err(vortex_to_df_err)?
-                    .with_match_mode(self.match_mode);
-                    all_probes.push(probe);
-                }
-                ScandalFormat::Vortex => {
-                    let (footer, plan) = {
-                        let io_scope = scheduler.scope();
-                        let mut io_sess = scheduler.session(&io_scope);
-                        let mut io_cx = IoCx::new(&scheduler, &mut io_sess, Some(&io_scope));
-                        let builder = VortexPlanBuilder::new(session.clone(), obj_id)
-                            .with_object_identity(obj_ident.clone())
-                            .with_target_morsel_rows(src_cfg.target_morsel_rows);
-                        let (footer, default_plan) =
-                            drive_with_pump(builder.open_sans_io(file_len, &mut io_cx), &pump)
-                                .await
-                                .map_err(vortex_to_df_err)?;
-                        let plan = if src_cfg.target_morsel_rows.is_none()
-                            && let Ok(Some(spec)) = VortexSemiJoinZones::resolve_spec(
-                                &footer,
-                                self.probe_key_col,
-                                obj_id,
-                                session,
-                            ) {
-                            VortexPlanBuilder::new(session.clone(), obj_id)
-                                .with_object_identity(obj_ident.clone())
-                                .with_target_morsel_rows(Some(spec.zone_len))
-                                .build(
-                                    footer.layout(),
-                                    Arc::new(UnreachableVortexSegSource),
-                                    Arc::clone(footer.segment_map()),
-                                )
-                                .map_err(vortex_to_df_err)?
-                        } else {
-                            default_plan
-                        };
-                        (footer, plan)
+                .and_then(|arr| arr.get(file_idx))
+                .and_then(CachedFileMetadata::shared_file_metadata);
+            let file = match (cached, &file_format) {
+                (Some(file), _) => file,
+                (None, Some(format)) => {
+                    // A probe skips by the key's finest zones, so read what answers them now,
+                    // for the key alone: planning reads the projection's page locations.
+                    let scope = scheduler.scope();
+                    let mut io_session = scheduler.session(&scope);
+                    let mut io = IoCx::new(&scheduler, &mut io_session, Some(&scope));
+                    let options = FileOpenOptions {
+                        finest_zones: vec![self.probe_key_col],
                     };
-
-                    let resolved_spans = resolve_vortex_zone_spans::<K>(
-                        &footer,
-                        self.probe_key_col,
-                        obj_id,
-                        session,
-                        self.sort_order,
-                        &scheduler,
-                        &pump,
-                    )
-                    .await?;
-
-                    if splits_per_file > 1
-                        && let Plan::Concat {
-                            dtype, children, ..
-                        } = plan.as_ref()
-                        && children.len() > 1
-                    {
-                        let num_z = children.len();
-                        let file_splits = splits_per_file.min(num_z).max(1);
-                        let mut row_offsets = Vec::with_capacity(num_z + 1);
-                        let mut cur_row = 0u64;
-                        row_offsets.push(0);
-                        for ch in children {
-                            cur_row = cur_row.saturating_add(ch.row_count());
-                            row_offsets.push(cur_row);
-                        }
-                        for s in 0..file_splits {
-                            let z_lo = s * num_z / file_splits;
-                            let z_hi = (s + 1) * num_z / file_splits;
-                            if z_lo >= z_hi {
-                                continue;
-                            }
-                            let row_lo = row_offsets[z_lo];
-                            let row_hi = row_offsets[z_hi];
-                            let sub_rows = row_hi.saturating_sub(row_lo);
-                            if sub_rows == 0 {
-                                continue;
-                            }
-                            let mut sub_children = children[z_lo..z_hi].to_vec();
-                            let sub_plan = if sub_children.len() == 1
-                                && let Some(only) = sub_children.pop()
-                            {
-                                only
-                            } else {
-                                Arc::new(Plan::Concat {
-                                    row_count: sub_rows,
-                                    dtype: dtype.clone(),
-                                    children: sub_children,
-                                })
-                            };
-                            let sub_spans = resolved_spans
-                                .as_ref()
-                                .map(|sp| slice_and_rebase_spans(sp, row_lo..row_hi));
-                            let probe = SortedProbe::<K>::open_runs(
-                                vec![(sub_plan, sub_spans)],
-                                self.probe_key_col,
-                                proj_mask.clone(),
-                                self.sort_order,
-                                SortedProbeOrderMode::Unordered,
-                                Arc::clone(&scheduler),
-                            )
-                            .with_match_mode(self.match_mode);
-                            all_probes.push(probe);
-                        }
-                    } else if let Some(spans) = resolved_spans {
-                        let probe = SortedProbe::<K>::open_runs(
-                            vec![(plan, Some(spans))],
-                            self.probe_key_col,
-                            proj_mask.clone(),
-                            self.sort_order,
-                            SortedProbeOrderMode::Unordered,
-                            Arc::clone(&scheduler),
-                        )
-                        .with_match_mode(self.match_mode);
-                        all_probes.push(probe);
-                    } else {
-                        let probe = SortedProbe::<K>::open_vortex(
-                            &footer,
-                            plan,
-                            obj_id,
-                            session,
-                            self.probe_key_col,
-                            proj_mask.clone(),
-                            self.sort_order,
-                            SortedProbeOrderMode::Unordered,
-                            Arc::clone(&scheduler),
-                        )
+                    drive_with_pump(format.open_with(obj_id, options, &mut io), &pump)
+                        .await
                         .map_err(vortex_to_df_err)?
-                        .with_match_mode(self.match_mode);
-                        all_probes.push(probe);
-                    }
                 }
-                other => {
+                (None, None) => {
                     return Err(DataFusionError::Plan(format!(
-                        "Unsupported SortedProbe format: {other:?}"
+                        "Unsupported SortedProbe format: {:?}",
+                        self.probe_source.format()
                     )));
                 }
-            }
+            };
+            let probes = self
+                .plan_cached_probes::<K>(
+                    file.as_ref(),
+                    obj_id,
+                    &proj_mask,
+                    &sorted_keys,
+                    src_cfg.target_morsel_rows,
+                    splits_per_file,
+                    &scheduler,
+                    &pump,
+                )
+                .await?;
+            all_probes.extend(probes);
         }
 
         let mut queues: Vec<VecDeque<SortedProbe<K>>> =
@@ -965,56 +821,6 @@ fn build_partition_probe_stream<K: ProbeKey + Send + Sync + 'static>(
         }
     });
     Box::pin(RecordBatchStreamAdapter::new(out_schema, stream))
-}
-
-async fn resolve_vortex_zone_spans<K: ProbeKey>(
-    footer: &vortex_file::Footer,
-    key_col: FieldId,
-    object_id: scandal::io::ObjectId,
-    session: &VortexSession,
-    order: SortOrder,
-    scheduler: &Arc<IoScheduler>,
-    pump: &Arc<SharedIoPump>,
-) -> DFResult<Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>> {
-    let Some(specs) = VortexSemiJoinZones::resolve_specs(footer, key_col, object_id, session)
-        .map_err(vortex_to_df_err)?
-    else {
-        return Ok(None);
-    };
-    let mut out = Vec::new();
-    for spec in specs {
-        let handle = {
-            let scope = scheduler.scope();
-            let mut io_sess = scheduler.session(&scope);
-            let mut builder = ReadBatchBuilder::with_capacity(1);
-            builder.add_fetch(spec.target);
-            let batch = io_sess.submit_batch(builder, Priority::Pioneer);
-            scheduler.flush(&mut io_sess, Some(&scope));
-            let mut handles = poll_fn(|cx| match batch.poll() {
-                ReadBatchStep::Ready(res) => Poll::Ready(res),
-                ReadBatchStep::Blocked(waiter) => {
-                    pump.kick();
-                    if waiter.register(cx.waker().clone()) {
-                        cx.waker().wake_by_ref();
-                    }
-                    Poll::Pending
-                }
-            })
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let Some(h) = handles.pop() else {
-                return Ok(None);
-            };
-            h
-        };
-        let Some(part) = VortexSemiJoinZones::decode_spec::<K>(&spec, handle, order)
-            .map_err(vortex_to_df_err)?
-        else {
-            return Ok(None);
-        };
-        out.extend(part);
-    }
-    Ok(Some(out))
 }
 
 fn slice_and_rebase_spans<K: ProbeKey>(

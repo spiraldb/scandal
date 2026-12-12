@@ -1,4 +1,5 @@
-//! Sorted probes over files whose metadata is cached, planned through the format API.
+//! Sorted probes over files planned through the format API, from metadata registration cached
+//! or the probe opened.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -17,8 +18,8 @@ use super::{ScandalSortedProbeExec, slice_and_rebase_spans};
 use crate::provider::{drive_with_pump, vortex_to_df_err};
 
 impl ScandalSortedProbeExec {
-    /// Probes over one file, planned by its format as an ordered scan over the key's finest
-    /// zones and split into at most `splits` runs at its top-level boundaries. For a semi-join
+    /// Probes over one file, opened with finest zones or cached that way, planned by its format
+    /// as an ordered scan over the key's finest zones and split into at most `splits` runs at its top-level boundaries. For a semi-join
     /// the runs are balanced by the rows of zones that may hold one of `keys`, so sparse keys
     /// spread across workers instead of landing in one run.
     #[expect(clippy::too_many_arguments)]
@@ -34,10 +35,14 @@ impl ScandalSortedProbeExec {
         pump: &Arc<SharedIoPump>,
     ) -> DFResult<Vec<SortedProbe<K>>> {
         let key = self.probe_key_col;
-        // The probe reads the key and projected columns itself, so the plan carries every column
-        // and prunes nothing.
+        // The probe reads the key and projected columns itself, so the plan carries just those
+        // and prunes nothing: a file opened lazily then reads only their page locations.
+        let read_cols = match proj_cols.indices() {
+            Some(cols) => ColMask::from_indices(cols.iter().copied().chain([key]).collect()),
+            None => ColMask::all(),
+        };
         let blueprint =
-            Blueprint::compile(file.dtype(), None, ColMask::all()).map_err(vortex_to_df_err)?;
+            Blueprint::compile(file.dtype(), None, read_cols).map_err(vortex_to_df_err)?;
         let request = FileScanRequest::new(Arc::new(blueprint)).with_hints(ScanHints {
             target_morsel_rows,
             ordered: Some(OrderedScanHint {

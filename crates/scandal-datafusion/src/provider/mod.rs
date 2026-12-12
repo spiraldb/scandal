@@ -22,12 +22,14 @@ use rustc_hash::FxHashMap;
 use scandal::ScanKvCache;
 use scandal::budget::SegmentBudget;
 use scandal::compile::EvidenceEvaluator;
-use scandal::format::FileMetadata;
+use scandal::format::{FileFormat, FileMetadata};
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity};
 use scandal::plan::{FieldId, IoCx, SortOrder};
-use scandal_parquet::{ParquetFileMetadata, ParquetMetadataLoader, ParquetSchemaMap};
+use scandal_parquet::{
+    ParquetFileMetadata, ParquetFormat, ParquetMetadataLoader, ParquetSchemaMap,
+};
 use scandal_tokio::SharedIoPump;
-use scandal_vortex::{VortexFileMetadata, VortexPlanBuilder};
+use scandal_vortex::{VortexFileMetadata, VortexFormat, VortexPlanBuilder};
 use vortex::VortexSessionDefault;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
@@ -92,6 +94,17 @@ impl CachedFileMetadata {
             Self::DuckDb { .. } => None,
         }
     }
+
+    /// Like [`Self::file_metadata`], shared.
+    #[must_use]
+    pub fn shared_file_metadata(&self) -> Option<Arc<dyn FileMetadata>> {
+        match self {
+            Self::Parquet(file) => Some(Arc::clone(file) as Arc<dyn FileMetadata>),
+            Self::Vortex(file) => Some(Arc::clone(file) as Arc<dyn FileMetadata>),
+            #[cfg(feature = "duckdb")]
+            Self::DuckDb { .. } => None,
+        }
+    }
 }
 
 /// File format backed by a [`ScandalTableProvider`].
@@ -115,6 +128,17 @@ pub enum ScandalFormat {
 }
 
 impl ScandalFormat {
+    /// The [`FileFormat`] that opens and plans this format's files, or `None` for a format not
+    /// yet behind the declarative API.
+    #[must_use]
+    pub fn file_format(self, session: &VortexSession) -> Option<Arc<dyn FileFormat>> {
+        match self {
+            Self::Parquet => Some(Arc::new(ParquetFormat::new(session.clone()))),
+            Self::Vortex => Some(Arc::new(VortexFormat::new(session.clone()))),
+            _ => None,
+        }
+    }
+
     /// Default file extension (`"vortex"`, `"parquet"`, `"iceberg"`, `"orc"`, `"duckdb"`, or `"mixed"`).
     #[must_use]
     pub const fn extension(self) -> &'static str {
@@ -1135,7 +1159,11 @@ impl ScandalTableProvider {
                         match format {
                             ScandalFormat::Parquet if cache_meta => {
                                 let file = drive_with_pump(
-                                    ParquetFileMetadata::open(obj_id, sess.clone(), &mut io_cx),
+                                    ParquetFileMetadata::open_with_page_indexes(
+                                        obj_id,
+                                        sess.clone(),
+                                        &mut io_cx,
+                                    ),
                                     &pmp,
                                 )
                                 .await

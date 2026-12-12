@@ -60,9 +60,7 @@ use scandal::plan::{
 };
 use scandal::probe::{PointProbeProgress, Probe, ProbeBatch, ProbeWave, RandomProbe, RowAddress};
 use scandal::scan::OrderMode;
-use scandal_parquet::ParquetPlanBuilder;
 use scandal_tokio::SharedIoPump;
-use scandal_vortex::VortexPlanBuilder;
 use vortex_array::arrays::{ConstantArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability, PType, StructFields};
@@ -549,69 +547,42 @@ async fn hydrate_deferred_columns_via_random_probe(
             .map_err(vortex_to_df_err)?;
     let pump = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
 
-    let fmt = probe_source.format();
     let sess = probe_source.vortex_session().clone();
+    let file_format = probe_source.format().file_format(&sess);
     let cached_files = probe_source.cached_metadata().cloned();
 
-    let open_futs =
-        obj_specs
-            .into_iter()
-            .enumerate()
-            .map(|(file_idx, (obj_id, file_len, obj_ident))| {
-                let sched = Arc::clone(&scheduler);
-                let pmp = Arc::clone(&pump);
-                let s = sess.clone();
-                let cached_item = cached_files
-                    .as_ref()
-                    .and_then(|arr| arr.get(file_idx).cloned());
-                async move {
-                    if let Some(file) = cached_item
-                        .as_ref()
-                        .and_then(CachedFileMetadata::file_metadata)
-                    {
-                        return plan_for_row_addresses(file, obj_id, &sched, &pmp).await;
+    let open_futs = obj_specs
+        .into_iter()
+        .enumerate()
+        .map(|(file_idx, (obj_id, _, _))| {
+            let sched = Arc::clone(&scheduler);
+            let pmp = Arc::clone(&pump);
+            let file_format = file_format.clone();
+            let cached = cached_files
+                .as_ref()
+                .and_then(|arr| arr.get(file_idx))
+                .and_then(CachedFileMetadata::shared_file_metadata);
+            async move {
+                let file = match (cached, file_format) {
+                    (Some(file), _) => file,
+                    (None, Some(format)) => {
+                        let scope = sched.scope();
+                        let mut io_sess = sched.session(&scope);
+                        let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
+                        drive_with_pump(format.open(obj_id, &mut io_cx), &pmp)
+                            .await
+                            .map_err(vortex_to_df_err)?
                     }
-                    match fmt {
-                        ScandalFormat::Parquet => {
-                            let builder = ParquetPlanBuilder::new(s.clone(), obj_id)
-                                .with_object_identity(obj_ident)
-                                .with_file_len(file_len.unwrap_or(0))
-                                .with_target_morsel_rows(Some(1));
-                            {
-                                let scope = sched.scope();
-                                let mut io_sess = sched.session(&scope);
-                                let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
-                                drive_with_pump(
-                                    builder.open_pruned(
-                                        file_len.unwrap_or(0),
-                                        &ColMask::all(),
-                                        &[],
-                                        &mut io_cx,
-                                    ),
-                                    &pmp,
-                                )
-                                .await
-                                .map_err(vortex_to_df_err)
-                            }
-                        }
-                        ScandalFormat::Vortex => {
-                            let scope = sched.scope();
-                            let mut io_sess = sched.session(&scope);
-                            let mut io_cx = IoCx::new(&sched, &mut io_sess, Some(&scope));
-                            let builder = VortexPlanBuilder::new(s.clone(), obj_id)
-                                .with_object_identity(obj_ident);
-                            let (_, plan) =
-                                drive_with_pump(builder.open_sans_io(file_len, &mut io_cx), &pmp)
-                                    .await
-                                    .map_err(vortex_to_df_err)?;
-                            Ok(plan)
-                        }
-                        other => Err(DataFusionError::Internal(format!(
-                            "Unsupported ScandalFormat {other:?} in ScandalProbeHydrateExec"
-                        ))),
+                    (None, None) => {
+                        return Err(DataFusionError::Internal(format!(
+                            "Unsupported ScandalFormat {:?} in ScandalProbeHydrateExec",
+                            probe_source.format()
+                        )));
                     }
-                }
-            });
+                };
+                plan_for_row_addresses(file.as_ref(), obj_id, &sched, &pmp).await
+            }
+        });
     let file_plans = try_join_all(open_futs).await?;
 
     let pre_open_metrics = pump.metrics();
