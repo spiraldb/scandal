@@ -4,12 +4,17 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::catalog::TableProvider as _;
+use datafusion::common::config::ConfigOptions;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, DynamicFilterPhysicalExpr, col as physical_col, lit as physical_lit,
 };
 use datafusion::physical_plan::aggregates::AggregateMode;
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::filter_pushdown::{
+    ChildFilterPushdownResult, ChildPushdownResult, FilterPushdownPhase, PushedDown,
+};
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 use futures::{StreamExt, TryStreamExt};
@@ -382,9 +387,7 @@ async fn coalescing_gap_does_not_replan_the_scan() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
-#[tokio::test]
-async fn late_runtime_binding_outlives_the_provider_and_resets_after_execution()
--> Result<(), Box<dyn std::error::Error>> {
+async fn two_row_scan() -> Result<(SessionContext, ScandalExec), Box<dyn std::error::Error>> {
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -406,12 +409,82 @@ async fn late_runtime_binding_outlives_the_provider_and_resets_after_execution()
     )?;
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
     let plan = provider.scan(&ctx.state(), None, &[], None).await?;
-    let mut exec = (plan.as_ref() as &dyn Any)
+    let exec = (plan.as_ref() as &dyn Any)
         .downcast_ref::<ScandalExec>()
         .ok_or("expected ScandalExec")?
         .fresh_clone();
     drop(plan);
     drop(provider);
+    Ok((ctx, exec))
+}
+
+#[tokio::test]
+async fn parent_filter_pushdown_respects_fetch() -> Result<(), Box<dyn std::error::Error>> {
+    let (ctx, exec) = two_row_scan().await?;
+    let id = physical_col("id", exec.table_schema())?;
+    let predicate: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::clone(&id),
+        Operator::Gt,
+        physical_lit(11_i64),
+    ));
+    let live: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![id],
+        Arc::clone(&predicate),
+    ));
+
+    for (phase, filter) in [
+        (FilterPushdownPhase::Pre, predicate),
+        (FilterPushdownPhase::Post, live),
+    ] {
+        for fetch in [Some(1), None] {
+            let scan = exec.with_fetch(fetch).ok_or("expected fetch support")?;
+            let result = scan.handle_child_pushdown_result(
+                phase,
+                ChildPushdownResult {
+                    parent_filters: vec![ChildFilterPushdownResult {
+                        filter: Arc::clone(&filter),
+                        child_results: vec![],
+                    }],
+                    self_filters: vec![],
+                },
+                &ConfigOptions::default(),
+            )?;
+            // A dynamic filter must keep the residual even when the scan accepts it.
+            let pushed = fetch.is_none() && matches!(phase, FilterPushdownPhase::Pre);
+            assert!(matches!(
+                result.filters.as_slice(),
+                [PushedDown::Yes] | [PushedDown::No]
+            ));
+            assert_eq!(
+                matches!(result.filters.as_slice(), [PushedDown::Yes]),
+                pushed
+            );
+            assert_eq!(result.updated_node.is_some(), fetch.is_none());
+            let input = result.updated_node.unwrap_or(scan);
+            let plan: Arc<dyn ExecutionPlan> = if pushed {
+                input
+            } else {
+                Arc::new(FilterExec::try_new(Arc::clone(&filter), input)?)
+            };
+            // FETCH 1 selects 11, which the parent rejects. Filtering first would return 12.
+            let batches = collect(plan, ctx.task_ctx()).await?;
+            let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+            assert_eq!(rows, usize::from(fetch.is_none()));
+            for batch in batches {
+                assert_eq!(
+                    batch.column(0).as_ref(),
+                    &Int64Array::from(vec![12_i64; batch.num_rows()])
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_runtime_binding_outlives_the_provider_and_resets_after_execution()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (ctx, mut exec) = two_row_scan().await?;
     let runtimes = [
         ScanRuntimeBuilder::new().build(),
         ScanRuntimeBuilder::new().build(),

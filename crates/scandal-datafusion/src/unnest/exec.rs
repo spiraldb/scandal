@@ -317,7 +317,7 @@ impl ExecutionPlan for ScandalUnnestExec {
             Arc::clone(&self.schema),
             self.properties.eq_properties.clone(),
             self.out_partitions,
-            Arc::clone(&self.source),
+            self.source.reset_scan(),
             self.list_path.clone(),
             self.null_handling,
             self.parent_predicates.clone(),

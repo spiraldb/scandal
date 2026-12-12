@@ -1,6 +1,7 @@
 //! DataFusion 56 [`ExecutionPlan`] (`ScandalExec`) sharing a single `Arc<Scan>` and
 //! `Arc<SharedIoPump>` across all `P` DataFusion output partitions.
 
+use crate::rules::runtime_bloom::BoundSidecar;
 use scandal_tokio::ScanRuntime;
 use std::fmt;
 use std::sync::Arc;
@@ -37,7 +38,7 @@ use vortex_session::VortexSession;
 use crate::expr::{
     OpenTimeDynamicPruning, PushedPredicate, TranslatedFilter, contains_dynamic_filter,
     convert_dynamic_filter_to_vortex, extract_dynamic_field_ids, extract_open_time_dynamic_pruning,
-    remap_physical_expr_to_table, translate_physical_expr,
+    rebind_columns, remap_physical_expr_to_table, translate_physical_expr,
 };
 use crate::provider::{
     ScandalStorage, ScandalTable, ScandalTableConfig, build_schema_statistics, vortex_to_df_err,
@@ -168,9 +169,10 @@ impl ScandalExec {
         let metrics = ExecutionPlanMetricsSet::new();
         let streams = ScanStreams::new(&metrics);
 
-        // The external bloom index addresses absolute table rows. Hide it
-        // from both the optimizer and execution if offsets are provisional.
-        if config.vortex_bloom_index.is_some() && !table.plan().has_exact_row_count() {
+        // The external index addresses absolute table rows and field ordinals.
+        if let Some(index) = &config.vortex_bloom_index
+            && (!table.plan().has_exact_row_count() || !index.compatible_with(&table_schema))
+        {
             config.vortex_bloom_index = None;
         }
         let kv_cache = config
@@ -358,6 +360,32 @@ impl ScandalExec {
         &self.table_schema
     }
 
+    // Ordinal-only ordering and key probes need the same field at the
+    // requested position. Named predicates and projections can still rebind.
+    pub(crate) fn has_physical_column(&self, id: FieldId) -> bool {
+        if self.table.requires_rebinding(id) {
+            return false;
+        }
+        let Some(fields) = self.table.plan().dtype().as_struct_fields_opt() else {
+            return false;
+        };
+        let Some(logical) = self.table_schema.fields().get(id.0) else {
+            return false;
+        };
+        fields
+            .field_name(id.0)
+            .is_some_and(|physical| physical.as_ref() == logical.name().as_str())
+            && self
+                .vortex_session
+                .arrow()
+                .from_arrow_field(logical)
+                .is_ok_and(|ty| {
+                    fields
+                        .field_by_index(id.0)
+                        .is_some_and(|actual| actual == ty)
+                })
+    }
+
     /// Projected table column indices.
     #[must_use]
     pub fn projection(&self) -> &[usize] {
@@ -499,6 +527,13 @@ impl ScandalExec {
         ));
 
         let mut next = self.fresh_clone();
+        // Phase-one Top-K can move an already subscribed column to another slot.
+        for expr in &mut next.dynamic_filters {
+            *expr = rebind_columns(expr, &projected_schema, |slot| {
+                let table_col = self.projection.get(slot)?;
+                projection.iter().position(|col| col == table_col)
+            })?;
+        }
         next.projection = projection;
         next.projected_schema = projected_schema;
         next.col_perm = Arc::from(perm_vec);
@@ -598,6 +633,44 @@ impl ScandalExec {
         next.zone_sort_order = None;
         next.nested_field_masks = None;
         next
+    }
+
+    // DF treats any advertised fetch as tighten-able via with_fetch and
+    // may discard LocalLimit. A shared budget is not a limit per partition.
+    fn can_fuse_fetch(&self) -> bool {
+        self.output_partitions == 1 && self.can_limit_output()
+    }
+
+    pub(crate) fn with_shared_budget(&self, rows: usize) -> Option<Self> {
+        if self.order_mode != OrderMode::Unordered
+            || !self.can_limit_output()
+            || self.limit.is_some_and(|limit| limit <= rows)
+        {
+            return None;
+        }
+        let mut copy = self.fresh_clone();
+        copy.limit = Some(rows);
+        Some(copy)
+    }
+
+    fn can_limit_output(&self) -> bool {
+        !self.has_inexact_pushed_filter
+            && self.dynamic_filters.is_empty()
+            && !self
+                .ordered_sort_spec
+                .as_ref()
+                .is_some_and(|s| s.verify_intra_zone)
+    }
+
+    /// A new execution must not publish observations to the previous
+    /// plan, even when this scan is embedded inside a pushdown operator.
+    pub(crate) fn reset_scan(&self) -> Arc<Self> {
+        let mut fresh = self.fresh_clone();
+        fresh.runtime_bloom = self
+            .runtime_bloom
+            .as_ref()
+            .map(|attachment| Arc::new(attachment.reset()));
+        Arc::new(fresh)
     }
 
     fn fresh_clone(&self) -> Self {
@@ -702,7 +775,7 @@ impl ScandalExec {
             zone_cols.push(ord_spec.lead_col);
         }
         if let Some(ref rb) = self.runtime_bloom {
-            for col in rb.monitored_cols() {
+            for &col in rb.monitored_cols() {
                 if !zone_cols.contains(&col) {
                     zone_cols.push(col);
                 }
@@ -713,13 +786,9 @@ impl ScandalExec {
 
         let is_ordered_scan = self.ordered_sort_spec.is_some();
         let with_row_addr = self.with_row_address;
-        let runtime_bloom_opt = self.runtime_bloom.clone();
-        let vx_bloom_idx_opt = self.config.vortex_bloom_index.clone();
-        let has_runtime_bloom = runtime_bloom_opt.is_some() || vx_bloom_idx_opt.is_some();
-        let index_probes = runtime_bloom_opt
-            .as_ref()
-            .map_or_else(Default::default, |rb| rb.index_probes());
-        let one_zone = is_ordered_scan || has_runtime_bloom;
+        let one_zone = is_ordered_scan
+            || self.runtime_bloom.is_some()
+            || self.config.vortex_bloom_index.is_some();
 
         let base_table_dtype = self
             .vortex_session
@@ -744,11 +813,6 @@ impl ScandalExec {
                 all_preds.push(pred);
             }
         }
-        if let Some(ref rb) = runtime_bloom_opt {
-            for pred in rb.build_dynamic_predicates(&self.table_schema, &self.vortex_session) {
-                all_preds.push(pred);
-            }
-        }
         let mut proj_ids: Vec<FieldId> = self.projection.iter().copied().map(FieldId).collect();
         if with_row_addr {
             let n_tbl = self.table_schema.fields().len();
@@ -766,6 +830,11 @@ impl ScandalExec {
                 PushedPredicate::bind_conjunction(&all_preds, dtype).map_err(vortex_to_df_err)?;
             let compiled = if let Some(ref masks) = self.nested_field_masks {
                 Blueprint::compile_masks(dtype, filter, masks)
+            } else if dtype != &schema_fallback_dtype {
+                // Only the original table defines these ordinals. Bind
+                // named output fields against the discovered physical type.
+                let masks = proj_mask.to_field_masks(&schema_fallback_dtype);
+                Blueprint::compile_masks(dtype, filter, &masks)
             } else {
                 Blueprint::compile(dtype, filter, proj_mask.clone())
             }
@@ -865,9 +934,17 @@ impl ScandalExec {
                 zone_aggregation: false,
                 dict_cols: extra_dict_cols.to_vec(),
             });
-        if has_runtime_bloom {
-            file_request = file_request.with_index_probes(index_probes);
+        if let Some(attachment) = &self.runtime_bloom {
+            file_request = file_request.with_index_probes(attachment.index_probes());
         }
+        let sidecar = self.config.vortex_bloom_index.as_ref().map(|index| {
+            let counters = file_request.index_probes.get_or_insert_with(Arc::default);
+            Arc::new(BoundSidecar::new(
+                Arc::clone(index),
+                schema_fallback_dtype.clone(),
+                Arc::clone(counters),
+            ))
+        });
         let file_request = Arc::new(file_request);
         let footer_budget = self.config.lazy_footer_concurrency.max(1);
         // These consumers still need placed parts to order or decorate in
@@ -876,7 +953,7 @@ impl ScandalExec {
         let needs_parts = self.order_mode != OrderMode::Unordered
             || is_ordered_scan
             || self.zone_sort_order.is_some()
-            || vx_bloom_idx_opt.is_some()
+            || sidecar.is_some()
             || with_row_addr;
         if !needs_parts
             && let Some(root) = self.table.incremental_root()
@@ -894,16 +971,8 @@ impl ScandalExec {
                 io,
             });
         }
-        let planner = Arc::new(
-            FilePlanner::new(
-                Arc::clone(&file_request),
-                // A known table cardinality says nothing about how many
-                // metadata reads an individual file expansion will issue.
-                footer_budget,
-            )
-            .with_blooms(runtime_bloom_opt, vx_bloom_idx_opt),
-        );
-
+        let planner =
+            FilePlanner::new(Arc::clone(&file_request), footer_budget).with_sidecar(sidecar);
         let all_file_plans = planner.plan(self.table.plan(), &io).await?;
         let fallback_dtype = all_file_plans
             .first()
@@ -1132,7 +1201,7 @@ impl ExecutionPlan for ScandalExec {
     }
 
     fn reset_state(self: Arc<Self>) -> DFResult<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(self.fresh_clone()))
+        Ok(self.reset_scan())
     }
 
     fn repartitioned(
@@ -1161,14 +1230,7 @@ impl ExecutionPlan for ScandalExec {
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
-        if limit.is_some()
-            && (self.has_inexact_pushed_filter
-                || !self.dynamic_filters.is_empty()
-                || self
-                    .ordered_sort_spec
-                    .as_ref()
-                    .is_some_and(|s| s.verify_intra_zone))
-        {
+        if limit.is_some() && !self.can_fuse_fetch() {
             return None;
         }
         let mut copy = self.fresh_clone();
@@ -1177,7 +1239,7 @@ impl ExecutionPlan for ScandalExec {
     }
 
     fn fetch(&self) -> Option<usize> {
-        self.limit
+        self.limit.filter(|_| self.can_fuse_fetch())
     }
 
     fn gather_filters_for_pushdown(
@@ -1199,6 +1261,13 @@ impl ExecutionPlan for ScandalExec {
             return Ok(FilterPushdownPropagation::if_all(child_pushdown_result));
         }
 
+        // A parent predicate applies after this scan's fetch. Even an exact
+        // predicate could substitute a later row for an earlier rejected one.
+        if self.limit.is_some() {
+            return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
+                vec![PushedDown::No; child_pushdown_result.parent_filters.len()],
+            ));
+        }
         let mut updated = self.fresh_clone();
         let mut changed = false;
         let mut results = Vec::with_capacity(child_pushdown_result.parent_filters.len());
@@ -1206,20 +1275,17 @@ impl ExecutionPlan for ScandalExec {
         for item in child_pushdown_result.parent_filters {
             let expr = item.filter;
             if contains_dynamic_filter(&expr) {
-                if updated.limit.is_none()
-                    && remap_physical_expr_to_table(
-                        &expr,
-                        &updated.projection,
-                        updated.table_schema.as_ref(),
-                    )
-                    .is_some()
+                if remap_physical_expr_to_table(
+                    &expr,
+                    &updated.projection,
+                    updated.table_schema.as_ref(),
+                )
+                .is_some()
                 {
                     updated.dynamic_filters.push(expr);
                     changed = true;
-                    results.push(PushedDown::No);
-                } else {
-                    results.push(PushedDown::No);
                 }
+                results.push(PushedDown::No);
                 continue;
             }
 
@@ -1236,7 +1302,7 @@ impl ExecutionPlan for ScandalExec {
                     changed = true;
                     results.push(PushedDown::Yes);
                 }
-                TranslatedFilter::Inexact(pred) if updated.limit.is_none() => {
+                TranslatedFilter::Inexact(pred) => {
                     if !updated.pushed_predicates.contains(&pred) {
                         updated.pushed_predicates.push(pred);
                     }
@@ -1244,7 +1310,7 @@ impl ExecutionPlan for ScandalExec {
                     changed = true;
                     results.push(PushedDown::No);
                 }
-                TranslatedFilter::Inexact(_) | TranslatedFilter::Unsupported => {
+                TranslatedFilter::Unsupported => {
                     results.push(PushedDown::No);
                 }
             }

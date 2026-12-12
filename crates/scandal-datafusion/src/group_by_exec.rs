@@ -109,7 +109,7 @@ impl ScandalGroupByExec {
 
     fn fresh_clone(&self) -> Self {
         Self::new(
-            Arc::clone(&self.source),
+            self.source.reset_scan(),
             self.key_expr.clone(),
             self.key_col,
             Arc::clone(&self.key_referenced_cols),

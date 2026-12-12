@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use scandal::format::Layout;
-use scandal::plan::{AggRequest, LazyNode, Plan};
+use scandal::plan::{AggRequest, FieldId, LazyNode, Plan};
 
 use super::builder::vx_scalar_u64;
 
@@ -19,6 +19,8 @@ pub struct ScandalTable {
     root: TableRoot,
     formats: Arc<str>,
     may_have_deletes: bool,
+    /// Columns that at least one registered file must resolve by name or cast.
+    rebound: Arc<[FieldId]>,
 }
 
 /// A directory guarantees the declared type for each file it opens.
@@ -45,6 +47,7 @@ impl ScandalTable {
         Self {
             root: TableRoot::Prebound(plan),
             formats: Arc::from("scandal"),
+            rebound: Arc::default(),
             may_have_deletes,
         }
     }
@@ -57,6 +60,7 @@ impl ScandalTable {
         Self {
             root: TableRoot::Metadata(plan),
             formats: Arc::from("scandal"),
+            rebound: Arc::default(),
             may_have_deletes,
         }
     }
@@ -69,6 +73,15 @@ impl ScandalTable {
     #[must_use]
     pub fn from_node(node: Arc<dyn LazyNode>) -> Self {
         Self::new(Arc::new(Plan::Lazy(node)))
+    }
+
+    pub(super) fn with_rebound_columns(mut self, columns: Vec<FieldId>) -> Self {
+        self.rebound = columns.into();
+        self
+    }
+
+    pub(crate) fn requires_rebinding(&self, id: FieldId) -> bool {
+        self.rebound.binary_search(&id).is_ok()
     }
 
     /// Names the table's formats as plans print them (`"parquet+vortex"`).
@@ -92,6 +105,7 @@ impl ScandalTable {
         Self {
             root: TableRoot::Directory(layout),
             formats: Arc::from("scandal"),
+            rebound: Arc::default(),
             may_have_deletes: false,
         }
     }

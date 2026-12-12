@@ -716,7 +716,7 @@ impl ExecutionPlan for ScandalAggExec {
 
     fn reset_state(self: Arc<Self>) -> DFResult<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(Self::new(
-            Arc::clone(&self.source),
+            self.source.reset_scan(),
             self.mode,
             self.aggs.to_vec(),
             Arc::clone(&self.output_schema),

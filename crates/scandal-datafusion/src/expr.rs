@@ -119,15 +119,15 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::expr::BoundExpression;
 use vortex_array::kernel::SupportsFn;
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_buffer::BitBuffer;
 use vortex_datafusion::convert::{DefaultExpressionConverter, ExpressionConverter};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
-use vortex_expr::{
-    Expression, and_collect, get_item, lit, root, transform::replace as replace_expr,
-};
+use vortex_expr::traversal::{NodeExt, Transformed as VortexTransformed};
+use vortex_expr::{Expression, and_collect, get_item, lit, root};
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
@@ -339,7 +339,10 @@ fn try_translate_pure_col_in_list(
         .as_struct_fields_opt()?
         .field_by_index(col_id.0)?;
 
-    let mut scalars = Vec::with_capacity(in_list.list().len());
+    // Vortex normalizes the set, including duplicate build keys and
+    // contiguous integer ranges. Coerce each literal in the same pass.
+    let elem_dt = col_dtype.as_nonnullable();
+    let mut non_null_scalars = Vec::with_capacity(in_list.list().len());
     let mut exec_ctx = session.create_execution_ctx();
     for item in in_list.list() {
         let lit_expr = expr_any(item).downcast_ref::<PhysicalLiteral>()?;
@@ -347,22 +350,12 @@ fn try_translate_pure_col_in_list(
         if sv.is_null() {
             return None;
         }
-        let vx_sc = df_scalar_to_vortex_for_field(sv, field, &col_dtype, session, &mut exec_ctx)?;
-        scalars.push(vx_sc);
-    }
-    if scalars.is_empty() {
-        return None;
-    }
-
-    let elem_dt = col_dtype.as_nonnullable();
-    let mut non_null_scalars = Vec::with_capacity(scalars.len());
-    for sc in scalars {
-        let coerced = if sc.dtype() == &elem_dt {
+        let sc = df_scalar_to_vortex_for_field(sv, field, &col_dtype, session, &mut exec_ctx)?;
+        non_null_scalars.push(if sc.dtype() == &elem_dt {
             sc
         } else {
             sc.cast(&elem_dt).ok()?
-        };
-        non_null_scalars.push(coerced);
+        });
     }
     let needle = get_item(field.name().as_str(), root());
     let vx_expr = in_list_of_with_mode(
@@ -837,26 +830,33 @@ pub fn remap_physical_expr_to_table(
     projection: &[usize],
     table_schema: &Schema,
 ) -> Option<Arc<dyn PhysicalExpr>> {
-    let mut valid = true;
-    let transformed = Arc::clone(expr)
+    rebind_columns(expr, table_schema, |slot| projection.get(slot).copied()).ok()
+}
+
+/// Rewrite the input slots of a physical expression, retaining live
+/// subscriptions through DataFusion's `with_new_children` implementation.
+pub(crate) fn rebind_columns(
+    expr: &Arc<dyn PhysicalExpr>,
+    target: &Schema,
+    slot: impl Fn(usize) -> Option<usize>,
+) -> datafusion::common::Result<Arc<dyn PhysicalExpr>> {
+    Arc::clone(expr)
         .transform_down(|node| {
-            if let Some(col) = expr_any(&node).downcast_ref::<PhysicalColumn>() {
-                let Some(&table_idx) = projection.get(col.index()) else {
-                    valid = false;
-                    return Ok(Transformed::no(node));
-                };
-                let Some(field) = table_schema.fields().get(table_idx) else {
-                    valid = false;
-                    return Ok(Transformed::no(node));
-                };
-                let remapped: Arc<dyn PhysicalExpr> =
-                    Arc::new(PhysicalColumn::new(field.name(), table_idx));
-                return Ok(Transformed::yes(remapped));
-            }
-            Ok(Transformed::no(node))
+            let Some(col) = expr_any(&node).downcast_ref::<PhysicalColumn>() else {
+                return Ok(Transformed::no(node));
+            };
+            let index = slot(col.index())
+                .filter(|&i| i < target.fields().len())
+                .ok_or_else(|| {
+                    datafusion::common::DataFusionError::Plan(format!(
+                        "Missing input for physical column {col}"
+                    ))
+                })?;
+            let remapped: Arc<dyn PhysicalExpr> =
+                Arc::new(PhysicalColumn::new(target.field(index).name(), index));
+            Ok(Transformed::yes(remapped))
         })
-        .ok()?;
-    valid.then_some(transformed.data)
+        .map(|t| t.data)
 }
 
 /// Whether evaluating `expr` can never fail, so the scan may evaluate it on rows the host would
@@ -1371,17 +1371,26 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
             }
         }
 
-        let expr = if parts.is_empty() {
-            lit(true)
-        } else {
-            let mut combined = and_collect(parts).unwrap_or_else(|| lit(true));
-            for (idx, c) in self.cols.iter().enumerate() {
-                let col_expr = get_item(self.table_schema.field(c.0).name().as_str(), root());
-                let input_expr = get_item(input_field_name(idx), root());
-                combined = replace_expr(combined, &col_expr, input_expr);
-            }
-            combined
-        };
+        // Bind all table names simultaneously. Sequential replacements
+        // alias a real column named "0" with the first dynamic input.
+        let expr = and_collect(parts)
+            .unwrap_or_else(|| lit(true))
+            .transform_down(|node| {
+                if let Some(name) = node.as_opt::<GetItem>()
+                    && node.child(0).is_root()
+                    && let Some(slot) = self
+                        .cols
+                        .iter()
+                        .position(|c| self.table_schema.field(c.0).name().as_str() == name.as_ref())
+                {
+                    return Ok(VortexTransformed::yes(get_item(
+                        input_field_name(slot),
+                        root(),
+                    )));
+                }
+                Ok(VortexTransformed::no(node))
+            })?
+            .into_inner();
         find_between(expr.bind(scope)?)
     }
 }
@@ -1434,6 +1443,9 @@ pub(crate) fn convert_dynamic_filter_to_vortex(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::Int32Array;
+    use scandal::compile::{Blueprint, MembershipClause};
+
     use vortex::VortexSessionDefault;
     use vortex_array::arrays::bool::BoolArrayExt;
     use vortex_array::arrays::{BoolArray, StructArray};
@@ -1443,6 +1455,67 @@ mod tests {
     use vortex_array::{IntoArray, VortexSessionExecute};
     use vortex_buffer::BufferAllocatorRef;
     use vortex_expr::ArrayExprExt;
+
+    #[test]
+    fn numeric_column_name_does_not_alias_a_dynamic_input() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("0", DataType::Int32, false),
+        ]));
+        let session = VortexSession::default();
+        let dtype = session.arrow().from_arrow_schema(&schema)?;
+        let keys: Vec<Arc<dyn PhysicalExpr>> = vec![
+            Arc::new(PhysicalColumn::new("a", 0)),
+            Arc::new(PhysicalColumn::new("0", 1)),
+        ];
+        let comparison = |idx: usize, value| -> Arc<dyn PhysicalExpr> {
+            Arc::new(PhysicalBinaryExpr::new(
+                Arc::clone(&keys[idx]),
+                Operator::Eq,
+                Arc::new(PhysicalLiteral::new(ScalarValue::Int32(Some(value)))),
+            ))
+        };
+        let current = Arc::new(PhysicalBinaryExpr::new(
+            comparison(0, 7),
+            Operator::And,
+            comparison(1, 9),
+        ));
+        let dynamic: Arc<dyn PhysicalExpr> =
+            Arc::new(DynamicFilterPhysicalExpr::new(keys, current));
+        let pred = convert_dynamic_filter_to_vortex(&dynamic, &[0, 1], &schema, &schema, &session)
+            .ok_or("missing dynamic expression")?;
+        let snapshot = Blueprint::snapshot_dynamic_expr(&pred.bind(&dtype)?);
+        let clauses = MembershipClause::extract_all(&snapshot);
+        assert_eq!(clauses.len(), 2);
+        assert_eq!(clauses[0].column, FieldId(0));
+        assert_eq!(clauses[1].column, FieldId(1));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_build_rows_produce_one_probe_per_distinct_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session = VortexSession::default();
+        let schema = Schema::new(vec![Field::new("key", DataType::Int32, false)]);
+        let dtype = session.arrow().from_arrow_schema(&schema)?;
+        let keys = Int32Array::from_iter_values((0..20_000).map(|i| 2 * (i % 3)));
+        let list: Arc<dyn PhysicalExpr> = Arc::new(PhysicalInListExpr::try_new_from_array(
+            Arc::new(PhysicalColumn::new("key", 0)),
+            Arc::new(keys),
+            false,
+            &schema,
+        )?);
+        let Some(TranslatedFilter::Exact(pred)) =
+            try_translate_pure_col_in_list(&list, &schema, &dtype, &session)
+        else {
+            return Err("lost exact IN filter".into());
+        };
+        let clauses = MembershipClause::extract_all(&pred.bind(&dtype)?);
+        assert_eq!(clauses.len(), 1);
+        assert_eq!(clauses[0].literals.len(), 3);
+        Ok(())
+    }
 
     fn eval_decimal4_2_filter(
         pred: &PushedPredicate,
