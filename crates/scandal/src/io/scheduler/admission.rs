@@ -22,19 +22,35 @@ pub struct IoAdmission {
     pub retained_bytes: usize,
 }
 
+#[derive(PartialEq, Eq)]
+enum Commitment {
+    Pending,
+    Resident,
+}
+
 impl IoScheduler {
     /// A hint only. Demand can race this lookup and always joins through flush.
     pub(crate) fn read_is_committed(&self, request: IoRequest) -> bool {
-        let Some(shard) = self.shard(request.target.object) else {
-            return false;
-        };
+        self.commitment(request).is_some()
+    }
+
+    /// Check availability without slicing or realigning a buffer. Ordinary
+    /// demand still handles any eviction between this check and consumption.
+    pub(crate) fn read_is_resident(&self, request: IoRequest) -> bool {
+        self.commitment(request) == Some(Commitment::Resident)
+    }
+
+    fn commitment(&self, request: IoRequest) -> Option<Commitment> {
+        let shard = self.shard(request.target.object)?;
         let read = request.target.read.resolve_suffix(shard.object_len());
         let index = shard.sub_shard_for_read(read);
         let demand = shard.sub_shards[index].demand.lock();
         let key = (read, request.placement());
-        match demand.entries.get(&key) {
-            Some(entry) => !matches!(entry.state, EntryState::Wanted { seed_key: None }),
-            None => CoalescedSlab::lookup(&demand.gap_slabs, key).is_some(),
+        match demand.entries.get(&key).map(|entry| &entry.state) {
+            Some(EntryState::Wanted { seed_key: None }) => None,
+            Some(EntryState::Held { .. }) => Some(Commitment::Resident),
+            Some(_) => Some(Commitment::Pending),
+            None => CoalescedSlab::lookup(&demand.gap_slabs, key).map(|_| Commitment::Resident),
         }
     }
 

@@ -9,7 +9,7 @@ use vortex_error::vortex_err;
 
 use crate::budget::DetachPolicy;
 
-use crate::io::scope::IoScope;
+use crate::io::scope::{FetchAdmission, IoScope};
 use crate::io::session::{CompletionSink, Destination, IoSession};
 use crate::io::types::{ByteRead, IoIntent, MemoryPlacement, Priority};
 
@@ -40,7 +40,7 @@ impl IoScheduler {
 
         let scope_id = session.scope_id();
         let session_id = session.id();
-        let optional = scope.prefetch_only;
+        let optional = scope.admission != FetchAdmission::Normal;
         let mut withdrawn = Vec::new();
         let (released, orphaned) = self.withdraw_targets(session.releasing.drain(..), |entry| {
             entry.remove_scope(scope_id, &mut withdrawn)
@@ -87,16 +87,31 @@ impl IoScheduler {
                 let mut deferred = DeferredCacheDrops::default();
                 // The slot guard can outlive unregistration. Either the drain will see
                 // our fetches under this lock, or we must reject them here.
-                let Some((shard, live_demand)) = shard_opt.and_then(|shard| {
+                let live = shard_opt.and_then(|shard| {
                     let demand = shard.sub_shards[sub_idx].demand.lock();
                     (!demand.retired).then_some((shard, demand))
+                });
+                let registered = live.is_some();
+                let Some((shard, live_demand)) = live.filter(|_| {
+                    // Record the same suffix resolution used by this publication,
+                    // even if the object length changes before withdrawal.
+                    let key = (run_end - run_start == 1).then(|| {
+                        let req = session.flushing[run_start].0;
+                        (req.target.read.resolve_suffix(object_len), req.placement())
+                    });
+                    scope.record_touched(obj_id, key)
                 }) else {
+                    let error = Arc::new(if registered {
+                        vortex_err!("I/O scope {:?} cancelled", scope_id)
+                    } else {
+                        vortex_err!("Unregistered ObjectId {:?}", obj_id)
+                    });
                     for (req, batch_opt) in session.flushing[run_start..run_end].iter_mut() {
                         if req.intent.delivers_completion() {
                             immediate_hits.push((
                                 req.request_id,
                                 batch_opt.take_batch(),
-                                Err(Arc::new(vortex_err!("Unregistered ObjectId {:?}", obj_id))),
+                                Err(Arc::clone(&error)),
                             ));
                         }
                     }
@@ -107,11 +122,8 @@ impl IoScheduler {
                 {
                     let mut demand = live_demand;
                     let had_cache = demand.has_host_cache();
-                    // Publish interest under the demand lock. A concurrent scope
-                    // clear either drains this insertion or leaves it tracked
-                    // for a later clear, including runs in different stripes.
-                    scope.record_touched(obj_id);
                     let run_len = run_end - run_start;
+                    let mut subscribed = 0;
                     let has_coalesce = shard.spec.coalesce.is_some();
                     demand.entries.reserve(run_len);
 
@@ -119,8 +131,10 @@ impl IoScheduler {
                         let req = *req_ref;
                         let placement = req.placement();
                         if matches!(req.intent, IoIntent::Prefetch)
-                            && let Some(budget) = &self.budget
-                            && !budget.allows_prefetch_for(req.target.read.len(), placement)
+                            && (scope.admission == FetchAdmission::ExistingOnly
+                                || self.budget.as_ref().is_some_and(|budget| {
+                                    !budget.allows_prefetch_for(req.target.read.len(), placement)
+                                }))
                         {
                             continue;
                         }
@@ -143,16 +157,19 @@ impl IoScheduler {
                         };
                         let fetch_priority =
                             seed_priority.filter(|_| req.intent.delivers_completion());
-                        let subscriber = |priority, batch| FetchWaiter {
-                            priority,
-                            alignment: req_align,
-                            session_id,
-                            scope_id,
-                            request_id: req.request_id,
-                            sink: match batch {
-                                Some((batch, slot)) => CompletionSink::Batch { batch, slot },
-                                None => CompletionSink::Inbox(Arc::clone(&session.inbox)),
-                            },
+                        let mut subscriber = |priority, batch| {
+                            subscribed += 1;
+                            FetchWaiter {
+                                priority,
+                                alignment: req_align,
+                                session_id,
+                                scope_id,
+                                request_id: req.request_id,
+                                sink: match batch {
+                                    Some((batch, slot)) => CompletionSink::Batch { batch, slot },
+                                    None => CompletionSink::Inbox(Arc::clone(&session.inbox)),
+                                },
+                            }
                         };
 
                         let Demand {
@@ -173,7 +190,8 @@ impl IoScheduler {
                             }
                             let bytes = norm_read.len();
                             let limit = self.limits.in_flight_bytes;
-                            if (limit == 0 || bytes <= limit)
+                            if scope.admission != FetchAdmission::ExistingOnly
+                                && (limit == 0 || bytes <= limit)
                                 && self.budget.as_ref().is_none_or(|budget| {
                                     budget.allows_prefetch_for(bytes, placement)
                                 })
@@ -336,6 +354,13 @@ impl IoScheduler {
                             );
                         }
                     }
+                    // Publish once per run before another driver can take
+                    // the sinks. Immediate hits never acquired a waiter.
+                    if subscribed != 0 {
+                        self.pending_fetches
+                            .0
+                            .fetch_add(subscribed, Ordering::Release);
+                    }
                     self.cache_transition(shard, sub_idx, had_cache, demand.has_host_cache());
                     shard.update_seed_masks(
                         sub_idx,
@@ -367,6 +392,6 @@ impl IoScheduler {
         } else if newly_formable {
             self.notify_driver();
         }
-        Self::cancel_withdrawn(scope_id, withdrawn);
+        self.cancel_withdrawn(scope_id, withdrawn);
     }
 }

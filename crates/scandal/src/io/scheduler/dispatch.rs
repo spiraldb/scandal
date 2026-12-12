@@ -137,7 +137,7 @@ impl IoScheduler {
                     && limit != 0
                     && offer.seed.key.0.len() > limit
                 {
-                    Self::decline_hint(
+                    self.decline_hint(
                         &mut demand,
                         offer.seed.key,
                         &mut rejected_inboxes,
@@ -168,7 +168,7 @@ impl IoScheduler {
                             break;
                         }
                         Admission::DeclineHint => {
-                            Self::decline_hint(
+                            self.decline_hint(
                                 &mut demand,
                                 offer.seed.key,
                                 &mut rejected_inboxes,
@@ -180,7 +180,7 @@ impl IoScheduler {
                             let key = offer.seed.key;
                             if let Some(entry) = demand.entries.remove(&key) {
                                 demand.remove_wanted(key);
-                                Self::queue_rejected_fetches(
+                                self.queue_rejected_fetches(
                                     entry.fetches,
                                     &Err(Arc::new(error)),
                                     &mut rejected_inboxes,
@@ -249,6 +249,7 @@ impl IoScheduler {
     /// A declined seed can still be a passive coalescing target. Only
     /// subscribers need a terminal response, delivered after unlocking.
     fn decline_hint(
+        &self,
         demand: &mut Demand,
         key: DemandKey,
         inboxes: &mut SessionDeliveries,
@@ -265,7 +266,7 @@ impl IoScheduler {
                     .iter()
                     .all(|fetch| fetch.priority == Priority::Prefetch)
             );
-            Self::queue_rejected_fetches(
+            self.queue_rejected_fetches(
                 entry.fetches.drain(..),
                 &Err(Arc::new(vortex_err!("optional I/O declined"))),
                 inboxes,
@@ -279,12 +280,15 @@ impl IoScheduler {
     }
 
     pub(super) fn queue_rejected_fetches(
+        &self,
         fetches: impl IntoIterator<Item = FetchWaiter>,
         shared_err: &SharedVortexResult<BufferHandle>,
         per_session_deliveries: &mut SessionDeliveries,
         per_batch_deliveries: &mut BatchDeliveries,
     ) {
+        let mut rejected = 0;
         for fw in fetches {
+            rejected += 1;
             match fw.sink {
                 CompletionSink::Inbox(inbox) => {
                     if let Some((_, _, list)) = per_session_deliveries
@@ -323,5 +327,6 @@ impl IoScheduler {
                 }
             }
         }
+        self.settle_fetches(rejected);
     }
 }

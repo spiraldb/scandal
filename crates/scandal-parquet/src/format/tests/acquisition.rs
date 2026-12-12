@@ -74,6 +74,13 @@ fn write_keys(keys: UInt64Array, group_rows: usize) -> VortexResult<Bytes> {
     Ok(Bytes::from(out))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Timing {
+    Immediate,
+    Delayed,
+    PageFirst,
+}
+
 #[derive(Default)]
 struct Trace {
     payload: Vec<u64>,
@@ -89,14 +96,14 @@ impl Trace {
         bytes: Bytes,
         dispatched: impl FnMut(Range<u64>),
     ) -> VortexResult<Self> {
-        Self::drive_timed(scan, object, bytes, false, dispatched)
+        Self::drive_timed(scan, object, bytes, Timing::Immediate, dispatched)
     }
 
     fn drive_timed(
         scan: &Scan,
         object: ObjectId,
         bytes: Bytes,
-        delay_first: bool,
+        timing: Timing,
         mut dispatched: impl FnMut(Range<u64>),
     ) -> VortexResult<Self> {
         let driver = MemoryObjectDriver::new();
@@ -104,6 +111,7 @@ impl Trace {
         let mut worker = scan.worker();
         let mut ctx = scan.session().create_execution_ctx();
         let mut trace = Self::default();
+        let mut held = None;
         let mut reads = Vec::new();
         for _ in 0..1024 {
             let mut repoll = match worker.step()? {
@@ -116,14 +124,32 @@ impl Trace {
                     trace.payload.extend_from_slice(values.as_slice::<u64>());
                     true
                 }
-                Progress::Done => return Ok(trace),
+                Progress::Done => {
+                    if timing == Timing::PageFirst {
+                        let (id, result) =
+                            held.ok_or_else(|| vortex_err!("missing pending Bloom read"))?;
+                        let io = scan.scheduler();
+                        assert!(io.retire_if_unused(id));
+                        assert_eq!(io.admission().submitted_reads, 1);
+                        let bloom = &trace.reads[0];
+                        assert_eq!(
+                            io.in_flight_bytes(),
+                            usize::try_from(bloom.end - bloom.start)?
+                        );
+                        io.complete(id, result);
+                        assert_eq!(io.in_flight_bytes(), 0);
+                        assert!(matches!(worker.step()?, Progress::Done));
+                        assert_eq!(io.take_reads(32, &mut reads), 0);
+                    }
+                    return Ok(trace);
+                }
                 Progress::Blocked(waiter) => waiter.has_advanced(),
                 Progress::Yield => true,
             };
             scan.scheduler().take_reads(32, &mut reads);
             trace.rounds += usize::from(!reads.is_empty());
             if trace.reads.is_empty() && !reads.is_empty() {
-                if delay_first {
+                if timing != Timing::Immediate {
                     // Allow an idle turn to arm speculation and one to issue it.
                     for _ in 0..2 {
                         if !repoll {
@@ -152,7 +178,12 @@ impl Trace {
                 let result = driver
                     .execute_read_sync(read)
                     .ok_or_else(|| vortex_err!("missing Parquet object"))?;
-                scan.scheduler().complete(id, result);
+                if timing == Timing::PageFirst && trace.reads.len() == 1 {
+                    // Hold the first physical read through Done, including payload I/O.
+                    held = Some((id, result));
+                } else {
+                    scan.scheduler().complete(id, result);
+                }
             }
         }
         vortex_bail!("worker stalled while scanning cold Parquet metadata")

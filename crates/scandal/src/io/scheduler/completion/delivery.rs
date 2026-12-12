@@ -30,9 +30,16 @@ enum Member {
 }
 
 #[derive(Default)]
-pub(super) struct Deliveries(SmallVec<[(Member, Waiters); 2]>);
+pub(super) struct Deliveries {
+    members: SmallVec<[(Member, Waiters); 2]>,
+    fetches: usize,
+}
 
 impl Deliveries {
+    pub(super) fn fetch_count(&self) -> usize {
+        self.fetches
+    }
+
     /// A speculative neighbor can extend a physical read past the available
     /// bytes, or shift its base relative to a late device subscriber. Only
     /// retry the required waiters that cannot consume the original result.
@@ -86,7 +93,8 @@ impl Deliveries {
                 retain: entry.has_consumers(),
             },
         };
-        self.0.push((member, fetches));
+        self.fetches += fetches.len();
+        self.members.push((member, fetches));
     }
 
     pub(super) fn finish(self, physical: ByteRead, result: SharedVortexResult<ReadResult>) {
@@ -94,8 +102,8 @@ impl Deliveries {
         let mut batches = BatchDeliveries::new();
         let mut session_index = FxHashMap::default();
         let mut batch_index = FxHashMap::default();
-        let members = self.0.len();
-        for (source, waiters) in self.0 {
+        let members = self.members.len();
+        for (source, waiters) in self.members {
             let member = match (source, &result) {
                 (_, Err(err)) => Err(Arc::clone(err)),
                 // A late join may have increased the required host alignment

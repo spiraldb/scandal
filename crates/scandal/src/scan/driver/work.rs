@@ -56,7 +56,7 @@ impl Work {
     pub(in crate::scan) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.telemetry.mark_cancelled_early();
-        self.io_scope.clear();
+        self.io_scope.cancel_group();
         if let Some(segments) = self.output.segments() {
             segments.cancel();
         }
@@ -77,7 +77,7 @@ impl Work {
         config: WorkConfig,
         binding_error: Option<&'static str>,
     ) -> Self {
-        let scope = scheduler.scope();
+        let scope = scheduler.scope().with_cancellation_group();
         let io_scope = Arc::new(match config.object_binding {
             Some(binding) => scope.with_object_binding(binding),
             None => scope,

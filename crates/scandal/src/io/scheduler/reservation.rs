@@ -49,6 +49,14 @@ impl ReadSlots {
         Self::can_claim(self.state.load(Ordering::Acquire), shard)
     }
 
+    pub(super) fn remaining(&self, shard: &ObjectShard) -> usize {
+        let state = self.state.load(Ordering::Acquire);
+        if !Self::can_claim(state, shard) {
+            return 0;
+        }
+        shard.spec.concurrency.min(Self::COUNT as usize) - (state & Self::COUNT) as usize
+    }
+
     // Before parking a seed off-queue, publish its mask to a racing release.
     // Either we see its freed slot here or its fetch_sub acquires our mask.
     pub(super) fn should_requeue(&self, shard: &ObjectShard) -> bool {

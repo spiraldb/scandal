@@ -108,6 +108,10 @@ impl Pool {
             .unwrap_or(bytes)
     }
 
+    pub(super) fn can_cache_segment(&self, bytes: usize) -> bool {
+        bytes <= self.capacity() / 2
+    }
+
     pub(super) fn reserve(
         &self,
         bytes: usize,
@@ -115,7 +119,7 @@ impl Pool {
         accountant: Option<&dyn HostMemoryAccountant>,
         queue: &WaitQueue,
     ) -> Result<bool, Denied> {
-        if claim == Claim::Cache && bytes > self.capacity() / 2 {
+        if claim == Claim::Cache && !self.can_cache_segment(bytes) {
             return Ok(false);
         }
         let Some(host) = accountant else {

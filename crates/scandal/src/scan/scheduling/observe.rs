@@ -19,6 +19,7 @@ pub struct EvidencePrice {
     pub profile: ObjectLatencyProfile,
     pub independent_work: bool,
     pub candidate: Option<ReadTarget>,
+    pub complete_input: bool,
     /// Estimated room for the probe after allowing for the candidate page.
     pub probe_headroom: Option<usize>,
 }
@@ -30,6 +31,7 @@ impl From<Opportunity> for EvidencePrice {
             profile: offer.profile,
             independent_work: offer.independent_work,
             candidate: offer.overlap.map(|read| read.target),
+            complete_input: offer.complete_input,
             probe_headroom: offer.probe_headroom,
         }
     }
@@ -64,6 +66,11 @@ pub enum EvidenceEvent {
     ZonesEvaluated {
         id: u64,
         satisfaction: bool,
+    },
+    /// The input is available. Retire this pending optimization and keep its residual.
+    InputReady {
+        id: u64,
+        target: ReadTarget,
     },
     ProbeStarted {
         id: u64,

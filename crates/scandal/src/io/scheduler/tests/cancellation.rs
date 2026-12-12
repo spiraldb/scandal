@@ -16,6 +16,127 @@ use crate::io::types::{ByteRead, IoIntent, IoLimits, Priority, ReadResult, ReadT
 use super::CountWaker;
 
 #[test]
+fn useful_io_follows_live_members_while_credit_follows_acknowledgement() {
+    let io = Arc::new(IoScheduler::new(IoLimits::new(128, 2), None));
+    let object = io.register(ObjectSpec::object_storage("coalesced", Some(64)));
+    let target = |offset| ReadTarget::new(object, ByteRead::range(offset, 8));
+    let subscribe = |offset, intent| {
+        let scope = io.scope();
+        let mut session = scope.session();
+        let _ = session.submit(target(offset), intent);
+        scope.flush(&mut session);
+        scope
+    };
+    let fetch = IoIntent::Fetch(Priority::Demand);
+    let left = subscribe(0, fetch);
+    let passive = subscribe(16, IoIntent::Announce);
+    let right = subscribe(56, fetch);
+    let mut reads = Vec::new();
+    assert_eq!(io.take_reads(2, &mut reads), 1);
+    assert_eq!(reads[0].read, ByteRead::range(0, 64));
+    drop(left);
+    assert!(io.has_live_io());
+    drop(right);
+    assert!(!io.has_live_io());
+    assert_eq!(io.in_flight_bytes(), 64);
+    let a = subscribe(16, fetch);
+    let b = subscribe(16, fetch);
+    assert!(io.has_live_io());
+    drop(a);
+    assert!(io.has_live_io());
+    drop(b);
+    assert!(!io.has_live_io());
+    drop(passive);
+    let hint = subscribe(0, IoIntent::Prefetch);
+    assert!(!io.has_live_io());
+    let pending = subscribe(0, fetch);
+    assert!(io.has_live_io());
+    assert!(io.unregister(object));
+    assert!(!io.has_live_io());
+    drop(hint);
+    drop(pending);
+    assert_eq!(io.in_flight_bytes(), 64);
+    io.complete(
+        reads[0].id,
+        Err(Arc::new(vortex_error::vortex_err!("cancelled"))),
+    );
+    assert_eq!(io.in_flight_reads(), 0);
+    assert!(!io.has_live_io());
+}
+
+#[test]
+fn cancelling_a_scan_settles_nested_fetches_before_or_after_flush() {
+    for flushed in [true, false] {
+        let io = Arc::new(IoScheduler::default());
+        let object = io.register(ObjectSpec::nvme("nested", Some(64)));
+        let root = io.scope().with_cancellation_group();
+        let child = root.speculative_child().child();
+        let target = ReadTarget::new(object, ByteRead::range(0, 64));
+        let mut session = child.session();
+        let mut builder = ReadBatchBuilder::with_capacity(1);
+        builder.add_fetch(target);
+        let batch = session.submit_batch(builder, Priority::Demand);
+        if flushed {
+            child.flush(&mut session);
+        }
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let waker = CountWaker::build(&wakes);
+        let mut cx = Context::from_waker(&waker);
+        let mut wait = pin!(batch.wait());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        root.cancel_group();
+        if !flushed {
+            child.flush(&mut session);
+        }
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(matches!(wait.poll(&mut cx), Poll::Ready(Err(_))));
+        let late = child.child();
+        let mut session = late.session();
+        let _ = session.submit(target, IoIntent::Fetch(Priority::Demand));
+        late.flush(&mut session);
+        let mut done = Vec::new();
+        assert_eq!(session.poll_completions(&mut done), 1);
+        assert!(done[0].result.is_err());
+        assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
+    }
+}
+
+#[test]
+fn joining_a_withdrawn_fetch_never_seeds_another_transfer() {
+    for passive in [false, true] {
+        let io = Arc::new(IoScheduler::default());
+        let object = io.register(ObjectSpec::object_storage("withdrawn", Some(64)));
+        let page = ReadTarget::new(object, ByteRead::range(0, 64));
+        let owner = io.scope();
+        let mut active = owner.session();
+        let _ = active.submit(page, IoIntent::Fetch(Priority::Demand));
+        owner.flush(&mut active);
+        let scan = io.scope();
+        if passive {
+            let mut session = scan.session();
+            let _ = session.submit(page, IoIntent::Announce);
+            scan.flush(&mut session);
+        }
+
+        let subscriber = scan.subscribing_child();
+        let mut session = subscriber.session();
+        let mut builder = ReadBatchBuilder::with_capacity(1);
+        builder.add_fetch_retained(page, true);
+        let batch = session.submit_batch(builder, Priority::Prefetch);
+        assert_eq!(io.admission().queued_reads, 1);
+        owner.clear();
+        assert!(
+            !io.has_live_io(),
+            "stale dispatch tickets cannot hide latency"
+        );
+        subscriber.flush(&mut session);
+        assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+        assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
+        assert_eq!(io.admission(), Default::default());
+    }
+}
+
+#[test]
 fn dropping_scope_wakes_owned_batch_before_dispatch() {
     for flushed in [true, false] {
         let sched = Arc::new(IoScheduler::default());

@@ -905,15 +905,18 @@ fn orphan_retirement_detaches_only_unused_reads_until_acknowledged() {
     assert_eq!(sched.take_reads(1, &mut issued), 1);
     let old = issued[0].id;
     first.clear();
+    assert!(!sched.has_live_io());
     let second = sched.scope();
     let mut b = second.session();
     let _ = b.submit(target, intent);
     second.flush(&mut b);
+    assert!(sched.has_live_io());
     assert!(!sched.retire_if_unused(old));
     let epoch = sched.orphan_epoch();
     second.clear();
     assert_ne!(epoch, sched.orphan_epoch());
     assert!(sched.retire_if_unused(old));
+    assert!(!sched.has_live_io());
     assert_eq!(sched.in_flight_bytes(), 64);
 
     let third = sched.scope();

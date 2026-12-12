@@ -1,11 +1,55 @@
 use super::*;
+use crate::budget::SegmentBudget;
 use crate::format::ScanRequest;
 use crate::io::{
-    ByteRead, DeviceId, IoLimits, IoRequestId, IoScheduler, MemoryPlacement, ObjectSpec, ReadTarget,
+    ByteRead, DeviceId, IoLimits, IoRequestId, IoScheduler, MemoryPlacement, ObjectSpec,
+    ReadResult, ReadTarget,
 };
 use crate::plan::{FieldTable, col, gt, lit};
 use crate::scan::{OrderMode, Scan};
+use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{Nullability, PType};
+use vortex_buffer::ByteBuffer;
+
+#[test]
+fn race_needs_free_bytes_and_two_object_slots() {
+    for (retained, slots, expected) in [(2047, 2, true), (2048, 2, false), (2047, 1, false)] {
+        let scheduler = Arc::new(IoScheduler::new(
+            IoLimits::new(8192, 2),
+            Some(SegmentBudget::new(8192)),
+        ));
+        let other = scheduler.register(ObjectSpec::object_storage("s3://other", Some(4096)));
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let _ = session.submit(
+            ReadTarget::new(other, ByteRead::range(0, retained)),
+            IoIntent::Prefetch,
+        );
+        scope.flush(&mut session);
+        let mut reads = Vec::new();
+        assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+        let page = BufferHandle::new_host(ByteBuffer::full(0, retained as usize));
+        scheduler.complete(reads[0].id, Ok(ReadResult::new(page, None)));
+        assert_eq!(scheduler.admission().retained_bytes, retained as usize);
+
+        let mut spec = ObjectSpec::object_storage("s3://key", Some(8192));
+        spec.concurrency = slots;
+        let object = scheduler.register(spec);
+        let key = IoRequest::new(
+            IoRequestId(0),
+            ReadTarget::new(object, ByteRead::range(0, 4096)),
+            IoIntent::Fetch(Priority::Demand),
+        );
+        let mut offer = Opportunity::test(4096, true);
+        offer.overlap = Some(key);
+        offer.price_race(&scheduler, Some(1));
+        assert_eq!(
+            offer.race(1),
+            expected.then_some(key),
+            "retained={retained} slots={slots}"
+        );
+    }
+}
 
 #[derive(Debug)]
 struct ColdFields {
@@ -68,13 +112,13 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
         OrderMode::Unordered,
     );
     let worker = scan.worker();
+    let live = RowSet::from_range(5..7);
+    let lease = |reads, exact| Lease::new(0..20, live.clone(), Arc::new(plan(reads, exact)));
     let price = |read, exact, expr: &BoundExpression| {
         worker.opportunity(
-            &plan([read; 2], exact),
-            None,
-            &RowSet::from_range(5..7),
-            &ColMask::all(),
-            Some(expr),
+            &lease([read; 2], exact),
+            &live,
+            FilterInput::Root(expr, &ColMask::all()),
         )
     };
 
@@ -83,6 +127,13 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     assert_eq!(estimate.cold_bytes, 1024);
     assert!(estimate.overlap.is_none());
     assert_eq!(price(read, true, &filter).overlap, Some(read));
+    assert!(price(read, true, &filter).complete_input);
+
+    let mut nested = lease([read; 2], true);
+    nested.lease_evidence.speculative = Some(Arc::new(scheduler.scope()));
+    let occupied = worker.opportunity(&nested, &live, FilterInput::Root(&filter, &ColMask::all()));
+    assert_eq!(occupied.cold_bytes, 1024);
+    assert!(occupied.overlap.is_none());
 
     // Either order exposes the smaller page. Capacity changes should
     // change its price without forcing projection or a second preview.
@@ -90,17 +141,16 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     wide.target.read = ByteRead::range(1536, 2048);
     for pair in [[wide, read], [read, wide]] {
         let mut offer = worker.opportunity(
-            &plan(pair, true),
-            None,
-            &RowSet::from_range(5..7),
-            &ColMask::all(),
-            Some(&filter),
+            &lease(pair, true),
+            &live,
+            FilterInput::Root(&filter, &ColMask::all()),
         );
         offer.price_race(&scheduler, Some(2));
         assert_eq!(offer.race(1), None);
         offer.price_race(&scheduler, Some(1));
         assert_eq!(offer.race(1), Some(read));
         assert_eq!(offer.cold_bytes, 3072);
+        assert!(!offer.complete_input);
     }
 
     let missing = DType::struct_(

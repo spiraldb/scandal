@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustc_hash::FxHashMap;
+use smallvec::{SmallVec, smallvec};
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{SharedVortexResult, vortex_err};
@@ -241,6 +242,7 @@ impl IoScheduler {
             if let Some(cache) = &mut retention {
                 cache.publish_slab(self, &mut demand);
             }
+            self.settle_fetches(deliveries.fetch_count());
             self.cache_transition(&shard, sub_idx, had_cache, demand.has_host_cache());
             shard.update_seed_masks(
                 sub_idx,
@@ -257,20 +259,36 @@ impl IoScheduler {
         deliveries.finish(group.physical_read, result);
     }
 
-    pub(crate) fn drop_scope(&self, scope_id: ScopeId, objects: &[ObjectId]) {
+    pub(in crate::io) fn drop_scope(
+        &self,
+        scope_id: ScopeId,
+        objects: impl IntoIterator<Item = ObjectId>,
+        exact: Option<DemandKey>,
+    ) {
         let mut withdrawn = Vec::new();
         let mut released = false;
         let mut orphaned = false;
         {
-            for &obj_id in objects {
+            for obj_id in objects {
                 let Some(shard) = self.shard(obj_id) else {
                     continue;
                 };
-                for (index, sub) in shard.sub_shards.iter().enumerate() {
+                let stripes = match exact {
+                    Some((read, _)) => {
+                        let index = shard.sub_shard_for_read(read);
+                        index..index + 1
+                    }
+                    None => 0..shard.sub_shards.len(),
+                };
+                for index in stripes {
+                    let sub = &shard.sub_shards[index];
                     let mut deferred = DeferredCacheDrops::default();
                     let mut demand = sub.demand.lock();
                     let had_cache = demand.has_host_cache();
-                    let keys: Vec<DemandKey> = demand.entries.keys().copied().collect();
+                    let keys: SmallVec<[DemandKey; 1]> = match exact {
+                        Some(key) => smallvec![key],
+                        None => demand.entries.keys().copied().collect(),
+                    };
                     let mut dropped_held_bytes = 0usize;
                     for key in keys {
                         let (changed, freed_host, lost_consumers) =
@@ -320,15 +338,16 @@ impl IoScheduler {
         } else if released && self.may_have_waiting_demand(0) {
             let _ = self.driver_queue.notify_all();
         }
-        Self::cancel_withdrawn(scope_id, withdrawn);
+        self.cancel_withdrawn(scope_id, withdrawn);
     }
 
     /// The demand lock transfers each sink to exactly one of completion,
     /// object retirement or withdrawal. Wakers may reenter the scheduler.
-    pub(super) fn cancel_withdrawn(scope_id: ScopeId, withdrawn: Vec<FetchWaiter>) {
+    pub(super) fn cancel_withdrawn(&self, scope_id: ScopeId, withdrawn: Vec<FetchWaiter>) {
         if withdrawn.is_empty() {
             return;
         }
+        self.settle_fetches(withdrawn.len());
         let mut inboxes = FxHashMap::default();
         let error = Err(Arc::new(vortex_err!("I/O fetch cancelled by {scope_id:?}")));
         for fetch in withdrawn {
