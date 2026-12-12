@@ -12,8 +12,8 @@ use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::kernel::{SortDirection, SortOrder};
-use crate::plan::{FieldId, KeySlice, Plan, ReadBuffers, RowSet};
-use crate::probe::projection::{Projections, find_col_leaf, logical_keys};
+use crate::plan::{FieldId, KeySlice, LeafNode, ReadBuffers, RowSet};
+use crate::probe::projection::{Projections, logical_keys};
 use crate::probe::random::batch::CompositeKey;
 
 use super::{ChunkDesc, KeyChunkTask, MatchedKeyChunk, Probe};
@@ -44,12 +44,11 @@ impl Probe {
             let primary_col = ks.key_cols[0];
 
             let mut narrowed_rows = task.candidate_rows.clone();
-            if ks.key_cols.len() == 1
-                && narrowed_rows.len() == chunk_rows
+            if narrowed_rows.len() == chunk_rows
                 && let Some(sort_order) = ks.primary_sort
+                && let Some(leaf) = wave.primary_leaf(task.projection, primary_col)?
                 && let Some(leaf_hits) = try_probe_sorted_primary_leaf(
-                    &chunk_plan,
-                    primary_col,
+                    leaf.as_ref(),
                     &task.candidates,
                     sort_order,
                     wave.buffers(),
@@ -81,6 +80,7 @@ impl Probe {
                 &decoded_key_cols,
                 &local_ordinals,
                 &task.candidates,
+                ks.primary_sort.unwrap_or_else(SortOrder::ascending_sql),
                 &mut self.exec_ctx,
             )?;
             if matches_in_chunk.is_empty() {
@@ -212,16 +212,11 @@ fn key_might_exist_in_zone(
 }
 
 fn try_probe_sorted_primary_leaf(
-    plan: &Plan,
-    primary_col: FieldId,
+    leaf: &dyn LeafNode,
     candidates: &[(u32, CompositeKey)],
     order: SortOrder,
     bufs: &ReadBuffers,
 ) -> VortexResult<Option<RowSet>> {
-    let Some(leaf) = find_col_leaf(plan, primary_col)? else {
-        return Ok(None);
-    };
-
     let mut scalar_keys: Vec<&Scalar> = Vec::with_capacity(candidates.len());
     for (_, ck) in candidates {
         let Some(first) = ck.fields().first() else {
@@ -258,9 +253,13 @@ fn try_probe_sorted_primary_leaf(
 }
 
 fn cmp_probe_scalars(a: &Scalar, b: &Scalar, order: SortOrder) -> Ordering {
-    if let (Some(da), Some(db)) = (DynamicValue::from_scalar(a), DynamicValue::from_scalar(b))
-        && let Some(ord) = da.partial_cmp_value(&db)
-    {
+    let (Some(da), Some(db)) = (DynamicValue::from_scalar(a), DynamicValue::from_scalar(b)) else {
+        return Ordering::Equal;
+    };
+    if let (DynamicValue::F64Bits(a), DynamicValue::F64Bits(b)) = (&da, &db) {
+        return order.cmp_f64_order(f64::from_bits(*a), f64::from_bits(*b));
+    }
+    if let Some(ord) = da.partial_cmp_value(&db) {
         return match order.direction {
             SortDirection::Ascending => ord,
             SortDirection::Descending => ord.reverse(),
@@ -339,6 +338,7 @@ fn match_decoded_keys_to_requests(
     decoded_cols: &[ArrayRef],
     local_ordinals: &[u64],
     candidates: &[(u32, CompositeKey)],
+    primary: SortOrder,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Vec<(u64, u32)>> {
     let nrows = local_ordinals.len();
@@ -356,8 +356,13 @@ fn match_decoded_keys_to_requests(
     for (req_idx, ck) in candidates {
         let mut dyn_fields = Vec::with_capacity(ncols);
         let mut valid_key = true;
-        for f in ck.fields().iter().take(ncols) {
-            if let Some(dv) = DynamicValue::from_scalar(f) {
+        for (pos, f) in ck.fields().iter().enumerate() {
+            let equality = if pos == 0 {
+                primary
+            } else {
+                SortOrder::ascending_sql()
+            };
+            if let Some(dv) = DynamicValue::key(f, equality) {
                 dyn_fields.push(dv);
             } else {
                 valid_key = false;
@@ -380,7 +385,7 @@ fn match_decoded_keys_to_requests(
     let mut out = Vec::new();
     for (row_pos, &local_ord) in local_ordinals.iter().enumerate() {
         let s0 = canon_cols[0].execute_scalar(row_pos, ctx)?;
-        let Some(dv0) = DynamicValue::from_scalar(&s0) else {
+        let Some(dv0) = DynamicValue::key(&s0, primary) else {
             continue;
         };
         let Some(bucket) = key_index.get(&dv0) else {
@@ -398,7 +403,7 @@ fn match_decoded_keys_to_requests(
                 let mut all_non_null = true;
                 for c in &canon_cols[1..] {
                     let sc = c.execute_scalar(row_pos, ctx)?;
-                    if let Some(dv) = DynamicValue::from_scalar(&sc) {
+                    if let Some(dv) = DynamicValue::key(&sc, SortOrder::ascending_sql()) {
                         tail.push(dv);
                     } else {
                         all_non_null = false;
@@ -468,6 +473,7 @@ pub(super) fn shift_row_set_left(rows: &RowSet, offset: u64) -> RowSet {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum DynamicValue {
+    Null,
     I64(i64),
     U64(u64),
     F64Bits(u64),
@@ -477,6 +483,18 @@ enum DynamicValue {
 }
 
 impl DynamicValue {
+    fn key(s: &Scalar, order: SortOrder) -> Option<Self> {
+        if s.is_null() {
+            return order.null_eq.then_some(Self::Null);
+        }
+        match Self::from_scalar(s)? {
+            Self::F64Bits(bits) if f64::from_bits(bits).is_nan() => {
+                order.nan_eq.then_some(Self::F64Bits(f64::NAN.to_bits()))
+            }
+            value => Some(value),
+        }
+    }
+
     fn from_scalar(s: &Scalar) -> Option<Self> {
         if s.is_null() {
             return None;

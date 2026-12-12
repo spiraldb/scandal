@@ -21,7 +21,7 @@ use crate::kernel::{
 };
 use crate::morsel::CanonicalSlots;
 use crate::plan::{ColMask, FieldId, FieldMaskOps, KeySlice, Plan, RowSet};
-use crate::probe::projection::{Projection, Projections, find_col_leaf, logical_keys};
+use crate::probe::projection::{Projection, Projections, logical_keys};
 use crate::probe::reads::Cache;
 use crate::probe::sorted::key_spans::{KeySpanFetch, KeySpanWave};
 
@@ -775,7 +775,8 @@ impl<K: ProbeKey> SortedProbe<K> {
         let ordered = ordering.is_some();
         let order_keys =
             ordering.filter(|mask| !self.proj_cols.is_all() && *mask != self.proj_cols);
-        let mut wave = Projections::with_buffers(wave.into_buffers());
+        let keys = wave.into_buffers();
+        let mut wave = Projections::default();
         let mut payloads = Vec::with_capacity(matches.len());
         for m in matches {
             let plan = &self.files[m.file_idx].chunks()[m.chunk_idx].plan;
@@ -791,6 +792,7 @@ impl<K: ProbeKey> SortedProbe<K> {
                 plan: Arc::clone(plan),
             });
         }
+        wave.reuse(keys);
         self.wave = ActiveWave::FetchingPayload {
             matches: payloads,
             wave,
@@ -875,7 +877,7 @@ impl<K: ProbeKey> SortedProbe<K> {
         projection: Projection,
     ) -> VortexResult<RowSet> {
         if self.composite_spec.is_none()
-            && let Some(leaf) = find_col_leaf(plan, self.key_col)?
+            && let Some(leaf) = wave.primary_leaf(projection, self.key_col)?
             && let Some(result) = leaf.probe_sorted(keys, &self.order, wave.buffers())
         {
             return result;

@@ -45,6 +45,31 @@ pub(crate) struct SelectionState {
 }
 
 impl SelectionState {
+    /// A column can be searched directly only if it is independently
+    /// readable. Values hidden by parent validity need not be ordered.
+    pub(crate) fn direct_leaf(
+        plan: &Plan,
+        masks: &[FieldMask],
+        col: FieldId,
+    ) -> VortexResult<Option<Arc<dyn LeafNode>>> {
+        match plan {
+            Plan::Leaf(l) if col.0 == 0 && !l.dtype().is_struct() => Ok(Some(Arc::clone(l))),
+            Plan::Indexed { data, .. } => Self::direct_leaf(data, masks, col),
+            Plan::Struct { fields, row_count } if fields.validity()?.is_none() => {
+                let projected =
+                    ProjectedFields::resolve(fields.as_ref(), *row_count, masks, None, None)?;
+                let Some((_, child)) = projected.singles.iter().find(|(i, _)| *i == col.0) else {
+                    return Ok(None);
+                };
+                if child.dtype().is_struct() {
+                    return Ok(None);
+                }
+                Self::direct_leaf(child, &[FieldMask::All], FieldId(0))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn decode(
         &mut self,
         plan: &Plan,
@@ -141,7 +166,7 @@ impl SelectionState {
                             .get(bp.slot_for_field_id(FieldId(0)), rows)
                             .is_some()
                     });
-                if !cached && !masks.is_empty() && !rows.is_empty() {
+                if !cached && (blueprint.is_none() || !masks.is_empty()) && !rows.is_empty() {
                     out.leaf(leaf.as_ref(), rows, plan_path);
                 }
                 Ok(())
@@ -224,7 +249,7 @@ impl SelectionState {
                 Ok(())
             }
             Plan::Dict { codes, values, .. } => {
-                if masks.is_empty() {
+                if blueprint.is_some() && masks.is_empty() {
                     return Ok(());
                 }
                 let codes_path = plan_path.push(PlanStep::DictCodes);

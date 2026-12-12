@@ -5,12 +5,13 @@ use std::mem;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_array::buffer::BufferHandle;
+use vortex_buffer::Alignment;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::budget::{CacheTier, PinnedKind, S3FifoCache};
 use crate::io::{
-    ByteRead, IoIntent, IoRequest, IoScope, IoSession, Priority, ReadBatch, ReadBatchBuilder,
-    ReadBatchStep, ReadDependencies, ReadTarget,
+    ByteRead, IoRequest, IoScope, IoSession, MemoryPlacement, Priority, ReadBatch, ReadBatchStep,
+    ReadDependencies, ReadTarget,
 };
 use crate::plan::{LeafNode, ReadBuffers};
 use crate::sync::Waiter;
@@ -75,6 +76,59 @@ pub(super) struct Reads {
 }
 
 impl Reads {
+    /// Only keep key buffers named by this payload. Exact lookup is logarithmic
+    /// on large waves, including misses on disjoint key and payload columns.
+    pub(super) fn reuse(&mut self, keys: &ReadBuffers) {
+        let entries = self
+            .requests
+            .iter()
+            .filter(|r| r.intent.delivers_completion())
+            .filter_map(|r| {
+                keys.get_request(r)
+                    .map(|buf| ((r.target, r.placement()), buf.clone()))
+            })
+            .collect();
+        self.buffers = ReadBuffers::from_placed_entries(entries);
+    }
+
+    fn satisfy(&mut self, cache: &Cache<'_>) {
+        self.requests
+            .retain(|r| r.intent.delivers_completion() && self.buffers.get_request(r).is_none());
+        self.requests = ReadDependencies::new(mem::take(&mut self.requests)).into_required();
+        if self.requests.is_empty() || matches!(cache, Cache::Random(c) if c.is_disabled()) {
+            return;
+        }
+        let mut carried = mem::take(&mut self.buffers).into_placed_entries();
+        // A target alone identifies ordinary host bytes. Other placements
+        // bypass this cache, and aligned hits require checking the handle.
+        if let Cache::Random(c) = cache
+            && self
+                .requests
+                .iter()
+                .all(|r| r.placement().is_host() && r.alignment() == Alignment::of::<u8>())
+        {
+            let items = self.requests.drain(..).map(|r| (r.target, r)).collect();
+            let mut hits = Vec::new();
+            let mut misses = Vec::new();
+            c.partition_batch(items, &mut hits, &mut misses);
+            carried.extend(
+                hits.into_iter()
+                    .map(|(target, buf)| ((target, MemoryPlacement::Host), buf)),
+            );
+            self.requests.extend(misses.into_iter().map(|(_, r)| r));
+        } else {
+            self.requests.retain(|req| {
+                if let Some(buf) = cache.lookup(req) {
+                    carried.push(((req.target, req.placement()), buf));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.buffers = ReadBuffers::from_placed_entries(carried);
+    }
+
     pub(super) fn collect(
         &mut self,
         leaf: &dyn LeafNode,
@@ -100,20 +154,7 @@ impl Reads {
             if self.requests.is_empty() {
                 return Ok(None);
             }
-            self.requests.retain(|r| {
-                matches!(r.intent, IoIntent::Fetch(_)) && !self.buffers.ensure_subrange_entry(r)
-            });
-            self.requests = ReadDependencies::new(mem::take(&mut self.requests)).into_required();
-            let mut carried = mem::take(&mut self.buffers).into_placed_entries();
-            self.requests.retain(|req| {
-                if let Some(buf) = cache.lookup(req) {
-                    carried.push(((req.target, req.placement()), buf));
-                    false
-                } else {
-                    true
-                }
-            });
-            self.buffers = ReadBuffers::from_placed_entries(carried);
+            self.satisfy(cache);
             if self.requests.is_empty() {
                 return Ok(None);
             }
@@ -124,12 +165,14 @@ impl Reads {
                 };
                 (req.target.object.0, off)
             });
-            let mut builder = ReadBatchBuilder::with_capacity(self.requests.len());
-            for req in &self.requests {
-                builder.add_fetch_placed_opts(req.target, req.placement(), req.scope_retain());
-            }
             *submitted += self.requests.len();
-            self.pending = Some(session.submit_batch(builder, Priority::Demand));
+            self.pending = Some(ReadBatch::stage(
+                session,
+                Priority::Demand,
+                self.requests
+                    .iter()
+                    .map(|req| (req.target, req.placement(), req.scope_retain())),
+            ));
             scope.flush(session);
         }
         let Some(batch) = &self.pending else {

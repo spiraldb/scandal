@@ -66,6 +66,9 @@ impl<'a> ProjectedFields<'a> {
         if groups.is_empty() {
             // Keep the format's allocation and bind one field at a time on the common path.
             projection.singles = table.fields(masks)?;
+            if !projection.singles.is_sorted_by_key(|(idx, _)| *idx) {
+                projection.singles.sort_unstable_by_key(|(idx, _)| *idx);
+            }
             return Ok(projection);
         }
 

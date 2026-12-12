@@ -1,6 +1,7 @@
 //! Projected selections in a single key or payload wave. Only staged inputs
 //! need to retain a decoder between polls. Flat selections share scratch space.
 
+use std::mem;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -12,13 +13,11 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::io::{IoRequest, IoScope, IoSession};
 use crate::morsel::CanonicalSlots;
-use crate::plan::{
-    ColMask, FieldId, FieldMask, FieldMaskOps, LeafNode, NodeTask, Plan, ReadBuffers, RowSet,
-};
+use crate::plan::{ColMask, FieldId, FieldMask, LeafNode, NodeTask, Plan, ReadBuffers, RowSet};
 use crate::scan::compute::{
     NestedCacheKey, PendingNestedNode, PlanPath, SelectionInputs, SelectionState,
 };
-use crate::sync::{WaitQueue, Waiter};
+use crate::sync::{WaitQueue, WaitRegistration, Waiter};
 
 use super::reads::{Cache, Reads};
 
@@ -58,15 +57,15 @@ struct Stage {
     nested: Vec<(NestedCacheKey, NodeTask<VortexResult<ArrayRef>>)>,
 }
 
-struct Inputs<'a> {
-    reads: &'a mut Reads,
+struct Inputs<F> {
+    leaf: F,
     lists: bool,
     nested: Vec<PendingNestedNode>,
 }
 
-impl SelectionInputs for Inputs<'_> {
+impl<F: FnMut(&dyn LeafNode, &RowSet, &PlanPath)> SelectionInputs for Inputs<F> {
     fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, path: &PlanPath) {
-        self.reads.collect(leaf, rows, path.in_dictionary());
+        (self.leaf)(leaf, rows, path);
     }
     fn nested(&mut self, node: impl FnOnce() -> PendingNestedNode) {
         self.nested.push(node());
@@ -80,11 +79,11 @@ impl Selection {
     fn collect(
         &mut self,
         scratch: &SelectionState,
-        reads: &mut Reads,
         scope: &IoScope,
+        leaf: impl FnMut(&dyn LeafNode, &RowSet, &PlanPath),
     ) -> VortexResult<bool> {
         let mut inputs = Inputs {
-            reads,
+            leaf,
             lists: false,
             nested: Vec::new(),
         };
@@ -116,6 +115,41 @@ impl Selection {
     }
 }
 
+/// List coordinates can unlock element reads while unrelated payload reads
+/// are still in flight. Both batches and the format tasks wake one waiter.
+#[derive(Debug)]
+struct Deferred {
+    scope: IoScope,
+    session: IoSession,
+    reads: Reads,
+    wake: Arc<ProbeWake>,
+    ordinary_wait: Option<WaitRegistration>,
+    list_wait: Option<WaitRegistration>,
+}
+
+impl Deferred {
+    fn new(parent: &IoScope) -> Box<Self> {
+        let scope = parent.child();
+        let session = scope.session();
+        Box::new(Self {
+            scope,
+            session,
+            reads: Reads::default(),
+            wake: Arc::default(),
+            ordinary_wait: None,
+            list_wait: None,
+        })
+    }
+
+    fn bridge(waiter: Option<&Waiter>, wake: &Arc<ProbeWake>) -> Option<WaitRegistration> {
+        let registration = waiter?.register_scoped(Waker::from(Arc::clone(wake)));
+        if registration.is_none() {
+            wake.0.notify_all();
+        }
+        registration
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Projection(usize);
 
@@ -125,14 +159,15 @@ pub(super) struct Projections {
     pending: Vec<usize>,
     reads: Reads,
     scratch: SelectionState,
-    wake: Option<Arc<ProbeWake>>,
+    staged: Option<Box<Deferred>>,
 }
 
 impl Projections {
-    pub(super) fn with_buffers(buffers: ReadBuffers) -> Self {
-        let mut wave = Self::default();
-        wave.reads.buffers = buffers;
-        wave
+    pub(super) fn reuse(&mut self, keys: ReadBuffers) {
+        self.reads.reuse(&keys);
+        if let Some(staged) = &mut self.staged {
+            staged.reads.reuse(&keys);
+        }
     }
 
     pub(super) fn bind(
@@ -145,15 +180,47 @@ impl Projections {
         let mut selection = Selection {
             plan: Arc::clone(plan),
             rows: rows.clone(),
-            masks: cols.to_field_masks(plan.dtype()),
+            masks: {
+                let masks = cols.to_field_masks(plan.dtype());
+                if masks.is_empty() && !plan.dtype().is_struct() {
+                    vec![FieldMask::All]
+                } else {
+                    masks
+                }
+            },
             stage: None,
         };
         let index = self.selections.len();
-        if selection.collect(&self.scratch, &mut self.reads, scope)? {
+        if selection.collect(&self.scratch, scope, |leaf, rows, path| {
+            let reads = if path.in_list() {
+                &mut self
+                    .staged
+                    .get_or_insert_with(|| Deferred::new(scope))
+                    .reads
+            } else {
+                &mut self.reads
+            };
+            reads.collect(leaf, rows, path.in_dictionary());
+        })? {
+            self.staged.get_or_insert_with(|| Deferred::new(scope));
             self.pending.push(index);
         }
         self.selections.push(selection);
         Ok(Projection(index))
+    }
+
+    /// Resolve against the same masks used to collect reads. A primary
+    /// column can still have its own leaf when other keys are packed.
+    pub(super) fn primary_leaf(
+        &self,
+        id: Projection,
+        col: FieldId,
+    ) -> VortexResult<Option<Arc<dyn LeafNode>>> {
+        let selection = &self.selections[id.0];
+        if selection.rows.len() != selection.plan.row_count() {
+            return Ok(None);
+        }
+        SelectionState::direct_leaf(&selection.plan, &selection.masks, col)
     }
 
     pub(super) fn buffers(&self) -> &ReadBuffers {
@@ -210,7 +277,7 @@ impl Projections {
         )?;
         if !requests
             .iter()
-            .all(|r| self.reads.buffers.get_request(r).is_some())
+            .all(|r| !r.intent.delivers_completion() || self.reads.buffers.get_request(r).is_some())
         {
             return Ok(false);
         }
@@ -227,30 +294,54 @@ impl Projections {
         slots: &CanonicalSlots,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Waiter>> {
+        let Some(mut staged) = self.staged.take() else {
+            return self.reads.poll(&mut cache, scope, session, submitted);
+        };
+        // Use a wave-owned scope so an early format error drops outstanding
+        // reads even if the caller keeps the driver alive.
+        let ordinary =
+            self.reads
+                .poll(&mut cache, &staged.scope, &mut staged.session, submitted)?;
         loop {
-            let mut blocked = self.reads.poll(&mut cache, scope, session, submitted)?;
+            let wake = &staged.wake;
+            let epoch = wake.0.waiter();
+            let list =
+                staged
+                    .reads
+                    .poll(&mut cache, &staged.scope, &mut staged.session, submitted)?;
+            let mut nested = false;
             for &index in &self.pending {
                 let Some(stage) = &mut self.selections[index].stage else {
                     continue;
                 };
                 let mut i = 0;
                 while i < stage.nested.len() {
-                    let wake = self.wake.get_or_insert_with(Default::default);
-                    let (result, waiter) = wake.poll(&mut stage.nested[i].1);
+                    let task = &mut stage.nested[i].1;
+                    let before = task.flushed_fetches();
+                    let (result, _) = wake.poll(task);
+                    *submitted += task.flushed_fetches() - before;
                     match result {
                         Poll::Ready(result) => {
                             let (key, _) = stage.nested.swap_remove(i);
                             stage.state.nested_cache.push((key, result?));
                         }
                         Poll::Pending => {
-                            blocked.get_or_insert(waiter);
+                            nested = true;
                             i += 1;
                         }
                     }
                 }
             }
-            if blocked.is_some() || self.pending.is_empty() {
-                return Ok(blocked);
+            if nested || list.is_some() || (self.pending.is_empty() && ordinary.is_some()) {
+                staged.ordinary_wait = Deferred::bridge(ordinary.as_ref(), wake);
+                staged.list_wait = Deferred::bridge(list.as_ref(), wake);
+                self.staged = Some(staged);
+                return Ok(Some(epoch));
+            }
+            if self.pending.is_empty() {
+                self.reads.buffers =
+                    mem::take(&mut self.reads.buffers).merged(staged.reads.buffers);
+                return Ok(None);
             }
             let mut i = 0;
             while i < self.pending.len() {
@@ -262,13 +353,18 @@ impl Projections {
                         &sel.plan,
                         &sel.rows,
                         &sel.masks,
-                        &self.reads.buffers,
+                        &staged.reads.buffers,
                         slots,
                         ctx,
                     )? {
                         vortex_bail!("probe list metadata unavailable after all inputs completed");
                     }
-                    if sel.collect(&self.scratch, &mut self.reads, scope)? {
+                    if sel.collect(&self.scratch, scope, |leaf, rows, path| {
+                        // Only list coordinates have changed since the first pass.
+                        if path.in_list() {
+                            staged.reads.collect(leaf, rows, path.in_dictionary());
+                        }
+                    })? {
                         i += 1;
                         continue;
                     }
@@ -290,7 +386,6 @@ pub(super) fn logical_keys(
     let Some(schema) = plan.dtype().as_struct_fields_opt() else {
         return Ok(vec![batch]);
     };
-    FieldMaskOps::check_names(plan.dtype())?;
     let st = batch.execute::<StructArray>(ctx)?;
     let validity = st.struct_validity();
     let parent = (!validity.definitely_no_nulls()).then(|| validity.to_array(st.len()));
@@ -307,28 +402,4 @@ pub(super) fn logical_keys(
             }
         })
         .collect()
-}
-
-/// A physical search must see exactly the same leaf as read planning.
-/// Values under a null parent need not be ordered.
-pub(super) fn find_col_leaf(plan: &Plan, col: FieldId) -> VortexResult<Option<Arc<dyn LeafNode>>> {
-    match plan {
-        Plan::Leaf(l) if !l.dtype().is_struct() => Ok(Some(Arc::clone(l))),
-        Plan::Indexed { data, .. } => find_col_leaf(data, col),
-        Plan::Struct { fields, .. } => {
-            let masks = FieldMaskOps::from_field_indices(fields.dtype(), &[col.0]);
-            if fields.validity()?.is_some() || !fields.field_groups(&masks)?.is_empty() {
-                return Ok(None);
-            }
-            let mut v = fields.fields(&masks)?;
-            let Some((idx, child)) = v.pop() else {
-                return Ok(None);
-            };
-            if idx != col.0 || !v.is_empty() || child.dtype().is_struct() {
-                return Ok(None);
-            }
-            find_col_leaf(&child, FieldId(0))
-        }
-        _ => Ok(None),
-    }
 }

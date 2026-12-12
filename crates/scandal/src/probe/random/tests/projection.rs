@@ -1,13 +1,21 @@
 use std::sync::Arc;
 
+use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
+use vortex_array::arrays::{BoolArray, FixedSizeListArray, PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 
-use crate::io::{IoLimits, IoRequest, IoScheduler};
+use crate::io::{
+    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectIdentity, ObjectSpec,
+    Priority, ReadResult, ReadTarget,
+};
+use crate::kernel::SortOrder;
+use vortex_array::buffer::BufferHandle;
+use vortex_buffer::ByteBuffer;
+
 use crate::plan::{
     ColMask, EvalCx, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable, LeafNode,
     Plan, ReadBuffers, RowSet,
@@ -16,7 +24,7 @@ use crate::probe::random::{CompositeKey, KeySchema, PointProbeProgress, Probe, P
 use crate::scan::worker::WORKER_SESSION;
 
 #[derive(Debug)]
-struct Packed(ArrayRef);
+struct Packed(ArrayRef, Option<ReadTarget>);
 
 impl LeafNode for Packed {
     fn row_count(&self) -> u64 {
@@ -25,15 +33,31 @@ impl LeafNode for Packed {
     fn dtype(&self) -> &DType {
         self.0.dtype()
     }
-    fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {}
-    fn decode(&self, rows: &RowSet, _: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+    fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
+        if let Some(target) = self.1 {
+            out.push(IoRequest::new(
+                IoRequestId(0),
+                target,
+                IoIntent::Fetch(Priority::Demand),
+            ));
+        }
+    }
+    fn decode(
+        &self,
+        rows: &RowSet,
+        bufs: &ReadBuffers,
+        _: &mut EvalCx<'_>,
+    ) -> VortexResult<ArrayRef> {
+        if let Some(target) = self.1 {
+            assert!(bufs.get(&target).is_some());
+        }
         let indices = PrimitiveArray::from_iter(rows.to_runs_vec().into_iter().flatten());
         self.0.clone().take(indices.into_array())
     }
 }
 
 fn leaf(array: ArrayRef) -> Arc<Plan> {
-    Arc::new(Plan::Leaf(Arc::new(Packed(array))))
+    Arc::new(Plan::Leaf(Arc::new(Packed(array, None))))
 }
 
 #[derive(Debug)]
@@ -179,6 +203,140 @@ fn packed_and_split_projections_agree_on_duplicate_rows_and_misses() -> VortexRe
                 assert_eq!(y.as_slice::<i64>(), &[44, 33, 44]);
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn packed_fixed_list_projects_elements_on_hits_and_misses() -> VortexResult<()> {
+    let elements = StructArray::try_new(
+        FieldNames::from(["x", "y"]),
+        vec![
+            PrimitiveArray::from_iter([11_i64, 12, 21, 22]).into_array(),
+            PrimitiveArray::from_iter([1_i64, 2, 3, 4]).into_array(),
+        ],
+        4,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let fixed = FixedSizeListArray::try_new(elements, 2, Validity::NonNullable, 2)?.into_array();
+    let path = FieldPath::root()
+        .push(Field::ElementType)
+        .push(Field::Name("x".into()));
+    let mut probe = Probe::open(
+        leaf(fixed),
+        ColMask::from_paths([path]),
+        Arc::new(IoScheduler::new(IoLimits::unlimited(), None)),
+    );
+    probe.push_wave(ProbeWave::from_global_row_ids([1, 99, 0, 1]))?;
+    probe.push_wave(ProbeWave::from_global_row_ids([99]))?;
+    let PointProbeProgress::Batch(hit) = probe.step()? else {
+        panic!("expected rows")
+    };
+    let PointProbeProgress::Batch(miss) = probe.step()? else {
+        panic!("expected empty batch")
+    };
+    assert_eq!(hit.request_indices, [0, 2, 3]);
+    assert_eq!(miss.batch.len(), 0);
+    assert_eq!(miss.batch.dtype(), hit.batch.dtype());
+    let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
+    let list = hit.batch.execute::<FixedSizeListArray>(&mut ctx)?;
+    let st = list.elements().clone().execute::<StructArray>(&mut ctx)?;
+    assert_eq!(
+        st.dtype().as_struct_fields_opt().expect("struct").nfields(),
+        1
+    );
+    let x = st
+        .unmasked_field_by_name("x")?
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(x.as_slice::<i64>(), &[21, 22, 11, 12, 21, 22]);
+    Ok(())
+}
+
+#[test]
+fn empty_projection_still_fetches_packed_parent_validity() -> VortexResult<()> {
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let object = io.register(ObjectSpec::new(
+        ObjectIdentity::named("validity"),
+        1,
+        None,
+        Some(1),
+    ));
+    let target = ReadTarget::new(object, ByteRead::range(0, 1));
+    let packed = StructArray::try_new(
+        FieldNames::from(["id"]),
+        vec![PrimitiveArray::from_iter([1_i64, 2]).into_array()],
+        2,
+        Validity::from_iter([false, true]),
+    )?
+    .into_array();
+    let mut probe = Probe::open(
+        Arc::new(Plan::Leaf(Arc::new(Packed(packed, Some(target))))),
+        ColMask::from_indices(Vec::new()),
+        io.clone(),
+    );
+    probe.push_wave(ProbeWave::from_global_row_ids([1, 0]))?;
+    probe.push_wave(ProbeWave::from_global_row_ids([3]))?;
+    assert!(matches!(probe.step()?, PointProbeProgress::Blocked(_)));
+    let mut reads = Vec::new();
+    assert_eq!(io.take_reads(1, &mut reads), 1);
+    io.complete(
+        reads[0].id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::full(1, 1)),
+            None,
+        )),
+    );
+    let PointProbeProgress::Batch(hit) = probe.step()? else {
+        panic!("expected rows")
+    };
+    let PointProbeProgress::Batch(miss) = probe.step()? else {
+        panic!("expected empty batch")
+    };
+    assert_eq!(hit.batch.dtype(), miss.batch.dtype());
+    let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
+    let st = hit.batch.execute::<StructArray>(&mut ctx)?;
+    assert_eq!(st.iter_unmasked_fields().count(), 0);
+    let valid = st.struct_validity().execute_mask(st.len(), &mut ctx)?;
+    assert!(valid.value(0));
+    assert!(!valid.value(1));
+    Ok(())
+}
+
+#[test]
+fn physical_narrowing_cannot_change_nan_or_zero_equality() -> VortexResult<()> {
+    for (order, expected) in [
+        (SortOrder::ascending_sql(), vec![0]),
+        (SortOrder::ascending_total(), vec![0, 1]),
+    ] {
+        let plan = leaf(PrimitiveArray::from_iter([-0.0_f64, f64::NAN]).into_array());
+        let mut probe =
+            Probe::new(plan).with_key_schema(KeySchema::sorted_primary(FieldId(0), order));
+        probe.push_wave(ProbeWave::from_scalar_keys([
+            0.0_f64,
+            f64::from_bits(f64::NAN.to_bits() + 1),
+        ]))?;
+        let PointProbeProgress::Batch(hit) = probe.step()? else {
+            panic!("expected matches")
+        };
+        assert_eq!(hit.request_indices, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn scalar_key_does_not_match_a_composite_prefix() -> VortexResult<()> {
+    for schema in [
+        KeySchema::single(FieldId(0)),
+        KeySchema::composite(vec![FieldId(0), FieldId(1)], None),
+    ] {
+        let mut probe = Probe::new(leaf(PrimitiveArray::from_iter([7_i64]).into_array()))
+            .with_key_schema(schema);
+        probe.push_wave(ProbeWave::from_composite_keys(vec![CompositeKey::new(
+            vec![7_i64.into(), 99_i64.into()],
+        )]))?;
+        assert!(probe.step().is_err());
     }
     Ok(())
 }

@@ -4,12 +4,11 @@ use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 
 use super::decode::{DecodeBindings, decode_selection};
+use super::fields::ProjectedFields;
 use super::{SelectionInputs, SelectionState};
 use crate::compile::Blueprint;
 use crate::io::IoRequest;
-use crate::plan::{
-    Field, FieldId, FieldMask, FieldMaskOps, ListMapping, ListSelection, Plan, ReadBuffers, RowSet,
-};
+use crate::plan::{FieldMask, LeafNode, ListMapping, ListSelection, Plan, ReadBuffers, RowSet};
 
 mod resolve;
 pub(crate) use resolve::ResolvedList;
@@ -84,31 +83,31 @@ pub(super) fn resolve_lists(
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => resolve_lists(
             state, runtime, data, rows, masks, plan_path, is_root, bufs, exec_ctx,
         ),
-        Plan::Struct { fields, .. } => {
-            let sf_opt = fields.dtype().as_struct_fields_opt();
+        Plan::Struct { fields, row_count } => {
+            let root = crate::plan::FieldPath::root();
+            let projection = ProjectedFields::resolve(
+                fields.as_ref(),
+                *row_count,
+                masks,
+                is_root.then_some(&root),
+                runtime.blueprint,
+            )?;
             let mut resolved_any = false;
-            for (idx, child) in fields.fields(masks)? {
-                let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
-                    Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
-                    None => vec![FieldMask::All],
-                };
-                let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                if is_root
-                    && is_full_child
-                    && let Some(bp) = runtime.blueprint
+            for (idx, child) in &projection.singles {
+                let field = projection.field(*idx)?;
+                if field
+                    .slot
+                    .is_some_and(|slot| state.col_cache.has(slot, rows))
                 {
-                    let slot = bp.slot_for_field_id(FieldId(idx));
-                    if state.col_cache.has(slot, rows) {
-                        continue;
-                    }
+                    continue;
                 }
-                let next_plan_path = plan_path.push(PlanStep::Field(idx));
+                let next_plan_path = plan_path.push(field.step());
                 if resolve_lists(
                     state,
                     runtime,
-                    &child,
+                    child,
                     rows,
-                    &child_masks,
+                    &field.masks,
                     &next_plan_path,
                     false,
                     bufs,
@@ -233,6 +232,21 @@ pub(super) fn resolve_lists(
     }
 }
 
+#[derive(Default)]
+struct MetadataInputs {
+    requests: Vec<IoRequest>,
+    pending: bool,
+}
+
+impl SelectionInputs for MetadataInputs {
+    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) {
+        leaf.reads(rows, &mut self.requests);
+    }
+    fn nested(&mut self, _: impl FnOnce() -> super::PendingNestedNode) {
+        self.pending = true;
+    }
+}
+
 type Column<'a> = (PlanStep, &'a Plan, &'a RowSet);
 
 /// Give discovery, readiness and decode the same metadata columns, positions
@@ -297,13 +311,12 @@ impl<'a> ListMetadata<'a> {
         if self.indices.offsets().2.is_empty() {
             return Ok(false);
         }
-        let mut nested = Vec::<super::PendingNestedNode>::new();
-        self.collect(state, blueprint, path, &mut nested)?;
-        if !nested.is_empty() {
-            return Ok(false);
-        }
-        let mut requests = Vec::<IoRequest>::new();
-        self.collect(state, blueprint, path, &mut requests)?;
-        Ok(requests.iter().all(|r| bufs.get_request(r).is_some()))
+        let mut inputs = MetadataInputs::default();
+        self.collect(state, blueprint, path, &mut inputs)?;
+        Ok(!inputs.pending
+            && inputs
+                .requests
+                .iter()
+                .all(|r| !r.intent.delivers_completion() || bufs.get_request(r).is_some()))
     }
 }

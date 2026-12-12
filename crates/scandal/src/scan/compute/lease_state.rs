@@ -21,6 +21,7 @@ use crate::scan::unnest::UnnestResume;
 use crate::sync::SpanGuard;
 
 use super::SelectionState;
+use super::fields::ProjectedFields;
 use super::lists::ListMetadata;
 use super::preview::preview_elements;
 use super::{dtype_contains_list, masks_for_plan, step_list_element_masks};
@@ -58,6 +59,18 @@ pub(crate) enum PlanStep {
 pub(crate) struct PlanPath(SmallVec<[PlanStep; 4]>);
 
 impl PlanPath {
+    pub(crate) fn in_list(&self) -> bool {
+        self.0.iter().any(|step| {
+            matches!(
+                step,
+                PlanStep::ListOffsets
+                    | PlanStep::ListSizes
+                    | PlanStep::ListValidity
+                    | PlanStep::ListElements
+            )
+        })
+    }
+
     pub(crate) fn in_dictionary(&self) -> bool {
         self.0.contains(&PlanStep::DictValues)
     }
@@ -560,26 +573,29 @@ impl LeaseState {
                 .has_ready_unresolved_lists_at_plan_path(
                     blueprint, data, rows, masks, plan_path, is_root, bufs,
                 ),
-            Plan::Struct { fields, .. } => {
-                let sf_opt = fields.dtype().as_struct_fields_opt();
-                for (idx, child) in fields.fields(masks)? {
-                    let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
-                        Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
-                        None => vec![FieldMask::All],
-                    };
-                    let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                    if is_root && is_full_child {
-                        let slot = blueprint.slot_for_field_id(FieldId(idx));
-                        if self.selection.col_cache.has(slot, rows) {
-                            continue;
-                        }
+            Plan::Struct { fields, row_count } => {
+                let root = FieldPath::root();
+                let projection = ProjectedFields::resolve(
+                    fields.as_ref(),
+                    *row_count,
+                    masks,
+                    is_root.then_some(&root),
+                    Some(blueprint),
+                )?;
+                for (idx, child) in &projection.singles {
+                    let field = projection.field(*idx)?;
+                    if field
+                        .slot
+                        .is_some_and(|slot| self.selection.col_cache.has(slot, rows))
+                    {
+                        continue;
                     }
-                    let next_plan_path = plan_path.push(PlanStep::Field(idx));
+                    let next_plan_path = plan_path.push(field.step());
                     if self.has_ready_unresolved_lists_at_plan_path(
                         blueprint,
-                        &child,
+                        child,
                         rows,
-                        &child_masks,
+                        &field.masks,
                         &next_plan_path,
                         false,
                         bufs,

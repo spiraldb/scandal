@@ -78,9 +78,6 @@ impl Probe {
                         "Probe::with_key_schema(...) must be configured before pushing ProbeWave::Keys"
                     );
                 };
-                if ks.key_cols.is_empty() {
-                    vortex_bail!("point probe requires at least one key column");
-                }
                 let key_cols = ks.key_cols.clone();
                 for fi in 0..self.files.len() {
                     for ci in 0..self.files[fi].chunks.len() {

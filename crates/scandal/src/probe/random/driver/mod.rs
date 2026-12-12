@@ -29,8 +29,8 @@ use crate::io::{IoLimits, IoScheduler, IoScope, IoSession, ReadTarget};
 use crate::kernel::SortOrder;
 use crate::morsel::CanonicalSlots;
 use crate::plan::{
-    AggRequest, ColMask, DeleteSource, EvidenceSource, FieldId, NodeTask, Plan, ReadBuffers,
-    RowSet, ZoneSelection,
+    AggRequest, ColMask, DeleteSource, EvidenceSource, FieldId, FieldMaskOps, NodeTask, Plan,
+    ReadBuffers, RowSet, ZoneSelection,
 };
 use crate::probe::projection::{ProbeWake, Projection, Projections};
 use crate::probe::reads::Cache;
@@ -70,11 +70,30 @@ pub struct KeySchema {
     /// Ordered key `FieldId`s matching `CompositeKey::fields()`.
     pub key_cols: Vec<FieldId>,
     /// Optional `SortOrder` when `key_cols[0]` is physically sorted within chunks (enables
-    /// `LeafNode::probe_sorted` compressed binary search!).
+    /// `LeafNode::probe_sorted` compressed binary search). Its null and NaN equality
+    /// rules also apply when the physical search is unavailable. Unsorted keys use SQL equality.
     pub primary_sort: Option<SortOrder>,
 }
 
 impl KeySchema {
+    fn check(&self, files: &[FileEntry]) -> VortexResult<()> {
+        if self.key_cols.is_empty() {
+            vortex_bail!("point probe requires at least one key column");
+        }
+        for file in files {
+            let dtype = file.root.dtype();
+            if let Some(fields) = dtype.as_struct_fields_opt() {
+                FieldMaskOps::check_names(dtype)?;
+                if self.key_cols.iter().any(|id| id.0 >= fields.nfields()) {
+                    vortex_bail!("point key column out of bounds");
+                }
+            } else if self.key_cols != [FieldId(0)] {
+                vortex_bail!("scalar point keys require exactly FieldId(0)");
+            }
+        }
+        Ok(())
+    }
+
     /// Single-column unsorted key schema (`FieldId`).
     #[must_use]
     pub fn single(col: FieldId) -> Self {
@@ -169,6 +188,7 @@ pub struct Probe {
     pub(super) total_rows: u64,
     pub(super) proj_cols: ColMask,
     pub(super) key_schema: Option<KeySchema>,
+    keys_checked: bool,
     queued_waves: VecDeque<ProbeWave>,
     finished_input: bool,
     state: PointProbeState,
@@ -241,6 +261,7 @@ impl Probe {
             total_rows: global_cursor,
             proj_cols,
             key_schema,
+            keys_checked: false,
             queued_waves: VecDeque::new(),
             finished_input: false,
             state: PointProbeState::NeedWave,
@@ -268,6 +289,7 @@ impl Probe {
     /// Attaches or updates the [`KeySchema`] used for `ProbeWave::Keys` waves.
     #[must_use]
     pub fn with_key_schema(mut self, key_schema: KeySchema) -> Self {
+        self.keys_checked = false;
         self.key_schema = Some(key_schema);
         self
     }
@@ -361,6 +383,20 @@ impl Probe {
                             found: Mask::new_false(0),
                             wave_len: 0,
                         }));
+                    }
+                    if let ProbeWave::Keys(keys) = &wave
+                        && let Some(schema) = &self.key_schema
+                    {
+                        if !self.keys_checked {
+                            schema.check(&self.files)?;
+                            self.keys_checked = true;
+                        }
+                        if keys
+                            .iter()
+                            .any(|k| k.fields().len() != schema.key_cols.len())
+                        {
+                            vortex_bail!("point key arity differs from key schema");
+                        }
                     }
                     if let Err(err) = self.resolve_wave_chunks(&wave) {
                         self.exec = WaveExecState::OpenFailed(err.clone());
@@ -584,7 +620,7 @@ impl Probe {
         matches: Vec<MatchedKeyChunk>,
         carried: ReadBuffers,
     ) -> VortexResult<WaveExecState> {
-        let mut wave = Projections::with_buffers(carried);
+        let mut wave = Projections::default();
         let mut chunks = Vec::with_capacity(matches.len());
         for m in matches {
             let plan = &self.files[m.file_idx].chunks[m.chunk_idx].plan;
@@ -596,6 +632,7 @@ impl Probe {
                 mappings: m.req_mappings,
             });
         }
+        wave.reuse(carried);
         Ok(WaveExecState::FetchingPayload {
             wave_len,
             chunks,

@@ -139,6 +139,23 @@ impl<'a> DecodeBindings<'a> {
         }
     }
 
+    fn project_leaf(
+        self,
+        array: ArrayRef,
+        masks: &[FieldMask],
+        is_root: bool,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        if self.blueprint.is_some() {
+            return FieldMaskOps::project_leaf(array, masks, is_root, ctx);
+        }
+        if masks.iter().any(FieldMask::matches_all) {
+            return Ok(array);
+        }
+        let output = FieldMaskOps::project_dtype(array.dtype(), masks);
+        FieldMaskOps::project_array(array, &output, true, ctx)
+    }
+
     pub(super) fn positional(canonical_slots: &'a CanonicalSlots) -> Self {
         Self {
             canonical_slots,
@@ -166,7 +183,7 @@ pub(super) fn decode_selection(
         Plan::Leaf(leaf) => {
             let mut cx = EvalCx::new(runtime.canonical_slots, &mut state.col_cache);
             let array = leaf.decode(rows, bufs, &mut cx)?;
-            FieldMaskOps::project_leaf(array, masks, is_root, exec_ctx)
+            runtime.project_leaf(array, masks, is_root, exec_ctx)
         }
         Plan::Struct { fields, row_count } => {
             let projected = ProjectedFields::resolve(
@@ -212,8 +229,7 @@ pub(super) fn decode_selection(
                     );
                 }
                 for (field, col) in group.fields.iter().zip(packed.iter_unmasked_fields()) {
-                    let col =
-                        FieldMaskOps::project_leaf(col.clone(), &field.masks, false, exec_ctx)?;
+                    let col = runtime.project_leaf(col.clone(), &field.masks, false, exec_ctx)?;
                     if is_root && let Some(slot) = field.slot {
                         state.col_cache.insert(slot, rows.clone(), col.clone());
                     }
@@ -384,39 +400,40 @@ pub(super) fn decode_selection(
                 exec_ctx,
             )?;
             let values_path = plan_path.push(PlanStep::DictValues);
-            let mut values_arr = if masks.iter().any(FieldMask::matches_all) {
-                runtime
-                    .canonical_slots
-                    .get_or_decode_values(*share_id, values, || {
-                        let val_rows = values.dictionary_value_rows()?;
-                        decode_selection(
-                            state,
-                            runtime,
-                            values,
-                            &val_rows,
-                            bufs,
-                            masks,
-                            &values_path,
-                            None,
-                            false,
-                            exec_ctx,
-                        )
-                    })?
-            } else {
-                let val_rows = values.dictionary_value_rows()?;
-                decode_selection(
-                    state,
-                    runtime,
-                    values,
-                    &val_rows,
-                    bufs,
-                    masks,
-                    &values_path,
-                    None,
-                    false,
-                    exec_ctx,
-                )?
-            };
+            let mut values_arr =
+                if runtime.blueprint.is_some() && masks.iter().any(FieldMask::matches_all) {
+                    runtime
+                        .canonical_slots
+                        .get_or_decode_values(*share_id, values, || {
+                            let val_rows = values.dictionary_value_rows()?;
+                            decode_selection(
+                                state,
+                                runtime,
+                                values,
+                                &val_rows,
+                                bufs,
+                                masks,
+                                &values_path,
+                                None,
+                                false,
+                                exec_ctx,
+                            )
+                        })?
+                } else {
+                    let val_rows = values.dictionary_value_rows()?;
+                    decode_selection(
+                        state,
+                        runtime,
+                        values,
+                        &val_rows,
+                        bufs,
+                        masks,
+                        &values_path,
+                        None,
+                        false,
+                        exec_ctx,
+                    )?
+                };
             let canon_this_dict = allow_canonicalize
                 && cur_path.is_none_or(|p| {
                     runtime
