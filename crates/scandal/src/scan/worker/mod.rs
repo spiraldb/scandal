@@ -13,9 +13,11 @@ mod tests;
 mod evidence;
 mod filter;
 mod kv_cache;
+mod planner;
 mod project;
 
 use self::kv_cache::{ActiveKvLookup, KvLookupContinuation};
+use self::planner::ResidualConjuncts;
 use super::unnest;
 
 use std::collections::VecDeque;
@@ -850,34 +852,12 @@ impl Worker {
             self.cached_lazy_query = Some((lazy_dtype.clone(), cur_gens, Arc::clone(&built)));
             built
         };
-        let any_satisfied = satisfaction.iter().any(ConjunctSatisfaction::is_all);
-        if !any_satisfied
-            && (!has_row_restriction || (base.has_opaque_filters && !base.compaction_allowed()))
-        {
-            return base;
-        }
-        // Drop conjuncts already proved `AllTrue` by enclosing `Plan::Indexed` / manifest pruning
-        // so downstream `LazyNode::expand_query` sees only remaining unsatisfied filters, and mark
-        // `has_opaque_filters = true` whenever an outer `Plan::Deleted`/`Plan::Indexed` restricted
-        // `live_rows` to a subset of `lazy.row_count()`.
-        let mut q = base.as_ref().clone();
-        if any_satisfied {
-            let remaining_filters: Vec<BoundExpression> = self
-                .blueprint
-                .conjuncts
-                .iter()
-                .enumerate()
-                .filter(|(idx, _)| satisfaction.get(*idx).is_none_or(|s| !s.is_all()))
-                .map(|(_, c)| Blueprint::snapshot_dynamic_expr(&c.eval))
-                .collect();
-            q = q.with_filters(remaining_filters);
-        }
-        if has_row_restriction {
-            q = q
-                .with_has_opaque_filters(true)
-                .with_compaction_allowed(false);
-        }
-        Arc::new(q)
+        let conjuncts = &self.blueprint.conjuncts;
+        ResidualConjuncts::new(conjuncts.len(), satisfaction).lazy_query(
+            base,
+            has_row_restriction,
+            |idx| Blueprint::snapshot_dynamic_expr(&conjuncts[idx].eval),
+        )
     }
 
     #[inline]
@@ -903,7 +883,7 @@ impl Worker {
 
     #[inline]
     fn has_unsatisfied_conjuncts(&self, sat: &[ConjunctSatisfaction]) -> bool {
-        (0..self.blueprint.conjuncts.len()).any(|idx| sat.get(idx).is_none_or(|s| !s.is_all()))
+        ResidualConjuncts::new(self.blueprint.conjuncts.len(), sat).any_remaining()
     }
 
     #[inline]
@@ -2680,7 +2660,8 @@ impl Worker {
                 // chunk run, the current run has `<= 1` unclaimed chunk left, and no `ScoutLazy`
                 // is already in flight, open the next lazy child from the immediate non-empty
                 // parent (guarding against `RowOrdered` `LIMIT` cutoffs!).
-                if active_lazy_scouts < self.max_concurrent_lazy_scouts
+                if !self.output.has_row_limit()
+                    && active_lazy_scouts < self.max_concurrent_lazy_scouts
                     && in_flight_bytes < fair_share
                     && self.local_runs.len() >= 2
                     && self
@@ -2715,6 +2696,31 @@ impl Worker {
                         }
                     }
                 }
+
+                // LIMIT suppresses speculative payloads, but a stalled footer
+                // must not prevent another admitted file from producing the
+                // first result. With only lazy scouts pending, allow a bounded
+                // discovery wave and one demand slot for a ready descendant.
+                let discovering = self.max_concurrent_lazy_scouts > 1
+                    && active_lazy_scouts > 0
+                    && self.slots.len() == active_lazy_scouts
+                    && self.deque.is_empty()
+                    && self.output.order_buffer().is_none()
+                    && self.priority_order.is_none()
+                    && !self.has_any_dynamic_conjunct();
+                let target_wave_bytes = if discovering {
+                    let discovery = crate::kernel::admission::AdmissionWindow::new(
+                        self.max_concurrent_lazy_scouts,
+                        fair_share,
+                    );
+                    target_wave_bytes.max(discovery.discovery_bytes(
+                        active_lazy_scouts,
+                        pending_bytes,
+                        MIN_RUNAHEAD_FLOOR_BYTES,
+                    ))
+                } else {
+                    target_wave_bytes
+                };
 
                 // Stop once this wave reaches our AIMD target byte window (flagging
                 // `runahead_capped` if memory headroom would allow a larger wave on stall).

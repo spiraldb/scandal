@@ -7,6 +7,7 @@
 //! `DynamicFilter`, cache-line-aligned single-`AtomicU64` Bisect-on-Steal `Cursor`, and
 //! bidirectional aligned range `Coalescer`.
 
+pub(crate) mod admission;
 pub mod coalesce;
 pub mod cursor;
 pub mod dict_filter;
