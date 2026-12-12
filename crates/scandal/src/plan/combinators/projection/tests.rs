@@ -75,7 +75,7 @@ impl PartitionSource for File {
                 query.row_predicates()[0].expression,
                 eq(col("flag"), lit(true)).bind(&self.dtype)?
             );
-            assert!(query.output().is_none());
+            assert_eq!(query.output(), &crate::plan::LayoutOutput::Inputs);
         }
         self.opened.fetch_add(1, Ordering::Relaxed);
         let data = Arc::new(Plan::Struct {

@@ -8,12 +8,13 @@ use vortex_error::VortexResult;
 use vortex_expr::bound::and;
 
 use super::fields::{FieldDemand, Projection};
+use super::fold::AggregateDemand;
 use super::{EvidenceScope, Planner};
 use crate::compile::{Blueprint, EvidenceEvaluator};
 use crate::format::ScanRequest;
 use crate::plan::{
-    AggRequest, CompareOperator, ConjunctSatisfaction, EvidenceCost, IndexEvidence, PredicateId,
-    RowSet, col, dynamic, is_null, lit, lt,
+    AggRequest, CompareOperator, ConjunctSatisfaction, EvidenceCost, IndexEvidence, LayoutOutput,
+    PredicateId, RowSet, col, dynamic, is_null, lit, lt,
 };
 use crate::scan::scheduling::Opportunity;
 use crate::scan::scheduling::{EvidenceAction, EvidenceSkip, IndexProbe};
@@ -98,11 +99,11 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
     // Partial proofs use the original row ordinals even when all rows
     // survive. Compaction would apply them to unrelated rows.
     let partial = [ConjunctSatisfaction::Partial(RowSet::from_range(3..6))];
-    let positioned = planner.sequence_query(&dtype, &partial, false).unwrap();
+    let positioned = planner.lazy_scan_query(&dtype, &partial, false, &AggregateDemand::default());
     assert!(!positioned.compaction_allowed());
     assert!(
         !planner
-            .lazy_scan_query(&dtype, &partial, false)
+            .lazy_scan_query(&dtype, &partial, false, &AggregateDemand::default())
             .into_request()
             .allows_open_pruning()
     );
@@ -113,7 +114,7 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
             .bind(0, conjunct, Some(&before), &sat)
             .is_none()
     );
-    let satisfied = planner.lazy_scan_query(&dtype, &sat, false);
+    let satisfied = planner.lazy_scan_query(&dtype, &sat, false, &AggregateDemand::default());
     assert!(satisfied.row_predicates().is_empty());
     let child = satisfied.into_request();
     assert!(child.open_conjuncts().is_empty());
@@ -143,8 +144,8 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
             .is_none()
     );
     let rebound = planner
-        .sequence_query(&dtype, &sat, false)
-        .expect("updated query");
+        .lazy_scan_query(&dtype, &sat, false, &AggregateDemand::default())
+        .into_view();
     let mut changes = Vec::new();
     planner.refresh(session, &mut ctx, |idx, generation| {
         changes.push((idx, generation))
@@ -152,8 +153,17 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
     let after = planner.proofs[0].clone().expect("updated comparison");
     assert_eq!(changes, [(0, after.dyn_gen)]);
     assert_eq!(rebound.row_predicates()[0].expression, after.snap_eval);
+    let key =
+        rebound.narrow_struct_field("k", &DType::Primitive(PType::I64, Nullability::Nullable));
+    assert_eq!(
+        key.output(),
+        &LayoutOutput::Inputs,
+        "a live cutoff still needs original values"
+    );
     assert_ne!(before.snap_eval, after.snap_eval);
-    let child = planner.lazy_scan_query(&dtype, &sat, false).into_request();
+    let child = planner
+        .lazy_scan_query(&dtype, &sat, false, &AggregateDemand::default())
+        .into_request();
     assert_eq!(child.open_conjuncts()[0].eval, after.snap_eval);
     assert!(child.open_conjuncts()[0].satisfy_proof.is_none());
     assert!(child.static_conjuncts().is_empty());
@@ -232,8 +242,8 @@ fn equal_length_residuals_retain_their_compiled_slots_across_updates() -> Vortex
     static_only[slot] = ConjunctSatisfaction::AllAtGen(generation);
     let mut live_only = [ConjunctSatisfaction::None, ConjunctSatisfaction::None];
     live_only[1 - slot] = ConjunctSatisfaction::All;
-    let a = planner.lazy_scan_query(&dtype, &static_only, false);
-    let b = planner.lazy_scan_query(&dtype, &live_only, true);
+    let a = planner.lazy_scan_query(&dtype, &static_only, false, &AggregateDemand::default());
+    let b = planner.lazy_scan_query(&dtype, &live_only, true, &AggregateDemand::default());
     assert_eq!(a.row_predicates()[0].expression, fixed);
     assert_eq!(a.row_predicates()[0].id, PredicateId::Filter(1 - slot));
     assert_eq!(b.row_predicates()[0].id, PredicateId::Filter(slot));
@@ -241,7 +251,8 @@ fn equal_length_residuals_retain_their_compiled_slots_across_updates() -> Vortex
     assert_ne!(previous, fixed);
     // A cache lookup can delay expansion past the next dynamic update.
     cutoff.store(8, Ordering::Relaxed);
-    let refreshed = planner.lazy_scan_query(&dtype, &static_only, false);
+    let refreshed =
+        planner.lazy_scan_query(&dtype, &static_only, false, &AggregateDemand::default());
     assert_eq!(refreshed.row_predicates().len(), 2);
     assert_ne!(refreshed.row_predicates()[slot].expression, previous);
     let a = a.into_request();

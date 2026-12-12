@@ -15,11 +15,12 @@ use crate::compile::blueprint::ResidualConjuncts;
 use crate::format::{Expansion, Region, ScanRequest};
 use crate::plan::{
     ConjunctSatisfaction, DynamicExprUpdates, EvidenceCost, EvidenceSource, PinnedArcKey,
-    PreparedIndex, ScanQuery,
+    PreparedIndex,
 };
 
 use super::CachedDynamicProofs;
-use super::expansion::ChildQuery;
+use super::fields::FieldDemand;
+use super::fold::AggregateDemand;
 
 type PreparedKey = (PinnedArcKey<dyn EvidenceSource>, usize);
 type Prepared = (EvidenceCost, Arc<dyn PreparedIndex>);
@@ -161,25 +162,12 @@ impl Planner {
             })
     }
 
-    pub(in crate::scan) fn sequence_query(
-        &mut self,
-        dtype: &DType,
-        proofs: &[ConjunctSatisfaction],
-        restricted: bool,
-    ) -> Option<Arc<ScanQuery>> {
-        match ChildQuery::choose(proofs, restricted, || self.has_any_dynamic_conjunct()) {
-            ChildQuery::Inherit => None,
-            ChildQuery::Rebind { restricted } => {
-                Some(self.lazy_scan_query(dtype, proofs, restricted).into_view())
-            }
-        }
-    }
-
     pub(in crate::scan) fn lazy_scan_query(
         &mut self,
         lazy_dtype: &DType,
         satisfaction: &[ConjunctSatisfaction],
         has_row_restriction: bool,
+        demand: &AggregateDemand,
     ) -> Region {
         let has_row_restriction = has_row_restriction
             || satisfaction
@@ -207,6 +195,27 @@ impl Planner {
             generations.clone_from(&cur_gens);
             *base = Expansion::snapshot(&self.request, lazy_dtype);
         }
-        base.residual(&residuals, has_row_restriction)
+        let bp = &self.request.blueprint;
+        if demand.shared() || !bp.is_aggregate() {
+            return base.residual(&residuals, has_row_restriction);
+        }
+        let slots: Vec<_> = (0..bp.aggregates().len())
+            .filter(|&i| demand.outstanding(i))
+            .collect();
+        let partial = slots.iter().any(|&i| !demand.needs_whole(i));
+        let mut region = base.residual(&residuals, has_row_restriction || partial);
+        if slots.len() != bp.aggregates().len() {
+            let root = base.root_dtype(lazy_dtype);
+            let payload = FieldDemand::payload_for(bp, root, demand);
+            // A generation-specific proof can expire while the file opens.
+            let filters = (0..bp.conjuncts().len())
+                .filter(|&i| bp.dyn_updates()[i].is_some() || !residuals.covers(i));
+            let masks = bp
+                .masks()
+                .with_filters(&payload, root, filters)
+                .to_field_masks(root);
+            region.retain_aggregates(slots, masks);
+        }
+        region
     }
 }

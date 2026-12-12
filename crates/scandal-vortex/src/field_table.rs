@@ -41,7 +41,6 @@ pub struct VortexFieldTable {
     in_list_elements: bool,
     is_exhaustive_morsel_split: bool,
     skip_zone_evidence: bool,
-    uses_zone_aggregates: bool,
     scan_query: Option<Arc<ScanQuery>>,
     shared_field_queries: Option<SharedFieldScanQueries>,
     object_identity: Option<ObjectIdentity>,
@@ -111,7 +110,6 @@ impl VortexFieldTable {
             in_list_elements: false,
             is_exhaustive_morsel_split: false,
             skip_zone_evidence: false,
-            uses_zone_aggregates: false,
             scan_query: None,
             shared_field_queries: None,
             object_identity: None,
@@ -121,15 +119,8 @@ impl VortexFieldTable {
         }
     }
 
-    /// Configures per-query zone-evidence hints propagated when lazily lowering struct fields.
-    #[must_use]
-    pub const fn with_zone_evidence(
-        mut self,
-        skip_zone_evidence: bool,
-        uses_zone_aggregates: bool,
-    ) -> Self {
-        self.skip_zone_evidence = skip_zone_evidence;
-        self.uses_zone_aggregates = uses_zone_aggregates;
+    pub(crate) const fn with_skip_zone_evidence(mut self, skip: bool) -> Self {
+        self.skip_zone_evidence = skip;
         self
     }
 
@@ -150,7 +141,7 @@ impl VortexFieldTable {
     /// Attaches an optional [`ScanQuery`] scoped to this struct, narrowed per child field
     /// when [`FieldTable::fields`] lazily lowers requested fields.
     #[must_use]
-    pub fn with_scan_query(mut self, scan_query: Option<Arc<ScanQuery>>) -> Self {
+    pub(crate) fn with_scan_query(mut self, scan_query: Option<Arc<ScanQuery>>) -> Self {
         self.scan_query = scan_query;
         self
     }
@@ -158,7 +149,10 @@ impl VortexFieldTable {
     /// Attaches a shared per-field narrowed [`ScanQuery`] cache shared across all morsels of one
     /// `StructLayout`, so `ScanQuery::narrow_struct_field` runs at most once per projected field.
     #[must_use]
-    pub fn with_shared_field_queries(mut self, shared: Option<SharedFieldScanQueries>) -> Self {
+    pub(crate) fn with_shared_field_queries(
+        mut self,
+        shared: Option<SharedFieldScanQueries>,
+    ) -> Self {
         self.shared_field_queries = shared;
         self
     }
@@ -235,7 +229,6 @@ impl VortexFieldTable {
         .with_partitioned_struct()
         .with_exhaustive_morsel_split(self.is_exhaustive_morsel_split)
         .with_skip_zone_evidence(self.skip_zone_evidence)
-        .with_uses_zone_aggregates(self.uses_zone_aggregates)
         .with_scan_query(child_subtree)
         .with_object_identity(None);
         if self.in_list_elements {

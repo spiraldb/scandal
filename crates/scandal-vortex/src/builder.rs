@@ -13,7 +13,6 @@ use vortex_layout::LayoutRef;
 use vortex_layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 use vortex_session::VortexSession;
 
-use scandal::ScanQuery;
 use scandal::budget::DetachPolicy;
 use scandal::compile::CompiledConjunct;
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity, Priority, ReadTarget};
@@ -44,7 +43,6 @@ pub(crate) struct VortexPlanBuilder {
     object_id: ObjectId,
     target_morsel_rows: Option<u64>,
     initial_read_size: Option<u32>,
-    scan_query: Option<Arc<ScanQuery>>,
     object_identity: Option<ObjectIdentity>,
 }
 
@@ -207,7 +205,6 @@ impl VortexPlanBuilder {
             object_id,
             target_morsel_rows: Some(DEFAULT_VORTEX_MORSEL_ROWS),
             initial_read_size: None,
-            scan_query: None,
             object_identity: None,
         }
     }
@@ -218,13 +215,6 @@ impl VortexPlanBuilder {
     #[must_use]
     pub fn with_object_identity(mut self, identity: ObjectIdentity) -> Self {
         self.object_identity = Some(identity);
-        self
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn with_scan_query(mut self, demand: Arc<ScanQuery>) -> Self {
-        self.scan_query = Some(demand);
         self
     }
 
@@ -280,7 +270,6 @@ impl VortexPlanBuilder {
             next_share_id,
         )
         .with_target_morsel_rows(self.target_morsel_rows)
-        .with_scan_query(self.scan_query.clone())
         .with_object_identity(self.object_identity.clone())
         .with_window_and_state(
             None,
@@ -385,7 +374,6 @@ impl VortexPlanBuilder {
             next_share_id,
         )
         .with_target_morsel_rows(self.target_morsel_rows)
-        .with_scan_query(self.scan_query.clone())
         .with_object_identity(resolved_identity)
         .with_window_and_state(None, shared_state);
 

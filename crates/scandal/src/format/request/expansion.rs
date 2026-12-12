@@ -4,7 +4,7 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, FieldMask};
 
 use super::{OpenPredicates, ScanRequest};
 use crate::compile::blueprint::ResidualConjuncts;
@@ -21,12 +21,19 @@ pub(crate) struct Expansion {
 impl Expansion {
     pub(crate) fn snapshot(request: &ScanRequest, dtype: &DType) -> Self {
         let mut source = request.clone();
+        // Keep the schema that gave these masks their ordinals. A file
+        // projection replaces it with its physical schema before opening.
+        source.spec.table_dtype.get_or_insert_with(|| dtype.clone());
         source.open = OpenPredicates::snapshot(&source.blueprint);
         let query = source.root_demand(dtype);
         Self {
             source: Arc::new(source),
             query: Arc::new(query),
         }
+    }
+
+    pub(crate) fn root_dtype<'a>(&'a self, physical: &'a DType) -> &'a DType {
+        self.source.table_dtype.as_ref().unwrap_or(physical)
     }
 
     pub(crate) fn residual(&self, proofs: &ResidualConjuncts<'_>, restricted: bool) -> Region {
@@ -61,6 +68,10 @@ impl Deref for Region {
 }
 
 impl Region {
+    pub(crate) fn retain_aggregates(&mut self, slots: Vec<usize>, masks: Vec<FieldMask>) {
+        Arc::make_mut(&mut self.view).retain_aggregates(slots, masks);
+    }
+
     pub(crate) fn into_view(self) -> Arc<ScanQuery> {
         self.view
     }

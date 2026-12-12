@@ -6,6 +6,7 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
+use super::fold::AggregateDemand;
 use crate::compile::blueprint::ResidualConjuncts;
 use crate::compile::{Blueprint, QueryMasks};
 use crate::plan::{ColMask, ConjunctSatisfaction, Emit, FieldMaskOps, Plan, RowSequence, RowSet};
@@ -31,7 +32,14 @@ impl FieldDemand {
     /// Look ahead only to measures still owed by this region. Rebuild the
     /// union from surviving expressions so shared inputs remain available.
     pub(in crate::scan) fn payload<'a>(bp: &'a Blueprint, lease: &Lease) -> Cow<'a, ColMask> {
-        let demand = &lease.lease_evidence.aggregates;
+        Self::payload_for(bp, lease.plan.dtype(), &lease.lease_evidence.aggregates)
+    }
+
+    pub(super) fn payload_for<'a>(
+        bp: &'a Blueprint,
+        dtype: &DType,
+        demand: &AggregateDemand,
+    ) -> Cow<'a, ColMask> {
         if demand.shared() {
             return Cow::Borrowed(bp.masks.decode_cols(bp.is_aggregate()));
         }
@@ -40,7 +48,7 @@ impl FieldDemand {
                 .iter()
                 .enumerate()
                 .filter_map(|(slot, request)| demand.outstanding(slot).then_some(request)),
-            lease.plan.dtype(),
+            dtype,
         ))
     }
 
@@ -164,9 +172,12 @@ mod tests {
     use vortex_error::VortexResult;
 
     use super::{FieldDemand, Projection};
-    use crate::compile::Blueprint;
+    use crate::compile::{Blueprint, EvidenceEvaluator};
+    use crate::format::ScanRequest;
     use crate::plan::{AggRequest, ConjunctSatisfaction, Emit, Plan, RowSet, col, eq, lit};
     use crate::scan::Lease;
+    use crate::scan::planner::Planner;
+    use vortex_array::ExecutionCtx;
 
     #[test]
     fn covered_measures_match_recompiling_only_outstanding_expressions() -> VortexResult<()> {
@@ -187,7 +198,16 @@ mod tests {
                 ))
             })
             .collect::<VortexResult<Vec<_>>>()?;
-        let bp = Blueprint::compile_aggregates(Some(predicate.clone()), requests.clone());
+        let bp = Arc::new(Blueprint::compile_aggregates(
+            Some(predicate.clone()),
+            requests.clone(),
+        ));
+        let session = EvidenceEvaluator::default_session();
+        let mut planner = Planner::new(
+            Arc::new(ScanRequest::new(Arc::clone(&bp))),
+            session,
+            &mut ExecutionCtx::new(session.clone()),
+        );
         let plan = Arc::new(Plan::Empty {
             dtype: dtype.clone(),
         });
@@ -205,6 +225,38 @@ mod tests {
                 }
             }
             let expected = Blueprint::compile_aggregates(Some(predicate.clone()), remaining);
+            let view =
+                planner.lazy_scan_query(&dtype, &[], false, &lease.lease_evidence.aggregates);
+            assert_eq!(view.aggregates(), expected.aggregates());
+            assert_eq!(
+                view.field_masks(),
+                expected.masks.total_cols.to_field_masks(&dtype)
+            );
+            let slots: Vec<_> = (0..requests.len())
+                .filter(|slot| covered & (1 << slot) == 0)
+                .collect();
+            for (local, slot) in slots.iter().enumerate() {
+                assert_eq!(view.aggregate_slot(local), Some(*slot));
+            }
+            let c = view.narrow_struct_field("c", &DType::Bool(Nullability::NonNullable));
+            // A sibling filter prevents a local fold even when this measure
+            // is the only one that remains.
+            assert!(c.aggregates().is_empty());
+            let proven = planner.lazy_scan_query(
+                &dtype,
+                &[ConjunctSatisfaction::All],
+                false,
+                &lease.lease_evidence.aggregates,
+            );
+            let c = proven.narrow_struct_field("c", &DType::Bool(Nullability::NonNullable));
+            assert_eq!(c.aggregate_slot(0), (covered & 4 == 0).then_some(2));
+            if covered & 3 == 0 {
+                let a = proven.narrow_struct_field("a", &DType::Bool(Nullability::NonNullable));
+                assert!(
+                    a.projection().is_some(),
+                    "another measure still needs the original a"
+                );
+            }
             let payload = FieldDemand::payload(&bp, &lease);
             assert_eq!(*payload, expected.masks.agg_cols);
             assert_eq!(

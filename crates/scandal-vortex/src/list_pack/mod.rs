@@ -67,7 +67,6 @@ fn lower_list(
         .with_row_window(None)
         .with_partitioned_struct()
         .with_skip_zone_evidence(true)
-        .with_uses_zone_aggregates(false)
         .with_scan_query(None)
         .with_object_identity(None);
     let required = |slot, name: &str| {
@@ -128,7 +127,6 @@ fn lower_list(
                 child_cx
                     .with_exhaustive_morsel_split(false)
                     .with_skip_zone_evidence(cx.skip_zone_evidence_override())
-                    .with_uses_zone_aggregates(cx.uses_zone_aggregates() && allow_aggregate)
                     .with_in_list_elements()
                     .with_scan_query(query.clone())
                     .lower(&elements_layout)

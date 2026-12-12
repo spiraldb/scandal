@@ -20,7 +20,7 @@ use scandal::io::{
 };
 use scandal::kernel::RowSet;
 use scandal::plan::{
-    AggRequest, DeleteSource, Emit, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, IoCx,
+    AggRequest, DeleteSource, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, IoCx,
     LazyNode, PartitionIndex, PartitionSource, Plan, ScanQuery, ValueBound, ZoneSelection,
 };
 use vortex_array::buffer::BufferHandle;
@@ -29,6 +29,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_file::{Footer, SegmentSpec};
 use vortex_layout::LayoutRef;
+#[cfg(test)]
 use vortex_layout::segments::SegmentSource;
 use vortex_scan::selection::Selection;
 use vortex_session::VortexSession;
@@ -163,7 +164,7 @@ impl VortexLowerCx<'_> {
     /// Lower a physical window in the region supplied by the scan. Split
     /// columns and nested evidence follow that same view, even after schema
     /// adaptation or discharge of an ancestor predicate.
-    pub fn lower_selected(
+    pub(crate) fn lower_selected(
         self,
         layout: &LayoutRef,
         query: Arc<ScanQuery>,
@@ -187,7 +188,6 @@ impl VortexLowerCx<'_> {
         let cx = self
             .with_target_morsel_rows(None)
             .with_split_cols(split_cols)
-            .with_uses_zone_aggregates(query.output().is_some_and(Emit::is_reduction))
             .with_scan_query(Some(query))
             .with_window_and_state(window, shared_state);
         let mut plan = cx.lower(layout)?;
@@ -210,6 +210,7 @@ impl VortexLowerCx<'_> {
     }
 
     /// Prepare a context for a file opened with the built-in layout registry.
+    #[cfg(test)]
     pub fn for_footer<'a>(
         footer: &Footer,
         session: &'a VortexSession,
@@ -548,6 +549,7 @@ fn wrap_plan_with_pruner(plan: Arc<Plan>, pruner: &FilePruneHook) -> Arc<Plan> {
 /// sans-IO through the scan's `IoScheduler` (or reuses a cached [`Footer`]), validates that its
 /// schema matches the table `dtype`, and lowers the file into chunk/morsel plans that every worker
 /// in the scan can steal.
+#[derive(Clone)]
 pub struct VortexLazyTableFile {
     object_id: ObjectId,
     object_identity: Option<ObjectIdentity>,
@@ -560,6 +562,7 @@ pub struct VortexLazyTableFile {
     pruner: Option<FilePruneHook>,
     row_range: Option<Range<u64>>,
     selection: Selection,
+    registry: VortexLowererRegistry,
     shared_state: Option<Arc<VortexSharedState>>,
     decoded_cache: Option<Arc<DecodedSegmentCache>>,
     expected_workers: usize,
@@ -605,10 +608,19 @@ impl VortexLazyTableFile {
             pruner: None,
             row_range: None,
             selection: Selection::All,
+            registry: builtin_lowerer_registry().clone(),
             shared_state: None,
             decoded_cache: None,
             expected_workers: 1,
         }
+    }
+
+    /// Custom lowerers participate in the same expansion as built-in layouts.
+    /// They receive demand only when the active scan opens the file.
+    #[must_use]
+    pub fn with_registry(mut self, registry: VortexLowererRegistry) -> Self {
+        self.registry = registry;
+        self
     }
 
     /// Shares a single [`Arc<VortexSharedState>`] across multiple files in a table scan instead of
@@ -745,8 +757,7 @@ impl VortexLazyTableFile {
         });
         let selection = selection_to_deletes(&self.selection, &active_range);
         let whole = active_range == (0..file_rows) && selection.is_keep_all();
-        let needs_evidence =
-            query.needs_predicate_evidence() || query.output().is_some_and(Emit::is_reduction);
+        let needs_evidence = query.needs_evidence();
 
         let shared_state = if let Some(shared) = &self.shared_state {
             shared.insert_preloaded_for_object(self.object_id, preloaded);
@@ -760,11 +771,13 @@ impl VortexLazyTableFile {
             }
             Arc::new(st)
         };
-        let plan = VortexLowerCx::for_footer(
-            footer,
-            &self.session,
+        let plan = VortexLowerCx::new(
+            &self.registry,
             Arc::new(UnreachableSegmentSource),
+            Arc::clone(footer.segment_map()),
+            &self.session,
             self.object_id,
+            global_next_share_id(),
         )
         .with_object_identity(self.object_identity.clone())
         .lower_selected(
@@ -1008,11 +1021,15 @@ mod tests {
                 Some(bytes.len() as u64),
             );
             for ordered in [false, true] {
-                for (key, expected) in [(-1_i64, vec![]), (7, vec![107_i64])] {
+                for (key, column, expected) in [
+                    (-1_i64, "value", vec![]),
+                    (7, "value", vec![107_i64]),
+                    (7, "key", vec![7]),
+                ] {
                     let request = ScanRequest {
                         ordered,
                         filter: Some(eq(col("key"), lit(key))),
-                        projection: col("value"),
+                        projection: col(column),
                         split_concurrency: std::num::NonZeroUsize::new(1),
                         ..ScanRequest::default()
                     };

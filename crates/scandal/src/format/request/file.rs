@@ -47,7 +47,7 @@ impl ScanRequest {
     #[must_use]
     pub fn physical_columns(&self) -> ColMask {
         match &self.region {
-            Some(view) if view.output().is_none() => {
+            Some(view) => {
                 QueryMasks::masks_to_col_mask(view.field_masks(), self.table_dtype.as_ref())
             }
             _ => self.blueprint.masks().total_cols.clone(),

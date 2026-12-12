@@ -81,13 +81,14 @@ impl Worker {
                 if seq.region_count() == 0 {
                     self.shared.output.mark_pruned(scout.row_range);
                 } else {
-                    let query = self.planner.sequence_query(
+                    let query = self.planner.lazy_scan_query(
                         seq.dtype(),
                         &satisfaction,
                         !retained_evidence.evidence.is_empty(),
+                        &retained_evidence.aggregates,
                     );
                     let child = seq
-                        .discover(0, query.as_deref())
+                        .discover(0, Some(&query))
                         .inspect_err(|_| self.shared.frontier.finish_scout())?;
                     self.shared.frontier.push_scout_with_context(
                         Scout {
@@ -300,6 +301,7 @@ impl Worker {
                     lazy.dtype(),
                     &satisfaction,
                     !retained_evidence.evidence.is_empty(),
+                    &retained_evidence.aggregates,
                 );
                 if query.is_empty() || lazy.prune(&query) == crate::plan::PruneDecision::Prune {
                     self.shared.output.mark_pruned(scout.row_range);

@@ -63,13 +63,34 @@ enum Coordinates {
     Elements,
 }
 
+/// Constraints which survive re-binding a physical window. This token
+/// deliberately cannot supply a predicate, projection or aggregate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayoutRestrictions {
+    coordinates: Coordinates,
+    opaque: bool,
+}
+
+/// What a layout must preserve when it supplies a subtree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LayoutOutput {
+    /// The parent consumes these values, even if no expression binds locally.
+    Inputs,
+    /// The only use of these values is the single, stable local predicate.
+    PredicateOnly,
+    /// Expressions evaluated over this subtree.
+    Evaluate(Arc<Emit>),
+}
+
 /// A read-only view of the demand on a physical subtree. It can only be
 /// derived from an execution or narrowed from an existing view. It cannot
 /// start a scan or authorize discharging a predicate at its parent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanQuery {
     predicates: Arc<[LayoutPredicate]>,
-    output: Option<Arc<Emit>>,
+    output: LayoutOutput,
+    /// None is the identity mapping in compiled order.
+    aggregate_slots: Option<Arc<[usize]>>,
     field_masks: Arc<[FieldMask]>,
     has_opaque_filters: bool,
     unnest: Option<(FieldPath, Arc<[LayoutPredicate]>)>,
@@ -96,10 +117,14 @@ impl ScanQuery {
         }
     }
 
-    /// Preserve evidence even for element hints that cannot select rows.
+    /// Evidence is useful for a predicate, a reduction, or an input whose
+    /// consumer is outside this subtree. A layout may still lack the facts.
     #[must_use]
-    pub fn needs_predicate_evidence(&self) -> bool {
-        !self.predicates.is_empty() || self.unnest.is_some()
+    pub fn needs_evidence(&self) -> bool {
+        !self.predicates.is_empty()
+            || self.unnest.is_some()
+            || self.emit().is_some_and(Emit::is_reduction)
+            || (self.has_opaque_filters && !self.field_masks.is_empty())
     }
 
     /// Fields needed to evaluate this subtree.
@@ -108,10 +133,38 @@ impl ScanQuery {
         &self.field_masks
     }
 
-    /// Output requested here, or `None` for a filter-only subtree.
+    /// The obligation on values returned by this subtree.
     #[must_use]
-    pub fn output(&self) -> Option<&Emit> {
-        self.output.as_deref()
+    pub const fn output(&self) -> &LayoutOutput {
+        &self.output
+    }
+
+    /// A locally expressible computation. Its absence says nothing about
+    /// whether a parent still needs the original values.
+    #[must_use]
+    pub fn emit(&self) -> Option<&Emit> {
+        match &self.output {
+            LayoutOutput::Evaluate(emit) => Some(emit),
+            LayoutOutput::Inputs | LayoutOutput::PredicateOnly => None,
+        }
+    }
+
+    fn child_output(&self, emit: Option<Emit>, filters: &[LayoutPredicate]) -> LayoutOutput {
+        if let Some(emit) = emit {
+            return LayoutOutput::Evaluate(Arc::new(emit));
+        }
+        // A witness must preserve every use, including sibling conditions
+        // on other elements. Opaque consumers and live inputs need values.
+        let complete = match self.output {
+            LayoutOutput::Inputs => false,
+            LayoutOutput::PredicateOnly => true,
+            LayoutOutput::Evaluate(_) => !self.has_opaque_filters && self.unnest.is_none(),
+        };
+        if complete && self.predicates.len() == 1 && filters.len() == 1 {
+            LayoutOutput::PredicateOnly
+        } else {
+            LayoutOutput::Inputs
+        }
     }
 
     /// Whether ancestor restrictions are missing from the local predicates.
@@ -164,9 +217,12 @@ impl ScanQuery {
                     expression: c.eval.clone(),
                 })
                 .collect(),
-            output: Some(Arc::clone(&blueprint.emit)),
+            aggregate_slots: None,
+            output: LayoutOutput::Evaluate(Arc::clone(&blueprint.emit)),
             field_masks: blueprint.masks.total_cols.to_field_masks(root_dtype).into(),
-            has_opaque_filters: false,
+            // A live predicate may tighten after lowering, even if a proof
+            // currently discharges it. Its original inputs must survive.
+            has_opaque_filters: blueprint.dyn_updates().iter().any(Option::is_some),
             unnest,
             coordinates: Coordinates::Rows,
         }
@@ -174,6 +230,44 @@ impl ScanQuery {
 
     pub(crate) fn retain_slots(&mut self, slots: impl Iterator<Item = usize>) {
         self.predicates = slots.map(|slot| self.predicates[slot].clone()).collect();
+    }
+
+    /// Map an aggregate in this view back to the compiled measure.
+    #[must_use]
+    pub fn aggregate_slot(&self, local: usize) -> Option<usize> {
+        self.aggregates().get(local)?;
+        Some(
+            self.aggregate_slots
+                .as_ref()
+                .map_or(local, |slots| slots[local]),
+        )
+    }
+
+    pub(crate) fn retain_aggregates(&mut self, slots: Vec<usize>, masks: Vec<FieldMask>) {
+        let requests = self.aggregates();
+        let remaining = slots.iter().map(|&i| requests[i].clone()).collect();
+        self.output = LayoutOutput::Evaluate(Arc::new(Emit::Aggregate(remaining)));
+        self.aggregate_slots = Some(slots.into());
+        self.field_masks = masks.into();
+    }
+
+    fn child_slots(&self, emit: Option<&Emit>, slots: Vec<usize>) -> Option<Arc<[usize]>> {
+        if !emit.is_some_and(Emit::is_reduction) {
+            return None;
+        }
+        debug_assert_eq!(
+            slots.len(),
+            match emit {
+                Some(Emit::Aggregate(reqs) | Emit::GroupBy { aggs: reqs, .. }) => reqs.len(),
+                _ => 0,
+            }
+        );
+        Some(
+            slots
+                .into_iter()
+                .map(|i| self.aggregate_slots.as_ref().map_or(i, |ids| ids[i]))
+                .collect(),
+        )
     }
 
     /// The parent is responsible for projection and any remaining restrictions.
@@ -184,7 +278,8 @@ impl ScanQuery {
     ) -> Self {
         Self {
             predicates,
-            output: None,
+            aggregate_slots: None,
+            output: LayoutOutput::Inputs,
             field_masks: masks,
             has_opaque_filters: true,
             unnest: None,
@@ -220,12 +315,22 @@ impl ScanQuery {
         self.under_parent_filter().preserve_positions()
     }
 
-    /// Keep ancestor constraints when replacing filters with a fresh snapshot.
-    pub fn inherit_restrictions(&mut self, parent: &Self) {
-        self.has_opaque_filters |= parent.has_opaque_filters;
-        if matches!(parent.coordinates, Coordinates::Elements) {
+    /// Retain only restrictions when storing a physical sequence.
+    #[must_use]
+    pub const fn restrictions(&self) -> LayoutRestrictions {
+        LayoutRestrictions {
+            coordinates: self.coordinates,
+            opaque: self.has_opaque_filters,
+        }
+    }
+
+    /// Applying a window can only remove permissions.
+    pub fn restrict_to(&mut self, scope: LayoutRestrictions) {
+        self.has_opaque_filters |= scope.opaque;
+        if matches!(scope.coordinates, Coordinates::Elements) {
             self.coordinates = Coordinates::Elements;
-        } else if !parent.compaction_allowed() && self.compaction_allowed() {
+        } else if matches!(scope.coordinates, Coordinates::Positioned) && self.compaction_allowed()
+        {
             self.coordinates = Coordinates::Positioned;
         }
     }
@@ -238,51 +343,50 @@ impl ScanQuery {
         self
     }
 
-    /// Returns `true` when `filters` is empty, `output` is `None`, `field_masks` is empty, and
-    /// `has_opaque_filters` is `false`.
+    /// Whether this view carries no demand or parent restriction.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.predicates.is_empty()
-            && self.output.is_none()
+            && self.emit().is_none()
             && self.field_masks.is_empty()
             && !self.has_opaque_filters
     }
 
-    /// Returns the narrowed projection [`BoundExpression`] when `self.output` is `Some(Emit::Project(_))`.
+    /// Returns the narrowed projection [`BoundExpression`] when `self.emit()` is `Some(Emit::Project(_))`.
     #[inline]
     #[must_use]
     pub fn projection(&self) -> Option<&BoundExpression> {
-        match self.output() {
+        match self.emit() {
             Some(Emit::Project(expr)) => Some(expr),
             None | Some(Emit::Aggregate(_) | Emit::GroupBy { .. } | Emit::Unnest(_)) => None,
         }
     }
 
-    /// Returns the narrowed [`AggRequest`] slice when `self.output` is `Aggregate` or `GroupBy`.
+    /// Returns the narrowed [`AggRequest`] slice when `self.emit()` is `Aggregate` or `GroupBy`.
     #[inline]
     #[must_use]
     pub fn aggregates(&self) -> &[AggRequest] {
-        match self.output() {
+        match self.emit() {
             Some(Emit::Aggregate(reqs) | Emit::GroupBy { aggs: reqs, .. }) => reqs,
             None | Some(Emit::Project(_) | Emit::Unnest(_)) => &[],
         }
     }
 
-    /// Returns `(keys, aggs)` when `self.output` is `Some(Emit::GroupBy { .. })`.
+    /// Returns `(keys, aggs)` when `self.emit()` is `Some(Emit::GroupBy { .. })`.
     #[inline]
     #[must_use]
     pub fn group_by(&self) -> Option<(&[BoundExpression], &[AggRequest])> {
-        match self.output() {
+        match self.emit() {
             Some(Emit::GroupBy { keys, aggs }) => Some((keys.as_slice(), aggs.as_slice())),
             None | Some(Emit::Project(_) | Emit::Aggregate(_) | Emit::Unnest(_)) => None,
         }
     }
 
-    /// Returns the [`UnnestSpec`] when `self.output` is `Some(Emit::Unnest(_))`.
+    /// Returns the [`UnnestSpec`] when `self.emit()` is `Some(Emit::Unnest(_))`.
     #[inline]
     #[must_use]
     pub fn unnest(&self) -> Option<&UnnestSpec> {
-        match self.output() {
+        match self.emit() {
             Some(Emit::Unnest(spec)) => Some(spec.as_ref()),
             None | Some(Emit::Project(_) | Emit::Aggregate(_) | Emit::GroupBy { .. }) => None,
         }
@@ -291,7 +395,7 @@ impl ScanQuery {
     /// Steps one level into `Struct` child `(field_name, field_dtype)`:
     /// - Narrows `field_masks` via [`FieldMaskOps::step`].
     /// - Strips outer `GetItem(field_name, Root)` (and `Select` / `Pack` wrappers), producing
-    ///   child-rooted `filters` and `output: Option<Emit>` bound to `field_dtype`.
+    ///   child-rooted `filters` and `LayoutOutput` bound to `field_dtype`.
     /// - Sets `has_opaque_filters = true` (and downgrades `Aggregate` / `GroupBy` to `Project`)
     ///   whenever any ancestor filter conjunct fails to narrow solely into `field_name`.
     #[must_use]
@@ -305,7 +409,7 @@ impl ScanQuery {
 
         let mut filters = Vec::new();
         let mut has_opaque_filters = self.has_opaque_filters;
-        if let Some(Emit::Unnest(spec)) = self.output()
+        if let Some(Emit::Unnest(spec)) = self.emit()
             && spec.list_path.parts().first() != Some(&Field::Name(name.clone()))
         {
             // Parent row multiplicity depends on unnested list lengths, so sibling columns cannot
@@ -334,13 +438,15 @@ impl ScanQuery {
                 _ => None,
             });
 
-        let output = self.output.as_deref().and_then(|emit| {
-            narrow_emit_to_struct_field(emit, &name, field_dtype, has_opaque_filters)
+        let mut slots = Vec::new();
+        let output = self.emit().and_then(|emit| {
+            narrow_emit_to_struct_field(emit, &name, field_dtype, has_opaque_filters, &mut slots)
         });
 
         Self {
+            aggregate_slots: self.child_slots(output.as_ref(), slots),
+            output: self.child_output(output, &filters),
             predicates: filters.into(),
-            output: output.map(Arc::new),
             field_masks: field_masks.into(),
             has_opaque_filters,
             unnest,
@@ -402,16 +508,17 @@ impl ScanQuery {
         }
         let can_push_agg = allow_agg_pushdown
             && !has_opaque_filters
-            && !matches!(self.output(), Some(Emit::Unnest(_)));
+            && !matches!(self.emit(), Some(Emit::Unnest(_)));
 
-        let output = self
-            .output
-            .as_ref()
-            .and_then(|emit| narrow_emit_to_list_elements(emit, elem_dtype, can_push_agg));
+        let mut slots = Vec::new();
+        let output = self.emit().and_then(|emit| {
+            narrow_emit_to_list_elements(emit, elem_dtype, can_push_agg, &mut slots)
+        });
 
         Self {
+            aggregate_slots: self.child_slots(output.as_ref(), slots),
+            output: self.child_output(output, &filters),
             predicates: filters.into(),
-            output: output.map(Arc::new),
             field_masks: field_masks.into(),
             has_opaque_filters,
             unnest: None,
@@ -525,6 +632,7 @@ fn narrow_emit_to_struct_field(
     field_name: &FieldName,
     field_dtype: &DType,
     has_opaque_filters: bool,
+    slots: &mut Vec<usize>,
 ) -> Option<Emit> {
     match emit {
         Emit::Project(proj) => {
@@ -550,26 +658,28 @@ fn narrow_emit_to_struct_field(
             let mut child_reqs = Vec::new();
             let mut fallback_exprs = Vec::new();
             let mut has_cross_col_agg = false;
-            for req in reqs {
+            for (slot, req) in reqs.iter().enumerate() {
                 if let Some(input) = &req.input {
                     if let Some(narrowed) =
                         narrow_expr_to_struct_field(input, field_name, field_dtype)
                     {
                         push_unique(&mut fallback_exprs, narrowed.clone());
                         let cr = AggRequest::expr(narrowed, req.func.clone());
-                        if !child_reqs.contains(&cr) {
-                            child_reqs.push(cr);
-                        }
+                        slots.push(slot);
+                        child_reqs.push(cr);
                     } else {
-                        let before = fallback_exprs.len();
+                        // Whether this measure needs raw input is independent
+                        // of any expressions already collected for another.
+                        let mut inputs = Vec::new();
                         collect_struct_field_projections(
                             input,
                             field_name,
                             field_dtype,
-                            &mut fallback_exprs,
+                            &mut inputs,
                         );
-                        if fallback_exprs.len() > before {
-                            has_cross_col_agg = true;
+                        has_cross_col_agg |= !inputs.is_empty();
+                        for expr in inputs {
+                            push_unique(&mut fallback_exprs, expr);
                         }
                     }
                 }
@@ -591,15 +701,14 @@ fn narrow_emit_to_struct_field(
             }
             let mut child_aggs = Vec::new();
             let mut has_cross_col_agg = false;
-            for req in aggs {
+            for (slot, req) in aggs.iter().enumerate() {
                 if let Some(input) = &req.input {
                     if let Some(narrowed) =
                         narrow_expr_to_struct_field(input, field_name, field_dtype)
                     {
                         let cr = AggRequest::expr(narrowed, req.func.clone());
-                        if !child_aggs.contains(&cr) {
-                            child_aggs.push(cr);
-                        }
+                        slots.push(slot);
+                        child_aggs.push(cr);
                     } else {
                         let mut tmp = Vec::new();
                         collect_struct_field_projections(input, field_name, field_dtype, &mut tmp);
@@ -826,6 +935,7 @@ fn narrow_emit_to_list_elements(
     emit: &Emit,
     elem_dtype: &DType,
     can_push_agg: bool,
+    slots: &mut Vec<usize>,
 ) -> Option<Emit> {
     match emit {
         Emit::Project(proj) => {
@@ -846,20 +956,22 @@ fn narrow_emit_to_list_elements(
             let mut child_reqs = Vec::new();
             let mut fallback_exprs = Vec::new();
             let mut has_non_pushable_ref = false;
-            for req in reqs {
+            for (slot, req) in reqs.iter().enumerate() {
                 if let Some(input) = &req.input {
                     if let Some(nr) = narrow_agg_to_list_elements(req, elem_dtype) {
                         if let Some(nr_in) = &nr.input {
                             push_unique(&mut fallback_exprs, nr_in.clone());
                         }
-                        if !child_reqs.contains(&nr) {
-                            child_reqs.push(nr);
-                        }
+                        slots.push(slot);
+                        child_reqs.push(nr);
                     } else {
-                        let before = fallback_exprs.len();
-                        collect_list_element_projections(input, elem_dtype, &mut fallback_exprs);
-                        if fallback_exprs.len() > before {
-                            has_non_pushable_ref = true;
+                        // Whether this measure needs raw input is independent
+                        // of any expressions already collected for another.
+                        let mut inputs = Vec::new();
+                        collect_list_element_projections(input, elem_dtype, &mut inputs);
+                        has_non_pushable_ref |= !inputs.is_empty();
+                        for expr in inputs {
+                            push_unique(&mut fallback_exprs, expr);
                         }
                     }
                 }
@@ -881,12 +993,11 @@ fn narrow_emit_to_list_elements(
             }
             let mut child_aggs = Vec::new();
             let mut has_non_pushable_ref = false;
-            for req in aggs {
+            for (slot, req) in aggs.iter().enumerate() {
                 if let Some(input) = &req.input {
                     if let Some(nr) = narrow_agg_to_list_elements(req, elem_dtype) {
-                        if !child_aggs.contains(&nr) {
-                            child_aggs.push(nr);
-                        }
+                        slots.push(slot);
+                        child_aggs.push(nr);
                     } else {
                         let mut tmp = Vec::new();
                         collect_list_element_projections(input, elem_dtype, &mut tmp);
@@ -1147,12 +1258,12 @@ mod tests {
         .with_null_handling(UnnestNullHandling::Drop);
         let query = ScanRequest::new(Arc::new(Blueprint::compile_emit(None, Emit::unnest(spec))))
             .query_for(&root_dt);
-        assert!(!query.output.as_ref().expect("emit").is_reduction());
+        assert!(!query.emit().expect("emit").is_reduction());
 
         let narrowed = query.narrow_struct_field("nested", &nested_dt);
         // Must lower to `Emit::Project` (NOT mutilated `Emit::Unnest` dropping `post_filter`)
         // AND retain both `items` (from projection) and `gate` (from `post_filter`) while pruning `unused`!
-        let Some(Emit::Project(child_proj)) = narrowed.output() else {
+        let Some(Emit::Project(child_proj)) = narrowed.emit() else {
             panic!(
                 "expected Some(Emit::Project) on child struct, got {:?}",
                 narrowed.output
