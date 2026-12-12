@@ -1,0 +1,20 @@
+[package]
+name = "scandal2"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+hashbrown.workspace = true
+
+[dev-dependencies]
+parking_lot.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+vortex-array.workspace = true
+vortex-expr.workspace = true
+vortex-session.workspace = true
+
+[lints]
+workspace = true

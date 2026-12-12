@@ -3637,6 +3637,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal2"
+version = "0.1.0"
+dependencies = [
+ "hashbrown 0.17.2",
+ "parking_lot 0.12.5",
+ "tokio",
+ "vortex-array",
+ "vortex-expr",
+ "vortex-session",
+]
+
+[[package]]
 name = "scoped-tls"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
