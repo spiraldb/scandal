@@ -68,7 +68,7 @@ impl ReadAhead {
 }
 
 impl IoScheduler {
-    fn resident(&self, req: IoRequest) -> Option<BufferHandle> {
+    pub(crate) fn resident(&self, req: IoRequest) -> Option<BufferHandle> {
         let shard = self.shard(req.target.object)?;
         let read = req.target.read.resolve_suffix(shard.object_len());
         let key = (read, req.placement());

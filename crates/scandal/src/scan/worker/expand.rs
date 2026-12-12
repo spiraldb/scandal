@@ -141,12 +141,8 @@ impl Worker {
                 );
                 let index = self.index_scope(evidence, bounds);
                 let acquisition = self.acquire_index(&lease, &index, &satisfaction, demand);
-                let (task, est_bytes, overlap) = match acquisition {
-                    Ok(Acquisition::Pending {
-                        task,
-                        bytes,
-                        overlap,
-                    }) => (task, bytes, overlap),
+                let (task, est_bytes) = match acquisition {
+                    Ok(Acquisition::Pending { task, bytes }) => (task, bytes),
                     Err(error) => {
                         self.shared.frontier.finish_scout();
                         return Err(error);
@@ -162,7 +158,6 @@ impl Worker {
                     lease,
                     index,
                     satisfaction,
-                    overlap,
                     task,
                 };
                 let _ = self.poll_pending_evidence_slot(pending, est_bytes)?;

@@ -1,6 +1,6 @@
 //! Bind evidence once and execute only the remaining operations.
 
-use super::opportunity::{Overlap, Publication};
+use super::alternative::Alternative;
 use super::*;
 use crate::compile::evidence::ProofBatch;
 use crate::scan::EvidenceEvent;
@@ -39,13 +39,21 @@ pub(super) struct IndexScope {
     pub(super) generations: Option<SmallVec<[u64; 4]>>,
 }
 
+#[derive(Debug)]
+pub(super) struct EvidenceTask {
+    node: NodeTask<VortexResult<EvidenceProgress>>,
+    pub(super) alternative: Option<Arc<Alternative>>,
+}
+
+impl EvidenceTask {
+    pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<VortexResult<EvidenceProgress>> {
+        self.node.poll(cx)
+    }
+}
+
 pub(super) enum Acquisition {
     Ready(Option<EvidenceProgress>),
-    Pending {
-        task: NodeTask<VortexResult<EvidenceProgress>>,
-        bytes: usize,
-        overlap: Overlap,
-    },
+    Pending { task: EvidenceTask, bytes: usize },
 }
 
 impl Worker {
@@ -175,14 +183,7 @@ impl Worker {
         let bytes = plan.deferred_bytes().unwrap_or(0);
         let progress =
             EvidenceProgress::new(bounds.len(), self.planner.request.blueprint.conjuncts.len());
-        let task = self.evidence_task(
-            source,
-            &bounds,
-            rows,
-            vec![(c_idx, plan)],
-            progress,
-            Publication::default(),
-        );
+        let task = self.evidence_task(source, &bounds, rows, vec![(c_idx, plan)], progress);
         (
             PreFilterEvidenceTask {
                 c_idx,
@@ -329,20 +330,14 @@ impl Worker {
         }
         let bytes = pending.bytes();
         let pending = pending.into_ordered();
-        let (overlap, publication) = Overlap::for_queue(&pending, &self.shared);
         let task = self.evidence_task(
             Arc::clone(source),
             bounds,
             0..data.row_count(),
             pending,
             progress,
-            publication,
         );
-        Ok(Acquisition::Pending {
-            task,
-            bytes,
-            overlap,
-        })
+        Ok(Acquisition::Pending { task, bytes })
     }
 
     fn evidence_task(
@@ -352,14 +347,19 @@ impl Worker {
         row_range: Range<u64>,
         pending: Vec<(usize, EvidencePlan)>,
         mut progress: EvidenceProgress,
-        publication: Publication,
-    ) -> NodeTask<VortexResult<EvidenceProgress>> {
+    ) -> EvidenceTask {
+        let alternative = Alternative::for_queue(&pending, &self.shared);
+        let competing = alternative.clone();
+        let scope = alternative.as_ref().map_or_else(
+            || Arc::clone(&self.shared.io_scope),
+            |alt| Arc::clone(&alt.probe),
+        );
         let session = self.shared.session.clone();
         let observer = self.shared.observer.clone();
-        NodeTask::new_in_scope(
+        let node = NodeTask::new_in_scope(
             evidence,
             bounds.clone(),
-            Arc::clone(&self.shared.io_scope),
+            scope,
             move |source, bounds, io| {
                 Box::pin(async move {
                     let observer = observer.as_deref();
@@ -375,57 +375,69 @@ impl Worker {
                     let mut waited_for_cold = false;
                     for (idx, mut plan) in pending {
                         if waited_for_cold
-                            && !plan.reprice(io.scheduler(), source, publication.peers(), observer)
+                            && !plan.reprice(
+                                io.scheduler(),
+                                source,
+                                competing.as_deref().and_then(Alternative::peers),
+                                observer,
+                            )
                         {
                             continue;
                         }
-                        publication.publish(&plan);
                         waited_for_cold |= plan.deferred_bytes().is_some();
-                        if let Some(proof) = &plan.falsify {
-                            let mask = batch.eval(proof, io, &mut ctx).await?;
-                            progress.falsify(&mask, plan.strength);
-                            if let Some(observer) = observer {
-                                observer.emit(EvidenceEvent::ZonesEvaluated {
-                                    id: plan.decision_id,
-                                    satisfaction: false,
-                                });
+                        let operation = async {
+                            if let Some(proof) = &plan.falsify {
+                                let mask = batch.eval(proof, io, &mut ctx).await?;
+                                progress.falsify(&mask, plan.strength);
+                                if let Some(observer) = observer {
+                                    observer.emit(EvidenceEvent::ZonesEvaluated {
+                                        id: plan.decision_id,
+                                        satisfaction: false,
+                                    });
+                                }
+                                if progress.exhausted_in(bounds) {
+                                    return Ok(());
+                                }
                             }
-                            if progress.exhausted_in(bounds) {
-                                break;
+                            if let Some(proof) = &plan.satisfy {
+                                let mask = batch.eval(proof, io, &mut ctx).await?;
+                                progress.satisfy(idx, mask, plan.strength);
+                                if let Some(observer) = observer {
+                                    observer.emit(EvidenceEvent::ZonesEvaluated {
+                                        id: plan.decision_id,
+                                        satisfaction: true,
+                                    });
+                                }
+                                if progress.proven(idx) {
+                                    return Ok(());
+                                }
                             }
+                            if let Some(probe) = &plan.index {
+                                if let Some(observer) = observer {
+                                    observer.emit(EvidenceEvent::ProbeStarted {
+                                        id: plan.decision_id,
+                                    });
+                                }
+                                let result = probe.probe(source, row_range.clone(), io).await?;
+                                if let Some(observer) = observer {
+                                    observer.finish(plan.decision_id, &result);
+                                }
+                                progress.index(idx, result, plan.strength);
+                            }
+                            Ok(())
+                        };
+                        match &competing {
+                            Some(alt) => alt.resolve(&plan, operation).await?,
+                            None => operation.await?,
                         }
-                        if let Some(proof) = &plan.satisfy {
-                            let mask = batch.eval(proof, io, &mut ctx).await?;
-                            progress.satisfy(idx, mask, plan.strength);
-                            if let Some(observer) = observer {
-                                observer.emit(EvidenceEvent::ZonesEvaluated {
-                                    id: plan.decision_id,
-                                    satisfaction: true,
-                                });
-                            }
-                            if progress.proven(idx) {
-                                continue;
-                            }
-                        }
-                        if let Some(probe) = &plan.index {
-                            if let Some(observer) = observer {
-                                observer.emit(EvidenceEvent::ProbeStarted {
-                                    id: plan.decision_id,
-                                });
-                            }
-                            let result = probe.probe(source, row_range.clone(), io).await?;
-                            if let Some(observer) = observer {
-                                observer.finish(plan.decision_id, &result);
-                            }
-                            progress.index(idx, result, plan.strength);
-                            if progress.exhausted_in(bounds) {
-                                break;
-                            }
+                        if progress.exhausted_in(bounds) {
+                            break;
                         }
                     }
                     Ok(progress)
                 })
             },
-        )
+        );
+        EvidenceTask { node, alternative }
     }
 }

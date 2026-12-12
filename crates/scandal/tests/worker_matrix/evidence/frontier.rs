@@ -71,6 +71,7 @@ struct Sample {
     stalls: usize,
     decodes: usize,
     wasted_page_bytes: usize,
+    discarded_probe_bytes: usize,
     first: Option<u64>,
     done: u64,
     drain: u64,
@@ -240,6 +241,10 @@ impl Case {
             }
         }
         link.sample.done = link.now;
+        // Submitted probes still consume bandwidth after the query finishes.
+        if link.sample.index.submit.is_some() && link.sample.index.complete.is_none() {
+            link.sample.discarded_probe_bytes = index.read.len();
+        }
         drop(worker);
         while let Some((i, finish)) = link.next() {
             link.complete(&io, i, finish);
@@ -249,7 +254,7 @@ impl Case {
         assert_eq!(ids, expected.into_iter().collect::<Vec<_>>());
         link.sample.drain = link.now;
         link.sample.decodes = decodes.load(Ordering::Relaxed);
-        if ids == [1] && link.sample.page.submit.is_some() {
+        if link.sample.decodes == 0 && link.sample.page.submit.is_some() {
             link.sample.wasted_page_bytes = PAGE_BYTES as usize;
         }
         Ok(link.sample)
@@ -295,16 +300,25 @@ impl Sample {
         };
         assert_eq!(self.index.complete, probe.then_some(proof));
         assert_eq!(self.page.complete, finish);
-        assert_eq!(self.decodes > 0, positive || !probe);
-        // Prefetch only overlaps I/O. Even a completed page awaits the probe.
-        let first = match (probe, positive) {
-            (false, _) => finish.expect("page required"),
-            (true, true) => proof.max(finish.expect("page required")),
-            (true, false) => proof,
+        // The driver polls on each wake. A page arriving alone must wake it
+        // to run the residual. A probe visible on that same turn takes priority.
+        let discarded = probe && finish.is_some_and(|page| page < proof);
+        let decode = positive || !probe || discarded;
+        assert_eq!(self.decodes > 0, decode);
+        assert_eq!(self.discarded_probe_bytes, usize::from(discarded));
+        let wasted = finish.is_some() && !decode;
+        assert_eq!(
+            self.wasted_page_bytes,
+            usize::from(wasted) * PAGE_BYTES as usize
+        );
+        let first = if decode {
+            finish.expect("page required")
+        } else {
+            proof
         };
         assert_eq!(self.first, Some(first));
         assert_eq!(self.done, first);
-        assert_eq!(self.drain, first.max(finish.unwrap_or_default()));
+        assert_eq!(Some(self.drain), self.index.complete.max(finish));
         if race.is_some() {
             assert_eq!(self.peak_io, PAGE_BYTES as usize + 1);
         }
@@ -313,7 +327,7 @@ impl Sample {
     fn print(&self, key: &str) {
         let time = |ns: Option<u64>| ns.map(|v| v.to_string()).unwrap_or_default();
         println!(
-            "{key},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{key},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             time(self.index.submit),
             time(self.index.complete),
             time(self.page.submit),
@@ -327,6 +341,7 @@ impl Sample {
             self.decodes,
             self.wasted_page_bytes,
             self.stalls,
+            self.discarded_probe_bytes,
         );
     }
 }
@@ -381,7 +396,7 @@ fn matrix(csv: bool) -> VortexResult<()> {
             assert!(repeat > 0);
         }
         println!(
-            "host,layout,grant,concurrency,arrival,value,policy,index_submit_ns,index_complete_ns,page_submit_ns,page_complete_ns,first_ns,done_ns,drain_ns,bytes,gets,peak_io_bytes,decodes,wasted_page_bytes,stalls"
+            "host,layout,grant,concurrency,arrival,value,policy,index_submit_ns,index_complete_ns,page_submit_ns,page_complete_ns,first_ns,done_ns,drain_ns,bytes,gets,peak_io_bytes,decodes,wasted_page_bytes,stalls,discarded_probe_bytes"
         );
     }
     let mut found = false;

@@ -297,6 +297,12 @@ impl SegmentBudget {
         self.inner.reserve_host_io
     }
 
+    /// Necessary size condition for retaining one speculative host segment.
+    /// Admission still checks current charges and the host accountant.
+    pub(crate) fn can_cache_segment(&self, bytes: usize) -> bool {
+        self.inner.host.can_cache_segment(bytes)
+    }
+
     /// Configured soft/hard capacity in bytes.
     #[must_use]
     pub fn capacity_bytes(&self) -> usize {

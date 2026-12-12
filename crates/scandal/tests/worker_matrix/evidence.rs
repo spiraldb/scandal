@@ -6,6 +6,12 @@ mod conjuncts;
 #[path = "evidence/frontier.rs"]
 mod frontier;
 
+#[path = "evidence/retirement.rs"]
+mod retirement;
+
+#[path = "evidence/placement.rs"]
+mod placement;
+
 use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;

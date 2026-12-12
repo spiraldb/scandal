@@ -115,17 +115,19 @@ impl Worker {
         });
         if !io_candidates.is_empty() {
             let mut est_bytes = 0usize;
-            let mut tasks = Vec::with_capacity(io_candidates.len());
+            let mut tasks = SmallVec::with_capacity(io_candidates.len());
             for candidate in io_candidates {
                 let (task, bytes) = self.spawn_path_evidence(candidate);
                 est_bytes = est_bytes.saturating_add(bytes);
                 tasks.push(task);
             }
             let _ = self.poll_pending_evidence_slot(
-                PendingEvidence::PreFilterWave {
+                PendingEvidence::Fields {
                     state,
                     order,
+                    step: 0,
                     active_rows,
+                    carried_bufs: ReadBuffers::empty(),
                     tasks,
                 },
                 est_bytes,
@@ -327,17 +329,15 @@ impl Worker {
                     if let Some(candidate) =
                         self.path_evidence(c_idx, &mut state, &mut active_rows)?
                     {
-                        let (PreFilterEvidenceTask { bounds, task, .. }, est_bytes) =
-                            self.spawn_path_evidence(candidate);
+                        let (task, est_bytes) = self.spawn_path_evidence(candidate);
                         let _ = self.poll_pending_evidence_slot(
-                            PendingEvidence::Column {
+                            PendingEvidence::Fields {
                                 state,
                                 order,
                                 step,
                                 active_rows,
                                 carried_bufs: bufs.clone(),
-                                bounds,
-                                task,
+                                tasks: SmallVec::from_buf([task]),
                             },
                             est_bytes,
                         )?;

@@ -116,17 +116,8 @@ impl Worker {
                             };
                             state = next;
                         }
-                        evidence::Acquisition::Pending {
-                            task,
-                            bytes,
-                            overlap,
-                        } => {
-                            let pending = PendingEvidence::Lease {
-                                index,
-                                overlap,
-                                state,
-                                task,
-                            };
+                        evidence::Acquisition::Pending { task, bytes } => {
+                            let pending = PendingEvidence::Lease { index, state, task };
                             self.poll_pending_evidence_slot(pending, bytes)?;
                             return Ok(());
                         }
