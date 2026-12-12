@@ -5,7 +5,7 @@
 //!    and completely eliminate `SortExec` whenever file/zone `[min, max]` bounds are strictly
 //!    non-overlapping and globally monotonic (`OrderMode::RowOrdered` or `OrderMode::Reverse`).
 //! 2. [`TopKLateMaterializeProbeRule`] (`topk_probe`): rewrite wide-table `SortExec(fetch = Some(k))`
-//!    over [`ScandalExec`](crate::ScandalExec) into a narrow Phase 1 key + `(file_id, row_idx)` scan
+//!    over [`ScandalExec`](crate::ScandalExec) into a narrow Phase 1 key + row number scan
 //!    followed by Phase 2 [`ScandalProbeHydrateExec`] (`Probe::Random` / `ProbeWave::RowIds`),
 //!    skipping physical I/O and decoding on non-winning wide payload rows.
 //! 3. [`RuntimeBloomFilterPushdown`] (`runtime_bloom`): forward discrete-set (`IN`-list) dynamic

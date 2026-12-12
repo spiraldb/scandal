@@ -477,20 +477,22 @@ impl ScandalExec {
         next
     }
 
-    /// Returns `true` if virtual `(__scandal_file_id, __scandal_row_idx)` columns are appended.
+    /// Returns `true` if the virtual `__scandal_row_idx` column, each row's table row number, is
+    /// appended.
     #[must_use]
     pub const fn has_row_address(&self) -> bool {
         self.with_row_address
     }
 
-    /// Clones this `ScandalExec` with a narrowed `projection` and optional trailing virtual
-    /// `(__scandal_file_id: UInt32, __scandal_row_idx: UInt64)` columns (`TopKLateMaterializeProbeRule`).
+    /// Clones this `ScandalExec` with a narrowed `projection` and an optional trailing virtual
+    /// `__scandal_row_idx: UInt64` column, each row's table row number
+    /// (`TopKLateMaterializeProbeRule`).
     pub fn clone_with_projection_and_row_address(
         &self,
         projection: Vec<usize>,
         with_row_address: bool,
     ) -> DFResult<Self> {
-        let extra = usize::from(with_row_address) * 2;
+        let extra = usize::from(with_row_address);
         let mut proj_fields = Vec::with_capacity(projection.len() + extra);
         for &idx in &projection {
             let field = self.table_schema.fields().get(idx).ok_or_else(|| {
@@ -510,19 +512,12 @@ impl ScandalExec {
             perm_vec.push(pos);
         }
         if with_row_address {
-            let base = sorted_unique.len();
-            proj_fields.push(Arc::new(ArrowField::new(
-                crate::rules::topk_probe::ROW_ADDR_FILE_ID_COL,
-                DataType::UInt32,
-                false,
-            )));
             proj_fields.push(Arc::new(ArrowField::new(
                 crate::rules::topk_probe::ROW_ADDR_ROW_IDX_COL,
                 DataType::UInt64,
                 false,
             )));
-            perm_vec.push(base);
-            perm_vec.push(base + 1);
+            perm_vec.push(sorted_unique.len());
         }
         let is_identity_perm = (projection.len() + extra) == (sorted_unique.len() + extra)
             && perm_vec.iter().enumerate().all(|(i, &p)| i == p);
@@ -540,11 +535,6 @@ impl ScandalExec {
                 }
             }
             if with_row_address {
-                sorted_fields.push(Arc::new(ArrowField::new(
-                    crate::rules::topk_probe::ROW_ADDR_FILE_ID_COL,
-                    DataType::UInt32,
-                    false,
-                )));
                 sorted_fields.push(Arc::new(ArrowField::new(
                     crate::rules::topk_probe::ROW_ADDR_ROW_IDX_COL,
                     DataType::UInt64,
@@ -821,7 +811,6 @@ impl ScandalExec {
         if with_row_addr {
             let n_tbl = self.table_schema.fields().len();
             proj_ids.push(FieldId(n_tbl));
-            proj_ids.push(FieldId(n_tbl + 1));
         }
         let proj_mask = ColMask::from_indices(proj_ids);
         let is_static_unmasked = custom_compile_bp.is_none()
