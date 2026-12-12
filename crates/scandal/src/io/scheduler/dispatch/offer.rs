@@ -237,7 +237,7 @@ impl ReadOffer {
         demand: &mut Demand,
         shard: &ObjectShard,
         stripe: usize,
-        mut reservation: ReadReservation,
+        reservation: ReadReservation,
     ) -> PhysicalRead {
         // Four stripe bits leave 28 sequence bits. Do not reuse a live ID.
         let seq = loop {
@@ -249,8 +249,7 @@ impl ReadOffer {
         };
         let id = PhysicalReadId::pack(shard.id, seq);
         let placement = self.seed.key.1;
-        let (speculative_span, live_members) = demand.commit_coalesced_members(&self.members, id);
-        reservation.commit(live_members);
+        let speculative_span = demand.commit_coalesced_members(&self.members, id);
         demand.in_flight_count += 1;
         demand.in_flight.insert(
             seq,

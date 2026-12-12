@@ -9,7 +9,8 @@ use futures::future::BoxFuture;
 use scandal::compile::Blueprint;
 use scandal::format::ScanRequest;
 use scandal::io::{
-    ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalRead, ReadResult, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoScheduler, ObjectSpec, PhysicalRead, Priority, ReadResult,
+    ReadTarget,
 };
 use scandal::plan::{
     BoundExpression, EvidenceCost, EvidenceSource, FieldId, FieldMask, FieldMaskOps, FieldTable,
@@ -346,16 +347,37 @@ fn dropping_a_handed_back_queue_releases_probe_and_page() -> VortexResult<()> {
 
 #[test]
 fn abandoned_probe_cannot_justify_a_second_remote_probe() -> VortexResult<()> {
-    check_abandoned_probe(pair(true)?)?;
-    check_abandoned_probe(pair_with_field_index(true, true)?)
+    check_abandoned_probe(pair(true)?, false)?;
+    for queued in [false, true] {
+        check_abandoned_probe(pair_with_field_index(true, true)?, queued)?;
+    }
+    Ok(())
 }
 
-fn check_abandoned_probe(pair: Pair) -> VortexResult<()> {
+fn check_abandoned_probe(pair: Pair, queued: bool) -> VortexResult<()> {
     let mut worker = pair.scan.worker();
     assert!(matches!(worker.poll()?, Step::Blocked(_)));
-    let probe = dispatch(&pair.io, pair.evidence.positive_byte);
-    assert!(matches!(worker.poll()?, Step::Blocked(_)));
-    respond(&pair.io, dispatch(&pair.io, pair.pages[0]), 0);
+    let probe = if queued {
+        // A peer dispatches only the page. The abandoned root request
+        // leaves a stale queue ticket until the next global drain.
+        let peer = pair.io.scope();
+        let mut session = peer.session();
+        let _ = session.submit(pair.pages[0], IoIntent::Fetch(Priority::Demand));
+        peer.flush(&mut session);
+        let mut reads = Vec::new();
+        assert_eq!(
+            pair.io.take_reads_for_session(session.id(), 2, &mut reads),
+            1
+        );
+        assert!(matches!(worker.poll()?, Step::Blocked(_)));
+        respond(&pair.io, reads.remove(0), 0);
+        None
+    } else {
+        let probe = dispatch(&pair.io, pair.evidence.positive_byte);
+        assert!(matches!(worker.poll()?, Step::Blocked(_)));
+        respond(&pair.io, dispatch(&pair.io, pair.pages[0]), 0);
+        Some(probe)
+    };
     for _ in 0..16 {
         let step = worker.poll()?;
         assert_eq!(pair.evidence.other_calls.load(Ordering::Relaxed), 0);
@@ -374,8 +396,11 @@ fn check_abandoned_probe(pair: Pair) -> VortexResult<()> {
                 }
             }
             Step::Done => {
-                assert!(pair.io.retire_if_unused(probe.id));
-                respond(&pair.io, probe, 1);
+                if let Some(probe) = probe {
+                    assert!(pair.io.retire_if_unused(probe.id));
+                    respond(&pair.io, probe, 1);
+                }
+                assert_eq!(pair.io.take_reads(2, &mut Vec::new()), 0);
                 return Ok(());
             }
             Step::Batch(_) => panic!("the first residual should have rejected the row"),

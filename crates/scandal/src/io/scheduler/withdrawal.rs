@@ -51,7 +51,7 @@ impl IoScheduler {
                     let mut demand = shard.sub_shards[stripe].demand.lock();
                     let had_cache = demand.has_host_cache();
                     let (released, freed, lost) =
-                        self.withdraw(&mut demand, (read, placement), &mut deferred, &mut remove);
+                        Self::withdraw(&mut demand, (read, placement), &mut deferred, &mut remove);
                     self.cache_transition(&shard, stripe, had_cache, demand.has_host_cache());
                     freed_bytes = freed_bytes.saturating_add(freed);
                     changed |= released;
@@ -68,7 +68,6 @@ impl IoScheduler {
     }
 
     pub(super) fn withdraw(
-        &self,
         demand: &mut Demand,
         key: DemandKey,
         deferred: &mut DeferredCacheDrops,
@@ -79,7 +78,8 @@ impl IoScheduler {
         let mut freed_host_held = 0usize;
         let should_remove = if let Some(entry) = demand.entries.get_mut(&key) {
             // Passive coalescing interest cannot keep a flight active.
-            let was_active = matches!(entry.state, EntryState::InFlight { .. }) && entry.is_live();
+            let was_active = matches!(entry.state, EntryState::InFlight { .. })
+                && entry.live_priority().is_some();
             remove(entry);
             let unused = !entry.has_consumers();
             match &mut entry.state {
@@ -110,14 +110,8 @@ impl IoScheduler {
                     }
                     unused
                 }
-                EntryState::InFlight { read_id } => {
-                    let seq = read_id.read_seq();
-                    if was_active
-                        && !entry.is_live()
-                        && let Some(group) = demand.in_flight.get_mut(&seq)
-                    {
-                        orphaned = group.reservation.withdraw(self);
-                    }
+                EntryState::InFlight { .. } => {
+                    orphaned = was_active && entry.live_priority().is_none();
                     false
                 }
             }

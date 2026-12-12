@@ -22,7 +22,7 @@ mod tests;
 
 use self::delivery::Deliveries;
 use self::retention::Interest;
-use super::demand::{DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter};
+use super::demand::{DeferredCacheDrops, Demand, DemandKey, EntryState, FetchWaiter};
 use super::{IoScheduler, ObjectShard};
 
 /// A cached member charged by its own size must own its backing allocation.
@@ -67,14 +67,11 @@ impl IoScheduler {
         let Some(group) = in_flight.get_mut(&seq) else {
             return *retired;
         };
-        debug_assert_eq!(
-            group.reservation.is_live(),
-            group
-                .members
-                .iter()
-                .any(|key| entries.get(key).is_some_and(DemandEntry::is_live))
-        );
-        if group.reservation.is_live() {
+        if group.members.iter().any(|key| {
+            entries
+                .get(key)
+                .is_some_and(|entry| entry.live_priority().is_some())
+        }) {
             return false;
         }
         for key in group.members.drain(..) {
@@ -245,6 +242,7 @@ impl IoScheduler {
             if let Some(cache) = &mut retention {
                 cache.publish_slab(self, &mut demand);
             }
+            self.settle_fetches(deliveries.fetch_count());
             self.cache_transition(&shard, sub_idx, had_cache, demand.has_host_cache());
             shard.update_seed_masks(
                 sub_idx,
@@ -294,7 +292,7 @@ impl IoScheduler {
                     let mut dropped_held_bytes = 0usize;
                     for key in keys {
                         let (changed, freed_host, lost_consumers) =
-                            self.withdraw(&mut demand, key, &mut deferred, |entry| {
+                            Self::withdraw(&mut demand, key, &mut deferred, |entry| {
                                 entry.remove_scope(scope_id, &mut withdrawn)
                             });
                         orphaned |= lost_consumers;
@@ -340,15 +338,16 @@ impl IoScheduler {
         } else if released && self.may_have_waiting_demand(0) {
             let _ = self.driver_queue.notify_all();
         }
-        Self::cancel_withdrawn(scope_id, withdrawn);
+        self.cancel_withdrawn(scope_id, withdrawn);
     }
 
     /// The demand lock transfers each sink to exactly one of completion,
     /// object retirement or withdrawal. Wakers may reenter the scheduler.
-    pub(super) fn cancel_withdrawn(scope_id: ScopeId, withdrawn: Vec<FetchWaiter>) {
+    pub(super) fn cancel_withdrawn(&self, scope_id: ScopeId, withdrawn: Vec<FetchWaiter>) {
         if withdrawn.is_empty() {
             return;
         }
+        self.settle_fetches(withdrawn.len());
         let mut inboxes = FxHashMap::default();
         let error = Err(Arc::new(vortex_err!("I/O fetch cancelled by {scope_id:?}")));
         for fetch in withdrawn {

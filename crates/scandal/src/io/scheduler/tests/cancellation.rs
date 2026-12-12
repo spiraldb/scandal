@@ -48,17 +48,20 @@ fn useful_io_follows_live_members_while_credit_follows_acknowledgement() {
     assert!(!io.has_live_io());
     drop(passive);
     let hint = subscribe(0, IoIntent::Prefetch);
+    assert!(!io.has_live_io());
+    let pending = subscribe(0, fetch);
     assert!(io.has_live_io());
     assert!(io.unregister(object));
     assert!(!io.has_live_io());
     drop(hint);
+    drop(pending);
     assert_eq!(io.in_flight_bytes(), 64);
     io.complete(
         reads[0].id,
         Err(Arc::new(vortex_error::vortex_err!("cancelled"))),
     );
     assert_eq!(io.in_flight_reads(), 0);
-    assert_eq!(io.orphaned_reads.0.load(Ordering::Acquire), 0);
+    assert!(!io.has_live_io());
 }
 
 #[test]
@@ -122,6 +125,10 @@ fn joining_a_withdrawn_fetch_never_seeds_another_transfer() {
         let batch = session.submit_batch(builder, Priority::Prefetch);
         assert_eq!(io.admission().queued_reads, 1);
         owner.clear();
+        assert!(
+            !io.has_live_io(),
+            "stale dispatch tickets cannot hide latency"
+        );
         subscriber.flush(&mut session);
         assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
         assert_eq!(io.take_reads(1, &mut Vec::new()), 0);

@@ -56,7 +56,7 @@ pub(super) enum EntryState {
     /// Queued in `Demand`, optionally seeded in `Demand::seeds` at `(Priority, seq)`.
     Wanted { seed_key: Option<(Priority, u64)> },
     /// Merged into an active `PhysicalRead` currently dispatched to the external I/O driver.
-    InFlight { read_id: PhysicalReadId },
+    InFlight { _read_id: PhysicalReadId },
     /// Previously fetched via coalescing (`Announce`/`Prefetch`); detached slice retained until consumed or scope-dropped (`R4`, `S9`).
     Held {
         buffer: BufferHandle,
@@ -140,15 +140,12 @@ impl DemandEntry {
             .iter()
             .map(|fetch| fetch.priority)
             .min()
-            .or_else(|| self.has_prefetch().then_some(Priority::Prefetch))
-    }
-
-    fn has_prefetch(&self) -> bool {
-        self.retainers.iter().any(|r| r.hint != Hint::Announce)
-    }
-
-    pub(super) fn is_live(&self) -> bool {
-        !self.fetches.is_empty() || self.has_prefetch()
+            .or_else(|| {
+                self.retainers
+                    .iter()
+                    .any(|r| r.hint != Hint::Announce)
+                    .then_some(Priority::Prefetch)
+            })
     }
 
     /// A passive announcement and a speculative seed both need speculative
@@ -546,14 +543,12 @@ impl Demand {
         &mut self,
         members: &[DemandKey],
         phys_id: PhysicalReadId,
-    ) -> (bool, usize) {
+    ) -> bool {
         let mut speculative_span = false;
-        let mut live_members = 0;
         for &m in members {
             if let Some(m_entry) = self.entries.get_mut(&m) {
                 speculative_span |= members.len() > 1 && !m_entry.has_required_seed();
-                live_members += usize::from(m_entry.is_live());
-                m_entry.state = EntryState::InFlight { read_id: phys_id };
+                m_entry.state = EntryState::InFlight { _read_id: phys_id };
             }
         }
         if !self.wanted_ranges.is_empty() {
@@ -561,7 +556,7 @@ impl Demand {
                 self.remove_wanted(member);
             }
         }
-        (speculative_span, live_members)
+        speculative_span
     }
 
     /// Evicts retained `gap_slabs` (first) and `EntryState::Held` Host slices up to `target_bytes`.
