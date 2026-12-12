@@ -30,30 +30,30 @@ pub(super) struct OrderedScanSpec {
 }
 
 impl Traversal {
+    pub(super) fn zone_hint(&self) -> Option<ZoneOrderHint> {
+        let Self::BestFirst(column, options) = self else {
+            return None;
+        };
+        Some(ZoneOrderHint {
+            column: *column,
+            descending: options.descending,
+            nulls_first: options.nulls_first,
+        })
+    }
+
     pub(super) fn needs(&self, mut zone_cols: Vec<FieldId>, row_address: bool) -> ScanNeeds {
         let mut needs = ScanNeeds {
             row_address,
             ..ScanNeeds::default()
         };
-        match self {
-            Self::Unordered => {}
-            Self::BestFirst(column, options) => {
-                zone_cols.push(*column);
-                needs.zone_order = Some(ZoneOrderHint {
-                    column: *column,
-                    descending: options.descending,
-                    nulls_first: options.nulls_first,
-                });
-            }
-            Self::Ordered(spec) => {
-                zone_cols.push(spec.lead_col);
-                needs.ordered = Some(OrderedScanHint {
-                    column: spec.lead_col,
-                    descending: spec.output_ordering.first().options.descending,
-                    verify_within_zones: spec.segment_rows.is_some(),
-                    fine_zones: spec.fine_zones,
-                });
-            }
+        if let Self::Ordered(spec) = self {
+            zone_cols.push(spec.lead_col);
+            needs.ordered = Some(OrderedScanHint {
+                column: spec.lead_col,
+                descending: spec.output_ordering.first().options.descending,
+                verify_within_zones: spec.segment_rows.is_some(),
+                fine_zones: spec.fine_zones,
+            });
         }
         zone_cols.sort_unstable();
         zone_cols.dedup();

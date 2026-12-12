@@ -1,16 +1,11 @@
 //! Driver 1 (`Scan`): `open`, `splitter`, `worker`, `scheduler`, `dynamic_filter`, `telemetry`.
 
-use std::cmp::Ordering as CmpOrdering;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vortex_array::ArrayRef;
-use vortex_array::aggregate_fn::AggregateFnVTableExt;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::scalar::Scalar;
 use vortex_session::VortexSession;
 
 use crate::cache::ScanKvCache;
@@ -20,10 +15,7 @@ use crate::host::HostScanTelemetry;
 use crate::io::{IoAdmission, IoIntent, IoRequest, IoScheduler};
 use crate::kernel::LateMatCostGate;
 use crate::morsel::ConjunctEwmaTable;
-use crate::plan::{
-    AggRequest, BoundExpression, Chunking, EvidenceView, NumericalAggregateOpts, Plan, ValueBound,
-    ValueBoundOptions,
-};
+use crate::plan::{Chunking, Plan};
 use crate::split::Splitter;
 use crate::sync::{OrderBuffer, RowLimit, Waiter};
 
@@ -42,133 +34,9 @@ pub use plan::ScanPlan;
 use plan::ScanShape;
 pub(super) use work::Work;
 
-/// Advisory scheduling preference for [`OrderMode::Unordered`] scans.
-///
-/// Never affects correctness or output ordering — only reorders `Plan::RowSequence` children
-/// (using [`crate::plan::LazyNode::summarize`]) and `Plan::Indexed` zones (using
-/// [`crate::plan::EvidenceSource::eval_aggregate`]) so an upstream Top-K `DynamicExpression`
-/// converges within the first 1–2 files or zones.
-#[derive(Clone, Debug)]
-pub struct PriorityOrder {
-    /// Bound sort-key expression evaluated against file/zone `min`/`max` stats.
-    pub expr: BoundExpression,
-    /// `true` for `DESC` (visit highest `max` first), `false` for `ASC` (visit lowest `min` first).
-    pub descending: bool,
-    /// Minimum average zone span (in rows) before intra-file zone reordering activates,
-    /// preserving contiguous read coalescing on fine-grained object-store layouts.
-    pub min_zone_rows: u64,
-}
-
-impl PriorityOrder {
-    /// Default minimum zone span (64K rows) for intra-file zone reordering.
-    pub const DEFAULT_MIN_ZONE_ROWS: u64 = 65_536;
-
-    /// Constructs an ascending (`min`-first) priority scheduling hint.
-    #[must_use]
-    pub const fn ascending(expr: BoundExpression) -> Self {
-        Self {
-            expr,
-            descending: false,
-            min_zone_rows: Self::DEFAULT_MIN_ZONE_ROWS,
-        }
-    }
-
-    /// Constructs a descending (`max`-first) priority scheduling hint.
-    #[must_use]
-    pub const fn descending(expr: BoundExpression) -> Self {
-        Self {
-            expr,
-            descending: true,
-            min_zone_rows: Self::DEFAULT_MIN_ZONE_ROWS,
-        }
-    }
-
-    /// Overrides the minimum average zone span (in rows) for intra-file zone reordering.
-    #[must_use]
-    pub const fn with_min_zone_rows(mut self, min_zone_rows: u64) -> Self {
-        self.min_zone_rows = min_zone_rows;
-        self
-    }
-
-    /// Returns the extreme-value [`AggRequest`] (`Max` for descending, `Min` for ascending).
-    #[must_use]
-    pub(crate) fn agg_request(&self) -> AggRequest {
-        let func = if self.descending {
-            Max.bind(NumericalAggregateOpts::default())
-        } else {
-            Min.bind(NumericalAggregateOpts::default())
-        };
-        AggRequest::expr(self.expr.clone(), func)
-    }
-
-    pub(crate) fn bound_request(&self) -> AggRequest {
-        AggRequest::expr(
-            self.expr.clone(),
-            ValueBound.bind(ValueBoundOptions {
-                upper: self.descending,
-            }),
-        )
-    }
-
-    /// Compares two optional extreme-value scalars so best candidates sort first; missing/null
-    /// stats sort last.
-    #[must_use]
-    pub(crate) fn compare_scalars(
-        a: Option<&Scalar>,
-        b: Option<&Scalar>,
-        descending: bool,
-    ) -> CmpOrdering {
-        let a = a.filter(|s| !s.is_null());
-        let b = b.filter(|s| !s.is_null());
-        match (a, b) {
-            (Some(sa), Some(sb)) => {
-                let ord = sa.partial_cmp(sb).unwrap_or(CmpOrdering::Equal);
-                if descending { ord.reverse() } else { ord }
-            }
-            (Some(_), None) => CmpOrdering::Less,
-            (None, Some(_)) => CmpOrdering::Greater,
-            (None, None) => CmpOrdering::Equal,
-        }
-    }
-
-    /// Reorders `Plan::RowSequence` children best-first using `LazyNode::summarize` while preserving
-    /// every child's original row range. Returns `None` if no child has summary stats.
-    pub(crate) fn order_partitions(
-        &self,
-        children: &[Arc<Plan>],
-        candidates: impl Iterator<Item = usize>,
-    ) -> Option<Arc<[usize]>> {
-        let req = self.bound_request();
-        let exact = self.agg_request();
-        let mut any_stat = false;
-        let mut scored = Vec::with_capacity(candidates.size_hint().0);
-        for index in candidates {
-            let child = &children[index];
-            let mut view = child.evidence();
-            let mut restricted = false;
-            while let EvidenceView::Restricted(data) = view {
-                restricted = true;
-                view = data.evidence();
-            }
-            let stat = match view {
-                // Do not recursively traverse a table to score one branch.
-                EvidenceView::Partitions(_) => None,
-                _ if restricted => view.summary(&req),
-                _ => view.summary(&req).or_else(|| view.summary(&exact)),
-            };
-            if stat.as_ref().is_some_and(|s| !s.is_null()) {
-                any_stat = true;
-            }
-            scored.push((stat, index));
-        }
-        if !any_stat {
-            return None;
-        }
-        let desc = self.descending;
-        scored.sort_by(|a, b| Self::compare_scalars(a.0.as_ref(), b.0.as_ref(), desc));
-        Some(scored.into_iter().map(|(_, index)| index).collect())
-    }
-}
+mod priority;
+pub use priority::PriorityOrder;
+pub(super) use priority::Rank;
 
 /// Output ordering contract for `Scan`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -417,6 +285,18 @@ impl Scan {
     #[must_use]
     pub const fn has_priority_order(&self) -> bool {
         self.shape.priority_order.is_some()
+    }
+
+    /// Return early batches promptly when a consumer can use them to
+    /// eliminate later work. A static visitation preference has no such need.
+    #[must_use]
+    pub fn has_result_feedback(&self) -> bool {
+        self.has_dynamic_filters()
+            || self
+                .shape
+                .priority_order
+                .as_ref()
+                .is_some_and(|p| p.external_feedback)
     }
 
     /// Returns the scan's shared [`ConjunctEwmaTable`].

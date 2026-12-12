@@ -6,15 +6,17 @@ mod tests;
 
 use std::cmp::Ordering;
 
+use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use scandal::plan::AggRequest;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::scalar::Scalar;
+use vortex_session::VortexSession;
 
 use super::ParquetFile;
 use super::zones::known_counts;
-use crate::ParquetStatsExtractor;
+use crate::{ParquetSchemaMap, ParquetStatsExtractor};
 
 impl ParquetFile {
     /// Answers `request` exactly from the footer, or `None` when any row group cannot.
@@ -31,24 +33,42 @@ impl ParquetFile {
         } else {
             return None;
         };
-        let field = request.physical_field(self.schema_map.vortex_dtype())?;
         if self.metadata.num_row_groups() == 0 {
             return None;
         }
-        let zones = ParquetStatsExtractor::extract_row_group_stats(
+        let answers = ParquetStatsExtractor::group_summaries(
             &self.metadata,
             &self.schema_map,
-            field,
             &self.session,
-        )
-        .ok()??;
-        let dtype = self.column_dtype(field)?;
-        let answers = zones.into_iter().enumerate().map(|(rg, stats)| {
-            let rows = u64::try_from(self.metadata.row_group(rg).num_rows()).ok()?;
-            let stats = known_counts(stats, &dtype);
-            request.try_satisfy_from_zone_stats(Some(&stats), rows, Some(&dtype))
-        });
+            request,
+            self.metadata.row_groups().iter(),
+        )?;
         combine.fold(answers, request.return_dtype()?)
+    }
+}
+
+impl ParquetStatsExtractor {
+    /// Physical group facts in request order. Only a whole-file request
+    /// needs to visit every entry in the footer.
+    pub(crate) fn group_summaries<'a>(
+        metadata: &'a ParquetMetaData,
+        schema: &'a ParquetSchemaMap,
+        session: &VortexSession,
+        request: &AggRequest,
+        groups: impl ExactSizeIterator<Item = &'a RowGroupMetaData> + Clone,
+    ) -> Option<impl Iterator<Item = Option<Scalar>>> {
+        let field = request.physical_field(schema.vortex_dtype())?;
+        let dtype = schema
+            .vortex_dtype()
+            .as_struct_fields_opt()?
+            .field_by_index(field.0)?;
+        let zones =
+            Self::selected_group_stats(metadata, schema, field, session, groups.clone()).ok()??;
+        Some(groups.zip(zones).map(move |(group, stats)| {
+            let rows = u64::try_from(group.num_rows()).ok()?;
+            let stats = known_counts(stats.ok()?, &dtype);
+            request.try_satisfy_from_zone_stats(Some(&stats), rows, Some(&dtype))
+        }))
     }
 }
 

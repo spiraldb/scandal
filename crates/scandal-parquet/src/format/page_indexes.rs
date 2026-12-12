@@ -318,7 +318,6 @@ impl ParquetFile {
         let needs = &request.needs;
         let mut cols = needs.dynamic_zone_cols.clone();
         cols.extend(needs.ordered.map(|ordered| ordered.column));
-        cols.extend(needs.zone_order.map(|order| order.column));
         cols.sort_unstable();
         cols.dedup();
         cols

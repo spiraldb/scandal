@@ -12,16 +12,20 @@ use scandal::ScanQuery;
 use scandal::format::ScanRequest;
 use scandal::io::{IoIntent, IoRequest, IoRequestId, Priority};
 use scandal::plan::{
-    DeleteSource, FieldId, IoCx, LazyNode, PartitionIndex, PartitionSource, Plan, ReadPreview,
-    RowSet,
+    AggRequest, DeleteSource, FieldId, IoCx, LazyNode, PartitionIndex, PartitionSource, Plan,
+    ReadPreview, RowSet, ValueBound,
 };
 use vortex_array::dtype::DType;
+use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
 use super::ParquetPlanBuilder;
 use crate::chunk::{ParquetRowGroupFieldTable, ParquetRowGroupShared, SharedRowGroupDictCache};
 use crate::pages::PageRangePlanner;
-use crate::{ParquetBloomStore, ParquetRangeSlicer, ParquetSchemaMap, ParquetZoneSource};
+use crate::{
+    ParquetBloomStore, ParquetRangeSlicer, ParquetSchemaMap, ParquetStatsExtractor,
+    ParquetZoneSource,
+};
 
 #[derive(Debug)]
 pub(super) struct RowGroups {
@@ -72,6 +76,42 @@ impl PartitionSource for GroupSequence {
     }
     fn dtype(&self) -> &DType {
         self.0.schema_map.vortex_dtype()
+    }
+
+    fn partition_summaries(
+        &self,
+        request: &AggRequest,
+        ordinals: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
+        let layout = &self.0;
+        // Page pruning and file deletes can narrow a group during
+        // materialization. Only directional bounds survive that change.
+        if !request.func.is::<ValueBound>()
+            && (layout.builder.file_deletes.is_some()
+                || layout
+                    .builder
+                    .page_filters
+                    .as_ref()
+                    .is_some_and(|filters| !filters.is_empty()))
+        {
+            return None;
+        }
+        if ordinals.iter().any(|&idx| idx >= layout.positions.len()) {
+            return None;
+        }
+        // Sequence positions are dense after pruning. The footer still
+        // addresses the original groups, even for a repeated ordinal.
+        let groups = ordinals
+            .iter()
+            .map(|&idx| layout.metadata.row_group(layout.positions[idx].0));
+        let answers = ParquetStatsExtractor::group_summaries(
+            &layout.metadata,
+            &layout.schema_map,
+            &layout.builder.session,
+            request,
+            groups,
+        )?;
+        Some(answers.collect())
     }
 
     fn materialize(&self, idx: usize, _query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {

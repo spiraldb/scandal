@@ -68,13 +68,6 @@ pub(super) trait ZoneBounds: Send + Sync {
 
     /// Zone `zone`'s bound on `side` as a [`DynamicValue`].
     fn dynamic(&self, side: Side, zone: usize) -> DynamicValue;
-
-    /// The first two value zones by their `side` bound, ordered so `want` puts the better first
-    /// (`Less`: smallest first), ties broken by zone order.
-    fn best_two(&self, side: Side, value: &BitBuffer, want: Ordering) -> [Option<usize>; 2];
-
-    /// Value zones whose `side` bound compares `want` to `pivot`.
-    fn count(&self, side: Side, value: &BitBuffer, pivot: &DynamicValue, want: Ordering) -> usize;
 }
 
 /// The typed bound columns of `min` / `max`, `None` when their type has no native comparison
@@ -148,10 +141,6 @@ fn bytes<B>(array: &VarBinViewArray, wrap: fn(ByteBuffer) -> B) -> Vec<B> {
 pub(super) trait Bound: PartialOrd + Send + Sync {
     fn dynamic(&self) -> DynamicValue;
 
-    fn cmp_dynamic(&self, other: &DynamicValue) -> Option<Ordering> {
-        self.dynamic().partial_cmp_value(other)
-    }
-
     /// `lo <= 0 <= hi`, for floats only (where a zone's signed zeros can't be ordered).
     fn straddles_zero(_lo: &Self, _hi: &Self) -> bool {
         false
@@ -207,13 +196,6 @@ impl Bound for Utf8Bound {
     fn dynamic(&self) -> DynamicValue {
         DynamicValue::Utf8(Arc::from(String::from_utf8_lossy(self.0.as_slice())))
     }
-
-    fn cmp_dynamic(&self, other: &DynamicValue) -> Option<Ordering> {
-        match other {
-            DynamicValue::Utf8(s) => self.0.as_slice().partial_cmp(s.as_bytes()),
-            _ => None,
-        }
-    }
 }
 
 /// A binary bound, compared bytewise.
@@ -234,13 +216,6 @@ impl PartialOrd for BinaryBound {
 impl Bound for BinaryBound {
     fn dynamic(&self) -> DynamicValue {
         DynamicValue::Bytes(bytes::Bytes::copy_from_slice(self.0.as_slice()))
-    }
-
-    fn cmp_dynamic(&self, other: &DynamicValue) -> Option<Ordering> {
-        match other {
-            DynamicValue::Bytes(b) => self.0.as_slice().partial_cmp(b.as_ref()),
-            _ => None,
-        }
     }
 }
 
@@ -293,29 +268,5 @@ impl<T: Bound, S: Deref<Target = [T]> + Send + Sync> ZoneBounds for Columns<S> {
 
     fn dynamic(&self, side: Side, zone: usize) -> DynamicValue {
         self.side(side)[zone].dynamic()
-    }
-
-    fn best_two(&self, side: Side, value: &BitBuffer, want: Ordering) -> [Option<usize>; 2] {
-        let column = &**self.side(side);
-        let mut best: [Option<usize>; 2] = [None, None];
-        for z in value.set_indices() {
-            let beats = |b: Option<usize>| {
-                b.is_none_or(|b| column[z].partial_cmp(&column[b]) == Some(want))
-            };
-            if beats(best[0]) {
-                best = [Some(z), best[0]];
-            } else if beats(best[1]) {
-                best[1] = Some(z);
-            }
-        }
-        best
-    }
-
-    fn count(&self, side: Side, value: &BitBuffer, pivot: &DynamicValue, want: Ordering) -> usize {
-        let column = &**self.side(side);
-        value
-            .set_indices()
-            .filter(|&z| column[z].cmp_dynamic(pivot) == Some(want))
-            .count()
     }
 }

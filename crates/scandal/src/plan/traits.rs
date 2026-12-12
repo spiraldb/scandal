@@ -2008,6 +2008,14 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     fn summarize(&self, _req: &AggRequest) -> Option<Scalar> {
         None
     }
+    /// Advisory physical statistic for ranking one visit. Unlike
+    /// [`Self::summarize`], this may describe a superset of the live rows.
+    /// Use only resident metadata and decline if computing a hint would
+    /// inspect more than `max_regions` summaries. Never open a child.
+    fn visit_summary(&self, _request: &AggRequest, _max_regions: usize) -> Option<Scalar> {
+        None
+    }
+
     /// Lightweight synchronous pre-expansion prune hook checked before calling [`Self::expand`].
     /// Returning [`PruneDecision::Prune`] skips the entire fragment without performing I/O or
     /// constructing field tables/schema maps.
@@ -2087,6 +2095,19 @@ pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
 
     /// Total number of child plans (`0..region_count()`).
     fn region_count(&self) -> usize;
+
+    /// Resident scheduling hints for a bounded set of physical children. Return
+    /// one entry per requested ordinal, in request order, including repeats.
+    /// Missing entries are unknown. Return None for an unsupported request.
+    /// Do no I/O, child materialization or traversal of unrelated partitions.
+    /// These answers never authorize filtering rows or returning aggregates.
+    fn partition_summaries(
+        &self,
+        _request: &AggRequest,
+        _ordinals: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
+        None
+    }
 
     /// Returns `true` if the sequence has zero children.
     fn is_empty(&self) -> bool {

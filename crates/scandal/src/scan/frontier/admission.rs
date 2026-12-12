@@ -77,7 +77,7 @@ impl PartitionRun {
         }
         self.grant = context.grant.take().map(|grant| {
             Arc::new(Mutex::new(RunGrant {
-                remaining: self.cursor.remaining(),
+                remaining: self.grant_count(),
                 grant: Some(grant),
             }))
         });

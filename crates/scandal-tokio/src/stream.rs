@@ -83,8 +83,7 @@ impl ScanArrayStream {
         let exec_ctx = ExecutionCtx::new(scan.session().clone());
         let target_batch_rows = if scan.order_mode() != OrderMode::Unordered
             || scan.requested_limit().is_some()
-            || scan.has_dynamic_filters()
-            || scan.has_priority_order()
+            || scan.has_result_feedback()
         {
             1
         } else {

@@ -7,7 +7,12 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::Blueprint;
 use scandal::format::{ScanRequest, ScanTuning};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::plan::{ColMask, IoCx, LazyNode, Plan, PreloadedDeletes, RowSequence, RowSet, bound};
+use scandal::plan::{
+    AggRequest, AggregateFnVTableExt, ColMask, FieldId, IoCx, LazyNode, NumericalAggregateOpts,
+    Plan, PreloadedDeletes, RowSequence, RowSet, ValueBound, ValueBoundOptions, bound,
+};
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::groups::StaticLiveRowsDeleteSource;
@@ -88,6 +93,16 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
             .ok_or_else(|| vortex_err!("expected exact physical positions"))?
             .child_row_range(1),
         512..1024
+    );
+    // Both groups have maximum 2 before deletes. The value still bounds
+    // surviving rows, but cannot supply their exact maximum.
+    let ask = |func| AggRequest::top_field(file.dtype(), FieldId(0), func);
+    let exact = ask(Max.bind(NumericalAggregateOpts::default()))?;
+    let bound = ask(ValueBound.bind(ValueBoundOptions { upper: true }))?;
+    assert!(groups.partition_summaries(&exact, &[0, 1]).is_none());
+    assert_eq!(
+        groups.partition_summaries(&bound, &[0, 1]),
+        Some(vec![Some(Scalar::from(2_i32).into_nullable()); 2])
     );
     // Workers may claim groups in either order.
     check_windows(groups.materialize(1, None)?.as_ref(), [11, 13])?;

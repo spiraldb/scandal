@@ -356,6 +356,14 @@ struct VortexBloomSequence {
 }
 
 impl PartitionSource for VortexBloomSequence {
+    fn partition_summaries(
+        &self,
+        request: &AggRequest,
+        ordinals: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
+        self.inner.partition_summaries(request, ordinals)
+    }
+
     fn may_open_files(&self) -> bool {
         self.inner.may_open_files()
     }

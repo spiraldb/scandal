@@ -66,7 +66,8 @@ impl Worker {
         // Advisory best-first zone scheduling (`PriorityOrder`) for `OrderMode::Unordered`:
         // when `>= 2` surviving zones meet `min_zone_rows` and `eval_aggregate` resolves from
         // in-memory zone stats without extra I/O, push zones best-first onto `Frontier`.
-        if self.output.order_buffer().is_none()
+        if nzones >= 2
+            && self.output.order_buffer().is_none()
             && let Some(po) = self.priority_order.clone()
         {
             let surviving_zones: Vec<usize> = (0..nzones).filter(|&z| zone_live[z]).collect();
@@ -84,6 +85,10 @@ impl Worker {
                     .ok()
                     .flatten()
                     .filter(|facts| facts.matches_bounds(bounds));
+                let nulls = resident.as_ref().and_then(|facts| {
+                    po.null_request()
+                        .map(|req| facts.partials(&req, &live_mask))
+                });
                 let poll_res = if let Some(facts) = resident {
                     Poll::Ready(Ok(facts.partials(&bound, &live_mask)))
                 } else if evidence.zone_stat_cost() == EvidenceCost::InMemory {
@@ -96,18 +101,9 @@ impl Worker {
                 };
                 if let Poll::Ready(Ok(vals)) = poll_res
                     && vals.len() == nzones
-                    && surviving_zones
-                        .iter()
-                        .any(|&z| vals[z].as_ref().is_some_and(|s| !s.is_null()))
+                    && let Some(ordered_zones) =
+                        po.order_zones(surviving_zones, vals, nulls.as_deref())
                 {
-                    let mut ordered_zones = surviving_zones;
-                    ordered_zones.sort_by(|&a, &b| {
-                        PriorityOrder::compare_scalars(
-                            vals[a].as_ref(),
-                            vals[b].as_ref(),
-                            po.descending,
-                        )
-                    });
                     // `Frontier::push_lease` pushes to the front (LIFO), so push in reverse order
                     // so the best-scoring zone is claimed first.
                     for z in ordered_zones.into_iter().rev() {

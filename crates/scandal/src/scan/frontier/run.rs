@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use vortex_array::dtype::DType;
@@ -35,7 +35,6 @@ struct Group {
 #[derive(Clone, Debug)]
 enum VisitMap {
     Direct,
-    Priority(Arc<[usize]>),
     Groups(Arc<[Group]>),
 }
 
@@ -43,13 +42,23 @@ impl VisitMap {
     fn physical_index(&self, visit: usize) -> usize {
         match self {
             Self::Direct => visit,
-            Self::Priority(indices) => indices[visit],
             Self::Groups(groups) => {
                 let group = groups[groups.partition_point(|g| g.visit_end <= visit)];
                 group.physical_end - (group.visit_end - visit)
             }
         }
     }
+}
+
+/// One immutable permutation shared by peers. The final claim exposes
+/// the next window even when discovery visits ready and unopened files in
+/// different orders. No visit waits for another visit to finish.
+#[derive(Debug)]
+struct RankedWindow {
+    first: usize,
+    physical: Vec<usize>,
+    tail: Range<usize>,
+    remaining: AtomicUsize,
 }
 
 /// Shared multi-child run with a bisectable execution cursor.
@@ -68,6 +77,7 @@ pub struct PartitionRun {
     /// Physical indices in forward visit order. Only priority scans and
     /// sparse masks need a map. Splitting a cursor shares the same map.
     visits: VisitMap,
+    window: Option<Box<RankedWindow>>,
     selection: Option<Arc<Selection>>,
     pub(super) retained_evidence: RegionContext,
     pub(super) grant: Option<Arc<Mutex<admission::RunGrant>>>,
@@ -109,39 +119,62 @@ impl PartitionRun {
             base_offset,
             reverse,
             visits: VisitMap::Direct,
+            window: None,
             selection: None,
             retained_evidence: RegionContext::default(),
             grant: None,
         }
     }
 
-    /// Score only the retained visits. A ranked parent zone can cover a
-    /// single child of a large sequence. It needs no secondary ranking.
     pub(crate) fn prioritized(mut self, priority: Option<&PriorityOrder>) -> Self {
-        let (Some(order), RowSequence::Stored(children)) = (priority, &self.sequence) else {
+        let Some(order) = priority else { return self };
+        let (first, end) = self.cursor.snapshot();
+        if self.reverse || end - first <= 1 {
+            return self;
+        }
+        let stop = end.min(first.saturating_add(PriorityOrder::WINDOW));
+        let indices = (first..stop)
+            .map(|i| self.visits.physical_index(i))
+            .collect();
+        let Some(physical) = order.order_partitions(&self.sequence, indices) else {
             return self;
         };
-        let (start, end) = self.cursor.snapshot();
-        if self.reverse || end - start <= 1 {
-            return self;
-        }
-        let candidates = (start..end)
-            .map(|visit| self.physical_index(visit))
-            .filter(|&i| {
-                self.selection
-                    .as_ref()
-                    .is_none_or(|s| s.live_rows.overlaps_range(children.scheduling_range(i)))
-            });
-        if let Some(indices) = order.order_partitions(children, candidates) {
-            self.visit_count = indices.len();
-            self.cursor = Cursor::new(0, self.visit_count, self.cursor.granularity());
-            self.visits = VisitMap::Priority(indices);
-        }
+        self.cursor = Cursor::new(first, stop, self.cursor.granularity());
+        self.window = Some(Box::new(RankedWindow {
+            first,
+            physical,
+            tail: stop..end,
+            remaining: AtomicUsize::new(stop - first),
+        }));
         self
+    }
+
+    pub(super) fn ranked(&self) -> bool {
+        self.window.is_some()
+    }
+
+    pub(super) fn grant_count(&self) -> usize {
+        self.cursor.remaining() + self.window.as_ref().map_or(0, |w| w.tail.len())
+    }
+
+    /// Called once per successful claim, outside the frontier lock while
+    /// the scout is active. Keep masks, proofs and file grants across windows.
+    pub(crate) fn successor(&self, priority: Option<&PriorityOrder>) -> Option<Self> {
+        let window = self.window.as_ref()?;
+        if window.tail.is_empty() || window.remaining.fetch_sub(1, Ordering::Relaxed) != 1 {
+            return None;
+        }
+        let tail = Cursor::new(
+            window.tail.start,
+            window.tail.end,
+            self.cursor.granularity(),
+        );
+        Some(self.split(tail).prioritized(priority))
     }
 
     pub(super) fn split(&self, cursor: Cursor) -> Self {
         Self {
+            window: None,
             cursor,
             owned: AtomicBool::new(true),
             sequence: self.sequence.clone(),
@@ -155,6 +188,9 @@ impl PartitionRun {
     }
 
     pub(super) fn physical_index(&self, ordinal: usize) -> usize {
+        if let Some(window) = &self.window {
+            return window.physical[ordinal - window.first];
+        }
         let index = if self.reverse {
             self.visit_count - 1 - ordinal
         } else {
@@ -372,7 +408,12 @@ impl PartitionRun {
     /// An unplaced visit can have an empty range and still produce rows.
     #[must_use]
     pub fn row_range(&self, ordinal: usize) -> Option<Range<u64>> {
-        if ordinal >= self.visit_count {
+        if ordinal >= self.visit_count
+            || self
+                .window
+                .as_ref()
+                .is_some_and(|w| ordinal < w.first || ordinal >= w.tail.start)
+        {
             return None;
         }
         if self.domain.exact_count().is_none() {

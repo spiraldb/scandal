@@ -216,6 +216,9 @@ impl ObjectStore for CountingObjectStore {
             gate.before_read(location).await;
         }
         let res = self.inner.get_opts(location, options).await?;
+        if let Some(gate) = &self.gate {
+            gate.after_read(location, &res.range);
+        }
         self.recorded_ranges
             .lock()
             .push((location.to_string(), res.range.clone()));
@@ -235,6 +238,9 @@ impl ObjectStore for CountingObjectStore {
         {
             let mut guard = self.recorded_ranges.lock();
             for r in ranges {
+                if let Some(gate) = &self.gate {
+                    gate.after_read(location, r);
+                }
                 guard.push((location.to_string(), r.clone()));
             }
         }

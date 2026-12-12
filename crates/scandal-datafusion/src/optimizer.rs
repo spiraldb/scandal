@@ -7,9 +7,8 @@
 //!    `col['a']['b']`) over [`ScandalExec`] and narrows nested `Struct` `FieldMask`s so
 //!    unreferenced sibling sub-fields incur 0 physical I/O reads while preserving `ScandalExec`'s
 //!    exact output `RecordBatch` schema.
-//! 3. [`TopKZoneOrderRule`]: Reorders zones/RowGroups in [`ScandalExec`] beneath `SortExec(fetch=K)`
-//!    in best-first order (`min` ASC / `max` DESC) so DataFusion's TopK `DynamicFilter` tightens on
-//!    the first morsel and prunes remaining zones in 0 leaf I/O.
+//! 3. [`TopKZoneOrderRule`]: Hints that `SortExec(fetch=K)` can tighten its dynamic filter
+//!    earlier if the scan visits promising regions first, as their bounds become available.
 //! 4. `SortedProbeJoinRule` (`#[cfg(feature = "probe")]`): Rewrites
 //!    `HashJoinExec(LeftSemi | LeftAnti | RightSemi | RightAnti)` against a declared-sorted
 //!    [`ScandalExec`] (`ScandalTableConfig::with_sort_order`) onto `ScandalSortedProbeExec`
@@ -68,7 +67,7 @@ pub use crate::unnest::ScandalUnnestRule;
 ///      so `FilterPushdown(Post)` propagates upstream join `DynamicFilter`s onto parent columns.
 ///    - `SortedProbeJoinRule` (`#[cfg(feature = "probe")]`): rewrites sorted semi/anti-joins before
 ///      `PushdownSort` pushes `SortExec` into `HashJoinExec` children.
-///    - [`TopKZoneOrderRule`]: reorders zones best-first before `FilterPushdown(Post)` wires
+///    - [`TopKZoneOrderRule`]: requests best-first visits before `FilterPushdown(Post)` wires
 ///      `SortExec`'s TopK `DynamicFilterPhysicalExpr` onto [`ScandalExec`].
 /// 2. **Post-`FilterPushdown(Post)`**:
 ///    - [`NestedFieldProjectionRule`]: narrows `Struct` `FieldMask`s after runtime `DynamicFilter`s
@@ -208,8 +207,9 @@ pub fn register_scandal_rules(builder: SessionStateBuilder) -> SessionStateBuild
     ScandalOptimizerRules::default().register(builder)
 }
 
-/// Reorders zones/RowGroups in [`ScandalExec`] beneath `SortExec(fetch=K)` in best-first order
-/// (`min` ASC / `max` DESC) so DataFusion's TopK `DynamicFilter` prunes 80%+ of zones in 0 leaf I/O.
+/// Asks the scan beneath `SortExec(fetch=K)` to visit promising regions first
+/// (`min` ASC / `max` DESC) so the sort can tighten its dynamic filter early.
+/// The sort still determines the winners when bounds are missing or arrive late.
 #[derive(Debug, Default, Clone)]
 pub struct TopKZoneOrderRule;
 
@@ -218,6 +218,64 @@ impl TopKZoneOrderRule {
     #[must_use]
     pub const fn new() -> Self {
         Self
+    }
+
+    /// A projection between a local sort and its merge preserves row counts.
+    /// Follow it to the sort, whose expression is bound against its own input.
+    fn hint_sort(
+        plan: &Arc<dyn ExecutionPlan>,
+        merge: Option<&SortPreservingMergeExec>,
+    ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
+        let input = if let Some(sort) = downcast_plan::<SortExec>(plan) {
+            let Some(fetch) = sort.fetch() else {
+                return Ok(None);
+            };
+            if !crate::rules::has_global_sort_prefix(sort, merge) {
+                return Ok(None);
+            }
+            let k = merge
+                .and_then(ExecutionPlan::fetch)
+                .map_or(fetch, |n| n.min(fetch));
+            if !(1..=65_536).contains(&k) {
+                return Ok(None);
+            }
+            let primary = sort.expr().first();
+            let Some(col) = (primary.expr.as_ref() as &dyn Any).downcast_ref::<Column>() else {
+                return Ok(None);
+            };
+            try_attach_zone_sort(Arc::clone(sort.input()), col.index(), primary.options)?
+        } else if (downcast_plan::<ProjectionExec>(plan).is_some() || is_buffer(plan))
+            && plan.fetch().is_none()
+            && let [child] = plan.children().as_slice()
+        {
+            Self::hint_sort(child, merge)?
+        } else {
+            return Ok(None);
+        };
+        input
+            .map(|input| {
+                Arc::clone(plan).replace_children(
+                    vec![input],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )
+            })
+            .transpose()
+    }
+
+    /// Resolve the projected key without asking the layout to enumerate its zones.
+    /// Ranking changes visit priority only. The global sort still merges all partitions.
+    pub(crate) fn hinted_scan(
+        scan: &ScandalExec,
+        slot: usize,
+        options: arrow_schema::SortOptions,
+    ) -> Option<ScandalExec> {
+        if !scan.can_attach_zone_sort() {
+            return None;
+        }
+        let col = FieldId(*scan.projection().get(slot)?);
+        let field = scan.table_schema().fields().get(col.0)?;
+        (supports_minmax_or_count_col(field.data_type()) && scan.has_physical_column(col))
+            .then(|| scan.clone_with_zone_sort_order(col, options))
     }
 }
 
@@ -228,71 +286,20 @@ impl PhysicalOptimizerRule for TopKZoneOrderRule {
         _config: &ConfigOptions,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let transformed = plan.transform_up(|node| {
-            if let Some(spm) = downcast_plan::<SortPreservingMergeExec>(&node) {
-                let mid = peel_coop(spm.input());
-                if let Some(sort_exec) = downcast_plan::<SortExec>(&mid)
-                    && let Some(sort_fetch) = sort_exec.fetch()
-                    && crate::rules::has_global_sort_prefix(sort_exec, Some(spm))
-                {
-                    let eff_fetch = spm.fetch().map_or(sort_fetch, |f| f.min(sort_fetch));
-                    if eff_fetch > 0 && eff_fetch <= 65_536 {
-                        let primary_sort = sort_exec.expr().first();
-                        if let Some(col) =
-                            (primary_sort.expr.as_ref() as &dyn Any).downcast_ref::<Column>()
-                            && let Some(updated_input) = try_attach_zone_sort(
-                                Arc::clone(sort_exec.input()),
-                                col.index(),
-                                primary_sort.options,
-                            )?
-                        {
-                            let updated_sort = Arc::ptr_eq(sort_exec.input(), &updated_input);
-                            if !updated_sort {
-                                let new_sort = Arc::new(
-                                    SortExec::new(sort_exec.expr().clone(), updated_input)
-                                        .with_fetch(Some(sort_fetch))
-                                        .with_preserve_partitioning(
-                                            sort_exec.preserve_partitioning(),
-                                        ),
-                                );
-                                let updated_spm = node.replace_children(
-                                    vec![new_sort],
-                                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-                                )?;
-                                return Ok(Transformed::yes(updated_spm));
-                            }
-                        }
-                    }
+            if let Some(merge) = downcast_plan::<SortPreservingMergeExec>(&node) {
+                if let Some(input) = Self::hint_sort(merge.input(), Some(merge))? {
+                    let updated = node.replace_children(
+                        vec![input],
+                        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                    )?;
+                    return Ok(Transformed::yes(updated));
                 }
+            } else if downcast_plan::<SortExec>(&node).is_some()
+                && let Some(updated) = Self::hint_sort(&node, None)?
+            {
+                return Ok(Transformed::yes(updated));
             }
-
-            let Some(sort_exec) = downcast_plan::<SortExec>(&node) else {
-                return Ok(Transformed::no(node));
-            };
-            let Some(fetch) = sort_exec.fetch() else {
-                return Ok(Transformed::no(node));
-            };
-            if fetch == 0 || fetch > 65_536 || sort_exec.preserve_partitioning() {
-                return Ok(Transformed::no(node));
-            }
-            let primary_sort = sort_exec.expr().first();
-            let Some(col) = (primary_sort.expr.as_ref() as &dyn Any).downcast_ref::<Column>()
-            else {
-                return Ok(Transformed::no(node));
-            };
-
-            let Some(rewritten_input) = try_attach_zone_sort(
-                Arc::clone(sort_exec.input()),
-                col.index(),
-                primary_sort.options,
-            )?
-            else {
-                return Ok(Transformed::no(node));
-            };
-            let updated_sort = node.replace_children(
-                vec![rewritten_input],
-                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-            )?;
-            Ok(Transformed::yes(updated_sort))
+            Ok(Transformed::no(node))
         })?;
         Ok(transformed.data)
     }
@@ -480,11 +487,13 @@ pub(crate) fn downcast_plan<T: 'static>(plan: &Arc<dyn ExecutionPlan>) -> Option
     (plan.as_ref() as &dyn Any).downcast_ref::<T>()
 }
 
+fn is_buffer(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    matches!(plan.name(), "CooperativeExec" | "BufferExec")
+}
+
 pub(crate) fn peel_coop(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
     let mut cur = Arc::clone(plan);
-    while (cur.name() == "CooperativeExec" || cur.name() == "BufferExec")
-        && cur.children().len() == 1
-    {
+    while is_buffer(&cur) && cur.children().len() == 1 {
         let next = Arc::clone(cur.children()[0]);
         cur = next;
     }
@@ -593,31 +602,15 @@ fn try_attach_zone_sort(
     projected_col_idx: usize,
     options: arrow_schema::SortOptions,
 ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
-    let cur = peel_coop(&plan);
+    let cur = plan;
     if cur.fetch().is_some() {
         return Ok(None);
     }
     if let Some(scandal) = downcast_plan::<ScandalExec>(&cur) {
-        if !scandal.can_attach_zone_sort() {
-            return Ok(None);
-        }
-        let Some(&table_col_idx) = scandal.projection().get(projected_col_idx) else {
-            return Ok(None);
-        };
-        let Some(field) = scandal.table_schema().fields().get(table_col_idx) else {
-            return Ok(None);
-        };
-        if !supports_minmax_or_count_col(field.data_type()) {
-            return Ok(None);
-        }
-        let target_col = FieldId(table_col_idx);
-        if !crate::rules::sort_elim::has_beneficial_topk_zone_separation(
-            scandal, target_col, options,
-        ) {
-            return Ok(None);
-        }
-        let updated = scandal.clone_with_zone_sort_order(target_col, options);
-        return Ok(Some(Arc::new(updated)));
+        return Ok(
+            TopKZoneOrderRule::hinted_scan(scandal, projected_col_idx, options)
+                .map(|scan| Arc::new(scan) as Arc<dyn ExecutionPlan>),
+        );
     }
 
     if let Some(proj) = downcast_plan::<ProjectionExec>(&cur) {
@@ -640,7 +633,8 @@ fn try_attach_zone_sort(
             .map(Some);
     }
 
-    if (cur.name() == "CoalesceBatchesExec"
+    if (is_buffer(&cur)
+        || cur.name() == "CoalesceBatchesExec"
         || downcast_plan::<RepartitionExec>(&cur).is_some()
         || downcast_plan::<CoalescePartitionsExec>(&cur).is_some())
         && cur.children().len() == 1

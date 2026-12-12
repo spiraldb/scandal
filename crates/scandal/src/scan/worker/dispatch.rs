@@ -74,7 +74,7 @@ impl Worker {
         let demand = self.planner.region_demand(
             self.uses_ordered_prefix(),
             self.output.has_row_limit(),
-            self.priority_order.is_some(),
+            self.priority_order.as_ref(),
         );
         let mut progressed = false;
         loop {
