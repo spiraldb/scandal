@@ -28,7 +28,20 @@ impl ScanRequest {
             }
             return file.expand(self, io).await;
         };
-        let request = self.physical_request(table, file.dtype(), &projection)?;
+        self.expand_projected_file(table, file, &projection, io)
+            .await
+    }
+
+    /// Schema resolution is independent of the generation that supplies
+    /// predicates, row restrictions and file-relative deletes.
+    pub(in crate::format) async fn expand_projected_file(
+        &self,
+        table: &DType,
+        file: &Arc<dyn LazyNode>,
+        projection: &Arc<FileProjection>,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<Arc<Plan>> {
+        let request = self.physical_request(table, file.dtype(), projection)?;
         let plan = file.expand(&request, io).await?;
         projection.apply_file(&plan, &request, io).await
     }

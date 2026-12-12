@@ -38,13 +38,6 @@ impl Seed {
             queue.insert(self.position.min(queue.len()), (self.sequence, self.key));
         }
     }
-
-    pub fn decline_hint(self, demand: &mut Demand) {
-        if let Some(entry) = demand.entries.get_mut(&self.key) {
-            debug_assert!(entry.fetches.is_empty());
-            entry.state = EntryState::Wanted { seed_key: None };
-        }
-    }
 }
 
 pub(super) enum Admission {
@@ -58,6 +51,7 @@ pub(super) struct ReadOffer {
     pub seed: Seed,
     read: ByteRead,
     members: Vec<DemandKey>,
+    speculative_span: bool,
 }
 
 impl ReadOffer {
@@ -100,10 +94,10 @@ impl ReadOffer {
                 let config = coalesce.map(|mut c| {
                     // Only the first indispensable request can exceed a byte
                     // window. Optional neighbors still have to fit.
-                    if priority != Priority::Pioneer && scheduler.limits.in_flight_bytes != 0 {
+                    if scheduler.limits.in_flight_bytes != 0 {
                         c.max_size = c
                             .max_size
-                            .min(limit.unwrap_or(scheduler.limits.in_flight_bytes) as u64);
+                            .min(remaining.unwrap_or(scheduler.limits.in_flight_bytes) as u64);
                     }
                     if let Some(pool) = scheduler.budget() {
                         let free = match placement {
@@ -124,10 +118,23 @@ impl ReadOffer {
                 demand.plan_coalesced_range(placement, offset, len, alignment, config, session)
             }
         };
+        // A prefetch joining a required range costs nothing extra. If a
+        // distinct speculative neighbor extends it, fund the enlarged span
+        // as speculation and fall back to the seed if it does not fit.
+        let speculative_span = priority == Priority::Prefetch
+            || (members.len() > 1
+                && scheduler.budget().is_some()
+                && members[1..].iter().any(|key| {
+                    demand
+                        .entries
+                        .get(key)
+                        .is_some_and(|entry| !entry.has_required_seed())
+                }));
         Some(Self {
             seed,
             read,
             members,
+            speculative_span,
         })
     }
 
@@ -136,6 +143,12 @@ impl ReadOffer {
             MemoryPlacement::Host => b.reserves_host_io(),
             MemoryPlacement::Device(_) => true,
         })
+    }
+
+    /// Only a lone pioneer may borrow against the byte window. The
+    /// available capacity observed during coalescing can already be stale.
+    pub fn can_borrow_bytes(&self) -> bool {
+        self.members.len() == 1 && self.seed.priority == Priority::Pioneer
     }
 
     pub fn unmetered(&self) -> ReadCharge {
@@ -158,7 +171,7 @@ impl ReadOffer {
             })
         };
         if self.members.len() > 1 {
-            let optional = if speculative {
+            let optional = if self.speculative_span {
                 Transfer::Prefetch
             } else {
                 Transfer::Coalesced
@@ -200,13 +213,15 @@ impl ReadOffer {
     }
 
     /// The seed's generation protects against cancellation followed by an
-    /// identical request. Other members need only still want these bytes.
+    /// identical request. A required neighbor can lose its final subscriber
+    /// during funding and leave only a hint. Reprice the span in that case.
     pub fn valid(&self, demand: &Demand, session: Option<SessionId>) -> bool {
         !demand.retired
             && self.seed.is_current(demand)
             && self.members.iter().all(|key| {
                 demand.entries.get(key).is_some_and(|entry| {
                     matches!(entry.state, EntryState::Wanted { .. })
+                        && (self.speculative_span || entry.has_required_seed())
                         && entry.alignment <= self.read.alignment()
                         && session.is_none_or(|id| entry.fetches.iter().any(|w| w.session_id == id))
                 })

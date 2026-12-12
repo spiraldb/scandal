@@ -12,10 +12,9 @@ use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
 
-use crate::io::NodeTask;
 use crate::plan::{
-    AggRequest, EvidenceSource, FieldId, FieldMaskOps, IoCx, Plan, PreloadedDeletes, RowSet,
-    ZoneBounds, ZoneMask,
+    AggRequest, EvidenceSource, FieldId, FieldMaskOps, IoCx, NodeTask, Plan, PreloadedDeletes,
+    RowSet, ZoneBounds, ZoneMask,
 };
 use crate::probe::random::batch::ProbeWave;
 use crate::sync::{WaitQueue, Waiter};

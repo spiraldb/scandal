@@ -1,0 +1,98 @@
+use super::{Charge, DequeSummary, MIN_PENDING_BYTES, StealPool, StealableSlot, Totals};
+
+fn rescan(charges: &[Charge]) -> DequeSummary {
+    let mut summary = DequeSummary::default();
+    for charge in charges {
+        match *charge {
+            Charge::Pending(bytes) => {
+                summary.pending_count += 1;
+                summary.pending_bytes = summary
+                    .pending_bytes
+                    .saturating_add(bytes.max(MIN_PENDING_BYTES));
+            }
+            Charge::Emit(bytes) | Charge::Unlock(bytes) => {
+                summary.ready_count += 1;
+                summary.ready_bytes = summary.ready_bytes.saturating_add(bytes);
+                summary.has_ready_emit |= matches!(charge, Charge::Emit(_));
+                summary.has_ready_unlock |= matches!(charge, Charge::Unlock(_));
+            }
+        }
+    }
+    summary
+}
+
+#[test]
+fn mixed_slot_removals_undo_saturation_and_clear_only_the_last_ready_flag() {
+    let mut totals = Totals::default();
+    let mut slots = Vec::new();
+    for bytes in [0, 1, 4095, 4096, 4097, usize::MAX, usize::MAX, 73] {
+        for make in [Charge::Pending, Charge::Unlock, Charge::Emit] {
+            totals.add(make(bytes));
+            slots.push(make(bytes));
+            assert_eq!(totals.summary(), rescan(&slots));
+        }
+    }
+    while !slots.is_empty() {
+        totals.remove(slots.remove(slots.len() * 3 / 4));
+        assert_eq!(totals.summary(), rescan(&slots));
+    }
+}
+
+#[test]
+fn owner_pops_peer_thefts_and_handoffs_match_fifo_rescan() {
+    let pool = StealPool::new();
+    let owner = pool.register();
+    let peer = pool.register();
+    let mut hint = 0;
+    let mut slots = Vec::new();
+    for wave in 0..16 {
+        for est_bytes in [usize::MAX, wave, 0, 1000] {
+            owner.push_back(StealableSlot::BenchDummy { est_bytes });
+            slots.push(Charge::Emit(est_bytes));
+            assert_eq!(owner.summary(), rescan(&slots));
+        }
+        assert!(pool.try_steal(&peer, &mut hint).is_some());
+        slots.remove(0);
+        assert_eq!(owner.summary(), rescan(&slots));
+        assert!(owner.pop_bench_ready());
+        slots.remove(0);
+        assert_eq!(owner.summary(), rescan(&slots));
+        if wave % 4 == 3 {
+            assert_eq!(owner.drain_all().len(), slots.len());
+            slots.clear();
+            assert_eq!(owner.summary(), rescan(&slots));
+        }
+        assert_eq!(pool.total_len(), slots.len());
+    }
+    pool.unregister(&owner);
+    pool.unregister(&peer);
+}
+
+#[test]
+fn idle_probe_recovers_missed_work_without_another_notification() {
+    let pool = StealPool::new();
+    let workers: Vec<_> = (0..9).map(|_| pool.register()).collect();
+    let thief = &workers[0];
+    let victim = &workers[8];
+    victim.push_back(StealableSlot::BenchDummy { est_bytes: 17 });
+    let epoch = pool.epoch();
+    let mut hint = 0;
+
+    // The victim is outside the first window. The next probe reaches it
+    // while another reader holds the deque lock. Neither miss creates a wake.
+    assert!(pool.try_steal(thief, &mut hint).is_none());
+    assert!(pool.ready_peer(thief, &mut hint));
+    assert_eq!(hint, 8);
+    {
+        let _reader = victim.state.lock();
+        assert!(pool.try_steal(thief, &mut hint).is_none());
+    }
+    assert!(!pool.waiter_at(epoch).has_advanced());
+    assert!(pool.ready_peer(thief, &mut hint));
+    assert!(pool.try_steal(thief, &mut hint).is_some());
+    assert!(!pool.ready_peer(thief, &mut hint));
+    assert!(pool.waiter_at(epoch).has_advanced());
+    for worker in workers {
+        pool.unregister(&worker);
+    }
+}

@@ -1,9 +1,11 @@
 //! Apply frontier claims to the existing worker state machine.
 
-use super::{LeaseState, Worker};
+use super::{LazyStep, LeaseState, PendingNode, Worker};
 use crate::scan::frontier::{
     DiscoveryClaim, FrontierWork, LazyScoutPermit, Lease, PartitionRun, PrefixWork, Scout,
 };
+use crate::scan::frontier::{RegionContext, SatisfactionVec};
+use crate::scan::scheduling::turn::{AdmissionStop, Purpose};
 use std::sync::Arc;
 use vortex_error::VortexResult;
 
@@ -15,7 +17,25 @@ impl Worker {
                 || self.frontier.lazy_scout_limit() != usize::MAX)
     }
 
-    pub(super) fn admit_prefix(&mut self, lookahead: bool) -> VortexResult<bool> {
+    pub(super) fn start_ready(
+        &mut self,
+        work: FrontierWork,
+        proofs: SatisfactionVec,
+        context: RegionContext,
+        ahead: bool,
+    ) -> VortexResult<()> {
+        match work {
+            FrontierWork::Scout(scout) => self.expand_scout(scout, proofs, context, ahead),
+            FrontierWork::Lease(mut lease) => {
+                if lease.lease_evidence.is_empty() && !context.is_empty() {
+                    lease.lease_evidence = context;
+                }
+                self.start_lease(LeaseState::new(lease, proofs), ahead)
+            }
+        }
+    }
+
+    pub(super) fn admit_prefix(&mut self, purpose: Purpose) -> VortexResult<bool> {
         let Some(buffer) = self.output.order_buffer() else {
             return Ok(false);
         };
@@ -29,21 +49,11 @@ impl Worker {
         };
         match work {
             PrefixWork::Run(run, index) => {
-                self.start_claimed_child(&run, Some(index), lookahead, permit)
+                self.start_claimed_child(&run, Some(index), purpose, permit)
             }
             PrefixWork::Ready(item) => {
                 let (work, proofs, evidence) = *item;
-                match work {
-                    FrontierWork::Scout(scout) => {
-                        self.expand_scout(scout, proofs, evidence, lookahead)?
-                    }
-                    FrontierWork::Lease(mut lease) => {
-                        if !evidence.is_empty() {
-                            lease.lease_evidence = evidence;
-                        }
-                        self.start_lease(LeaseState::new(lease, proofs), lookahead)?;
-                    }
-                }
+                self.start_ready(work, proofs, evidence, purpose.lookahead())?;
                 Ok(true)
             }
         }
@@ -53,25 +63,48 @@ impl Worker {
         &mut self,
         run: &Arc<PartitionRun>,
         admitted: usize,
-        is_lookahead: bool,
+        purpose: Purpose,
     ) -> VortexResult<bool> {
         self.frontier.begin_scout();
-        self.start_claimed_child(run, run.cursor.claim_at(admitted), is_lookahead, None)
+        self.start_claimed_child(run, run.cursor.claim_at(admitted), purpose, None)
     }
 
     pub(super) fn discover_child(
         &mut self,
-        lookahead: bool,
+        purpose: Purpose,
         allow_file: bool,
+        stop: &mut AdmissionStop,
     ) -> VortexResult<bool> {
+        if purpose == Purpose::Metadata {
+            if !allow_file {
+                *stop = AdmissionStop::FileGrant;
+                return Ok(false);
+            }
+            let Some(claim) = self.frontier.discover_metadata() else {
+                *stop = AdmissionStop::AwaitFeedback;
+                return Ok(false);
+            };
+            let task = self.open_metadata(Arc::clone(&claim.node), true);
+            self.poll_pending_node_slot(
+                PendingNode::ScoutLazy {
+                    task,
+                    row_range: claim.rows,
+                    satisfaction: claim.run.satisfaction.clone(),
+                    retained_evidence: claim.run.child_context(claim.grant),
+                    step: LazyStep::Prefetch(claim.node),
+                },
+                0,
+            )?;
+            return Ok(true);
+        }
         match self.frontier.discover(allow_file) {
             DiscoveryClaim::Empty => Ok(false),
             DiscoveryClaim::Blocked => {
-                self.lazy_scout_blocked = allow_file;
+                *stop = AdmissionStop::FileGrant;
                 Ok(false)
             }
             DiscoveryClaim::Child(run, index, permit) => {
-                self.start_claimed_child(&run, Some(index), lookahead, permit)
+                self.start_claimed_child(&run, Some(index), purpose, permit)
             }
         }
     }
@@ -80,7 +113,7 @@ impl Worker {
         &mut self,
         run: &PartitionRun,
         claimed: Option<usize>,
-        is_lookahead: bool,
+        purpose: Purpose,
         permit: Option<LazyScoutPermit>,
     ) -> VortexResult<bool> {
         let mut run_sat = run.satisfaction.clone();
@@ -132,12 +165,13 @@ impl Worker {
                 if let Some((rows, opaque)) = selected {
                     let lease = Lease::with_evidence(row_range, rows, plan, run_ev)
                         .with_opaque_deletes(opaque);
-                    let result = self.start_lease(LeaseState::new(lease, run_sat), is_lookahead);
+                    let result =
+                        self.start_lease(LeaseState::new(lease, run_sat), purpose.lookahead());
                     self.frontier.finish_scout();
                     return result.map(|()| true);
                 }
                 let scout = Scout { row_range, plan };
-                self.expand_scout(scout, run_sat, run_ev, is_lookahead)?;
+                self.expand_scout(scout, run_sat, run_ev, purpose.lookahead())?;
                 return Ok(true);
             }
         }

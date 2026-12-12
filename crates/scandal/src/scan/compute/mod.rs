@@ -82,14 +82,16 @@ pub enum Step {
     Done,
 }
 
-/// Terminal or blocking outcome of [`super::Worker::drive`].
+/// Outcome of one host turn in [`super::Worker::drive`].
 ///
 /// Hides [`Step::Compute`] scheduling and `IoScheduler` overlap kicks inside `scandal` so
-/// host engines only handle batches, I/O waits, and completion.
+/// host engines only handle batches, cooperative yields, I/O waits, and completion.
 #[derive(Debug)]
 pub enum DriveStep {
     /// A ready output batch.
     Batch(ArrayRef),
+    /// Service queued I/O and resume on another turn. No external wake is promised.
+    Yield,
     /// All active pipelines are waiting on I/O, `SegmentBudget`, `OrderBuffer`, or `Frontier`.
     Blocked(Waiter),
     /// Scan is exhausted or cancelled.
@@ -98,9 +100,14 @@ pub enum DriveStep {
 
 /// Minimal host execution hooks for [`super::Worker::drive`].
 ///
-/// Hosts implement only non-blocking I/O submission (`kick_io`) and optionally override
-/// `execute_compute` to offload [`ComputeWork`] onto a custom CPU/GPU pool.
+/// Hosts can bound a turn, submit I/O, or offload [`ComputeWork`] onto a custom CPU/GPU pool.
 pub trait WorkerExecutor {
+    /// Maximum compute units in one drive call. Dedicated threads can run until
+    /// output or a dependency returns control. Cooperative hosts use a finite budget.
+    fn compute_budget(&self) -> usize {
+        usize::MAX
+    }
+
     /// Non-blocking opportunity to submit newly queued reads from `IoScheduler` into the host
     /// I/O layer. Called automatically right before CPU decode/filter work and whenever a batch
     /// is emitted with formable lookahead reads staged.

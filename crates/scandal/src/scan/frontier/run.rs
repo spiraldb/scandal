@@ -11,8 +11,11 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::{RegionContext, SatisfactionVec, admission};
 use crate::kernel::Cursor;
-use crate::plan::{Plan, RowDomain, RowSequence, RowSet, RowSpan, ScanQuery, SeekGranularity};
+use crate::plan::{
+    LazyNode, Plan, RowDomain, RowSequence, RowSet, RowSpan, ScanQuery, SeekGranularity,
+};
 use crate::scan::PriorityOrder;
+use crate::scan::planner::regions::RegionStep;
 
 #[derive(Debug)]
 struct Selection {
@@ -320,6 +323,49 @@ impl PartitionRun {
     pub(crate) fn with_satisfaction(mut self, satisfaction: SatisfactionVec) -> Self {
         self.satisfaction = satisfaction;
         self
+    }
+
+    pub(in crate::scan) fn next_step(&self, visit: usize) -> RegionStep {
+        match &self.sequence {
+            RowSequence::Stored(children) => RegionStep::for_plan(
+                &children[self.physical_index(visit)],
+                !self.retained_evidence.evidence.is_empty(),
+            ),
+            RowSequence::OnDemand(_) => RegionStep::Expand,
+        }
+    }
+
+    /// Do not call materialize(None): that can already apply a compiled query.
+    /// A selected visit needs a lease, and must keep its selection until demand.
+    pub(super) fn descriptor(&self, visit: usize) -> Option<(Range<u64>, Arc<dyn LazyNode>)> {
+        if self.selection.is_some() {
+            return None;
+        }
+        let physical = self.physical_index(visit);
+        let node = match &self.sequence {
+            RowSequence::Stored(children) => {
+                let Plan::Lazy(node) = children[physical].as_ref() else {
+                    return None;
+                };
+                Arc::clone(node)
+            }
+            RowSequence::OnDemand(source) => {
+                let node = source.file_descriptor(physical)?;
+                if node.dtype() != source.dtype() {
+                    return None;
+                }
+                node
+            }
+        };
+        node.discovery()?;
+        // Validate the same seams as demand materialization. Leave an
+        // invalid span unclaimed so only a required visit reports it.
+        let rows = self
+            .sequence
+            .known_span(physical)
+            .ok()?
+            .map_or(0..node.row_count(), |span| self.global_range(span));
+        Some((rows, node))
     }
 
     /// Scheduling coordinates for a visit, or `None` if out of bounds.

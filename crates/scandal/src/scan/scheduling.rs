@@ -2,6 +2,7 @@
 //! index leaves the same compiled predicate for encoded or residual execution.
 
 mod acquisition;
+pub(super) mod turn;
 
 use super::EvidencePolicy;
 use super::planner::{EvidenceBinding, ProofStrength};

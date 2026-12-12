@@ -7,6 +7,7 @@
 //! and outputs to a projection or a guarded shortcut with a decode fallback.
 
 pub(super) mod progress;
+pub(super) mod regions;
 mod state;
 pub(super) use state::Planner;
 

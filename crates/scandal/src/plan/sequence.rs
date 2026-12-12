@@ -88,7 +88,7 @@ impl RowSequence {
             .ok_or_else(|| vortex_err!("physical partition boundaries are still unknown"))
     }
 
-    fn known_span(&self, index: usize) -> VortexResult<Option<RowSpan>> {
+    pub(crate) fn known_span(&self, index: usize) -> VortexResult<Option<RowSpan>> {
         if index >= self.region_count() {
             vortex_bail!("partition {index} is outside the sequence");
         }

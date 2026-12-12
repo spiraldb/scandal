@@ -34,7 +34,7 @@ use vortex_session::VortexSession;
 
 pub use self::zone_stats::{CachedVortexZoneBounds, VortexZoneStatEntry};
 pub(crate) use self::zone_table::VortexZoneTable;
-use crate::{DecodedZoneStatsCache, VortexPlanBuilder};
+use crate::{DecodedZoneStatsCache, open_footer_sans_io};
 
 /// The Vortex file format.
 #[derive(Clone, Debug)]
@@ -106,18 +106,11 @@ impl VortexFileNode {
         session: VortexSession,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Self> {
-        let spec = object.clone();
-        let scheduler = Arc::clone(io.scheduler());
-        let object = io.bind_object(&spec)?;
-        let mut builder = VortexPlanBuilder::new(session.clone(), object);
-        if let Some(identity) = scheduler.object_identity(object) {
-            builder = builder.with_object_identity(identity);
-        }
-        let (footer, _) = builder
-            .open_sans_io(scheduler.object_len(object), io)
-            .await?;
-        let zone_segments = Self::prefetch_zone_segments(&footer, object, io).await?;
-        Ok(Self::new(spec, footer, zone_segments, session))
+        let id = io.bind_object(object)?;
+        let size = io.scheduler().object_len(id);
+        let (footer, tail) = open_footer_sans_io(id, size, None, &session, io).await?;
+        let zone_segments = Self::prefetch_zone_segments(&footer, id, tail, io).await?;
+        Ok(Self::new(object.clone(), footer, zone_segments, session))
     }
 
     /// The metadata of the file `object`, which a host already opened through its own Vortex

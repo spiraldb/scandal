@@ -17,15 +17,11 @@ impl AdmissionWindow {
     /// Bound a separate metadata wave independently of speculative payloads.
     /// The host's byte budget remains the hard upper bound.
     #[must_use]
-    pub fn discovery_bytes(self, active: usize, retained: usize, estimate: usize) -> usize {
-        if active >= self.slots
-            || retained
+    pub fn can_discover(self, active: usize, retained: usize, estimate: usize) -> bool {
+        active < self.slots
+            && retained
                 .checked_add(estimate)
-                .is_none_or(|next| next > self.bytes)
-        {
-            return 0;
-        }
-        self.slots.saturating_mul(estimate).min(self.bytes)
+                .is_some_and(|next| next <= self.bytes)
     }
 }
 
@@ -41,18 +37,10 @@ mod tests {
                 for active in values {
                     for retained in values {
                         for cost in values {
-                            let expected = if active < slots
-                                && retained as u128 + cost as u128 <= bytes as u128
-                            {
-                                (slots as u128 * cost as u128).min(bytes as u128)
-                            } else {
-                                0
-                            };
+                            let expected =
+                                active < slots && retained as u128 + cost as u128 <= bytes as u128;
                             let window = AdmissionWindow::new(slots, bytes);
-                            assert_eq!(
-                                window.discovery_bytes(active, retained, cost) as u128,
-                                expected
-                            );
+                            assert_eq!(window.can_discover(active, retained, cost), expected);
                         }
                     }
                 }

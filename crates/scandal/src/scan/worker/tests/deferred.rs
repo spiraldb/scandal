@@ -1,5 +1,6 @@
 use super::*;
 use crate::format::ScanNeeds;
+use crate::scan::{DriveStep, InlineExecutor};
 
 /// A directory knows the number of visits but no physical offsets.
 #[derive(Debug)]
@@ -205,4 +206,47 @@ fn delete_preload_rejects_unplaced_positions_before_fetch() {
     };
     assert!(error.to_string().contains("positional deletes"), "{error}");
     assert_eq!(source.opened.load(Ordering::Relaxed), 0);
+}
+
+#[derive(Debug)]
+struct EmptyManifest(AtomicUsize);
+
+impl PartitionSource for EmptyManifest {
+    fn region_count(&self) -> usize {
+        1_000_000
+    }
+
+    fn dtype(&self) -> &DType {
+        &DType::Null
+    }
+
+    fn materialize(&self, _: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        assert!(
+            self.0.fetch_add(1, Ordering::Relaxed) < 1024,
+            "planner starved host"
+        );
+        Ok(Arc::new(Plan::Empty { dtype: DType::Null }))
+    }
+}
+
+#[test]
+fn synchronous_pruning_yields_and_observes_cancellation() -> VortexResult<()> {
+    let manifest = Arc::new(EmptyManifest(AtomicUsize::new(0)));
+    let input = Plan::from_partition_source(manifest.clone());
+    let scan = Scan::builder(input.clone(), request(&input), OrderMode::Unordered).start();
+    let mut worker = scan.worker();
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    assert!(matches!(
+        worker.drive(&mut ctx, &mut InlineExecutor)?,
+        DriveStep::Yield
+    ));
+    let first_turn = manifest.0.load(Ordering::Relaxed);
+    assert!(first_turn > 0);
+    scan.cancel();
+    assert!(matches!(
+        worker.drive(&mut ctx, &mut InlineExecutor)?,
+        DriveStep::Done
+    ));
+    assert_eq!(manifest.0.load(Ordering::Relaxed), first_turn);
+    Ok(())
 }

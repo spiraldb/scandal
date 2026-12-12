@@ -34,6 +34,7 @@ pub struct ScopeId(pub u32);
 /// and `EntryState::Held` buffers — preventing leaked pinned memory (`S9`).
 pub struct IoScope {
     id: ScopeId,
+    pub(super) prefetch_only: bool,
     scheduler: Arc<IoScheduler>,
     binding: Option<Arc<dyn ObjectBinding>>,
     touched: Mutex<HashSet<ObjectId, FxBuildHasher>>,
@@ -54,6 +55,7 @@ impl IoScope {
             id,
             scheduler,
             binding: None,
+            prefetch_only: false,
             touched: Mutex::new(HashSet::with_hasher(FxBuildHasher)),
         }
     }
@@ -70,6 +72,15 @@ impl IoScope {
     pub fn child(&self) -> Self {
         let mut child = self.scheduler.scope();
         child.binding.clone_from(&self.binding);
+        child.prefetch_only = self.prefetch_only;
+        child
+    }
+
+    /// All descendant sessions must settle their fetches on speculative
+    /// credit, including direct batch submissions and nested operations.
+    pub(crate) fn speculative_child(&self) -> Self {
+        let mut child = self.child();
+        child.prefetch_only = true;
         child
     }
 

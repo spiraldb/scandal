@@ -214,6 +214,7 @@ impl VortexPlanBuilder {
         }
     }
 
+    #[cfg(test)]
     /// Attaches a physical storage [`ObjectIdentity`] propagated into lowered [`crate::VortexFieldTable`]
     /// and [`crate::VortexFlatLeaf`] nodes for KV caching.
     #[must_use]

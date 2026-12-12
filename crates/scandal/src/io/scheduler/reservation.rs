@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::budget::SegmentPermit;
 use crate::io::object::{ObjectId, ObjectIdentity};
-use crate::io::types::Priority;
 
 use super::{IoScheduler, ObjectShard};
 
@@ -126,7 +125,7 @@ impl IoScheduler {
         &self,
         shard: &ObjectShard,
         charge: ReadCharge,
-        priority: Priority,
+        can_borrow_bytes: bool,
     ) -> Result<ReadReservation, ReadCharge> {
         let bytes = charge.bytes;
         let reads = &self.in_flight_reads.0;
@@ -142,7 +141,7 @@ impl IoScheduler {
         };
         let limit = self.limits.in_flight_bytes;
         let in_flight = &self.in_flight_bytes.0;
-        if limit == 0 || priority == Priority::Pioneer {
+        if limit == 0 || can_borrow_bytes {
             in_flight.fetch_add(bytes, Ordering::AcqRel);
         } else if in_flight
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
