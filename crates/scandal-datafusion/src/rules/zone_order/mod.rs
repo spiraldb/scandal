@@ -102,6 +102,15 @@ impl TableZones {
         self.fine
     }
 
+    /// Physical sizes in the order certified by the proof. Keep them only
+    /// when the consumer must inspect whole zones.
+    pub(crate) fn segment_rows(&self) -> std::sync::Arc<[u64]> {
+        self.files
+            .iter()
+            .flat_map(|f| f.rows.iter().copied())
+            .collect()
+    }
+
     pub(crate) fn zone_count(&self) -> usize {
         self.files.iter().map(|f| f.rows.len()).sum()
     }
@@ -278,6 +287,7 @@ pub(crate) struct ZoneOrder {
     any_non_constant: bool,
     /// Some value zone has `min <= 0 <= max` in a float column.
     pub(crate) straddles_zero: bool,
+    pub(crate) zero_endpoint: bool,
     /// The largest zone's rows.
     pub(crate) max_rows: u64,
     /// Some zone mixes nulls and values.
@@ -300,6 +310,7 @@ impl ZoneOrder {
             all_constant: true,
             any_non_constant: false,
             straddles_zero: false,
+            zero_endpoint: false,
             max_rows: 0,
             mixed: false,
             runs: Vec::new(),
@@ -345,6 +356,7 @@ impl ZoneOrder {
                 }
             }
             order.straddles_zero |= scan.straddles_zero;
+            order.zero_endpoint |= scan.zero_endpoint;
             order.inverted |= scan.inverted;
             order.max_to_next_min = order.max_to_next_min.max(scan.max_to_next_min);
             order.min_to_next_max = order.min_to_next_max.max(scan.min_to_next_max);

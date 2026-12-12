@@ -157,13 +157,13 @@ impl Plan {
         io: &mut IoCx<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<PlanPart>> {
-        if request.needs.row_address && !self.has_exact_row_count() {
+        if request.requires_positions() && !self.has_exact_row_count() {
             vortex_bail!("row addresses require exact physical extent before expansion");
         }
         match self.as_ref() {
             Self::Lazy(node) => {
                 let parts = node.expand_parts(request, io).await?;
-                if request.needs.row_address {
+                if request.requires_positions() {
                     validate_addresses(&parts, self.row_count(), true)?;
                 }
                 Ok(parts)
@@ -192,7 +192,7 @@ impl Plan {
         if request.deletes.is_some() {
             vortex_error::vortex_bail!("addressed expansion requires file-relative deletes");
         }
-        if request.needs.row_address {
+        if request.requires_positions() {
             let extent = self
                 .row_domain()
                 .exact_count()
@@ -232,7 +232,7 @@ impl Plan {
         io: &mut IoCx<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<Arc<Self>>> {
-        if request.needs.row_address {
+        if request.requires_positions() {
             vortex_bail!("use expand_parts for row addresses");
         }
         match self.as_ref() {
@@ -256,7 +256,7 @@ impl Plan {
         io: &mut IoCx<'_>,
         concurrency: usize,
     ) -> VortexResult<Arc<Self>> {
-        if request.needs.row_address {
+        if request.requires_positions() {
             return PlanPart::into_plan(
                 self.expand_parts(request, io, concurrency).await?,
                 self.dtype(),
@@ -301,7 +301,7 @@ async fn expand_children(
                     vec![PlanPart::whole(plan, rows)]
                 }
             };
-            if request.needs.row_address {
+            if request.requires_positions() {
                 let rows = extent.ok_or_else(|| vortex_err!("unknown physical extent"))?;
                 validate_addresses(&parts, rows, true)?;
             }

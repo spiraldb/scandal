@@ -231,6 +231,8 @@ struct OrderBufferState<T> {
     next_expected_row: u64,
     total_rows: u64,
     remaining_limit: Option<u64>,
+    // A partial segment can become deliverable solely through empty spans.
+    wake_at: Option<u64>,
     ready: BTreeMap<u64, OrderedSpan<T>>,
     buffered_bytes: usize,
     exhausted: bool,
@@ -289,6 +291,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                     next_expected_row: 0,
                     total_rows,
                     remaining_limit: limit,
+                    wake_at: None,
                     ready: BTreeMap::new(),
                     buffered_bytes: 0,
                     exhausted,
@@ -357,6 +360,11 @@ impl<T: ByteWeighted> OrderBuffer<T> {
         guard.exhausted
             || row_start <= guard.next_expected_row
             || guard.buffered_bytes < self.reorder_ceiling_bytes()
+    }
+
+    /// Committed spans that a worker can still drain, including gaps.
+    pub(crate) fn queued_spans(&self) -> usize {
+        Self::lock_state(&self.inner.state).ready.len()
     }
 
     /// Returns bytes currently buffered out-of-order inside `OrderBuffer`.
@@ -446,8 +454,19 @@ impl<T: ByteWeighted> OrderBuffer<T> {
     /// Advances contiguous `Empty` tombstones at `next_expected_row` and pops the next `Batch`
     /// if available, strictly decrementing `remaining_limit` only at `next_expected_row`.
     pub fn pop_next(&self) -> OrderedStep<T> {
+        let mut wake = false;
+        let step = self.pop_before(None, &mut wake);
+        if wake {
+            self.notify_progress();
+        }
+        step.unwrap_or(OrderedStep::Done)
+    }
+
+    /// Stop before consuming a batch from the following segment. Empty spans may
+    /// advance beyond the boundary. Return None once the frontier reaches it.
+    /// The caller must notify progress after releasing any outer delivery lock.
+    pub(crate) fn pop_before(&self, end: Option<u64>, wake: &mut bool) -> Option<OrderedStep<T>> {
         let mut dropped_tail: BTreeMap<u64, OrderedSpan<T>> = BTreeMap::new();
-        let mut should_wake = false;
         let step = {
             let mut guard = Self::lock_state(&self.inner.state);
             let prev_expected = guard.next_expected_row;
@@ -455,11 +474,16 @@ impl<T: ByteWeighted> OrderBuffer<T> {
             let prev_exhausted = guard.exhausted;
 
             let out = loop {
+                if end.is_some_and(|end| guard.next_expected_row >= end) {
+                    guard.wake_at = None;
+                    break None;
+                }
+
                 if guard.exhausted || guard.next_expected_row >= guard.total_rows {
                     guard.exhausted = true;
                     dropped_tail = mem::take(&mut guard.ready);
                     guard.buffered_bytes = 0;
-                    break OrderedStep::Done;
+                    break Some(OrderedStep::Done);
                 }
 
                 if guard.remaining_limit == Some(0) {
@@ -468,23 +492,16 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                     dropped_tail = mem::take(&mut guard.ready);
                     guard.buffered_bytes = 0;
                     self.inner.limit.tighten_cutoff(cutoff);
-                    break OrderedStep::Done;
+                    break Some(OrderedStep::Done);
                 }
 
                 let expected = guard.next_expected_row;
-                let Some(first_key) = guard.ready.keys().next().copied() else {
-                    break OrderedStep::Blocked(self.inner.queue.waiter());
+                let Some(entry) = guard.ready.first_entry().filter(|e| *e.key() <= expected) else {
+                    guard.wake_at = end;
+                    break Some(OrderedStep::Blocked(self.inner.queue.waiter()));
                 };
 
-                if first_key > expected {
-                    break OrderedStep::Blocked(self.inner.queue.waiter());
-                }
-
-                let Some(span) = guard.ready.remove(&first_key) else {
-                    break OrderedStep::Blocked(self.inner.queue.waiter());
-                };
-
-                match span {
+                match entry.remove() {
                     OrderedSpan::Empty(range) => {
                         if range.end > guard.next_expected_row {
                             guard.next_expected_row = range.end;
@@ -521,12 +538,12 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                             None => emitted_rows,
                         };
 
-                        break OrderedStep::Batch {
+                        break Some(OrderedStep::Batch {
                             range,
                             emitted_rows,
                             row_limit_take: take,
                             payload,
-                        };
+                        });
                     }
                 }
             };
@@ -535,16 +552,17 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                 || guard.buffered_bytes != prev_bytes
                 || (guard.exhausted && !prev_exhausted)
             {
-                should_wake = true;
+                *wake = true;
             }
             out
         };
 
         drop(dropped_tail);
-        if should_wake {
-            let _ = self.inner.queue.notify_all();
-        }
         step
+    }
+
+    pub(crate) fn notify_progress(&self) {
+        let _ = self.inner.queue.notify_all();
     }
 
     fn commit_span(inner: &OrderBufferInner<T>, span: OrderedSpan<T>, byte_weight: usize) {
@@ -582,7 +600,11 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                     let ceiling = inner.reorder_ceiling_bytes.load(Ordering::Acquire);
                     let admission_changed = guard.next_expected_row > prev_expected
                         && (guard.remaining_limit.is_some() || guard.buffered_bytes >= ceiling);
+                    let reached_boundary = guard
+                        .wake_at
+                        .is_some_and(|end| prev_expected < end && guard.next_expected_row >= end);
                     admission_changed
+                        || reached_boundary
                         || guard.next_expected_row >= guard.total_rows
                         || guard
                             .ready

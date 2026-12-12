@@ -57,7 +57,7 @@ impl ParquetFile {
         let skip_runtime_zones = needs.dynamic_zone_cols.is_empty()
             && needs.zone_order.is_none()
             && !one_zone
-            && !needs.row_address
+            && request.allows_open_pruning()
             && !blueprint.is_aggregate();
         let mut builder = ParquetPlanBuilder::new(self.session.clone(), object)
             .with_membership_leaves(self.membership_leaves(request))
@@ -152,7 +152,7 @@ impl ParquetFile {
         {
             return None;
         }
-        let pages = self.page_refinement(request, request.open_conjuncts(), groups.len())?;
+        let pages = self.page_refinement(request, groups.len())?;
         groups
             .iter()
             .any(|&id| {
@@ -200,6 +200,13 @@ impl ParquetFile {
         };
         let fold_zones =
             prune && request.tuning.zone_aggregation && !request.requires_field_tables();
+        // Page cuts remain useful to the worker even when the file's
+        // physical coordinates must survive lowering unchanged.
+        let builder = if fold_zones || (!prune && predicates.is_empty()) {
+            builder
+        } else {
+            builder.with_page_filters(predicates, prune)
+        };
         let footer_only = open_rgs.is_empty() || (fold_zones && metadata.num_row_groups() > 1);
         let complete = (!prune || fold_zones || predicates.is_empty() || open_rgs.len() == 1)
             && open_rgs.iter().copied().eq(0..metadata.num_row_groups());
@@ -229,32 +236,14 @@ impl ParquetFile {
                 .with_surviving_row_groups(open_rgs)
                 .build_with_schema_map(footer, schema)?
         } else if let Some(pages) = self.deferred_pages(&builder, request, &open_rgs) {
-            let builder = builder
+            builder
                 .with_surviving_row_groups(open_rgs)
-                .with_page_refinement(pages);
-            let builder = if prune {
-                builder.with_conjuncts(predicates.to_vec())
-            } else {
-                builder
-            };
-            builder.build_with_schema_map(Arc::clone(metadata), self.schema_map.clone())?
+                .with_page_refinement(pages)
+                .build_with_schema_map(Arc::clone(metadata), self.schema_map.clone())?
         } else {
-            let indexed = self
-                .page_indexed(
-                    object,
-                    request,
-                    if prune { predicates } else { &[] },
-                    &open_rgs,
-                    io,
-                )
-                .await?;
-            let builder = builder.with_surviving_row_groups(open_rgs);
-            let builder = if fold_zones || !prune {
-                builder
-            } else {
-                builder.with_conjuncts(predicates.to_vec())
-            };
+            let indexed = self.page_indexed(object, request, &open_rgs, io).await?;
             let plan = builder
+                .with_surviving_row_groups(open_rgs)
                 .build_with_schema_map(Arc::clone(&indexed.metadata), indexed.schema_map.clone())?;
             if complete {
                 zones = self.with_planned_zones(indexed);

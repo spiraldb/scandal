@@ -192,6 +192,9 @@ pub(crate) fn execute_decode_lease(
                 let applied = apply_bound_rebound(decoded, &proj_expr)?;
                 execute_projected_array(applied, exec_ctx)?
             };
+            if runtime.bindings.crosses_segment(&state.lease.row_range) {
+                return Ok(DecodedOutput::AcrossSegments(arr, Box::new(live_rows)));
+            }
             Ok(DecodedOutput::Project(arr))
         }
         Emit::GroupBy { keys, aggs } => {

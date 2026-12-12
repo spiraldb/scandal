@@ -81,8 +81,8 @@ pub(crate) struct ParquetPlanBuilder {
     object_identity: Option<ObjectIdentity>,
     file_len: Option<u64>,
     surviving_row_groups: Option<Vec<usize>>,
-    conjuncts: Vec<CompiledConjunct>,
-    has_explicit_conjuncts: bool,
+    page_filters: Option<Vec<CompiledConjunct>>,
+    prune_pages: bool,
     target_morsel_rows: Option<u64>,
     custom_morsel_rows: bool,
     expected_workers: usize,
@@ -150,8 +150,8 @@ impl ParquetPlanBuilder {
             object_identity: None,
             file_len: None,
             surviving_row_groups: None,
-            conjuncts: Vec::new(),
-            has_explicit_conjuncts: false,
+            page_filters: None,
+            prune_pages: false,
             target_morsel_rows: Some(Self::DEFAULT_MORSEL_ROWS),
             custom_morsel_rows: false,
             expected_workers: Self::DEFAULT_EXPECTED_WORKERS,
@@ -251,11 +251,12 @@ impl ParquetPlanBuilder {
         self
     }
 
-    /// Attaches compiled conjuncts for page-level `ColumnIndex` + Bloom pruning during lowering.
+    /// Select page boundaries for worker evidence. Only compact during
+    /// lowering when the caller can discard physical positions.
     #[must_use]
-    pub fn with_conjuncts(mut self, conjuncts: Vec<CompiledConjunct>) -> Self {
-        self.conjuncts = conjuncts;
-        self.has_explicit_conjuncts = true;
+    pub(crate) fn with_page_filters(mut self, filters: &[CompiledConjunct], prune: bool) -> Self {
+        self.page_filters = Some(filters.to_vec());
+        self.prune_pages = prune;
         self
     }
 
@@ -307,10 +308,7 @@ impl ParquetPlanBuilder {
         metadata: &ParquetMetaData,
         schema_map: &ParquetSchemaMap,
     ) -> Option<Arc<[usize]>> {
-        if !self.has_explicit_conjuncts
-            && self.conjuncts.is_empty()
-            && self.dynamic_zone_cols.is_empty()
-        {
+        if self.page_filters.is_none() && self.dynamic_zone_cols.is_empty() {
             return None;
         }
         let mut extra = self.dynamic_zone_cols.clone();
@@ -322,7 +320,7 @@ impl ParquetPlanBuilder {
         Some(ParquetZoneSource::collect_relevant_leaves(
             schema_map,
             metadata,
-            &self.conjuncts,
+            self.page_filters.as_deref().unwrap_or_default(),
             &extra,
         ))
     }
@@ -403,7 +401,7 @@ impl ParquetPlanBuilder {
         self.with_file_len(file_len)
             .with_object_identity_opt(resolved_identity)
             .with_surviving_row_groups(surviving_rgs)
-            .with_conjuncts(conjuncts.to_vec())
+            .with_page_filters(conjuncts, true)
             .with_projected_cols(cols.clone())
             .build_with_schema_map(meta, schema_map)
     }
@@ -447,6 +445,9 @@ impl ParquetPlanBuilder {
             }));
         }
         let relevant_leaves = self.compute_relevant_zone_leaves(&metadata, &schema_map);
+        if !self.prune_pages {
+            self.page_filters = None;
+        }
         let projected_leaves =
             self.compute_projected_leaves(&metadata, &schema_map, relevant_leaves.as_deref());
         let layout = RowGroups {

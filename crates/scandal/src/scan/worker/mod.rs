@@ -38,7 +38,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::mem;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -61,7 +61,6 @@ use crate::compile::dict_pushdown::DictPathPushdownEligibility;
 use crate::compile::{
     Blueprint, CompiledConjunct, DictPushdownCompiler, EvidenceEvaluator, IneligibleReason,
 };
-use crate::format::ScanRequest;
 use crate::host::HostScanTelemetry;
 use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{
@@ -69,7 +68,7 @@ use crate::io::{
     ReadBatch, ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 use crate::kernel::{LateMatCostGate, ObjectLatencyProfile};
-use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
+use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{
     AggRequest, Chunking, ColMask, ConjunctSatisfaction, DeleteSource, EvidenceCost,
     EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, IndexEvidence, IoCx,
@@ -77,9 +76,10 @@ use crate::plan::{
     ZoneBounds, ZoneMask,
 };
 use crate::scan::ScanAggState;
+use crate::scan::driver::DeliveryBatch;
 use crate::scan::planner::expansion::DeleteAction;
 use crate::split::WindowedPlan;
-use crate::sync::{OrderBuffer, OrderedStep, RowLimit, WaitQueue, Waiter};
+use crate::sync::{OrderBuffer, OrderedStep, WaitQueue, Waiter};
 
 pub(crate) use super::compute::SharedDictFilterCache;
 use super::compute::{
@@ -483,43 +483,6 @@ impl fmt::Debug for Worker {
 }
 
 impl Worker {
-    /// Creates a new `Worker` attached to `frontier`, `blueprint`, `scheduler`, and shared `canonical_slots`.
-    #[must_use]
-    pub fn new(
-        frontier: Arc<Frontier>,
-        blueprint: Arc<Blueprint>,
-        scheduler: &Arc<IoScheduler>,
-        canonical_slots: Arc<CanonicalSlots>,
-        ewma: Arc<ConjunctEwmaTable>,
-        order_buffer: Option<Arc<OrderBuffer<ArrayRef>>>,
-        row_limit: Option<Arc<RowLimit>>,
-    ) -> Self {
-        let output = match order_buffer {
-            Some(buffer) => OutputControl::RowOrdered {
-                buffer,
-                reverse_row_count: None,
-            },
-            None => {
-                let remaining = row_limit
-                    .as_ref()
-                    .and_then(|rl| rl.initial_limit().map(|l| Arc::new(AtomicU64::new(l))));
-                OutputControl::Unordered {
-                    limit: row_limit,
-                    remaining,
-                }
-            }
-        };
-        let mut work = Work::new(
-            frontier,
-            Arc::new(ScanRequest::new(blueprint)),
-            Arc::clone(scheduler),
-            output,
-        );
-        work.canonical_slots = canonical_slots;
-        work.ewma = ewma;
-        Self::bind(&work, None, None)
-    }
-
     /// Attach worker-local slots, dynamic proofs and pending operations to one execution.
     #[must_use]
     pub(in crate::scan) fn bind(
@@ -566,6 +529,7 @@ impl Worker {
                 dict_filter_cache: Arc::clone(&work.dict_filter_cache),
                 row_idx_offset: work.options.row_idx_offset,
                 reverse_row_count: work.output.reverse_row_count(),
+                segment_ends: work.output.segments().map(|s| Arc::clone(s.ends())),
                 session: session.clone(),
             }),
             output: work.output.clone(),
@@ -860,7 +824,7 @@ impl Worker {
     pub(super) fn stage_folded_batch(
         &mut self,
         row_range: Range<u64>,
-        span_guard: Option<crate::sync::SpanGuard<ArrayRef>>,
+        span_guard: Option<crate::sync::SpanGuard<DeliveryBatch>>,
         arr: ArrayRef,
     ) -> VortexResult<()> {
         if arr.is_empty() {
@@ -876,7 +840,7 @@ impl Worker {
                 let arr = self.in_delivery_order(arr)?;
                 let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
                 let guard = span_guard.unwrap_or_else(|| ob.guard(row_range));
-                guard.emit_batch(n, arr, 0);
+                guard.emit_batch(n, arr.into(), 0);
             }
             OutputControl::Unordered { .. } => {
                 drop(span_guard);
@@ -1106,6 +1070,14 @@ impl Worker {
                 }
             }
 
+            // A peer can complete the current prefix with a tombstone.
+            // Observe its epoch before inspecting ready ordered output.
+            let prefix_waiter = self
+                .output
+                .order_buffer()
+                .filter(|_| self.uses_ordered_prefix())
+                .map(|ob| ob.progress_waiter());
+
             // 2. Drain any zero-I/O folded batches or ready contiguous `OrderBuffer` batches before extra planning.
             if let Some(batch) = self.pop_ready_batch()? {
                 self.stage_pre_batch_lookahead()?;
@@ -1159,12 +1131,6 @@ impl Worker {
                 continue;
             }
 
-            let limit_waiter = self
-                .output
-                .order_buffer()
-                .filter(|_| self.uses_ordered_prefix())
-                .map(|ob| ob.progress_waiter());
-
             // 5. Unified planner = stealable lookahead: admit demand + budget-bounded lookahead
             //    slots into our stealable `WorkerDeque` (including 1-ahead `Plan::Lazy` footer
             //    overlap) and flush ONCE so `IoScheduler` coalesces the entire wave.
@@ -1201,7 +1167,7 @@ impl Worker {
                     self.wake_queue.waiter_at(wake_epoch),
                     self.steal_pool.waiter_at(steal_epoch),
                     frontier_epoch,
-                    limit_waiter.as_ref(),
+                    prefix_waiter.as_ref(),
                 ) {
                     // Closed-loop AIMD stall feedback: we hit an I/O stall while our wave was
                     // capped by `runahead_bytes` (not memory budget), so double `runahead_bytes`
@@ -1236,7 +1202,7 @@ impl Worker {
             }
 
             if let Some(ob) = self.output.order_buffer().cloned() {
-                match ob.pop_next() {
+                match self.pop_ordered(&ob)? {
                     OrderedStep::Batch {
                         payload,
                         row_limit_take,
@@ -1250,7 +1216,7 @@ impl Worker {
                     }
                     OrderedStep::Blocked(waiter) => {
                         let wake_waiter = self.wake_queue.waiter_at(wake_epoch);
-                        if limit_waiter.as_ref().is_some_and(Waiter::has_advanced) {
+                        if prefix_waiter.as_ref().is_some_and(Waiter::has_advanced) {
                             continue;
                         }
                         // A retiring peer may transfer an outstanding footer
@@ -1496,7 +1462,7 @@ impl Worker {
                                 )?;
                                 let combined = self.in_delivery_order(combined)?;
                                 let n = u64::try_from(combined.len()).unwrap_or(u64::MAX);
-                                guard.advance(sub_end, n, combined);
+                                guard.advance(sub_end, n, combined.into());
                             }
                         }
                         self.after_unnest_offsets_resolved(
@@ -1510,7 +1476,7 @@ impl Worker {
                             self.flush_io_if_dirty();
                         }
                         if let OutputControl::RowOrdered { buffer: ob, .. } = self.output.clone() {
-                            match ob.pop_next() {
+                            match self.pop_ordered(&ob)? {
                                 OrderedStep::Batch {
                                     payload,
                                     row_limit_take,
@@ -1527,6 +1493,9 @@ impl Worker {
                             }
                         }
                         Ok(None)
+                    }
+                    DecodedOutput::AcrossSegments(..) => {
+                        vortex_error::vortex_bail!("cannot segment unnest output")
                     }
                     DecodedOutput::Project(arr) => match self.output.clone() {
                         OutputControl::Unordered {
@@ -1597,7 +1566,7 @@ impl Worker {
                                 let combined = self.in_delivery_order(combined)?;
                                 let n = u64::try_from(combined.len()).unwrap_or(u64::MAX);
                                 if let Some(guard) = &mut state.span_guard {
-                                    guard.advance(sub_end, n, combined);
+                                    guard.advance(sub_end, n, combined.into());
                                 }
                                 if ob.is_done() {
                                     drop(state);
@@ -1613,7 +1582,7 @@ impl Worker {
                                         self.flush_io_if_dirty();
                                     }
                                 }
-                                match ob.pop_next() {
+                                match self.pop_ordered(&ob)? {
                                     OrderedStep::Batch {
                                         payload,
                                         row_limit_take,
@@ -1664,7 +1633,7 @@ impl Worker {
                                     });
                                 if limit_satisfied {
                                     self.finish_terminal_empty_unnest(state)?;
-                                    match ob.pop_next() {
+                                    match self.pop_ordered(&ob)? {
                                         OrderedStep::Batch {
                                             payload,
                                             row_limit_take,
@@ -1802,6 +1771,13 @@ impl Worker {
                     }
                     Ok(None)
                 }
+                DecodedOutput::AcrossSegments(arr, rows) => {
+                    let guard = span_guard
+                        .ok_or_else(|| vortex_error::vortex_err!("missing ordered span"))?;
+                    let arr = self.in_delivery_order(arr)?;
+                    guard.emit(arr.len() as u64, DeliveryBatch::Selected(arr, rows));
+                    self.try_pop_ordered_batch()
+                }
                 DecodedOutput::Project(arr) => {
                     if let Some(rc) = result_cache {
                         self.maybe_enqueue_array_result_cache(rc, &arr);
@@ -1811,22 +1787,8 @@ impl Worker {
                             let arr = self.in_delivery_order(arr)?;
                             let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
                             let guard = span_guard.unwrap_or_else(|| ob.guard(row_range));
-                            guard.emit_batch(n, arr, 0);
-                            match ob.pop_next() {
-                                OrderedStep::Batch {
-                                    payload,
-                                    row_limit_take,
-                                    ..
-                                } => {
-                                    self.stage_emitted_chunks(payload, Some(row_limit_take))?;
-                                    Ok(self.ready_batches.pop_front())
-                                }
-                                OrderedStep::Blocked(_) => Ok(None),
-                                OrderedStep::Done => {
-                                    self.abort_early();
-                                    Ok(None)
-                                }
-                            }
+                            guard.emit_batch(n, arr.into(), 0);
+                            self.try_pop_ordered_batch()
                         }
                         OutputControl::Unordered {
                             remaining: None, ..
@@ -1918,11 +1880,35 @@ impl Worker {
         Ok(None)
     }
 
+    fn pop_ordered(
+        &self,
+        buffer: &OrderBuffer<DeliveryBatch>,
+    ) -> VortexResult<OrderedStep<ArrayRef>> {
+        match self.output.segments() {
+            Some(segments) => segments.pop_next(buffer),
+            None => match buffer.pop_next() {
+                OrderedStep::Batch {
+                    range,
+                    emitted_rows,
+                    row_limit_take,
+                    payload,
+                } => Ok(OrderedStep::Batch {
+                    range,
+                    emitted_rows,
+                    row_limit_take,
+                    payload: payload.into_array()?,
+                }),
+                OrderedStep::Blocked(waiter) => Ok(OrderedStep::Blocked(waiter)),
+                OrderedStep::Done => Ok(OrderedStep::Done),
+            },
+        }
+    }
+
     fn try_pop_ordered_batch(&mut self) -> VortexResult<Option<ArrayRef>> {
         let Some(ob) = self.output.order_buffer().cloned() else {
             return Ok(None);
         };
-        match ob.pop_next() {
+        match self.pop_ordered(&ob)? {
             OrderedStep::Batch {
                 payload,
                 row_limit_take,
@@ -1974,7 +1960,7 @@ impl Worker {
         worker_waiter: Waiter,
         steal_waiter: Waiter,
         frontier_epoch: u64,
-        ordered_limit: Option<&Waiter>,
+        prefix_waiter: Option<&Waiter>,
     ) -> Option<Waiter> {
         // A sibling can satisfy LIMIT while this worker is waiting for a slow
         // footer. Register against the epochs captured before admission.
@@ -1992,7 +1978,7 @@ impl Worker {
             return None;
         }
         let bridge_waker = Waker::from(Arc::clone(&self.wake_bridge));
-        if ordered_limit.is_some_and(|waiter| waiter.register(bridge_waker.clone())) {
+        if prefix_waiter.is_some_and(|waiter| waiter.register(bridge_waker.clone())) {
             return None;
         }
         if self

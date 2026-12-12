@@ -138,9 +138,12 @@ impl ScanArrayStream {
     }
 
     /// Overrides the `ChunkedArray` coalescing row target (default `8_192`, or `1` for ordered/limited).
+    /// A segmented consumer always receives exactly one segment per batch.
     #[must_use]
     pub fn with_target_batch_rows(mut self, target_batch_rows: usize) -> Self {
-        self.target_batch_rows = target_batch_rows.max(1);
+        if !self.scan.has_output_segments() {
+            self.target_batch_rows = target_batch_rows.max(1);
+        }
         self
     }
 

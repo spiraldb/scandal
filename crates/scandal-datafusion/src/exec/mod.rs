@@ -6,12 +6,12 @@ use scandal_tokio::ScanRuntime;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field as ArrowField, Schema, SchemaRef, SortOptions};
+use arrow_schema::{DataType, Field as ArrowField, Schema, SchemaRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result as DFResult, Statistics};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::{LexOrdering, PhysicalExpr};
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::execution_plan::{
     ChildrenPropertiesMode, ReplaceChildrenOptions, apply_expression_roots,
 };
@@ -25,11 +25,9 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use rustc_hash::FxHashMap;
 use scandal::ScanKvCache;
 use scandal::compile::Blueprint;
-use scandal::format::{
-    OrderedScanHint, PrunedZones, ScanNeeds, ScanRequest, ScanTuning, ZoneOrderHint,
-};
+use scandal::format::{PrunedZones, ScanRequest, ScanTuning};
 use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, Plan};
-use scandal::scan::{OrderMode, ScanAdmission};
+use scandal::scan::ScanAdmission;
 
 use vortex_array::dtype::DType;
 use vortex_arrow::ArrowSessionExt;
@@ -55,6 +53,7 @@ mod shared;
 mod stream;
 #[cfg(test)]
 mod tests;
+mod traversal;
 
 use announce::*;
 use open_file::FilePlanner;
@@ -67,20 +66,7 @@ pub(crate) use stream::{
     build_plan_properties, can_construct_placeholder_field, reconcile_column_array,
 };
 
-#[derive(Clone, Debug)]
-pub(crate) struct OrderedScanSpec {
-    pub(crate) lead_col: FieldId,
-    pub(crate) page_granular_parquet: bool,
-    pub(crate) verify_intra_zone: bool,
-    pub(crate) output_ordering: LexOrdering,
-}
-
-impl OrderedScanSpec {
-    /// Whether the lead column sorts descending.
-    fn descending(&self) -> bool {
-        self.output_ordering.first().options.descending
-    }
-}
+use traversal::Traversal;
 
 /// Compiles a scan's blueprint for rows of a type, filtered by pushed predicates.
 type CompileBlueprint<'a> =
@@ -104,11 +90,9 @@ pub struct ScandalExec {
     total_bytes: u64,
     rows_exact: bool,
     lazy_files: bool,
-    order_mode: OrderMode,
-    ordered_sort_spec: Option<OrderedScanSpec>,
+    traversal: Traversal,
     with_row_address: bool,
     runtime_bloom: Option<Arc<crate::rules::RuntimeBloomAttachment>>,
-    zone_sort_order: Option<(FieldId, SortOptions)>,
     nested_field_masks: Option<Arc<[FieldMask]>>,
     file_int_bounds: Arc<FxHashMap<FieldId, (i64, i64)>>,
     kv_cache: Option<Arc<ScanKvCache>>,
@@ -198,11 +182,9 @@ impl ScandalExec {
             total_bytes,
             rows_exact: true,
             lazy_files: false,
-            order_mode: OrderMode::Unordered,
-            ordered_sort_spec: None,
+            traversal: Traversal::Unordered,
             with_row_address: false,
             runtime_bloom: None,
-            zone_sort_order: None,
             nested_field_masks: None,
             file_int_bounds: Arc::new(FxHashMap::default()),
             kv_cache,
@@ -285,41 +267,11 @@ impl ScandalExec {
         self.kv_cache.as_ref()
     }
 
-    /// Configures best-first TopK zone ordering `(sort_col, sort_options)` (`TopKZoneOrderRule`).
-    #[must_use]
-    pub fn with_zone_sort_order(self, col: FieldId, options: SortOptions) -> Self {
-        self.clone_with_zone_sort_order(col, options)
-    }
-
-    /// Clones this `ScandalExec` with best-first TopK zone ordering `(sort_col, sort_options)`.
-    #[must_use]
-    pub fn clone_with_zone_sort_order(&self, col: FieldId, options: SortOptions) -> Self {
-        self.clone_with_zone_sort_and_partitions(col, options, self.output_partitions)
-    }
-
     /// Clones this `ScandalExec` clearing any transient `HashJoinExec` dynamic filters (`SortedProbeJoinRule`).
     #[must_use]
     pub fn clone_clean_for_probe(&self) -> Self {
         let mut next = self.fresh_clone();
         next.dynamic_filters.clear();
-        next
-    }
-
-    /// Clones this `ScandalExec` with best-first TopK zone ordering and `output_partitions`.
-    #[must_use]
-    pub fn clone_with_zone_sort_and_partitions(
-        &self,
-        col: FieldId,
-        options: SortOptions,
-        output_partitions: usize,
-    ) -> Self {
-        let mut next = self.fresh_clone();
-        let p = output_partitions.max(1);
-        next.zone_sort_order = Some((col, options));
-        if p != next.output_partitions {
-            next.output_partitions = p;
-            next.cache = Arc::new(build_plan_properties(&next.projected_schema, p));
-        }
         next
     }
 
@@ -428,55 +380,6 @@ impl ScandalExec {
         self.has_inexact_pushed_filter
     }
 
-    /// Optional TopK best-first zone sort order `(FieldId, SortOptions)`.
-    #[must_use]
-    pub const fn zone_sort_order(&self) -> Option<(FieldId, SortOptions)> {
-        self.zone_sort_order
-    }
-
-    /// Output [`OrderMode`] (`Unordered`, `RowOrdered`, or `Reverse`).
-    #[must_use]
-    pub const fn order_mode(&self) -> OrderMode {
-        self.order_mode
-    }
-
-    /// Declared physical output [`LexOrdering`] when rewritten by [`ZonemapSortEliminationRule`](crate::ZonemapSortEliminationRule).
-    #[must_use]
-    pub fn output_ordering(&self) -> Option<&LexOrdering> {
-        self.ordered_sort_spec.as_ref().map(|s| &s.output_ordering)
-    }
-
-    /// Clones this `ScandalExec` configured for a single-partition ordered (`RowOrdered` or `Reverse`)
-    /// scan eliminating `SortExec`.
-    #[must_use]
-    pub fn clone_with_ordered_scan(
-        &self,
-        order_mode: OrderMode,
-        lead_col: FieldId,
-        page_granular_parquet: bool,
-        verify_intra_zone: bool,
-        output_ordering: LexOrdering,
-        limit: Option<usize>,
-    ) -> Self {
-        let mut next = self.fresh_clone();
-        next.order_mode = order_mode;
-        next.zone_sort_order = None;
-        next.output_partitions = 1;
-        next.limit = limit;
-        next.cache = Arc::new(build_plan_properties_with_ordering(
-            &next.projected_schema,
-            1,
-            Some(&output_ordering),
-        ));
-        next.ordered_sort_spec = Some(OrderedScanSpec {
-            lead_col,
-            page_granular_parquet,
-            verify_intra_zone,
-            output_ordering,
-        });
-        next
-    }
-
     /// Returns `true` if the virtual `__scandal_row_idx` column, each row's table row number, is
     /// appended.
     #[must_use]
@@ -527,23 +430,24 @@ impl ScandalExec {
         ));
 
         let mut next = self.fresh_clone();
-        // Phase-one Top-K can move an already subscribed column to another slot.
+        // Dynamic predicates and physical sort keys use projected slots.
+        let remap = |slot: usize| {
+            let table_col = self.projection.get(slot)?;
+            projection.iter().position(|col| col == table_col)
+        };
+        next.traversal.rebind(&projected_schema, remap)?;
         for expr in &mut next.dynamic_filters {
-            *expr = rebind_columns(expr, &projected_schema, |slot| {
-                let table_col = self.projection.get(slot)?;
-                projection.iter().position(|col| col == table_col)
-            })?;
+            *expr = rebind_columns(expr, &projected_schema, remap)?;
         }
         next.projection = projection;
         next.projected_schema = projected_schema;
         next.col_perm = Arc::from(perm_vec);
         next.is_identity_perm = is_identity_perm;
         next.with_row_address = with_row_address;
-        next.ordered_sort_spec = None;
-        next.order_mode = OrderMode::Unordered;
-        next.cache = Arc::new(build_plan_properties(
+        next.cache = Arc::new(build_plan_properties_with_ordering(
             &next.projected_schema,
             next.output_partitions,
+            next.output_ordering(),
         ));
         Ok(next)
     }
@@ -630,7 +534,11 @@ impl ScandalExec {
         next.pushed_predicates = pushed_predicates;
         next.dynamic_filters = dynamic_filters;
         next.limit = None;
-        next.zone_sort_order = None;
+        next.traversal = Traversal::Unordered;
+        next.cache = Arc::new(build_plan_properties(
+            &next.projected_schema,
+            next.output_partitions,
+        ));
         next.nested_field_masks = None;
         next
     }
@@ -642,7 +550,7 @@ impl ScandalExec {
     }
 
     pub(crate) fn with_shared_budget(&self, rows: usize) -> Option<Self> {
-        if self.order_mode != OrderMode::Unordered
+        if self.output_ordering().is_some()
             || !self.can_limit_output()
             || self.limit.is_some_and(|limit| limit <= rows)
         {
@@ -656,10 +564,7 @@ impl ScandalExec {
     fn can_limit_output(&self) -> bool {
         !self.has_inexact_pushed_filter
             && self.dynamic_filters.is_empty()
-            && !self
-                .ordered_sort_spec
-                .as_ref()
-                .is_some_and(|s| s.verify_intra_zone)
+            && self.traversal.segment_rows().is_none()
     }
 
     /// A new execution must not publish observations to the previous
@@ -693,11 +598,9 @@ impl ScandalExec {
             total_bytes: self.total_bytes,
             rows_exact: self.rows_exact,
             lazy_files: self.lazy_files,
-            order_mode: self.order_mode,
-            ordered_sort_spec: self.ordered_sort_spec.clone(),
+            traversal: self.traversal.clone(),
             with_row_address: self.with_row_address,
             runtime_bloom: self.runtime_bloom.as_ref().map(Arc::clone),
-            zone_sort_order: self.zone_sort_order,
             nested_field_masks: self.nested_field_masks.as_ref().map(Arc::clone),
             file_int_bounds: Arc::clone(&self.file_int_bounds),
             kv_cache: self.kv_cache.as_ref().map(Arc::clone),
@@ -764,27 +667,11 @@ impl ScandalExec {
             self.table_schema.as_ref(),
         );
         zone_cols.extend_from_slice(extra_zone_cols);
-        if let Some((sort_col, _)) = self.zone_sort_order
-            && !zone_cols.contains(&sort_col)
-        {
-            zone_cols.push(sort_col);
-        }
-        if let Some(ref ord_spec) = self.ordered_sort_spec
-            && !zone_cols.contains(&ord_spec.lead_col)
-        {
-            zone_cols.push(ord_spec.lead_col);
-        }
         if let Some(ref rb) = self.runtime_bloom {
-            for &col in rb.monitored_cols() {
-                if !zone_cols.contains(&col) {
-                    zone_cols.push(col);
-                }
-            }
+            zone_cols.extend_from_slice(rb.monitored_cols());
         }
-        zone_cols.sort_unstable();
-        zone_cols.dedup();
-
-        let is_ordered_scan = self.ordered_sort_spec.is_some();
+        let needs = self.traversal.needs(zone_cols, self.with_row_address);
+        let zone_cols = &needs.dynamic_zone_cols;
         let with_row_addr = self.with_row_address;
         let preserve_sidecar_zones = self.config.vortex_bloom_index.is_some();
 
@@ -857,11 +744,11 @@ impl ScandalExec {
         if !zone_cols.is_empty() {
             if let Some(existing) = open_cols.indices() {
                 let mut merged = existing.to_vec();
-                merged.extend_from_slice(&zone_cols);
+                merged.extend_from_slice(zone_cols);
                 open_cols = ColMask::from_indices(merged);
             } else if let Some(existing_masks) = open_cols.field_masks() {
                 let mut merged_masks = existing_masks.to_vec();
-                for &zf in &zone_cols {
+                for &zf in zone_cols {
                     if let Some(field) = self.table_schema.fields().get(zf.0) {
                         merged_masks.push(FieldMask::Prefix(FieldPath::from_name(
                             field.name().as_str(),
@@ -907,23 +794,7 @@ impl ScandalExec {
         let mut file_request = ScanRequest::new(blueprint)
             .with_pruned(pruned)
             .with_table_dtype(schema_fallback_dtype.clone())
-            .with_needs(ScanNeeds {
-                dynamic_zone_cols: zone_cols.clone(),
-                finest_zones: Vec::new(),
-                ordered: self.ordered_sort_spec.as_ref().map(|spec| OrderedScanHint {
-                    column: spec.lead_col,
-                    descending: spec.descending(),
-                    verify_within_zones: spec.verify_intra_zone,
-                    fine_zones: spec.page_granular_parquet,
-                }),
-                zone_order: self.zone_sort_order.map(|(column, options)| ZoneOrderHint {
-                    column,
-                    descending: options.descending,
-                    nulls_first: options.nulls_first,
-                }),
-                row_address: with_row_addr,
-                preload_deletes: false,
-            })
+            .with_needs(needs)
             .with_tuning(ScanTuning {
                 expected_workers: workers,
                 target_morsel_rows: self.config.target_morsel_rows,
@@ -949,12 +820,9 @@ impl ScandalExec {
         });
         let file_request = Arc::new(file_request);
         let footer_budget = self.config.lazy_footer_concurrency.max(1);
-        // These consumers still need placed parts to order or decorate in
-        // table coordinates. Embedded membership indexes, per-file deletes
-        // and runtime predicates are handled by ordinary worker discovery.
-        let needs_parts = self.order_mode != OrderMode::Unordered
-            || is_ordered_scan
-            || self.zone_sort_order.is_some()
+        // Ordered scans have physical boundaries and can discover file
+        // contents incrementally. Best-first traversal still rearranges parts.
+        let needs_parts = matches!(self.traversal, Traversal::BestFirst(..))
             || sidecar.is_some()
             || with_row_addr;
         if !needs_parts
@@ -1002,7 +870,7 @@ impl ScandalExec {
                 .first()
                 .map(|p| p.dtype().clone())
                 .unwrap_or(fallback_dtype);
-            let children = if is_ordered_scan {
+            let children = if self.output_ordering().is_some() {
                 flatten_multi_file_morsels(live_file_plans, false)
             } else if !preserve_sidecar_zones {
                 flatten_multi_file_morsels(live_file_plans, !local && self.limit.is_none())
@@ -1026,7 +894,7 @@ impl ScandalExec {
             file_request
         };
 
-        if let Some((sort_col, sort_opts)) = self.zone_sort_order {
+        if let Some((sort_col, sort_opts)) = self.zone_sort_order() {
             root_plan = reorder_plan_zones_for_topk(root_plan, sort_col, sort_opts, &io)
                 .await
                 .map_err(vortex_to_df_err)?;
@@ -1058,10 +926,9 @@ impl ScandalExec {
         let should_announce = matches!(opened.input, ScanInput::Direct(_))
             && !self.storage.is_local()
             && self.limit.is_none()
-            && self.zone_sort_order.is_none()
             && self.runtime_bloom.is_none()
             && self.config.vortex_bloom_index.is_none()
-            && self.order_mode == OrderMode::Unordered;
+            && matches!(self.traversal, Traversal::Unordered);
         let should_cloud_prefetch_all = should_announce
             && !open_dyn.has_unresolved
             && opened.request.blueprint().conjuncts().is_empty()
@@ -1084,15 +951,13 @@ impl ScandalExec {
             None
         };
 
-        let mut builder = opened.scan_builder(self, self.order_mode)?;
-        if self
-            .ordered_sort_spec
-            .as_ref()
-            .is_some_and(|s| s.verify_intra_zone)
+        let mut builder = opened.scan_builder(self, self.order_mode())?;
+        if let Some(counts) = self.traversal.segment_rows()
+            && !opened.input.root().is_proven_empty()
         {
-            builder = builder.with_chunking(scandal::plan::Chunking::Aligned {
-                max_rows: usize::MAX,
-            });
+            builder = builder
+                .with_output_segments(counts.iter().copied())
+                .map_err(vortex_to_df_err)?;
         }
         if let Some(lim) = self.limit {
             builder = builder.with_row_limit(u64::try_from(lim).unwrap_or(u64::MAX));
@@ -1135,7 +1000,7 @@ impl DisplayAs for ScandalExec {
         if self.lazy_files {
             write!(f, ", lazy=true")?;
         }
-        if let Some((col, opts)) = self.zone_sort_order {
+        if let Some((col, opts)) = self.zone_sort_order() {
             let dir = if opts.descending { "DESC" } else { "ASC" };
             if let Some(field) = self.table_schema.fields().get(col.0) {
                 write!(f, ", zone_order={}({dir})", field.name())?;
@@ -1146,8 +1011,8 @@ impl DisplayAs for ScandalExec {
         if let Some(ref masks) = self.nested_field_masks {
             write!(f, ", nested_masks={}", masks.len())?;
         }
-        if self.order_mode != OrderMode::Unordered {
-            write!(f, ", order_mode={:?}", self.order_mode)?;
+        if self.output_ordering().is_some() {
+            write!(f, ", order_mode={:?}", self.order_mode())?;
         }
         if self.with_row_address {
             write!(f, ", row_address=true")?;
@@ -1211,7 +1076,7 @@ impl ExecutionPlan for ScandalExec {
         target_partitions: usize,
         _config: &ConfigOptions,
     ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
-        if self.order_mode != OrderMode::Unordered {
+        if self.output_ordering().is_some() {
             return Ok(None);
         }
         let next_p = target_partitions.max(1);
@@ -1391,10 +1256,9 @@ impl ExecutionPlan for ScandalExec {
         let col_perm = Arc::clone(&self.col_perm);
         let is_identity_perm = self.is_identity_perm;
         let intra_zone_sort = self
-            .ordered_sort_spec
-            .as_ref()
-            .filter(|s| s.verify_intra_zone)
-            .map(|s| s.output_ordering.clone());
+            .traversal
+            .segment_rows()
+            .and_then(|_| self.output_ordering().cloned());
         self.streams.execute(
             partition,
             self.output_partitions,

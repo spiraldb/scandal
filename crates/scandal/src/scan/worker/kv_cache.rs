@@ -157,6 +157,7 @@ impl Worker {
             return Ok(false);
         };
         if self.planner.has_any_dynamic_conjunct()
+            || self.bindings.crosses_segment(row_range)
             || self.output.has_row_limit()
             || self.emit_depends_on_global_row_idx()
         {
@@ -277,7 +278,8 @@ impl Worker {
         let Some(kv) = self.kv_cache.clone() else {
             return Ok(false);
         };
-        if state.lease.has_opaque_deletes
+        if self.bindings.crosses_segment(&state.lease.row_range)
+            || state.lease.has_opaque_deletes
             || self.planner.has_any_dynamic_conjunct()
             || self.emit_depends_on_global_row_idx()
         {

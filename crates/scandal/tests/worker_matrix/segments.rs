@@ -1,0 +1,118 @@
+//! The physical partitions, filter selection and order proof have independent boundaries.
+
+use std::sync::Arc;
+
+use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
+use scandal::plan::{Plan, RowIdLeaf, RowSet, gt, lit, lt, or, root};
+use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::split::ResolvedDeleteSource;
+use vortex_array::ExecutionCtx;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_error::VortexResult;
+
+use super::{Host, ID, Rendezvous};
+
+#[test]
+fn ordered_groups_survive_independent_partitioning_and_filtering() -> VortexResult<()> {
+    let widths = [3, 6, 1, 5, 5, 2, 9];
+    for cuts in [&[0, 31][..], &[0, 4, 8, 10, 11, 14, 23, 27, 31]] {
+        let plans = cuts
+            .windows(2)
+            .map(|w| RowIdLeaf::new(w[0], w[1] - w[0]).into_plan())
+            .collect();
+        let data = Plan::from_partitions(ID.clone(), plans);
+        let plan = Arc::new(Plan::Deleted {
+            data,
+            deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_ranges([
+                2..5,
+                16..19,
+                24..26,
+            ]))),
+        });
+        let keep = or(lt(root(), lit(7_u64)), gt(root(), lit(14_u64))).bind(&ID)?;
+        let request = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, Some(keep))));
+        for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+            let mut expected = vec![
+                vec![0, 1],
+                vec![5, 6],
+                vec![15, 19],
+                vec![20, 21],
+                vec![22, 23, 26, 27, 28, 29, 30],
+            ];
+            if mode == OrderMode::Reverse {
+                expected.reverse();
+                for rows in &mut expected {
+                    rows.reverse();
+                }
+            }
+            for host in [Host::Tokio, Host::Fixed] {
+                for peers in [1, 3] {
+                    let scan = Scan::builder(Arc::clone(&plan), request.clone(), mode)
+                        .with_output_segments(widths.into_iter())?
+                        .with_expected_workers(peers)
+                        .start();
+                    let mut ctx = ExecutionCtx::new(scan.session().clone());
+                    let mut actual = Vec::new();
+                    for batch in host.run(&scan, (0..peers).map(|_| Rendezvous::Solo).collect()) {
+                        actual.push(
+                            batch
+                                .execute::<PrimitiveArray>(&mut ctx)?
+                                .as_slice::<u64>()
+                                .to_vec(),
+                        );
+                    }
+                    // Joining multiple producers loses inter-batch publication order.
+                    // Each batch must still contain the complete ordered group.
+                    let mut oracle = expected.clone();
+                    if peers > 1 {
+                        actual.sort();
+                        oracle.sort();
+                    }
+                    assert_eq!(actual, oracle, "{cuts:?} {mode:?} peers={peers}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn one_lease_keeps_its_remaining_segments_available_to_a_replacement_worker() -> VortexResult<()> {
+    let width = 65_536;
+    let scan = Scan::builder(
+        RowIdLeaf::new(0, width).into_plan(),
+        ScanRequest::new(Arc::new(Blueprint::project_all(&ID, None))),
+        OrderMode::Reverse,
+    )
+    .with_output_segments((0..width).map(|_| 1))?
+    .start();
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    for position in 0..3 {
+        let mut worker = scan.worker();
+        let batch = loop {
+            match worker.step()? {
+                Progress::Batch(array) => break array,
+                Progress::Yield => {}
+                _ => panic!("expected another resident group"),
+            }
+        };
+        assert_eq!(
+            batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<u64>(),
+            &[width - 1 - position]
+        );
+        drop(worker);
+        assert!(!scan.is_exhausted());
+        assert!(scan.has_unclaimed_work());
+        assert_eq!(
+            scan.unclaimed_work(),
+            1,
+            "a single suspended batch must not queue every slice"
+        );
+        assert!(scan.admission().ordered_bytes > 0);
+    }
+    scan.cancel();
+    assert!(scan.is_exhausted());
+    assert_eq!(scan.admission().ordered_bytes, 0);
+    Ok(())
+}

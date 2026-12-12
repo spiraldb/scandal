@@ -313,9 +313,35 @@ mod tests {
         ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectSpec,
         PhysicalRead, Priority, ReadResult, ReadTarget,
     };
+    use scandal::plan::RowIdLeaf;
     use scandal::scan::{OrderMode, Scan};
 
     use super::SharedScanLease;
+
+    #[tokio::test]
+    async fn host_batch_target_cannot_join_distinct_ordered_segments()
+    -> vortex_error::VortexResult<()> {
+        let plan = RowIdLeaf::new(0, 9).into_plan();
+        let dtype = plan.dtype().clone();
+        let request =
+            scandal::format::ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
+        let scan = Arc::new(
+            Scan::builder(plan, request, OrderMode::RowOrdered)
+                .with_output_segments([3, 2, 4].into_iter())?
+                .start(),
+        );
+        let pump = SharedIoPump::new(
+            Arc::clone(scan.scheduler()),
+            Arc::new(StalledFirstRead::default()),
+        );
+        let mut stream = ScanArrayStream::new(scan, pump, dtype).with_target_batch_rows(1024);
+        let mut sizes = Vec::new();
+        while let Some(array) = stream.next().await {
+            sizes.push(array?.len());
+        }
+        assert_eq!(sizes, [3, 2, 4]);
+        Ok(())
+    }
 
     #[derive(Debug, Default)]
     struct StalledFirstRead(Notify);

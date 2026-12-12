@@ -1,0 +1,93 @@
+//! Ordered verification keeps physical positions even when page facts skip reads.
+
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
+use bytes::Bytes;
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use parquet::schema::types::ColumnPath;
+use scandal::compile::Blueprint;
+use scandal::format::{OrderedScanHint, ScanNeeds, ScanRequest};
+use scandal::kernel::ObjectLatencyProfile;
+use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, bound};
+use scandal::scan::{OrderMode, Scan};
+use vortex_error::{VortexResult, vortex_err};
+
+use super::{Trace, cold_file};
+use crate::ParquetSession;
+use crate::format::ParquetFile;
+use crate::metadata::pq_err;
+use crate::tests::run_sans_io;
+
+#[test]
+fn ordered_verification_keeps_filter_page_evidence() -> VortexResult<()> {
+    let batch = RecordBatch::try_from_iter([
+        (
+            "k",
+            Arc::new(UInt64Array::from_iter_values(0..48)) as ArrayRef,
+        ),
+        (
+            "f",
+            Arc::new(UInt64Array::from_iter_values((0..48).map(|i| i / 16))) as ArrayRef,
+        ),
+    ])
+    .map_err(|e| vortex_err!("{e}"))?;
+    let props = WriterProperties::builder()
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_column_statistics_enabled(ColumnPath::from("k"), EnabledStatistics::Chunk)
+        .set_dictionary_enabled(false)
+        .set_data_page_row_count_limit(16)
+        .set_write_batch_size(16)
+        .build();
+    let mut out = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).map_err(pq_err)?;
+    writer.write(&batch).map_err(pq_err)?;
+    writer.close().map_err(pq_err)?;
+    let bytes = Bytes::from(out);
+
+    for resident in [false, true] {
+        let (scheduler, object, mut file) = cold_file(&bytes, ObjectLatencyProfile::in_memory())?;
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
+        if resident {
+            let spec = scheduler
+                .object_spec(object)
+                .ok_or_else(|| vortex_err!("missing object"))?;
+            let open = ParquetFile::open_with_page_indexes(&spec, ParquetSession::new(), &mut io);
+            file = run_sans_io(&scheduler, &bytes, open)?.0;
+        }
+        let filter = bound::gt_eq(bound::col("f", file.dtype().clone()), bound::lit(2_u64));
+        let projection = ColMask::from_indices(vec![FieldId(0)]);
+        let query = Blueprint::compile(file.dtype(), Some(filter), projection)?;
+        let request = ScanRequest::new(Arc::new(query)).with_needs(ScanNeeds {
+            ordered: Some(OrderedScanHint {
+                column: FieldId(0),
+                descending: false,
+                verify_within_zones: true,
+                fine_zones: false,
+            }),
+            ..ScanNeeds::default()
+        });
+        let (plan, _, _) = run_sans_io(&scheduler, &bytes, file.plan_file(&request, &mut io))?;
+        assert_eq!(plan.plan.row_count(), 48);
+        let Plan::Indexed { evidence, .. } = plan.plan.as_ref() else {
+            return Err(vortex_err!("expected a single indexed row group"));
+        };
+        assert_eq!(evidence.zone_bounds().len(), 3);
+
+        let scan = Scan::open_with_scheduler(
+            plan.plan,
+            request,
+            Arc::clone(&scheduler),
+            OrderMode::RowOrdered,
+        );
+        let trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;
+        assert_eq!(trace.payload, (32..48).collect::<Vec<_>>());
+        assert_eq!(scan.telemetry().zones_pruned_static, 2);
+        let (start, _) = file.metadata().row_group(0).column(0).byte_range();
+        assert!(!trace.touches(start..start + 1), "read a rejected key page");
+    }
+    Ok(())
+}

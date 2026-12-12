@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+use super::SegmentDelivery;
+use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
 use crate::cache::ScanKvCache;
@@ -36,6 +38,7 @@ pub struct ScanBuilder {
     scheduler: Arc<IoScheduler>,
     keep_opened: Option<Arc<dyn KeepOpened>>,
     config: WorkConfig,
+    segment_ends: Option<Arc<[u64]>>,
 }
 
 #[derive(Debug)]
@@ -95,6 +98,7 @@ impl ScanBuilder {
             source,
             scheduler,
             keep_opened: None,
+            segment_ends: None,
             config: WorkConfig {
                 options: ScanOptions::new().with_expected_workers(workers),
                 ..WorkConfig::default()
@@ -108,6 +112,50 @@ impl ScanBuilder {
             self.shape.priority_order = Some(order);
         }
         self
+    }
+
+    /// Deliver the surviving rows of each physical segment as one batch.
+    ///
+    /// Supply positive counts in physical input order. Reverse scans reverse
+    /// both the segments and the rows within them. Empty results advance the
+    /// physical frontier without producing a batch. This is for ordered
+    /// projections whose consumer can process a complete segment at a time.
+    /// Workers claim segments in order. Use one output consumer when
+    /// returning batches to a host that needs global delivery order.
+    /// Bound segment sizes to the consumer's working set and apply LIMIT after
+    /// the segment operation. A scan-level limit could truncate its input.
+    pub fn with_output_segments(
+        mut self,
+        counts: impl DoubleEndedIterator<Item = u64>,
+    ) -> VortexResult<Self> {
+        vortex_ensure!(
+            self.shape.order_mode.requires_order_buffer(),
+            "output segments require ordered delivery"
+        );
+        let total = self.shape.root.require_row_count("output segments")?;
+        let mut end = 0u64;
+        let mut add = |rows: u64| {
+            vortex_ensure!(rows != 0, "empty physical output segment");
+            end = end
+                .checked_add(rows)
+                .ok_or_else(|| vortex_err!("output extent overflow"))?;
+            vortex_ensure!(
+                end <= total,
+                "output segments exceed physical extent {total}"
+            );
+            Ok(end)
+        };
+        let ends: Vec<u64> = if self.shape.order_mode == OrderMode::Reverse {
+            counts.rev().map(&mut add).collect::<VortexResult<_>>()?
+        } else {
+            counts.map(&mut add).collect::<VortexResult<_>>()?
+        };
+        vortex_ensure!(
+            end == total,
+            "output segments cover {end} physical rows, expected {total}"
+        );
+        self.segment_ends = Some(ends.into());
+        Ok(self)
     }
 
     /// Limit emitted rows. Reductions retain their full input.
@@ -205,6 +253,7 @@ impl ScanBuilder {
             scheduler,
             keep_opened,
             mut config,
+            segment_ends,
         } = self;
         config.options.expected_workers = config.options.expected_workers.max(1);
         config.options.max_concurrent_lazy_scouts =
@@ -238,12 +287,23 @@ impl ScanBuilder {
             .get_or_insert_with(|| Arc::new(PrunedZones::default()));
 
         let reduction = request.blueprint.is_reduction();
+        let binding_error = binding_error.or_else(|| {
+            (segment_ends.is_some()
+                && (shape.requested_limit.is_some() || reduction || request.blueprint.is_unnest()))
+            .then_some("output segments require a projection without a scan-level limit")
+        });
         let frontier = shape.frontier(reduction);
         let file_limit = config.options.max_scan_lazy_scouts;
         if file_limit != usize::MAX {
             frontier.set_lazy_scout_limit(file_limit);
         }
-        let output = OutputControl::new(&shape, reduction, &scheduler, file_limit != usize::MAX);
+        let output = OutputControl::new(
+            &shape,
+            reduction,
+            &scheduler,
+            file_limit != usize::MAX,
+            segment_ends,
+        );
         let work = Work::configured(frontier, request, scheduler, output, config, binding_error);
         if !reduction && shape.requested_limit == Some(0) && shape.root.row_count() > 0 {
             work.telemetry.mark_cancelled_early();
@@ -253,7 +313,13 @@ impl ScanBuilder {
 }
 
 impl OutputControl {
-    fn new(shape: &ScanShape, is_reduction: bool, scheduler: &IoScheduler, file_cap: bool) -> Self {
+    fn new(
+        shape: &ScanShape,
+        is_reduction: bool,
+        scheduler: &IoScheduler,
+        file_cap: bool,
+        segment_ends: Option<Arc<[u64]>>,
+    ) -> Self {
         let total_rows = shape.root.row_count();
         let order_mode = shape.order_mode;
         let requested_limit = shape.requested_limit;
@@ -267,7 +333,7 @@ impl OutputControl {
             let buffer = OrderBuffer::new(total_rows, requested_limit);
             // Reordering is optional. Respect small host grants, while the
             // earliest required span remains eligible even at zero headroom.
-            if (requested_limit.is_some() || file_cap)
+            if (requested_limit.is_some() || file_cap || segment_ends.is_some())
                 && let Some(budget) = scheduler.budget()
             {
                 buffer.set_reorder_ceiling_bytes(
@@ -276,6 +342,9 @@ impl OutputControl {
             }
             Self::RowOrdered {
                 buffer: Arc::new(buffer),
+                segments: segment_ends.map(|ends| {
+                    Arc::new(SegmentDelivery::new(ends, order_mode == OrderMode::Reverse))
+                }),
                 reverse_row_count: (order_mode == OrderMode::Reverse).then_some(total_rows),
             }
         } else {

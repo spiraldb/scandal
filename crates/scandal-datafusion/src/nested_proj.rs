@@ -264,6 +264,11 @@ fn narrow_scandal_exec(
     for expr in expr_roots {
         record_nested_expr_usage(expr, proj_schema.as_ref(), &mut slot_usage);
     }
+    if let Some(ordering) = scandal.output_ordering() {
+        for key in ordering.iter() {
+            record_nested_expr_usage(&key.expr, proj_schema.as_ref(), &mut slot_usage);
+        }
+    }
     for dyn_expr in scandal.dynamic_filters() {
         record_nested_expr_usage(dyn_expr, proj_schema.as_ref(), &mut slot_usage);
     }

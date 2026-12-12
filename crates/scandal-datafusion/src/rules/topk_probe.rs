@@ -54,7 +54,6 @@ use scandal::plan::{
     SeekGranularity,
 };
 use scandal::probe::{PointProbeProgress, Probe, ProbeBatch, ProbeWave, RandomProbe, RowAddress};
-use scandal::scan::OrderMode;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability, PType, StructFields};
@@ -633,7 +632,7 @@ fn try_rewrite_topk_probe(
 
     if scandal.has_row_address()
         || !scandal.table().plan().has_exact_row_count()
-        || scandal.order_mode() != OrderMode::Unordered
+        || scandal.output_ordering().is_some()
         || scandal.is_lazy_files()
         || scandal.nested_field_masks().is_some()
         || scandal.storage().num_files() == 0
@@ -723,7 +722,7 @@ fn try_rewrite_topk_probe(
     // key is a simple column of a min/max-orderable type AND cached zone bounds show non-trivial
     // inter-zone separation (preserving multi-partition parallel Phase-1 scan on unsorted data!).
     let primary_sort = sort_exec.expr().first();
-    if narrow_scandal.zone_sort_order().is_none()
+    if narrow_scandal.can_attach_zone_sort()
         && let Some(lead_col_expr) =
             (primary_sort.expr.as_ref() as &dyn Any).downcast_ref::<Column>()
         && let Some(&lead_tbl_idx) = orig_proj.get(lead_col_expr.index())

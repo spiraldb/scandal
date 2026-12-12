@@ -923,11 +923,11 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     )?;
     assert!(bound.is_some());
 
-    // 3. Explicit unfiltered `with_conjuncts(vec![])` avoids Cartesian cut expansion, and
+    // 3. Explicit unfiltered `with_page_filters(&[], true)` avoids Cartesian cut expansion, and
     //    `with_skip_runtime_zone_index(true)` lowers directly to `Plan::Struct`.
     let unfiltered_plan = ParquetPlanBuilder::new(session.clone(), reg_id)
         .with_target_morsel_rows(None)
-        .with_conjuncts(Vec::new())
+        .with_page_filters(&[], true)
         .build_with_schema_map(Arc::clone(&meta), schema_map.clone())?;
     let Plan::Indexed { ref evidence, .. } = *unfiltered_plan else {
         vortex_bail!("Expected Plan::Indexed by default");

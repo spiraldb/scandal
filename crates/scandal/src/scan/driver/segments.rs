@@ -1,0 +1,265 @@
+//! Ordered projection delivery at physical segment boundaries.
+
+use std::mem;
+use std::ops::Range;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use smallvec::SmallVec;
+use vortex_array::arrays::ChunkedArray;
+use vortex_array::{ArrayRef, IntoArray};
+use vortex_error::{VortexResult, vortex_bail};
+
+use crate::kernel::row_set::SelectedSegments;
+use crate::plan::RowSet;
+use crate::sync::{ByteWeighted, OrderBuffer, OrderedStep, Waiter};
+
+/// A batch usually has no need for physical ordinals after projection.
+/// Only a lease straddling a delivery boundary retains its selection.
+#[derive(Debug)]
+pub(crate) enum DeliveryBatch {
+    Whole(ArrayRef),
+    Selected(ArrayRef, Box<RowSet>),
+}
+
+impl From<ArrayRef> for DeliveryBatch {
+    fn from(array: ArrayRef) -> Self {
+        Self::Whole(array)
+    }
+}
+
+impl ByteWeighted for DeliveryBatch {
+    fn byte_weight(&self) -> usize {
+        match self {
+            Self::Whole(a) => a.byte_weight(),
+            Self::Selected(a, rows) => a.byte_weight().saturating_add(rows.selection_bytes()),
+        }
+    }
+}
+
+impl DeliveryBatch {
+    pub(in crate::scan) fn into_array(self) -> VortexResult<ArrayRef> {
+        match self {
+            Self::Whole(array) => Ok(array),
+            Self::Selected(..) => vortex_bail!("missing segmented consumer"),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Pending {
+    current: Segment,
+    next_index: usize,
+    // Slice the batch as each segment becomes visible. Even a lease
+    // spanning millions of segments takes one slot in the order buffer.
+    tail: Option<Tail>,
+}
+
+#[derive(Debug)]
+struct Tail {
+    selection_bytes: usize,
+    array: ArrayRef,
+    offset: usize,
+    cuts: std::iter::Peekable<SelectedSegments>,
+}
+
+/// Shared by all workers draining one ordered buffer. Only the current segment
+/// needs storage. Its fragments leave the reorder budget as the frontier moves,
+/// so a segment larger than the ceiling can still make progress.
+#[derive(Debug)]
+pub(in crate::scan) struct SegmentDelivery {
+    ends: Arc<[u64]>,
+    // None after cancellation.
+    pending: Mutex<Option<Pending>>,
+    reverse: bool,
+}
+
+#[derive(Debug, Default)]
+struct Segment {
+    range: Range<u64>,
+    chunks: SmallVec<[ArrayRef; 1]>,
+}
+
+enum Drain {
+    Complete(Segment),
+    Blocked(Waiter),
+    Done,
+}
+
+impl SegmentDelivery {
+    /// The builder validates strictly increasing ends covering the scan.
+    pub(in crate::scan) fn new(ends: Arc<[u64]>, reverse: bool) -> Self {
+        Self {
+            ends,
+            pending: Mutex::new(Some(Pending::default())),
+            reverse,
+        }
+    }
+
+    pub(in crate::scan) fn ends(&self) -> &Arc<[u64]> {
+        &self.ends
+    }
+
+    /// Called together with OrderBuffer::cancel, which wakes parked workers.
+    pub(in crate::scan) fn cancel(&self) {
+        let pending = self.pending.lock().take();
+        drop(pending);
+    }
+
+    pub(in crate::scan) fn pop_next(
+        &self,
+        buffer: &OrderBuffer<DeliveryBatch>,
+    ) -> VortexResult<OrderedStep<ArrayRef>> {
+        loop {
+            let mut wake = false;
+            let result = self.drain(buffer, &mut wake);
+            // Wakers may synchronously poll this same delivery. Release both
+            // locks first, even on an invalid fragment or a partial drain.
+            if wake {
+                buffer.notify_progress();
+            }
+            match result? {
+                Drain::Complete(segment) => return segment.into_step(),
+                // Our notification invalidated this waiter. Recheck the
+                // frontier and arm a fresh waiter under the buffer lock.
+                Drain::Blocked(_) if wake => continue,
+                Drain::Blocked(waiter) => return Ok(OrderedStep::Blocked(waiter)),
+                Drain::Done => return Ok(OrderedStep::Done),
+            }
+        }
+    }
+
+    pub(in crate::scan) fn buffered_bytes(&self) -> usize {
+        let guard = self.pending.lock();
+        let Some(pending) = guard.as_ref() else {
+            return 0;
+        };
+        let tail = pending.tail.as_ref().map_or(0, |t| {
+            t.array.byte_weight().saturating_add(t.selection_bytes)
+        });
+        pending
+            .current
+            .chunks
+            .iter()
+            .fold(tail, |n, chunk| n.saturating_add(chunk.byte_weight()))
+    }
+
+    pub(in crate::scan) fn has_pending(&self) -> bool {
+        self.pending
+            .lock()
+            .as_ref()
+            .is_some_and(|p| p.tail.is_some() || !p.current.chunks.is_empty())
+    }
+
+    fn drain(&self, buffer: &OrderBuffer<DeliveryBatch>, wake: &mut bool) -> VortexResult<Drain> {
+        let mut guard = self.pending.lock();
+        let Some(Pending {
+            current,
+            tail,
+            next_index,
+        }) = guard.as_mut()
+        else {
+            return Ok(Drain::Done);
+        };
+        loop {
+            let boundary = (!current.chunks.is_empty()).then_some(current.range.end);
+            let (range, array) = if let Some(cursor) = tail {
+                let Some((span, count)) = cursor.cuts.peek() else {
+                    vortex_bail!("segment selection exhausted before its projected rows");
+                };
+                if boundary.is_some_and(|end| span.start >= end) {
+                    return Ok(Drain::Complete(mem::take(current)));
+                }
+                let end = cursor.offset + usize::try_from(*count)?;
+                let array = cursor.array.slice(cursor.offset..end)?;
+                let range = span.clone();
+                cursor.offset = end;
+                cursor.cuts.next();
+                if end == cursor.array.len() {
+                    *tail = None;
+                }
+                (range, array)
+            } else {
+                match buffer.pop_before(boundary, wake) {
+                    None => return Ok(Drain::Complete(mem::take(current))),
+                    Some(OrderedStep::Blocked(waiter)) => return Ok(Drain::Blocked(waiter)),
+                    Some(OrderedStep::Done) => return Ok(Drain::Done),
+                    Some(OrderedStep::Batch { range, payload, .. }) => match payload {
+                        DeliveryBatch::Whole(array) => (range, array),
+                        DeliveryBatch::Selected(array, rows) => {
+                            if rows.checked_row_count_within(range.end - range.start)
+                                != Some(array.len() as u64)
+                            {
+                                vortex_bail!("segment selection does not match projected rows");
+                            }
+                            *tail = Some(Tail {
+                                selection_bytes: rows.selection_bytes(),
+                                array,
+                                offset: 0,
+                                cuts: rows
+                                    .into_selected_segments(
+                                        range,
+                                        Arc::clone(&self.ends),
+                                        self.reverse,
+                                    )
+                                    .peekable(),
+                            });
+                            continue;
+                        }
+                    },
+                }
+            };
+            if current.chunks.is_empty() {
+                // Adjacent segments advance in constant time. Only gaps
+                // require a search through the remaining boundaries.
+                let index = if self
+                    .ends
+                    .get(*next_index)
+                    .is_some_and(|&end| end <= range.start)
+                {
+                    *next_index
+                        + self.ends[*next_index..].partition_point(|&end| end <= range.start)
+                } else {
+                    *next_index
+                };
+                *next_index = index + 1;
+                let Some(&end) = self.ends.get(index) else {
+                    vortex_bail!("batch {range:?} outside the delivery segments");
+                };
+                let start = if index == 0 { 0 } else { self.ends[index - 1] };
+                current.range = start..end;
+            }
+            if range.end > current.range.end {
+                vortex_bail!(
+                    "batch {range:?} crosses delivery segment {:?}",
+                    current.range
+                );
+            }
+            current.chunks.push(array);
+            if range.end == current.range.end {
+                return Ok(Drain::Complete(mem::take(current)));
+            }
+        }
+    }
+}
+
+impl Segment {
+    fn into_step(mut self) -> VortexResult<OrderedStep<ArrayRef>> {
+        let payload = if self.chunks.len() == 1 {
+            self.chunks.pop().unwrap_or_else(|| unreachable!())
+        } else {
+            let dtype = self.chunks[0].dtype().clone();
+            ChunkedArray::try_new(self.chunks.into_vec(), dtype)?.into_array()
+        };
+        let emitted_rows = payload.len() as u64;
+        Ok(OrderedStep::Batch {
+            range: self.range,
+            emitted_rows,
+            row_limit_take: emitted_rows,
+            payload,
+        })
+    }
+}
+
+#[cfg(all(test, not(all(loom, feature = "loom"))))]
+mod tests;

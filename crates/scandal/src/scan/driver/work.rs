@@ -46,22 +46,6 @@ pub(in crate::scan) struct Work {
 }
 
 impl Work {
-    pub(in crate::scan) fn new(
-        frontier: Arc<Frontier>,
-        request: Arc<ScanRequest>,
-        scheduler: Arc<IoScheduler>,
-        output: OutputControl,
-    ) -> Self {
-        Self::configured(
-            frontier,
-            request,
-            scheduler,
-            output,
-            WorkConfig::default(),
-            None,
-        )
-    }
-
     pub(super) fn configured(
         frontier: Arc<Frontier>,
         request: Arc<ScanRequest>,
