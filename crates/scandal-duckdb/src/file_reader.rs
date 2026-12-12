@@ -230,7 +230,8 @@ pub fn reader_initialize(file: &mut OpenFileReader, global: &GlobalState) -> Vor
             "pushed aggregate input schema changed after binding, replan the query"
         );
     }
-    if file.can_skip(&global.filter, global.layout_pruning)? {
+    // V3 submits the entire root. Only the legacy readers pre-prune here.
+    if !global.scan_v3 && file.can_skip(&global.filter, global.layout_pruning)? {
         // DuckDB releases a skipped file under the global lock. Here only the
         // file-local lock is held, so drop the scan state now.
         file.scan_state = None;

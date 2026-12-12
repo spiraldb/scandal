@@ -184,12 +184,12 @@ impl EvidenceSource for DuckDbRowGroupEvidence {
         self.bounds.clone()
     }
 
-    fn zone_stat_cost(&self) -> EvidenceCost {
+    fn zone_stat_cost(&self) -> Option<EvidenceCost> {
         if self.object_id.is_none() {
-            return EvidenceCost::InMemory;
+            return Some(EvidenceCost::InMemory);
         }
         let Some(rg) = self.table.row_groups.get(self.row_group_idx) else {
-            return EvidenceCost::InMemory;
+            return Some(EvidenceCost::InMemory);
         };
         let col_cache = self.col_cache.read();
         let mut missing_blocks = FxHashSet::default();
@@ -206,7 +206,7 @@ impl EvidenceSource for DuckDbRowGroupEvidence {
                 missing_blocks.insert(bid);
             }
         }
-        if missing_blocks.is_empty() {
+        Some(if missing_blocks.is_empty() {
             EvidenceCost::InMemory
         } else {
             let block_bytes = self
@@ -217,7 +217,7 @@ impl EvidenceSource for DuckDbRowGroupEvidence {
             EvidenceCost::IoIndex {
                 estimated_bytes: missing_blocks.len().saturating_mul(block_usize),
             }
-        }
+        })
     }
 
     fn bind_zone_stat(
@@ -418,13 +418,13 @@ mod tests {
             .with_object_id(ObjectId(1));
         assert_eq!(
             ev.zone_stat_cost(),
-            EvidenceCost::IoIndex {
+            Some(EvidenceCost::IoIndex {
                 estimated_bytes: usize::try_from(DEFAULT_BLOCK_ALLOC_SIZE).unwrap_or(0),
-            }
+            })
         );
 
         // Once block 7 is loaded into `MetadataBlockStore`, cost drops to `EvidenceCost::InMemory`.
         store.insert(7, Bytes::from_static(&[0_u8; 16]));
-        assert_eq!(ev.zone_stat_cost(), EvidenceCost::InMemory);
+        assert_eq!(ev.zone_stat_cost(), Some(EvidenceCost::InMemory));
     }
 }

@@ -107,7 +107,7 @@ const EXPECTED: (i64, i64) = (500, (1500 + 1999) * 500 / 2);
 /// This custom node can produce a filtered plan but cannot report where
 /// its rows were before pruning. It deliberately only implements `expand`.
 #[derive(Debug)]
-struct EstimatedTable(Arc<Plan>);
+struct EstimatedTable(Arc<Plan>, DType);
 
 impl LazyNode for EstimatedTable {
     fn row_count(&self) -> u64 {
@@ -115,7 +115,7 @@ impl LazyNode for EstimatedTable {
     }
 
     fn dtype(&self) -> &DType {
-        self.0.dtype()
+        &self.1
     }
 
     fn expand<'a>(
@@ -137,11 +137,11 @@ async fn filtered_aggregate_over_estimated_custom_table_needs_no_offsets() {
         .unwrap();
     let format: Arc<dyn scandal::format::FileFormat> =
         Arc::new(ParquetFormat::new(ParquetSession::new()));
-    let mut directory = Directory::new(dtype);
+    let mut directory = Directory::new(dtype.clone());
     for object in storage.object_specs() {
         directory = directory.unopened(object, Arc::clone(&format));
     }
-    let table = EstimatedTable(directory.into_plan().unwrap());
+    let table = EstimatedTable(directory.into_plan().unwrap(), dtype);
     let total_bytes = storage.total_bytes();
     let provider = ScandalTableProvider::try_from_table(
         ScandalTable::from_node(Arc::new(table)),
@@ -153,6 +153,48 @@ async fn filtered_aggregate_over_estimated_custom_table_needs_no_offsets() {
     )
     .unwrap();
     assert_eq!(count_and_sum(provider).await, EXPECTED);
+}
+
+/// An unchanged output projection cannot validate the declared input.
+#[tokio::test]
+async fn custom_root_cannot_change_an_unprojected_field() {
+    let (store, entries) = store().await;
+    let storage = ScandalStorage::object_store(store, entries);
+    let session = VortexSession::default();
+    let declared = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("extra", DataType::Int64, false),
+    ]));
+    let mut directory = Directory::new(session.arrow().from_arrow_schema(&schema(false)).unwrap());
+    let format: Arc<dyn scandal::format::FileFormat> =
+        Arc::new(ParquetFormat::new(ParquetSession::new()));
+    for object in storage.object_specs() {
+        directory = directory.unopened(object, Arc::clone(&format));
+    }
+    let table = EstimatedTable(
+        directory.into_plan().unwrap(),
+        session.arrow().from_arrow_schema(&declared).unwrap(),
+    );
+    let total_bytes = storage.total_bytes();
+    let provider = ScandalTableProvider::try_from_table(
+        ScandalTable::from_node(Arc::new(table)),
+        storage,
+        declared,
+        2 * ROWS as u64,
+        total_bytes,
+        ScandalTableConfig::new(),
+    )
+    .unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(provider)).unwrap();
+    let err = ctx
+        .sql("SELECT id FROM t")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("expanded root changed"), "{err}");
 }
 
 /// A lazy table declared nullable over non-null files: each file opens with its own type, and

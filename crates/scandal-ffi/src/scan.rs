@@ -12,6 +12,7 @@ use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use scandal::compile::Blueprint;
 use scandal::host::SyncArrayScanner;
 use scandal::{ColMask, FieldId, OrderMode, Plan};
+use scandal_tokio::runtime::ObjectLease;
 use vortex_array::ExecutionCtx;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
 
@@ -25,6 +26,7 @@ struct ScandalStreamReader {
     schema: SchemaRef,
     col_perm: Vec<usize>,
     is_identity_perm: bool,
+    _route: ObjectLease,
     exec_ctx: ExecutionCtx,
     export_opts: ArrowExportOptions,
 }
@@ -183,6 +185,7 @@ fn open_scan_stream(
             "out_stream must not be null".to_owned(),
         ));
     }
+    let route = tbl.bind(rt)?;
     // SAFETY: `projected_cols` and `num_cols` are validated inside `parse_projection`.
     let parsed = unsafe { parse_projection(tbl.schema.as_ref(), projected_cols, num_cols)? };
 
@@ -217,6 +220,7 @@ fn open_scan_stream(
         schema: parsed.projected_schema,
         col_perm: parsed.col_perm,
         is_identity_perm: parsed.is_identity_perm,
+        _route: route,
         exec_ctx,
         export_opts,
     };
@@ -314,6 +318,12 @@ pub extern "C" fn scandal_scan_open_split(
         let tbl = unsafe { &*table };
         // SAFETY: `splits` is non-null and valid.
         let sp = unsafe { &*splits };
+        if !Arc::ptr_eq(&sp.root, &tbl.plan) {
+            return Err((
+                ScandalStatus::InvalidArg,
+                "splits belong to a different table".to_owned(),
+            ));
+        }
         let split = sp.splits.get(split_idx).ok_or_else(|| {
             (
                 ScandalStatus::InvalidArg,

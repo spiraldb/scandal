@@ -30,7 +30,7 @@ pub(super) struct DeferredPath {
     source: Arc<dyn EvidenceSource>,
     bounds: ZoneBounds,
     data: Arc<Plan>,
-    zones: EvidenceCost,
+    zones: Option<EvidenceCost>,
     binding: EvidenceBinding,
     generation: Option<u64>,
     nullable_parent: bool,
@@ -131,7 +131,7 @@ impl Worker {
             return Ok(None);
         }
         let zones = evidence.zone_stat_cost();
-        if zones == EvidenceCost::InMemory {
+        if zones == Some(EvidenceCost::InMemory) {
             let mut result = EvidenceProgress::new(bounds.len(), bp_count);
             let mut batch = ProofBatch::new(
                 evidence.as_ref(),
@@ -244,7 +244,7 @@ impl Worker {
         binding: EvidenceBinding,
         source: &Arc<dyn EvidenceSource>,
         lease: &Lease,
-        zone_cost: EvidenceCost,
+        zone_cost: Option<EvidenceCost>,
     ) -> EvidencePlan {
         let prepared = if binding.can_prepare {
             self.planner.get_or_prepare_index(source, idx)
@@ -358,7 +358,7 @@ impl Worker {
             else {
                 continue;
             };
-            if zone_cost == EvidenceCost::InMemory {
+            if zone_cost == Some(EvidenceCost::InMemory) {
                 self.consume_resident_proofs(idx, &mut binding, &mut batch, &mut progress)?;
                 if progress.exhausted() {
                     return Ok(Acquisition::Ready(Some(progress)));

@@ -55,7 +55,7 @@ impl Worker {
             }
         }
         if let Some(gens) = generations
-            && evidence.zone_stat_cost() == EvidenceCost::InMemory
+            && evidence.zone_stat_cost() == Some(EvidenceCost::InMemory)
         {
             lease.lease_evidence.evidence.push(RetainedEvidence::new(
                 evidence.clone(),

@@ -70,34 +70,7 @@ impl Worker {
             return Ok(());
         }
 
-        // A directory distributes the offer alongside its other region
-        // context. Consume it before a child can compact rows, preserving
-        // the native evidence and lazy object identities underneath.
-        if retained_evidence.index.is_some() {
-            let descends = match scout.plan.as_ref() {
-                Plan::RowSequence(_) => true,
-                Plan::Lazy(node) => {
-                    node.file_layout().is_some() && self.planner.request.deletes().is_none()
-                }
-                _ => false,
-            };
-            if !descends
-                && let Some(index) = retained_evidence.index.take()
-                && scout.plan.row_domain().exact_count()
-                    == Some(scout.row_range.end - scout.row_range.start)
-            {
-                let rows = match self.shared.output.reverse_row_count() {
-                    Some(total) => total - scout.row_range.end..total - scout.row_range.start,
-                    None => scout.row_range.clone(),
-                };
-                if let Some(evidence) = index.bind(rows) {
-                    scout.plan = Arc::new(Plan::Indexed {
-                        data: scout.plan,
-                        evidence,
-                    });
-                }
-            }
-        }
+        retained_evidence.bind_index(&mut scout.plan, self.planner.request.deletes().is_some());
         match scout.plan.as_ref() {
             Plan::Empty { .. } => {
                 self.shared.output.mark_pruned(scout.row_range);
@@ -118,6 +91,7 @@ impl Worker {
                     let child = seq
                         .discover(0, Some(&query))
                         .inspect_err(|_| self.shared.frontier.finish_scout())?;
+                    retained_evidence.descend_index(seq, 0);
                     self.shared.frontier.push_scout_with_context(
                         Scout {
                             row_range: seq.domain().visit_range(scout.row_range, &child),

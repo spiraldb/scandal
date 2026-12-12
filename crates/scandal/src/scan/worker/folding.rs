@@ -85,7 +85,7 @@ impl Worker {
     ) -> VortexResult<Option<Reduction>> {
         let bp = self.planner.request.blueprint();
         let data = &lease.plan;
-        if !bp.is_reduction() || source.zone_stat_cost() != EvidenceCost::InMemory {
+        if !bp.is_reduction() || source.zone_stat_cost() != Some(EvidenceCost::InMemory) {
             return Ok(None);
         }
         let bp = Arc::clone(bp);

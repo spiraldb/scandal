@@ -34,7 +34,7 @@ pub struct ScandalTable {
     pub(crate) plan: Arc<Plan>,
     pub(crate) schema: SchemaRef,
     pub(crate) io_driver: Arc<dyn HostIoDriver>,
-    pub(crate) _object_lease: ObjectLease,
+    object_lease: ObjectLease,
     pub(crate) _file_size: u64,
     pub(crate) runtime: Arc<ScanRuntime>,
 }
@@ -70,6 +70,18 @@ where
 }
 
 impl ScandalTable {
+    /// An execution may outlive the table handle. Object identifiers are
+    /// meaningful only in the runtime which registered the physical root.
+    pub(crate) fn bind(&self, rt: &ScandalRuntime) -> FfiResult<ObjectLease> {
+        if !Arc::ptr_eq(&self.runtime, &rt.inner) {
+            return Err((
+                ScandalStatus::InvalidArg,
+                "table belongs to a different runtime".to_owned(),
+            ));
+        }
+        Ok(self.object_lease.clone())
+    }
+
     /// Random probes need a fully addressable physical plan. Scans and splits
     /// perform their own projection-aware discovery on the original metadata.
     pub(crate) fn probe_plan(
@@ -130,7 +142,7 @@ fn open_impl(rt: &ScandalRuntime, path: &str, format: &dyn FileFormat) -> FfiRes
         plan,
         schema: Arc::new(arrow_schema),
         io_driver,
-        _object_lease: object_lease,
+        object_lease,
         _file_size: file_size,
         runtime: Arc::clone(&rt.inner),
     })

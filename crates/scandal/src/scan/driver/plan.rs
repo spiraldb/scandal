@@ -127,8 +127,8 @@ impl ScanShape {
         let bp = request.blueprint();
         let reduction = bp.is_reduction();
         let mut context = RegionContext::default();
-        if self.root.has_exact_row_count() {
-            context.index = index;
+        if let Some(index) = index {
+            context.offer_index(index, &self.root);
         }
         if bp.needs_source_positions() {
             context.position = SourcePosition::root();

@@ -59,7 +59,7 @@ impl FieldBatches {
                     || data.row_count() != plan.row_count()
                     || !data.has_exact_row_count()
                     || !data.preserves_physical_rows()
-                    || evidence.zone_stat_cost() != EvidenceCost::InMemory
+                    || evidence.zone_stat_cost() != Some(EvidenceCost::InMemory)
                 {
                     continue;
                 }

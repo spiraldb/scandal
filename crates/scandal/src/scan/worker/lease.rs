@@ -58,6 +58,10 @@ impl Worker {
         }
 
         loop {
+            state.lease.lease_evidence.bind_index(
+                &mut state.lease.plan,
+                self.planner.request.deletes().is_some(),
+            );
             let cur_plan = Arc::clone(&state.lease.plan);
             if !state.lease.row_range.is_empty() && cur_plan.is_proven_empty() {
                 self.prune_lease(state);
@@ -162,6 +166,7 @@ impl Worker {
                             true,
                             &state.lease.lease_evidence.aggregates,
                         );
+                        state.lease.lease_evidence.descend_index(seq, 0);
                         state.lease.plan = seq.materialize(0, Some(&runtime_query))?;
                         continue;
                     }

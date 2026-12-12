@@ -2475,8 +2475,10 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
     }
 
     /// Cost to acquire statistics for this source. Resident stats require no I/O.
-    fn zone_stat_cost(&self) -> EvidenceCost {
-        EvidenceCost::InMemory
+    /// Index-only sources return None. They cannot be retained as
+    /// statistics for rechecking a later predicate generation.
+    fn zone_stat_cost(&self) -> Option<EvidenceCost> {
+        Some(EvidenceCost::InMemory)
     }
 
     /// Opt in to index lookups after file schema projection. Both cost and

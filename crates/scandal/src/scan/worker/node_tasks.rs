@@ -68,14 +68,31 @@ impl Worker {
         query: Region,
     ) -> NodeTask<VortexResult<Arc<Plan>>> {
         let mut request = query.into_request();
-        if !self.is_lazy_root(&lazy) {
+        let root = self.is_lazy_root(&lazy);
+        if !root {
             request = request.after_file_expansion();
         }
         NodeTask::new_in_scope(
             lazy,
             request,
             Arc::clone(&self.shared.io_scope),
-            |node, q, io_cx| node.expand(q, io_cx),
+            move |node, q, io_cx| {
+                let expanded = node.expand(q, io_cx);
+                if !root {
+                    return expanded;
+                }
+                Box::pin(async move {
+                    let plan = expanded.await?;
+                    if !plan.is_proven_empty() && plan.dtype() != node.dtype() {
+                        vortex_bail!(
+                            "expanded root changed its declared type from {} to {}",
+                            node.dtype(),
+                            plan.dtype()
+                        );
+                    }
+                    Ok(plan)
+                })
+            },
         )
     }
 

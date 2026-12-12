@@ -292,6 +292,10 @@ struct VortexBloomEvidenceSource {
 }
 
 impl EvidenceSource for VortexBloomEvidenceSource {
+    fn zone_stat_cost(&self) -> Option<EvidenceCost> {
+        None
+    }
+
     fn zone_bounds(&self) -> ZoneBounds {
         let start = self.rows.start;
         let mut zones = Vec::new();
