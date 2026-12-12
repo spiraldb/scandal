@@ -107,8 +107,101 @@ fn first_and_any_value_differ_on_leading_null() -> VortexResult<()> {
     Ok(())
 }
 
+fn check_reduction(
+    conn: &ConnectionRef,
+    source: &str,
+    projection: &str,
+    pushed: bool,
+) -> VortexResult<()> {
+    let query = format!("SELECT {projection} FROM {{t}}");
+    let sql = query.replace("{t}", source);
+    let plan = rows(conn, &format!("EXPLAIN (FORMAT JSON) {sql}"))?;
+    assert_eq!(
+        format!("{plan:?}").contains("UNGROUPED_AGGREGATE"),
+        !pushed,
+        "{sql}: {plan:?}"
+    );
+    assert_same(conn, source, &query)
+}
+
 #[test]
-fn integer_sum_and_avg_require_a_whole_scan_bound() -> VortexResult<()> {
+fn unordered_double_reductions_match_duckdb() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    // Dyadic inputs keep the finite sum exact under any reduction order.
+    conn.query(
+        "CREATE TABLE native AS
+         SELECT id, x::DOUBLE AS val, x::FLOAT AS narrow, NULL::DOUBLE AS missing,
+                CASE WHEN id = 1 THEN 'NaN'::DOUBLE ELSE val END AS with_nan,
+                CASE WHEN id = 1 THEN 'Inf'::DOUBLE ELSE val END AS with_inf,
+                CASE WHEN id = 2 THEN '-Inf'::DOUBLE ELSE with_inf END AS opposite
+         FROM (VALUES (0, NULL), (1, -2.5), (2, 7.25), (3, 0.5)) t(id, x)",
+    )?;
+    let d = dir.path().display();
+    conn.query(&format!(
+        "COPY native TO '{d}/values.vortex' (FORMAT vortex)"
+    ))?;
+    let source = format!("read_vortex('{d}/values.vortex')");
+    let check = |projection: &str, pushed| check_reduction(&conn, &source, projection, pushed);
+    for function in ["SUM", "AVG"] {
+        for column in ["val", "missing", "with_nan", "with_inf", "opposite"] {
+            check(&format!("{function}({column})"), true)?;
+        }
+        check(&format!("{function}(val ORDER BY id DESC)"), false)?;
+        check(&format!("{function}(narrow)"), false)?;
+        check(&format!("finalize({function}(val) EXPORT_STATE)"), false)?;
+    }
+    check("FSUM(val)", false)?;
+    check("FAVG(val)", false)?;
+
+    conn.query("DELETE FROM native")?;
+    conn.query(&format!(
+        "COPY native TO '{d}/empty.vortex' (FORMAT vortex)"
+    ))?;
+    assert_same(
+        &conn,
+        &format!("read_vortex('{d}/empty.vortex')"),
+        "SELECT SUM(val), AVG(val) FROM {t}",
+    )
+}
+
+#[test]
+fn signed_sums_preserve_duckdb_hugeint_across_files() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    let d = dir.path().display();
+    // Both directions exceed BIGINT, including an intermediate sum that later cancels.
+    conn.query(
+        "CREATE TABLE native AS
+         SELECT part, x::BIGINT AS high, y::BIGINT AS low, z::BIGINT AS cancel,
+                NULL::BIGINT AS missing, CASE WHEN part = 0 THEN 9007199254740993 ELSE 0 END::BIGINT AS rounding
+         FROM (VALUES (0, 9223372036854775807, -9223372036854775808, 9223372036854775807),
+                      (1, 1, -1, 1), (2, NULL, NULL, -1)) t(part, x, y, z)",
+    )?;
+    for part in 0..3 {
+        conn.query(&format!(
+            "COPY (SELECT * FROM native WHERE part = {part}) TO '{d}/{part}.vortex' (FORMAT vortex)"
+        ))?;
+    }
+    let source = format!("read_vortex('{d}/*.vortex')");
+    for (projection, pushed) in [
+        ("SUM(high), SUM(low), SUM(cancel), SUM(missing)", true),
+        ("AVG(high), AVG(low), AVG(cancel), AVG(missing)", true),
+        ("AVG(rounding), MEAN(rounding)", true),
+        ("finalize(AVG(high) EXPORT_STATE)", false),
+        ("finalize(SUM(high) EXPORT_STATE)", false),
+    ] {
+        check_reduction(&conn, &source, projection, pushed)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn integer_reductions_do_not_require_a_whole_scan_bound() -> VortexResult<()> {
     let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
     let db = Database::open_in_memory()?;
     let conn = db.connect()?;
@@ -132,11 +225,7 @@ fn integer_sum_and_avg_require_a_whole_scan_bound() -> VortexResult<()> {
                 let sql = format!("SELECT {projection} FROM {reader}({paths})");
                 let plan = rows(&conn, &format!("EXPLAIN (FORMAT JSON) {sql}"))?;
                 let plan = format!("{plan:?}");
-                assert_eq!(
-                    plan.contains("UNGROUPED_AGGREGATE"),
-                    !single,
-                    "{sql}: {plan}"
-                );
+                assert!(!plan.contains("UNGROUPED_AGGREGATE"), "{sql}: {plan}");
                 let values = if single {
                     "(0), (1)"
                 } else {

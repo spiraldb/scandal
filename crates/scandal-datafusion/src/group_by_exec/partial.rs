@@ -9,7 +9,7 @@ use arrow_array::{
     Array, ArrayRef as ArrowArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions,
     StructArray, UInt64Array,
 };
-use arrow_schema::{Field, SchemaRef};
+use arrow_schema::{DataType, Field, SchemaRef};
 use arrow_select::nullif::nullif;
 use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::common::{DataFusionError, Result as DFResult};
@@ -17,10 +17,19 @@ use datafusion::common::{DataFusionError, Result as DFResult};
 use crate::agg_exec::ScandalAggExpr;
 use crate::exec::reconcile_column_array;
 
-/// SUM and the sum component of AVG both lower to SumV2. DataFusion has no
-/// overflow bit, so fail before exposing a stale sum to its final aggregate.
-/// Only an empty input becomes a null state. A zero sum is still a value.
+/// Wrapping integer SUM already has DataFusion's nullable state. Floating
+/// SUM and AVG use SumV2, where only an empty input becomes a null state.
 fn sum_state(column: &ArrowArrayRef, target: &Field) -> DFResult<ArrowArrayRef> {
+    if matches!(target.data_type(), DataType::Int64 | DataType::UInt64) {
+        if column.data_type() != target.data_type() {
+            return Err(DataFusionError::Internal(format!(
+                "Expected {} SUM partial, got {}",
+                target.data_type(),
+                column.data_type()
+            )));
+        }
+        return Ok(Arc::clone(column));
+    }
     let invalid = || DataFusionError::Internal("Invalid GroupBy SumV2 partial".to_string());
     let state = column
         .as_any()

@@ -1372,10 +1372,22 @@ impl AggRequest {
         self.input.is_none()
     }
 
+    /// Floating sums and means for hosts that allow parallel reduction.
+    /// Explicit ordering or compensated summation must be handled at binding.
+    #[must_use]
+    pub fn is_floating_sum(&self) -> bool {
+        (self.func.is::<Sum>() || self.func.is::<SumV2>() || self.func.is::<Combined<Mean>>())
+            && self
+                .input
+                .as_ref()
+                .is_some_and(|input| input.dtype().is_float())
+    }
+
     /// A partial may precede earlier decoded rows only for functions known
     /// to preserve the result under permutation.
     pub(crate) fn permits_reordered_partials(&self) -> bool {
         self.func.is::<Count>()
+            || self.func.is::<super::IntegerSum>()
             || self.func.is::<NullCount>()
             || self.func.is::<NanCount>()
             || self.func.is::<Min>()
@@ -1515,6 +1527,41 @@ impl AggRequest {
         self.column_partial(st, zone_rows, dt)
     }
 
+    /// Options for a stored Vortex sum convertible into this measure.
+    #[must_use]
+    pub fn stored_sum_options(&self) -> Option<NumericalAggregateOpts> {
+        if self.func.is::<super::IntegerSum>() {
+            Some(NumericalAggregateOpts::default())
+        } else {
+            self.func
+                .as_opt::<SumV2>()
+                .or_else(|| self.func.as_opt::<Sum>())
+                .copied()
+        }
+    }
+
+    /// Convert an exact, non-overflowed stored sum. Legacy sums use zero
+    /// for all-null regions, so SQL aggregates also need a non-null witness.
+    #[must_use]
+    pub fn partial_from_stored_sum(&self, sum: &Scalar, has_values: bool) -> Option<Scalar> {
+        let input = self.input.as_ref()?.dtype();
+        let expected = Sum.return_dtype(&self.stored_sum_options()?, input)?;
+        if sum.is_null() || !sum.dtype().eq_ignore_nullability(&expected) {
+            return None;
+        }
+        if self.func.is::<Sum>() {
+            return Some(sum.clone());
+        }
+        if let Some(width) = self.func.as_opt::<super::IntegerSum>() {
+            super::SumWidth::stored(sum, has_values)?;
+            return width.repeated(sum, 1);
+        }
+        if !has_values {
+            return None;
+        }
+        SumV2::partial_from_sum(sum.clone(), false).ok()
+    }
+
     fn column_partial(
         &self,
         st: &crate::compile::ZoneStats,
@@ -1585,6 +1632,21 @@ impl AggRequest {
 
         if let Some(opts) = self.func.as_opt::<TotalOrderFloatExtremum>() {
             return satisfy_total_order_float_from_zone_stats(st, zone_rows, dt, opts.is_max);
+        }
+
+        if let Some(width) = self.func.as_opt::<super::IntegerSum>() {
+            let count = zone_rows.checked_sub(st.null_count?)?;
+            if count == 0 {
+                return Some(Scalar::null(self.func.return_dtype(dt)?));
+            }
+            let value = st.min.as_ref()?;
+            if st.is_exact
+                && st.max.as_ref() == Some(value)
+                && value.dtype().eq_ignore_nullability(dt)
+            {
+                return width.repeated(value, count);
+            }
+            return None;
         }
 
         let is_sum_v2 = self.func.is::<SumV2>();

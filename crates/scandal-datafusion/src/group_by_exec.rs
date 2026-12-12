@@ -17,8 +17,7 @@ use datafusion::physical_plan::execution_plan::ReplaceChildrenOptions;
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
-use scandal::compile::Blueprint;
-use scandal::plan::{Emit, FieldId};
+use scandal::plan::FieldId;
 use scandal::scan::OrderMode;
 use vortex_array::dtype::DType;
 use vortex_expr::Expression;
@@ -28,8 +27,7 @@ use crate::agg_exec::ScandalAggExpr;
 use crate::exec::{
     ScanStreams, ScandalExec, ScandalExecTelemetry, SharedScanState, build_plan_properties,
 };
-use crate::expr::{OpenTimeDynamicPruning, PushedPredicate};
-use crate::provider::vortex_to_df_err;
+use crate::expr::OpenTimeDynamicPruning;
 
 /// DataFusion 56 [`ExecutionPlan`] streaming compressed partial `GROUP BY` / `DISTINCT` batches
 /// (`Emit::GroupBy`) across all DataFusion output partitions over [`ScandalExec`].
@@ -118,32 +116,6 @@ impl ScandalGroupByExec {
         )
     }
 
-    fn compile_blueprint_for_dtype(
-        &self,
-        dtype: &DType,
-        preds: &[PushedPredicate],
-    ) -> DFResult<Arc<Blueprint>> {
-        let bound_filter =
-            PushedPredicate::bind_conjunction(preds, dtype).map_err(vortex_to_df_err)?;
-        let bound_key = self
-            .key_expr
-            .bind(dtype)
-            .and_then(|b| b.optimize_recursive())
-            .map_err(vortex_to_df_err)?;
-        let mut requests = Vec::with_capacity(self.aggs.len() * 2);
-        for agg in self.aggs.iter() {
-            agg.push_agg_requests(dtype, &mut requests)?;
-        }
-        Ok(Arc::new(Blueprint::compile_emit_with_session(
-            bound_filter,
-            Emit::GroupBy {
-                keys: vec![bound_key],
-                aggs: requests,
-            },
-            self.source.vortex_session(),
-        )))
-    }
-
     async fn init_shared_state(&self) -> DFResult<SharedScanState> {
         let all_aggs_zone_foldable = self.aggs.iter().all(|a| {
             matches!(
@@ -188,7 +160,10 @@ impl ScandalGroupByExec {
                 &extra_dict_cols,
                 self.output_partitions,
                 &OpenTimeDynamicPruning::default(),
-                |dt, preds| self.compile_blueprint_for_dtype(dt, preds),
+                |dtype, preds| {
+                    self.source
+                        .compile_aggregates(dtype, preds, &self.aggs, Some(&self.key_expr))
+                },
             )
             .await?;
 

@@ -22,12 +22,14 @@ use scandal::compile::Blueprint;
 use scandal::io::IoScheduler;
 use scandal::plan::AggRequest;
 use scandal::plan::Emit;
+use scandal::plan::IntegerSum;
 use scandal::plan::UnnestNullHandling;
 use scandal::plan::UnnestSpec;
 use scandal::scan::ScanAggState;
 use static_assertions::assert_impl_all;
 use tracing::debug;
 use vortex::aggregate_fn::DynAccumulator;
+use vortex::aggregate_fn::combined::Combined;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
 use vortex::array::ExecutionCtx;
@@ -57,6 +59,7 @@ use vortex::expr::root;
 use vortex::expr::transform::replace;
 #[cfg(target_os = "linux")]
 use vortex::metrics::tracing::get_global_labels;
+use vortex::proto::dtype as dtype_pb;
 use vortex::proto::expr as expr_pb;
 use vortex::scalar::Scalar;
 use vortex::scan::analysis::referenced_field_paths;
@@ -65,6 +68,7 @@ use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::SESSION;
 use crate::convert::PushedAggregate;
+use crate::convert::integer_mean::IntegerMean;
 use crate::convert::try_from_bound_expression;
 use crate::convert::try_from_projection_aggregate;
 use crate::convert::try_from_projection_expression;
@@ -126,8 +130,6 @@ pub(crate) struct UnnestPushdown {
 pub(crate) struct BindState {
     pub dtype: DType,
     pub first_file_row_count: u64,
-    /// Upper bound on all physical inputs to a reduction, independent of cardinality estimates.
-    pub physical_row_bound: Option<u64>,
     pub filters: Vec<Expression>,
     pub columns: Vec<DuckdbField>,
     // There exists at least one non-optional table filter or at least one
@@ -151,7 +153,6 @@ impl BindState {
         Self {
             dtype: DType::Struct(StructFields::empty(), Nullability::NonNullable),
             first_file_row_count: 0,
-            physical_row_bound: None,
             filters: vec![],
             columns: vec![],
             has_non_optional_filter: AtomicBool::new(false),
@@ -177,7 +178,6 @@ impl BindState {
         Ok(Self {
             dtype,
             first_file_row_count,
-            physical_row_bound: None,
             filters: vec![],
             columns,
             has_non_optional_filter: AtomicBool::new(false),
@@ -195,7 +195,6 @@ impl Clone for BindState {
         Self {
             dtype: self.dtype.clone(),
             first_file_row_count: self.first_file_row_count,
-            physical_row_bound: self.physical_row_bound,
             filters: self.filters.clone(),
             columns: self.columns.clone(),
             has_non_optional_filter: AtomicBool::new(
@@ -256,6 +255,10 @@ struct SerializedBindState {
     unnest_projected_subfields: Vec<String>,
     #[prost(uint32, optional, tag = "13")]
     scan_mode: Option<u32>,
+    // Aggregate inputs are physical column ordinals. DuckDB restores the saved
+    // result types even when a newly bound file has a different schema.
+    #[prost(message, optional, tag = "14")]
+    aggregate_schema: Option<dtype_pb::DType>,
 }
 
 impl<'a> TableInitInput<'a> {
@@ -273,53 +276,7 @@ impl<'a> TableInitInput<'a> {
     }
 }
 
-/// The assumptions of a pushed integer reduction must hold for the file actually
-/// opened, including when a prepared statement outlives the original file.
-pub(crate) struct IntegerSumDomain {
-    schema: DType,
-    inputs: Vec<PType>,
-}
-
-impl IntegerSumDomain {
-    fn from_bind(bind: &BindState) -> VortexResult<Option<Self>> {
-        let mut inputs = Vec::new();
-        for spec in &bind.aggregates {
-            let ColumnAggregate::Real {
-                projection_id,
-                aggregate: PushedAggregate::Sum | PushedAggregate::Mean,
-            } = spec
-            else {
-                continue;
-            };
-            let column: usize = (*projection_id).as_();
-            let field = &bind.columns[column];
-            if let DType::Primitive(ptype, _) = aggregate_input_dtype(field, &bind.dtype)?
-                && ptype.is_int()
-            {
-                inputs.push(ptype);
-            }
-        }
-        Ok((!inputs.is_empty()).then(|| Self {
-            schema: bind.dtype.clone(),
-            inputs,
-        }))
-    }
-
-    pub(crate) fn validate(&self, schema: &DType, rows: u64) -> VortexResult<()> {
-        vortex_ensure!(
-            schema == &self.schema
-                && self
-                    .inputs
-                    .iter()
-                    .all(|&ptype| AggRequest::integer_sum_fits(ptype, rows)),
-            "file no longer supports pushed integer SUM or AVG, replan the query"
-        );
-        Ok(())
-    }
-}
-
 pub struct GlobalState {
-    pub(crate) integer_sums: Option<IntegerSumDomain>,
     pub projection: BoundExpression,
     pub filter: Filter,
     pub file_row_number_column_pos: Option<usize>,
@@ -338,6 +295,7 @@ pub struct GlobalState {
     pub layout_pruning: bool,
 
     // Following fields are used only in aggregate scans.
+    pub(crate) aggregate_schema: Option<DType>,
     pub aggregate_state: Mutex<AggregateState>,
     pub aggregates: Vec<ColumnAggregate>,
     pub has_count_star: bool,
@@ -380,7 +338,7 @@ pub struct LocalState {
     /// Chunks of a V2 batch that this thread has yet to export, in reverse order.
     pub(crate) pending: Vec<ArrayRef>,
 
-    /// Empty for non-aggregate scan
+    /// Legacy accumulators. V3 workers own and merge their scan state directly.
     pub partials: Partials,
     pub finished: bool,
 }
@@ -471,9 +429,10 @@ pub fn finish_reading(global: &GlobalState, local: &mut LocalState) {
         return;
     }
     local.finished = true;
-    let partials = std::mem::take(&mut local.partials);
     let mut agg = global.aggregate_state.lock();
-    agg.partials.push(partials);
+    if !global.scan_v3 {
+        agg.partials.push(std::mem::take(&mut local.partials));
+    }
     agg.active_threads -= 1;
 }
 
@@ -520,7 +479,9 @@ pub(crate) fn init_global_with_scan_v3(
     let bind_data = init_input.bind_data();
     let scan_v3 = scan_v3 || bind_data.unnest.is_some();
 
-    build_partials(&bind_data.aggregates, &bind_data.columns, &bind_data.dtype)?;
+    if !scan_v3 {
+        build_partials(&bind_data.aggregates, &bind_data.columns, &bind_data.dtype)?;
+    }
     let has_count_star = bind_data
         .aggregates
         .iter()
@@ -664,19 +625,20 @@ pub(crate) fn init_global_with_scan_v3(
                             .clone()
                             .unwrap_or_else(|| col(field.name.as_str()));
                         let bound = optimize_and_bind(expr, &bind_data.dtype)?;
-                        let input_dtype = bound.dtype().clone();
-                        agg_reqs.push(AggRequest::expr(
-                            bound,
-                            aggregate.to_vortex_fn(&input_dtype),
-                        ));
+                        let func = aggregate.to_vortex_fn(bound.dtype());
+                        agg_reqs.push(AggRequest::expr(bound, func));
                     }
                 }
             }
-            Some(Arc::new(Blueprint::compile_emit_with_session(
+            let blueprint = Blueprint::compile_emit_with_session(
                 filter.filter.clone(),
                 Emit::Aggregate(agg_reqs),
                 &SESSION,
-            )))
+            )
+            .with_reorderable_aggregates(|request| {
+                request.is_floating_sum() || request.func.is::<Combined<IntegerMean>>()
+            });
+            Some(Arc::new(blueprint))
         }
     } else {
         None
@@ -693,11 +655,11 @@ pub(crate) fn init_global_with_scan_v3(
     let layout_pruning =
         !scan_v3 && (!scan_v2 || referenced_field_paths(&projection)?.iter().next().is_none());
     Ok(GlobalState {
-        integer_sums: IntegerSumDomain::from_bind(bind_data)?,
         projection,
         filter,
         aggregates: bind_data.aggregates.clone(),
         has_count_star,
+        aggregate_schema: (!bind_data.aggregates.is_empty()).then(|| bind_data.dtype.clone()),
         aggregate_state: Mutex::new(agg_state),
         row_count: AtomicU64::new(0),
         file_row_number_column_pos,
@@ -737,7 +699,8 @@ fn build_partials(
         let field_pos = *seen.entry(*projection_id).or_insert(next);
         let column: usize = projection_id.as_();
         let dtype = aggregate_input_dtype(&fields[column], scope)?;
-        partials.push((field_pos, aggregate.build(dtype)?));
+        let func = aggregate.to_vortex_fn(&dtype);
+        partials.push((field_pos, func.accumulator(&dtype)?));
     }
     Ok(partials)
 }
@@ -760,10 +723,13 @@ pub fn init_local(bind_data: &BindState, global: &GlobalState) -> LocalState {
         }
     }
 
-    let partials = build_partials(&global.aggregates, &bind_data.columns, &bind_data.dtype)
-        // if aggregate initialization produced an error, it would error in
-        // init_global, see build_partials call there
-        .vortex_expect("local state aggregate initialization failed");
+    let partials = if global.scan_v3 {
+        Vec::new()
+    } else {
+        // The same inputs were validated by init_global.
+        build_partials(&global.aggregates, &bind_data.columns, &bind_data.dtype)
+            .vortex_expect("local state aggregate initialization failed")
+    };
 
     if !global.aggregates.is_empty() {
         global.aggregate_state.lock().active_threads += 1;
@@ -796,7 +762,10 @@ pub(crate) fn convert_result(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexR
 }
 
 fn aggregate_output_value(scalar: Scalar, expected: &LogicalTypeRef) -> VortexResult<Value> {
-    let primitive_i128 = |scalar: &Scalar| -> VortexResult<Option<i128>> {
+    let integer = |scalar: &Scalar| -> VortexResult<Option<i128>> {
+        if scalar.dtype().is_decimal() {
+            return IntegerSum::wide_value(scalar);
+        }
         let primitive = scalar.as_primitive();
         Ok(match primitive.ptype() {
             PType::I64 => primitive.typed_value::<i64>().map(i128::from),
@@ -807,12 +776,12 @@ fn aggregate_output_value(scalar: Scalar, expected: &LogicalTypeRef) -> VortexRe
         })
     };
     match expected.as_type_id() {
-        DUCKDB_TYPE::DUCKDB_TYPE_HUGEINT => Ok(match primitive_i128(&scalar)? {
+        DUCKDB_TYPE::DUCKDB_TYPE_HUGEINT => Ok(match integer(&scalar)? {
             Some(value) => Value::new_hugeint(value),
             None => Value::null(expected),
         }),
         DUCKDB_TYPE::DUCKDB_TYPE_BIGINT if scalar.dtype().is_unsigned_int() => {
-            Ok(match primitive_i128(&scalar)? {
+            Ok(match integer(&scalar)? {
                 Some(value) => Value::from(i64::try_from(value)?),
                 None => Value::null(expected),
             })
@@ -881,6 +850,7 @@ fn can_push_projection_aggregate(
     aggregate: &PushedAggregate,
     bind_data: &BindState,
     projection_id: u64,
+    output: Option<&LogicalTypeRef>,
 ) -> bool {
     let projection_id_usize: usize = projection_id.as_();
     // DuckDB may aggregate over columns that are absent from schema
@@ -898,27 +868,20 @@ fn can_push_projection_aggregate(
         return false;
     }
 
-    let mean_or_sum = matches!(aggregate, PushedAggregate::Sum | PushedAggregate::Mean);
-
-    // DuckDB can accumulate wider sums. Even Int32 can overflow Vortex's
-    // accumulator when merging individually safe files. Keep 64-bit inputs
-    // excluded and require a proof for the whole scan before removing the aggregate.
-    if mean_or_sum
-        && let DType::Primitive(ptype, _) = &dtype
-        && ptype.is_int()
-        && (matches!(ptype, PType::I64 | PType::U64)
-            || !bind_data
-                .physical_row_bound
-                .is_some_and(|rows| AggRequest::integer_sum_fits(*ptype, rows)))
-    {
-        return false;
-    }
-
-    // duckdb decimal sum() overflows to error, vortex sum overflows to NULL
-    // duckdb's avg() on decimals returns a double, vortex's mean stays
-    // decimal.
-    if mean_or_sum && matches!(dtype, DType::Decimal(..)) {
-        return false;
+    // Match the bound DuckDB overload. Leave unsigned casts, decimal
+    // overflow and temporal averages to DuckDB.
+    if matches!(aggregate, PushedAggregate::Sum | PushedAggregate::Mean) {
+        let expected = match aggregate {
+            PushedAggregate::Sum if dtype.is_signed_int() || dtype.is_boolean() => {
+                DUCKDB_TYPE::DUCKDB_TYPE_HUGEINT
+            }
+            PushedAggregate::Mean if dtype.is_signed_int() => DUCKDB_TYPE::DUCKDB_TYPE_DOUBLE,
+            _ if dtype.is_float() => DUCKDB_TYPE::DUCKDB_TYPE_DOUBLE,
+            _ => return false,
+        };
+        if output.is_some_and(|ty| ty.as_type_id() != expected) {
+            return false;
+        }
     }
 
     // vortex doesn't have list comparison
@@ -935,11 +898,8 @@ fn can_push_projection_aggregate(
         return false;
     }
 
-    if aggregate.build(dtype).is_err() {
-        return false;
-    }
-
-    true
+    let func = aggregate.to_vortex_fn(&dtype);
+    func.return_dtype(&dtype).is_some() && func.state_dtype(&dtype).is_some()
 }
 
 /// Turn a scan into an aggregate scan. Input is N aggregations, possibly over
@@ -1019,7 +979,12 @@ fn try_push_projection_aggregate(
         debug!(%expr, %i, "failed to push down projection aggregate");
         return Ok(None);
     };
-    if !can_push_projection_aggregate(&aggregate, bind_data, projection_id) {
+    if !can_push_projection_aggregate(
+        &aggregate,
+        bind_data,
+        projection_id,
+        Some(expr.return_type()),
+    ) {
         debug!(%expr, %i, "failed to push down projection aggregate");
         return Ok(None);
     }
@@ -1142,6 +1107,9 @@ pub fn serialize(bind_data: &BindState) -> VortexResult<Vec<u8>> {
     for expr in &bind_data.filters {
         state.filters.push(expr.serialize_proto()?);
     }
+    if !bind_data.aggregates.is_empty() {
+        state.aggregate_schema = Some(dtype_pb::DType::try_from(&bind_data.dtype)?);
+    }
     for aggregate in &bind_data.aggregates {
         let (projection_id, kind) = match aggregate {
             ColumnAggregate::Real {
@@ -1188,6 +1156,14 @@ pub fn deserialize(
             && state.projection_columns.len() == state.projection_exprs.len(),
         "bind state length mismatch"
     );
+    if !state.aggregate_kinds.is_empty() {
+        // A removed aggregate cannot be rebound to a new overload or column.
+        // Reject older aggregate plans without a schema as well.
+        vortex_ensure!(
+            state.aggregate_schema == Some(dtype_pb::DType::try_from(&bind_data.dtype)?),
+            "cannot restore pushed aggregates without a matching physical schema, replan the query"
+        );
+    }
 
     bind_data
         .has_non_optional_filter
@@ -1274,7 +1250,7 @@ pub fn deserialize(
         {
             vortex_ensure!(
                 bind_data.unnest.is_none()
-                    && can_push_projection_aggregate(aggregate, bind_data, *projection_id),
+                    && can_push_projection_aggregate(aggregate, bind_data, *projection_id, None),
                 "cannot restore {aggregate} pushdown for the rebound scan"
             );
         }
@@ -1405,15 +1381,61 @@ pub(crate) fn set_unnest_projected_subfields(bind_data: &mut BindState, subfield
 
 #[cfg(test)]
 mod tests {
+    use prost::Message;
     use scandal::ScanEngineMode;
+    use vortex::dtype::DType;
+    use vortex::dtype::Nullability;
+    use vortex::dtype::PType;
+    use vortex::dtype::StructFields;
     use vortex::error::VortexResult;
+    use vortex::error::vortex_err;
     use vortex::expr::col;
     use vortex::expr::gt;
     use vortex::expr::lit;
 
     use super::BindState;
+    use super::ColumnAggregate;
+    use super::PushedAggregate;
+    use super::SerializedBindState;
     use super::deserialize;
+    use super::extract_schema_from_dtype;
     use super::serialize;
+
+    #[test]
+    fn pushed_sum_requires_the_original_physical_schema() -> VortexResult<()> {
+        let bind = |names: [&str; 2], ptype: PType| -> VortexResult<BindState> {
+            let fields = StructFields::from_iter(
+                names.map(|name| (name, DType::Primitive(ptype, Nullability::Nullable))),
+            );
+            let mut bind = BindState::empty();
+            bind.dtype = DType::Struct(fields, Nullability::NonNullable);
+            bind.columns = extract_schema_from_dtype(&bind.dtype)?;
+            Ok(bind)
+        };
+
+        for (original, replacement) in [(PType::I64, PType::F64), (PType::F64, PType::I64)] {
+            let mut source = bind(["a", "b"], original)?;
+            source.aggregates.push(ColumnAggregate::Real {
+                projection_id: 0,
+                aggregate: PushedAggregate::Sum,
+            });
+            let bytes = serialize(&source)?;
+            deserialize(&mut bind(["a", "b"], original)?, &bytes, &[])?;
+
+            // Each replacement independently supports SUM at ordinal zero.
+            // Neither preserves the original aggregate's binding.
+            for mut changed in [bind(["a", "b"], replacement)?, bind(["b", "a"], original)?] {
+                assert!(deserialize(&mut changed, &bytes, &[]).is_err());
+                assert!(changed.aggregates.is_empty());
+            }
+            let mut legacy = SerializedBindState::decode(bytes.as_slice())
+                .map_err(|e| vortex_err!("failed to decode test bind state: {e}"))?;
+            legacy.aggregate_schema = None;
+            let mut same = bind(["a", "b"], original)?;
+            assert!(deserialize(&mut same, &legacy.encode_to_vec(), &[]).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_bind_state_clone_preserves_filters_and_cache_flag() -> VortexResult<()> {

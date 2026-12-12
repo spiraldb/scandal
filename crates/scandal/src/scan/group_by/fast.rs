@@ -2,6 +2,16 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use super::*;
+use crate::plan::{IntegerSum, SumWidth};
+use vortex_array::dtype::NativePType;
+use vortex_mask::Mask;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum IntegerOp {
+    Min,
+    Max,
+    WrappingSum,
+}
 
 /// Supported fast-path aggregate kinds for compressed `Dict` / primitive group-by accumulation.
 #[derive(Clone, Debug)]
@@ -9,11 +19,8 @@ pub(super) enum FastAggKind {
     RowCount,
     CountExpr,
     NullCount,
-    MinI64,
-    MinU64,
+    Integer(IntegerOp),
     MinF64 { skip_nans: bool },
-    MaxI64,
-    MaxU64,
     MaxF64 { skip_nans: bool },
     TotalMinF64,
     TotalMaxF64,
@@ -30,14 +37,12 @@ impl FastAggKind {
         if req.func.is::<NullCount>() {
             return Some(Self::NullCount);
         }
+        if req.func.as_opt::<IntegerSum>() == Some(&SumWidth::Wrapping) {
+            return Some(Self::Integer(IntegerOp::WrappingSum));
+        }
         if let Some(opts) = req.func.as_opt::<Min>() {
             return match input_dtype {
-                DType::Primitive(PType::I8 | PType::I16 | PType::I32 | PType::I64, _) => {
-                    Some(Self::MinI64)
-                }
-                DType::Primitive(PType::U8 | PType::U16 | PType::U32 | PType::U64, _) => {
-                    Some(Self::MinU64)
-                }
+                DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(IntegerOp::Min)),
                 DType::Primitive(PType::F32 | PType::F64, _) => Some(Self::MinF64 {
                     skip_nans: opts.skip_nans,
                 }),
@@ -46,12 +51,7 @@ impl FastAggKind {
         }
         if let Some(opts) = req.func.as_opt::<Max>() {
             return match input_dtype {
-                DType::Primitive(PType::I8 | PType::I16 | PType::I32 | PType::I64, _) => {
-                    Some(Self::MaxI64)
-                }
-                DType::Primitive(PType::U8 | PType::U16 | PType::U32 | PType::U64, _) => {
-                    Some(Self::MaxU64)
-                }
+                DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(IntegerOp::Max)),
                 DType::Primitive(PType::F32 | PType::F64, _) => Some(Self::MaxF64 {
                     skip_nans: opts.skip_nans,
                 }),
@@ -74,6 +74,29 @@ impl FastAggKind {
 }
 
 impl Slots<'_> {
+    fn integers<T: Copy, S: NativePType + From<T>>(
+        &self,
+        input: &[T],
+        valid: &Mask,
+        combine: impl Fn(S, S) -> S,
+    ) -> ArrayRef {
+        let mut states = vec![S::default(); self.counts.len()];
+        let mut present = vec![false; self.counts.len()];
+        let all_valid = valid.all_true();
+        for (row, (&value, &slot)) in input.iter().zip(self.rows).enumerate() {
+            if all_valid || valid.value(row) {
+                let s = slot as usize;
+                let x = <S as From<T>>::from(value);
+                states[s] = if present[s] { combine(states[s], x) } else { x };
+                present[s] = true;
+            }
+        }
+        PrimitiveArray::from_option_iter(
+            self.active.iter().map(|&s| present[s].then_some(states[s])),
+        )
+        .into_array()
+    }
+
     pub(super) fn accumulate(
         &self,
         kind: &FastAggKind,
@@ -113,92 +136,34 @@ impl Slots<'_> {
                 let vals: Vec<u64> = active_slots.iter().map(|&s| counts[s]).collect();
                 Ok(PrimitiveArray::from_iter(vals).into_array())
             }
-            FastAggKind::MinI64 | FastAggKind::MaxI64 => {
-                let is_min = matches!(kind, FastAggKind::MinI64);
+            FastAggKind::Integer(operation) => {
                 let prim = input_arr
-                    .ok_or_else(|| vortex_error::vortex_err!("MinMaxI64 requires input_arr"))?
+                    .ok_or_else(|| vortex_err!("missing integer aggregate input"))?
                     .execute::<PrimitiveArray>(ctx)?;
-                let vmask = prim.validity()?.execute_mask(prim.len(), ctx)?;
-                let all_valid = vmask.all_true();
-                let init = if is_min { i64::MAX } else { i64::MIN };
-                let mut ext = vec![init; num_slots];
-                let mut has_val = vec![false; num_slots];
-                macro_rules! accum_ext_i64 {
-                    ($T:ty) => {{
-                        let slice = prim.as_slice::<$T>();
-                        for (row, (&v, &slot)) in slice.iter().zip(row_slots.iter()).enumerate() {
-                            if all_valid || vmask.value(row) {
-                                let s = slot as usize;
-                                let x = i64::from(v);
-                                if !has_val[s] || (is_min && x < ext[s]) || (!is_min && x > ext[s])
-                                {
-                                    ext[s] = x;
-                                    has_val[s] = true;
-                                }
+                let valid = prim.validity()?.execute_mask(prim.len(), ctx)?;
+                macro_rules! accumulate {
+                    ($input:ty, $wide:ty) => {{
+                        let values = prim.as_slice::<$input>();
+                        let states = match operation {
+                            IntegerOp::Min => self.integers(values, &valid, <$wide>::min),
+                            IntegerOp::Max => self.integers(values, &valid, <$wide>::max),
+                            IntegerOp::WrappingSum => {
+                                self.integers(values, &valid, <$wide>::wrapping_add)
                             }
-                        }
+                        };
+                        states.cast(out_dt.clone())
                     }};
                 }
                 match prim.ptype() {
-                    PType::I8 => accum_ext_i64!(i8),
-                    PType::I16 => accum_ext_i64!(i16),
-                    PType::I32 => accum_ext_i64!(i32),
-                    PType::I64 => accum_ext_i64!(i64),
-                    other => vortex_bail!("Unexpected ptype {other} for MinMaxI64"),
-                }
-                let vals: Vec<Option<i64>> = active_slots
-                    .iter()
-                    .map(|&s| has_val[s].then_some(ext[s]))
-                    .collect();
-                let arr = PrimitiveArray::from_option_iter(vals).into_array();
-                if arr.dtype() == out_dt {
-                    Ok(arr)
-                } else {
-                    arr.cast(out_dt.clone())
-                }
-            }
-            FastAggKind::MinU64 | FastAggKind::MaxU64 => {
-                let is_min = matches!(kind, FastAggKind::MinU64);
-                let prim = input_arr
-                    .ok_or_else(|| vortex_error::vortex_err!("MinMaxU64 requires input_arr"))?
-                    .execute::<PrimitiveArray>(ctx)?;
-                let vmask = prim.validity()?.execute_mask(prim.len(), ctx)?;
-                let all_valid = vmask.all_true();
-                let init = if is_min { u64::MAX } else { u64::MIN };
-                let mut ext = vec![init; num_slots];
-                let mut has_val = vec![false; num_slots];
-                macro_rules! accum_ext_u64 {
-                    ($T:ty) => {{
-                        let slice = prim.as_slice::<$T>();
-                        for (row, (&v, &slot)) in slice.iter().zip(row_slots.iter()).enumerate() {
-                            if all_valid || vmask.value(row) {
-                                let s = slot as usize;
-                                let x = u64::from(v);
-                                if !has_val[s] || (is_min && x < ext[s]) || (!is_min && x > ext[s])
-                                {
-                                    ext[s] = x;
-                                    has_val[s] = true;
-                                }
-                            }
-                        }
-                    }};
-                }
-                match prim.ptype() {
-                    PType::U8 => accum_ext_u64!(u8),
-                    PType::U16 => accum_ext_u64!(u16),
-                    PType::U32 => accum_ext_u64!(u32),
-                    PType::U64 => accum_ext_u64!(u64),
-                    other => vortex_bail!("Unexpected ptype {other} for MinMaxU64"),
-                }
-                let vals: Vec<Option<u64>> = active_slots
-                    .iter()
-                    .map(|&s| has_val[s].then_some(ext[s]))
-                    .collect();
-                let arr = PrimitiveArray::from_option_iter(vals).into_array();
-                if arr.dtype() == out_dt {
-                    Ok(arr)
-                } else {
-                    arr.cast(out_dt.clone())
+                    PType::I8 => accumulate!(i8, i64),
+                    PType::I16 => accumulate!(i16, i64),
+                    PType::I32 => accumulate!(i32, i64),
+                    PType::I64 => accumulate!(i64, i64),
+                    PType::U8 => accumulate!(u8, u64),
+                    PType::U16 => accumulate!(u16, u64),
+                    PType::U32 => accumulate!(u32, u64),
+                    PType::U64 => accumulate!(u64, u64),
+                    other => vortex_bail!("expected integer aggregate input, got {other}"),
                 }
             }
             FastAggKind::MinF64 { skip_nans } | FastAggKind::MaxF64 { skip_nans } => {

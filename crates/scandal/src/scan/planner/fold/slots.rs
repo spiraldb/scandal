@@ -162,7 +162,7 @@ impl AggregateInputs {
         } else {
             remaining.intersect(&residual)
         };
-        if law != MergeLaw::Commutative && !residual.is_empty() {
+        if law != MergeLaw::Reorderable && !residual.is_empty() {
             return;
         }
         self.remaining[slot] = residual;

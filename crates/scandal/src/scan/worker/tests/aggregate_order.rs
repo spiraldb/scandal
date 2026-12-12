@@ -134,6 +134,78 @@ impl Siblings {
 }
 
 #[test]
+fn floating_sum_permission_releases_the_suffix_while_the_prefix_is_blocked() -> VortexResult<()> {
+    for parallel in [false, true] {
+        let io = Siblings::new();
+        let decoded = Arc::new(AtomicUsize::new(0));
+        let part = |object, value| {
+            Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
+                arr: PrimitiveArray::from_iter([value]).into_array(),
+                object: Some(object),
+                byte_len: 4096,
+                decodes: decoded.clone(),
+            })))
+        };
+        let dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
+        let req = AggRequest::root(
+            dtype.clone(),
+            SumV2.bind(NumericalAggregateOpts::include_nans()),
+        );
+        let query = Blueprint::compile_aggregates(None, vec![req])
+            .with_reorderable_aggregates(|r| parallel && r.is_floating_sum());
+        let scan = Scan::open_with_scheduler(
+            Plan::from_partitions(dtype, vec![part(io.early, 0.25_f64), part(io.late, 0.5)]),
+            ScanRequest::new(Arc::new(query)),
+            io.scheduler.clone(),
+            OrderMode::Unordered,
+        );
+        let mut worker = scan.worker();
+        let mut pending = Vec::new();
+        let mut completed = 0;
+        for _ in 0..32 {
+            match worker.step()? {
+                Progress::Yield => continue,
+                Progress::Blocked(_) => {
+                    io.scheduler.take_reads(2, &mut pending);
+                    if completed == 0 {
+                        assert_eq!(pending.len(), if parallel { 2 } else { 1 });
+                    }
+                    if parallel && completed == 1 {
+                        // No queue of retained payloads behind the straggler.
+                        let budget = io.scheduler.budget().expect("bounded scheduler");
+                        assert_eq!(decoded.load(Ordering::Relaxed), 1);
+                        assert!(budget.in_use_bytes() <= 4096);
+                        assert_eq!(budget.cached_bytes(), 0);
+                    }
+                    let object = if parallel == (completed == 0) {
+                        io.late
+                    } else {
+                        io.early
+                    };
+                    let index = pending
+                        .iter()
+                        .position(|read| read.object == object)
+                        .expect("read in flight");
+                    let read = pending.swap_remove(index);
+                    let buf = BufferHandle::new_host(ByteBuffer::zeroed(read.read.len()));
+                    io.scheduler
+                        .complete(read.id, Ok(ReadResult::new(buf, None)));
+                    completed += 1;
+                }
+                Progress::Batch(_) => panic!("unexpected aggregate batch"),
+                Progress::Done => break,
+            }
+        }
+        assert_eq!(completed, 2);
+        assert_eq!(
+            worker.finish_aggregates()?[0].as_primitive().as_::<f64>(),
+            Some(0.75)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn later_sibling_partial_cannot_overtake_blocked_first() -> VortexResult<()> {
     let io = Siblings::new();
     let earlier = leaf(Some(io.early), [3, 9]);

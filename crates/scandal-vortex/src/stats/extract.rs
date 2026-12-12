@@ -163,7 +163,7 @@ fn resolve_stat_col(
     }
 }
 
-fn resolve_exact_stat_col(
+pub(super) fn resolve_exact_stat_col(
     st: &StructArray,
     aggregate_fns: &[AggregateFnRef],
     stat: Stat,

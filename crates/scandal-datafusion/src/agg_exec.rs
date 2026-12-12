@@ -32,7 +32,7 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, Emit, FieldId,
-    NumericalAggregateOpts, TotalOrderFloatExtremum, TotalOrderFloatOpts,
+    IntegerSum, NumericalAggregateOpts, SumWidth, TotalOrderFloatExtremum, TotalOrderFloatOpts,
 };
 use scandal::scan::{OrderMode, Scan};
 use scandal_tokio::{SharedScanLease, StreamLease};
@@ -42,7 +42,6 @@ use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::{ScalarFnVTableExt, builtin::cast::Cast};
 use vortex_datafusion::convert::TryToDataFusion;
-use vortex_error::VortexError;
 use vortex_expr::Expression;
 
 use self::distinct::DistinctCount;
@@ -241,25 +240,20 @@ impl ScandalAggExpr {
                     .map_err(vortex_to_df_err)?;
                 out.push(AggRequest::expr(bound, bind_extremum_fn(data_type, true)));
             }
-            Self::Sum { col, .. } => {
+            Self::Sum { col, data_type } => {
                 out.push(
-                    AggRequest::top_field(
-                        root_dtype,
-                        *col,
-                        SumV2.bind(NumericalAggregateOpts { skip_nans: false }),
-                    )
-                    .map_err(vortex_to_df_err)?,
+                    AggRequest::top_field(root_dtype, *col, bind_sum_fn(data_type)?)
+                        .map_err(vortex_to_df_err)?,
                 );
             }
-            Self::SumExpr { expr, .. } => {
+            Self::SumExpr {
+                expr, data_type, ..
+            } => {
                 let bound = expr
                     .bind(root_dtype)
                     .and_then(|b| b.optimize_recursive())
                     .map_err(vortex_to_df_err)?;
-                out.push(AggRequest::expr(
-                    bound,
-                    SumV2.bind(NumericalAggregateOpts { skip_nans: false }),
-                ));
+                out.push(AggRequest::expr(bound, bind_sum_fn(data_type)?));
             }
             Self::AvgPartial { expr, non_null, .. } | Self::AvgSingle { expr, non_null, .. } => {
                 // DataFusion's AVG state contains a Float64 sum. Cast each
@@ -299,6 +293,51 @@ impl ScandalAggExpr {
         }
         reqs.pop()
             .ok_or_else(|| DataFusionError::Internal("Expected 1 AggRequest".to_string()))
+    }
+}
+
+fn bind_sum_fn(data_type: &DataType) -> DFResult<AggregateFnRef> {
+    match data_type {
+        DataType::Int64 | DataType::UInt64 => Ok(IntegerSum.bind(SumWidth::Wrapping)),
+        DataType::Float64 => Ok(SumV2.bind(NumericalAggregateOpts { skip_nans: false })),
+        _ => Err(DataFusionError::Plan(format!(
+            "Unsupported SUM output type {data_type}"
+        ))),
+    }
+}
+
+impl ScandalExec {
+    /// The same partial-state and merge contract applies with or without a group key.
+    pub(crate) fn compile_aggregates(
+        &self,
+        dtype: &DType,
+        preds: &[PushedPredicate],
+        aggs: &[ScandalAggExpr],
+        key: Option<&Expression>,
+    ) -> DFResult<Arc<Blueprint>> {
+        let filter = PushedPredicate::bind_conjunction(preds, dtype).map_err(vortex_to_df_err)?;
+        let mut requests = Vec::with_capacity(aggs.len() * 2);
+        for agg in aggs {
+            agg.push_agg_requests(dtype, &mut requests)?;
+        }
+        let emit = match key {
+            Some(key) => Emit::GroupBy {
+                keys: vec![
+                    key.bind(dtype)
+                        .and_then(|b| b.optimize_recursive())
+                        .map_err(vortex_to_df_err)?,
+                ],
+                aggs: requests,
+            },
+            None => Emit::Aggregate(requests),
+        };
+        // Set union is exact. DataFusion also permits floating reductions to
+        // round differently across batch boundaries and parallel partitions.
+        let blueprint = Blueprint::compile_emit_with_session(filter, emit, self.vortex_session())
+            .with_reorderable_aggregates(|req| {
+                req.func.is::<DistinctCount>() || req.is_floating_sum()
+            });
+        Ok(Arc::new(blueprint))
     }
 }
 
@@ -547,40 +586,21 @@ impl ScandalAggExec {
             zone_cols.dedup();
         }
 
-        let compile = |dtype: &DType, preds: &[PushedPredicate]| {
-            let filter =
-                PushedPredicate::bind_conjunction(preds, dtype).map_err(vortex_to_df_err)?;
-            let mut requests = Vec::with_capacity(aggs.len() * 2);
-            for agg in aggs.iter() {
-                agg.push_agg_requests(dtype, &mut requests)?;
-            }
-            let blueprint = Blueprint::compile_emit_with_session(
-                filter,
-                Emit::Aggregate(requests),
-                source.vortex_session(),
-            );
-            // Union preserves the set regardless of worker order or batch boundaries.
-            Ok(Arc::new(blueprint.with_commutative_aggregates(|req| {
-                req.func.is::<DistinctCount>()
-            })))
-        };
         let opened = source
             .open_plan_for_custom_blueprint(
                 &zone_cols,
                 &[],
                 output_partitions,
                 &OpenTimeDynamicPruning::default(),
-                compile,
+                |dtype, preds| source.compile_aggregates(dtype, preds, &aggs, None),
             )
             .await?;
 
-        // All files contribute to the same table-bound requests in scan order.
-        // Regrouping by physical type could change checked SUM overflow.
         let builder = opened.scan_builder(&source, OrderMode::Unordered)?;
         let scan = Arc::new(if streaming {
             builder
                 .start_partials(partial::MAX_INPUT_ROWS)
-                .map_err(map_agg_vortex_err)?
+                .map_err(vortex_to_df_err)?
         } else {
             builder.start()
         });
@@ -774,11 +794,11 @@ impl ExecutionPlan for ScandalAggExec {
                     .lease
                     .drive_partial()
                     .await
-                    .map_err(|err| ticket.fail(map_agg_vortex_err(err)))?;
+                    .map_err(|err| ticket.fail(vortex_to_df_err(err)))?;
                 ticket.check()?;
                 let values = state
                     .finish()
-                    .map_err(|err| ticket.fail(map_agg_vortex_err(err)))?;
+                    .map_err(|err| ticket.fail(vortex_to_df_err(err)))?;
                 let batch = output_agg_batch(&aggs, values.into_iter().map(Some), &schema)
                     .map_err(|err| ticket.fail(err))?;
                 ticket.check()?;
@@ -793,15 +813,6 @@ impl ExecutionPlan for ScandalAggExec {
             Ok(batch)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, stream)))
-    }
-}
-
-fn map_agg_vortex_err(err: VortexError) -> DataFusionError {
-    let msg = err.to_string();
-    if msg.contains("Arithmetic overflow in SUM aggregate") {
-        DataFusionError::Execution("Arithmetic overflow in Int64 SUM aggregate".to_string())
-    } else {
-        vortex_to_df_err(err)
     }
 }
 

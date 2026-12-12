@@ -44,7 +44,7 @@ impl ScanRequest {
                 let laws = self
                     .bound_merges
                     .get_or_insert_with(|| (0..requests.len()).map(|i| bp.merge_law(i)).collect());
-                Arc::make_mut(laws)[slot] = MergeLaw::Commutative;
+                Arc::make_mut(laws)[slot] = MergeLaw::Reorderable;
             }
         }
     }
@@ -56,7 +56,7 @@ impl ScanRequest {
     }
 
     pub(crate) fn can_reorder_slot(&self, slot: usize) -> bool {
-        self.merge_law(slot) == MergeLaw::Commutative
+        self.merge_law(slot) == MergeLaw::Reorderable
     }
 
     pub(crate) fn can_reorder_all(&self) -> bool {

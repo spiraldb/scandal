@@ -48,7 +48,7 @@ fn committed_windows_allow_dynamic_selection_but_require_stable_measures() -> Vo
             AllNull.bind(AggregateEmptyOptions),
         )],
     )
-    .with_commutative_aggregates(|req| req.func.is::<AllNull>());
+    .with_reorderable_aggregates(|req| req.func.is::<AllNull>());
     assert!(start(bp).is_err());
     let scan = start(measures(&ID).blueprint().with_filter(Some(predicate)))?;
     let states = Host::Fixed.run(&scan, vec![Rendezvous::Solo]);

@@ -4,11 +4,13 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
 use datafusion::catalog::TableProvider;
 use datafusion::common::config::ConfigOptions;
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::functions_aggregate::min_max::{max_udaf, min_udaf};
+use datafusion::functions_aggregate::sum::sum_udaf;
+use datafusion::logical_expr::{Volatility, create_udaf};
 use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
 use datafusion::physical_expr::expressions::col;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -83,6 +85,31 @@ fn aggregate(
         input,
         Arc::clone(schema),
     )?))
+}
+
+#[tokio::test]
+async fn duplicate_empty_grouping_sets_keep_their_grouping_ids() -> TestResult<()> {
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    let input = scan(&ctx, false).await?;
+    let schema = input.schema();
+    let count = AggregateExprBuilder::new(count_udaf(), vec![col("id", &schema)?])
+        .schema(Arc::clone(&schema))
+        .alias("n")
+        .build()?;
+    let plan = AggregateExec::try_new(
+        AggregateMode::Single,
+        PhysicalGroupBy::new(vec![], vec![], vec![vec![], vec![]], true),
+        vec![Arc::new(count)],
+        vec![None],
+        input,
+        schema,
+    )?;
+    let optimized =
+        AggregatePushdownRule::new().optimize(Arc::new(plan), &ConfigOptions::default())?;
+    assert!(optimized.is::<AggregateExec>());
+    let rows = collect(optimized, ctx.task_ctx()).await?;
+    assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    Ok(())
 }
 
 #[tokio::test]
@@ -195,6 +222,7 @@ async fn streamed_states_bind_each_measure_to_the_table() -> TestResult<()> {
         (measure(count_udaf(), "a", false, "count_a")?, 2),
         (measure(min_udaf(), "a", false, "min_a")?, 8),
         (measure(max_udaf(), "a", false, "max_a")?, 8),
+        (measure(sum_udaf(), "a", false, "sum_a")?, 16),
     ] {
         let single = aggregate(
             Arc::clone(&input),
@@ -210,6 +238,58 @@ async fn streamed_states_bind_each_measure_to_the_table() -> TestResult<()> {
             rows[0].column(1).as_primitive::<Int64Type>().value(0),
             expected
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_named_udaf_keeps_its_own_accumulator() -> TestResult<()> {
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    let input = scan(&ctx, false).await?;
+    let schema = input.schema();
+    // This function accepts the same input and state as built-in SUM but
+    // computes MAX. Both groups have maximum 3 and a different sum.
+    let custom = create_udaf(
+        "sum",
+        vec![DataType::Int64],
+        Arc::new(DataType::Int64),
+        Volatility::Immutable,
+        Arc::new(|args| max_udaf().accumulator(args)),
+        Arc::new(vec![DataType::Int64]),
+    );
+    let measure = Arc::new(
+        AggregateExprBuilder::new(Arc::new(custom), vec![col("id", &schema)?])
+            .schema(Arc::clone(&schema))
+            .alias("result")
+            .build()?,
+    );
+    for grouped in [false, true] {
+        let keys = if grouped {
+            vec![(col("a", &schema)?, "a".to_owned())]
+        } else {
+            vec![]
+        };
+        let plan = AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new_single(keys),
+            vec![Arc::clone(&measure)],
+            vec![None],
+            Arc::clone(&input),
+            Arc::clone(&schema),
+        )?;
+        let optimized =
+            AggregatePushdownRule::new().optimize(Arc::new(plan), &ConfigOptions::default())?;
+        let rows = collect(optimized, ctx.task_ctx()).await?;
+        let values: Vec<_> = rows
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(usize::from(grouped))
+                    .as_primitive::<Int64Type>()
+                    .iter()
+            })
+            .collect();
+        assert_eq!(values, vec![Some(3); if grouped { 2 } else { 1 }]);
     }
     Ok(())
 }

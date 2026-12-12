@@ -16,6 +16,7 @@ use vortex::array::arrays::struct_::StructArrayExt as _;
 use vortex::dtype::FieldPath;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
+use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
 use vortex::error::vortex_panic;
 use vortex::file::Footer;
@@ -217,8 +218,11 @@ pub fn reader_bind(file: &OpenFileReader, result: &mut BindResultRef) -> VortexR
 /// whether the opened file should be skipped. If this function returns false,
 /// duckdb closes the file and doesn't call reader_try_initialize_scan on it.
 pub fn reader_initialize(file: &mut OpenFileReader, global: &GlobalState) -> VortexResult<bool> {
-    if let Some(sums) = &global.integer_sums {
-        sums.validate(file.reader().dtype(), file.reader().row_count())?;
+    if let Some(schema) = &global.aggregate_schema {
+        vortex_ensure!(
+            file.reader().dtype() == schema,
+            "pushed aggregate input schema changed after binding, replan the query"
+        );
     }
     if file.can_skip(&global.filter, global.layout_pruning)? {
         // DuckDB releases a skipped file under the global lock. Here only the

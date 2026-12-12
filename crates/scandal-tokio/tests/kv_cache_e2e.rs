@@ -827,7 +827,7 @@ mod kv_cache_e2e_suite {
         let key = CanonicalFingerprint::scan_result_key(
             &plan_id,
             std::slice::from_ref(&filter),
-            &emit,
+            &Blueprint::compile_emit(None, emit.clone()),
             &fixture.dtype,
         )
         .ok_or_else(|| vortex_err!("missing aggregate key"))?;
@@ -1348,7 +1348,7 @@ mod kv_cache_e2e_suite {
         let res_key = CanonicalFingerprint::scan_result_key(
             &plan_id,
             std::slice::from_ref(&filter),
-            &emit_c,
+            &Blueprint::compile_emit(None, emit_c.clone()),
             &fix_corrupt.dtype,
         )
         .ok_or_else(|| vortex_err!("missing scan_result_key"))?;

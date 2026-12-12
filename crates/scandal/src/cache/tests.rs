@@ -38,6 +38,7 @@ use super::{
     decode_aggregate_partials, decode_array, decode_row_set, encode_aggregate_partials,
     encode_array, encode_row_set,
 };
+use crate::compile::Blueprint;
 
 fn test_session() -> VortexSession {
     let session = VortexSession::empty();
@@ -136,7 +137,7 @@ fn canonical_fingerprinting_commutativity_types_versions_and_dynamic_rejection()
     let pred_a = gt(col("a"), lit(10_i32)).bind(&root_dt)?;
     let pred_b = lt(col("b"), lit(500_i64)).bind(&root_dt)?;
     let pred_c = eq(col("c"), lit("urgent")).bind(&root_dt)?;
-    let emit_proj = Emit::project_fields(&root_dt, ["a", "c"])?;
+    let emit_proj = Blueprint::compile_emit(None, Emit::project_fields(&root_dt, ["a", "c"])?);
 
     let k_abc = CanonicalFingerprint::scan_result_key(
         &plan_v1,
@@ -175,16 +176,16 @@ fn canonical_fingerprinting_commutativity_types_versions_and_dynamic_rejection()
     );
 
     // 2. Different literal types (`i32(42)` vs `i64(42)`) and `-0.0` vs `+0.0` MUST produce distinct keys!
-    let proj_lit_i32 = Emit::Project(lit(42_i32).bind(&root_dt)?);
-    let proj_lit_i64 = Emit::Project(lit(42_i64).bind(&root_dt)?);
+    let proj_lit_i32 = Blueprint::compile_emit(None, Emit::Project(lit(42_i32).bind(&root_dt)?));
+    let proj_lit_i64 = Blueprint::compile_emit(None, Emit::Project(lit(42_i64).bind(&root_dt)?));
     assert_ne!(
         CanonicalFingerprint::scan_result_key(&plan_v1, &[], &proj_lit_i32, &root_dt),
         CanonicalFingerprint::scan_result_key(&plan_v1, &[], &proj_lit_i64, &root_dt),
         "i32(42) and i64(42) literals must never collide"
     );
 
-    let proj_neg_zero = Emit::Project(lit(-0.0_f64).bind(&root_dt)?);
-    let proj_pos_zero = Emit::Project(lit(0.0_f64).bind(&root_dt)?);
+    let proj_neg_zero = Blueprint::compile_emit(None, Emit::Project(lit(-0.0_f64).bind(&root_dt)?));
+    let proj_pos_zero = Blueprint::compile_emit(None, Emit::Project(lit(0.0_f64).bind(&root_dt)?));
     assert_ne!(
         CanonicalFingerprint::scan_result_key(&plan_v1, &[], &proj_neg_zero, &root_dt),
         CanonicalFingerprint::scan_result_key(&plan_v1, &[], &proj_pos_zero, &root_dt),
@@ -230,11 +231,27 @@ fn canonical_fingerprinting_commutativity_types_versions_and_dynamic_rejection()
     let agg_key = CanonicalFingerprint::scan_result_key(
         &plan_v1,
         std::slice::from_ref(&pred_a),
-        &Emit::Aggregate(vec![AggRequest::row_count(), sum_req]),
+        &Blueprint::compile_aggregates(None, vec![AggRequest::row_count(), sum_req]),
         &root_dt,
     )
     .expect("agg key");
     assert_eq!(agg_key.namespace, CacheNamespace::AggregatePartial);
+
+    let fp = AggRequest::expr(
+        lit(0.1_f64).bind(&root_dt)?,
+        SumV2.bind(NumericalAggregateOpts::default()),
+    );
+    let strict = Blueprint::compile_aggregates(None, vec![fp]);
+    let loose = strict
+        .clone()
+        .with_reorderable_aggregates(AggRequest::is_floating_sum);
+    let key = |query: &Blueprint| {
+        CanonicalFingerprint::scan_result_key(&plan_v1, &[], query, &root_dt)
+            .expect("cacheable reduction")
+    };
+    assert_ne!(key(&strict), key(&loose));
+    assert_eq!(key(&loose), key(&loose.with_filter(None)));
+    assert_eq!(key(&strict), key(&loose.with_emit(strict.emit().clone())));
 
     // 5. Dynamic expressions (`DynamicExpression` and `DynamicComparison`) MUST return `false` / `None`.
     let dyn_expr = dynamic_expression(

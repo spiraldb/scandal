@@ -1211,7 +1211,7 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
 
     let bp_agg = Arc::new(
         Blueprint::compile_aggregates(None, vec![req_max.clone()])
-            .with_commutative_aggregates(|req| req.func.is::<DuckDbTotalOrderMax>()),
+            .with_reorderable_aggregates(|req| req.func.is::<DuckDbTotalOrderMax>()),
     );
     let scan_clean = Scan::open_with_scheduler(
         zoned_clean_plan,

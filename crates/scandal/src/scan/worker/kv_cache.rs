@@ -202,7 +202,7 @@ impl Worker {
         let Some(key) = CanonicalFingerprint::scan_result_key(
             &plan_id,
             &unsatisfied,
-            &self.planner.request.blueprint.emit,
+            &self.planner.request.blueprint,
             root_dt,
         ) else {
             return Ok(false);
@@ -276,7 +276,7 @@ impl Worker {
         let key = CanonicalFingerprint::scan_result_key(
             &plan_id,
             &unsatisfied,
-            &self.planner.request.blueprint.emit,
+            &self.planner.request.blueprint,
             root_dt,
         )?;
         let object_rtt_ns = self.resolve_object_rtt_ns(&plan_id, None);
@@ -344,7 +344,7 @@ impl Worker {
         let Some(key) = CanonicalFingerprint::scan_result_key(
             &plan_id,
             &unsatisfied,
-            &self.planner.request.blueprint.emit,
+            &self.planner.request.blueprint,
             root_dt,
         ) else {
             return Ok(false);

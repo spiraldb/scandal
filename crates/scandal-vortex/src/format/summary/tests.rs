@@ -1,8 +1,8 @@
 use rustc_hash::FxHashMap;
 use scandal::plan::LazyNode;
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId,
-    NumericalAggregateOpts,
+    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, IntegerSum,
+    NumericalAggregateOpts, SumWidth,
 };
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -11,6 +11,7 @@ use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::dtype::Nullability;
 use vortex_array::scalar::Scalar;
+use vortex_array::stats::Stat;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
 use vortex_file::{OpenOptionsSessionExt, WriteOptionsSessionExt};
@@ -23,14 +24,18 @@ use crate::tests::make_vortex_session;
 /// `a` (non-null i64) `[5, 1, 9, 3]` and `b` (nullable i32) `[4, null, -3, null]`; with
 /// `file_stats` false the footer carries no whole-file statistics.
 fn write_file(file_stats: bool) -> VortexResult<VortexFileNode> {
+    write_with_stats((!file_stats).then(Vec::new))
+}
+
+fn write_with_stats(stats: Option<Vec<AggregateFnRef>>) -> VortexResult<VortexFileNode> {
     block_on(|handle| async move {
         let session = make_vortex_session().with_handle(handle);
         let a = PrimitiveArray::from_iter([5_i64, 1, 9, 3]).into_array();
         let b = PrimitiveArray::from_option_iter([Some(4_i32), None, Some(-3), None]).into_array();
         let table = StructArray::from_fields(&[("a", a), ("b", b)])?.into_array();
         let mut options = session.write_options().disable_editions();
-        if !file_stats {
-            options = options.with_file_statistics(Vec::new());
+        if let Some(stats) = stats {
+            options = options.with_file_statistics(stats);
         }
         let mut out = ByteBufferMut::empty();
         options.write(&mut out, table.to_array_stream()).await?;
@@ -93,6 +98,27 @@ fn absent_statistics_do_not_answer() -> VortexResult<()> {
     assert_eq!(
         file.summarize(&AggRequest::row_count()),
         Some(Scalar::primitive(4_u64, Nullability::NonNullable))
+    );
+    Ok(())
+}
+
+#[test]
+fn nonzero_footer_sum_witnesses_non_null_input() -> VortexResult<()> {
+    let sum = Stat::Sum.aggregate_fn().unwrap();
+    let wide = IntegerSum.bind(SumWidth::Wide);
+    let file = write_with_stats(Some(vec![sum.clone()]))?;
+    assert_eq!(
+        IntegerSum::wide_value(&ask(&file, 0, wide.clone()).unwrap())?,
+        Some(18)
+    );
+    assert_eq!(
+        IntegerSum::wide_value(&ask(&file, 1, wide.clone()).unwrap())?,
+        Some(1)
+    );
+    let file = write_with_stats(Some(vec![sum, Stat::Min.aggregate_fn().unwrap()]))?;
+    assert_eq!(
+        IntegerSum::wide_value(&ask(&file, 1, wide).unwrap())?,
+        Some(1)
     );
     Ok(())
 }

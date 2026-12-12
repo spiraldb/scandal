@@ -21,6 +21,7 @@ use vortex_functions::dynamic_expression::DynamicExpression;
 use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 use vortex_functions::lower_bound::{LowerBound as LowerBoundFn, LowerBoundKind};
 
+use crate::compile::{Blueprint, blueprint::MergeLaw};
 use crate::io::ObjectIdentity;
 use crate::kernel::RowSet;
 use crate::plan::{AggRequest, DynamicExprUpdates, Emit, UnnestNullHandling, UnnestSpec};
@@ -168,7 +169,7 @@ impl CanonicalFingerprint {
     pub fn scan_result_key(
         plan_id: &PlanCacheIdentity,
         static_conjuncts: &[BoundExpression],
-        emit: &Emit,
+        query: &Blueprint,
         root_dtype: &DType,
     ) -> Option<CacheKey> {
         let mut flat_conjuncts = Vec::with_capacity(static_conjuncts.len());
@@ -185,7 +186,7 @@ impl CanonicalFingerprint {
 
         let mut h = Hasher::new();
         h.update(FP_DOMAIN_VERSION);
-        h.update(b":scan_output:");
+        h.update(b":scan_output:v3:");
         h.update(&plan_id.fingerprint_bytes());
         if !hash_dtype(&mut h, root_dtype) {
             return None;
@@ -193,6 +194,18 @@ impl CanonicalFingerprint {
         hash_usize(&mut h, conjunct_digests.len());
         for d in &conjunct_digests {
             h.update(d);
+        }
+        let emit = query.emit();
+        // A result produced with permission to reassociate floating sums
+        // cannot satisfy a stricter execution of the same expressions.
+        hash_usize(&mut h, query.aggregates().len());
+        for slot in 0..query.aggregates().len() {
+            h.update(&[match query.merge_law(slot) {
+                MergeLaw::Reorderable => 0,
+                MergeLaw::Positioned => 1,
+                MergeLaw::Ordered => 2,
+                MergeLaw::NeedsProof => 3,
+            }]);
         }
         if !hash_emit(&mut h, emit) {
             return None;

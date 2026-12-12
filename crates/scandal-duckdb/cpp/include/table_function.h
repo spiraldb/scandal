@@ -12,6 +12,8 @@ extern "C" {
 
 typedef struct duckdb_bind_result_ *duckdb_bind_result;
 
+double duckdb_vx_hugeint_average(duckdb_hugeint sum, uint64_t count);
+
 // Add a result column to the bind info.
 void duckdb_vx_tfunc_bind_result_add_column(duckdb_bind_result ffi_result,
                                             const char *name_str,
