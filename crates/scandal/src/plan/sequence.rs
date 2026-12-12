@@ -176,14 +176,23 @@ impl RowSequence {
         index: usize,
         query: Option<&ScanQuery>,
     ) -> VortexResult<(Arc<Plan>, Option<RowSpan>)> {
+        let span = self.known_span(index)?;
+        Ok((self.discover_at(index, span, query)?, span))
+    }
+
+    /// The caller validated the seams before applying physical proofs.
+    pub(crate) fn discover_at(
+        &self,
+        index: usize,
+        span: Option<RowSpan>,
+        query: Option<&ScanQuery>,
+    ) -> VortexResult<Arc<Plan>> {
         match self {
             Self::Stored(children) => children
                 .get(index)
                 .cloned()
-                .map(|child| (child, None))
                 .ok_or_else(|| vortex_err!("partition {index} is outside the sequence")),
             Self::OnDemand(source) => {
-                let span = self.known_span(index)?;
                 let child = source.materialize(index, query)?;
                 if child.dtype() != source.dtype() {
                     vortex_bail!(
@@ -203,7 +212,7 @@ impl RowSequence {
                         child.row_domain()
                     );
                 }
-                Ok((child, span))
+                Ok(child)
             }
         }
     }

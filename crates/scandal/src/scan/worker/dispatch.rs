@@ -28,8 +28,8 @@ impl Worker {
                 pipeline.metadata += usize::from(matches!(
                     slot,
                     PipelineSlot::PendingNode {
-                        pending: PendingNode::ScoutLazy {
-                            step: LazyStep::Metadata | LazyStep::Prefetch(_),
+                        pending: PendingNode::Lazy {
+                            step: LazyStep::Metadata | LazyStep::Prefetch,
                             ..
                         },
                         ..
@@ -180,8 +180,8 @@ impl Worker {
                         }
                         true
                     });
-                    if let Some((work, proofs, context)) = ready {
-                        self.start_ready(work, proofs, context, ahead)?;
+                    if let Some((visit, hold)) = ready {
+                        self.advance_visit(visit, hold, ahead)?;
                         true
                     } else {
                         false

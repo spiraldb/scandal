@@ -6,16 +6,11 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::{Arc, Weak};
 
-use super::{
-    Frontier, FrontierState, FrontierWork, LazyScoutPermit, PartitionRun, RegionContext,
-    SatisfactionVec,
-};
-
-type Ready = (FrontierWork, SatisfactionVec, RegionContext);
+use super::{DiscoveryHold, Frontier, FrontierState, LazyScoutPermit, PartitionRun, Visit};
 
 #[derive(Debug)]
 pub(crate) enum PrefixWork {
-    Ready(Box<Ready>),
+    Ready(Box<Visit>),
     Run(Arc<PartitionRun>, usize),
 }
 
@@ -71,10 +66,7 @@ impl FrontierState {
     fn index_new_work(&mut self) {
         for visit in self.queue.drain(..) {
             let item = visit.work;
-            let start = match &item.0 {
-                FrontierWork::Lease(lease) => lease.row_range.start,
-                FrontierWork::Scout(scout) => scout.row_range.start,
-            };
+            let start = item.context.placement.delivery().start;
             self.prefix.unclaimed += 1;
             self.prefix.push(start, PrefixWork::Ready(Box::new(item)));
         }
@@ -95,11 +87,11 @@ impl FrontierState {
 
 impl Frontier {
     pub(crate) fn take_prefix(
-        &self,
+        self: &Arc<Self>,
         expected: u64,
         allows: impl FnOnce(u64) -> bool,
-    ) -> Option<(PrefixWork, Option<LazyScoutPermit>)> {
-        let (work, permit) = {
+    ) -> Option<(PrefixWork, Option<LazyScoutPermit>, DiscoveryHold)> {
+        let (work, permit, hold) = {
             let mut state = self.state.lock();
             state.index_new_work();
             if !allows(state.prefix.heads.peek()?.start) {
@@ -107,7 +99,7 @@ impl Frontier {
             }
             let next = state.prefix.heads.peek()?;
             let needs = match &next.work {
-                PrefixWork::Ready(item) => item.0.needs_grant(&item.2),
+                PrefixWork::Ready(item) => item.needs_grant(),
                 PrefixWork::Run(run, index) => run.needs_grant(*index),
             };
             // Reserve space for undiscovered work at the ordered head.
@@ -127,14 +119,10 @@ impl Frontier {
             if let PrefixWork::Ready(item) = &mut head.work
                 && let Some(grant) = permit.take()
             {
-                item.0.attach(&mut item.2, grant);
+                item.context.grant = Some(grant);
             }
             state.prefix.unclaimed -= 1;
-            if !matches!(&head.work, PrefixWork::Ready(item) if matches!(&item.0, FrontierWork::Lease(_)))
-            {
-                state.active_scouts += 1;
-            }
-            (head.work, permit)
+            (head.work, permit, self.hold(&mut state))
         };
         if let PrefixWork::Run(run, index) = &work {
             // The heap exclusively owns this run. No lookahead or steal is allowed
@@ -155,7 +143,7 @@ impl Frontier {
                 }
             }
         }
-        Some((work, permit))
+        Some((work, permit, hold))
     }
 }
 
@@ -275,7 +263,7 @@ mod tests {
                 SeekGranularity::Row,
             ))
         };
-        let frontier = Frontier::new();
+        let frontier = Arc::new(Frontier::new());
         frontier.push_partition_run(run());
         let (owner, _) = frontier.steal_run().unwrap();
         assert_eq!(owner.cursor.claim_batch(first), Some((0, first)));
@@ -293,7 +281,7 @@ mod tests {
 
         // Restrict the real ordered run to the final three children. The
         // successor publication must carry the head across the 32-bit boundary.
-        let frontier = Frontier::new();
+        let frontier = Arc::new(Frontier::new());
         let (ordered, _) = PartitionRun::from_sequence(
             0,
             &RowSequence::OnDemand(Arc::new(VirtualChunks)),
@@ -305,14 +293,13 @@ mod tests {
         frontier.push_partition_run(Arc::new(ordered));
         assert_eq!(frontier.unclaimed_work(), 3);
         for index in first..end {
-            let Some((PrefixWork::Run(run, ordinal), _)) =
+            let Some((PrefixWork::Run(run, ordinal), _, _hold)) =
                 frontier.take_prefix(index as u64, |start| start == index as u64)
             else {
                 panic!("missing ordered child {index}")
             };
             assert_eq!(ordinal, index);
             assert_eq!(run.cursor.snapshot(), (index + 1, end));
-            frontier.finish_scout();
         }
         assert!(frontier.is_exhausted());
     }

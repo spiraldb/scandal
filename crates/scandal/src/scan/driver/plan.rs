@@ -9,9 +9,7 @@ use crate::format::{Layout, ScanRequest, ScanSpec};
 use crate::io::IoScheduler;
 use crate::plan::{Emit, Plan, RowDomain};
 use crate::scan::compute::expr_contains_row_idx;
-use crate::scan::frontier::{
-    Frontier, PartitionRun, RegionContext, SatisfactionVec, Scout, SourcePosition,
-};
+use crate::scan::frontier::{Frontier, PartitionRun, RegionContext, SourcePosition, Visit};
 
 use super::{OrderMode, PriorityOrder, Scan, ScanBuilder};
 
@@ -126,15 +124,12 @@ impl ScanShape {
     ) -> Arc<Frontier> {
         let bp = request.blueprint();
         let reduction = bp.is_reduction();
-        let mut context = RegionContext::default();
-        if let Some(index) = index {
-            context.offer_index(index, &self.root);
-        }
+        let reverse_rows = self.order_mode == OrderMode::Reverse && !reduction;
+        let mut context = RegionContext::root(&self.root, reverse_rows, index);
         if bp.needs_source_positions() {
             context.position = SourcePosition::root();
         }
         let plan = &self.root;
-        let reverse_rows = self.order_mode == OrderMode::Reverse && !reduction;
         let frontier = Arc::new(Frontier::new());
         if plan.is_proven_empty() {
             return frontier;
@@ -152,13 +147,9 @@ impl ScanShape {
                 frontier.push_partition_run(Arc::new(run));
             }
         } else {
-            frontier.push_scout_with_context(
-                Scout {
-                    row_range: 0..plan.row_count(),
-                    plan: Arc::clone(plan),
-                },
-                SatisfactionVec::new(),
-                context,
+            frontier.publish(
+                Visit::whole(plan.clone(), Default::default(), context),
+                None,
             );
         }
         frontier

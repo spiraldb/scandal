@@ -22,7 +22,7 @@ pub use driver::{
     EvidencePolicy, OrderMode, PriorityOrder, Progress, Scan, ScanAdmission, ScanBuilder,
     ScanOptions, ScanPlan,
 };
-pub use frontier::{Frontier, FrontierWork, Lease, PartitionRun, SatisfactionVec, Scout};
+pub use frontier::{Frontier, Lease, PartitionRun, SatisfactionVec};
 pub use worker::{Worker, WorkerDependencies, WorkerStats};
 
 #[cfg(test)]

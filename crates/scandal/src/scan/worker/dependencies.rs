@@ -48,12 +48,8 @@ impl Worker {
                 PipelineSlot::PendingEvidence { .. } => result.evidence_count += 1,
                 PipelineSlot::PendingKv { .. } => result.cache_count += 1,
                 PipelineSlot::PendingNode { pending, .. } => match pending {
-                    PendingNode::ScoutLazy { .. } | PendingNode::LeaseLazy { .. } => {
-                        result.metadata_count += 1
-                    }
-                    PendingNode::ScoutDelete { .. } | PendingNode::LeaseDelete { .. } => {
-                        result.delete_count += 1
-                    }
+                    PendingNode::Lazy { .. } => result.metadata_count += 1,
+                    PendingNode::Delete { .. } => result.delete_count += 1,
                     PendingNode::LeaseNested { .. }
                     | PendingNode::NestedFilter { .. }
                     | PendingNode::UnnestElemZones { .. } => result.nested_count += 1,

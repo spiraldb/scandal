@@ -212,14 +212,14 @@ impl Frontier {
         Some(Arc::clone(run))
     }
 
-    pub(crate) fn begin_fold_child(
-        &self,
+    pub(crate) fn begin_child(
+        self: &Arc<Self>,
         run: &PartitionRun,
         index: usize,
-    ) -> Option<Option<LazyScoutPermit>> {
+        sequential: bool,
+    ) -> Option<(Option<LazyScoutPermit>, super::DiscoveryHold)> {
         let mut state = self.state.lock();
-        let permit = self.reserve(run.needs_grant(index), false)?;
-        state.active_scouts += 1;
-        Some(permit)
+        let permit = self.reserve(sequential && run.needs_grant(index), false)?;
+        Some((permit, self.hold(&mut state)))
     }
 }

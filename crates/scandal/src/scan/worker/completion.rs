@@ -1,4 +1,4 @@
-//! Resume a suspended scout, lease or field evidence wave.
+//! Resume a suspended region index or field evidence wave.
 
 use super::*;
 
@@ -53,39 +53,12 @@ impl Worker {
                     tasks,
                 }
             }
-            PendingEvidence::Scout {
-                lease,
-                index,
-                satisfaction,
-                mut task,
-            } => {
+            PendingEvidence::Index { region, mut task } => {
                 if let Poll::Ready(result) = task.poll(&mut cx) {
-                    let finished = result.and_then(|resolved| {
-                        self.finish_scout_indexed(lease, index, satisfaction, Some(resolved))
-                    });
-                    self.shared.frontier.finish_scout();
-                    finished?;
+                    self.resolve_index(region, Some(result?))?;
                     return Ok(true);
                 }
-                PendingEvidence::Scout {
-                    lease,
-                    index,
-                    satisfaction,
-                    task,
-                }
-            }
-            PendingEvidence::Lease {
-                state,
-                index,
-                mut task,
-            } => {
-                if let Poll::Ready(result) = task.poll(&mut cx) {
-                    if let Some(state) = self.apply_lease_evidence(state, index, Some(result?))? {
-                        self.start_lease(state)?;
-                    }
-                    return Ok(true);
-                }
-                PendingEvidence::Lease { state, index, task }
+                PendingEvidence::Index { region, task }
             }
         };
         self.slots

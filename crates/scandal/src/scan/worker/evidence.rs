@@ -306,9 +306,10 @@ impl Worker {
         IndexScope {
             source: source.clone(),
             bounds,
-            generations: (!self.shared.output.is_reverse_rows()
-                && self.planner.has_any_dynamic_conjunct())
-            .then(|| self.current_dyn_gens()),
+            generations: self
+                .planner
+                .has_any_dynamic_conjunct()
+                .then(|| self.current_dyn_gens()),
         }
     }
 

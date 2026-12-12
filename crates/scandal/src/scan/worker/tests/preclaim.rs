@@ -12,7 +12,8 @@ struct UpdatingPartitions {
     dtype: DType,
     filter: Arc<EvolvingDynamicSource>,
     opened: Mutex<Vec<usize>>,
-    invalid_seam: bool,
+    children: [(Range<u64>, i64); 4],
+    update_at: usize,
 }
 
 impl PartitionIndex for UpdatingPartitions {
@@ -21,8 +22,7 @@ impl PartitionIndex for UpdatingPartitions {
     }
 
     fn child_row_range(&self, idx: usize) -> Range<u64> {
-        let start = idx as u64 * 4;
-        start..start + if self.invalid_seam && idx == 1 { 3 } else { 4 }
+        self.children[idx].0.clone()
     }
 }
 
@@ -41,15 +41,18 @@ impl PartitionSource for UpdatingPartitions {
 
     fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
         self.opened.lock().push(idx);
-        if idx == 0 {
+        if idx == self.update_at {
             // Deterministic even if admission runs ahead of the first batch.
             *self.filter.mode.lock() = 1;
             self.filter.generation.store(1, Ordering::Release);
         }
-        let (leaf, _, _, _) =
-            TrackingLeaf::new(PrimitiveArray::from_iter([KEYS[idx]; 4]).into_array());
+        let (range, key) = &self.children[idx];
+        let row_count = range.end - range.start;
+        let (leaf, _, _, _) = TrackingLeaf::new(
+            PrimitiveArray::from_iter(vec![*key; row_count as usize]).into_array(),
+        );
         Ok(Arc::new(Plan::Struct {
-            row_count: 4,
+            row_count,
             fields: Arc::new(VecFieldTable {
                 dtype: self.dtype.clone(),
                 cols: vec![leaf],
@@ -130,7 +133,13 @@ fn changed_retained_proof_skips_materialization_but_validates_seams() -> VortexR
                 mode: Mutex::new(0),
             }),
             opened: Mutex::default(),
-            invalid_seam,
+            children: [
+                (0..4, KEYS[0]),
+                (4..if invalid_seam { 7 } else { 8 }, KEYS[1]),
+                (8..12, KEYS[2]),
+                (12..16, KEYS[3]),
+            ],
+            update_at: 0,
         });
         // Only the outer index can eliminate child 1 and only the inner
         // index can eliminate child 3. Both are revisited for child 2.
@@ -187,5 +196,62 @@ fn changed_retained_proof_skips_materialization_but_validates_seams() -> VortexR
         }
         assert_eq!(output, [210, 210, 210, 210, 250, 250, 250, 250]);
     }
+    Ok(())
+}
+
+#[test]
+fn reverse_update_rechecks_physical_spans_before_opening_uneven_children() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["k"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let source = Arc::new(UpdatingPartitions {
+        dtype: dtype.clone(),
+        filter: Arc::new(EvolvingDynamicSource {
+            generation: AtomicU64::new(0),
+            mode: Mutex::new(0),
+        }),
+        opened: Mutex::default(),
+
+        children: [(0..4, 210), (4..8, 100), (8..15, 250), (15..16, 250)],
+        update_at: 3,
+    });
+    // The tail shares an unknown zone with child 2. Tightening there must
+    // skip physical rows 4..8, even though delivery runs backwards.
+    let index = CountedIndex::new(&source.filter, 3);
+    let plan = Arc::new(Plan::Indexed {
+        data: Plan::from_partition_source(source.clone()),
+        evidence: index.clone(),
+    });
+    let predicate = DynamicExpression.try_new_bound_expr(
+        DynamicExpressionOptions::new(source.filter.clone()),
+        [col("k").bind(&dtype)?],
+    )?;
+
+    let blueprint = Blueprint::compile_emit(
+        Some(predicate),
+        Emit::Project(test_row_idx_expr().bind(&dtype)?),
+    )
+    .with_skip_unselective_dynamic(false);
+    let scan = Scan::builder(plan, ScanSpec::new(Arc::new(blueprint)), OrderMode::Reverse)?
+        .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+        .with_row_idx_offset(1000)
+        .start();
+    let (batches, stats) = collect_all_batches(&scan)?;
+    assert_eq!(*source.opened.lock(), [3, 2, 0]);
+    assert_eq!(stats.zones_pruned_dynamic, 1);
+    assert_eq!(index.evaluations.load(Ordering::Relaxed), 1);
+    assert_eq!(scan.admission().active_file_count, 0);
+    let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+    let mut ids = Vec::new();
+    for batch in batches {
+        let array = batch.execute::<PrimitiveArray>(&mut ctx)?;
+        ids.extend_from_slice(array.as_slice::<u64>());
+    }
+    let expected: Vec<_> = (1008_u64..1016).rev().chain((1000..1004).rev()).collect();
+    assert_eq!(ids, expected);
     Ok(())
 }

@@ -1,10 +1,12 @@
-//! Coarse lock-amortized `Frontier` (`Scout` back / pruned `Lease` front) with `PartitionRun` bisect-on-steal.
+//! Ready regions, discovery holds and bisectable partition runs.
 
 mod admission;
 mod discovery;
 mod fold;
 pub(crate) use discovery::DiscoveryClaim;
 pub(super) use fold::FoldTurn;
+mod placement;
+pub(crate) use placement::Placement;
 mod prefix;
 mod run;
 mod visits;
@@ -68,13 +70,6 @@ impl RetainedEvidence {
     }
 }
 
-/// A metadata-scout unit at the back of the `Frontier`.
-#[derive(Clone, Debug)]
-pub struct Scout {
-    pub row_range: Range<u64>,
-    pub plan: Arc<Plan>,
-}
-
 /// A pruned work unit at the front of the `Frontier` (DFS priority for TTFB / `LIMIT`).
 #[derive(Clone, Debug)]
 pub struct Lease {
@@ -124,19 +119,83 @@ impl Lease {
     }
 }
 
-/// Work item popped from `Frontier`.
-#[derive(Clone, Debug)]
-pub enum FrontierWork {
-    Lease(Lease),
-    Scout(Scout),
+/// A selected visit remains position-dependent even if every row survived.
+/// Earlier folds, opaque masks and partial proofs still belong to its owner.
+#[derive(Debug)]
+pub(crate) struct Selection {
+    pub rows: RowSet,
+    pub opaque: bool,
 }
 
-type ReadyWork = (FrontierWork, SatisfactionVec, RegionContext);
+#[derive(Debug)]
+pub(crate) struct Visit {
+    pub plan: Arc<Plan>,
+    pub context: RegionContext,
+    pub satisfaction: SatisfactionVec,
+    pub selection: Option<Selection>,
+}
+
+impl Visit {
+    pub(crate) fn whole(
+        plan: Arc<Plan>,
+        satisfaction: SatisfactionVec,
+        context: RegionContext,
+    ) -> Self {
+        Self {
+            plan,
+            context,
+            satisfaction,
+            selection: None,
+        }
+    }
+
+    fn needs_grant(&self) -> bool {
+        self.context.grant.is_none() && self.plan.is_unopened_file()
+    }
+
+    pub(crate) fn into_lease(self) -> (Lease, SatisfactionVec) {
+        let Self {
+            plan,
+            context,
+            satisfaction,
+            selection,
+        } = self;
+        let Selection { rows, opaque } = selection.unwrap_or_else(|| Selection {
+            rows: RowSet::from_range(0..plan.row_count()),
+            opaque: false,
+        });
+        let lease = Lease::with_evidence(context.placement.delivery(), rows, plan, context)
+            .with_opaque_deletes(opaque);
+        (lease, satisfaction)
+    }
+}
+
+/// The non-cloneable right to publish descendants follows pending work
+/// through handoff. A returned slot must never keep its frontier alive.
+#[derive(Debug)]
+#[must_use]
+pub(crate) struct DiscoveryHold(std::sync::Weak<Frontier>);
+
+impl Drop for DiscoveryHold {
+    fn drop(&mut self) {
+        if let Some(frontier) = self.0.upgrade() {
+            let last = {
+                let mut state = frontier.state.lock();
+                debug_assert_ne!(state.discovering, 0);
+                state.discovering -= 1;
+                state.discovering == 0
+            };
+            if last {
+                frontier.notify_waiters();
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 struct ReadyVisit {
     rank: Option<Rank>,
-    work: ReadyWork,
+    work: Visit,
     step: RegionStep,
 }
 
@@ -150,7 +209,7 @@ struct FrontierState {
     // partition runs must be able to satisfy demand before a retry.
     retries: VecDeque<ReadyVisit>,
     runs: Vec<Arc<PartitionRun>>,
-    active_scouts: usize,
+    discovering: usize,
     closed: bool,
     returned: Vec<super::worker::Handoff>,
     output: VecDeque<vortex_array::ArrayRef>,
@@ -159,7 +218,7 @@ struct FrontierState {
 
 impl FrontierState {
     fn is_exhausted(&self) -> bool {
-        (self.closed || self.active_scouts == 0)
+        (self.closed || self.discovering == 0)
             && !self.fold.needs_driver()
             && self.output.is_empty()
             && self.returned.is_empty()
@@ -171,11 +230,7 @@ impl FrontierState {
     }
 }
 
-/// Coarse lock-amortized `Frontier` (`Lease`s at front, `Scout`s at back, `PartitionRun`s for bisect-on-steal).
-///
-/// `queue`, `runs`, and `active_scouts` live inside a single coarse [`Mutex`] (touched once per
-/// chunk/scout), making `pop_with_satisfaction`, `push_*`, `finish_scout`, and `is_exhausted`
-/// trivially linearizable by construction without hand-rolled lock/atomic ordering.
+/// Claims and publication share the same lock as exhaustion checks.
 #[derive(Debug, Default)]
 pub struct Frontier {
     state: Mutex<FrontierState>,
@@ -210,102 +265,34 @@ impl Frontier {
         let _ = self.waiters.notify_all();
     }
 
-    /// Pushes a pruned `Lease` to the front (DFS priority for TTFB / `LIMIT`).
-    pub fn push_lease(&self, lease: Lease) {
-        self.push_lease_with_satisfaction(lease, SatisfactionVec::new());
+    pub(crate) fn publish(&self, work: Visit, order: Option<&PriorityOrder>) {
+        let step = RegionStep::for_plan(&work.plan, !work.context.evidence.is_empty());
+        self.queue(work, step, order);
     }
 
-    pub(crate) fn push_lease_with_satisfaction(&self, lease: Lease, satisfaction: SatisfactionVec) {
-        let mut state = self.state.lock();
-        if state.closed {
-            return;
-        }
-        let needs_capacity = self.lazy_scout_limit() != usize::MAX
-            && lease.lease_evidence.grant.is_none()
-            && lease.plan.is_unopened_file();
-        let item = ReadyVisit {
-            rank: None,
-            step: RegionStep::for_plan(&lease.plan, !lease.lease_evidence.evidence.is_empty()),
-            work: (
-                FrontierWork::Lease(lease),
-                satisfaction,
-                RegionContext::default(),
-            ),
-        };
-        if needs_capacity {
-            state.queue.push_back(item);
-        } else {
-            state.queue.push_front(item);
-        }
-        drop(state);
-        let _ = self.waiters.notify_one();
+    pub(crate) fn retry_open(&self, mut work: Visit) {
+        work.context.grant = None;
+        self.queue(work, RegionStep::RetryOpen, None);
     }
 
-    /// Pushes a `Scout` to the back.
-    pub fn push_scout(&self, scout: Scout) {
-        self.push_scout_with_satisfaction(scout, SatisfactionVec::new());
-    }
-
-    pub(crate) fn push_scout_with_satisfaction(&self, scout: Scout, satisfaction: SatisfactionVec) {
-        self.push_scout_with_context(scout, satisfaction, RegionContext::default());
-    }
-
-    pub(crate) fn push_scout_with_context(
-        &self,
-        scout: Scout,
-        satisfaction: SatisfactionVec,
-        retained_evidence: RegionContext,
-    ) {
-        let step = RegionStep::for_plan(&scout.plan, !retained_evidence.evidence.is_empty());
-        self.queue_scout(scout, satisfaction, retained_evidence, step, None);
-    }
-
-    pub(crate) fn retry_open(
-        &self,
-        scout: Scout,
-        proofs: SatisfactionVec,
-        mut context: RegionContext,
-    ) {
-        context.grant = None;
-        self.queue_scout(scout, proofs, context, RegionStep::RetryOpen, None);
-    }
-
-    pub(crate) fn push_opened(
-        &self,
-        scout: Scout,
-        proofs: SatisfactionVec,
-        context: RegionContext,
-        order: Option<&PriorityOrder>,
-    ) {
-        let step = RegionStep::for_plan(&scout.plan, !context.evidence.is_empty());
-        self.queue_scout(scout, proofs, context, step, order);
-    }
-
-    fn queue_scout(
-        &self,
-        scout: Scout,
-        proofs: SatisfactionVec,
-        context: RegionContext,
-        step: RegionStep,
-        order: Option<&PriorityOrder>,
-    ) {
+    fn queue(&self, work: Visit, step: RegionStep, order: Option<&PriorityOrder>) {
         // Score resident metadata before acquiring the lock. Preserve grant
         // precedence even when the best file has no estimate.
-        let rank = order.map(|po| po.rank(&scout.plan));
+        let rank = order.map(|po| po.rank(&work.plan));
         let mut state = self.state.lock();
         if state.closed {
             return;
         }
         // A live grant must never wait behind a visit needing that grant.
         // When multiple grants exist, prefer completed opens to retries.
-        let admitted = context.grant.is_some();
-        let entry = ReadyVisit {
-            rank,
-            step,
-            work: (FrontierWork::Scout(scout), proofs, context),
-        };
+        let admitted = work.context.grant.is_some();
+        let selected = work.selection.is_some()
+            && (self.lazy_scout_limit() == usize::MAX || !work.needs_grant());
+        let entry = ReadyVisit { rank, step, work };
         if step == RegionStep::RetryOpen {
             state.retries.push_back(entry);
+        } else if selected {
+            state.queue.push_front(entry);
         } else if let (Some(order), Some(rank)) = (order, &entry.rank) {
             // Only compete with immediately eligible completions. Never
             // wait for a better estimate or overtake a required lease.
@@ -315,7 +302,7 @@ impl Frontier {
                     .iter()
                     .take(PriorityOrder::WINDOW)
                     .take_while(|other| {
-                        !other.work.0.needs_grant(&other.work.2)
+                        !other.work.needs_grant()
                             && other
                                 .rank
                                 .as_ref()
@@ -330,7 +317,7 @@ impl Frontier {
                         .rev()
                         .take(PriorityOrder::WINDOW)
                         .take_while(|other| {
-                            other.work.2.grant.is_none()
+                            other.work.context.grant.is_none()
                                 && other
                                     .rank
                                     .as_ref()
@@ -366,12 +353,10 @@ impl Frontier {
 
     /// Atomically checks `predicate(row_start, step)` on the front item of `queue`
     /// under a single mutex acquisition and pops it if `predicate` returns `true`.
-    /// Increments `active_scouts` when returning a `Scout`.
-    #[must_use]
     pub(super) fn pop_front_if(
-        &self,
+        self: &Arc<Self>,
         predicate: impl FnOnce(u64, RegionStep) -> bool,
-    ) -> Option<(FrontierWork, SatisfactionVec, RegionContext)> {
+    ) -> Option<(Visit, DiscoveryHold)> {
         let mut state = self.state.lock();
         let queue = if state.queue.is_empty() {
             if state.retries.is_empty() || state.runs.iter().any(|run| run.cursor.remaining() != 0)
@@ -383,42 +368,20 @@ impl Frontier {
             &mut state.queue
         };
         let visit = queue.front()?;
-        let (work, _, context) = &visit.work;
-        let row_start = match work {
-            FrontierWork::Lease(l) => l.row_range.start,
-            FrontierWork::Scout(s) => s.row_range.start,
-        };
-        if !predicate(row_start, visit.step) {
+        if !predicate(visit.work.context.placement.delivery().start, visit.step) {
             return None;
         }
-        let permit = self.reserve(work.needs_grant(context), false)?;
-        let (mut work, satisfaction, mut retained_evidence) = queue.pop_front()?.work;
+        let permit = self.reserve(visit.work.needs_grant(), false)?;
+        let mut work = queue.pop_front()?.work;
         if let Some(grant) = permit {
-            work.attach(&mut retained_evidence, grant);
+            work.context.grant = Some(grant);
         }
-        if matches!(work, FrontierWork::Scout(_)) {
-            state.active_scouts += 1;
-        }
-        Some((work, satisfaction, retained_evidence))
+        Some((work, self.hold(&mut state)))
     }
 
-    /// Pops the next unit of work (`Lease`s first, then `Scout`s).
-    /// Increments `active_scouts` when returning a `Scout`.
-    #[must_use]
-    pub fn pop(&self) -> Option<FrontierWork> {
-        self.pop_with_satisfaction().map(|(work, _)| work)
-    }
-
-    #[must_use]
-    pub(crate) fn pop_with_satisfaction(&self) -> Option<(FrontierWork, SatisfactionVec)> {
-        self.pop_with_context().map(|(work, sat, _)| (work, sat))
-    }
-
-    #[must_use]
-    pub(crate) fn pop_with_context(
-        &self,
-    ) -> Option<(FrontierWork, SatisfactionVec, RegionContext)> {
-        self.pop_front_if(|_, _| true)
+    fn hold(self: &Arc<Self>, state: &mut FrontierState) -> DiscoveryHold {
+        state.discovering += 1;
+        DiscoveryHold(Arc::downgrade(self))
     }
 
     /// Claims an unowned `PartitionRun` first, or bisect-steals the owned `PartitionRun` with the
@@ -560,23 +523,6 @@ impl Frontier {
         self.notify_waiters();
     }
 
-    /// Marks a `Scout` expansion as started.
-    pub fn begin_scout(&self) {
-        self.state.lock().active_scouts += 1;
-    }
-
-    /// Marks a `Scout` expansion as finished and wakes parked workers if no scouts remain active.
-    pub fn finish_scout(&self) {
-        let reached_zero = {
-            let mut state = self.state.lock();
-            state.active_scouts = state.active_scouts.saturating_sub(1);
-            state.active_scouts == 0
-        };
-        if reached_zero {
-            let _ = self.waiters.notify_all();
-        }
-    }
-
     /// Queued work estimate, saturating at `usize::MAX` across multiple virtual
     /// directories. The queues themselves retain their full claim counts.
     #[must_use]
@@ -625,8 +571,8 @@ mod tests {
     use vortex_error::VortexResult;
 
     use super::{
-        DiscoveryClaim, Frontier, FrontierWork, Lease, PartitionRun, PriorityOrder, RegionContext,
-        Scout,
+        DiscoveryClaim, Frontier, PartitionRun, Placement, PriorityOrder, RegionContext, Selection,
+        Visit,
     };
     use crate::plan::{
         AggRequest, ConstantLeaf, IoCx, LazyNode, Plan, RowSet, SeekGranularity, root,
@@ -679,13 +625,23 @@ mod tests {
         let dtype = DType::Primitive(PType::F64, Nullability::Nullable);
         let order = PriorityOrder::descending(root().bind(&dtype)?);
         for cap in [usize::MAX, 5] {
-            let frontier = Frontier::new();
+            let frontier = Arc::new(Frontier::new());
             frontier.set_lazy_scout_limit(cap);
-            frontier.push_lease(Lease::new(
-                0..1,
-                RowSet::from_range(0..1),
-                ConstantLeaf::new(Scalar::from(1_i32), 1).into_plan(),
-            ));
+            frontier.publish(
+                Visit {
+                    plan: ConstantLeaf::new(Scalar::from(1_i32), 1).into_plan(),
+                    context: RegionContext {
+                        placement: Placement::root(0, crate::plan::RowDomain::Exact(1), false),
+                        ..Default::default()
+                    },
+                    satisfaction: Default::default(),
+                    selection: Some(Selection {
+                        rows: RowSet::from_range(0..1),
+                        opaque: false,
+                    }),
+                },
+                None,
+            );
             for (index, score) in [
                 Some(Scalar::from(f64::NAN)),
                 Some(Scalar::from(1.0_f64)),
@@ -697,26 +653,31 @@ mod tests {
             .enumerate()
             {
                 let start = index as u64 * 16;
-                let scout = Scout {
-                    row_range: start..start + 16,
-                    plan: Arc::new(Plan::Lazy(Arc::new(DummyLazyFile {
-                        dtype: dtype.clone(),
-                        score,
-                    }))),
-                };
+                let plan = Arc::new(Plan::Lazy(Arc::new(DummyLazyFile {
+                    dtype: dtype.clone(),
+                    score,
+                })));
                 let context = RegionContext {
+                    placement: Placement::root(start, crate::plan::RowDomain::Exact(16), false),
                     grant: frontier.reserve(true, false).unwrap(),
-                    ..RegionContext::default()
+                    ..Default::default()
                 };
-                frontier.push_opened(scout, Default::default(), context, Some(&order));
+                frontier.publish(
+                    Visit::whole(plan, Default::default(), context),
+                    Some(&order),
+                );
             }
-            assert!(matches!(frontier.pop(), Some(FrontierWork::Lease(_))));
+            assert!(
+                frontier
+                    .pop_front_if(|_, _| true)
+                    .unwrap()
+                    .0
+                    .selection
+                    .is_some()
+            );
             for start in [48, 16, 0, 32, 64] {
-                let Some(FrontierWork::Scout(scout)) = frontier.pop() else {
-                    panic!("expected completed file")
-                };
-                assert_eq!(scout.row_range.start, start);
-                frontier.finish_scout();
+                let (work, _hold) = frontier.pop_front_if(|_, _| true).unwrap();
+                assert_eq!(work.context.placement.delivery().start, start);
             }
             assert!(frontier.is_exhausted());
         }
@@ -767,14 +728,18 @@ mod tests {
         assert_eq!(run.gap_after(first), Some(112..162));
         assert_eq!(tail.row_range(last), Some(162..172));
         assert_eq!(tail.gap_after(last), None);
-        assert_eq!(
-            run.child_selection(first).unwrap(),
-            Some((63..68, RowSet::from_range(3..4), true))
-        );
-        assert_eq!(
-            tail.child_selection(last).unwrap(),
-            Some((3..13, RowSet::from_range(1..2), true))
-        );
+        for (child, span, rows) in [
+            (run.child(first).unwrap(), 63..68, 3..4),
+            (tail.child(last).unwrap(), 3..13, 1..2),
+        ] {
+            assert_eq!(child.local.unwrap().rows(), span);
+            let selection = child
+                .selection(&mut Default::default(), &mut Default::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(selection.rows, RowSet::from_range(rows));
+            assert!(selection.opaque);
+        }
     }
 
     #[test]
@@ -785,7 +750,7 @@ mod tests {
                     .into_plan()
             })
             .collect();
-        let frontier = Frontier::new();
+        let frontier = Arc::new(Frontier::new());
         frontier.push_partition_run(run(children, SeekGranularity::Row));
 
         let mut runs = Vec::with_capacity(18);
@@ -818,23 +783,23 @@ mod tests {
                 })))
             })
             .collect();
-        let frontier = Frontier::new();
+        let frontier = Arc::new(Frontier::new());
         frontier.set_lazy_scout_limit(2);
         frontier.push_discovery(run(children, SeekGranularity::Row));
-        let DiscoveryClaim::Child(_, 0, held) = frontier.discover(true) else {
+        let DiscoveryClaim::Child(_, 0, held, hold) = frontier.discover(true) else {
             panic!("first file")
         };
-        frontier.finish_scout();
+        drop(hold);
         for next in 1..100 {
             assert!(frontier.steal_run().is_none());
-            let DiscoveryClaim::Child(_, index, _grant) = frontier.discover(true) else {
+            let DiscoveryClaim::Child(_, index, _grant, hold) = frontier.discover(true) else {
                 panic!("next file")
             };
             assert_eq!(index, next);
             if next < 99 {
                 assert!(matches!(frontier.discover(true), DiscoveryClaim::Blocked));
             }
-            frontier.finish_scout();
+            drop(hold);
         }
         drop(held);
         assert!(frontier.is_exhausted());
@@ -845,7 +810,7 @@ mod tests {
     fn unsplittable_run_shares_its_head_with_a_peer() {
         let chunk = crate::plan::ConstantLeaf::new(vortex_array::scalar::Scalar::from(0_i32), 1)
             .into_plan();
-        let frontier = Frontier::new();
+        let frontier = Arc::new(Frontier::new());
         frontier.push_partition_run(run(vec![chunk; 4], SeekGranularity::RowGroup));
         let (owner, _) = frontier.steal_run().expect("owner");
         assert_eq!(owner.cursor.claim_next(), Some(0));
@@ -872,28 +837,28 @@ mod loom_tests {
         loom::model(|| {
             struct ModelFrontier {
                 inner: Mutex<Vec<u8>>, // 1 = Scout, 2 = Lease
-                active_scouts: AtomicUsize,
+                discovering: AtomicUsize,
             }
 
             let f = Arc::new(ModelFrontier {
                 inner: Mutex::new(vec![1]),
-                active_scouts: AtomicUsize::new(0),
+                discovering: AtomicUsize::new(0),
             });
 
-            // Thread 1: pop Scout (holding `inner` across `active_scouts += 1`), push Lease, finish_scout.
+            // Thread 1: pop Scout (holding `inner` across `discovering += 1`), push Lease, finish_scout.
             let f1 = Arc::clone(&f);
             let t1 = thread::spawn(move || {
                 let popped = {
                     let mut g = f1.inner.lock().unwrap();
                     let item = g.pop();
                     if item == Some(1) {
-                        f1.active_scouts.fetch_add(1, Ordering::AcqRel);
+                        f1.discovering.fetch_add(1, Ordering::AcqRel);
                     }
                     item
                 };
                 if popped == Some(1) {
                     f1.inner.lock().unwrap().push(2);
-                    f1.active_scouts.fetch_sub(1, Ordering::AcqRel);
+                    f1.discovering.fetch_sub(1, Ordering::AcqRel);
                 }
             });
 
@@ -901,11 +866,11 @@ mod loom_tests {
             // and never popped by anyone, `is_exhausted()` MUST NEVER return true!
             let f2 = Arc::clone(&f);
             let t2 = thread::spawn(move || {
-                let exhausted = if f2.active_scouts.load(Ordering::Acquire) != 0 {
+                let exhausted = if f2.discovering.load(Ordering::Acquire) != 0 {
                     false
                 } else {
                     let g = f2.inner.lock().unwrap();
-                    g.is_empty() && f2.active_scouts.load(Ordering::Acquire) == 0
+                    g.is_empty() && f2.discovering.load(Ordering::Acquire) == 0
                 };
                 assert!(
                     !exhausted,
@@ -915,7 +880,7 @@ mod loom_tests {
 
             t1.join().unwrap();
             t2.join().unwrap();
-            assert_eq!(f.active_scouts.load(Ordering::Acquire), 0);
+            assert_eq!(f.discovering.load(Ordering::Acquire), 0);
             assert_eq!(*f.inner.lock().unwrap(), vec![2]);
         });
     }

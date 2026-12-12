@@ -10,7 +10,7 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::visits::{Visits, ZoneHints};
-use super::{Lease, RegionContext, SatisfactionVec, admission};
+use super::{Lease, Placement, RegionContext, SatisfactionVec, admission};
 use crate::kernel::Cursor;
 use crate::plan::{
     LazyNode, Plan, RowDomain, RowSequence, RowSet, RowSpan, ScanQuery, SeekGranularity,
@@ -78,9 +78,6 @@ pub struct PartitionRun {
     pub owned: AtomicBool,
     pub(crate) satisfaction: SatisfactionVec,
     pub(super) source: Visits,
-    domain: RowDomain,
-    base_offset: u64,
-    reverse: bool,
     /// Physical indices in forward visit order. Only priority scans and
     /// sparse masks need a map. Splitting a cursor shares the same map.
     visits: VisitMap,
@@ -100,7 +97,7 @@ impl PartitionRun {
         let Plan::RowSequence(sequence) = plan else {
             return None;
         };
-        (sequence.region_count() > 1).then(|| {
+        (sequence.region_count() > 0).then(|| {
             Self::from_sequence(start, sequence, reverse, SeekGranularity::Row)
                 .prioritized(priority)
         })
@@ -149,13 +146,14 @@ impl PartitionRun {
             owned: AtomicBool::new(false),
             satisfaction: SatisfactionVec::new(),
             source,
-            domain,
-            base_offset,
-            reverse,
+
             visits: VisitMap::Direct,
             window: None,
             selection: None,
-            retained_evidence: RegionContext::default(),
+            retained_evidence: RegionContext {
+                placement: Placement::root(base_offset, domain, reverse),
+                ..Default::default()
+            },
             grant: None,
         }
     }
@@ -176,7 +174,8 @@ impl PartitionRun {
                 owner: lease.plan.clone(),
                 bounds: hints.bounds.clone(),
             };
-            let (run, _) = Self::new(lease.row_range.start, source, false, SeekGranularity::Row)
+            let (run, _) = Self::new(0, source, false, SeekGranularity::Row)
+                .at(lease.lease_evidence.placement)
                 .with_selection(lease.live_rows.clone(), lease.has_opaque_deletes)?;
             let run = run.rank_window(Some(order), Some(hints), WindowStage::Initial);
             if run.ranked() {
@@ -208,7 +207,7 @@ impl PartitionRun {
     ) -> Self {
         let Some(order) = priority else { return self };
         let (first, end) = self.cursor.snapshot();
-        if self.reverse || end - first <= 1 {
+        if self.placement().reversed() || end - first <= 1 {
             return self;
         }
         let stop = end.min(first.saturating_add(PriorityOrder::WINDOW));
@@ -218,7 +217,7 @@ impl PartitionRun {
         let mut offered = hints.as_deref();
         let mut projected = None;
         while let Some(h) = offered {
-            if self.domain.exact_count().is_some_and(|n| h.describes(n)) {
+            if self.placement().count().is_some_and(|n| h.describes(n)) {
                 projected = h.order(
                     order,
                     &self.source,
@@ -226,7 +225,7 @@ impl PartitionRun {
                     &indices,
                 );
             }
-            if projected.is_some() || self.retains_owner_coordinates() {
+            if projected.is_some() || matches!(self.source, Visits::Spans { .. }) {
                 break;
             }
             offered = h.outer.as_deref();
@@ -302,7 +301,7 @@ impl PartitionRun {
         if let Some(window) = &self.window {
             return window.physical[ordinal - window.first];
         }
-        let index = if self.reverse {
+        let index = if self.placement().reversed() {
             self.visit_count - 1 - ordinal
         } else {
             ordinal
@@ -310,12 +309,13 @@ impl PartitionRun {
         self.visits.physical_index(index)
     }
 
-    fn global_range(&self, mut span: RowSpan) -> Range<u64> {
-        if self.reverse {
-            span = span.reversed(self.domain.estimate());
-        }
-        let rows = span.rows();
-        self.base_offset.saturating_add(rows.start)..self.base_offset.saturating_add(rows.end)
+    pub(crate) fn placement(&self) -> Placement {
+        self.retained_evidence.placement
+    }
+
+    pub(crate) fn at(mut self, placement: Placement) -> Self {
+        self.retained_evidence.placement = placement;
+        self
     }
 
     /// Resolve endpoints only. Keep the most recent group inline so a
@@ -378,8 +378,8 @@ impl PartitionRun {
         has_opaque_deletes: bool,
     ) -> VortexResult<(Self, Range<u64>)> {
         let total = self
-            .domain
-            .exact_count()
+            .placement()
+            .count()
             .ok_or_else(|| vortex_err!("cannot address rows in estimated partitions"))?;
         let bounds = live_rows
             .bounds()
@@ -405,12 +405,15 @@ impl PartitionRun {
             covered = self.source.partition_span(first)?.rows().start
                 ..self.source.partition_span(last)?.rows().end;
         }
-        let covered = self.global_range(RowSpan::new(covered));
+        let covered = self
+            .placement()
+            .child(Some(RowSpan::new(covered)))?
+            .delivery();
         let range = if let Some(groups) = self.selected_groups(&live_rows, physical.clone())? {
             self.visit_count = groups[groups.len() - 1].visit_end;
             self.visits = VisitMap::Groups(groups);
             0..self.visit_count
-        } else if self.reverse {
+        } else if self.placement().reversed() {
             self.visit_count - physical.end..self.visit_count - physical.start
         } else {
             physical
@@ -428,7 +431,7 @@ impl PartitionRun {
     pub(super) fn first_start(&self) -> u64 {
         self.selection
             .as_ref()
-            .map_or(self.base_offset, |s| s.first_start)
+            .map_or(self.placement().delivery().start, |s| s.first_start)
     }
 
     /// An ordered sparse claim retires the gap before its successor. This
@@ -437,7 +440,7 @@ impl PartitionRun {
         let VisitMap::Groups(groups) = &self.visits else {
             return None;
         };
-        let boundary = if self.reverse {
+        let boundary = if self.placement().reversed() {
             self.visit_count - 1 - ordinal
         } else {
             ordinal + 1
@@ -450,32 +453,26 @@ impl PartitionRun {
         (end < next.start).then_some(end..next.start)
     }
 
-    /// Selection and proofs are always in physical coordinates, even in reverse.
-    pub(crate) fn child_selection(
-        &self,
-        ordinal: usize,
-    ) -> VortexResult<Option<(Range<u64>, RowSet, bool)>> {
-        let Some(selection) = &self.selection else {
-            return Ok(None);
+    /// Resolve the ordinal and validate physical seams before inspecting
+    /// proofs. Ranked windows retain their owner's physical coordinate system.
+    pub(crate) fn child(&self, ordinal: usize) -> VortexResult<Child<'_>> {
+        let physical = self.physical_index(ordinal);
+        let (local, placement) = match &self.source {
+            Visits::Children(sequence) => {
+                let span = sequence.known_span(physical)?;
+                (span, self.placement().child(span)?)
+            }
+            Visits::Spans { .. } => (
+                Some(self.source.partition_span(physical)?),
+                self.placement(),
+            ),
         };
-        let span = self.source.partition_span(self.physical_index(ordinal))?;
-        if matches!(self.source, Visits::Spans { .. }) {
-            // No rebase. Row indices, proofs and the output all address the owner.
-            return Ok(Some((
-                span.rows(),
-                selection.live_rows.intersect_range(span.rows()),
-                selection.has_opaque_deletes,
-            )));
-        }
-        Ok(Some((
-            span.rows(),
-            span.local_selection(&selection.live_rows),
-            selection.has_opaque_deletes,
-        )))
-    }
-
-    pub(crate) fn retains_owner_coordinates(&self) -> bool {
-        matches!(self.source, Visits::Spans { .. })
+        Ok(Child {
+            run: self,
+            physical,
+            local,
+            placement,
+        })
     }
 
     #[must_use]
@@ -497,7 +494,7 @@ impl PartitionRun {
 
     /// Looking up a descriptor must not materialize a partition.
     /// A selected visit needs a lease, and must keep its selection until demand.
-    pub(super) fn descriptor(&self, visit: usize) -> Option<(Range<u64>, Arc<dyn LazyNode>)> {
+    pub(super) fn descriptor(&self, visit: usize) -> Option<(usize, Placement, Arc<dyn LazyNode>)> {
         if self.selection.is_some() {
             return None;
         }
@@ -521,11 +518,9 @@ impl PartitionRun {
         node.discovery()?;
         // Validate the same seams as demand materialization. Leave an
         // invalid span unclaimed so only a required visit reports it.
-        let rows = sequence
-            .known_span(physical)
-            .ok()?
-            .map_or(0..node.row_count(), |span| self.global_range(span));
-        Some((rows, node))
+        let span = sequence.known_span(physical).ok()?;
+        let placement = self.placement().child(span).ok()?;
+        Some((physical, placement, node))
     }
 
     /// Scheduling coordinates for a visit, or `None` if out of bounds.
@@ -540,11 +535,14 @@ impl PartitionRun {
         {
             return None;
         }
-        if self.domain.exact_count().is_none() {
+        if self.placement().count().is_none() {
             return Some(0..0);
         }
         let range = self.source.scheduling_range(self.physical_index(ordinal));
-        Some(self.global_range(RowSpan::new(range)))
+        self.placement()
+            .child(Some(RowSpan::new(range)))
+            .ok()
+            .map(Placement::delivery)
     }
 
     /// Only on-demand materialization needs a query binding.
@@ -556,52 +554,74 @@ impl PartitionRun {
         }
     }
 
-    /// Retained evidence addresses forward physical rows. Validate both seams
-    /// before letting a proof retire a claim without materializing its child.
-    pub(crate) fn evidence_range(&self, ordinal: usize) -> VortexResult<Option<Range<u64>>> {
-        if self.reverse || self.domain.exact_count().is_none() {
-            return Ok(None);
-        }
-        let span = self.source.partition_span(self.physical_index(ordinal))?;
-        if self.base_offset.checked_add(span.rows().end).is_none() {
-            vortex_bail!("partition exceeds the physical row address space");
-        }
-        Ok(Some(self.global_range(span)))
-    }
-
-    /// Materialize a claimed child while preserving the physical query coordinates.
+    /// Materialize a child without binding execution state.
     pub fn materialize_child(
         &self,
         ordinal: usize,
         query: Option<&ScanQuery>,
     ) -> VortexResult<Option<(Range<u64>, Arc<Plan>)>> {
-        let Some(range) = self.row_range(ordinal) else {
+        if ordinal >= self.visit_count
+            || self
+                .window
+                .as_ref()
+                .is_some_and(|w| ordinal < w.first || ordinal >= w.tail.start)
+        {
             return Ok(None);
-        };
-        let index = self.physical_index(ordinal);
-        let child = match &self.source {
-            Visits::Children(seq) if self.selection.is_some() => seq.materialize(index, query)?,
-            Visits::Children(seq) => seq.discover(index, query)?,
-            Visits::Spans { owner, .. } => {
-                return Ok(Some((
-                    self.global_range(RowSpan::new(0..owner.row_count())),
-                    owner.clone(),
-                )));
-            }
-        };
-        Ok(Some((self.domain.visit_range(range, &child), child)))
+        }
+        let child = self.child(ordinal)?;
+        let plan = child.materialize(query)?;
+        let mut placement = child.placement;
+        placement.resolve(&plan, self.selection.is_some())?;
+        Ok(Some((placement.delivery(), plan)))
     }
 }
 
-impl RowDomain {
-    /// A placed visit retains its span even when pruning removes every row.
-    /// Without parent positions each child starts a fresh coordinate system.
-    /// Lazy children may still have an estimate here, replaced on expansion.
-    pub(in crate::scan) fn visit_range(self, scheduled: Range<u64>, child: &Plan) -> Range<u64> {
-        if self.exact_count().is_some() {
-            scheduled
-        } else {
-            0..child.row_count()
+/// Valid for the duration of one claim. No format call under the frontier lock.
+pub(crate) struct Child<'a> {
+    run: &'a PartitionRun,
+    pub physical: usize,
+    pub local: Option<RowSpan>,
+    pub placement: Placement,
+}
+
+impl Child<'_> {
+    pub(crate) fn selection(
+        &self,
+        context: &mut RegionContext,
+        satisfaction: &mut SatisfactionVec,
+    ) -> VortexResult<Option<super::Selection>> {
+        let Some(selection) = self.run.selection.as_ref() else {
+            return Ok(None);
+        };
+        let span = self
+            .local
+            .ok_or_else(|| vortex_err!("selected partition has no physical boundaries"))?;
+        let (rows, origin) = match self.run.source {
+            Visits::Spans { .. } => {
+                context.visit_offset = span.rows().start;
+                (selection.live_rows.intersect_range(span.rows()), 0)
+            }
+            Visits::Children(_) => {
+                context.aggregates.descend(span);
+                (
+                    span.local_selection(&selection.live_rows),
+                    span.rows().start,
+                )
+            }
+        };
+        for proof in satisfaction {
+            *proof = proof.slice_to_window(origin, span.rows().end, &rows);
+        }
+        Ok(Some(super::Selection {
+            rows,
+            opaque: selection.has_opaque_deletes,
+        }))
+    }
+
+    pub(crate) fn materialize(&self, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        match &self.run.source {
+            Visits::Children(seq) => seq.discover_at(self.physical, self.local, query),
+            Visits::Spans { owner, .. } => Ok(owner.clone()),
         }
     }
 }

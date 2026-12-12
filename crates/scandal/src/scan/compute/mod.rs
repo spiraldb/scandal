@@ -33,9 +33,7 @@ use vortex_session::VortexSession;
 
 use crate::compile::Blueprint;
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
-use crate::plan::{
-    ConjunctSatisfaction, FieldId, FieldMask, Plan, ReadBuffers, RowSet, RowSpan, ShareId,
-};
+use crate::plan::{ConjunctSatisfaction, FieldId, FieldMask, Plan, ReadBuffers, RowSet, ShareId};
 use crate::scan::driver::DeliveryBatch;
 use crate::sync::{SpanGuard, Waiter};
 
@@ -246,17 +244,10 @@ impl LeaseBindings {
 }
 
 impl LeaseRuntime {
-    /// Lease ranges follow delivery order, but live rows are always local
-    /// physical ordinals. Reflect the span once before adding those ordinals.
     pub(crate) fn row_idx_base(&self, lease: &Lease) -> u64 {
-        let span = RowSpan::new(lease.row_range.clone());
-        let physical = self
-            .bindings
-            .reverse_row_count
-            .map_or(span, |total| span.reversed(total));
         self.bindings
             .row_idx_offset
-            .saturating_add(physical.rows().start)
+            .saturating_add(lease.lease_evidence.placement.physical().start)
     }
 
     #[inline]

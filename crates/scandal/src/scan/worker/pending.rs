@@ -1,4 +1,4 @@
-//! Resume suspended scouts and leases when their format operations complete.
+//! Resume suspended visits and payloads when their format operations complete.
 
 use vortex_error::vortex_bail;
 
@@ -17,175 +17,75 @@ impl Worker {
             let mut cx = Context::from_waker(&waker);
 
             let (flushed, operation) = match &mut pending {
-                PendingNode::ScoutDelete { task, .. } => match task.poll(&mut cx) {
+                PendingNode::Delete { task, .. } => match task.poll(&mut cx) {
                     Poll::Pending => (task.flushed_fetches() > 0, "DeleteSource::fetch_deleted"),
-                    Poll::Ready(Err(e)) => {
-                        self.shared.frontier.finish_scout();
-                        return Err(e);
-                    }
-                    Poll::Ready(Ok(deleted)) => {
-                        let PendingNode::ScoutDelete {
-                            row_range,
-                            data,
-                            satisfaction,
-                            retained_evidence,
-                            live_rows,
-                            delete_digest,
+                    Poll::Ready(result) => {
+                        let deleted = result?;
+                        let PendingNode::Delete {
+                            mut visit,
+                            hold: _hold,
                             ..
                         } = pending
                         else {
-                            vortex_bail!("PendingNode variant mismatch");
+                            unreachable!()
                         };
-                        let surviving = live_rows.difference(&deleted);
-                        if surviving.is_empty() {
-                            self.shared.output.mark_pruned(row_range);
-                            self.shared.frontier.finish_scout();
-                            return Ok(true);
+                        let Some(selection) = visit.selection.as_mut() else {
+                            vortex_bail!("deferred delete lost its addressed rows")
+                        };
+                        selection.rows = selection.rows.difference(&deleted);
+                        if selection.rows.is_empty() {
+                            self.shared
+                                .output
+                                .mark_pruned(visit.context.placement.delivery());
+                        } else {
+                            self.shared.frontier.publish(visit, None);
                         }
-                        self.shared.frontier.push_lease_with_satisfaction(
-                            Lease::with_evidence(row_range, surviving, data, retained_evidence)
-                                .with_opaque_deletes(delete_digest.is_none()),
-                            satisfaction,
-                        );
-                        self.shared.frontier.finish_scout();
                         return Ok(true);
                     }
                 },
-                PendingNode::ScoutLazy { task, .. } => match task.poll(&mut cx) {
+                PendingNode::Lazy { task, .. } => match task.poll(&mut cx) {
                     Poll::Pending => (task.flushed_fetches() > 0, "LazyNode::expand"),
-                    Poll::Ready(Err(e)) => {
-                        if let PendingNode::ScoutLazy {
-                            step: LazyStep::Prefetch(descriptor),
-                            row_range,
-                            satisfaction,
-                            retained_evidence,
-                            ..
-                        } = pending
-                        {
-                            // An optional open has no authority to fail a scan.
-                            // Put the original visit back for a normal demand open.
-                            self.shared.frontier.retry_open(
-                                Scout {
-                                    row_range,
-                                    plan: Arc::new(Plan::Lazy(descriptor)),
-                                },
-                                satisfaction,
-                                retained_evidence,
-                            );
-                            self.shared.frontier.finish_scout();
-                            return Ok(true);
-                        }
-                        self.shared.frontier.finish_scout();
-                        return Err(e);
-                    }
-                    Poll::Ready(Ok(expanded)) => {
-                        let PendingNode::ScoutLazy {
-                            row_range,
-                            satisfaction,
-                            retained_evidence,
+                    Poll::Ready(result) => {
+                        let PendingNode::Lazy {
+                            mut visit,
+                            hold: _hold,
                             step,
                             ..
                         } = pending
                         else {
-                            vortex_bail!("PendingNode variant mismatch");
+                            unreachable!()
                         };
-                        let lazy_cache_meta = match step {
-                            LazyStep::Metadata | LazyStep::Prefetch(_) => None,
-                            LazyStep::Expand(cache) => cache,
-                        };
-                        self.check_scout_domain(&expanded, &row_range, &retained_evidence)
-                            .inspect_err(|_| self.shared.frontier.finish_scout())?;
-                        let expanded_rows = expanded.row_count();
-                        if expanded.is_proven_empty() {
-                            if let Some(rc) = lazy_cache_meta {
-                                self.maybe_enqueue_empty_result_cache(rc);
-                            }
-                            self.shared.output.mark_pruned(row_range);
-                        } else {
-                            let effective_range = if self.shared.output.order_buffer().is_none() {
-                                row_range.start..row_range.start.saturating_add(expanded_rows)
-                            } else {
-                                row_range
-                            };
-                            if let Some(run) = self.partition_run(effective_range.start, &expanded)
-                            {
-                                self.adopt_partition_run(Arc::new(
-                                    run.with_satisfaction(satisfaction)
-                                        .bind_region(retained_evidence, self.visit_order()),
-                                ));
-                            } else if let Some(rc) = lazy_cache_meta
-                                && expanded.cache_identity().is_none()
-                                && matches!(
-                                    expanded.as_ref(),
-                                    Plan::Struct { .. }
-                                        | Plan::Leaf(_)
-                                        | Plan::Dict { .. }
-                                        | Plan::List { .. }
-                                        | Plan::Nested(_)
-                                )
-                            {
-                                let mut state = LeaseState::new(
-                                    Lease::with_evidence(
-                                        effective_range,
-                                        RowSet::from_range(0..expanded_rows),
-                                        expanded,
-                                        retained_evidence,
-                                    ),
-                                    satisfaction,
-                                );
-                                state.pending_result_cache = Some(rc);
-                                self.lease_from_scout(state)?;
+                        visit.plan = match result {
+                            Err(_) if matches!(step, LazyStep::Prefetch) => {
+                                self.shared.frontier.retry_open(visit);
                                 return Ok(true);
-                            } else {
-                                self.shared.frontier.push_opened(
-                                    Scout {
-                                        row_range: effective_range,
-                                        plan: expanded,
-                                    },
-                                    satisfaction,
-                                    retained_evidence,
-                                    self.priority_order.as_ref(),
-                                );
                             }
-                        }
-                        self.shared.frontier.finish_scout();
-                        return Ok(true);
-                    }
-                },
-                PendingNode::LeaseDelete { task, .. } => match task.poll(&mut cx) {
-                    Poll::Pending => (task.flushed_fetches() > 0, "DeleteSource::fetch_deleted"),
-                    Poll::Ready(Err(e)) => return Err(e),
-                    Poll::Ready(Ok(deleted)) => {
-                        let PendingNode::LeaseDelete {
-                            mut state,
-                            data,
-                            delete_digest,
-                            ..
-                        } = pending
-                        else {
-                            vortex_bail!("PendingNode variant mismatch");
+                            result => result?,
                         };
-                        state.lease.has_opaque_deletes |= delete_digest.is_none();
-                        state.lease.live_rows = state.lease.live_rows.difference(&deleted);
-                        if state.lease.live_rows.is_empty() {
-                            self.prune_lease(state);
-                            return Ok(true);
+                        self.resolve_placement(&mut visit)?;
+                        if visit.plan.is_proven_empty() {
+                            if let LazyStep::Expand(Some(meta)) = step {
+                                self.maybe_enqueue_empty_result_cache(meta);
+                            }
+                            self.shared
+                                .output
+                                .mark_pruned(visit.context.placement.delivery());
+                        } else if let LazyStep::Expand(Some(meta)) = step
+                            && visit.plan.cache_identity().is_none()
+                            && matches!(
+                                visit.plan.as_ref(),
+                                Plan::Struct { .. }
+                                    | Plan::Leaf(_)
+                                    | Plan::Dict { .. }
+                                    | Plan::List { .. }
+                                    | Plan::Nested(_)
+                            )
+                        {
+                            self.revalidate_satisfaction(&mut visit.satisfaction);
+                            self.start_payload(visit, Some(meta))?;
+                        } else {
+                            self.shared.frontier.publish(visit, self.visit_order());
                         }
-                        state.lease.plan = data;
-                        self.start_lease(state)?;
-                        return Ok(true);
-                    }
-                },
-                PendingNode::LeaseLazy { task, .. } => match task.poll(&mut cx) {
-                    Poll::Pending => (task.flushed_fetches() > 0, "LazyNode::expand"),
-                    Poll::Ready(Err(e)) => return Err(e),
-                    Poll::Ready(Ok(expanded)) => {
-                        let PendingNode::LeaseLazy { mut state, .. } = pending else {
-                            vortex_bail!("PendingNode variant mismatch");
-                        };
-                        expanded.check_extent(state.lease.plan.row_count())?;
-                        state.lease.plan = expanded;
-                        self.start_lease(state)?;
                         return Ok(true);
                     }
                 },
@@ -315,12 +215,6 @@ impl Worker {
                 continue;
             }
             if !flushed && !self.shared.scheduler.has_pending_io() && !waiter.has_advanced() {
-                if matches!(
-                    pending,
-                    PendingNode::ScoutDelete { .. } | PendingNode::ScoutLazy { .. }
-                ) {
-                    self.shared.frontier.finish_scout();
-                }
                 vortex_bail!(
                     "{operation} returned Poll::Pending with zero I/O submitted or in flight"
                 );

@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::{Frontier, LazyScoutPermit, PartitionRun};
+use super::{DiscoveryHold, Frontier, LazyScoutPermit, PartitionRun};
 use crate::plan::{LazyNode, RowSequence};
 
 #[derive(Debug)]
@@ -79,9 +79,10 @@ impl Discovery {
 }
 
 pub(crate) struct MetadataClaim {
-    pub index: usize,
+    pub physical: usize,
     pub run: Arc<PartitionRun>,
-    pub rows: Range<u64>,
+    pub placement: super::Placement,
+    pub hold: DiscoveryHold,
     pub node: Arc<dyn LazyNode>,
     pub grant: Option<LazyScoutPermit>,
 }
@@ -89,7 +90,12 @@ pub(crate) struct MetadataClaim {
 pub(crate) enum DiscoveryClaim {
     Empty,
     Blocked,
-    Child(Arc<PartitionRun>, usize, Option<LazyScoutPermit>),
+    Child(
+        Arc<PartitionRun>,
+        usize,
+        Option<LazyScoutPermit>,
+        DiscoveryHold,
+    ),
 }
 
 impl Frontier {
@@ -146,7 +152,7 @@ impl Frontier {
     /// Inspect a single descriptor without holding the frontier across format
     /// code. Revalidate its ordinal under the same lock as grant acquisition.
     /// An unknown descriptor leaves the visit untouched for demand.
-    pub(crate) fn discover_metadata(&self) -> Option<MetadataClaim> {
+    pub(crate) fn discover_metadata(self: &Arc<Self>) -> Option<MetadataClaim> {
         let (run, index) = {
             let state = self.state.lock();
             if !state.queue.is_empty() || !state.retries.is_empty() {
@@ -155,7 +161,7 @@ impl Frontier {
             let source = state.discovery.files.last()?;
             (Arc::clone(&source.run), source.indices.first()?)
         };
-        let (rows, node) = run.descriptor(index)?;
+        let (physical, placement, node) = run.descriptor(index)?;
         let mut state = self.state.lock();
         if state.closed || !state.queue.is_empty() || !state.retries.is_empty() {
             return None;
@@ -167,13 +173,14 @@ impl Frontier {
         let grant = self.reserve(true, false)?;
         Discovery::take(&mut state.discovery.files)?;
         state.discovery.unclaimed -= 1;
-        state.active_scouts += 1;
+        let hold = self.hold(&mut state);
         self.has_discovery
             .store(state.discovery.unclaimed != 0, Ordering::Release);
         Some(MetadataClaim {
-            index,
+            physical,
             run,
-            rows,
+            placement,
+            hold,
             node,
             grant,
         })
@@ -181,7 +188,7 @@ impl Frontier {
 
     /// Reserve and advance together, then let the caller invoke the format
     /// outside the lock. A saturated pool can never hide a known ready child.
-    pub(crate) fn discover(&self, allow_file: bool) -> DiscoveryClaim {
+    pub(crate) fn discover(self: &Arc<Self>, allow_file: bool) -> DiscoveryClaim {
         if !self.has_discovery() {
             return DiscoveryClaim::Empty;
         }
@@ -211,8 +218,8 @@ impl Frontier {
         if queue.unclaimed == 0 {
             self.has_discovery.store(false, Ordering::Release);
         }
-        state.active_scouts += 1;
-        DiscoveryClaim::Child(run, index, permit)
+        let hold = self.hold(&mut state);
+        DiscoveryClaim::Child(run, index, permit, hold)
     }
 }
 
@@ -269,9 +276,9 @@ mod tests {
             ..Default::default()
         };
         let reverse = reverse.with_retained_evidence(context.clone());
-        let later = reverse.child_context(0, None);
-        let earlier = reverse.child_context(1, None);
-        assert!(!earlier.is_empty());
+        let later = reverse.child_context(reverse.physical_index(0), None);
+        let earlier = reverse.child_context(reverse.physical_index(1), None);
+        assert!(earlier.partitioned);
         assert_eq!(
             later.position,
             run()
@@ -289,7 +296,7 @@ mod tests {
 
     #[test]
     fn sparse_discovery_does_not_alias_large_ordinals() {
-        let frontier = Frontier::new();
+        let frontier = Arc::new(Frontier::new());
         let (run, _) = PartitionRun::from_sequence(
             0,
             &RowSequence::OnDemand(Arc::new(SparseDirectory)),
@@ -300,12 +307,11 @@ mod tests {
         .unwrap();
         frontier.push_discovery(Arc::new(run));
         for expected in [0, 1_usize << 32] {
-            let DiscoveryClaim::Child(run, index, _) = frontier.discover(true) else {
+            let DiscoveryClaim::Child(run, index, _, _hold) = frontier.discover(true) else {
                 panic!("missing selected file")
             };
             assert_eq!(run.physical_index(index), expected);
             assert_eq!(run.row_range(index).unwrap().start, expected as u64);
-            frontier.finish_scout();
         }
         assert!(frontier.is_exhausted());
     }

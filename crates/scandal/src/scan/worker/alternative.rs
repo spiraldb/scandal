@@ -233,14 +233,9 @@ impl Worker {
                 continue;
             };
             match pending {
-                PendingEvidence::Scout { task, lease, .. } => {
+                PendingEvidence::Index { task, region } => {
                     if let Some(alt) = &task.alternative {
-                        alt.consider(&mut idle, &mut lease.lease_evidence);
-                    }
-                }
-                PendingEvidence::Lease { task, state, .. } => {
-                    if let Some(alt) = &task.alternative {
-                        alt.consider(&mut idle, &mut state.lease.lease_evidence);
+                        alt.consider(&mut idle, &mut region.lease.lease_evidence);
                     }
                 }
                 PendingEvidence::Fields { tasks, state, .. } => {

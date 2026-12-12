@@ -31,7 +31,6 @@ mod reduction;
 mod reduction_output;
 use reduction_output::ReductionOutput;
 mod retained;
-mod slicing;
 mod unnest_offsets;
 mod unnest_project;
 
@@ -91,7 +90,8 @@ use super::compute::{
 };
 use super::driver::{OutputControl, PriorityOrder, Progress, Work};
 use super::frontier::{
-    FoldTurn, Lease, PartitionRun, RegionContext, RetainedEvidence, SatisfactionVec, Scout,
+    DiscoveryHold, FoldTurn, Lease, PartitionRun, RegionContext, RetainedEvidence, SatisfactionVec,
+    Selection, Visit,
 };
 use super::steal::{StealableSlot, WorkerDeque};
 
@@ -141,16 +141,22 @@ struct PreFilterEvidenceTask {
 }
 
 #[derive(Debug)]
+struct IndexedVisit {
+    lease: Lease,
+    selected: bool,
+    satisfaction: SatisfactionVec,
+    index: evidence::IndexScope,
+    hold: DiscoveryHold,
+}
+
+#[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "PipelineSlot already stores inline payload state for other phases. Keep field waves allocation-free."
+)]
 enum PendingEvidence {
-    Scout {
-        lease: Lease,
-        index: evidence::IndexScope,
-        satisfaction: SatisfactionVec,
-        task: evidence::EvidenceTask,
-    },
-    Lease {
-        state: LeaseState,
-        index: evidence::IndexScope,
+    Index {
+        region: IndexedVisit,
         task: evidence::EvidenceTask,
     },
     /// Resume at the same filter step after one path probe or a coalesced
@@ -177,36 +183,21 @@ pub(super) struct UnnestElemZonesTaskArgs {
 #[derive(Debug)]
 enum LazyStep {
     Metadata,
-    Prefetch(Arc<dyn LazyNode>),
+    Prefetch,
     Expand(Option<super::compute::PendingResultCacheMeta>),
 }
 
 #[derive(Debug)]
 enum PendingNode {
-    ScoutDelete {
-        row_range: Range<u64>,
-        data: Arc<Plan>,
-        satisfaction: SatisfactionVec,
-        retained_evidence: RegionContext,
-        live_rows: RowSet,
-        delete_digest: Option<[u8; 32]>,
+    Delete {
+        visit: Visit,
+        hold: DiscoveryHold,
         task: NodeTask<VortexResult<RowSet>>,
     },
-    ScoutLazy {
-        row_range: Range<u64>,
-        satisfaction: SatisfactionVec,
-        retained_evidence: RegionContext,
+    Lazy {
+        visit: Visit,
+        hold: DiscoveryHold,
         step: LazyStep,
-        task: NodeTask<VortexResult<Arc<Plan>>>,
-    },
-    LeaseDelete {
-        state: LeaseState,
-        data: Arc<Plan>,
-        delete_digest: Option<[u8; 32]>,
-        task: NodeTask<VortexResult<RowSet>>,
-    },
-    LeaseLazy {
-        state: LeaseState,
         task: NodeTask<VortexResult<Arc<Plan>>>,
     },
     LeaseNested {
@@ -362,27 +353,7 @@ impl PipelineSlot {
         matches!(
             self,
             Self::PendingNode {
-                pending: PendingNode::ScoutLazy { .. } | PendingNode::LeaseLazy { .. },
-                ..
-            }
-        ) || matches!(
-            self,
-            Self::PendingKv {
-                pending,
-                ..
-            } if pending.is_scout_lazy()
-        )
-    }
-
-    #[inline]
-    fn holds_active_scout(&self) -> bool {
-        matches!(
-            self,
-            Self::PendingEvidence {
-                pending: PendingEvidence::Scout { .. },
-                ..
-            } | Self::PendingNode {
-                pending: PendingNode::ScoutLazy { .. } | PendingNode::ScoutDelete { .. },
+                pending: PendingNode::Lazy { .. },
                 ..
             }
         ) || matches!(
@@ -777,11 +748,7 @@ impl Worker {
     }
 
     fn release_all_slots(&mut self) {
-        for slot in self.slots.drain(..) {
-            if slot.holds_active_scout() {
-                self.shared.frontier.finish_scout();
-            }
-        }
+        self.slots.clear();
         self.deque.clear();
         self.ready_batches.clear();
         self.io_dirty = false;
@@ -2174,7 +2141,7 @@ impl Worker {
             state.lease.live_rows =
                 resume.remaining(&state.lease.live_rows, self.shared.output.is_reverse_rows());
         }
-        let global_range = state.lease.row_range.clone();
+        let global_range = state.lease.lease_evidence.placement.physical();
         if !self.prune_live_rows_with_retained_evidence(
             &global_range,
             &mut state.lease.live_rows,
