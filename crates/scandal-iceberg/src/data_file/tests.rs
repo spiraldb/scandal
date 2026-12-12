@@ -13,7 +13,7 @@ use roaring::RoaringTreemap;
 use rustc_hash::FxHashMap;
 use scandal::compile::{Blueprint, ZoneStats};
 use scandal::format::FilePlan;
-use scandal::format::{FileFormat, ScanRequest};
+use scandal::format::{FileFormat, ScanRequest, ZoneGrain};
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
@@ -37,7 +37,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::{IcebergDataFile, IcebergDeletes, IcebergManifestEntry, PuffinDvLocation};
-use crate::{PosDeleteSource, PuffinDv};
+use crate::{IcebergTable, PosDeleteSource, PuffinDv};
 
 const ROWS: i64 = 1_000;
 const ROW_GROUP_ROWS: usize = 250;
@@ -432,5 +432,83 @@ fn summarize_answers_from_the_manifest_and_only_bounds_under_deletes() -> Vortex
         ask(&deleted, lower())?,
         Some(Scalar::from(0_i64).into_nullable())
     );
+    Ok(())
+}
+
+/// A table expands only the files its manifests keep: a file the manifest prunes costs no reads,
+/// neither its data nor its deletes, and is credited as a statically pruned zone; the table's
+/// files are its reorderable zones, answered from the manifests alone.
+#[test]
+fn table_prunes_files_by_manifest_without_reading_them() -> VortexResult<()> {
+    let format = parquet();
+    let bytes = data_file()?;
+    let dtype = table_dtype(&format, &bytes)?;
+    let dv = Bytes::from(PuffinDv::encode(&RoaringTreemap::from_iter([1_u64]))?);
+    let dv_spec = ObjectSpec::new(
+        ObjectIdentity::versioned("s3://tbl/dv.puffin", "v1"),
+        4,
+        None,
+        None,
+    );
+    let location = PuffinDvLocation {
+        object: dv_spec.clone(),
+        offset: 0,
+        length: u32::try_from(dv.len()).map_err(|e| vortex_err!("{e}"))?,
+    };
+    // The second file's manifest puts every id below zero, so `id >= 500` prunes it.
+    let negative = ZoneStats::from_raw_bounds(
+        Some(Scalar::from(-2 * ROWS)),
+        Some(Scalar::from(-ROWS - 1)),
+        Some(0),
+        None,
+        true,
+        &DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
+    );
+    let pruned_spec = ObjectSpec::new(
+        ObjectIdentity::versioned("s3://tbl/data/1.parquet", "v1"),
+        16,
+        None,
+        Some(bytes.len() as u64),
+    );
+    let kept = IcebergDataFile::new(
+        data_spec(&bytes),
+        manifest(),
+        dtype.clone(),
+        Arc::clone(&format),
+    );
+    let pruned = IcebergDataFile::new(
+        pruned_spec.clone(),
+        IcebergManifestEntry::new(ROWS as u64)
+            .with_column_bounds(FieldId(0), negative)
+            .with_deletes(IcebergDeletes::PuffinDv(location)),
+        dtype.clone(),
+        format,
+    );
+    let table = IcebergTable::new(dtype.clone(), vec![Arc::new(kept), Arc::new(pruned)]);
+
+    let mut store = Store::new();
+    let kept_obj = store.put(data_spec(&bytes), bytes.clone());
+    let pruned_obj = store.put(pruned_spec, bytes);
+    let dv_obj = store.put(dv_spec, dv);
+    let req = request(&dtype, 500);
+    let planned = store.plan(&table, &req)?;
+    // The pruned file, and the kept file's two row groups below 500.
+    assert_eq!(planned.static_zones_pruned, 3);
+    assert_eq!(
+        store.scan_ids(planned.plan, Arc::clone(&req.blueprint))?,
+        (500..ROWS).collect::<Vec<_>>()
+    );
+    assert!(store.gets(kept_obj) > 0);
+    assert_eq!((store.gets(pruned_obj), store.gets(dv_obj)), (0, 0));
+
+    let min = AggRequest::top_field(
+        &dtype,
+        FieldId(0),
+        Min.bind(NumericalAggregateOpts::default()),
+    )?;
+    let zones = table
+        .zone_aggregates(&[min], ZoneGrain::Reorderable)
+        .ok_or_else(|| vortex_err!("the manifests answer every file"))?;
+    assert_eq!(zones.rows.as_slice(), &[ROWS as u64, ROWS as u64]);
     Ok(())
 }
