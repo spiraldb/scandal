@@ -25,6 +25,7 @@
 mod directory;
 mod file_plan;
 mod index;
+mod parts;
 mod request;
 mod zones;
 
@@ -37,6 +38,8 @@ use vortex_error::VortexResult;
 pub use self::directory::{Directory, KeepOpened};
 pub use self::file_plan::FilePlan;
 pub use self::index::{IndexProbeCounters, IndexProbeCounts};
+pub use self::parts::PlanPart;
+pub(crate) use self::parts::expand_whole;
 pub use self::request::{OrderedScanHint, PrunedZones, ScanHints, ScanRequest, ZoneOrderHint};
 pub use self::zones::{FileZone, FileZones, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use crate::io::ObjectSpec;

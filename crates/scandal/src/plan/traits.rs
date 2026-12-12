@@ -35,7 +35,7 @@ pub use vortex_array::scalar_fn::{
 use vortex_array::{ArrayRef, Columnar, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::format::{ScanRequest, ZoneAnswers, ZoneGrain};
+use crate::format::{PlanPart, ScanRequest, ZoneAnswers, ZoneGrain};
 pub use vortex_expr::{
     ArrayExprExt, Expression, Lambda, ScalarFnExprExt, and, and_collect, bound, cast, checked_add,
     col, compare, compare_with_mode, eq, get_item, gt, gt_eq, is_not_null, lit, lt, lt_eq, mask,
@@ -1842,6 +1842,23 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
         request: &'a ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>>;
+
+    /// Plans the node for `request` like [`Self::expand`], as parts placed in the node's row
+    /// domain `0..row_count()`: their ranges partition it in row order, and their plans,
+    /// concatenated, are the node's plan. A host that addresses the node's rows (row addresses,
+    /// row-ranged indexes, sorted runs) asks for this instead of looking inside the node.
+    ///
+    /// A node of pieces it plans independently (an Iceberg table's data files) returns one part
+    /// per piece, at the prefix sums of their rows, an empty plan for each piece the request
+    /// prunes; rows within one part keep their storage order. The default is one part: the
+    /// node's whole plan. The domain is only as exact as [`Self::row_count`].
+    fn expand_parts<'a>(
+        &'a self,
+        request: &'a ScanRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
+        Box::pin(crate::format::expand_whole(self, request, io))
+    }
 
     /// Optional physical storage identity for KV caching (`None` disables KV cache on this lazy node).
     fn cache_identity(&self) -> Option<crate::cache::PlanCacheIdentity> {

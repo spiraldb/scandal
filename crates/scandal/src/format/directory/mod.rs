@@ -4,13 +4,13 @@
 use std::fmt;
 use std::sync::Arc;
 
+use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _, stream};
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::{FileFormat, FilePlan, ScanRequest};
-use crate::io::{IoScheduler, ObjectSpec};
+use crate::io::ObjectSpec;
 use crate::plan::{IoCx, LazyNode, Plan};
 
 /// Keeps the files a directory opens while the scan runs, so the host can hand them to later
@@ -176,72 +176,6 @@ impl LazyNode for UnopenedFile {
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.open_and_expand(request, io).boxed()
     }
-}
-
-impl Plan {
-    /// This plan with its lazy root, or each lazy child of its root concatenation, expanded for
-    /// `request` now, at most `concurrency` at a time, each on its own I/O session of `io`'s
-    /// scheduler; children that expand to no rows are dropped.
-    ///
-    /// For a host that wants every file planned before the scan starts (to split the plan
-    /// among partitions, say) rather than as workers reach each.
-    pub async fn expand_files(
-        self: &Arc<Self>,
-        request: &ScanRequest,
-        io: &mut IoCx<'_>,
-        concurrency: usize,
-    ) -> VortexResult<Arc<Self>> {
-        match self.as_ref() {
-            Self::Lazy(node) => node.expand(request, io).await,
-            Self::Concat {
-                dtype, children, ..
-            } => {
-                let scheduler = Arc::clone(io.scheduler());
-                let request = ScanRequest {
-                    deletes: None,
-                    ..request.clone()
-                };
-                let expanded: Vec<Arc<Self>> = stream::iter(children.iter().cloned())
-                    .map(|child| expand_child(child, request.clone(), Arc::clone(&scheduler)))
-                    .buffered(concurrency.max(1))
-                    .try_collect()
-                    .await?;
-                let mut children: Vec<Arc<Self>> = expanded
-                    .into_iter()
-                    .filter(|child| {
-                        child.row_count() > 0 || matches!(child.as_ref(), Self::Lazy(_))
-                    })
-                    .collect();
-                Ok(match children.len() {
-                    0 => Arc::new(Self::Empty {
-                        dtype: dtype.clone(),
-                    }),
-                    1 => children.remove(0),
-                    _ => Arc::new(Self::Concat {
-                        row_count: children.iter().map(|child| child.row_count()).sum(),
-                        dtype: children[0].dtype().clone(),
-                        children,
-                    }),
-                })
-            }
-            _ => Ok(Arc::clone(self)),
-        }
-    }
-}
-
-/// `child` expanded for `request` on its own session of `scheduler`, when lazy.
-async fn expand_child(
-    child: Arc<Plan>,
-    request: ScanRequest,
-    scheduler: Arc<IoScheduler>,
-) -> VortexResult<Arc<Plan>> {
-    let Plan::Lazy(node) = child.as_ref() else {
-        return Ok(child);
-    };
-    let scope = scheduler.scope();
-    let mut session = scheduler.session(&scope);
-    let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
-    node.expand(&request, &mut io).await
 }
 
 #[cfg(test)]
