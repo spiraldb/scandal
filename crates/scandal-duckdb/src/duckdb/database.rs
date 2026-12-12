@@ -13,10 +13,10 @@ use vortex::error::vortex_err;
 use crate::cpp;
 use crate::duckdb::connection::Connection;
 use crate::duckdb_try;
+use crate::formats::FormatRef;
+use crate::formats::TABLE_SCAN_FUNCTIONS;
+use crate::formats::TableFormat;
 use crate::lifetime_wrapper;
-use crate::table_scan::FormatRef;
-use crate::table_scan::TABLE_SCAN_FUNCTIONS;
-use crate::table_scan::TableFormat;
 
 lifetime_wrapper!(
     /// A DuckDB database instance.
@@ -130,13 +130,18 @@ impl Database {
 }
 
 impl DatabaseRef {
-    /// Registers `format` as a DuckDB table-scan function named `name`.
+    /// Registers a DuckDB table-scan function named `name` that reads its files through
+    /// `format`: a [`ScandalFormat`](crate::formats::ScandalFormat) or any
+    /// [`FileFormat`](scandal::format::FileFormat).
     ///
     /// DuckDB keeps the function, and so the format, for as long as the process runs, so the format
     /// is leaked: register each custom format once per database, not per query.
-    pub fn register_table_scan<F: TableFormat>(&self, name: &str, format: F) -> VortexResult<()> {
-        let format: &'static dyn TableFormat = Box::leak(Box::new(format));
-        self.register_format_ref(name, Box::leak(Box::new(format)))
+    pub fn register_table_scan(
+        &self,
+        name: &str,
+        format: impl Into<TableFormat>,
+    ) -> VortexResult<()> {
+        self.register_format_ref(name, Box::leak(Box::new(format.into())))
     }
 
     /// Registers the built-in table-scan functions, whose formats are statics.

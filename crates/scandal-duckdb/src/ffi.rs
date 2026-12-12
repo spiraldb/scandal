@@ -53,6 +53,8 @@ use crate::file_reader::reader_initialize;
 use crate::file_reader::reader_open;
 use crate::file_reader::reader_scan;
 use crate::file_reader::reader_try_initialize_scan;
+use crate::formats::FormatRef;
+use crate::formats::TableFormat;
 use crate::native_io::DuckDbReadTask;
 use crate::native_io::DuckDbTask;
 use crate::native_io::IoWait;
@@ -76,9 +78,7 @@ use crate::table_function::pushdown_unnest_filter;
 use crate::table_function::serialize;
 use crate::table_function::set_unnest_projected_subfields;
 use crate::table_function::to_string;
-use crate::table_scan::FormatRef;
 use crate::table_scan::TableBindState;
-use crate::table_scan::TableFormat;
 use crate::table_scan::TableGlobalState;
 use crate::table_scan::TableLocalState;
 use crate::table_scan::table_scan_bind;
@@ -709,7 +709,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_bind(
     error: *mut cpp::duckdb_vx_error,
 ) -> cpp::duckdb_vx_data {
     // SAFETY: registration passed a `FormatRef`, which is `'static`.
-    let format: FormatRef = unsafe { &*format.cast::<&'static dyn TableFormat>() };
+    let format: FormatRef = unsafe { &*format.cast::<TableFormat>() };
     let result = unsafe { BindResult::borrow_mut(result) };
     try_or_null(error, || {
         let paths = unsafe { utf8_strings(paths, path_lens, path_count) }?;

@@ -18,13 +18,13 @@ use parking_lot::Mutex;
 use prost::Message;
 use scandal::ScanEngineMode;
 use scandal::ScanV3SessionExt;
+use scandal::compile::Blueprint;
 use scandal::io::IoScheduler;
 use scandal::plan::AggRequest;
 use scandal::plan::Emit;
 use scandal::plan::UnnestNullHandling;
 use scandal::plan::UnnestSpec;
 use scandal::scan::ScanAggState;
-use scandal_vortex::VortexQueryPlan;
 use static_assertions::assert_impl_all;
 use tracing::debug;
 use vortex::aggregate_fn::DynAccumulator;
@@ -278,8 +278,9 @@ pub struct GlobalState {
     pub scan_v3: bool,
     /// Query-wide DuckDB FileSystem + async-task I/O driver shared across every file in a V3 scan.
     pub(crate) native_io: Option<DuckDbIo>,
-    /// Compiled Scan v3 blueprint and lowering hints built once per query in `init_global`.
-    pub(crate) v3_query_plan: Option<Arc<VortexQueryPlan>>,
+    /// The query's projection, filter and emit, compiled once per query in `init_global` and
+    /// planned against each file through its format.
+    pub(crate) v3_blueprint: Option<Arc<Blueprint>>,
     /// Configured DuckDB worker thread count for this query.
     pub(crate) max_threads: usize,
     /// Whether initialization probes the legacy layout pruning path.
@@ -567,7 +568,7 @@ pub(crate) fn init_global_with_scan_v3(
             Arc::new(reader),
         )
     });
-    let v3_query_plan = if scan_v3 {
+    let v3_blueprint = if scan_v3 {
         if let Some((unnest, list_path, elem_dtype, virtual_dtype, _)) = unnest_resolved {
             let elem_filter = and_collect(
                 unnest
@@ -585,17 +586,15 @@ pub(crate) fn init_global_with_scan_v3(
                 .with_null_handling(UnnestNullHandling::Drop)
                 .with_element_filter(elem_filter)
                 .with_post_filter(post_filter);
-            Some(Arc::new(VortexQueryPlan::compile_with_session(
+            Some(Arc::new(Blueprint::compile_emit_with_session(
                 filter.filter.clone(),
                 Emit::unnest(spec),
-                &bind_data.dtype,
                 &SESSION,
             )))
         } else if bind_data.aggregates.is_empty() {
-            Some(Arc::new(VortexQueryPlan::compile_project_with_session(
+            Some(Arc::new(Blueprint::compile_emit_with_session(
                 filter.filter.clone(),
-                projection.clone(),
-                &bind_data.dtype,
+                Emit::Project(projection.clone()),
                 &SESSION,
             )))
         } else {
@@ -622,10 +621,9 @@ pub(crate) fn init_global_with_scan_v3(
                     }
                 }
             }
-            Some(Arc::new(VortexQueryPlan::compile_with_session(
+            Some(Arc::new(Blueprint::compile_emit_with_session(
                 filter.filter.clone(),
                 Emit::Aggregate(agg_reqs),
-                &bind_data.dtype,
                 &SESSION,
             )))
         }
@@ -633,10 +631,10 @@ pub(crate) fn init_global_with_scan_v3(
         None
     };
     let mut agg_state = AggregateState::default();
-    if let Some(qp) = &v3_query_plan
-        && qp.blueprint().is_aggregate()
+    if let Some(blueprint) = &v3_blueprint
+        && blueprint.is_aggregate()
     {
-        agg_state.v3_agg_state = Some(ScanAggState::new(qp.blueprint().aggregates()));
+        agg_state.v3_agg_state = Some(ScanAggState::new(blueprint.aggregates()));
     }
     // For projections without input fields, the layout probe starts zone reads before V2
     // planning. Keep that overlap for V1/V2; V3 evaluates and caches zone proofs once per file
@@ -654,7 +652,7 @@ pub(crate) fn init_global_with_scan_v3(
         scan_v2,
         scan_v3,
         native_io,
-        v3_query_plan,
+        v3_blueprint,
         max_threads,
         layout_pruning,
     })
