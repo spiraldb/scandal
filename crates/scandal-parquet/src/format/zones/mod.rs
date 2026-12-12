@@ -2,17 +2,51 @@
 //! groups otherwise.
 
 use scandal::compile::ZoneStats;
-use scandal::format::{FileZone, FileZones, ZoneGrain};
-use scandal::plan::FieldId;
+use scandal::format::{FileZone, FileZones, ZoneAnswers, ZoneGrain};
+use scandal::plan::{AggRequest, FieldId};
 use vortex_array::dtype::DType;
 
 use super::ParquetFileMetadata;
 use crate::ParquetStatsExtractor;
 
+mod table;
 #[cfg(test)]
 mod tests;
 
 impl ParquetFileMetadata {
+    /// Answers `requests`, all over column `col`, at `grain`: from the column's zone table, with
+    /// the scalar [`FileZones::answer`] path for requests the table cannot answer.
+    pub(super) fn answer_zones(
+        &self,
+        col: FieldId,
+        requests: &[AggRequest],
+        grain: ZoneGrain,
+    ) -> Option<ZoneAnswers> {
+        let scalar = || {
+            let dtype = self.column_dtype(col)?;
+            self.column_zones(col, grain)?.answer(requests, &dtype).ok()
+        };
+        let Some(table) = self.zone_table(col, grain == ZoneGrain::Finest) else {
+            return scalar();
+        };
+        let Ok(columns) = table.answer(requests, &self.session) else {
+            return scalar();
+        };
+        if columns.iter().all(Option::is_some) {
+            return Some(table.into_answers(columns.into_iter().flatten().collect()));
+        }
+        let fallback = scalar()?;
+        if fallback.fine != table.fine() || fallback.rows.as_slice() != table.rows() {
+            return Some(fallback);
+        }
+        let columns = columns
+            .into_iter()
+            .zip(fallback.columns)
+            .map(|(column, scalar)| column.unwrap_or(scalar))
+            .collect();
+        Some(table.into_answers(columns))
+    }
+
     /// Column `col`'s zones at `grain`.
     pub(super) fn column_zones(&self, col: FieldId, grain: ZoneGrain) -> Option<FileZones> {
         let num_rgs = self.metadata().num_row_groups();

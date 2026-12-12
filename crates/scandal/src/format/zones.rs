@@ -1,16 +1,26 @@
-//! Per-zone aggregates a format answers at plan time, for engine rules that reason about zone
-//! order (sort elimination, top-k zone reordering).
+//! Per-zone aggregates a format answers at plan time, as a zone table: one array per question,
+//! one row per zone, so engine rules evaluate every zone at once.
 
+use std::ops::Range;
+
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
-use vortex_array::dtype::DType;
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::{BoolArray, ConstantArray, PrimitiveArray};
+use vortex_array::builders::builder_with_capacity_in;
+use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_buffer::{Buffer, BufferAllocatorRef};
+use vortex_error::{VortexResult, vortex_bail};
 
 use crate::compile::ZoneStats;
 use crate::plan::{AggRequest, FieldId, IsSortedDescending, UpperBound, ValueBound};
 
 /// Which zones a [`FileMetadata::zone_aggregates`](super::FileMetadata::zone_aggregates) answer
 /// covers.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ZoneGrain {
     /// The finest zones the format keeps statistics for, such as Parquet pages when every row
     /// group has a page index.
@@ -19,25 +29,118 @@ pub enum ZoneGrain {
     Reorderable,
 }
 
-/// A file's answers to per-zone aggregate requests over one column, zones in file order.
+/// A file's answers to per-zone aggregate requests over one column: a zone table with one row
+/// per zone, zones in file order.
 #[derive(Clone, Debug, Default)]
 pub struct ZoneAnswers {
-    /// One entry per zone, covering the file's rows in order.
-    pub zones: Vec<ZoneAnswer>,
+    /// Rows in each zone; together the zones cover the column's rows.
+    pub rows: Buffer<u64>,
+    /// One array per request, in request order, each `rows.len()` long and typed as the request's
+    /// [`AggRequest::return_dtype`] made nullable (an all-null bool column for a request with no
+    /// result over its input). A zone is null where metadata cannot prove its result.
+    /// Exact for every aggregate except bounds such as [`ValueBound`], which need only hold.
+    pub columns: Vec<ArrayRef>,
     /// The zones are finer than the format's default scan unit (Parquet pages rather than row
     /// groups), so an ordered scan relying on them must ask for
     /// [`OrderedScanHint::fine_zones`](super::OrderedScanHint::fine_zones).
     pub fine: bool,
 }
 
-/// One zone's answers.
-#[derive(Clone, Debug)]
-pub struct ZoneAnswer {
-    /// Rows in the zone.
-    pub rows: u64,
-    /// The result of each request, in request order; `None` where metadata cannot prove it.
-    /// Exact for every aggregate except bounds such as [`ValueBound`], which need only hold.
-    pub values: Vec<Option<Scalar>>,
+impl ZoneAnswers {
+    /// The number of zones.
+    #[must_use]
+    pub fn zone_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Each zone's row range within the column, in file order.
+    pub fn row_ranges(&self) -> impl Iterator<Item = Range<u64>> + '_ {
+        self.rows.iter().scan(0_u64, |start, &rows| {
+            let range = *start..start.saturating_add(rows);
+            *start = range.end;
+            Some(range)
+        })
+    }
+
+    /// The answers to count request `request` (such as `NullCount`), `None` per unproven zone.
+    /// A column that is not a count (a request with no result over its input) proves nothing.
+    pub fn counts(&self, request: usize, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<u64>>> {
+        let column = self.column(request)?;
+        if !matches!(column.dtype(), DType::Primitive(PType::U64, _)) {
+            return Ok(vec![None; column.len()]);
+        }
+        let mask = column.validity()?.execute_mask(column.len(), ctx)?;
+        let values = column.clone().execute::<PrimitiveArray>(ctx)?;
+        Ok(values
+            .as_slice::<u64>()
+            .iter()
+            .enumerate()
+            .map(|(zone, &count)| mask.value(zone).then_some(count))
+            .collect())
+    }
+
+    /// The answers to boolean request `request` (such as `IsSorted`), `None` per unproven zone.
+    pub fn flags(&self, request: usize, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<bool>>> {
+        let column = self.column(request)?;
+        if !matches!(column.dtype(), DType::Bool(_)) {
+            return Ok(vec![None; column.len()]);
+        }
+        let mask = column.validity()?.execute_mask(column.len(), ctx)?;
+        let bits = column.clone().execute::<BoolArray>(ctx)?.to_bit_buffer();
+        Ok((0..column.len())
+            .map(|zone| mask.value(zone).then(|| bits.value(zone)))
+            .collect())
+    }
+
+    /// The answer column of request `request`.
+    pub fn column(&self, request: usize) -> VortexResult<&ArrayRef> {
+        match self.columns.get(request) {
+            Some(column) if column.len() == self.rows.len() => Ok(column),
+            Some(column) => vortex_bail!(
+                "zone answer {request} has {} rows for {} zones",
+                column.len(),
+                self.rows.len()
+            ),
+            None => vortex_bail!("no zone answer for request {request}"),
+        }
+    }
+}
+
+/// Memoized [`ZoneAnswers`] of one file, keyed by the questions asked and their grain, so a
+/// format answers each distinct question set once per cached file.
+#[derive(Debug, Default)]
+pub struct ZoneAnswerCache {
+    answers: Mutex<FxHashMap<QuestionSet, Option<ZoneAnswers>>>,
+}
+
+/// The grain and per-request keys of one [`ZoneAnswerCache`] entry.
+type QuestionSet = (ZoneGrain, Vec<String>);
+
+impl ZoneAnswerCache {
+    /// The cached answers to `requests` at `grain`, computing them with `answer` on first ask.
+    /// Unanswerable question sets are cached too.
+    pub fn get_or_answer(
+        &self,
+        requests: &[AggRequest],
+        grain: ZoneGrain,
+        answer: impl FnOnce() -> Option<ZoneAnswers>,
+    ) -> Option<ZoneAnswers> {
+        let key = (grain, requests.iter().map(question_key).collect());
+        if let Some(hit) = self.answers.lock().get(&key) {
+            return hit.clone();
+        }
+        // Computed outside the lock: racing askers may both answer, and the first one is kept.
+        let answers = answer();
+        self.answers.lock().entry(key).or_insert(answers).clone()
+    }
+}
+
+/// A request's identity within one file: its input expression and aggregate with options.
+fn question_key(request: &AggRequest) -> String {
+    match &request.input {
+        Some(input) => format!("{input}|{}", request.func),
+        None => format!("*|{}", request.func),
+    }
 }
 
 /// One zone of one column as a format describes it, for formats that keep [`ZoneStats`].
@@ -63,33 +166,50 @@ pub struct FileZones {
 
 impl FileZones {
     /// Answers `requests` zone by zone; `dtype` is the column's type in the file.
-    #[must_use]
-    pub fn answer(&self, requests: &[AggRequest], dtype: &DType) -> ZoneAnswers {
-        ZoneAnswers {
-            zones: self
-                .zones
-                .iter()
-                .map(|zone| zone.answer(requests, dtype))
-                .collect(),
+    ///
+    /// This builds the table one zone at a time from scalar statistics: fine for the handful of
+    /// zones of a row-group-grained file, but formats with thousands of zones should build each
+    /// column straight from their stored statistics instead.
+    pub fn answer(&self, requests: &[AggRequest], dtype: &DType) -> VortexResult<ZoneAnswers> {
+        let columns = requests
+            .iter()
+            .map(|request| {
+                // An aggregate with no result over this input (such as `IsSorted` over a
+                // timestamp) proves nothing: an all-null flag column.
+                let Some(return_dtype) = request.return_dtype().map(|dt| dt.as_nullable()) else {
+                    return Ok(ConstantArray::new(
+                        Scalar::null(DType::Bool(Nullability::Nullable)),
+                        self.zones.len(),
+                    )
+                    .into_array());
+                };
+                let mut builder = builder_with_capacity_in(
+                    &return_dtype,
+                    self.zones.len(),
+                    BufferAllocatorRef::static_ref(),
+                );
+                for zone in &self.zones {
+                    match zone.answer(request, dtype) {
+                        Some(value) => builder.append_scalar(&value.cast(&return_dtype)?)?,
+                        None => builder.append_null(),
+                    }
+                }
+                Ok(builder.finish())
+            })
+            .collect::<VortexResult<_>>()?;
+        Ok(ZoneAnswers {
+            rows: self.zones.iter().map(|zone| zone.rows).collect(),
+            columns,
             fine: self.fine,
-        }
+        })
     }
 }
 
 impl FileZone {
-    /// Answers `requests` from this zone's statistics and proven order.
+    /// Answers `request` from this zone's statistics and proven order, `None` when they cannot
+    /// prove it.
     #[must_use]
-    pub fn answer(&self, requests: &[AggRequest], dtype: &DType) -> ZoneAnswer {
-        ZoneAnswer {
-            rows: self.rows,
-            values: requests
-                .iter()
-                .map(|request| self.answer_one(request, dtype))
-                .collect(),
-        }
-    }
-
-    fn answer_one(&self, request: &AggRequest, dtype: &DType) -> Option<Scalar> {
+    pub fn answer(&self, request: &AggRequest, dtype: &DType) -> Option<Scalar> {
         // A declared or proven order says nothing about where nulls sit, while `IsSorted` places
         // them first and `IsSortedDescending` last: claim it only when no zone row mixes the two.
         let nulls_placed = matches!(self.stats.null_count, Some(nc) if nc == 0 || nc == self.rows);

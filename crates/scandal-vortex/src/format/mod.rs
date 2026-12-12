@@ -7,6 +7,7 @@ mod summary;
 mod tests;
 mod zone_maps;
 mod zone_stats;
+mod zone_table;
 mod zones;
 
 use std::fmt;
@@ -18,7 +19,7 @@ use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use scandal::compile::CompiledConjunct;
 use scandal::format::{
-    FileFormat, FileMetadata, FilePlan, FileScanRequest, ZoneAnswers, ZoneGrain,
+    FileFormat, FileMetadata, FilePlan, FileScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain,
 };
 use scandal::io::ObjectId;
 use scandal::plan::{AggRequest, FieldId, IoCx, ScanQuery};
@@ -30,6 +31,7 @@ use vortex_file::Footer;
 use vortex_session::VortexSession;
 
 pub use self::zone_stats::{CachedVortexZoneBounds, VortexZoneStatEntry};
+use self::zone_table::VortexZoneTable;
 use crate::{DecodedZoneStatsCache, VortexPlanBuilder};
 
 /// The Vortex file format.
@@ -74,6 +76,8 @@ pub struct VortexFileMetadata {
     footer: Footer,
     zone_segments: Arc<FxHashMap<u32, BufferHandle>>,
     zone_bounds: RwLock<CachedVortexZoneBounds>,
+    zone_tables: RwLock<FxHashMap<FieldId, Option<Arc<VortexZoneTable>>>>,
+    zone_answers: ZoneAnswerCache,
     zone_stats: Arc<DecodedZoneStatsCache>,
     session: VortexSession,
 }
@@ -123,6 +127,8 @@ impl VortexFileMetadata {
             footer,
             zone_segments: Arc::new(zone_segments),
             zone_bounds: RwLock::new(FxHashMap::default()),
+            zone_tables: RwLock::new(FxHashMap::default()),
+            zone_answers: ZoneAnswerCache::default(),
             zone_stats: Arc::new(DecodedZoneStatsCache::new()),
             session,
         }
@@ -160,10 +166,11 @@ impl FileMetadata for VortexFileMetadata {
         self.summarize_from_footer(request)
     }
 
-    fn zone_aggregates(&self, requests: &[AggRequest], _grain: ZoneGrain) -> Option<ZoneAnswers> {
-        let col = AggRequest::shared_top_field(requests)?;
-        let dtype = self.column_dtype(col)?;
-        Some(self.column_zones(col)?.answer(requests, &dtype))
+    fn zone_aggregates(&self, requests: &[AggRequest], grain: ZoneGrain) -> Option<ZoneAnswers> {
+        // Vortex keeps one zone grain per column, so both grains get the same answers.
+        self.zone_answers.get_or_answer(requests, grain, || {
+            self.answer_zones(requests).ok().flatten()
+        })
     }
 
     fn plan<'a>(

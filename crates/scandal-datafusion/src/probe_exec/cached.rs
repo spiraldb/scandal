@@ -4,13 +4,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use datafusion::common::Result as DFResult;
-use scandal::compile::Blueprint;
+use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::format::{FileMetadata, FileScanRequest, OrderedScanHint, ScanHints};
 use scandal::io::{IoScheduler, ObjectId};
 use scandal::kernel::{ProbeKey, SortDirection, ZoneKeySpan};
 use scandal::plan::{ColMask, IoCx};
 use scandal::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode};
 use scandal_tokio::SharedIoPump;
+use vortex_array::ExecutionCtx;
 
 use super::{ScandalSortedProbeExec, slice_and_rebase_spans};
 use crate::provider::{drive_with_pump, vortex_to_df_err};
@@ -54,7 +55,8 @@ impl ScandalSortedProbeExec {
             .await
             .map_err(vortex_to_df_err)?
             .plan;
-        let spans = ZoneKeySpan::<K>::for_file(file, key, self.sort_order);
+        let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+        let spans = ZoneKeySpan::<K>::for_file(file, key, self.sort_order, &mut ctx);
         // An anti-join emits every row, so only a semi-join weighs zones by its keys.
         let candidates: Option<Vec<Range<u64>>> = spans
             .as_ref()

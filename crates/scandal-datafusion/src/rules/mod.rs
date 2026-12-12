@@ -17,6 +17,7 @@
 pub mod runtime_bloom;
 pub mod sort_elim;
 pub mod topk_probe;
+mod zone_order;
 
 use std::sync::Arc;
 

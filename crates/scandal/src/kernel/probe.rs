@@ -13,14 +13,15 @@ use std::sync::Arc;
 
 use alp::{ALPFloat, Exponents};
 use fsst::{Decompressor, ESCAPE_CODE as FSST_ESCAPE_CODE, Symbol};
-use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::varbinview::build_views::{MAX_BUFFER_LEN, build_views};
-use vortex_array::dtype::{DType, Nullability};
+use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
+use vortex_array::dtype::{DType, NativePType, Nullability};
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_array::validity::Validity;
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::{ByteBuffer, ByteBufferMut};
-use vortex_error::{VortexResult, vortex_ensure};
+use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
 use crate::kernel::gallop::ZoneGallop;
@@ -297,6 +298,16 @@ pub trait ProbeKey: Clone + fmt::Debug + KeyEncode {
     /// Converts a zone-map boundary `Scalar` into `Self` (`None` if null or incompatible).
     fn from_scalar(s: &Scalar) -> Option<Self>;
 
+    /// Converts every element of `column` into `Self` (`None` where null or incompatible).
+    ///
+    /// The default goes element by element through [`Self::from_scalar`]; keys with a native
+    /// array layout read the canonical array directly.
+    fn from_column(column: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<Self>>> {
+        (0..column.len())
+            .map(|idx| Ok(Self::from_scalar(&column.execute_scalar(idx, ctx)?)))
+            .collect()
+    }
+
     /// Borrows raw `vortex-row` composite key bytes without allocation when `Self` is `RowKey`.
     #[inline]
     fn as_row_key_bytes(&self) -> Option<&[u8]> {
@@ -316,6 +327,18 @@ macro_rules! impl_int_probe_key {
                 let pv = s.as_primitive_opt()?.pvalue()?;
                 let f: fn(PValue) -> Option<$t> = $extract;
                 f(pv)
+            }
+
+            fn from_column(
+                column: &ArrayRef,
+                ctx: &mut ExecutionCtx,
+            ) -> VortexResult<Vec<Option<Self>>> {
+                match native_column::<$t>(column, ctx)? {
+                    Some(values) => Ok(values),
+                    None => (0..column.len())
+                        .map(|idx| Ok(Self::from_scalar(&column.execute_scalar(idx, ctx)?)))
+                        .collect(),
+                }
             }
         }
     };
@@ -367,6 +390,15 @@ impl ProbeKey for f32 {
             _ => None,
         }
     }
+
+    fn from_column(column: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<Self>>> {
+        match native_column::<Self>(column, ctx)? {
+            Some(values) => Ok(values),
+            None => (0..column.len())
+                .map(|idx| Ok(Self::from_scalar(&column.execute_scalar(idx, ctx)?)))
+                .collect(),
+        }
+    }
 }
 
 impl ProbeKey for f64 {
@@ -382,6 +414,15 @@ impl ProbeKey for f64 {
             _ => None,
         }
     }
+
+    fn from_column(column: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<Self>>> {
+        match native_column::<Self>(column, ctx)? {
+            Some(values) => Ok(values),
+            None => (0..column.len())
+                .map(|idx| Ok(Self::from_scalar(&column.execute_scalar(idx, ctx)?)))
+                .collect(),
+        }
+    }
 }
 
 impl ProbeKey for String {
@@ -393,6 +434,14 @@ impl ProbeKey for String {
     fn from_scalar(s: &Scalar) -> Option<Self> {
         let utf8 = s.as_utf8_opt()?;
         utf8.value().map(|v| v.as_str().to_owned())
+    }
+
+    fn from_column(column: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<Self>>> {
+        bytes_column(column, ctx, |bytes| {
+            std::str::from_utf8(bytes)
+                .map(str::to_owned)
+                .map_err(|e| vortex_err!("invalid UTF-8 in key column: {e}"))
+        })
     }
 }
 
@@ -409,6 +458,47 @@ impl ProbeKey for Vec<u8> {
         let utf8 = s.as_utf8_opt()?;
         utf8.value().map(|v| v.as_bytes().to_vec())
     }
+
+    fn from_column(column: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<Self>>> {
+        bytes_column(column, ctx, |bytes| Ok(bytes.to_vec()))
+    }
+}
+
+/// `column`'s values as `T`, or `None` when it is not a primitive array of exactly `T`.
+fn native_column<T: NativePType>(
+    column: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<Vec<Option<T>>>> {
+    if !matches!(column.dtype(), DType::Primitive(ptype, _) if *ptype == T::PTYPE) {
+        return Ok(None);
+    }
+    let mask = column.validity()?.execute_mask(column.len(), ctx)?;
+    let values = column.clone().execute::<PrimitiveArray>(ctx)?;
+    Ok(Some(
+        values
+            .as_slice::<T>()
+            .iter()
+            .enumerate()
+            .map(|(idx, &v)| mask.value(idx).then_some(v))
+            .collect(),
+    ))
+}
+
+/// `column`'s UTF-8 or binary values, each converted by `convert`.
+fn bytes_column<K>(
+    column: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+    convert: impl Fn(&[u8]) -> VortexResult<K>,
+) -> VortexResult<Vec<Option<K>>> {
+    let mask = column.validity()?.execute_mask(column.len(), ctx)?;
+    let views = column.clone().execute::<VarBinViewArray>(ctx)?;
+    (0..column.len())
+        .map(|idx| {
+            mask.value(idx)
+                .then(|| convert(views.bytes_at(idx).as_slice()))
+                .transpose()
+        })
+        .collect()
 }
 
 /// Optional null-span descriptor within a sorted leaf chunk of length `row_count`.

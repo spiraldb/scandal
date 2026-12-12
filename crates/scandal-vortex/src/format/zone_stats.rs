@@ -309,7 +309,7 @@ impl BoundKey {
     }
 }
 
-fn canonical_stat(
+pub(super) fn canonical_stat(
     stats: &StructArray,
     stat: Stat,
     ctx: &mut ExecutionCtx,
@@ -329,7 +329,7 @@ fn canonical_stat(
 
 /// The canonical column of the first stats field whose name starts with `prefix`, for aggregates
 /// whose name carries their options.
-fn canonical_prefixed(
+pub(super) fn canonical_prefixed(
     stats: &StructArray,
     prefix: &str,
     ctx: &mut ExecutionCtx,
@@ -346,7 +346,7 @@ fn canonical_prefixed(
     }
 }
 
-fn canonical_field(
+pub(super) fn canonical_field(
     stats: &StructArray,
     name: &str,
     ctx: &mut ExecutionCtx,

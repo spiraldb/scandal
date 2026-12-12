@@ -8,17 +8,18 @@ use std::task::Poll;
 use rustc_hash::FxHashMap;
 use scandal::io::{ByteRead, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::plan::{FieldId, IoCx};
-use vortex_array::VortexSessionExecute as _;
 use vortex_array::arrays::StructArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::serde::SerializedArray;
+use vortex_array::{ExecutionCtx, VortexSessionExecute as _};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_file::Footer;
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::zoned::Zoned;
 
+use super::zone_table::VortexZoneTable;
 use super::{VortexFileMetadata, VortexZoneStatEntry};
 
 /// A column's zone length and one statistics entry per zone.
@@ -157,6 +158,50 @@ impl VortexFileMetadata {
         map: &ZoneMap,
         handle: BufferHandle,
     ) -> VortexResult<Arc<[VortexZoneStatEntry]>> {
+        let mut ctx = self.session.create_execution_ctx();
+        let stats = self.decode_stats_table(map, handle, &mut ctx)?;
+        let entries =
+            VortexZoneStatEntry::decode_all(&stats, map.zones, &map.column_dtype, &mut ctx)?;
+        Ok(Arc::from(entries))
+    }
+
+    /// Column `col`'s prefetched zone map as a canonical zone table, decoded on first use and
+    /// kept; `None` when the column has no usable, prefetched zone map.
+    pub(super) fn prefetched_zone_table(&self, col: FieldId) -> Option<Arc<VortexZoneTable>> {
+        if let Some(cached) = self.zone_tables.read().get(&col) {
+            return cached.clone();
+        }
+        let table = self.decode_zone_table(col).ok().flatten().map(Arc::new);
+        self.zone_tables.write().entry(col).or_insert(table).clone()
+    }
+
+    fn decode_zone_table(&self, col: FieldId) -> VortexResult<Option<VortexZoneTable>> {
+        let Some(map) = self.locate_zone_map(col)? else {
+            return Ok(None);
+        };
+        let Some(handle) = self.zone_segments.get(&map.segment).cloned() else {
+            return Ok(None);
+        };
+        let mut ctx = self.session.create_execution_ctx();
+        let stats = self.decode_stats_table(&map, handle, &mut ctx)?;
+        VortexZoneTable::new(
+            &stats,
+            map.zone_len,
+            self.footer.layout().row_count(),
+            map.column_dtype,
+            self.file_proven_sorted(col),
+            &mut ctx,
+        )
+        .map(Some)
+    }
+
+    /// The zone map's stats table: one field per statistic, one row per zone.
+    fn decode_stats_table(
+        &self,
+        map: &ZoneMap,
+        handle: BufferHandle,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<StructArray> {
         let flat = map
             .stats_layout
             .as_opt::<Flat>()
@@ -171,11 +216,7 @@ impl VortexFileMetadata {
             flat.array_ctx(),
             &self.session,
         )?;
-        let mut ctx = self.session.create_execution_ctx();
-        let stats = array.execute::<StructArray>(&mut ctx)?;
-        let entries =
-            VortexZoneStatEntry::decode_all(&stats, map.zones, &map.column_dtype, &mut ctx)?;
-        Ok(Arc::from(entries))
+        array.execute::<StructArray>(ctx)
     }
 
     /// Reads the zone-map segment of every zoned top-level column in one batch.

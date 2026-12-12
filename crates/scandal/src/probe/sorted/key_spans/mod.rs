@@ -5,10 +5,12 @@
 
 use std::ops::Range;
 
+use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions};
 use vortex_array::scalar::Scalar;
+use vortex_error::VortexResult;
 
 use crate::format::{FileMetadata, ZoneAnswers, ZoneGrain};
 use crate::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
@@ -32,10 +34,11 @@ impl<K: ProbeKey> ZoneKeySpan<K> {
         file: &dyn FileMetadata,
         key: FieldId,
         order: SortOrder,
+        ctx: &mut ExecutionCtx,
     ) -> Option<ZoneKeySpans<K>> {
         let requests = Self::questions(file, key)?;
         let answers = file.zone_aggregates(&requests, ZoneGrain::Finest)?;
-        Self::from_answers(&answers, order)
+        Self::from_answers(&answers, order, ctx).ok().flatten()
     }
 
     /// The questions [`Self::from_answers`] reads: lower bound, upper bound, null count, and for
@@ -58,44 +61,68 @@ impl<K: ProbeKey> ZoneKeySpan<K> {
     }
 
     /// Spans from answers to [`Self::questions`], each zone's bounds put in `order`; `None` when
-    /// a zone with non-null keys lacks either bound or may hold `NaN`, which no bound covers.
-    #[must_use]
-    pub fn from_answers(answers: &ZoneAnswers, order: SortOrder) -> Option<ZoneKeySpans<K>> {
-        let mut start = 0_u64;
-        let mut spans = Vec::with_capacity(answers.zones.len());
-        for zone in &answers.zones {
-            let end = start.saturating_add(zone.rows);
-            if zone.rows > 0 {
-                let value = |idx: usize| zone.values.get(idx).and_then(Option::as_ref);
-                let nulls = value(NULLS).and_then(scalar_u64);
-                let asked_nans = zone.values.len() > NANS;
-                if asked_nans && value(NANS).and_then(scalar_u64) != Some(0) {
-                    return None;
-                }
-                let span = if nulls == Some(zone.rows) {
-                    Self::NullOnly
-                } else {
-                    let mut min = K::from_scalar(value(LOWER)?)?;
-                    let mut max = K::from_scalar(value(UPPER)?)?;
-                    if min.cmp_order(&max, order).is_gt() {
-                        std::mem::swap(&mut min, &mut max);
-                    }
-                    Self::Bounded {
-                        min,
-                        max,
-                        has_nulls: nulls != Some(0),
-                    }
-                };
-                spans.push((start..end, span));
+    /// a zone with non-null keys lacks either bound. A zone that may hold `NaN`, which no bound
+    /// covers, has its span stretched to `NaN`.
+    pub fn from_answers(
+        answers: &ZoneAnswers,
+        order: SortOrder,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ZoneKeySpans<K>>> {
+        let lower = K::from_column(answers.column(LOWER)?, ctx)?;
+        let upper = K::from_column(answers.column(UPPER)?, ctx)?;
+        let nulls = answers.counts(NULLS, ctx)?;
+        let nans = match answers.columns.len() > NANS {
+            true => Some(answers.counts(NANS, ctx)?),
+            false => None,
+        };
+        let nan = nans
+            .is_some()
+            .then(|| K::from_scalar(&Scalar::from(f64::NAN)))
+            .flatten();
+        let mut spans = Vec::with_capacity(answers.zone_count());
+        let zones = answers
+            .row_ranges()
+            .zip(lower)
+            .zip(upper)
+            .zip(nulls)
+            .enumerate();
+        for (zone, (((range, lo), hi), nulls)) in zones {
+            let rows = range.end - range.start;
+            if rows == 0 {
+                continue;
             }
-            start = end;
+            if nulls == Some(rows) {
+                spans.push((range, Self::NullOnly));
+                continue;
+            }
+            let (Some(lo), Some(hi)) = (lo, hi) else {
+                return Ok(None);
+            };
+            let (mut min, mut max) = match lo.cmp_order(&hi, order).is_gt() {
+                true => (hi, lo),
+                false => (lo, hi),
+            };
+            if nans.as_ref().is_some_and(|nans| nans[zone] != Some(0)) {
+                let Some(nan) = &nan else {
+                    return Ok(None);
+                };
+                if nan.cmp_order(&min, order).is_lt() {
+                    min = nan.clone();
+                } else if nan.cmp_order(&max, order).is_gt() {
+                    max = nan.clone();
+                }
+            }
+            spans.push((
+                range,
+                Self::Bounded {
+                    min,
+                    max,
+                    has_nulls: nulls != Some(0),
+                },
+            ));
         }
-        Some(spans)
+        Ok(Some(spans))
     }
-}
-
-fn scalar_u64(scalar: &Scalar) -> Option<u64> {
-    scalar.as_primitive_opt()?.as_opt::<u64>().flatten()
 }
 
 impl<K: ProbeKey> ZoneKeySpan<K> {

@@ -12,7 +12,7 @@ mod summary;
 mod zones;
 
 use scandal::format::{
-    FileFormat, FileMetadata, FilePlan, FileScanRequest, ZoneAnswers, ZoneGrain,
+    FileFormat, FileMetadata, FilePlan, FileScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain,
 };
 use scandal::io::ObjectId;
 use scandal::plan::{AggRequest, ColMask, FieldId, FieldMask, FieldPath, IoCx};
@@ -73,6 +73,8 @@ pub struct ParquetFileMetadata {
     file_len: u64,
     row_count: u64,
     session: VortexSession,
+    /// Zone answers already computed, shared by clones.
+    zone_answers: Arc<ZoneAnswerCache>,
 }
 
 impl ParquetFileMetadata {
@@ -107,6 +109,7 @@ impl ParquetFileMetadata {
             file_len,
             row_count,
             session,
+            zone_answers: Arc::default(),
         })
     }
 
@@ -320,8 +323,8 @@ impl FileMetadata for ParquetFileMetadata {
 
     fn zone_aggregates(&self, requests: &[AggRequest], grain: ZoneGrain) -> Option<ZoneAnswers> {
         let col = AggRequest::shared_top_field(requests)?;
-        let dtype = self.column_dtype(col)?;
-        Some(self.column_zones(col, grain)?.answer(requests, &dtype))
+        self.zone_answers
+            .get_or_answer(requests, grain, || self.answer_zones(col, requests, grain))
     }
 
     fn plan<'a>(

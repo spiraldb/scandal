@@ -33,7 +33,7 @@ use vortex_error::VortexResult;
 
 pub use self::index::{IndexProbeCounters, IndexProbeCounts};
 pub use self::request::{FileScanRequest, OrderedScanHint, ScanHints, ZoneOrderHint};
-pub use self::zones::{FileZone, FileZones, ZoneAnswer, ZoneAnswers, ZoneGrain};
+pub use self::zones::{FileZone, FileZones, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use crate::io::ObjectId;
 use crate::plan::{AggRequest, FieldId, IoCx, Plan};
 
@@ -72,8 +72,12 @@ pub trait FileMetadata: Send + Sync + fmt::Debug + 'static {
         false
     }
 
-    /// Answers `requests` zone by zone at `grain`: each zone's exact result of each request, or
-    /// `None` when the metadata cannot describe every zone.
+    /// Answers `requests` zone by zone at `grain` as a zone table: one array per request, one
+    /// row per zone, or `None` when the metadata cannot describe every zone.
+    ///
+    /// Consumers evaluate every zone at once, so formats with many zones should build each
+    /// column straight from their stored statistics (no per-zone scalars) and memoize answers
+    /// in a [`ZoneAnswerCache`].
     ///
     /// Every request must aggregate the same top-level column (see
     /// [`AggRequest::shared_top_field`]); the zones partition that column's rows, and a format
