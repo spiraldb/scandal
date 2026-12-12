@@ -10,6 +10,7 @@ mod chunk_deletes;
 mod is_sorted_desc;
 mod runs;
 mod value_bound;
+mod work_units;
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;

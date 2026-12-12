@@ -1062,7 +1062,6 @@ mod tests {
     use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutPayload};
     use parquet::arrow::ArrowWriter;
     use scandal::cache::{MemoryKvCache, PlanCacheIdentity, ScanKvCache};
-    use scandal::plan::Plan;
     use tempfile::NamedTempFile;
 
     use super::{
@@ -1071,18 +1070,6 @@ mod tests {
     };
     use crate::exec::ScandalExec;
     use crate::formats::ScandalFormat;
-
-    fn collect_cache_identities(plan: &Arc<Plan>, out: &mut Vec<PlanCacheIdentity>) {
-        if let Some(id) = plan.cache_identity() {
-            out.push(id);
-            return;
-        }
-        if let Plan::Concat { children, .. } = plan.as_ref() {
-            for child in children {
-                collect_cache_identities(child, out);
-            }
-        }
-    }
 
     #[test]
     fn object_identity_from_meta_and_local_metadata_carry_version_tokens()
@@ -1200,10 +1187,11 @@ mod tests {
         assert!(Arc::ptr_eq(attached_kv, &kv));
 
         let opened = scandal_exec.open_plan_with_zone_cols(&[], false).await?;
-        let mut ids = Vec::new();
-        for part in &opened.parts {
-            collect_cache_identities(part, &mut ids);
-        }
+        let ids: Vec<PlanCacheIdentity> = opened
+            .parts
+            .iter()
+            .filter_map(|part| part.cache_identity())
+            .collect();
         assert!(
             !ids.is_empty(),
             "lowered Parquet plan from ScandalExec must carry PlanCacheIdentity"

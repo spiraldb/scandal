@@ -21,6 +21,8 @@ use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use scandal::compile::ZoneStats;
 use scandal::plan::{FieldId, Plan, SortOrder};
+#[cfg(feature = "probe")]
+use scandal_datafusion::ScandalSortedProbeExec;
 use scandal_datafusion::{
     IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation, ScandalExec, ScandalFormat,
     ScandalObjectEntry, ScandalProbeHydrateExec, ScandalTableConfig, ScandalTableProvider,
@@ -361,8 +363,6 @@ async fn top_k_by_row_address() -> VortexResult<()> {
 #[cfg(feature = "probe")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sorted_probe_runs_per_file() -> VortexResult<()> {
-    use scandal_datafusion::ScandalSortedProbeExec;
-
     let fixture = Fixture::new().await?;
     // Keys in one zone of each file, and one in no file.
     let keys: Vec<i64> = vec![100, 101, 5_000, ROWS + 7_000, ROWS + 7_001, 10 * ROWS];
@@ -478,8 +478,6 @@ fn top_rows(file: i64, n: usize) -> Vec<u64> {
 #[cfg(feature = "probe")]
 #[tokio::test(flavor = "multi_thread")]
 async fn deletion_vectors_keep_row_addressed_features_off() -> VortexResult<()> {
-    use scandal_datafusion::ScandalSortedProbeExec;
-
     let deleted = top_rows(1, 5);
     let fixture = Fixture::new().await?.with_deletes(1, &deleted).await?;
 

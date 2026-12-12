@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering;
 
 use scandal::budget::SegmentBudget;
 use scandal::plan::LazyNode;
-use scandal::format::ScanRequest;
+use scandal::format::{PrunedZones, ScanRequest};
 use scandal::io::IoLimits;
 use scandal::plan::IoCx;
 use scandal::plan::Plan;
@@ -109,50 +109,6 @@ pub(crate) fn default_io_limits(is_remote: bool) -> IoLimits {
     }
 }
 
-/// Upper-bound parallel work-unit count of `plan`, inspecting through root `Plan::Indexed` and
-/// `Plan::Deleted` wrappers so zone-pruned scans do not appear single-unit before scouting.
-fn plan_unit_hint(plan: &Plan) -> usize {
-    match plan {
-        Plan::Sequence(seq) => seq.len(),
-        Plan::Concat { children, .. } => children.len(),
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => plan_unit_hint(data),
-        Plan::Empty { .. } => 0,
-        Plan::Lazy(_) => 1,
-        Plan::Struct { .. }
-        | Plan::List { .. }
-        | Plan::Dict { .. }
-        | Plan::Nested(_)
-        | Plan::Leaf(_) => usize::from(plan.row_count() > 0),
-    }
-}
-
-/// Returns `true` when `plan` contains a root or wrapped `Plan::Lazy` node whose final work-unit
-/// count is only discovered after expansion.
-fn contains_lazy(plan: &Plan) -> bool {
-    match plan {
-        Plan::Lazy(_) => true,
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => contains_lazy(data),
-        Plan::Concat { children, .. } => children.iter().any(|child| contains_lazy(child)),
-        Plan::Sequence(_)
-        | Plan::Struct { .. }
-        | Plan::List { .. }
-        | Plan::Dict { .. }
-        | Plan::Nested(_)
-        | Plan::Leaf(_)
-        | Plan::Empty { .. } => false,
-    }
-}
-
-/// Returns `true` when `Scan::open_with_scheduler` places `plan` directly into a `ConcatRun`
-/// without an initial root `Scout`.
-fn starts_expanded_on_frontier(plan: &Plan) -> bool {
-    match plan {
-        Plan::Sequence(seq) => seq.len() > 1,
-        Plan::Concat { children, .. } => children.len() > 1,
-        _ => false,
-    }
-}
-
 /// One file's V3 scan, shared cooperatively across DuckDB worker threads scanning the file and
 /// reading through the query's [`DuckDbIo`] (`FileSystem` + DuckDB async tasks).
 pub(crate) struct V3FileScan {
@@ -208,7 +164,9 @@ impl V3FileScan {
             }
         };
         let registered_object = io.register_object(file_spec(path));
-        let request = Arc::new(request);
+        // The zones the file prunes as it is planned here count in the scan's telemetry, with
+        // those any node it leaves lazy prunes later.
+        let request = Arc::new(request.with_pruned(Arc::new(PrunedZones::default())));
         // The file is planned now, unless the scan folds it from its metadata alone.
         let plan = if request.folds_from(metadata.as_ref()) {
             Arc::new(Plan::Lazy(metadata))
@@ -221,11 +179,11 @@ impl V3FileScan {
         };
 
         let max_workers = max_threads.max(1);
-        let has_lazy = contains_lazy(&plan);
+        let has_lazy = plan.has_lazy_nodes();
         let initial_unit_hint = if total_rows == 0 {
             0
         } else {
-            plan_unit_hint(&plan).max(1)
+            plan.work_units().max(1)
         };
         let expected_workers = if has_lazy {
             max_workers
@@ -233,7 +191,7 @@ impl V3FileScan {
             initial_unit_hint.min(max_workers).max(1)
         };
         let scout_expanded =
-            !has_lazy && (starts_expanded_on_frontier(&plan) || initial_unit_hint <= 1);
+            !has_lazy && (plan.starts_fanned_out() || initial_unit_hint <= 1);
 
         let scan = Arc::new(
             Scan::open_with_scheduler(
@@ -440,10 +398,7 @@ impl V3TableScan {
         request: Arc<ScanRequest>,
         expected_workers: usize,
     ) -> Self {
-        let initial_units = match plan.as_ref() {
-            Plan::Concat { children, .. } => children.len().max(1),
-            _ => 1,
-        };
+        let initial_units = plan.work_units().max(1);
         let scan = Arc::new(
             Scan::open_with_scheduler(
                 plan,
@@ -566,7 +521,6 @@ mod tests {
 
     use super::V3FileScan;
     use super::V3TableScan;
-    use super::contains_lazy;
     use super::default_io_limits;
     use super::default_segment_budget;
     use super::is_remote_path;
@@ -910,7 +864,7 @@ mod tests {
         let lazy_node =
             vortex_file_node(&path, file.footer(), &*file.scan_file().segments).unwrap();
         let lazy_plan = Arc::new(Plan::Lazy(lazy_node));
-        assert!(contains_lazy(&lazy_plan));
+        assert!(lazy_plan.has_lazy_nodes());
         let scan = Arc::new(
             Scan::open_with_scheduler(
                 lazy_plan,

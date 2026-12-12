@@ -987,12 +987,6 @@ impl Scan {
         telemetry
     }
 
-    /// The request the scan runs.
-    #[must_use]
-    pub fn request(&self) -> &Arc<ScanRequest> {
-        &self.request
-    }
-
     /// Returns the shared `IoScheduler`.
     #[must_use]
     pub fn scheduler(&self) -> &Arc<IoScheduler> {
