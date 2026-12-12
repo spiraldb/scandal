@@ -3,8 +3,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::budget::SegmentPermit;
 use crate::io::object::{ObjectId, ObjectIdentity};
-use crate::io::types::{MemoryPlacement, Priority};
+use crate::io::types::Priority;
 
 use super::{IoScheduler, ObjectShard};
 
@@ -95,15 +96,7 @@ impl ReadSlots {
 #[must_use]
 pub(super) struct ReadCharge {
     pub(super) bytes: usize,
-    pub(super) reserved: Option<MemoryPlacement>,
-}
-
-impl ReadCharge {
-    pub(super) fn refund(self, scheduler: &IoScheduler) {
-        if let (Some(placement), Some(budget)) = (self.reserved, &scheduler.budget) {
-            budget.release_for(self.bytes, placement);
-        }
-    }
+    pub(super) _permit: Option<SegmentPermit>,
 }
 
 /// Owned by exactly one live group or retired read. No reference back to the
@@ -121,9 +114,7 @@ impl ReadReservation {
             .0
             .fetch_sub(self.charge.bytes, Ordering::AcqRel);
         scheduler.in_flight_reads.0.fetch_sub(1, Ordering::AcqRel);
-        let owner = self.slots.release(scheduler);
-        self.charge.refund(scheduler);
-        owner
+        self.slots.release(scheduler)
     }
 }
 

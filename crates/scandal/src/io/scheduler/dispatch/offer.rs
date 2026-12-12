@@ -1,0 +1,253 @@
+//! A candidate physical read is a reversible decision. Forming one takes a
+//! single seed off its queue. Its demand entry stays visible to subscribers
+//! until the offer commits, becomes stale, or returns its place in the queue.
+
+use vortex_error::VortexError;
+
+use crate::budget::segment_budget::Transfer;
+use crate::budget::{SegmentBudget, SegmentPermit};
+use crate::io::session::SessionId;
+use crate::io::types::{
+    ByteRead, CoalesceConfig, MemoryPlacement, PhysicalRead, PhysicalReadId, Priority,
+};
+
+use super::super::demand::{Demand, DemandKey, EntryState, InFlightGroup};
+use super::super::reservation::{ReadCharge, ReadReservation};
+use super::super::{IoScheduler, ObjectShard};
+
+#[derive(Clone, Copy)]
+pub(super) struct Seed {
+    pub key: DemandKey,
+    pub priority: Priority,
+    sequence: u64,
+    position: usize,
+}
+
+impl Seed {
+    fn is_current(self, demand: &Demand) -> bool {
+        demand.entries.get(&self.key).is_some_and(|entry| matches!(
+            entry.state, EntryState::Wanted { seed_key: Some(token) } if token == (self.priority, self.sequence)
+        ))
+    }
+
+    /// An upgrade, another dispatch, or cancellation may have consumed this
+    /// ticket while the executor was obtaining memory.
+    pub fn restore(self, demand: &mut Demand) {
+        if self.is_current(demand) {
+            let queue = &mut demand.seeds[self.priority as usize];
+            queue.insert(self.position.min(queue.len()), (self.sequence, self.key));
+        }
+    }
+
+    pub fn decline_hint(self, demand: &mut Demand) {
+        if let Some(entry) = demand.entries.get_mut(&self.key) {
+            debug_assert!(entry.fetches.is_empty());
+            entry.state = EntryState::Wanted { seed_key: None };
+        }
+    }
+}
+
+pub(super) enum Admission {
+    Funded(ReadCharge),
+    Wait,
+    DeclineHint,
+    Denied(VortexError),
+}
+
+pub(super) struct ReadOffer {
+    pub seed: Seed,
+    read: ByteRead,
+    members: Vec<DemandKey>,
+}
+
+impl ReadOffer {
+    pub fn take(
+        demand: &mut Demand,
+        session: Option<SessionId>,
+        remaining: Option<usize>,
+        coalesce: Option<CoalesceConfig>,
+        scheduler: &IoScheduler,
+    ) -> Option<Self> {
+        let (priority, position, sequence, key) = match session {
+            Some(id) => demand.peek_seed_for_session(id),
+            None => demand.peek_fitting_seed(remaining),
+        }?;
+        let (read, placement) = key;
+        let limit = if priority == Priority::Pioneer {
+            None
+        } else {
+            remaining
+        };
+        if limit.is_some_and(|free| read.len() > free) {
+            return None;
+        }
+        let alignment = demand.entries.get(&key)?.alignment;
+        let seed = Seed {
+            key,
+            priority,
+            sequence,
+            position,
+        };
+        if position == 0 {
+            demand.pop_seed_front(priority);
+        } else {
+            demand.pop_seed_at(priority, position);
+        }
+
+        let (read, members) = match read {
+            ByteRead::Suffix { .. } => (read, vec![key]),
+            ByteRead::Range { offset, len, .. } => {
+                let config = coalesce.map(|mut c| {
+                    // Only the first indispensable request can exceed a byte
+                    // window. Optional neighbors still have to fit.
+                    if priority != Priority::Pioneer && scheduler.limits.in_flight_bytes != 0 {
+                        c.max_size = c
+                            .max_size
+                            .min(limit.unwrap_or(scheduler.limits.in_flight_bytes) as u64);
+                    }
+                    if let Some(pool) = scheduler.budget() {
+                        let free = match placement {
+                            MemoryPlacement::Host if pool.reserves_host_io() => {
+                                pool.capacity_bytes().saturating_sub(pool.total_bytes())
+                            }
+                            MemoryPlacement::Host => usize::MAX,
+                            MemoryPlacement::Device(dev) => pool
+                                .device_capacity_bytes(dev)
+                                .unwrap_or(usize::MAX)
+                                .saturating_sub(pool.device_in_use_bytes(dev))
+                                .saturating_sub(pool.device_cached_bytes(dev)),
+                        };
+                        c.max_size = c.max_size.min(free as u64);
+                    }
+                    c
+                });
+                demand.plan_coalesced_range(placement, offset, len, alignment, config, session)
+            }
+        };
+        Some(Self {
+            seed,
+            read,
+            members,
+        })
+    }
+
+    pub fn budget<'a>(&self, scheduler: &'a IoScheduler) -> Option<&'a SegmentBudget> {
+        scheduler.budget().filter(|b| match self.seed.key.1 {
+            MemoryPlacement::Host => b.reserves_host_io(),
+            MemoryPlacement::Device(_) => true,
+        })
+    }
+
+    pub fn unmetered(&self) -> ReadCharge {
+        ReadCharge {
+            bytes: self.read.len(),
+            _permit: None,
+        }
+    }
+
+    /// The physical range is a performance choice. A shortage can strip
+    /// neighbors from the offer, never from their own outstanding demand.
+    /// Only an indispensable seed can evict cached data or request progress.
+    pub fn fund(&mut self, scheduler: &IoScheduler, budget: &SegmentBudget) -> Admission {
+        let speculative = self.seed.priority == Priority::Prefetch;
+        let placement = self.seed.key.1;
+        let granted = |permit: SegmentPermit| {
+            Admission::Funded(ReadCharge {
+                bytes: permit.bytes(),
+                _permit: Some(permit),
+            })
+        };
+        if self.members.len() > 1 {
+            let optional = if speculative {
+                Transfer::Prefetch
+            } else {
+                Transfer::Coalesced
+            };
+            if let Ok(Some(permit)) = budget.acquire_transfer(self.read.len(), placement, optional)
+            {
+                return granted(permit);
+            }
+            self.read = self.members[0].0;
+            self.members.truncate(1);
+        }
+        let bytes = self.read.len();
+        let intent = if speculative {
+            Transfer::Prefetch
+        } else {
+            Transfer::Required
+        };
+        let mut result = budget.acquire_transfer(bytes, placement, intent);
+        if let Ok(Some(permit)) = result {
+            return granted(permit);
+        }
+        if speculative {
+            return Admission::DeclineHint;
+        }
+        if placement == MemoryPlacement::Host
+            && budget.external_cached_bytes() > 0
+            && scheduler.reclaim_cached(bytes) > 0
+        {
+            result = budget.acquire_transfer(bytes, placement, Transfer::Required);
+        }
+        if matches!(result, Ok(None)) {
+            result = budget.acquire_transfer(bytes, placement, Transfer::Progress);
+        }
+        match result {
+            Ok(Some(permit)) => granted(permit),
+            Ok(None) => Admission::Wait,
+            Err(err) => Admission::Denied(err),
+        }
+    }
+
+    /// The seed's generation protects against cancellation followed by an
+    /// identical request. Other members need only still want these bytes.
+    pub fn valid(&self, demand: &Demand, session: Option<SessionId>) -> bool {
+        !demand.retired
+            && self.seed.is_current(demand)
+            && self.members.iter().all(|key| {
+                demand.entries.get(key).is_some_and(|entry| {
+                    matches!(entry.state, EntryState::Wanted { .. })
+                        && entry.alignment <= self.read.alignment()
+                        && session.is_none_or(|id| entry.fetches.iter().any(|w| w.session_id == id))
+                })
+            })
+    }
+
+    pub fn commit(
+        self,
+        demand: &mut Demand,
+        shard: &ObjectShard,
+        stripe: usize,
+        reservation: ReadReservation,
+    ) -> PhysicalRead {
+        // Four stripe bits leave 28 sequence bits. Do not reuse a live ID.
+        let seq = loop {
+            let id = (demand.next_read_seq << 4) | (stripe as u32 & 0xF);
+            demand.next_read_seq = demand.next_read_seq.wrapping_add(1);
+            if !demand.in_flight.contains_key(&id) {
+                break id;
+            }
+        };
+        let id = PhysicalReadId::pack(shard.id, seq);
+        let placement = self.seed.key.1;
+        demand.commit_coalesced_members(&self.members, id);
+        demand.in_flight_count += 1;
+        demand.in_flight.insert(
+            seq,
+            InFlightGroup {
+                physical_read: self.read,
+                placement,
+                reservation,
+                members: self.members,
+            },
+        );
+        PhysicalRead {
+            id,
+            object: shard.id,
+            identity: shard.spec.identity.clone(),
+            read: self.read,
+            priority: self.seed.priority,
+            placement,
+        }
+    }
+}

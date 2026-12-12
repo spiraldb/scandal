@@ -4,24 +4,35 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustc_hash::FxHashMap;
-use smallvec::SmallVec;
 use vortex_array::buffer::BufferHandle;
-use vortex_buffer::Alignment;
+use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{SharedVortexResult, vortex_err};
 
 use crate::budget::DetachPolicy;
 use crate::io::object::ObjectId;
 use crate::io::scope::ScopeId;
-use crate::io::session::{CompletionSink, SessionId};
+use crate::io::session::CompletionSink;
 use crate::io::types::{
     ByteRead, Completion, MemoryPlacement, PhysicalReadId, Priority, ReadResult,
 };
 
-use super::demand::{
-    BatchDeliveries, CoalescedSlab, DeferredCacheDrops, Demand, DemandKey, EntryState, FetchWaiter,
-    SessionDeliveries,
-};
+mod delivery;
+mod retention;
+#[cfg(test)]
+mod tests;
+
+use self::delivery::Deliveries;
+use self::retention::Interest;
+use super::demand::{DeferredCacheDrops, Demand, DemandKey, EntryState, FetchWaiter};
 use super::{IoScheduler, ObjectShard};
+
+/// A cached member charged by its own size must own its backing allocation.
+/// A delivery paid for by the whole slab can share it until consumed.
+enum SliceUse {
+    Transient,
+    Retained,
+    Independent,
+}
 
 impl IoScheduler {
     /// Changes when a scope or object release may have left an issued read
@@ -134,12 +145,10 @@ impl IoScheduler {
             return;
         };
 
-        let mut per_session_deliveries: SessionDeliveries = SmallVec::new();
-        let mut per_batch_deliveries: BatchDeliveries = SmallVec::new();
-        let owner;
-
-        {
-            let mut demand = shard.sub_shards[sub_idx].demand.lock();
+        let stripe = &shard.sub_shards[sub_idx];
+        let len = result.as_ref().map_or(0, |read| read.bytes.len());
+        let (group, interest) = {
+            let mut demand = stripe.demand.lock();
             let Some(group) = demand.in_flight.remove(&read_seq) else {
                 if demand.retired {
                     drop(demand);
@@ -147,339 +156,80 @@ impl IoScheduler {
                 }
                 return;
             };
-
             demand.in_flight_count = demand.in_flight_count.saturating_sub(1);
-            // Keep entries in flight so new subscribers can still join. Release
-            // before attempting to cache slices, since they may need these bytes.
-            // A budget waker can synchronously retire the shard while unlocked.
-            drop(demand);
-            owner = group.reservation.release(self);
-            let mut demand = shard.sub_shards[sub_idx].demand.lock();
+            let interest = result.as_ref().ok().and_then(|read| {
+                Interest::snapshot(
+                    &group,
+                    &demand,
+                    len,
+                    read.object_len.or_else(|| shard.object_len()),
+                )
+            });
+            (group, interest)
+        };
+
+        // A synchronous budget callback may unregister, withdraw, or join.
+        // Keep every member visible as InFlight until we take the sinks below.
+        let owner = group.reservation.release(self);
+        let mut retention = match (interest, &result) {
+            (Some(interest), Ok(read)) => {
+                Some(interest.acquire(self, group.physical_read, &group.members, &read.bytes))
+            }
+            _ => None,
+        };
+        let mut deliveries = Deliveries::default();
+        {
+            let mut demand = stripe.demand.lock();
             if demand.retired {
                 drop(demand);
+                drop(retention);
                 self.wake_after_release(owner, Some(&shard));
                 return;
             }
-
-            if let Ok(read_ok) = &result
-                && let Some(discovered_len) = read_ok.object_len
+            if let Ok(read) = &result
+                && let Some(object_len) = read.object_len
             {
-                shard.set_object_len(discovered_len);
+                shard.set_object_len(object_len);
             }
 
-            let parent_len = match &result {
-                Ok(r) => r.bytes.len(),
-                Err(_) => 0,
-            };
-            // Only copy-detach retained slices when total retained bytes across this `PhysicalRead`
-            // are sparse relative to `parent_len` (`S9`: a 4 KiB retained slice never pins a 14 MiB
-            // buffer), while dense coalesced `Prefetch` waves slice zero-copy without memcpying!
-            let total_retained_bytes: usize = group
-                .members
-                .iter()
-                .filter_map(|k| {
-                    let entry = demand.entries.get(k)?;
-                    let retained = !entry.shared_scopes.is_empty()
-                        || entry
-                            .retainers
-                            .iter()
-                            .any(|s| !entry.fetches.iter().any(|fw| fw.scope_id == *s));
-                    retained.then_some(k.0.len())
-                })
-                .fold(0usize, usize::saturating_add);
-            let detach_retained = DetachPolicy::should_detach(total_retained_bytes, parent_len);
-
-            let member_count_hint = group.members.len();
-            let mut member_useful_bytes = 0usize;
-            let mut retain_as_slab = false;
-            let mut slab_scopes: SmallVec<[ScopeId; 2]> = SmallVec::new();
-            let mut slab_sessions: SmallVec<[SessionId; 2]> = SmallVec::new();
-            for member_key in group.members {
-                let (member_read, member_placement) = member_key;
-                member_useful_bytes = member_useful_bytes.saturating_add(member_read.len());
-                let Some(mut entry) = demand.entries.remove(&member_key) else {
+            let had_cache = demand.has_host_cache();
+            for (index, key) in group.members.into_iter().enumerate() {
+                let Some(mut entry) = demand.entries.remove(&key) else {
                     continue;
                 };
-                if !entry.shared_scopes.is_empty() {
-                    retain_as_slab = true;
+                if let Some(cache) = &mut retention {
+                    cache.observe(&entry);
                 }
-                for fw in &entry.fetches {
-                    if !slab_scopes.contains(&fw.scope_id) {
-                        slab_scopes.push(fw.scope_id);
-                    }
-                    if !slab_sessions.contains(&fw.session_id) {
-                        slab_sessions.push(fw.session_id);
-                    }
+                let fetches = std::mem::take(&mut entry.fetches);
+                if !fetches.is_empty() {
+                    entry
+                        .retainers
+                        .retain(|scope| !fetches.iter().any(|fetch| fetch.scope_id == *scope));
                 }
-                for &sc in &entry.retainers {
-                    if !slab_scopes.contains(&sc) {
-                        slab_scopes.push(sc);
-                    }
+                let held = retention
+                    .as_mut()
+                    .is_some_and(|cache| cache.publish_member(self, index, key, &mut entry));
+                if !fetches.is_empty() {
+                    deliveries.push(key.0, &entry, fetches);
                 }
-                for &sc in &entry.shared_scopes {
-                    if !slab_scopes.contains(&sc) {
-                        slab_scopes.push(sc);
-                    }
-                }
-
-                // Prune any one-shot retainers that also fetched in this wave; retain in `Held` if
-                // any non-fetching retainer scopes OR multi-consumer `shared_scopes` remain!
-                for fw in &entry.fetches {
-                    entry.retainers.retain(|s| *s != fw.scope_id);
-                }
-                let retain_in_held = !entry.retainers.is_empty() || !entry.shared_scopes.is_empty();
-
-                let member_result: SharedVortexResult<BufferHandle> = match &result {
-                    Ok(read_ok) => Self::slice_member(
-                        &read_ok.bytes,
-                        group.physical_read,
-                        member_read,
-                        entry.alignment,
-                        parent_len,
-                        retain_in_held && detach_retained,
-                    ),
-                    Err(err) => Err(Arc::clone(err)),
-                };
-
-                for fw in entry.fetches.drain(..) {
-                    // Host slicing aligns once for the whole group. A device can
-                    // reject an upgrade. Fail only the waiter that requires it.
-                    let delivery = match &member_result {
-                        Ok(buf) if buf.is_on_device() && !buf.is_aligned_to(fw.alignment) => {
-                            Self::aligned_handle(buf.clone(), fw.alignment)
-                        }
-                        _ => member_result.clone(),
-                    };
-                    match fw.sink {
-                        CompletionSink::Inbox(inbox) => {
-                            if let Some((_, _, list)) = per_session_deliveries
-                                .iter_mut()
-                                .find(|(sid, _, _)| *sid == fw.session_id)
-                            {
-                                list.push(Completion {
-                                    request_id: fw.request_id,
-                                    result: delivery,
-                                });
-                            } else {
-                                let mut list = Vec::with_capacity(member_count_hint);
-                                list.push(Completion {
-                                    request_id: fw.request_id,
-                                    result: delivery,
-                                });
-                                per_session_deliveries.push((fw.session_id, inbox, list));
-                            }
-                        }
-                        CompletionSink::Batch { batch, slot } => {
-                            let b_addr = batch.ptr_addr();
-                            if let Some((_, _, slots)) = per_batch_deliveries
-                                .iter_mut()
-                                .find(|(addr, _, _)| *addr == b_addr)
-                            {
-                                slots.push((slot, delivery));
-                            } else {
-                                let mut slots = Vec::with_capacity(member_count_hint);
-                                slots.push((slot, delivery));
-                                per_batch_deliveries.push((b_addr, batch, slots));
-                            }
-                        }
-                    }
-                }
-
-                // Retain in `EntryState::Held` if an active `Announce`/`Prefetch` or `shared_scopes`
-                // scope still wants it AND `SegmentBudget` allows caching (reclaiming older cached
-                // entries on Host if needed, with Detach-on-Retain already applied!).
-                // Skip when `retain_as_slab` will retain the Host buffer in `gap_slabs` below,
-                // avoiding double-reserving `SegmentBudget` for the same bytes.
-                let skip_held_for_slab = group.placement == MemoryPlacement::Host
-                    && !slab_scopes.is_empty()
-                    && retain_as_slab;
-                if retain_in_held
-                    && !skip_held_for_slab
-                    && let Ok(detached_buf) = member_result
-                {
-                    let buf_len = detached_buf.len();
-                    let permit = match &self.budget {
-                        Some(budget) => {
-                            let mut p =
-                                budget.try_reserve_cached_external_for(buf_len, member_placement);
-                            if p.is_none() && member_placement == MemoryPlacement::Host {
-                                let (freed, freed_slabs) = demand.evict_held_host_bytes(buf_len);
-                                if freed_slabs > 0 {
-                                    self.gap_slab_bytes
-                                        .0
-                                        .fetch_sub(freed_slabs, Ordering::Relaxed);
-                                }
-                                let freed_held = freed.saturating_sub(freed_slabs);
-                                if freed_held > 0 {
-                                    self.held_host_bytes
-                                        .0
-                                        .fetch_sub(freed_held, Ordering::Relaxed);
-                                }
-                                if freed > 0 {
-                                    p = budget
-                                        .try_reserve_cached_external_for(buf_len, member_placement);
-                                }
-                            }
-                            p
-                        }
-                        None => None,
-                    };
-                    if self.budget.is_none() || permit.is_some() {
-                        if member_placement == MemoryPlacement::Host {
-                            self.held_host_bytes.0.fetch_add(buf_len, Ordering::Relaxed);
-                        }
-                        entry.state = EntryState::Held {
-                            buffer: detached_buf,
-                            _permit: permit,
-                        };
-                        demand.entries.insert(member_key, entry);
-                    }
+                if held {
+                    demand.held_host_count += usize::from(key.1.is_host());
+                    demand.entries.insert(key, entry);
                 }
             }
-
-            // Retain recently completed coalesced Host reads that bridged inter-member gaps,
-            // as well as completed `ByteRead::Suffix` / scope-retained tail prefetches, so
-            // follow-up waves (e.g. `Dict` codes, projected columns, or footer-adjacent
-            // layouts/indexes) hit RAM in 0 syscalls instead of re-reading the same byte range!
-            if let Ok(read_ok) = &result
-                && group.placement == MemoryPlacement::Host
-                && !slab_scopes.is_empty()
-                && (read_ok.bytes.len() > member_useful_bytes
-                    || retain_as_slab
-                    || matches!(group.physical_read, ByteRead::Suffix { .. }))
-                && let Some((offset, end)) = match group.physical_read {
-                    ByteRead::Range { offset, .. } => offset
-                        .checked_add(read_ok.bytes.len() as u64)
-                        .map(|end| (offset, end)),
-                    ByteRead::Suffix { .. } => shard.object_len().map(|obj_len| {
-                        let offset = obj_len.saturating_sub(read_ok.bytes.len() as u64);
-                        (offset, obj_len)
-                    }),
-                }
-            {
-                // Reclaim superseded earlier slabs owned ONLY by the same `SessionId`(s) behind
-                // this sequential frontier (keeping the most recent prior slab per session so
-                // double-buffered Wave N+1 completing never evicts Wave N's active slab, and
-                // sibling workers sharing `Scan::io_scope` never evict each other's slabs!).
-                let mut reclaimed_slab_bytes = 0usize;
-                if !slab_sessions.is_empty() {
-                    let mut kept_prior_for_session = false;
-                    let mut idx = demand.gap_slabs.len();
-                    while idx > 0 {
-                        idx -= 1;
-                        let same_session_behind = {
-                            let s = &demand.gap_slabs[idx];
-                            s.placement == group.placement
-                                && s.end <= offset
-                                && !s.sessions.is_empty()
-                                && s.sessions.iter().all(|sid| slab_sessions.contains(sid))
-                        };
-                        if same_session_behind {
-                            if !kept_prior_for_session {
-                                kept_prior_for_session = true;
-                            } else if let Some(evicted) = demand.gap_slabs.remove(idx) {
-                                reclaimed_slab_bytes =
-                                    reclaimed_slab_bytes.saturating_add(evicted.buffer.len());
-                            }
-                        }
-                    }
-                }
-                if reclaimed_slab_bytes > 0 {
-                    self.gap_slab_bytes
-                        .0
-                        .fetch_sub(reclaimed_slab_bytes, Ordering::Relaxed);
-                }
-
-                let slab_len = read_ok.bytes.len();
-                let (can_keep, permit) = match &self.budget {
-                    Some(budget) => {
-                        let p =
-                            budget.try_reserve_cached_external_for(slab_len, MemoryPlacement::Host);
-                        (p.is_some(), p)
-                    }
-                    None => {
-                        while demand.gap_slabs.len() >= 2 {
-                            if let Some(evicted) = demand.gap_slabs.pop_front() {
-                                self.gap_slab_bytes
-                                    .0
-                                    .fetch_sub(evicted.buffer.len(), Ordering::Relaxed);
-                            }
-                        }
-                        (true, None)
-                    }
-                };
-                if can_keep {
-                    self.gap_slab_bytes.0.fetch_add(slab_len, Ordering::Relaxed);
-                    demand.gap_slabs.push_back(CoalescedSlab {
-                        placement: group.placement,
-                        offset,
-                        end,
-                        buffer: read_ok.bytes.clone(),
-                        scopes: slab_scopes,
-                        sessions: slab_sessions,
-                        _permit: permit,
-                    });
-                }
+            if let Some(cache) = &mut retention {
+                cache.publish_slab(self, &mut demand);
             }
-
+            self.cache_transition(&shard, sub_idx, had_cache, demand.has_host_cache());
             shard.update_seed_masks(
                 sub_idx,
                 demand.has_seeds(),
                 !demand.seeds[Priority::Pioneer as usize].is_empty(),
             );
         }
+        drop(retention);
         self.wake_after_release(owner, Some(&shard));
-
-        // Deliver batched completions outside ALL shard locks!
-        for (_, batch, mut slots) in per_batch_deliveries {
-            batch.complete_slots(&mut slots);
-        }
-        for (_, inbox, mut completions) in per_session_deliveries {
-            inbox.deliver_batch(&mut completions);
-        }
-    }
-
-    pub(super) fn evict_held_host_across_shards(
-        &self,
-        current_id: ObjectId,
-        current_sub_idx: usize,
-        current_demand: &mut Demand,
-        target_bytes: usize,
-    ) -> usize {
-        let (mut freed, mut freed_slabs) = current_demand.evict_held_host_bytes(target_bytes);
-        if freed < target_bytes {
-            'outer: for slot in self.shards.iter() {
-                let guard = slot.load();
-                let Some(shard) = guard.as_ref() else {
-                    continue;
-                };
-                for (s_idx, sub) in shard.sub_shards.iter().enumerate() {
-                    if shard.id == current_id && s_idx == current_sub_idx {
-                        continue;
-                    }
-                    if let Some(mut sibling) = sub.demand.try_lock() {
-                        let (f, fs) = sibling.evict_held_host_bytes(target_bytes - freed);
-                        freed = freed.saturating_add(f);
-                        freed_slabs = freed_slabs.saturating_add(fs);
-                        if freed >= target_bytes {
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-        }
-        if freed_slabs > 0 {
-            self.gap_slab_bytes
-                .0
-                .fetch_sub(freed_slabs, Ordering::Relaxed);
-        }
-        let freed_held = freed.saturating_sub(freed_slabs);
-        if freed_held > 0 {
-            self.held_host_bytes
-                .0
-                .fetch_sub(freed_held, Ordering::Relaxed);
-        }
-        freed
+        deliveries.finish(group.physical_read, result);
     }
 
     pub(crate) fn drop_scope(&self, scope_id: ScopeId, objects: &[ObjectId]) {
@@ -491,9 +241,10 @@ impl IoScheduler {
                 let Some(shard) = self.shard(obj_id) else {
                     continue;
                 };
-                for sub in &shard.sub_shards {
+                for (index, sub) in shard.sub_shards.iter().enumerate() {
                     let mut deferred = DeferredCacheDrops::default();
                     let mut demand = sub.demand.lock();
+                    let had_cache = demand.has_host_cache();
                     let keys: Vec<DemandKey> = demand.entries.keys().copied().collect();
                     let mut dropped_held_bytes = 0usize;
                     for key in keys {
@@ -536,6 +287,7 @@ impl IoScheduler {
                             .fetch_sub(dropped_slab_bytes, Ordering::Relaxed);
                         released = true;
                     }
+                    self.cache_transition(&shard, index, had_cache, demand.has_host_cache());
                     drop(demand);
                     drop(deferred);
                 }
@@ -606,20 +358,22 @@ impl IoScheduler {
                     if unused {
                         changed = true;
                         if key.1 == MemoryPlacement::Host {
+                            demand.held_host_count -= 1;
                             freed_host_held = buffer.len();
                         }
                     }
                     unused
                 }
                 EntryState::Wanted { seed_key } => {
-                    if unused {
-                        // Wake a driver parked behind admission so it drains the
-                        // stale seed and can retire even if no new work arrives.
+                    // A passive announcement can retain the range, but it
+                    // cannot inherit the last subscriber's demand credit.
+                    if unused
+                        || (entry.fetches.is_empty()
+                            && seed_key.is_some_and(|(priority, _)| priority != Priority::Prefetch))
+                    {
                         changed = seed_key.take().is_some();
-                        true
-                    } else {
-                        false
                     }
+                    unused
                 }
                 EntryState::InFlight { .. } => {
                     orphaned = was_used && unused;
@@ -631,16 +385,7 @@ impl IoScheduler {
         };
 
         if should_remove {
-            let (read_part, plc_part) = key;
-            if let ByteRead::Range { offset, len, .. } = read_part {
-                demand.ensure_wanted_sorted();
-                if let Ok(pos) = demand
-                    .wanted_ranges
-                    .binary_search_by_key(&(plc_part, offset, len), |&(p, o, l, _)| (p, o, l))
-                {
-                    demand.wanted_ranges.remove(pos);
-                }
-            }
+            demand.remove_wanted(key);
             deferred.entry(demand.entries.remove(&key));
         }
         (changed, freed_host_held, orphaned)
@@ -662,9 +407,9 @@ impl IoScheduler {
         phys_read: ByteRead,
         member: ByteRead,
         alignment: Alignment,
-        parent_len: usize,
-        retain_detached: bool,
+        usage: SliceUse,
     ) -> SharedVortexResult<BufferHandle> {
+        let parent_len = parent.len();
         let range = match (phys_read, member) {
             (
                 ByteRead::Range {
@@ -701,12 +446,17 @@ impl IoScheduler {
             }
         };
         if let Some(host) = parent.as_host_opt() {
-            Ok(BufferHandle::new_host(DetachPolicy::slice_host(
-                host,
-                range,
-                alignment,
-                retain_detached,
-            )))
+            let buffer = if matches!(usage, SliceUse::Independent) && range.len() < parent_len {
+                ByteBuffer::copy_from_aligned(&host.as_slice()[range], alignment)
+            } else {
+                DetachPolicy::slice_host(
+                    host,
+                    range,
+                    alignment,
+                    matches!(usage, SliceUse::Retained),
+                )
+            };
+            Ok(BufferHandle::new_host(buffer))
         } else {
             Ok(parent.slice(range))
         }

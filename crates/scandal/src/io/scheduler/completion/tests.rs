@@ -1,0 +1,193 @@
+//! Force reentry exactly between snapshot and publication.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Wake, Waker};
+
+use parking_lot::Mutex;
+use vortex_array::buffer::BufferHandle;
+use vortex_buffer::ByteBuffer;
+
+use crate::budget::SegmentBudget;
+use crate::io::object::ObjectSpec;
+use crate::io::read_batch::{ReadBatchBuilder, ReadBatchStep};
+use crate::io::scheduler::tests::Host;
+use crate::io::scheduler::{IoScheduler, ObjectShard};
+use crate::io::types::{ByteRead, IoIntent, IoLimits, Priority, ReadResult, ReadTarget};
+
+#[test]
+fn cache_grant_rechecks_registration_and_new_waiters() {
+    for unregister in [false, true] {
+        let host = Arc::new(Host::default());
+        let budget = SegmentBudget::new(1024).with_accountant(Arc::clone(&host) as _);
+        let scheduler = Arc::new(IoScheduler::new(
+            IoLimits::unlimited(),
+            Some(budget.clone()),
+        ));
+        let object = scheduler.register(ObjectSpec::nvme("grant", Some(64)));
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let target = ReadTarget::new(object, ByteRead::range(0, 64));
+        let mut builder = ReadBatchBuilder::with_capacity(1);
+        builder.add_fetch_retained(target, true);
+        let original = session.submit_batch(builder, Priority::Demand);
+        scope.flush(&mut session);
+        let mut reads = Vec::new();
+        assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+
+        let next = Arc::new(scheduler.scope());
+        let late = Arc::new(Mutex::new(next.session()));
+        let sched = Arc::clone(&scheduler);
+        let joined = Arc::clone(&late);
+        let next_scope = Arc::clone(&next);
+        *host.on_grant.lock() = Some(Box::new(move || {
+            let shard = sched.shard(object).unwrap_or_else(|| unreachable!());
+            for sub in &shard.sub_shards {
+                assert!(sub.demand.try_lock().is_some());
+            }
+            if unregister {
+                assert!(sched.unregister(object));
+            } else {
+                scope.clear();
+                let mut other = joined.lock();
+                let _ = other.submit(target, IoIntent::Fetch(Priority::Demand));
+                next_scope.flush(&mut other);
+            }
+        }));
+        let bytes = BufferHandle::new_host(ByteBuffer::full(7, 64));
+        scheduler.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
+        assert!(host.on_grant.lock().is_none());
+        assert!(matches!(original.poll(), ReadBatchStep::Ready(Err(_))));
+        assert_eq!(scheduler.take_reads(1, &mut Vec::new()), 0);
+        assert_eq!(scheduler.admission().retained_bytes, 0);
+        assert!(scheduler.cached_stripes.lock().is_empty());
+        assert_eq!(budget.external_cached_bytes(), 0);
+        assert_eq!(host.charged.load(Ordering::Relaxed), 0);
+        if !unregister {
+            let mut done = Vec::new();
+            assert_eq!(late.lock().poll_completions(&mut done), 1);
+            assert!(done[0].result.is_ok());
+        }
+    }
+}
+
+struct CheckUnlocked {
+    shard: Arc<ObjectShard>,
+    wakes: AtomicUsize,
+}
+
+impl Wake for CheckUnlocked {
+    fn wake(self: Arc<Self>) {
+        for sub in &self.shard.sub_shards {
+            assert!(sub.demand.try_lock().is_some());
+        }
+        self.wakes.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn full_cache_preserves_live_slabs_and_supersession_wakes_outside_lock() {
+    for capacity in [128, 1024] {
+        let budget = SegmentBudget::new(capacity).with_host_io_reservation(false);
+        let scheduler = Arc::new(IoScheduler::new(
+            IoLimits::unlimited(),
+            Some(budget.clone()),
+        ));
+        let object = scheduler.register(ObjectSpec::object_storage("waves", Some(192)));
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let wake = Arc::new(CheckUnlocked {
+            shard: scheduler.shard(object).unwrap_or_else(|| unreachable!()),
+            wakes: AtomicUsize::new(0),
+        });
+        for offset in [0, 64, 128] {
+            let mut builder = ReadBatchBuilder::with_capacity(2);
+            builder.add_fetch_retained(ReadTarget::new(object, ByteRead::range(offset, 32)), true);
+            builder.add_fetch(ReadTarget::new(object, ByteRead::range(offset + 56, 8)));
+            let batch = session.submit_batch(builder, Priority::Demand);
+            scope.flush(&mut session);
+            let mut reads = Vec::new();
+            assert_eq!(scheduler.take_reads(2, &mut reads), 1);
+            let waiter = budget.waiter();
+            if offset == 128 {
+                assert!(!waiter.register(Waker::from(Arc::clone(&wake))));
+            }
+            let bytes = BufferHandle::new_host(ByteBuffer::full(9, 64));
+            scheduler.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
+            assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
+            assert_eq!(
+                budget.external_cached_bytes(),
+                if offset == 0 { 64 } else { 128 }
+            );
+        }
+        // A full cache declines the optional third wave. With spare capacity,
+        // the newest wave supersedes the first and releases it after unlock.
+        let full = capacity == 128;
+        assert_eq!(wake.wakes.load(Ordering::Relaxed), usize::from(!full));
+        let offset = if full { 0 } else { 128 };
+        let target = ReadTarget::new(object, ByteRead::range(offset + 40, 8));
+        let _ = session.submit(target, IoIntent::Fetch(Priority::Demand));
+        scope.flush(&mut session);
+        assert_eq!(session.poll_completions(&mut Vec::new()), 1);
+        assert_eq!(scheduler.take_reads(1, &mut Vec::new()), 0);
+        drop(scope);
+        assert_eq!(budget.external_cached_bytes(), 0);
+    }
+}
+
+#[test]
+fn sparse_retained_delivery_outlives_the_slab_without_pinning_it() {
+    // Exercise a whole slab, a detached member grant, and no cache grant.
+    for (capacity, size, cached) in [(1024, 8, 64), (96, 8, 8), (96, 16, 16), (8, 8, 0)] {
+        let budget = SegmentBudget::new(capacity).with_host_io_reservation(false);
+        let scheduler = Arc::new(IoScheduler::new(
+            IoLimits::unlimited(),
+            Some(budget.clone()),
+        ));
+        let object = scheduler.register(ObjectSpec::object_storage("sparse", Some(64)));
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let shared = ReadTarget::new(object, ByteRead::range(64 - u64::from(size), size));
+        let mut builder = ReadBatchBuilder::with_capacity(2);
+        builder.add_fetch(ReadTarget::new(object, ByteRead::range(0, 48)));
+        builder.add_fetch_retained(shared, true);
+        let batch = session.submit_batch(builder, Priority::Demand);
+        scope.flush(&mut session);
+        let mut reads = Vec::new();
+        assert_eq!(scheduler.take_reads(2, &mut reads), 1);
+        assert_eq!(reads[0].read.len(), 64);
+        let parent = ByteBuffer::full(5, 64);
+        let start = parent.as_ptr().addr();
+        let bytes = BufferHandle::new_host(parent);
+        scheduler.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
+        let ReadBatchStep::Ready(Ok(mut buffers)) = batch.poll() else {
+            unreachable!("expected both members");
+        };
+        assert_eq!(buffers[0].as_host().as_ptr().addr(), start);
+        let retained = buffers.swap_remove(1);
+        drop(buffers);
+        assert_eq!(budget.external_cached_bytes(), cached);
+        assert_eq!(scheduler.admission().retained_bytes, cached);
+
+        if cached != 0 {
+            let _ = session.submit(shared, IoIntent::Fetch(Priority::Demand));
+            scope.flush(&mut session);
+            let mut done = Vec::new();
+            assert_eq!(session.poll_completions(&mut done), 1);
+            let Ok(hit) = &done[0].result else {
+                unreachable!("expected cache hit");
+            };
+            if cached == size as usize {
+                // The cache and waiter share one detached allocation.
+                assert_eq!(hit.as_host().as_ptr(), retained.as_host().as_ptr());
+            }
+            assert_eq!(scheduler.take_reads(1, &mut Vec::new()), 0);
+        }
+        drop(scope);
+        assert_eq!(budget.external_cached_bytes(), 0);
+        assert_eq!(scheduler.admission().retained_bytes, 0);
+        assert!(scheduler.cached_stripes.lock().is_empty());
+        assert!(!(start..start + 64).contains(&retained.as_host().as_ptr().addr()));
+        assert_eq!(retained.as_host().as_slice(), vec![5; size as usize]);
+    }
+}

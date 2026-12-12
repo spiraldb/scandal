@@ -1,0 +1,151 @@
+//! Move only live waiters under the lock. Device operations and all callbacks
+//! belong to the unlocked fan-out phase.
+
+use std::hash::Hash;
+use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use vortex_array::buffer::BufferHandle;
+use vortex_buffer::Alignment;
+use vortex_error::SharedVortexResult;
+
+use crate::io::session::CompletionSink;
+use crate::io::types::{ByteRead, Completion, ReadResult};
+
+use super::super::demand::{
+    BatchDeliveries, DemandEntry, EntryState, FetchWaiter, SessionDeliveries,
+};
+use super::{IoScheduler, SliceUse};
+
+type Waiters = SmallVec<[FetchWaiter; 2]>;
+
+enum Member {
+    Held(BufferHandle, Alignment),
+    Slice {
+        read: ByteRead,
+        alignment: Alignment,
+        retain: bool,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct Deliveries(SmallVec<[(Member, Waiters); 2]>);
+
+impl Deliveries {
+    pub(super) fn push(&mut self, read: ByteRead, entry: &DemandEntry, fetches: Waiters) {
+        // The fetches have moved out. Only scopes retaining this member remain.
+        // Slab hits and refused grants still need detached sparse deliveries.
+        let member = match &entry.state {
+            EntryState::Held { buffer, .. } => Member::Held(buffer.clone(), entry.alignment),
+            _ => Member::Slice {
+                read,
+                alignment: entry.alignment,
+                retain: entry.has_consumers(),
+            },
+        };
+        self.0.push((member, fetches));
+    }
+
+    pub(super) fn finish(self, physical: ByteRead, result: SharedVortexResult<ReadResult>) {
+        let mut sessions = SessionDeliveries::new();
+        let mut batches = BatchDeliveries::new();
+        let mut session_index = FxHashMap::default();
+        let mut batch_index = FxHashMap::default();
+        let members = self.0.len();
+        for (source, waiters) in self.0 {
+            let member = match (source, &result) {
+                (_, Err(err)) => Err(Arc::clone(err)),
+                // A late join may have increased the required host alignment
+                // since the cache snapshot. Device upgrades stay per waiter.
+                (Member::Held(buffer, alignment), _) if !buffer.is_on_device() => {
+                    IoScheduler::aligned_handle(buffer, alignment)
+                }
+                (Member::Held(buffer, _), _) => Ok(buffer),
+                (
+                    Member::Slice {
+                        read,
+                        alignment,
+                        retain,
+                    },
+                    Ok(ok),
+                ) => IoScheduler::slice_member(
+                    &ok.bytes,
+                    physical,
+                    read,
+                    alignment,
+                    if retain {
+                        SliceUse::Retained
+                    } else {
+                        SliceUse::Transient
+                    },
+                ),
+            };
+            let single = members == 1 && waiters.len() == 1;
+            for fetch in waiters {
+                // Device alignment upgrades can fail independently.
+                let delivery = match &member {
+                    Ok(buf) if buf.is_on_device() && !buf.is_aligned_to(fetch.alignment) => {
+                        IoScheduler::aligned_handle(buf.clone(), fetch.alignment)
+                    }
+                    _ => member.clone(),
+                };
+                match fetch.sink {
+                    CompletionSink::Inbox(inbox) => {
+                        let key = fetch.session_id;
+                        let index = Self::index(&mut session_index, &sessions, key);
+                        if index == sessions.len() {
+                            sessions.push((
+                                key,
+                                inbox,
+                                Vec::with_capacity(if index == 0 { members } else { 1 }),
+                            ));
+                        }
+                        sessions[index].2.push(Completion {
+                            request_id: fetch.request_id,
+                            result: delivery,
+                        });
+                    }
+                    CompletionSink::Batch { batch, slot } => {
+                        if single {
+                            batch.complete_slot(slot, delivery);
+                            return;
+                        }
+                        let key = batch.ptr_addr();
+                        let index = Self::index(&mut batch_index, &batches, key);
+                        if index == batches.len() {
+                            batches.push((
+                                key,
+                                batch,
+                                Vec::with_capacity(if index == 0 { members } else { 1 }),
+                            ));
+                        }
+                        batches[index].2.push((slot, delivery));
+                    }
+                }
+            }
+        }
+        for (_, batch, mut slots) in batches {
+            batch.complete_slots(&mut slots);
+        }
+        for (_, inbox, mut completions) in sessions {
+            inbox.deliver_batch(&mut completions);
+        }
+    }
+
+    // Two inline sinks cover the common case. For wider fan-out, index only
+    // overflow sinks and allocate in proportion to actual deliveries.
+    fn index<K: Copy + Eq + Hash, S, T>(
+        overflow: &mut FxHashMap<K, usize>,
+        groups: &[(K, S, Vec<T>)],
+        key: K,
+    ) -> usize {
+        if let Some(index) = groups.iter().take(2).position(|group| group.0 == key) {
+            return index;
+        }
+        if groups.len() < 2 {
+            return groups.len();
+        }
+        *overflow.entry(key).or_insert(groups.len())
+    }
+}

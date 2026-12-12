@@ -48,9 +48,4 @@ impl ShardIndex {
         });
         slots[offset].store(shard);
     }
-
-    /// Eviction visits slots in ID order. Each slot has its own publication point.
-    pub(super) fn iter(&self) -> impl Iterator<Item = &Slot> {
-        self.segments.iter().filter_map(OnceLock::get).flatten()
-    }
 }

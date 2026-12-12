@@ -1,0 +1,268 @@
+//! Optional retention is a two-phase transaction. The snapshot owns no interests.
+//! Grants are provisional until publication rechecks the live demand entries.
+
+use std::sync::atomic::Ordering;
+
+use smallvec::SmallVec;
+use vortex_array::buffer::BufferHandle;
+use vortex_buffer::Alignment;
+
+use crate::budget::{CachedPermit, DetachPolicy};
+use crate::io::types::{ByteRead, MemoryPlacement};
+
+use super::super::demand::{
+    CoalescedSlab, DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, InFlightGroup,
+};
+use super::{IoScheduler, SliceUse};
+
+#[derive(Default)]
+pub(super) struct Interest {
+    slab: Option<(u64, u64)>,
+    requires_shared: bool,
+    slices: SmallVec<[(usize, Alignment); 2]>,
+}
+
+impl Interest {
+    pub(super) fn snapshot(
+        group: &InFlightGroup,
+        demand: &Demand,
+        len: usize,
+        object_len: Option<u64>,
+    ) -> Option<Self> {
+        let mut interest = Self::default();
+        let mut useful = 0usize;
+        let mut retained = 0usize;
+        let mut shared = false;
+        let mut live = false;
+        for (index, key) in group.members.iter().enumerate() {
+            useful = useful.saturating_add(key.0.len());
+            let Some(entry) = demand.entries.get(key) else {
+                continue;
+            };
+            live |= entry.has_consumers();
+            shared |= !entry.shared_scopes.is_empty();
+            if !entry.shared_scopes.is_empty()
+                || entry
+                    .retainers
+                    .iter()
+                    .any(|scope| !entry.fetches.iter().any(|fetch| fetch.scope_id == *scope))
+            {
+                interest.slices.push((index, entry.alignment));
+                retained = retained.saturating_add(key.0.len());
+            }
+        }
+
+        // Pick one owner for a host allocation. Keep gaps for subsequent waves,
+        // except when a few one-shot hints would pin a large backing allocation.
+        if live && group.placement == MemoryPlacement::Host && len > 0 {
+            let useful_gap = len > useful && !DetachPolicy::should_detach(retained, len);
+            interest.requires_shared =
+                !useful_gap && matches!(group.physical_read, ByteRead::Range { .. });
+            interest.slab = match group.physical_read {
+                ByteRead::Range { offset, .. }
+                    if len == group.physical_read.len() && (shared || useful_gap) =>
+                {
+                    offset.checked_add(len as u64).map(|end| (offset, end))
+                }
+                ByteRead::Suffix { .. } => {
+                    object_len.and_then(|end| end.checked_sub(len as u64).map(|start| (start, end)))
+                }
+                _ => None,
+            };
+        }
+        (interest.slab.is_some() || !interest.slices.is_empty()).then_some(interest)
+    }
+
+    // Called only after refunding the physical reservation. Reclamation, host
+    // accounting, copies and device slicing can all run without a demand lock.
+    pub(super) fn acquire(
+        self,
+        scheduler: &IoScheduler,
+        physical: ByteRead,
+        members: &[DemandKey],
+        parent: &BufferHandle,
+    ) -> Retention {
+        let mut retention = Retention::default();
+        if let Some((offset, end)) = self.slab
+            && let Some(grant) = Grant::acquire(scheduler, parent.len(), MemoryPlacement::Host)
+        {
+            retention.requires_shared = self.requires_shared;
+            retention.slab = Some(CoalescedSlab {
+                placement: MemoryPlacement::Host,
+                offset,
+                end,
+                buffer: parent.clone(),
+                scopes: SmallVec::new(),
+                sessions: SmallVec::new(),
+                _permit: grant.0,
+            });
+            return retention;
+        }
+
+        // A denied slab needn't cost a small retained member its cache hit.
+        for (index, alignment) in self.slices {
+            let (read, placement) = members[index];
+            let len = read.len().min(parent.len());
+            // A device slice keeps its parent alive and cannot be copied by
+            // the sans-IO core. Decline partial retention in that case.
+            if parent.is_on_device() && len < parent.len() {
+                continue;
+            }
+            if let Some(grant) = Grant::acquire(scheduler, len, placement)
+                && let Ok(buffer) = IoScheduler::slice_member(
+                    parent,
+                    physical,
+                    read,
+                    alignment,
+                    SliceUse::Independent,
+                )
+            {
+                retention.held.push((
+                    index,
+                    Some(EntryState::Held {
+                        buffer,
+                        _permit: grant.0,
+                    }),
+                ));
+            }
+        }
+        retention
+    }
+}
+
+/// An absent permit means unlimited caching. A failed acquisition yields no grant.
+struct Grant(Option<CachedPermit>);
+
+impl Grant {
+    fn acquire(scheduler: &IoScheduler, len: usize, placement: MemoryPlacement) -> Option<Self> {
+        let Some(budget) = &scheduler.budget else {
+            return Some(Self(None));
+        };
+        // Optional retention only uses spare capacity. Reclamation for
+        // required work belongs to dispatch, where demand is known.
+        let permit = budget.try_reserve_cached_external_for(len, placement)?;
+        Some(Self(Some(permit)))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Retention {
+    slab: Option<CoalescedSlab>,
+    requires_shared: bool,
+    held: SmallVec<[(usize, Option<EntryState>); 2]>,
+    next: usize,
+    superseded: DeferredCacheDrops,
+}
+
+impl Retention {
+    pub(super) fn observe(&mut self, entry: &DemandEntry) {
+        let Some(slab) = &mut self.slab else {
+            return;
+        };
+        self.requires_shared &= entry.shared_scopes.is_empty();
+        for fetch in &entry.fetches {
+            if !slab.sessions.contains(&fetch.session_id) {
+                slab.sessions.push(fetch.session_id);
+            }
+        }
+        for &scope in entry
+            .retainers
+            .iter()
+            .chain(&entry.shared_scopes)
+            .chain(entry.fetches.iter().map(|fetch| &fetch.scope_id))
+        {
+            if !slab.scopes.contains(&scope) {
+                slab.scopes.push(scope);
+            }
+        }
+    }
+
+    // Traverse the sorted grants once. A withdrawn grant stays here until unlock.
+    pub(super) fn publish_member(
+        &mut self,
+        scheduler: &IoScheduler,
+        index: usize,
+        key: DemandKey,
+        entry: &mut DemandEntry,
+    ) -> bool {
+        while self
+            .held
+            .get(self.next)
+            .is_some_and(|(candidate, _)| *candidate < index)
+        {
+            self.next += 1;
+        }
+        let Some((candidate, state)) = self.held.get_mut(self.next) else {
+            return false;
+        };
+        if *candidate != index {
+            return false;
+        }
+        self.next += 1;
+        if !entry.has_consumers() {
+            return false;
+        }
+        let Some(held) = state.take() else {
+            return false;
+        };
+        if key.1 == MemoryPlacement::Host
+            && let EntryState::Held { buffer, .. } = &held
+        {
+            scheduler
+                .held_host_bytes
+                .0
+                .fetch_add(buffer.len(), Ordering::Relaxed);
+        }
+        entry.state = held;
+        true
+    }
+
+    pub(super) fn publish_slab(&mut self, scheduler: &IoScheduler, demand: &mut Demand) {
+        let Some(slab) = self
+            .slab
+            .take_if(|slab| !self.requires_shared && !slab.scopes.is_empty())
+        else {
+            return;
+        };
+        let slabs = &mut demand.gap_slabs;
+        let mut released = 0usize;
+        if scheduler.budget.is_none() {
+            while slabs.len() >= 2 {
+                if let Some(old) = slabs.pop_front() {
+                    released += old.buffer.len();
+                    self.superseded.slab(old);
+                }
+            }
+        } else if !slab.sessions.is_empty() {
+            // Keep the newest previous wave and every slab with sibling
+            // owners. Rotate backwards once, preserving lookup order.
+            let mut kept_previous = false;
+            for _ in 0..slabs.len() {
+                let Some(old) = slabs.pop_back() else {
+                    break;
+                };
+                let previous = old.end <= slab.offset
+                    && !old.sessions.is_empty()
+                    && old.sessions.iter().all(|id| slab.sessions.contains(id));
+                if previous && kept_previous {
+                    released += old.buffer.len();
+                    self.superseded.slab(old);
+                } else {
+                    kept_previous |= previous;
+                    slabs.push_front(old);
+                }
+            }
+        }
+        if released > 0 {
+            scheduler
+                .gap_slab_bytes
+                .0
+                .fetch_sub(released, Ordering::Relaxed);
+        }
+        scheduler
+            .gap_slab_bytes
+            .0
+            .fetch_add(slab.buffer.len(), Ordering::Relaxed);
+        slabs.push_back(slab);
+    }
+}

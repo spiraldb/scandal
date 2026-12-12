@@ -11,6 +11,68 @@ use crate::io::types::{
 };
 
 use super::IoScheduler;
+use crate::io::scheduler::tests::Host;
+use crate::io::{ReadBatchBuilder, ReadBatchStep};
+use std::sync::atomic::Ordering;
+
+mod pressure;
+
+#[test]
+fn callback_can_retire_or_replace_the_seed_during_admission() {
+    for retire in [false, true] {
+        let host = Arc::new(Host::default());
+        let budget = SegmentBudget::new(1024).with_accountant(host.clone());
+        let sched = Arc::new(IoScheduler::new(
+            IoLimits::unlimited(),
+            Some(budget.clone()),
+        ));
+        let object = sched.register(ObjectSpec::nvme("replace", Some(1024)));
+        let scope = sched.scope();
+        let mut session = scope.session();
+        let target = ReadTarget::new(object, ByteRead::range(0, 64));
+        let mut builder = ReadBatchBuilder::with_capacity(1);
+        builder.add_fetch(target);
+        let batch = session.submit_batch(builder, Priority::Demand);
+        scope.flush(&mut session);
+
+        let replacement = Arc::new(sched.scope());
+        let other = Arc::clone(&replacement);
+        let callback = Arc::clone(&sched);
+        *host.on_grant.lock() = Some(Box::new(move || {
+            let shard = callback.shard(object).unwrap_or_else(|| unreachable!());
+            for stripe in &shard.sub_shards {
+                assert!(stripe.demand.try_lock().is_some());
+            }
+            if retire {
+                assert!(callback.unregister(object));
+            } else {
+                scope.clear();
+                let mut next = other.session();
+                let _ = next.submit(target, IoIntent::Fetch(Priority::Demand));
+                other.flush(&mut next);
+            }
+        }));
+        let mut reads = Vec::new();
+        assert_eq!(sched.take_reads(1, &mut reads), 0);
+        assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+        assert_eq!(sched.admission().queued_reads, usize::from(!retire));
+        assert_eq!(host.charged.load(Ordering::Relaxed), 0);
+        if !retire {
+            assert_eq!(sched.take_reads(1, &mut reads), 1);
+            assert_eq!(host.charged.load(Ordering::Relaxed), 64);
+            sched.complete(
+                reads[0].id,
+                Ok(ReadResult::new(
+                    BufferHandle::new_host(ByteBuffer::full(0, 64)),
+                    None,
+                )),
+            );
+            assert_eq!(host.charged.load(Ordering::Relaxed), 0);
+        }
+        assert_eq!(budget.total_bytes(), 0);
+        assert!(!sched.has_pending_io());
+    }
+}
 
 #[test]
 fn small_completion_returns_full_capacity_to_another_driver() {
@@ -247,4 +309,127 @@ impl Drop for RetirementBarrier<'_> {
         self.0.wait();
         self.0.wait();
     }
+}
+
+#[test]
+fn idle_window_does_not_subsidize_coalescing_gaps() {
+    for intent in [IoIntent::Fetch(Priority::Demand), IoIntent::Prefetch] {
+        for size in [4, 12] {
+            let scheduler = Arc::new(IoScheduler::new(IoLimits::new(8, 4), None));
+            let object = scheduler.register(ObjectSpec::new(
+                ObjectIdentity::named("idle"),
+                4,
+                Some(CoalesceConfig::new(8, 64)),
+                None,
+            ));
+            let scope = scheduler.scope();
+            let mut session = scope.session();
+            for offset in [0, u64::from(size) + 4] {
+                let _ = session.submit(
+                    ReadTarget::new(object, ByteRead::range(offset, size)),
+                    intent,
+                );
+            }
+            scope.flush(&mut session);
+            let mut out = Vec::new();
+            if intent == IoIntent::Prefetch && size > 8 {
+                assert_eq!(scheduler.take_reads(1, &mut out), 0);
+                assert!(!scheduler.has_pending_io());
+                let _ = session.submit(
+                    ReadTarget::new(object, ByteRead::range(0, size)),
+                    IoIntent::Fetch(Priority::Demand),
+                );
+                scope.flush(&mut session);
+            }
+            assert_eq!(scheduler.take_reads(1, &mut out), 1);
+            assert_eq!(out[0].read, ByteRead::range(0, size));
+            let sibling_seeded = intent != IoIntent::Prefetch || size <= 8;
+            assert_eq!(
+                scheduler.admission().queued_reads,
+                usize::from(sibling_seeded)
+            );
+            scheduler.complete(
+                out[0].id,
+                Ok(ReadResult::new(
+                    BufferHandle::new_host(ByteBuffer::full(0, size as usize)),
+                    None,
+                )),
+            );
+        }
+    }
+}
+
+#[test]
+fn announcement_cannot_inherit_the_last_fetch_credit() {
+    for during_grant in [false, true] {
+        let host = Arc::new(Host::default());
+        let budget = SegmentBudget::new(1024).with_accountant(host.clone());
+        let sched = Arc::new(IoScheduler::new(
+            IoLimits::unlimited(),
+            Some(budget.clone()),
+        ));
+        let object = sched.register(ObjectSpec::new(
+            ObjectIdentity::named("announcement"),
+            4,
+            Some(CoalesceConfig::new(8, 128)),
+            None,
+        ));
+        let scope = sched.scope();
+        let mut session = scope.session();
+        let target = ReadTarget::new(object, ByteRead::range(0, 64));
+        let _ = session.submit(target, IoIntent::Announce);
+        scope.flush(&mut session);
+        let fetch = sched.scope();
+        let mut reader = fetch.session();
+        let _ = reader.submit(target, IoIntent::Fetch(Priority::Pioneer));
+        fetch.flush(&mut reader);
+        if during_grant {
+            *host.on_grant.lock() = Some(Box::new(move || fetch.clear()));
+        } else {
+            fetch.clear();
+        }
+        let mut reads = Vec::new();
+        assert_eq!(sched.take_reads(1, &mut reads), 0);
+        assert_eq!(host.charged.load(Ordering::Relaxed), 0);
+        assert!(!sched.has_pending_io());
+        let _ = session.submit(
+            ReadTarget::new(object, ByteRead::range(64, 64)),
+            IoIntent::Fetch(Priority::Demand),
+        );
+        scope.flush(&mut session);
+        assert_eq!(sched.take_reads(1, &mut reads), 1);
+        assert_eq!(reads[0].read, ByteRead::range(0, 128));
+        sched.complete(
+            reads[0].id,
+            Err(Arc::new(vortex_error::vortex_err!("cancelled"))),
+        );
+        assert_eq!(budget.total_bytes(), 0);
+    }
+}
+
+#[test]
+fn session_drain_retires_coalesced_tickets() {
+    let sched = Arc::new(IoScheduler::default());
+    let object = sched.register(ObjectSpec::new(
+        ObjectIdentity::named("session"),
+        4,
+        Some(CoalesceConfig::new(8, 128)),
+        None,
+    ));
+    let scope = sched.scope();
+    let mut session = scope.session();
+    for offset in [0, 64] {
+        let _ = session.submit(
+            ReadTarget::new(object, ByteRead::range(offset, 64)),
+            IoIntent::Fetch(Priority::Demand),
+        );
+    }
+    scope.flush(&mut session);
+    let mut reads = Vec::new();
+    assert_eq!(sched.take_reads_for_session(session.id(), 1, &mut reads), 1);
+    sched.complete(
+        reads[0].id,
+        Err(Arc::new(vortex_error::vortex_err!("cancelled"))),
+    );
+    assert!(!sched.has_pending_io());
 }
