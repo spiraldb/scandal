@@ -9,8 +9,7 @@ use futures::future::try_join_all;
 use rustc_hash::FxHashMap;
 use scandal::format::{Directory, FileFormat};
 use scandal::io::ObjectSpec;
-use scandal::plan::LazyNode;
-use scandal::plan::{FieldId, IoCx};
+use scandal::plan::{IoCx, LazyNode};
 
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_arrow::ArrowSessionExt;
@@ -95,63 +94,38 @@ impl ScandalTableProvider {
         };
         let schema = exposed_schema(&config, &dtype)?;
 
-        // The directory can advertise the table type even when its files
-        // disagree. Remember unsafe ordinals before releasing their metadata.
-        let mut rebound = Vec::new();
-        if let Some(table) = dtype.as_struct_fields_opt() {
-            let mut changed = vec![false; table.nfields()];
-            for file in opened.iter().filter(|file| file.dtype() != &dtype) {
-                let Some(fields) = file.dtype().as_struct_fields_opt() else {
-                    changed.fill(true);
-                    break;
-                };
-                for (i, (name, ty)) in table.names().iter().zip(table.fields()).enumerate() {
-                    changed[i] |= fields.field_name(i) != Some(name)
-                        || fields.field_by_index(i).is_none_or(|actual| actual != ty);
-                }
-            }
-            rebound.extend(
-                changed
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(i, diff)| diff.then_some(FieldId(i))),
-            );
-        }
         let mut total_rows = 0_u64;
         let mut rows_exact = true;
         let mut may_have_deletes = config.has_deletes;
         let mut kept = Vec::with_capacity(files.len());
         let formats = join_format_names(files.iter().map(|file| file.format.name()));
-        let count = files.len();
-        // The exec rebinds each file's plan to the file's own type.
-        let mut directory = Directory::new(dtype).accepting_other_types();
+        let mut directory = Directory::resolving(dtype);
         for ((file, metadata), object) in files.into_iter().zip(opened).zip(storage.object_specs())
         {
+            // Validate even when the next scan will reopen this file. A host may
+            // answer COUNT from registration statistics without starting a scan.
+            let metadata = directory.resolve_file(metadata).map_err(vortex_to_df_err)?;
             let live = metadata.live_row_count();
             rows_exact &= live.is_some();
             total_rows = total_rows.saturating_add(live.unwrap_or_else(|| metadata.row_count()));
             may_have_deletes |= file.has_deletes || live != Some(metadata.row_count());
-            // Files are kept open only when the config caches metadata, and otherwise open per
-            // scan.
-            directory = if config.cache_metadata {
+            // Metadata with scheduler-local IDs cannot survive registration.
+            // Reopen just that descriptor in the consuming execution.
+            if config.cache_metadata {
                 kept.push(Arc::clone(&metadata));
+            }
+            directory = if config.cache_metadata && metadata.is_reusable_metadata() {
                 directory.opened(metadata)
             } else {
                 directory.unopened(object, file.format)
             };
         }
-        let file_int_bounds = if config.cache_metadata && kept.len() == count {
-            let mut bounds = extract_file_int_bounds(schema.as_ref(), &kept);
-            if !rebound.is_empty() {
-                Arc::make_mut(&mut bounds)
-                    .retain(|column, _| rebound.binary_search(column).is_err());
-            }
-            bounds
+        let file_int_bounds = if config.cache_metadata {
+            extract_file_int_bounds(schema.as_ref(), &kept)
         } else {
             Arc::new(FxHashMap::default())
         };
-        let table = ScandalTable::new(directory.into_plan().map_err(vortex_to_df_err)?)
-            .with_rebound_columns(rebound)
+        let table = ScandalTable::from_layout(directory.into_layout().map_err(vortex_to_df_err)?)
             .with_formats(formats)
             .with_deletes(may_have_deletes);
         let total_bytes = storage.total_bytes();

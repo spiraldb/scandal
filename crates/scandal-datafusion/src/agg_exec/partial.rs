@@ -1,5 +1,4 @@
-//! Forward one partial at a time. A worker only retains the current physical
-//! group's stream. DataFusion's final aggregate owns the cross-batch union.
+//! Forward one partial at a time. DataFusion's final aggregate owns the cross-batch union.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -40,34 +39,17 @@ struct Partials {
     aggs: Arc<[ScandalAggExpr]>,
     schema: SchemaRef,
     baseline: BaselineMetrics,
-    group: usize,
     active: Option<(ScanArrayStream, ExecutionCtx)>,
 }
 
 impl Partials {
     async fn next_batch(&mut self) -> DFResult<Option<RecordBatch>> {
-        loop {
-            self.ticket.check()?;
-            if let Some((arrays, ctx)) = &mut self.active {
-                let next = arrays.next().await;
-                self.ticket.check()?;
-                if let Some(item) = next {
-                    let array = item.map_err(map_agg_vortex_err)?;
-                    let batch = convert(array, ctx, &self.aggs, &self.schema)?;
-                    self.ticket.check()?;
-                    self.baseline.record_output(batch.num_rows());
-                    return Ok(Some(batch));
-                }
-                self.active = None;
-                self.group += 1;
-            }
-
+        self.ticket.check()?;
+        let (arrays, ctx) = if let Some(active) = &mut self.active {
+            active
+        } else {
             let shared = self.ticket.start().await?;
-            let Some((scan, _)) = shared.scans.get(self.group) else {
-                self.ticket.complete();
-                self.baseline.done();
-                return Ok(None);
-            };
+            let scan = &shared.scan;
             let dtype = scan.partial_output_dtype().ok_or_else(|| {
                 DataFusionError::Internal("Missing aggregate partial dtype".into())
             })?;
@@ -75,8 +57,21 @@ impl Partials {
             self.ticket.require_completion();
             let arrays =
                 ScanArrayStream::new(Arc::clone(scan), Arc::clone(&shared.io.pump), dtype.clone());
-            self.active = Some((arrays, ExecutionCtx::new(scan.session().clone())));
-        }
+            self.active
+                .insert((arrays, ExecutionCtx::new(scan.session().clone())))
+        };
+        let next = arrays.next().await;
+        self.ticket.check()?;
+        let Some(item) = next else {
+            self.ticket.complete();
+            self.baseline.done();
+            return Ok(None);
+        };
+        let array = item.map_err(map_agg_vortex_err)?;
+        let batch = convert(array, ctx, &self.aggs, &self.schema)?;
+        self.ticket.check()?;
+        self.baseline.record_output(batch.num_rows());
+        Ok(Some(batch))
     }
 }
 
@@ -100,7 +95,7 @@ fn convert(
         .fields_iter()
         .filter(|fields| fields.len() == aggs.len())
         .ok_or_else(|| DataFusionError::Internal("Invalid aggregate partial slots".into()))?;
-    output_agg_batch(aggs, &[values.collect()], schema)
+    output_agg_batch(aggs, values.map(Some), schema)
 }
 
 pub(super) fn stream(
@@ -122,7 +117,6 @@ pub(super) fn stream(
         aggs,
         schema: Arc::clone(&schema),
         baseline,
-        group: 0,
         active: None,
     };
     let batches = futures::stream::try_unfold(state, |mut state| async move {

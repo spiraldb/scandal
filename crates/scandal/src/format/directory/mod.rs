@@ -10,11 +10,11 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use vortex_array::dtype::DType;
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::{FileFormat, Layout, PlanPart, ScanRequest};
 use crate::io::ObjectSpec;
-use crate::plan::{FileDiscovery, FileProjection, IoCx, LazyNode, Plan, RowSequence};
+use crate::plan::{FileDiscovery, IoCx, LazyNode, Plan, RowSequence, SchemaProjection};
 
 /// Keeps the files a directory opens while the scan runs, so the host can hand them to later
 /// directories already open.
@@ -32,6 +32,37 @@ pub enum FileSchema {
     Resolve,
 }
 
+impl FileSchema {
+    fn resolve(
+        self,
+        table: &DType,
+        file: Arc<dyn LazyNode>,
+        retain: Option<(&dyn KeepOpened, &ObjectSpec)>,
+    ) -> VortexResult<Arc<dyn LazyNode>> {
+        let projection = match self {
+            Self::Exact if file.dtype() != table => {
+                vortex_bail!(
+                    "file has type {}, which does not match the directory's type {table}",
+                    file.dtype()
+                )
+            }
+            Self::Exact => None,
+            Self::Resolve => SchemaProjection::try_new(table, file.dtype())?,
+        };
+        // Cache only validated physical metadata. Another directory may
+        // resolve this file against a different table schema.
+        if let Some((keep, object)) = retain
+            && file.is_reusable_metadata()
+        {
+            keep.keep(object, &file);
+        }
+        Ok(match projection {
+            Some(projection) => projection.project_node(file),
+            None => file,
+        })
+    }
+}
+
 /// Files in scan order. A stored descriptor may still need to fetch its
 /// footer before it knows its extent or physical schema.
 ///
@@ -42,7 +73,7 @@ pub struct Directory {
     dtype: DType,
     files: Vec<Arc<dyn LazyNode>>,
     unopened_rows: u64,
-    schema: Option<FileSchema>,
+    schema: FileSchema,
 }
 
 impl Directory {
@@ -53,26 +84,18 @@ impl Directory {
             dtype,
             files: Vec::new(),
             unopened_rows: 0,
-            schema: Some(FileSchema::Exact),
+            schema: FileSchema::Exact,
         }
     }
 
-    /// Resolve each unopened file against the supplied table type before
-    /// it participates in a scan. Already opened nodes must expose that type.
+    /// Resolve each file against the table type as soon as its metadata is
+    /// available, whether supplied at registration or opened during the scan.
     #[must_use]
     pub fn resolving(dtype: DType) -> Self {
         Self {
-            schema: Some(FileSchema::Resolve),
+            schema: FileSchema::Resolve,
             ..Self::new(dtype)
         }
-    }
-
-    /// Allow different physical schemas for opened files and subsequent deferred opens.
-    /// The host must use [`Self::into_plan`] and resolve each file against the table schema.
-    #[must_use]
-    pub const fn accepting_other_types(mut self) -> Self {
-        self.schema = None;
-        self
     }
 
     /// Estimates each file added unopened after this at `rows` rows, until it is open.
@@ -80,6 +103,13 @@ impl Directory {
     pub const fn with_unopened_rows(mut self, rows: u64) -> Self {
         self.unopened_rows = rows;
         self
+    }
+
+    /// Validate an opened file and expose its metadata in table coordinates.
+    /// Use this before consulting statistics during registration, even for files
+    /// that may subsequently be discarded. Matching schemas retain the same node.
+    pub fn resolve_file(&self, file: Arc<dyn LazyNode>) -> VortexResult<Arc<dyn LazyNode>> {
+        self.schema.resolve(&self.dtype, file, None)
     }
 
     /// Add opened metadata or a transient file node. Only reusable metadata
@@ -105,9 +135,6 @@ impl Directory {
 
     /// Freeze a homogeneous snapshot of reusable metadata without opening files.
     pub fn into_layout(self) -> VortexResult<Layout> {
-        if self.schema.is_none() {
-            vortex_bail!("a directory requiring per-file schema resolution needs a direct plan");
-        }
         if self.files.iter().any(|file| !file.is_reusable_metadata()) {
             vortex_bail!("layout requires reusable metadata, found an execution-bound node");
         }
@@ -120,13 +147,15 @@ impl Directory {
         let children = self
             .files
             .into_iter()
-            .map(|file| Arc::new(Plan::Lazy(file)))
-            .collect();
-        let root = if self.schema.is_some() {
-            Plan::try_from_partitions(self.dtype, children)?
-        } else {
-            Plan::try_partitions_for_rebinding(self.dtype, children)?
-        };
+            .map(|file| {
+                Ok(Arc::new(Plan::Lazy(self.schema.resolve(
+                    &self.dtype,
+                    file,
+                    None,
+                )?)))
+            })
+            .collect::<VortexResult<_>>()?;
+        let root = Plan::try_from_partitions(self.dtype, children)?;
         // A single file owns its delete coordinates and can answer summaries directly.
         if let Plan::RowSequence(RowSequence::Stored(files)) = root.as_ref()
             && let [file] = &files[..]
@@ -150,7 +179,7 @@ struct UnopenedFile {
     dtype: DType,
     /// The rows the file is expected to hold, until it is open.
     rows: u64,
-    schema: Option<FileSchema>,
+    schema: FileSchema,
 }
 
 impl UnopenedFile {
@@ -177,29 +206,9 @@ impl UnopenedFile {
                 object.identity.location
             );
         }
-        if self.schema == Some(FileSchema::Exact) && file.dtype() != &self.dtype {
-            vortex_bail!(
-                "{} has type {}, which does not match the directory's type {}",
-                object.identity.location,
-                file.dtype(),
-                self.dtype,
-            );
-        }
-        if let Some(keep) = keep
-            && file.is_reusable_metadata()
-        {
-            keep.keep(object, &file);
-        }
-        if self.schema == Some(FileSchema::Resolve)
-            && let Some(projection) = FileProjection::try_new(&self.dtype, file.dtype())?
-        {
-            return Ok(Arc::new(ProjectedFile {
-                table: self.dtype.clone(),
-                file,
-                projection,
-            }));
-        }
-        Ok(file)
+        self.schema
+            .resolve(&self.dtype, file, keep.map(|keep| (keep, object)))
+            .map_err(|err| vortex_err!("{}: {err}", object.identity.location))
     }
 
     async fn open_and_expand(
@@ -234,7 +243,7 @@ impl FileDiscovery for UnopenedFile {
 
 impl LazyNode for UnopenedFile {
     fn discovery(&self) -> Option<&dyn FileDiscovery> {
-        self.schema.map(|_| self as &dyn FileDiscovery)
+        Some(self)
     }
 
     fn is_reusable_metadata(&self) -> bool {
@@ -269,47 +278,6 @@ impl LazyNode for UnopenedFile {
             Ok(vec![PlanPart::whole(plan, rows)])
         }
         .boxed()
-    }
-}
-
-/// Only a changed schema needs an adapter. Physical column ordinals,
-/// summaries and cache keys cannot be forwarded as table-level facts.
-#[derive(Debug)]
-struct ProjectedFile {
-    table: DType,
-    file: Arc<dyn LazyNode>,
-    projection: Arc<FileProjection>,
-}
-
-impl LazyNode for ProjectedFile {
-    fn is_unopened_file(&self) -> bool {
-        false
-    }
-
-    fn is_reusable_metadata(&self) -> bool {
-        self.file.is_reusable_metadata()
-    }
-
-    fn row_count(&self) -> u64 {
-        self.file.row_count()
-    }
-
-    fn has_exact_row_count(&self) -> bool {
-        self.file.has_exact_row_count()
-    }
-
-    fn dtype(&self) -> &DType {
-        &self.table
-    }
-
-    fn expand<'a>(
-        &'a self,
-        request: &'a ScanRequest,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        request
-            .expand_projected_file(&self.table, &self.file, &self.projection, io)
-            .boxed()
     }
 }
 

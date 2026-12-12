@@ -21,7 +21,6 @@ use scandal::compile::Blueprint;
 use scandal::plan::{Emit, FieldId};
 use scandal::scan::OrderMode;
 use vortex_array::dtype::DType;
-use vortex_arrow::ArrowSessionExt;
 use vortex_expr::Expression;
 
 use self::partial::convert_raw_group_by_record_batch;
@@ -146,12 +145,6 @@ impl ScandalGroupByExec {
     }
 
     async fn init_shared_state(&self) -> DFResult<SharedScanState> {
-        let fallback_schema_dtype = self
-            .source
-            .vortex_session()
-            .arrow()
-            .from_arrow_schema(self.source.table_schema().as_ref())
-            .unwrap_or(DType::Null);
         let all_aggs_zone_foldable = self.aggs.iter().all(|a| {
             matches!(
                 a,
@@ -165,7 +158,10 @@ impl ScandalGroupByExec {
         let key_is_fixed_width = self
             .key_col
             .and_then(|col| {
-                fallback_schema_dtype
+                self.source
+                    .table()
+                    .plan()
+                    .dtype()
                     .as_struct_fields_opt()
                     .and_then(|sf| sf.field_by_index(col.0))
             })

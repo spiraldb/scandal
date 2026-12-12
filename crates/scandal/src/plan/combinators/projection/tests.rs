@@ -9,10 +9,10 @@ use vortex_error::VortexResult;
 
 use crate::plan::{
     ConstantEvidenceSource, ConstantLeaf, FieldId, FieldMask, FieldPath, FieldTable,
-    PartitionIndex, PartitionSource, Plan, ReadPreview, RowSet, ScanQuery, ShareId,
+    PartitionIndex, PartitionSource, Plan, ReadPreview, RowSet, ScanQuery, ShareId, col, eq, lit,
 };
 
-use super::FileProjection;
+use super::SchemaProjection;
 
 fn schema<const N: usize>(fields: [(&'static str, DType); N]) -> DType {
     DType::Struct(fields.into_iter().collect(), NonNullable)
@@ -21,7 +21,7 @@ fn schema<const N: usize>(fields: [(&'static str, DType); N]) -> DType {
 #[test]
 fn validates_unread_fields_and_rejects_lossy_conversions() {
     let table = schema([("required", DType::Primitive(PType::I32, NonNullable))]);
-    assert!(FileProjection::try_new(&table, &table).unwrap().is_none());
+    assert!(SchemaProjection::try_new(&table, &table).unwrap().is_none());
     for physical in [
         schema([]),
         schema([
@@ -34,7 +34,7 @@ fn validates_unread_fields_and_rejects_lossy_conversions() {
         schema([("required", DType::Primitive(PType::F32, NonNullable))]),
         table.as_nullable(),
     ] {
-        assert!(FileProjection::try_new(&table, &physical).is_err());
+        assert!(SchemaProjection::try_new(&table, &physical).is_err());
     }
 }
 
@@ -58,7 +58,24 @@ impl PartitionSource for File {
     }
 
     fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
-        assert!(query.is_none());
+        if idx == 1 {
+            let query = query.unwrap();
+            assert_eq!(
+                query.field_masks(),
+                &[
+                    subfield(),
+                    FieldMask::Prefix(FieldPath::from_name("key")),
+                    FieldMask::Prefix(FieldPath::from_name("flag"))
+                ]
+            );
+            assert!(query.has_opaque_filters());
+            assert!(!query.compaction_allowed());
+            assert_eq!(
+                query.filters(),
+                &[eq(col("flag"), lit(true)).bind(&self.dtype)?]
+            );
+            assert!(query.output().is_none());
+        }
         self.opened.fetch_add(1, Ordering::Relaxed);
         let data = Arc::new(Plan::Struct {
             row_count: if idx == 0 { 3 } else { 4 },
@@ -114,7 +131,7 @@ fn subfield() -> FieldMask {
 fn adapts_only_requested_regions_and_preserves_projected_subfields() -> VortexResult<()> {
     let pair = schema([("x", DType::Bool(Nullable)), ("y", DType::Bool(Nullable))]).as_nullable();
     let physical = schema([
-        ("unused", DType::Bool(NonNullable)),
+        ("flag", DType::Bool(NonNullable)),
         ("key", DType::Primitive(PType::I32, Nullable)),
         ("pair", pair.clone()),
     ]);
@@ -122,8 +139,9 @@ fn adapts_only_requested_regions_and_preserves_projected_subfields() -> VortexRe
         ("pair", pair),
         ("added", DType::Utf8(Nullable)),
         ("key", DType::Primitive(PType::I64, Nullable)),
+        ("flag", DType::Bool(NonNullable)),
     ]);
-    let projection = FileProjection::try_new(&table, &physical)?.unwrap();
+    let projection = SchemaProjection::try_new(&table, &physical)?.unwrap();
     assert_eq!(projection.physical_column(FieldId(2)), Some(FieldId(1)));
     assert_eq!(projection.physical_column(FieldId(1)), None);
     let file = Arc::new(File {
@@ -135,7 +153,18 @@ fn adapts_only_requested_regions_and_preserves_projected_subfields() -> VortexRe
     let Plan::RowSequence(sequence) = projected.as_ref() else {
         panic!()
     };
-    let region = sequence.materialize(1, None)?;
+    let request = ScanQuery::from_field_masks(vec![
+        subfield(),
+        FieldMask::Prefix(FieldPath::from_name("added")),
+        FieldMask::Prefix(FieldPath::from_name("key")),
+        FieldMask::Prefix(FieldPath::from_name("flag")),
+    ])
+    .with_filters(vec![
+        eq(col("flag"), lit(true)).bind(&table)?,
+        eq(col("key"), lit(1_i64)).bind(&table)?,
+    ])
+    .with_compaction_allowed(false);
+    let region = sequence.materialize(1, Some(&request))?;
     assert_eq!(file.opened.load(Ordering::Relaxed), 1);
     assert_eq!(region.dtype(), &table);
     let Plan::Struct { fields, .. } = region.as_ref() else {

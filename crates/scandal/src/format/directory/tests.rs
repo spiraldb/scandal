@@ -12,7 +12,7 @@ use super::{Directory, KeepOpened};
 use crate::compile::Blueprint;
 use crate::format::{FileFormat, ScanRequest, ScanTuning};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
-use crate::plan::{IoCx, LazyNode, Plan, RowSequence, RowSet};
+use crate::plan::{IoCx, LazyNode, Plan, RowSet};
 use crate::scan::{OrderMode, Progress};
 use crate::split::{ResolvedDeleteSource, SplitProgress, Splitter};
 
@@ -141,22 +141,13 @@ fn direct_and_reusable_roots_validate_schema_extent_and_lifetime() -> VortexResu
         || Directory::new(dtype.clone()).opened(opened(int(Nullability::Nullable), 1, true));
     assert!(mismatched().into_layout().is_err());
     assert!(mismatched().into_plan().is_err());
-    let rebound = mismatched()
-        .accepting_other_types()
-        .opened(opened(dtype.clone(), 1, true))
-        .into_plan()?;
-    let Plan::RowSequence(RowSequence::Stored(files)) = rebound.as_ref() else {
-        unreachable!("two opened files")
-    };
-    assert_ne!(files[0].dtype(), files[1].dtype());
-
     let overflow = || {
         Directory::new(dtype.clone())
             .opened(opened(dtype.clone(), u64::MAX, true))
             .opened(opened(dtype.clone(), 1, true))
     };
     assert!(overflow().into_layout().is_err());
-    assert!(overflow().accepting_other_types().into_plan().is_err());
+    assert!(overflow().into_plan().is_err());
     Ok(())
 }
 

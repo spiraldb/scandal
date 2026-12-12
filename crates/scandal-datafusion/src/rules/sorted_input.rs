@@ -138,7 +138,6 @@ mod tests {
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use parquet::arrow::ArrowWriter;
-    use scandal::plan::FieldId;
 
     use super::{
         BufferExec, CoalescePartitionsExec, Partitioning, Plan, ProjectionExec, RepartitionExec,
@@ -153,6 +152,7 @@ mod tests {
         Original,
         Swapped,
         TextKey,
+        NullableKey,
     }
 
     async fn table(
@@ -189,9 +189,17 @@ mod tests {
         match columns {
             Columns::Original => {}
             Columns::Swapped => config = config.with_arrow_schema(batch.project(&[1, 0])?.schema()),
-            Columns::TextKey => {
+            Columns::TextKey | Columns::NullableKey => {
                 config = config.with_arrow_schema(Arc::new(Schema::new(vec![
-                    Field::new("id", DataType::Utf8, false),
+                    Field::new(
+                        "id",
+                        if matches!(columns, Columns::TextKey) {
+                            DataType::Utf8
+                        } else {
+                            DataType::Int64
+                        },
+                        true,
+                    ),
                     Field::new("payload", DataType::Int64, false),
                 ])))
             }
@@ -256,23 +264,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn directory_checks_ordinal_compatibility_in_every_file()
+    async fn directory_proves_sort_order_in_the_declared_schema()
     -> Result<(), Box<dyn std::error::Error>> {
         let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
-        for (columns, compatible) in [
-            (Columns::Swapped, [false, false]),
-            (Columns::TextKey, [false, true]),
-        ] {
+        assert!(table(Columns::TextKey, 2).await.is_err());
+        for columns in [Columns::Swapped, Columns::NullableKey] {
             let provider = table(columns, 2).await?;
             let plan = provider.scan(&ctx.state(), None, &[], None).await?;
-            let scan = plan.downcast_ref::<ScandalExec>().ok_or("missing scan")?;
-            assert_eq!(
-                [
-                    scan.has_physical_column(FieldId(0)),
-                    scan.has_physical_column(FieldId(1))
-                ],
-                compatible
-            );
             let key = col(plan.schema().field(0).name(), &plan.schema())?;
             let order =
                 LexOrdering::new([PhysicalSortExpr::new_default(key)]).ok_or("missing key")?;

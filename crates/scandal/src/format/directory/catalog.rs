@@ -75,7 +75,7 @@ impl CatalogPartitions {
             source: FileSource::Catalog(Arc::clone(&self.catalog), ordinal),
             dtype: self.dtype.clone(),
             rows: 0,
-            schema: Some(self.schema),
+            schema: self.schema,
         })
     }
 }

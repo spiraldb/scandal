@@ -168,9 +168,6 @@ fn try_eliminate_sort(
         return Ok(None);
     }
     let lead_col = FieldId(lead_tbl_idx);
-    if !scandal.has_physical_column(lead_col) {
-        return Ok(None);
-    }
     let is_float = lead_field.data_type().is_floating();
     let is_multi_key = scan_ordering.len() > 1;
 

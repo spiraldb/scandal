@@ -27,7 +27,7 @@ use scandal::plan::FieldId;
 use scandal_tokio::ScanRuntimeBuilder;
 use vortex_expr::{get_item, root};
 
-use super::{FilePlanner, ScanInput, ScandalExec};
+use super::{ScanInput, ScandalExec};
 use crate::{
     ScandalAggExec, ScandalAggExpr, ScandalFormat, ScandalGroupByExec, ScandalObjectEntry,
     ScandalTableConfig, ScandalTableProvider,
@@ -329,14 +329,10 @@ async fn coalescing_gap_does_not_replan_the_scan() -> Result<(), Box<dyn std::er
             .downcast_ref::<ScandalExec>()
             .ok_or("expected ScandalExec")?;
         let opened = exec.open_plan_with_zone_cols(&[]).await?;
-        if let ScanInput::Directory { root, .. } = &opened.input {
-            // A deferred scan registers no objects until a file is expanded.
-            assert_eq!(opened.io.scheduler().object_rtt_ns_hint(), 0);
-            let parts = FilePlanner::new(Arc::clone(&opened.request), 1)
-                .plan(root, &opened.io)
-                .await?;
-            assert_eq!(parts.len(), 1);
-        }
+        // Reusable metadata binds only the files the scan expands.
+        assert!(matches!(opened.input, ScanInput::Directory { .. }));
+        assert_eq!(opened.io.scheduler().object_rtt_ns_hint(), 0);
+        let parts = opened.expanded_parts().await?;
         assert_eq!(
             opened.io.scheduler().object_rtt_ns_hint(),
             ObjectLatencyProfile::object_store().rtt_ns,
@@ -344,7 +340,7 @@ async fn coalescing_gap_does_not_replan_the_scan() -> Result<(), Box<dyn std::er
         let state = exec.init_shared_state().await?;
         observations.push((
             opened.request.tuning.coarse_morsels,
-            opened.parts.len(),
+            parts.len(),
             state.announce_scope.is_some(),
         ));
         let batches = collect(plan, ctx.task_ctx()).await?;

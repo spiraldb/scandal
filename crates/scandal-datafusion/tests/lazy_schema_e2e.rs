@@ -4,14 +4,14 @@
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StructArray};
+use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StructArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 use bytes::Bytes;
 use datafusion::datasource::MemTable;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::{collect, displayable};
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionConfig, SessionContext};
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -50,12 +50,59 @@ async fn encode(format: ScandalFormat, batch: &RecordBatch) -> Bytes {
     Bytes::copy_from_slice(bytes.freeze().as_slice())
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Registration {
+    Registered,
+    Reopen,
+    Lazy,
+}
+
 async fn context(
     format: ScandalFormat,
     schema: SchemaRef,
     files: &[RecordBatch],
     config: ScandalTableConfig,
 ) -> SessionContext {
+    table_context(
+        format,
+        schema,
+        files,
+        config,
+        Registration::Lazy,
+        SessionConfig::new(),
+    )
+    .await
+}
+
+async fn table_context(
+    format: ScandalFormat,
+    schema: SchemaRef,
+    files: &[RecordBatch],
+    config: ScandalTableConfig,
+    registration: Registration,
+    session: SessionConfig,
+) -> SessionContext {
+    let provider = register(format, schema, files, config, registration)
+        .await
+        .unwrap();
+    let state = register_scandal_rules(
+        SessionStateBuilder::new()
+            .with_config(session)
+            .with_default_features(),
+    )
+    .build();
+    let ctx = SessionContext::new_with_state(state);
+    ctx.register_table("t", Arc::new(provider)).unwrap();
+    ctx
+}
+
+async fn register(
+    format: ScandalFormat,
+    schema: SchemaRef,
+    files: &[RecordBatch],
+    config: ScandalTableConfig,
+    registration: Registration,
+) -> datafusion::common::Result<ScandalTableProvider> {
     let store = Arc::new(InMemory::new());
     let mut entries = Vec::new();
     for (i, batch) in files.iter().enumerate() {
@@ -67,12 +114,22 @@ async fn context(
         ));
         store.put(&path, bytes.into()).await.unwrap();
     }
-    let provider =
-        ScandalTableProvider::try_from_lazy_files(format, schema, store, entries, config).unwrap();
-    let state = register_scandal_rules(SessionStateBuilder::new().with_default_features()).build();
-    let ctx = SessionContext::new_with_state(state);
-    ctx.register_table("t", Arc::new(provider)).unwrap();
-    ctx
+    match registration {
+        Registration::Registered | Registration::Reopen => {
+            ScandalTableProvider::try_from_object_store(
+                format,
+                store,
+                entries,
+                config
+                    .with_arrow_schema(schema)
+                    .with_cache_metadata(matches!(registration, Registration::Registered)),
+            )
+            .await
+        }
+        Registration::Lazy => {
+            ScandalTableProvider::try_from_lazy_files(format, schema, store, entries, config)
+        }
+    }
 }
 
 fn declared() -> SchemaRef {
@@ -92,6 +149,121 @@ fn legacy() -> RecordBatch {
         ("id", Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef),
     ])
     .unwrap()
+}
+
+fn xy_file(x: i64, y: i64, nullable_y: bool, reversed: bool) -> RecordBatch {
+    let mut fields = vec![
+        Field::new("x", DataType::Int64, false),
+        Field::new("y", DataType::Int64, nullable_y),
+    ];
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(Int64Array::from(vec![x])),
+        Arc::new(Int64Array::from(vec![y])),
+    ];
+    if reversed {
+        fields.reverse();
+        columns.reverse();
+    }
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+}
+
+async fn check_aggregates(files: &[RecordBatch], schema: SchemaRef, expected: Option<[i64; 3]>) {
+    for workers in [1, 3] {
+        for format in FORMATS {
+            for registration in [
+                Registration::Lazy,
+                Registration::Registered,
+                Registration::Reopen,
+            ] {
+                let case = format!("{format:?} {registration:?} workers={workers}");
+                let ctx = table_context(
+                    format,
+                    Arc::clone(&schema),
+                    files,
+                    ScandalTableConfig::new(),
+                    registration,
+                    SessionConfig::new().with_target_partitions(workers),
+                )
+                .await;
+                let plan = ctx
+                    .sql("SELECT SUM(x), MIN(x), MAX(x) FROM t")
+                    .await
+                    .unwrap()
+                    .create_physical_plan()
+                    .await
+                    .unwrap();
+                let explain = displayable(plan.as_ref()).indent(false).to_string();
+                assert!(explain.contains("ScandalAggExec"), "{case}\n{explain}");
+                let result = collect(plan, ctx.task_ctx()).await;
+                let Some(expected) = expected else {
+                    assert!(result.is_err(), "{case}: expected overflow, got {result:?}");
+                    let err = result.unwrap_err();
+                    assert!(err.to_string().contains("overflow"), "{case}: {err}");
+                    continue;
+                };
+                assert!(result.is_ok(), "{case}: {result:?}");
+                let batches = result.unwrap();
+                let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
+                assert_eq!(batch.num_rows(), 1, "{case}");
+                let actual: [i64; 3] = std::array::from_fn(|i| {
+                    let values = batch
+                        .column(i)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    assert!(values.is_valid(0), "{case} aggregate {i} is NULL");
+                    values.value(0)
+                });
+                assert_eq!(actual, expected, "{case}\n{explain}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pushed_aggregates_follow_table_field_names() {
+    let files = [
+        xy_file(10, 100, false, false),
+        xy_file(20, 200, false, true),
+        xy_file(30, 300, false, false),
+    ];
+    check_aggregates(&files, files[0].schema(), Some([60, 10, 30])).await;
+    let physical = register(
+        ScandalFormat::Parquet,
+        files[1].schema(),
+        &files[1..2],
+        ScandalTableConfig::new(),
+        Registration::Registered,
+    )
+    .await
+    .unwrap();
+    let result = ScandalTableProvider::try_from_table(
+        physical.table().clone(),
+        physical.storage().clone(),
+        files[0].schema(),
+        1,
+        physical.total_bytes(),
+        ScandalTableConfig::new(),
+    );
+    assert!(
+        result.is_err(),
+        "a custom table may not relabel physical ordinals"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pushed_aggregates_preserve_checked_sum_order() {
+    // Regrouping A/B/A by physical type swaps the last two additions.
+    // Changing the nullability of an unused field must not affect overflow.
+    for sign in [1, -1] {
+        let files = [
+            xy_file(i64::MAX, 100, false, false),
+            xy_file(sign, 200, true, false),
+            xy_file(-sign, 300, false, false),
+        ];
+        let expected = (sign == -1).then_some([i64::MAX, -1, i64::MAX]);
+        check_aggregates(&files, files[1].schema(), expected).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -124,34 +296,50 @@ async fn evolved_directory_matches_declared_rows() {
     reference.register_table("t", Arc::new(oracle)).unwrap();
     let files = [legacy(), current];
     for format in FORMATS {
-        let ctx = context(format, declared(), &files, ScandalTableConfig::new()).await;
-        for sql in [
-            "SELECT id, amount, fee FROM t ORDER BY id",
-            "SELECT id, fee FROM t WHERE amount >= 2147483647 ORDER BY id",
-            "SELECT id FROM t WHERE amount < -2147483648 ORDER BY id",
-            "SELECT id, amount FROM t WHERE fee IS NULL ORDER BY id",
-            "SELECT SUM(amount), COUNT(fee), MIN(amount), MAX(amount) FROM t",
-            "SELECT SUM(amount), COUNT(*) FROM t WHERE amount < 2147483648",
+        for registration in [
+            Registration::Lazy,
+            Registration::Registered,
+            Registration::Reopen,
         ] {
-            let expected = reference.sql(sql).await.unwrap().collect().await.unwrap();
-            let plan = ctx
-                .sql(sql)
-                .await
-                .unwrap()
-                .create_physical_plan()
-                .await
-                .unwrap();
-            if sql.starts_with("SELECT SUM") {
-                let explain = displayable(plan.as_ref()).indent(false).to_string();
-                assert!(
-                    explain.contains("ScandalAggExec"),
-                    "{format:?} {sql}\n{explain}"
-                );
+            let ctx = table_context(
+                format,
+                declared(),
+                &files,
+                ScandalTableConfig::new(),
+                registration,
+                SessionConfig::new(),
+            )
+            .await;
+            for sql in [
+                "SELECT id, amount, fee FROM t ORDER BY id",
+                "SELECT id, fee FROM t WHERE amount >= 2147483647 ORDER BY id",
+                "SELECT id FROM t WHERE amount < -2147483648 ORDER BY id",
+                "SELECT id, amount FROM t WHERE fee IS NULL ORDER BY id",
+                "SELECT SUM(amount), COUNT(fee), MIN(amount), MAX(amount) FROM t",
+                "SELECT COUNT(DISTINCT amount), COUNT(DISTINCT fee), COUNT(*), MAX(id) FROM t",
+                "SELECT fee, COUNT(*), MIN(amount), MAX(amount) FROM t GROUP BY fee ORDER BY fee NULLS FIRST",
+                "SELECT SUM(amount), COUNT(*) FROM t WHERE amount < 2147483648",
+            ] {
+                let expected = reference.sql(sql).await.unwrap().collect().await.unwrap();
+                let plan = ctx
+                    .sql(sql)
+                    .await
+                    .unwrap()
+                    .create_physical_plan()
+                    .await
+                    .unwrap();
+                if sql.starts_with("SELECT SUM") || sql.contains("DISTINCT") {
+                    let explain = displayable(plan.as_ref()).indent(false).to_string();
+                    assert!(
+                        explain.contains("ScandalAggExec"),
+                        "{format:?} {sql}\n{explain}"
+                    );
+                }
+                let actual = collect(plan, ctx.task_ctx()).await.unwrap();
+                let expected = concat_batches(&expected[0].schema(), &expected).unwrap();
+                let actual = concat_batches(&actual[0].schema(), &actual).unwrap();
+                assert_eq!(actual, expected, "{format:?} {registration:?} {sql}");
             }
-            let actual = collect(plan, ctx.task_ctx()).await.unwrap();
-            let expected = concat_batches(&expected[0].schema(), &expected).unwrap();
-            let actual = concat_batches(&actual[0].schema(), &actual).unwrap();
-            assert_eq!(actual, expected, "{format:?} {sql}");
         }
     }
 }
@@ -169,6 +357,21 @@ async fn required_fields_and_exact_directories_reject_incompatible_files() {
     for format in FORMATS {
         for name in ["missing", "amount"] {
             let schema = Arc::new(Schema::new(vec![Field::new(name, DataType::Int64, false)]));
+            for mode in [Registration::Registered, Registration::Reopen] {
+                let result = register(
+                    format,
+                    Arc::clone(&schema),
+                    &files,
+                    ScandalTableConfig::new(),
+                    mode,
+                )
+                .await;
+                let err = result.unwrap_err();
+                assert!(
+                    err.to_string().contains(name),
+                    "{format:?} {mode:?} {name}: {err}"
+                );
+            }
             let ctx = context(format, schema, &files, ScandalTableConfig::new()).await;
             let err = ctx
                 .sql("SELECT * FROM t")

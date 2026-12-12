@@ -9,7 +9,7 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
 use super::{PrunedZones, ScanRequest, ZoneAnswers, ZoneGrain};
-use crate::plan::{AggRequest, FieldId, FileProjection, IoCx, LazyNode, Plan};
+use crate::plan::{AggRequest, FieldId, IoCx, LazyNode, Plan, SchemaProjection};
 
 /// A file's expanded plan and what expanding it learned.
 #[derive(Clone, Debug)]
@@ -90,7 +90,7 @@ impl FilePlan {
     }
 }
 
-impl FileProjection {
+impl SchemaProjection {
     /// A finest-zone request can leave a metadata node around the lowered file.
     /// Open it with the physical request before adapting its data. The request
     /// preserves positions, so the same zone boundaries apply after projection.
@@ -113,8 +113,8 @@ impl FileProjection {
                 && zones.dtype() == data.dtype()
             {
                 return Ok(Arc::new(Plan::Lazy(Arc::new(ZonedPlan {
+                    zones: self.project_node(Arc::clone(zones)),
                     plan: projected,
-                    zones: Arc::clone(zones),
                 }))));
             }
             return Ok(projected);
@@ -144,24 +144,10 @@ impl LazyNode for ZonedPlan {
     }
 
     fn has_membership_index(&self, column: FieldId) -> bool {
-        self.dtype() == self.zones.dtype() && self.zones.has_membership_index(column)
+        self.zones.has_membership_index(column)
     }
 
     fn zone_aggregates(&self, requests: &[AggRequest], grain: ZoneGrain) -> Option<ZoneAnswers> {
-        let physical = self.zones.dtype();
-        let rebound;
-        let requests = if self.dtype() == physical {
-            requests
-        } else {
-            // Resolve by name and exact type. A cast or synthesized field
-            // needs the probe's ordinary key scan instead of physical bounds.
-            let field = AggRequest::shared_physical_field(requests, physical)?;
-            rebound = requests
-                .iter()
-                .map(|r| AggRequest::top_field(physical, field, r.func.clone()).ok())
-                .collect::<Option<Vec<_>>>()?;
-            &rebound
-        };
         let answers = self.zones.zone_aggregates(requests, grain)?;
         let rows = answers
             .rows

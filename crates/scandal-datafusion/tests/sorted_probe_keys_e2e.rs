@@ -448,6 +448,12 @@ async fn sorted_probe_rebinds_reordered_file_zones() -> Result<(), Box<dyn std::
                 .join(format!("reordered-{skip}-{missing}.{}", fmt.extension()));
             std::fs::write(&path, &bytes)?;
             let config = ScandalTableConfig::new().with_sort_order("k", SortOrder::ascending_sql());
+            let registered = ScandalTableProvider::try_from_local_path(
+                fmt,
+                &path,
+                config.clone().with_arrow_schema(Arc::clone(&schema)),
+            )
+            .await?;
             let files = ScandalTableProvider::try_from_lazy_local_paths(
                 fmt,
                 Arc::clone(&schema),
@@ -455,40 +461,42 @@ async fn sorted_probe_rebinds_reordered_file_zones() -> Result<(), Box<dyn std::
                 config,
             )?;
             // A known cardinality makes the catalog table eligible for the join rule.
-            let provider = ScandalTableProvider::from_table(
+            let lazy = ScandalTableProvider::try_from_table(
                 files.table().clone(),
                 files.storage().clone(),
                 Arc::clone(&schema),
                 table.num_rows() as u64,
                 files.total_bytes(),
                 files.config().clone(),
-            );
-            let ctx = scandal_ctx(1);
-            ctx.register_table("sorted_fact", Arc::new(provider))?;
-            ctx.register_table("probe_dim", mem_table(dim)?)?;
-            let sql = SEMI_SQL.replace("v, k", "v");
-            let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
-            let probe = sorted_probe_nodes(&plan)
-                .pop()
-                .ok_or_else(|| vortex_err!("missing sorted probe for {fmt:?}"))?;
-            let actual = collect(plan, ctx.task_ctx()).await?;
-            if missing {
-                assert!(canonical_rows(&actual)?.is_empty());
-                let anti = ctx
-                    .sql("SELECT v FROM sorted_fact LEFT ANTI JOIN probe_dim ON k = b_key")
-                    .await?
-                    .create_physical_plan()
-                    .await?;
-                assert!(!sorted_probe_nodes(&anti).is_empty());
-                let retained = collect(anti, ctx.task_ctx()).await?;
-                assert_eq!(
-                    retained.iter().map(RecordBatch::num_rows).sum::<usize>(),
-                    table.num_rows()
-                );
-            } else {
-                assert_eq!(canonical_rows(&actual)?, ["1005", "8200"]);
+            )?;
+            for provider in [lazy, registered] {
+                let ctx = scandal_ctx(1);
+                ctx.register_table("sorted_fact", Arc::new(provider))?;
+                ctx.register_table("probe_dim", mem_table(dim)?)?;
+                let sql = SEMI_SQL.replace("v, k", "v");
+                let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+                let probe = sorted_probe_nodes(&plan)
+                    .pop()
+                    .ok_or_else(|| vortex_err!("missing sorted probe for {fmt:?}"))?;
+                let actual = collect(plan, ctx.task_ctx()).await?;
+                if missing {
+                    assert!(canonical_rows(&actual)?.is_empty());
+                    let anti = ctx
+                        .sql("SELECT v FROM sorted_fact LEFT ANTI JOIN probe_dim ON k = b_key")
+                        .await?
+                        .create_physical_plan()
+                        .await?;
+                    assert!(!sorted_probe_nodes(&anti).is_empty());
+                    let retained = collect(anti, ctx.task_ctx()).await?;
+                    assert_eq!(
+                        retained.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                        table.num_rows()
+                    );
+                } else {
+                    assert_eq!(canonical_rows(&actual)?, ["1005", "8200"]);
+                }
+                assert_eq!(probe.telemetry().zones_skipped > 0, skip, "{fmt:?}");
             }
-            assert_eq!(probe.telemetry().zones_skipped > 0, skip, "{fmt:?}");
         }
     }
     Ok(())

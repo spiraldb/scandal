@@ -1,4 +1,4 @@
-//! Open a scan's files, retaining their physical types for query binding.
+//! Open a scan's files for adapters that require materialized parts.
 
 use std::sync::Arc;
 
@@ -42,7 +42,6 @@ impl FilePlanner {
         if !self.request.needs.row_address && self.sidecar.is_none() && !table.has_exact_row_count()
         {
             // An estimated file may only know its surviving rows after pruning.
-            // Keep the files separate for per-type aggregate and query binding.
             return drive_with_pump(
                 table.expand_file_plans(&self.request, &mut cx, self.concurrency),
                 &io.pump,

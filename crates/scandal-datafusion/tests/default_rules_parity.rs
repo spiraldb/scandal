@@ -972,7 +972,7 @@ async fn default_rules_empty_tables_and_all_null_columns_parity_vortex_parquet()
     // 0-file empty table AND 0-row physical file tables (Vortex + Parquet)
     scandal_ctx.register_table(
         "zero_files_vx",
-        Arc::new(ScandalTableProvider::from_table(
+        Arc::new(ScandalTableProvider::try_from_table(
             ScandalTable::new(Arc::new(Plan::Empty {
                 dtype: vx_sess
                     .arrow()
@@ -984,7 +984,7 @@ async fn default_rules_empty_tables_and_all_null_columns_parity_vortex_parquet()
             0,
             0,
             ScandalTableConfig::new(),
-        )),
+        )?),
     )?;
     scandal_ctx.register_table(
         "empty_vx",

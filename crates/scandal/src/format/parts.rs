@@ -222,9 +222,8 @@ impl Plan {
         self.expand_parts(request, io, concurrency).await
     }
 
-    /// Open each file in order without assigning table offsets or requiring
-    /// all opened files to have the same physical type. Hosts can then bind
-    /// the query separately for each type. Use [`Self::expand_parts`] when
+    /// Open each file in order without assigning table offsets. Use
+    /// [`Self::expand_parts`] when
     /// a sidecar or row address requires the original physical positions.
     pub async fn expand_file_plans(
         self: &Arc<Self>,

@@ -454,21 +454,23 @@ impl ScandalTableProvider {
     /// bloom sidecars) works in the plan's row domain, whatever its nodes: a
     /// [`scandal::format::Directory`] of files or one node over many objects, such as an
     /// Iceberg table.
-    #[must_use]
-    pub fn from_table(
+    /// A custom plan must expose the declared schema at its root. Resolve
+    /// heterogeneous files inside the plan, e.g. with `Directory::resolving`.
+    pub fn try_from_table(
         table: ScandalTable,
         storage: ScandalStorage,
         schema: SchemaRef,
         total_rows: u64,
         total_bytes: u64,
         config: ScandalTableConfig,
-    ) -> Self {
+    ) -> DFResult<Self> {
         let final_schema = config
             .arrow_schema
             .as_ref()
             .map_or_else(|| schema, Arc::clone);
         let session = config.session();
-        Self {
+        table.validate_schema(&session, &final_schema)?;
+        Ok(Self {
             table,
             storage: storage.bind(config.runtime.as_ref()),
             schema: final_schema,
@@ -479,7 +481,7 @@ impl ScandalTableProvider {
             file_int_bounds: Arc::new(FxHashMap::default()),
             config,
             vortex_session: session,
-        }
+        })
     }
 
     /// Registers 1,000+ small files on `store` with **zero eager footer GETs** (and zero `HEAD`
@@ -1078,7 +1080,8 @@ mod tests {
 
         let opened = scandal_exec.open_plan_with_zone_cols(&[]).await?;
         let ids: Vec<PlanCacheIdentity> = opened
-            .parts
+            .expanded_parts()
+            .await?
             .iter()
             .filter_map(|part| part.cache_identity())
             .collect();

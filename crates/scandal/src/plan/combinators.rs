@@ -28,7 +28,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::compile::ZoneStats;
 
-pub(crate) use projection::FileProjection;
+pub(crate) use projection::SchemaProjection;
 
 use super::Plan;
 use super::traits::{
@@ -440,7 +440,7 @@ impl CastLeaf {
         if plan.dtype() == &target_dtype {
             return Ok(Arc::clone(plan));
         }
-        FileProjection::cast(plan.dtype(), target_dtype).apply(plan)
+        SchemaProjection::cast(plan.dtype(), target_dtype).apply(plan)
     }
 }
 

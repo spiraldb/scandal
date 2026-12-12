@@ -6243,18 +6243,28 @@ fn lazy_footer_admission_is_shared_and_refills_across_workers() -> VortexResult<
         Nullability::NonNullable,
     );
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    let children = (0..12)
-        .map(|i| {
-            let object = scheduler.register(ObjectSpec::nvme(format!("mem://grant/{i}"), Some(16)));
-            Arc::new(Plan::Lazy(Arc::new(IoBlockingLazy {
-                split: false,
-                object,
-                dtype: dtype.clone(),
-            })))
-        })
-        .collect();
-    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
-    let root = Plan::from_partitions(dtype, children);
+    // Rebinding a file to a wider table schema cannot waive its grant.
+    let table = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x", "added"]),
+            vec![
+                DType::Primitive(PType::I64, Nullability::NonNullable),
+                DType::Primitive(PType::I64, Nullability::Nullable),
+            ],
+        ),
+        Nullability::NonNullable,
+    );
+    let mut directory = crate::format::Directory::resolving(table.clone());
+    for i in 0..12 {
+        let object = scheduler.register(ObjectSpec::nvme(format!("mem://grant/{i}"), Some(16)));
+        directory = directory.opened(Arc::new(IoBlockingLazy {
+            split: false,
+            object,
+            dtype: dtype.clone(),
+        }));
+    }
+    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&table, None)));
+    let root = directory.into_plan()?;
     let scan =
         Scan::builder_with_scheduler(root, request, Arc::clone(&scheduler), OrderMode::Unordered)
             .with_options(
