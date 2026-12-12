@@ -17,7 +17,7 @@ use scandal::compile::Blueprint;
 use scandal::format::{ScanNeeds, ScanRequest, ScanTuning, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::LazyNode;
-use scandal::plan::{AggRequest, ColMask, FieldId, IoCx, Plan, bound};
+use scandal::plan::{AggRequest, ColMask, FieldId, IoCx, Plan, RowSequence, bound};
 
 use super::ParquetFile;
 use crate::ParquetSession;
@@ -181,8 +181,8 @@ impl File {
 /// The units a plan scans: its concatenated or sequenced children, recursively.
 fn morsels(plan: &Arc<Plan>) -> VortexResult<usize> {
     match plan.as_ref() {
-        Plan::Concat(children) => children.iter().map(morsels).sum(),
-        Plan::Sequence(seq) => (0..seq.region_count())
+        Plan::RowSequence(RowSequence::Stored(children)) => children.iter().map(morsels).sum(),
+        Plan::RowSequence(RowSequence::OnDemand(seq)) => (0..seq.region_count())
             .map(|idx| morsels(&seq.materialize(idx, None)?))
             .sum(),
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => morsels(data),

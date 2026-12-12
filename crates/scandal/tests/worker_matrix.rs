@@ -19,8 +19,8 @@ use scandal::io::{
     ReadResult, ReadTarget,
 };
 use scandal::plan::{
-    EvalCx, EvidenceSource, IoCx, LazyNode, LeafNode, Plan, PlanSequence, ReadBuffers, RowIdLeaf,
-    RowSet, ScanQuery, ZoneBounds, eq, lit, root,
+    EvalCx, EvidenceSource, IoCx, LazyNode, LeafNode, PartitionSource, Plan, ReadBuffers,
+    RowIdLeaf, RowSet, ScanQuery, ZoneBounds, eq, lit, root,
 };
 use scandal::scan::{OrderMode, Scan, ScanOptions, Step, Worker};
 use tokio::runtime::Builder;
@@ -41,7 +41,7 @@ struct MillionChildren {
     prune_first: bool,
 }
 
-impl PlanSequence for MillionChildren {
+impl PartitionSource for MillionChildren {
     fn region_count(&self) -> usize {
         1_000_000
     }
@@ -65,7 +65,7 @@ impl PlanSequence for MillionChildren {
         assert!(base < LIMIT, "materialized poisoned tail child {idx}");
         self.opened.fetch_add(1, Ordering::Relaxed);
         if self.prune_first && idx == 0 {
-            return Ok(Plan::concat(
+            return Ok(Plan::from_partitions(
                 self.dtype().clone(),
                 vec![Arc::new(Plan::Empty {
                     dtype: self.dtype().clone(),
@@ -255,8 +255,8 @@ fn flat_decode_wakes_blocked_peer_on_both_hosts() {
 fn million_child_limit_stops_mid_child_on_both_hosts() {
     for host in [Host::Fixed, Host::Tokio] {
         let children = Arc::new(MillionChildren::default());
-        let sequence: Arc<dyn PlanSequence> = Arc::<MillionChildren>::clone(&children);
-        host.check(Arc::new(Plan::Sequence(sequence)), Some(LIMIT));
+        let sequence: Arc<dyn PartitionSource> = Arc::<MillionChildren>::clone(&children);
+        host.check(Plan::from_partition_source(sequence), Some(LIMIT));
         assert_eq!(children.opened.load(Ordering::Relaxed), 3);
     }
 }
@@ -265,7 +265,7 @@ fn million_child_limit_stops_mid_child_on_both_hosts() {
 fn ordered_limit_skips_deleted_children_without_opening_the_tail() {
     let children = Arc::new(MillionChildren::default());
     let plan = Arc::new(Plan::Deleted {
-        data: Arc::new(Plan::Sequence(Arc::<MillionChildren>::clone(&children))),
+        data: Plan::from_partition_source(Arc::<MillionChildren>::clone(&children)),
         deletes: Arc::new(scandal::split::ResolvedDeleteSource::new(
             scandal::plan::RowSet::from_range(0..CHILD_ROWS + 5),
         )),
@@ -291,8 +291,8 @@ fn empty_concat_retires_its_declared_span_and_reopens_the_limit_window() {
             prune_first: true,
             ..Default::default()
         });
-        let sequence: Arc<dyn PlanSequence> = Arc::<MillionChildren>::clone(&children);
-        let plan = Arc::new(Plan::Sequence(sequence));
+        let sequence: Arc<dyn PartitionSource> = Arc::<MillionChildren>::clone(&children);
+        let plan = Plan::from_partition_source(sequence);
         let blueprint = Arc::new(Blueprint::project_all(plan.dtype(), None));
         let scan = Scan::builder(plan, ScanRequest::new(blueprint), OrderMode::RowOrdered)
             .with_expected_workers(2)
@@ -404,7 +404,7 @@ fn file_grants_follow_pending_data_on_both_hosts() -> VortexResult<()> {
                     })))
                 })
                 .collect();
-            let plan = Plan::concat(ID.clone(), children);
+            let plan = Plan::from_partitions(ID.clone(), children);
             let filter = limited
                 .then(|| eq(root(), lit(1_u64)).bind(&ID))
                 .transpose()?;

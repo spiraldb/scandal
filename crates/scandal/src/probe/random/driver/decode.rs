@@ -1,9 +1,8 @@
-//! `Plan` chunk flattening, tiered `IoRequest` collection, and projected/selected column decoding for [`Probe`].
+//! Tiered `IoRequest` collection, and projected/selected column decoding for [`Probe`].
 
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-use rustc_hash::FxHashMap;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ChunkedArray, DictArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
@@ -14,12 +13,10 @@ use vortex_error::{VortexResult, vortex_bail};
 use crate::budget::{CacheTier, PinnedKind};
 use crate::io::{IoIntent, IoRequest, IoRequestId, Priority};
 use crate::plan::{
-    ColMask, DeleteSource, EvalCx, EvidenceSource, FieldId, FieldMaskOps, FieldTable, IoCx, Plan,
-    ReadBuffers, RowSet,
+    ColMask, EvalCx, FieldId, FieldMaskOps, FieldTable, IoCx, Plan, ReadBuffers, RowSet,
 };
 
-use super::key_match::shift_row_set_left;
-use super::{CachedProjStruct, ChunkDesc, Probe};
+use super::{CachedProjStruct, Probe};
 
 impl Probe {
     pub(super) fn ensure_chunk_proj_cached(&mut self, fi: usize, ci: usize) -> VortexResult<()> {
@@ -48,7 +45,13 @@ impl Probe {
                 .local_range
                 .end
                 .saturating_sub(chunk.local_range.start);
-            let cached_reads = if chunk_rows > 1 {
+            // Sampling a composite plan would open unrelated partitions.
+            let cached_reads = if chunk_rows > 1
+                && validity_plan
+                    .iter()
+                    .chain(&field_plans)
+                    .all(|p| matches!(p.as_ref(), Plan::Leaf(_)))
+            {
                 let mut r_full = Vec::new();
                 let mut r_one = Vec::new();
                 let full_set = RowSet::from_range(0..chunk_rows);
@@ -230,57 +233,20 @@ impl Probe {
                     }
                 }
             }
-            Plan::Sequence(seq) => {
+            Plan::RowSequence(seq) => {
                 let mut chunks = Vec::new();
-                if let Some(bounds) = rows.bounds() {
-                    let start_idx = seq
-                        .child_index_at_row(bounds.start)
-                        .unwrap_or(seq.region_count());
-                    for i in start_idx..seq.region_count() {
-                        let cr = seq.child_row_range(i);
-                        if cr.start >= bounds.end {
-                            break;
-                        }
-                        let local = rows.intersect(&RowSet::from_range(cr.clone()));
-                        if !local.is_empty() {
-                            let shifted = shift_row_set_left(&local, cr.start);
-                            let child = seq.materialize(i, None)?;
-                            self.col_cache.clear();
-                            chunks.push(self.decode_projected_plan(&child, &shifted, bufs)?);
-                            self.col_cache.clear();
-                        }
-                    }
+                for part in seq.selected(rows) {
+                    let part = part?;
+                    let child = part.materialize(None)?;
+                    self.col_cache.clear();
+                    chunks.push(self.decode_projected_plan(&child, &part.rows, bufs)?);
+                    self.col_cache.clear();
                 }
                 if chunks.len() == 1 {
                     return Ok(chunks.remove(0));
                 }
                 let out_dt = chunks.first().map_or_else(
                     || project_dtype(seq.dtype(), &self.proj_cols),
-                    |c| c.dtype().clone(),
-                );
-                Ok(ChunkedArray::try_new(chunks, out_dt)?.into_array())
-            }
-            Plan::Concat(children) => {
-                let dtype = children.dtype();
-                let mut chunks = Vec::new();
-                let mut offset = 0_u64;
-                for child in children {
-                    let c_len = child.row_count();
-                    let end = offset.saturating_add(c_len);
-                    let local = rows.intersect(&RowSet::from_range(offset..end));
-                    if !local.is_empty() {
-                        let shifted = shift_row_set_left(&local, offset);
-                        self.col_cache.clear();
-                        chunks.push(self.decode_projected_plan(child, &shifted, bufs)?);
-                        self.col_cache.clear();
-                    }
-                    offset = end;
-                }
-                if chunks.len() == 1 {
-                    return Ok(chunks.remove(0));
-                }
-                let out_dt = chunks.first().map_or_else(
-                    || project_dtype(dtype, &self.proj_cols),
                     |c| c.dtype().clone(),
                 );
                 Ok(ChunkedArray::try_new(chunks, out_dt)?.into_array())
@@ -328,60 +294,18 @@ impl Probe {
                 }
                 Ok(out)
             }
-            Plan::Sequence(seq) => {
+            Plan::RowSequence(seq) => {
                 let mut per_col: Vec<Vec<ArrayRef>> = vec![Vec::new(); ordered_cols.len()];
-                if let Some(bounds) = rows.bounds() {
-                    let start_idx = seq
-                        .child_index_at_row(bounds.start)
-                        .unwrap_or(seq.region_count());
-                    for i in start_idx..seq.region_count() {
-                        let cr = seq.child_row_range(i);
-                        if cr.start >= bounds.end {
-                            break;
-                        }
-                        let local = rows.intersect(&RowSet::from_range(cr.clone()));
-                        if !local.is_empty() {
-                            let shifted = shift_row_set_left(&local, cr.start);
-                            let child = seq.materialize(i, None)?;
-                            self.col_cache.clear();
-                            let cols =
-                                self.decode_selected_columns(&child, &shifted, ordered_cols, bufs)?;
-                            self.col_cache.clear();
-                            for (slot, arr) in per_col.iter_mut().zip(cols) {
-                                slot.push(arr);
-                            }
-                        }
+                for part in seq.selected(rows) {
+                    let part = part?;
+                    let child = part.materialize(None)?;
+                    self.col_cache.clear();
+                    let cols =
+                        self.decode_selected_columns(&child, &part.rows, ordered_cols, bufs)?;
+                    self.col_cache.clear();
+                    for (slot, arr) in per_col.iter_mut().zip(cols) {
+                        slot.push(arr);
                     }
-                }
-                let mut out = Vec::with_capacity(per_col.len());
-                for mut chunks in per_col {
-                    if chunks.len() == 1 {
-                        out.push(chunks.remove(0));
-                    } else if let Some(first) = chunks.first() {
-                        let dt = first.dtype().clone();
-                        out.push(ChunkedArray::try_new(chunks, dt)?.into_array());
-                    }
-                }
-                Ok(out)
-            }
-            Plan::Concat(children) => {
-                let mut per_col: Vec<Vec<ArrayRef>> = vec![Vec::new(); ordered_cols.len()];
-                let mut offset = 0u64;
-                for child in children {
-                    let c_len = child.row_count();
-                    let end = offset.saturating_add(c_len);
-                    let local = rows.intersect(&RowSet::from_range(offset..end));
-                    if !local.is_empty() {
-                        let shifted = shift_row_set_left(&local, offset);
-                        self.col_cache.clear();
-                        let cols =
-                            self.decode_selected_columns(child, &shifted, ordered_cols, bufs)?;
-                        self.col_cache.clear();
-                        for (slot, arr) in per_col.iter_mut().zip(cols) {
-                            slot.push(arr);
-                        }
-                    }
-                    offset = end;
                 }
                 let mut out = Vec::with_capacity(per_col.len());
                 for mut chunks in per_col {
@@ -399,13 +323,8 @@ impl Probe {
     }
 
     pub(super) fn build_empty_output(&self) -> VortexResult<ArrayRef> {
-        let base_dt = self
-            .files
-            .iter()
-            .find_map(|f| f.dtype.as_ref())
-            .cloned()
-            .unwrap_or(DType::Null);
-        let out_dt = project_dtype(&base_dt, &self.proj_cols);
+        let base_dt = self.files.first().map_or(&DType::Null, |f| f.root.dtype());
+        let out_dt = project_dtype(base_dt, &self.proj_cols);
         Ok(Canonical::empty(&out_dt).into_array())
     }
 }
@@ -416,92 +335,6 @@ pub(super) fn unwrap_top_struct(plan: &Plan) -> Option<&Arc<dyn FieldTable>> {
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => unwrap_top_struct(data),
         _ => None,
     }
-}
-
-pub(super) fn extract_plan_dtype(plan: &Plan) -> Option<&DType> {
-    match plan {
-        Plan::Leaf(leaf) => Some(leaf.dtype()),
-        Plan::Struct { fields, .. } => Some(fields.dtype()),
-        Plan::Concat(children) => Some(children.dtype()),
-        Plan::Dict { dtype, .. } | Plan::List { dtype, .. } | Plan::Empty { dtype } => Some(dtype),
-        Plan::Sequence(seq) => Some(seq.dtype()),
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => extract_plan_dtype(data),
-        Plan::Nested(n) => Some(n.dtype()),
-        Plan::Lazy(l) => Some(l.dtype()),
-    }
-}
-
-pub(super) fn flatten_plan_chunks(
-    plan: &Arc<Plan>,
-    base_offset: u64,
-    inherited_zones: &mut Vec<(Arc<dyn EvidenceSource>, u64)>,
-    inherited_deletes: &mut Vec<(Arc<dyn DeleteSource>, u64)>,
-    out: &mut Vec<ChunkDesc>,
-) -> VortexResult<()> {
-    match plan.as_ref() {
-        Plan::Indexed { data, evidence } => {
-            if !evidence.zone_bounds().covers_plan(data) {
-                return flatten_plan_chunks(
-                    data,
-                    base_offset,
-                    inherited_zones,
-                    inherited_deletes,
-                    out,
-                );
-            }
-            inherited_zones.push((Arc::clone(evidence), base_offset));
-            flatten_plan_chunks(data, base_offset, inherited_zones, inherited_deletes, out)?;
-            inherited_zones.pop();
-        }
-        Plan::Deleted { data, deletes } => {
-            inherited_deletes.push((Arc::clone(deletes), base_offset));
-            flatten_plan_chunks(data, base_offset, inherited_zones, inherited_deletes, out)?;
-            inherited_deletes.pop();
-        }
-        Plan::Sequence(seq) => {
-            for i in 0..seq.region_count() {
-                let child = seq.materialize(i, None)?;
-                let cr = seq.child_row_range(i);
-                flatten_plan_chunks(
-                    &child,
-                    base_offset.saturating_add(cr.start),
-                    inherited_zones,
-                    inherited_deletes,
-                    out,
-                )?;
-            }
-        }
-        Plan::Concat(children) => {
-            let mut cur = base_offset;
-            for child in children {
-                let len = child.row_count();
-                flatten_plan_chunks(child, cur, inherited_zones, inherited_deletes, out)?;
-                cur = cur.saturating_add(len);
-            }
-        }
-        _ => {
-            let rows = plan.row_count();
-            let zones = inherited_zones
-                .iter()
-                .map(|(z, src_base)| (Arc::clone(z), base_offset.saturating_sub(*src_base)))
-                .collect();
-            let deletes = inherited_deletes
-                .iter()
-                .map(|(d, src_base)| (Arc::clone(d), base_offset.saturating_sub(*src_base)))
-                .collect();
-            out.push(ChunkDesc {
-                local_range: base_offset..base_offset.saturating_add(rows),
-                plan: Arc::clone(plan),
-                zones,
-                deletes,
-                cached_col_bounds: FxHashMap::default(),
-                resolved_deleted: None,
-                cached_proj_struct: None,
-                cached_chunk_reads: None,
-            });
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn collect_tiered_reads(
@@ -547,36 +380,11 @@ pub(super) fn collect_tiered_reads(
                 out.push((r, CacheTier::Pinned(PinnedKind::DictValues)));
             }
         }
-        Plan::Sequence(seq) => {
-            if let Some(bounds) = rows.bounds() {
-                let start_idx = seq
-                    .child_index_at_row(bounds.start)
-                    .unwrap_or(seq.region_count());
-                for i in start_idx..seq.region_count() {
-                    let cr = seq.child_row_range(i);
-                    if cr.start >= bounds.end {
-                        break;
-                    }
-                    let local = rows.intersect(&RowSet::from_range(cr.clone()));
-                    if !local.is_empty() {
-                        let shifted = shift_row_set_left(&local, cr.start);
-                        let child = seq.materialize(i, None)?;
-                        collect_tiered_reads(&child, &shifted, cols, include_struct_validity, out)?;
-                    }
-                }
-            }
-        }
-        Plan::Concat(children) => {
-            let mut offset = 0_u64;
-            for child in children {
-                let c_len = child.row_count();
-                let end = offset.saturating_add(c_len);
-                let local = rows.intersect(&RowSet::from_range(offset..end));
-                if !local.is_empty() {
-                    let shifted = shift_row_set_left(&local, offset);
-                    collect_tiered_reads(child, &shifted, cols, include_struct_validity, out)?;
-                }
-                offset = end;
+        Plan::RowSequence(seq) => {
+            for part in seq.selected(rows) {
+                let part = part?;
+                let child = part.materialize(None)?;
+                collect_tiered_reads(&child, &part.rows, cols, include_struct_validity, out)?;
             }
         }
         _ => {}

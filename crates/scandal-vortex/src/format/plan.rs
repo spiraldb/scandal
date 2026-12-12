@@ -369,7 +369,7 @@ impl VortexFileNode {
         {
             return Ok(only);
         }
-        Plan::try_concat(self.footer.layout().dtype().clone(), children)
+        Plan::try_from_partitions(self.footer.layout().dtype().clone(), children)
     }
 }
 

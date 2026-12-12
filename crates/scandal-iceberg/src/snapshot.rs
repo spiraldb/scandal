@@ -384,7 +384,7 @@ impl IcebergSnapshotNode {
             surviving.push(node);
         }
 
-        let data = Plan::try_concat(self.dtype.clone(), surviving)?;
+        let data = Plan::try_from_partitions(self.dtype.clone(), surviving)?;
         Ok(match &request.deletes {
             Some(deletes) => Arc::new(Plan::Deleted {
                 data,

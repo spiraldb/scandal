@@ -400,7 +400,7 @@ fn build_q6_columnar_plan(
         }));
     }
 
-    let concat = Plan::concat(struct_dtype, children);
+    let concat = Plan::from_partitions(struct_dtype, children);
     (concat, payload_region_base, payload_decodes)
 }
 
@@ -855,7 +855,7 @@ mod tests {
                     elem_decodes_list.push(dec);
                     chunks.push(Arc::new(Plan::Leaf(leaf)));
                 }
-                Plan::concat(
+                Plan::from_partitions(
                     DType::Primitive(PType::I32, Nullability::NonNullable),
                     chunks,
                 )

@@ -53,7 +53,7 @@ use scandal::format::{PlanPart, ScanNeeds, ScanRequest, ScanTuning};
 use scandal::io::{CoalesceConfig, IoRequest, IoScheduler, ReadTarget};
 use scandal::plan::{
     ColMask, EvalCx, Field as VxField, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx,
-    LeafNode, Plan, PlanSequence, ReadBuffers, RowSet, SeekGranularity,
+    LeafNode, PartitionSource, Plan, ReadBuffers, RowSequence, RowSet, SeekGranularity,
 };
 use scandal::probe::{PointProbeProgress, Probe, ProbeBatch, ProbeWave, RandomProbe, RowAddress};
 use scandal::scan::OrderMode;
@@ -999,13 +999,13 @@ pub(crate) fn wrap_plan_with_row_address(
 
 fn wrap_piece_with_row_address(piece: Arc<Plan>, base_row: u64) -> VortexResult<Arc<Plan>> {
     match piece.as_ref() {
-        Plan::Sequence(seq) => {
+        Plan::RowSequence(RowSequence::OnDemand(seq)) => {
             let ext_dtype = extend_dtype_with_row_address(seq.dtype());
-            Ok(Arc::new(Plan::Sequence(Arc::new(RowAddressSequence {
+            Ok(Plan::from_partition_source(Arc::new(RowAddressSequence {
                 inner: Arc::clone(seq),
                 extended_dtype: ext_dtype,
                 base_row,
-            }))))
+            })))
         }
         Plan::Indexed { data, evidence } => Ok(Arc::new(Plan::Indexed {
             data: wrap_plan_with_row_address(Arc::clone(data), base_row)?,
@@ -1045,12 +1045,12 @@ fn wrap_piece_with_row_address(piece: Arc<Plan>, base_row: u64) -> VortexResult<
 
 #[derive(Debug)]
 struct RowAddressSequence {
-    inner: Arc<dyn PlanSequence>,
+    inner: Arc<dyn PartitionSource>,
     extended_dtype: DType,
     base_row: u64,
 }
 
-impl PlanSequence for RowAddressSequence {
+impl PartitionSource for RowAddressSequence {
     fn may_open_files(&self) -> bool {
         self.inner.may_open_files()
     }

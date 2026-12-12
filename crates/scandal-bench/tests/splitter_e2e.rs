@@ -396,7 +396,7 @@ fn open_eager_multi_file_plan(
         children.push(child);
     }
 
-    Plan::try_concat(table_dtype(), children)
+    Plan::try_from_partitions(table_dtype(), children)
 }
 
 #[test]
@@ -446,7 +446,7 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
             session.clone(),
         )))),
     ];
-    let root_lazy_plan = Plan::try_concat(dt, lazy_children)?;
+    let root_lazy_plan = Plan::try_from_partitions(dt, lazy_children)?;
 
     let mut splitter = Scan::splitter(root_lazy_plan, 4)
         .with_scheduler(Arc::clone(&scheduler))
@@ -552,7 +552,7 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
     let id5 = store.register_object(&scheduler, "f5.parquet", f5_pq.clone(), None);
 
     let qp = Arc::new(VortexQueryPlan::from_blueprint(Arc::clone(&bp), &dt));
-    let plan = Plan::try_concat(
+    let plan = Plan::try_from_partitions(
         dt.clone(),
         vec![
             Arc::new(Plan::Lazy(Arc::new(
@@ -726,7 +726,7 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
     let del_quarter = RowSet::from_indices(every_4th);
 
     let qp = Arc::new(VortexQueryPlan::from_blueprint(Arc::clone(&bp), &dt));
-    let plan = Plan::try_concat(
+    let plan = Plan::try_from_partitions(
         dt.clone(),
         vec![
             // File 0 (`0..1000`): Pruned by `id >= 1000` -> `CountingDeleteSource` MUST NOT be called!
@@ -851,7 +851,9 @@ impl LazyNode for CountingManifestNode {
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.expansions.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move { Plan::try_concat(self.dtype.clone(), self.children.clone()) })
+        Box::pin(
+            async move { Plan::try_from_partitions(self.dtype.clone(), self.children.clone()) },
+        )
     }
 }
 
@@ -1221,7 +1223,7 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
     let id_a = store.register_object(&sched, "meta-a.bin", vx_a, None);
     let id_b = store.register_object(&sched, "meta-b.bin", vx_b, None);
 
-    let root = Plan::try_concat(
+    let root = Plan::try_from_partitions(
         table_dtype(),
         vec![
             Arc::new(Plan::Lazy(Arc::new(TwoRttLazyNode {

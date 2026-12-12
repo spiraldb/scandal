@@ -83,8 +83,8 @@ use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, ColMask, EvalCx, EvidenceSource, FieldId,
-    FieldMaskOps, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity,
-    ZoneBounds, ZoneMask, bound,
+    FieldMaskOps, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSequence, RowSet,
+    SeekGranularity, ZoneBounds, ZoneMask, bound,
 };
 use scandal::scan::{OrderMode, Scan};
 use scandal::split::SplitProgress;
@@ -125,7 +125,7 @@ impl LeafNode for TenantEpochLeaf {
     fn dtype(&self) -> &DType {
         match self.inner.as_ref() {
             Plan::Leaf(l) => l.dtype(),
-            Plan::Concat(children) => children.dtype(),
+            Plan::RowSequence(RowSequence::Stored(children)) => children.dtype(),
             _ => &DType::Null,
         }
     }
@@ -502,7 +502,7 @@ impl VortexLayoutLowerer for CustomTenantStructLowerer {
             }));
         }
 
-        Ok(Plan::concat(layout.dtype().clone(), children))
+        Ok(Plan::from_partitions(layout.dtype().clone(), children))
     }
 }
 

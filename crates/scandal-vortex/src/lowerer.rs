@@ -17,7 +17,7 @@ use vortex_session::VortexSession;
 
 use scandal::ScanQuery;
 use scandal::io::{ObjectId, ObjectIdentity};
-use scandal::plan::{Plan, PlanSequence};
+use scandal::plan::{PartitionSource, Plan};
 
 use crate::field_table::{SharedFieldScanQueries, VortexFieldTable};
 use crate::registry::{
@@ -25,7 +25,7 @@ use crate::registry::{
 };
 use crate::splits::{compute_natural_chunk_windows, compute_struct_morsel_windows};
 
-/// On-demand synchronous [`PlanSequence`] over the morsel windows of a multi-chunk `StructLayout`.
+/// On-demand synchronous [`PartitionSource`] over the morsel windows of a multi-chunk `StructLayout`.
 ///
 /// Shares the file split index with other windows, uses constant space per sequence,
 /// preserves full `N`-worker bisect-on-steal parallelism across `0..indices.len()`, and materializes
@@ -64,7 +64,7 @@ impl fmt::Debug for VortexStructSequence {
     }
 }
 
-impl PlanSequence for VortexStructSequence {
+impl PartitionSource for VortexStructSequence {
     fn may_open_files(&self) -> bool {
         false
     }
@@ -163,7 +163,7 @@ impl PlanSequence for VortexStructSequence {
 /// `VortexLayoutLowerer` for Vortex `StructLayout` (`vortex.struct`).
 ///
 /// Lowers into `Plan::Struct` backed by a lazy $O(K)$ [`VortexFieldTable`], or partitions
-/// top-level multi-block `StructLayout`s into a zero-threshold on-demand `Plan::Sequence` of
+/// top-level multi-block `StructLayout`s into a zero-threshold on-demand `Plan::RowSequence` of
 /// chunk/fanout-aligned `Plan::Struct` morsel windows so `Scan` scales across `1..N` worker threads
 /// with one shared split index.
 #[derive(Debug, Default)]
@@ -284,26 +284,28 @@ impl VortexLayoutLowerer for StructLowerer {
             .is_some()
             .then(|| Arc::new(RwLock::new(FxHashMap::default())));
 
-        Ok(Arc::new(Plan::Sequence(Arc::new(VortexStructSequence {
-            layout: Arc::clone(layout),
-            registry: cx.registry().clone(),
-            segments: Arc::clone(cx.segments()),
-            segment_map: Arc::clone(cx.segment_map()),
-            session: cx.session().clone(),
-            object_id: cx.object_id(),
-            next_share_id: Arc::clone(cx.next_share_id()),
-            shared_state: Arc::clone(cx.shared_state()),
-            skip_zone_evidence: skip_zone,
-            uses_zone_aggregates: uses_zone_aggs,
-            exhaustive_morsel_split,
-            fallback_scan_query: cx.scan_query_arc().cloned(),
-            shared_field_queries,
-            object_identity: cx.object_identity().cloned(),
-            last_runtime_queries: Mutex::new(None),
-            windows,
-            indices,
-            rows,
-        }))))
+        Ok(Plan::from_partition_source(Arc::new(
+            VortexStructSequence {
+                layout: Arc::clone(layout),
+                registry: cx.registry().clone(),
+                segments: Arc::clone(cx.segments()),
+                segment_map: Arc::clone(cx.segment_map()),
+                session: cx.session().clone(),
+                object_id: cx.object_id(),
+                next_share_id: Arc::clone(cx.next_share_id()),
+                shared_state: Arc::clone(cx.shared_state()),
+                skip_zone_evidence: skip_zone,
+                uses_zone_aggregates: uses_zone_aggs,
+                exhaustive_morsel_split,
+                fallback_scan_query: cx.scan_query_arc().cloned(),
+                shared_field_queries,
+                object_identity: cx.object_identity().cloned(),
+                last_runtime_queries: Mutex::new(None),
+                windows,
+                indices,
+                rows,
+            },
+        )))
     }
 }
 
@@ -374,7 +376,7 @@ impl VortexLayoutLowerer for ChunkedLowerer {
             {
                 return Ok(only);
             }
-            return Plan::try_concat(layout.dtype().clone(), children);
+            return Plan::try_from_partitions(layout.dtype().clone(), children);
         }
 
         let layout_children = layout.children()?;
@@ -412,7 +414,7 @@ impl VortexLayoutLowerer for ChunkedLowerer {
         {
             return Ok(only);
         }
-        Plan::try_concat(layout.dtype().clone(), children)
+        Plan::try_from_partitions(layout.dtype().clone(), children)
     }
 }
 

@@ -29,7 +29,7 @@ use scandal::io::{
 use scandal::kernel::RowSet;
 use scandal::plan::{
     AggRequest, DeleteSource, DynamicExprUpdates, Emit, EvidenceSource, Field, FieldId, FieldMask,
-    FieldMaskOps, IoCx, LazyNode, Plan, PlanSequence, ScanQuery, ValueBound, ValueBoundOptions,
+    FieldMaskOps, IoCx, LazyNode, PartitionSource, Plan, ScanQuery, ValueBound, ValueBoundOptions,
     ZoneMask,
 };
 use scandal::scan::PriorityOrder;
@@ -587,7 +587,7 @@ impl VortexQueryPlan {
         )
     }
 
-    /// Combines lazy table files into one [`Plan::Concat`] for cross-file work-stealing inside a
+    /// Combines lazy table files into one [`Plan::RowSequence`] for cross-file work-stealing inside a
     /// single [`scandal::scan::Scan`].
     #[must_use]
     pub fn build_table_plan(files: Vec<Arc<VortexLazyTableFile>>, dtype: DType) -> Arc<Plan> {
@@ -595,7 +595,7 @@ impl VortexQueryPlan {
             .into_iter()
             .map(|file| Arc::new(Plan::Lazy(file)))
             .collect();
-        Plan::concat(dtype, children)
+        Plan::from_partitions(dtype, children)
     }
 
     /// Combines lazy table files into an [`OrderMode::Unordered`] table [`Plan`] that claims files
@@ -658,7 +658,7 @@ impl VortexQueryPlan {
                 Arc::new(Plan::Lazy(node))
             })
             .collect();
-        Plan::concat(dtype, children)
+        Plan::from_partitions(dtype, children)
     }
 
     /// Collects [`IoIntent::Announce`] requests for all non-empty data segments of the columns
@@ -924,20 +924,20 @@ fn compare_priority_scalars(
     }
 }
 
-struct PrunablePlanSequence {
-    inner: Arc<dyn PlanSequence>,
+struct PrunablePartitions {
+    inner: Arc<dyn PartitionSource>,
     pruner: FilePruneHook,
 }
 
-impl fmt::Debug for PrunablePlanSequence {
+impl fmt::Debug for PrunablePartitions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PrunablePlanSequence")
+        f.debug_struct("PrunablePartitions")
             .field("inner", &self.inner)
             .finish_non_exhaustive()
     }
 }
 
-impl PlanSequence for PrunablePlanSequence {
+impl PartitionSource for PrunablePartitions {
     fn may_open_files(&self) -> bool {
         self.inner.may_open_files()
     }
@@ -974,10 +974,12 @@ impl PlanSequence for PrunablePlanSequence {
 
 fn wrap_plan_with_pruner(plan: Arc<Plan>, pruner: &FilePruneHook) -> Arc<Plan> {
     match plan.as_ref() {
-        Plan::Sequence(seq) => Arc::new(Plan::Sequence(Arc::new(PrunablePlanSequence {
-            inner: Arc::clone(seq),
-            pruner: Arc::clone(pruner),
-        }))),
+        Plan::RowSequence(scandal::plan::RowSequence::OnDemand(seq)) => {
+            Plan::from_partition_source(Arc::new(PrunablePartitions {
+                inner: Arc::clone(seq),
+                pruner: Arc::clone(pruner),
+            }))
+        }
         Plan::Indexed { data, evidence } => {
             let wrapped = wrap_plan_with_pruner(Arc::clone(data), pruner);
             if Arc::ptr_eq(&wrapped, data) {
@@ -2015,7 +2017,7 @@ mod tests {
             let wave0_other_reads: usize = reads_per_file[1..4].iter().sum();
             assert!(
                 wave0_other_reads < 3 * 4,
-                "expected mid-scan PrunablePlanSequence to prune remaining chunks of files 1..4, got reads {:?}",
+                "expected mid-scan PrunablePartitions to prune remaining chunks of files 1..4, got reads {:?}",
                 &reads_per_file[0..4]
             );
             Ok(())
@@ -2093,8 +2095,10 @@ mod tests {
 
             // 1. Omitted identity -> fail-closed (`None`).
             let unident_plan = open_one(None)?;
-            let Plan::Sequence(unident_seq) = unident_plan.as_ref() else {
-                vortex_error::vortex_bail!("expected Plan::Sequence, got {unident_plan:?}");
+            let Plan::RowSequence(scandal::plan::RowSequence::OnDemand(unident_seq)) =
+                unident_plan.as_ref()
+            else {
+                vortex_error::vortex_bail!("expected Plan::RowSequence, got {unident_plan:?}");
             };
             assert!(unident_seq.materialize(0, None)?.cache_identity().is_none());
 
@@ -2109,10 +2113,13 @@ mod tests {
             let plan_b = open_one(Some(id_v1_b))?;
             let plan_v2 = open_one(Some(id_v2))?;
 
-            let (Plan::Sequence(seq_a), Plan::Sequence(seq_b), Plan::Sequence(seq_v2)) =
-                (plan_a.as_ref(), plan_b.as_ref(), plan_v2.as_ref())
+            let (
+                Plan::RowSequence(scandal::plan::RowSequence::OnDemand(seq_a)),
+                Plan::RowSequence(scandal::plan::RowSequence::OnDemand(seq_b)),
+                Plan::RowSequence(scandal::plan::RowSequence::OnDemand(seq_v2)),
+            ) = (plan_a.as_ref(), plan_b.as_ref(), plan_v2.as_ref())
             else {
-                vortex_error::vortex_bail!("expected multi-window Plan::Sequence");
+                vortex_error::vortex_bail!("expected multi-window Plan::RowSequence");
             };
             assert!(seq_a.region_count() >= 3);
 
@@ -2205,8 +2212,10 @@ mod tests {
                 root_dt,
                 None,
             );
-            let Plan::Concat(children) = ordered_plan.as_ref() else {
-                vortex_error::vortex_bail!("expected Plan::Concat for ordered table plan");
+            let Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) =
+                ordered_plan.as_ref()
+            else {
+                vortex_error::vortex_bail!("expected Plan::RowSequence for ordered table plan");
             };
             // Ordered slots claim files dynamically via `next_idx.fetch_add(1)` on expand, so
             // they must fail closed (`None`) at the slot boundary to avoid duplicate/cross-file

@@ -7,12 +7,13 @@ pub mod traits;
 pub mod unnest;
 
 mod chunk_deletes;
-mod concat;
 mod domain;
 mod is_sorted_desc;
+mod partitions;
 mod pieces;
 mod preload_deletes;
 mod runs;
+mod sequence;
 mod value_bound;
 mod work_units;
 
@@ -25,12 +26,13 @@ pub use chunk_deletes::ChunkDeletes;
 pub use combinators::{
     CastLeaf, ConstantEvidenceSource, ConstantLeaf, FieldMapping, RemapFieldTable, RowIdLeaf,
 };
-pub use concat::Concat;
 pub use domain::{RowDomain, RowSpan};
 pub use is_sorted_desc::IsSortedDescending;
+pub use partitions::PartitionList;
 pub use query::ScanQuery;
 pub use questions::EvidenceView;
 pub use runs::PlanRun;
+pub use sequence::{RowSequence, SelectedPartition};
 pub use traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
@@ -40,7 +42,7 @@ pub use traits::{
     DynamicExpressionSource, Emit, EvalCx, EvidenceCost, EvidenceSource, ExecutionArgs, Expression,
     Field, FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet,
     FieldTable, FloatOrder, IndexEvidence, IoCx, IoRequest, KeySlice, Lambda, LazyNode, LeafNode,
-    LowerBound, NestedNode, NumericOperator, NumericalAggregateOpts, PlanSequence,
+    LowerBound, NestedNode, NumericOperator, NumericalAggregateOpts, PartitionSource,
     PreloadedDeletes, PreparedIndex, PruneDecision, ReadBuffers, RowSet, ScalarCompareMode,
     ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
     ScalarFnVTableExt, SeekGranularity, ShareId, SlotId, SortOrder, StrictComparison,
@@ -160,10 +162,8 @@ impl Chunking {
 /// Concrete physical plan IR: pattern-matched directly with plain Rust `match` (zero VTable downcasts).
 #[derive(Clone, Debug)]
 pub enum Plan {
-    /// Checked, immutable horizontal partitions. See [`Plan::try_concat`].
-    Concat(Concat),
-    /// Random-access sequence of child plans materialized synchronously on demand by workers.
-    Sequence(Arc<dyn PlanSequence>),
+    /// Horizontal partitions in physical order, stored or supplied on demand.
+    RowSequence(RowSequence),
     Struct {
         row_count: u64,
         fields: Arc<dyn FieldTable>,
@@ -205,9 +205,13 @@ impl Plan {
     /// children can introduce deletes, so let them expand before folding a zone.
     pub(crate) fn preserves_physical_rows(&self) -> bool {
         match self {
-            Self::Deleted { .. } | Self::Lazy(_) | Self::Sequence(_) => false,
+            Self::Deleted { .. } | Self::Lazy(_) | Self::RowSequence(RowSequence::OnDemand(_)) => {
+                false
+            }
             Self::Indexed { data, .. } => data.preserves_physical_rows(),
-            Self::Concat(children) => children.iter().all(|child| child.preserves_physical_rows()),
+            Self::RowSequence(RowSequence::Stored(children)) => {
+                children.iter().all(|child| child.preserves_physical_rows())
+            }
             Self::Struct { .. }
             | Self::Dict { .. }
             | Self::List { .. }
@@ -251,11 +255,10 @@ impl Plan {
     pub fn has_exact_row_count(&self) -> bool {
         match self {
             Self::Lazy(node) => node.has_exact_row_count(),
-            Self::Concat(children) => children.domain().exact_count().is_some(),
+            Self::RowSequence(seq) => seq.domain().exact_count().is_some(),
             Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.has_exact_row_count(),
             Self::Dict { codes, .. } => codes.has_exact_row_count(),
-            Self::Sequence(_)
-            | Self::Struct { .. }
+            Self::Struct { .. }
             | Self::List { .. }
             | Self::Nested(_)
             | Self::Leaf(_)
@@ -267,9 +270,8 @@ impl Plan {
     #[must_use]
     pub fn row_count(&self) -> u64 {
         match self {
-            Self::Concat(children) => children.domain().estimate(),
             Self::Struct { row_count, .. } | Self::List { row_count, .. } => *row_count,
-            Self::Sequence(seq) => seq.row_count(),
+            Self::RowSequence(seq) => seq.row_count(),
             Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.row_count(),
             Self::Dict { codes, .. } => codes.row_count(),
             Self::Nested(node) => node.row_count(),
@@ -283,9 +285,8 @@ impl Plan {
     #[must_use]
     pub fn dtype(&self) -> &DType {
         match self {
-            Self::Concat(children) => children.dtype(),
             Self::Dict { dtype, .. } | Self::List { dtype, .. } => dtype,
-            Self::Sequence(seq) => seq.dtype(),
+            Self::RowSequence(seq) => seq.dtype(),
             Self::Struct { fields, .. } => fields.dtype(),
             Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.dtype(),
             Self::Nested(node) => node.dtype(),
@@ -301,7 +302,7 @@ impl Plan {
     /// - `Indexed` delegates to `data.cache_identity()` (index evidence never alters logical rows).
     /// - `Deleted` fails closed unless **both** `data.cache_identity()` and `deletes.cache_digest()`
     ///   return `Some`, folding the delete digest into [`crate::cache::PlanCacheIdentity::with_delete_digest`].
-    /// - Multi-file `Concat`, `Sequence`, `Dict`, `List`, and `Nested` return `None`.
+    /// - Multi-file `RowSequence`, `Dict`, `List`, and `Nested` return `None`.
     #[must_use]
     pub fn cache_identity(&self) -> Option<crate::cache::PlanCacheIdentity> {
         match self {
@@ -314,8 +315,7 @@ impl Plan {
                 let del_digest = deletes.cache_digest()?;
                 Some(base.with_delete_digest(del_digest))
             }
-            Self::Concat(_)
-            | Self::Sequence(_)
+            Self::RowSequence(_)
             | Self::Dict { .. }
             | Self::List { .. }
             | Self::Nested(_)

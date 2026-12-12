@@ -150,6 +150,7 @@ impl Worker {
                     if !(self.planner.request.deletes.is_some() && self.is_lazy_root(lazy))
                         && let Some(files) = lazy.file_layout()
                     {
+                        files.check_extent(lazy.row_count())?;
                         state.lease.plan = Arc::clone(files);
                         continue;
                     }
@@ -158,8 +159,8 @@ impl Worker {
                     let _ = self.poll_pending_node_slot(pending, 0)?;
                     return Ok(());
                 }
-                Plan::Sequence(seq) => {
-                    if seq.is_empty() {
+                Plan::RowSequence(seq) => {
+                    if seq.region_count() == 0 {
                         self.prune_lease(state);
                         return Ok(());
                     }
@@ -170,20 +171,6 @@ impl Worker {
                             self.planner
                                 .sequence_query(seq.dtype(), &state.satisfaction, true);
                         state.lease.plan = seq.materialize(0, runtime_query.as_deref())?;
-                        continue;
-                    }
-                    return self.split_lease(state);
-                }
-                Plan::Concat(children) => {
-                    if children.is_empty() {
-                        self.prune_lease(state);
-                        return Ok(());
-                    }
-                    if children.len() == 1
-                        && (!children[0].is_unopened_file()
-                            || state.lease.lease_evidence.grant.is_some())
-                    {
-                        state.lease.plan = Arc::clone(&children[0]);
                         continue;
                     }
                     return self.split_lease(state);

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
-use super::{Plan, PlanSequence, RowSpan, ScanQuery};
+use super::{PartitionSource, Plan, RowSequence, RowSpan, ScanQuery};
 use crate::kernel::partitions::balanced_groups;
 
 /// One run of a split plan: the plan of its rows and their range in the original plan.
@@ -15,7 +15,7 @@ pub type PlanRun = (Arc<Plan>, Range<u64>);
 
 impl Plan {
     /// Keep partial child reads fallible until the consumer materializes them.
-    pub(crate) fn sequence_window(inner: &Arc<dyn PlanSequence>, rows: Range<u64>) -> Arc<Self> {
+    pub(crate) fn sequence_window(inner: &Arc<dyn PartitionSource>, rows: Range<u64>) -> Arc<Self> {
         if rows.is_empty() {
             return Arc::new(Self::Empty {
                 dtype: inner.dtype().clone(),
@@ -27,11 +27,11 @@ impl Plan {
         let end = inner
             .child_index_at_row(rows.end - 1)
             .map_or(inner.region_count(), |i| i + 1);
-        Arc::new(Self::Sequence(Arc::new(SequenceSlice {
-            inner: Arc::clone(inner),
+        Self::from_partition_source(Arc::new(SequenceSlice {
+            inner: RowSequence::OnDemand(Arc::clone(inner)),
             children: start..end,
             span: RowSpan::new(rows),
-        })))
+        }))
     }
 
     /// Splits the plan into at most `parts` runs over consecutive rows, cut at the boundaries of
@@ -39,7 +39,7 @@ impl Plan {
     /// sorted disjoint candidate ranges, or by all rows if no ranges are known.
     /// Candidates affect scheduling only. Runs always partition the full input.
     ///
-    /// A `Concat`'s children are grouped, a `Sequence` is sliced without materializing any child,
+    /// Stored descriptors are grouped, on-demand sources are sliced without opening any child,
     /// and an `Indexed` root is split through its data: its evidence describes the whole plan, so
     /// the runs carry none. Any other plan is a single run.
     pub fn split_runs(
@@ -52,19 +52,14 @@ impl Plan {
             Self::Indexed { data, .. } => data,
             _ => self,
         };
-        let children = match data.as_ref() {
-            Self::Concat(children) => children.len(),
-            Self::Sequence(seq) => seq.region_count(),
-            _ => return whole(),
+        let Self::RowSequence(sequence) = data.as_ref() else {
+            return whole();
         };
+        let children = sequence.region_count();
         if parts <= 1 || children <= 1 {
             return whole();
         }
-        let ranges = |i| match data.as_ref() {
-            Self::Concat(children) => children.scheduling_range(i),
-            Self::Sequence(seq) => seq.child_row_range(i),
-            _ => 0..0,
-        };
+        let ranges = |i| sequence.scheduling_range(i);
         let groups = balanced_groups(children, parts, data.row_count(), candidates, |i| {
             ranges(i).end
         });
@@ -72,17 +67,18 @@ impl Plan {
             .into_iter()
             .map(|group| {
                 let rows = ranges(group.start).start..ranges(group.end - 1).end;
-                let run = match data.as_ref() {
-                    Self::Concat(children) => match &children[group.clone()] {
+                let run = match sequence {
+                    RowSequence::Stored(children) => match &children[group.clone()] {
                         [only] => Arc::clone(only),
-                        some => Self::concat(children.dtype().clone(), some.to_vec()),
+                        some => Self::from_partitions(children.dtype().clone(), some.to_vec()),
                     },
-                    Self::Sequence(seq) => Arc::new(Self::Sequence(Arc::new(SequenceSlice {
-                        inner: Arc::clone(seq),
-                        children: group,
-                        span: RowSpan::new(rows.clone()),
-                    }))),
-                    _ => Arc::clone(data),
+                    RowSequence::OnDemand(seq) => {
+                        Self::from_partition_source(Arc::new(SequenceSlice {
+                            inner: RowSequence::OnDemand(Arc::clone(seq)),
+                            children: group,
+                            span: RowSpan::new(rows.clone()),
+                        }))
+                    }
                 };
                 (run, rows)
             })
@@ -93,12 +89,12 @@ impl Plan {
 /// A contiguous range of another sequence's children, rebased to start at row 0.
 #[derive(Debug)]
 struct SequenceSlice {
-    inner: Arc<dyn PlanSequence>,
+    inner: RowSequence,
     children: Range<usize>,
     span: RowSpan,
 }
 
-impl PlanSequence for SequenceSlice {
+impl PartitionSource for SequenceSlice {
     fn may_open_files(&self) -> bool {
         self.inner.may_open_files()
     }
@@ -116,20 +112,20 @@ impl PlanSequence for SequenceSlice {
     }
 
     fn child_row_range(&self, idx: usize) -> Range<u64> {
-        let range = self.inner.child_row_range(self.children.start + idx);
+        let range = self.inner.scheduling_range(self.children.start + idx);
         self.span.to_local(range)
     }
 
     fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
         let index = self.children.start + idx;
-        let range = self.inner.child_row_range(index);
+        let range = self.inner.scheduling_range(index);
         let child = self.inner.materialize(index, query)?;
         let span = RowSpan::new(range);
         let local = span.to_local(self.span.rows());
         if local == (0..span.row_count()) {
             return Ok(child);
         }
-        Ok(crate::split::WindowedPlan::slice(&child, local))
+        crate::split::WindowedPlan::slice(&child, local)
     }
 }
 

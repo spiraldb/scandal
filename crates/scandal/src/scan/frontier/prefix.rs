@@ -7,7 +7,7 @@ use std::collections::BinaryHeap;
 use std::sync::{Arc, Weak};
 
 use super::{
-    ConcatRun, Frontier, FrontierState, FrontierWork, LazyScoutPermit, RegionContext, RunSource,
+    Frontier, FrontierState, FrontierWork, LazyScoutPermit, PartitionRun, RegionContext,
     SatisfactionVec,
 };
 
@@ -16,7 +16,7 @@ type Ready = (FrontierWork, SatisfactionVec, RegionContext);
 #[derive(Debug)]
 pub(crate) enum PrefixWork {
     Ready(Box<Ready>),
-    Run(Arc<ConcatRun>, usize),
+    Run(Arc<PartitionRun>, usize),
 }
 
 #[derive(Debug)]
@@ -85,15 +85,7 @@ impl FrontierState {
             }
             // Selection may skip a prefix. Its start is known without
             // invoking a format callback while holding the frontier lock.
-            let start = match &run.source {
-                RunSource::Sequence {
-                    selection: Some(selection),
-                    ..
-                } => selection.first_start,
-                RunSource::Eager { base_offset, .. } | RunSource::Sequence { base_offset, .. } => {
-                    *base_offset
-                }
-            };
+            let start = run.first_start();
             self.prefix.unclaimed += count as u128;
             self.prefix.push(start, PrefixWork::Run(run, first));
         }
@@ -171,17 +163,20 @@ mod tests {
     use std::ops::Range;
     use std::sync::Arc;
 
+    use roaring::RoaringTreemap;
     use vortex_array::dtype::DType;
     use vortex_array::scalar::Scalar;
     use vortex_error::VortexResult;
 
-    use super::{ConcatRun, Frontier, PrefixWork};
-    use crate::plan::{ConstantLeaf, Plan, PlanSequence, RowSet, ScanQuery, SeekGranularity};
+    use super::{Frontier, PartitionRun, PrefixWork};
+    use crate::plan::{
+        ConstantLeaf, PartitionSource, Plan, RowSequence, RowSet, ScanQuery, SeekGranularity,
+    };
 
     #[derive(Debug)]
     struct VirtualChunks;
 
-    impl PlanSequence for VirtualChunks {
+    impl PartitionSource for VirtualChunks {
         fn may_open_files(&self) -> bool {
             false
         }
@@ -209,18 +204,71 @@ mod tests {
     }
 
     #[test]
+    fn sparse_visit_count_is_independent_of_point_representation() {
+        let points: Vec<_> = (0..=4096_u64).map(|i| i << 20).collect();
+        for rows in [
+            RowSet::Indices(points.clone().into()),
+            RowSet::from_sorted_unique_indices(points.clone()),
+        ] {
+            let (run, _) = PartitionRun::from_sequence(
+                0,
+                &RowSequence::OnDemand(Arc::new(VirtualChunks)),
+                false,
+                SeekGranularity::Row,
+            )
+            .with_selection(rows, false)
+            .unwrap();
+            assert_eq!(run.cursor.remaining(), points.len());
+            for (ordinal, &point) in points.iter().enumerate() {
+                assert_eq!(run.row_range(ordinal), Some(point..point + 1));
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_steal_across_a_billion_row_gap_keeps_only_two_dense_runs() {
+        let end = VirtualChunks.row_count();
+        let width = 1_u64 << 29;
+        let mut bitmap = RoaringTreemap::new();
+        bitmap.insert_range(0..width);
+        bitmap.insert_range(end - width..end);
+        for rows in [
+            RowSet::from_ranges([0..width, end - width..end]),
+            RowSet::from_roaring(bitmap),
+        ] {
+            let (run, _) = PartitionRun::from_sequence(
+                0,
+                &RowSequence::OnDemand(Arc::new(VirtualChunks)),
+                true,
+                SeekGranularity::Row,
+            )
+            .with_selection(rows, false)
+            .unwrap();
+            let tail = run.split(run.cursor.try_split().unwrap());
+            assert_eq!(run.cursor.remaining(), width as usize);
+            assert_eq!(tail.cursor.remaining(), width as usize);
+            let boundary = width as usize;
+            assert_eq!(run.gap_after(boundary - 2), None);
+            assert_eq!(run.gap_after(boundary - 1), Some(width..end - width));
+            assert_eq!(tail.row_range(boundary), Some(end - width..end - width + 1));
+            assert_eq!(tail.physical_index(boundary), boundary - 1);
+        }
+    }
+
+    #[test]
     fn bisect_and_ordered_prefix_reach_the_last_virtual_chunks() {
         let first = u32::MAX as usize;
         let end = VirtualChunks.region_count();
         let run = || {
-            Arc::new(ConcatRun::from_sequence(
+            Arc::new(PartitionRun::from_sequence(
                 0,
-                Arc::new(VirtualChunks),
+                &RowSequence::OnDemand(Arc::new(VirtualChunks)),
+                false,
                 SeekGranularity::Row,
             ))
         };
         let frontier = Frontier::new();
-        frontier.push_concat_run(run());
+        frontier.push_partition_run(run());
         let (owner, _) = frontier.steal_run().unwrap();
         assert_eq!(owner.cursor.claim_batch(first), Some((0, first)));
         let (tail, stolen) = frontier.steal_run().unwrap();
@@ -238,11 +286,15 @@ mod tests {
         // Restrict the real ordered run to the final three children. The
         // successor publication must carry the head across the 32-bit boundary.
         let frontier = Frontier::new();
-        let (ordered, _) =
-            ConcatRun::from_sequence(0, Arc::new(VirtualChunks), SeekGranularity::Row)
-                .with_selection(RowSet::from_range(first as u64..end as u64), false, false)
-                .unwrap();
-        frontier.push_concat_run(Arc::new(ordered));
+        let (ordered, _) = PartitionRun::from_sequence(
+            0,
+            &RowSequence::OnDemand(Arc::new(VirtualChunks)),
+            false,
+            SeekGranularity::Row,
+        )
+        .with_selection(RowSet::from_range(first as u64..end as u64), false)
+        .unwrap();
+        frontier.push_partition_run(Arc::new(ordered));
         assert_eq!(frontier.unclaimed_work(), 3);
         for index in first..end {
             let Some((PrefixWork::Run(run, ordinal), _)) =

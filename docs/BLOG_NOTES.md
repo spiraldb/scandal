@@ -57,7 +57,7 @@ All format-specific logic (Vortex, Parquet, ORC, Iceberg) lowers into this singl
 | `SegmentBudget` admission | — | `9.5 ns` | **0-alloc** |
 | `Coalescer` (5,000 candidates) | — | `251 ns` | **0-alloc** |
 | `RowSet` 4K-run skip | — | `8.8 ns` | **0-alloc** |
-| `RowOrdered` multi-worker `Concat` deadlock | `steal_run()` split `runs[0]` before chunk `0` was owned; `decode_lease` returned `Progress::Blocked` while `Frontier` still had work | `ConcatRun::owned: AtomicBool` claims chunk `0` first; `decode_lease` returns `Progress::Yield` while `Frontier` / `local_run` has work | **0 deadlocks**, exact `LIMIT 100` TTFB preserved |
+| `RowOrdered` multi-worker `Concat` deadlock | `steal_run()` split `runs[0]` before chunk `0` was owned; `decode_lease` returned `Progress::Blocked` while `Frontier` still had work | `PartitionRun::owned: AtomicBool` claims chunk `0` first; `decode_lease` returns `Progress::Yield` while `Frontier` / `local_run` has work | **0 deadlocks**, exact `LIMIT 100` TTFB preserved |
 | `vortex-buffer::slice_ref_with_alignment` panic | Panicked when `parent` came from `Bytes` (`align == 1`) and `requested_alignment > 1`, even when pointer was aligned | Added `\|\| parent.alignment() < alignment` in `DetachPolicy::slice_host` + logged upstream | **0 panics** on `Bytes`-backed segments |
 | `StructLayout` `slot(0)` validity off-by-1 | `slot(i)` vs `slot(i + 1)` confusion on nullable `StructLayout`s | Fixed to `layout.slot(field_idx + 1)` + logged typed `field_slot(i)` request upstream | Eliminated silent field/validity misalignment |
 

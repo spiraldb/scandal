@@ -9,7 +9,7 @@ use crate::format::{Layout, ScanRequest, ScanSpec};
 use crate::io::IoScheduler;
 use crate::plan::{Emit, Plan, RowDomain};
 use crate::scan::compute::expr_contains_row_idx;
-use crate::scan::frontier::{ConcatRun, Frontier, Scout};
+use crate::scan::frontier::{Frontier, PartitionRun, Scout};
 
 use super::builder::RequestSource;
 use super::{OrderMode, PriorityOrder, Scan, ScanBuilder};
@@ -164,12 +164,13 @@ impl ScanShape {
         if plan.is_proven_empty() {
             return frontier;
         }
-        if let Some(run) = ConcatRun::for_plan(0, plan, reverse_rows, self.priority_order.as_ref())
+        if let Some(run) =
+            PartitionRun::for_plan(0, plan, reverse_rows, self.priority_order.as_ref())
         {
             if (reduction || !self.order_mode.requires_order_buffer()) && run.needs_admission() {
                 frontier.push_discovery(Arc::new(run));
             } else {
-                frontier.push_concat_run(Arc::new(run));
+                frontier.push_partition_run(Arc::new(run));
             }
         } else {
             frontier.push_scout(Scout {

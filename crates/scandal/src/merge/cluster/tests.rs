@@ -18,7 +18,7 @@ fn run(keys: impl IntoIterator<Item = i64>) -> RunState<i64> {
         })
         .collect();
     RunState {
-        plan: Plan::concat(DType::Null, Vec::new()),
+        plan: Plan::from_partitions(DType::Null, Vec::new()),
         zones,
         zone_cursor: 0,
         preloaded_deleted: RowSet::empty(),

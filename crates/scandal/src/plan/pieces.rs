@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::Plan;
+use super::{Plan, RowSequence};
 
 impl Plan {
     /// Visits the plan's pieces in row order, each with its first row in the plan's rows. A plan
@@ -41,7 +41,7 @@ impl Plan {
     where
         F: FnMut(&Arc<Self>, u64) -> Result<(), E>,
     {
-        let Self::Concat(children) = self.as_ref() else {
+        let Self::RowSequence(RowSequence::Stored(children)) = self.as_ref() else {
             return visit(self, first_row);
         };
         let mut row = first_row;
@@ -56,7 +56,7 @@ impl Plan {
     where
         F: FnMut(Arc<Self>, u64) -> Result<Arc<Self>, E>,
     {
-        let Self::Concat(children) = self.as_ref() else {
+        let Self::RowSequence(RowSequence::Stored(children)) = self.as_ref() else {
             return map(Arc::clone(self), first_row);
         };
         let mut row = first_row;
@@ -69,7 +69,7 @@ impl Plan {
             (Some(before), Some(after)) if before.dtype() != after.dtype() => after.dtype().clone(),
             _ => children.dtype().clone(),
         };
-        Ok(Self::concat(dtype, mapped))
+        Ok(Self::from_partitions(dtype, mapped))
     }
 }
 
@@ -94,12 +94,12 @@ mod tests {
 
     /// `[[3, 2], 0, [4]]`: pieces flatten nested concatenations, each at its first row.
     fn nested() -> Arc<Plan> {
-        Plan::concat(
+        Plan::from_partitions(
             dtype(),
             vec![
-                Plan::concat(dtype(), vec![rows(3), rows(2)]),
+                Plan::from_partitions(dtype(), vec![rows(3), rows(2)]),
                 rows(0),
-                Plan::concat(dtype(), vec![rows(4)]),
+                Plan::from_partitions(dtype(), vec![rows(4)]),
             ],
         )
     }

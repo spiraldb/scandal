@@ -16,7 +16,7 @@ use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::format::ScanRequest;
 use scandal::morsel::{CanonicalSlots, ColumnCache};
 use scandal::plan::{
-    ArrayExprExt, BoundExpression, EvalCx, LeafNode, Plan, PlanSequence, ReadBuffers, RowIdLeaf,
+    ArrayExprExt, BoundExpression, EvalCx, LeafNode, PartitionSource, Plan, ReadBuffers, RowIdLeaf,
     RowSet, ScanQuery, gt_eq, lit, root,
 };
 use scandal::scan::{OrderMode, Scan, Step, Worker};
@@ -36,7 +36,7 @@ const TOTAL: u64 = GROUPS as u64 * ROWS;
 #[derive(Debug, Default)]
 struct Groups(AtomicUsize);
 
-impl PlanSequence for Groups {
+impl PartitionSource for Groups {
     fn region_count(&self) -> usize {
         GROUPS
     }
@@ -226,16 +226,16 @@ impl Path {
         let prefix = matches!(self, Self::MillionPrefix);
         let root = match self {
             Self::Direct => None,
-            Self::Flat => Some(Plan::try_concat(
+            Self::Flat => Some(Plan::try_from_partitions(
                 ID.clone(),
                 (0..GROUPS)
                     .map(|i| RowIdLeaf::new(i as u64 * ROWS, ROWS).into_plan())
                     .collect(),
             )?),
-            Self::Lazy => Some(Arc::new(Plan::Sequence(Arc::<Groups>::clone(&groups)))),
-            Self::MillionPrefix => Some(Arc::new(Plan::Sequence(Arc::<MillionChildren>::clone(
-                &million,
-            )))),
+            Self::Lazy => Some(Plan::from_partition_source(Arc::<Groups>::clone(&groups))),
+            Self::MillionPrefix => Some(Plan::from_partition_source(
+                Arc::<MillionChildren>::clone(&million),
+            )),
         };
         let scan = root.map(|root| {
             let request = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, filter.clone())));

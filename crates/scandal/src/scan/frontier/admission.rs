@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 
-use super::{ConcatRun, Frontier, FrontierWork, RetainedEvidence, RunSource};
+use super::{Frontier, FrontierWork, PartitionRun, RetainedEvidence};
+use crate::plan::RowSequence;
 use crate::sync::WaitQueue;
 
 #[derive(Debug)]
@@ -66,7 +67,7 @@ pub(super) struct RunGrant {
     grant: Option<LazyScoutPermit>,
 }
 
-impl ConcatRun {
+impl PartitionRun {
     pub(crate) fn with_retained_evidence(mut self, mut context: RegionContext) -> Self {
         self.grant = context.grant.take().map(|grant| {
             Arc::new(Mutex::new(RunGrant {
@@ -101,13 +102,13 @@ impl ConcatRun {
 
     pub(super) fn needs_grant(&self, idx: usize) -> bool {
         self.grant.is_none()
-            && match &self.source {
-                RunSource::Eager {
-                    children, order, ..
-                } => children[order.index(children.len(), idx)].is_unopened_file(),
+            && match &self.sequence {
+                RowSequence::Stored(children) => {
+                    children[self.physical_index(idx)].is_unopened_file()
+                }
                 // A sequence may reveal a file only after materialization. Reserve
                 // before advancing its cursor to bound discovery on virtual tables.
-                RunSource::Sequence { .. } => self.is_lazy_parent,
+                RowSequence::OnDemand(_) => self.is_lazy_parent,
             }
     }
 }

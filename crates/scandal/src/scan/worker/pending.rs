@@ -68,6 +68,8 @@ impl Worker {
                         else {
                             vortex_bail!("PendingNode variant mismatch");
                         };
+                        self.check_scout_domain(&expanded, &row_range, &retained_evidence)
+                            .inspect_err(|_| self.frontier.finish_scout())?;
                         let expanded_rows = expanded.row_count();
                         if expanded.is_proven_empty() {
                             if let Some(rc) = lazy_cache_meta {
@@ -82,7 +84,7 @@ impl Worker {
                             };
                             if let Some(run) = self.partition_run(effective_range.start, &expanded)
                             {
-                                self.adopt_concat_run(Arc::new(
+                                self.adopt_partition_run(Arc::new(
                                     run.with_satisfaction(satisfaction)
                                         .with_retained_evidence(retained_evidence),
                                 ));
@@ -156,6 +158,7 @@ impl Worker {
                         let PendingNode::LeaseLazy { mut state, .. } = pending else {
                             vortex_bail!("PendingNode variant mismatch");
                         };
+                        expanded.check_extent(state.lease.plan.row_count())?;
                         state.lease.plan = expanded;
                         self.start_lease(state, false)?;
                         return Ok(true);

@@ -90,7 +90,7 @@ use super::compute::{
 };
 use super::driver::{OutputControl, PriorityOrder, Progress, Work};
 use super::frontier::{
-    ConcatRun, Frontier, FrontierWork, Lease, RegionContext, RetainedEvidence, SatisfactionVec,
+    Frontier, FrontierWork, Lease, PartitionRun, RegionContext, RetainedEvidence, SatisfactionVec,
     Scout,
 };
 use super::steal::{StealPool, StealableSlot, WorkerDeque};
@@ -456,10 +456,10 @@ pub struct Worker {
         Option<(PinnedArcKey<dyn EvidenceSource>, SmallVec<[u64; 4]>, Mask)>,
     wake_queue: WaitQueue,
     wake_bridge: Arc<WorkerWakeBridge>,
-    /// LIFO stack of claimed `ConcatRun`s: top is the deepest active run (e.g. current file's
+    /// LIFO stack of claimed `PartitionRun`s: top is the deepest active run (e.g. current file's
     /// chunks for DFS low-memory execution); bottom is the outer run (e.g. multi-file `Lazy`
     /// table list, enabling 1-ahead footer overlap without losing DFS locality).
-    local_runs: Vec<Arc<ConcatRun>>,
+    local_runs: Vec<Arc<PartitionRun>>,
     ready_batches: VecDeque<ArrayRef>,
     stats: WorkerStats,
     agg_state: ScanAggState,
@@ -1122,7 +1122,7 @@ impl Worker {
 
             // 3. If idle locally, steal already-ready in-RAM work (`UnlockIo` > `EmitBatch` >
             //    completed `PendingIo`) from peer deques BEFORE bisect-stealing unstarted
-            //    `ConcatRun` chunks — draining `SegmentBudget` RAM and eliminating stragglers.
+            //    `PartitionRun` chunks — draining `SegmentBudget` RAM and eliminating stragglers.
             if self.slots.is_empty()
                 && self.deque.is_empty()
                 && let Some(stolen) = self
@@ -2641,7 +2641,7 @@ impl Worker {
                     let outer_has_files = self.frontier.has_discovery();
                     if !outer_has_files && !discovering {
                         let peers_u64 = peer_floor as u64;
-                        let mut max_wave_claims = (top_run.initial_len as u64)
+                        let mut max_wave_claims = (top_run.visit_count as u64)
                             .div_ceil(peers_u64)
                             .saturating_sub(1);
                         if self.last_object_rtt_ns > 0
@@ -2767,7 +2767,7 @@ impl Worker {
                 continue;
             }
 
-            // 3. Steal or adopt a `ConcatRun` from `Frontier` unless already backpressured on `OrderBuffer`.
+            // 3. Steal or adopt a `PartitionRun` from `Frontier` unless already backpressured on `OrderBuffer`.
             if !self.order_buffer_backpressured
                 && let Some((run, stolen)) = self.frontier.steal_run()
             {
@@ -2788,22 +2788,24 @@ impl Worker {
         Ok(admitted_any)
     }
 
-    fn adopt_concat_run(&mut self, run: Arc<ConcatRun>) {
+    fn adopt_partition_run(&mut self, run: Arc<PartitionRun>) {
         if self.output.order_buffer().is_none() && run.needs_admission() {
             self.frontier.push_discovery(run);
             return;
         }
         if self.uses_ordered_prefix() {
-            self.frontier.push_concat_run(run);
+            self.frontier.push_partition_run(run);
             return;
         }
-        // Register the run so peers can split
-        // expanded work. Preserve Pioneer order on `local_runs`. If an
-        // existing unexhausted run on top of `local_runs` has an earlier unclaimed `row_range.start`,
-        // insert `run` beneath it so the earliest row range always stays on top!
         run.owned.store(true, Ordering::Release);
+        self.frontier.push_partition_run(Arc::clone(&run));
+        // Unordered reductions publish ranked zones worst first. Keep that
+        // stack order. Only ordered output needs the earliest pioneer.
+        if self.output.order_buffer().is_none() {
+            self.local_runs.push(run);
+            return;
+        }
         let new_start = run.row_range(run.cursor.snapshot().0).map(|r| r.start);
-        self.frontier.push_concat_run(Arc::clone(&run));
         let mut insert_at = self.local_runs.len();
         if let Some(ns) = new_start {
             while insert_at > 0 {

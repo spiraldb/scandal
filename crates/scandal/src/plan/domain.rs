@@ -3,6 +3,8 @@
 
 use std::ops::Range;
 
+use vortex_error::{VortexResult, vortex_bail};
+
 use super::{Plan, RowSet};
 
 /// Extent of a physical layout. An estimate, even zero, cannot locate a child.
@@ -15,6 +17,17 @@ pub enum RowDomain {
 }
 
 impl Plan {
+    /// An expansion may prune all rows. Otherwise the caller's ordinals
+    /// must still address the same rows after the expansion.
+    pub(crate) fn check_extent(&self, expected: u64) -> VortexResult<()> {
+        match self.row_domain() {
+            RowDomain::Exact(actual) if actual == 0 || actual == expected => Ok(()),
+            domain => vortex_bail!(
+                "position-dependent scan requires exact extent of {expected} rows, got {domain:?}"
+            ),
+        }
+    }
+
     /// Resolve trust in the full domain, including concatenation boundaries.
     /// Use [`Self::row_count`] alone for costing to avoid visiting children.
     #[must_use]
@@ -109,8 +122,16 @@ impl RowSpan {
     /// Restrict a parent selection (including positional deletes) to this child.
     #[must_use]
     pub fn local_selection(self, rows: &RowSet) -> RowSet {
-        rows.intersect(&RowSet::from_range(self.rows()))
-            .shifted_back(self.start)
+        // The bounds of a padded bitmap may require scanning every unset
+        // word before its first hit. Slice just the partition's words.
+        if !matches!(rows, RowSet::Bitmap { .. })
+            && let Some(bounds) = rows.bounds()
+            && bounds.start >= self.start
+            && bounds.end <= self.end
+        {
+            return rows.shifted_back(self.start);
+        }
+        rows.intersect_range(self.rows()).shifted_back(self.start)
     }
 
     /// Lift selected child ordinals into their parent, dropping out-of-range rows.
@@ -124,7 +145,30 @@ impl RowSpan {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use roaring::RoaringTreemap;
+    use vortex_mask::Mask;
+
     use super::{RowSet, RowSpan};
+
+    #[test]
+    fn contained_selections_share_storage_or_trim_only_the_padding() {
+        let mut bitmap = RoaringTreemap::new();
+        bitmap.insert_range(0..1 << 21);
+        bitmap.insert(1 << 23);
+        let shared = Arc::new(bitmap);
+        let rows = RowSet::Roaring(Arc::clone(&shared));
+        let local = RowSpan::new(0..1 << 24).local_selection(&rows);
+        assert!(matches!(local, RowSet::Roaring(ref b) if Arc::ptr_eq(b, &shared)));
+
+        let padded = RowSet::from_mask(10, Mask::from_indices(20, [6, 7, 9, 11]));
+        let child = RowSpan::new(15..22);
+        let local = child.local_selection(&padded);
+        assert!(matches!(local, RowSet::Bitmap { base: 0, .. }));
+        assert_eq!(local.to_runs_vec(), [1..3, 4..5, 6..7]);
+        assert_eq!(child.parent_selection(&local), padded);
+    }
 
     #[test]
     fn nested_slices_and_reverse_match_enumerated_physical_ordinals() {

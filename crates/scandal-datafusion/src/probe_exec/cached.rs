@@ -56,6 +56,8 @@ impl ProbeBuild {
                     verify_within_zones: false,
                     fine_zones: true,
                 }),
+                // Deferred chunks must inherit a resolved slice of the file mask.
+                preload_deletes: true,
                 // The probe skips by the key's finest zones.
                 finest_zones: vec![key],
                 ..ScanNeeds::default()
@@ -85,8 +87,7 @@ impl ProbeBuild {
             let plan = drive_with_pump(part.plan.expand_files(&request, &mut io, 1), pump)
                 .await
                 .map_err(vortex_to_df_err)?;
-            // A probe masks its chunks with the deletes they preload, so read lazy ones (an
-            // Iceberg deletion vector) now.
+            // Resolve any remaining explicit delete wrappers above deferred sequences.
             let plan = drive_with_pump(plan.preload_deletes(&mut io), pump)
                 .await
                 .map_err(vortex_to_df_err)?;

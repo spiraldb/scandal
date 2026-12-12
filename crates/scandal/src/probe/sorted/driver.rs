@@ -17,7 +17,7 @@ use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
-use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 
 use crate::io::{
     IoLimits, IoScheduler, IoScope, IoSession, Priority, ReadBatch, ReadBatchBuilder,
@@ -102,6 +102,7 @@ enum ActiveWave<K> {
 pub struct SortedProbe<K = i64> {
     plan: Arc<Plan>,
     files: Vec<SortedFileState<K>>,
+    open_error: Option<VortexError>,
     key_col: FieldId,
     composite_spec: Option<CompositeKeySpec>,
     proj_cols: ColMask,
@@ -252,10 +253,14 @@ impl<K: ProbeKey> SortedProbe<K> {
     ) -> Self {
         let io_scope = scheduler.scope();
         let io_session = io_scope.session();
-        let files: Vec<SortedFileState<K>> = runs
+        let files = runs
             .into_iter()
             .map(|(p, spans)| SortedFileState::from_plan(&p, spans, order))
-            .collect();
+            .collect::<VortexResult<Vec<_>>>();
+        let (files, open_error) = match files {
+            Ok(files) => (files, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
         let exclude_emitted_upto = vec![0; files.len()];
         let exclude_matched = files
             .iter()
@@ -268,6 +273,7 @@ impl<K: ProbeKey> SortedProbe<K> {
         Self {
             plan: root_plan,
             files,
+            open_error,
             key_col,
             composite_spec: None,
             proj_cols,
@@ -301,6 +307,9 @@ impl<K: ProbeKey> SortedProbe<K> {
         target: ReadTarget,
         decode: ZoneSpanDecoder<K>,
     ) -> Self {
+        if self.open_error.is_some() {
+            return self;
+        }
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(target);
         let batch = self.io_session.submit_batch(builder, Priority::Pioneer);
@@ -454,7 +463,12 @@ impl<K: ProbeKey> SortedProbe<K> {
     }
 
     /// Advances the `SortedProbe` state machine by one sans-IO step.
+    /// The first step reports any failure to materialize the sorted runs.
     pub fn step(&mut self) -> VortexResult<SortedProbeProgress> {
+        if let Some(error) = self.open_error.take() {
+            self.state = SortedProbeState::Done;
+            return Err(error);
+        }
         loop {
             match self.state {
                 SortedProbeState::LoadingZones => {
@@ -1229,9 +1243,7 @@ impl<K: ProbeKey> SortedProbe<K> {
                     leaf.dtype()
                 )
             }
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
-                self.probe_chunk_plan(data, keys, bufs)
-            }
+            Plan::Indexed { data, .. } => self.probe_chunk_plan(data, keys, bufs),
             Plan::Struct { fields, .. } => {
                 let key_mask = FieldMaskOps::from_field_indices(fields.dtype(), &[self.key_col.0]);
                 let mut key_fields = fields.fields(&key_mask)?;
@@ -1264,49 +1276,23 @@ impl<K: ProbeKey> SortedProbe<K> {
                 }
                 Ok(RowSet::from_indices(matched))
             }
-            Plan::Sequence(seq) => {
-                let mut combined = RowSet::empty();
+            Plan::RowSequence(seq) => {
+                let mut combined = Vec::new();
                 for i in 0..seq.region_count() {
-                    let cr = seq.child_row_range(i);
+                    let span = seq.partition_span(i)?;
+                    if span.row_count() == 0 {
+                        continue;
+                    }
                     let child = seq.materialize(i, None)?;
-                    let sub = self.probe_chunk_plan(&child, keys, bufs)?;
-                    if !sub.is_empty() {
-                        let shifted = if cr.start == 0 {
-                            sub
-                        } else {
-                            let runs: Vec<Range<u64>> = sub
-                                .to_runs_vec()
-                                .into_iter()
-                                .map(|r| (r.start + cr.start)..(r.end + cr.start))
-                                .collect();
-                            RowSet::from_sorted_disjoint_runs(runs)
-                        };
-                        combined = combined.union(&shifted);
+                    if child.is_proven_empty() {
+                        // A missing key cannot establish either match or non-match
+                        // for the corresponding rows of a sibling payload.
+                        vortex_bail!("cannot probe a pruned key partition at index {i}")
                     }
+                    let matched = self.probe_chunk_plan(&child, keys, bufs)?;
+                    combined.extend(span.parent_selection(&matched).to_runs_vec());
                 }
-                Ok(combined)
-            }
-            Plan::Concat(children) => {
-                let mut offset = 0u64;
-                let mut combined = RowSet::empty();
-                for child in children {
-                    let sub = self.probe_chunk_plan(child, keys, bufs)?;
-                    if !sub.is_empty() {
-                        let shifted = if offset == 0 {
-                            sub
-                        } else {
-                            let runs: Vec<Range<u64>> = sub
-                                .to_runs_vec()
-                                .into_iter()
-                                .map(|r| (r.start + offset)..(r.end + offset))
-                                .collect();
-                            RowSet::from_sorted_disjoint_runs(runs)
-                        };
-                        combined = combined.union(&shifted);
-                    }
-                    offset = offset.saturating_add(child.row_count());
-                }
-                Ok(combined)
+                Ok(RowSet::from_ranges(combined))
             }
             _ => vortex_bail!("unsupported Plan variant in SortedProbe::probe_chunk_plan"),
         }
@@ -1334,7 +1320,7 @@ impl<K: ProbeKey> SortedProbe<K> {
                 let mut cx = EvalCx::new(&self.canonical_slots, &mut self.col_cache);
                 leaf.decode(rows, bufs, &mut cx)
             }
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } => {
                 self.decode_chunk_plan_with_cols(data, rows, bufs, cols_mask)
             }
             Plan::Struct { fields, .. } => {
@@ -1378,37 +1364,17 @@ impl<K: ProbeKey> SortedProbe<K> {
                     self.decode_chunk_plan_with_cols(values, &val_rows, bufs, cols_mask)?;
                 Ok(DictArray::try_new(codes_arr, vals_arr)?.into_array())
             }
-            Plan::Sequence(seq) => {
+            Plan::RowSequence(seq) => {
                 let mut chunks = Vec::new();
-                if let Some(bounds) = rows.bounds() {
-                    let start_idx = seq
-                        .child_index_at_row(bounds.start)
-                        .unwrap_or(seq.region_count());
-                    for i in start_idx..seq.region_count() {
-                        let cr = seq.child_row_range(i);
-                        if cr.start >= bounds.end {
-                            break;
-                        }
-                        let local = rows.intersect(&RowSet::from_range(cr.clone()));
-                        if !local.is_empty() {
-                            let shifted = if cr.start == 0 {
-                                local
-                            } else {
-                                let runs: Vec<_> = local
-                                    .to_runs_vec()
-                                    .into_iter()
-                                    .map(|r| (r.start - cr.start)..(r.end - cr.start))
-                                    .collect();
-                                RowSet::from_sorted_disjoint_runs(runs)
-                            };
-                            let child = seq.materialize(i, None)?;
-                            chunks.push(
-                                self.decode_chunk_plan_with_cols(
-                                    &child, &shifted, bufs, cols_mask,
-                                )?,
-                            );
-                        }
+                for part in seq.selected(rows) {
+                    let part = part?;
+                    let child = part.materialize(None)?;
+                    if child.is_proven_empty() {
+                        vortex_bail!("selected payload rows belong to a pruned partition")
                     }
+                    chunks.push(
+                        self.decode_chunk_plan_with_cols(&child, &part.rows, bufs, cols_mask)?,
+                    );
                 }
                 if chunks.len() == 1 {
                     return Ok(chunks.remove(0));
@@ -1422,43 +1388,6 @@ impl<K: ProbeKey> SortedProbe<K> {
                 };
                 Ok(ChunkedArray::try_new(chunks, out_dt)?.into_array())
             }
-            Plan::Concat(children) => {
-                let dtype = children.dtype();
-                if children.len() == 1 {
-                    return self.decode_chunk_plan_with_cols(&children[0], rows, bufs, cols_mask);
-                }
-                let mut chunks = Vec::new();
-                let mut offset = 0u64;
-                for child in children {
-                    let c_len = child.row_count();
-                    let end = offset.saturating_add(c_len);
-                    let local = rows.intersect(&RowSet::from_range(offset..end));
-                    if !local.is_empty() {
-                        let shifted = if offset == 0 {
-                            local
-                        } else {
-                            let runs: Vec<_> = local
-                                .to_runs_vec()
-                                .into_iter()
-                                .map(|r| (r.start - offset)..(r.end - offset))
-                                .collect();
-                            RowSet::from_sorted_disjoint_runs(runs)
-                        };
-                        chunks.push(
-                            self.decode_chunk_plan_with_cols(child, &shifted, bufs, cols_mask)?,
-                        );
-                    }
-                    offset = end;
-                }
-                if chunks.len() == 1 {
-                    return Ok(chunks.remove(0));
-                }
-                let out_dt = match chunks.first() {
-                    Some(first) => first.dtype().clone(),
-                    None => FieldMaskOps::project_dtype(dtype, &cols_mask.to_field_masks(dtype)),
-                };
-                Ok(ChunkedArray::try_new(chunks, out_dt)?.into_array())
-            }
             _ => vortex_bail!("unsupported Plan variant in SortedProbe::decode_chunk_plan"),
         }
     }
@@ -1468,10 +1397,7 @@ fn chunk_struct_dtype(plan: &Plan) -> Option<&DType> {
     match plan {
         Plan::Struct { fields, .. } => Some(fields.dtype()),
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => chunk_struct_dtype(data),
-        Plan::Sequence(seq) if matches!(seq.dtype(), DType::Struct(..)) => Some(seq.dtype()),
-        Plan::Concat(children) if matches!(children.dtype(), DType::Struct(..)) => {
-            Some(children.dtype())
-        }
+        Plan::RowSequence(seq) if matches!(seq.dtype(), DType::Struct(..)) => Some(seq.dtype()),
         _ => None,
     }
 }
@@ -1485,7 +1411,10 @@ fn collect_plan_reads(
 ) -> VortexResult<()> {
     match plan {
         Plan::Leaf(leaf) => leaf.reads(rows, out),
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+        Plan::Deleted { .. } => {
+            vortex_bail!("sorted probes cannot apply deletes inside a column")
+        }
+        Plan::Indexed { data, .. } => {
             collect_plan_reads(data, rows, cols, include_struct_validity, out)?;
         }
         Plan::Struct { fields, .. } => {
@@ -1503,54 +1432,11 @@ fn collect_plan_reads(
             let val_rows = RowSet::from_range(0..values.row_count());
             collect_plan_reads(values, &val_rows, cols, include_struct_validity, out)?;
         }
-        Plan::Sequence(seq) => {
-            if let Some(bounds) = rows.bounds() {
-                let start_idx = seq
-                    .child_index_at_row(bounds.start)
-                    .unwrap_or(seq.region_count());
-                for i in start_idx..seq.region_count() {
-                    let cr = seq.child_row_range(i);
-                    if cr.start >= bounds.end {
-                        break;
-                    }
-                    let local = rows.intersect(&RowSet::from_range(cr.clone()));
-                    if !local.is_empty() {
-                        let shifted = if cr.start == 0 {
-                            local
-                        } else {
-                            let runs: Vec<_> = local
-                                .to_runs_vec()
-                                .into_iter()
-                                .map(|r| (r.start - cr.start)..(r.end - cr.start))
-                                .collect();
-                            RowSet::from_sorted_disjoint_runs(runs)
-                        };
-                        let child = seq.materialize(i, None)?;
-                        collect_plan_reads(&child, &shifted, cols, include_struct_validity, out)?;
-                    }
-                }
-            }
-        }
-        Plan::Concat(children) => {
-            let mut offset = 0u64;
-            for child in children {
-                let c_len = child.row_count();
-                let end = offset.saturating_add(c_len);
-                let local = rows.intersect(&RowSet::from_range(offset..end));
-                if !local.is_empty() {
-                    let shifted = if offset == 0 {
-                        local
-                    } else {
-                        let runs: Vec<_> = local
-                            .to_runs_vec()
-                            .into_iter()
-                            .map(|r| (r.start - offset)..(r.end - offset))
-                            .collect();
-                        RowSet::from_sorted_disjoint_runs(runs)
-                    };
-                    collect_plan_reads(child, &shifted, cols, include_struct_validity, out)?;
-                }
-                offset = end;
+        Plan::RowSequence(seq) => {
+            for part in seq.selected(rows) {
+                let part = part?;
+                let child = part.materialize(None)?;
+                collect_plan_reads(&child, &part.rows, cols, include_struct_validity, out)?;
             }
         }
         _ => {}

@@ -12,13 +12,13 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_bail};
 
 use crate::io::{IoRequest, ObjectId};
 use crate::kernel::RowSet;
 use crate::plan::{
     DeleteSource, EvalCx, FieldMask, FieldMaskOps, FieldTable, IoCx, KeySlice, LeafNode, Plan,
-    PreloadedDeletes, ReadBuffers, SeekGranularity, SortOrder,
+    PreloadedDeletes, ReadBuffers, RowSequence, RowSpan, SeekGranularity, SortOrder,
 };
 
 /// Pre-resolved 0-I/O [`DeleteSource`] attached to `Split::plan` after coordinator delete resolution.
@@ -108,26 +108,14 @@ impl DeleteSource for WindowedDeleteSource {
         surviving: &'a RowSet,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
-        let win_len = self.window.end.saturating_sub(self.window.start);
-        let bounded = surviving.intersect(&RowSet::from_range(0..win_len));
-        if bounded.is_empty() {
+        let span = RowSpan::new(self.window.clone());
+        let shifted = span.parent_selection(surviving);
+        if shifted.is_empty() {
             return Box::pin(async { Ok(RowSet::empty()) });
         }
-        let base = self.window.start;
-        let shifted = if base == 0 {
-            bounded
-        } else {
-            let runs: Vec<Range<u64>> = bounded
-                .to_runs_vec()
-                .into_iter()
-                .map(|r| (r.start + base)..(r.end + base))
-                .collect();
-            RowSet::from_ranges(runs)
-        };
-        let window = self.window.clone();
         Box::pin(async move {
             let del_in_parent = self.inner.fetch_deleted(&shifted, io).await?;
-            Ok(WindowedPlan::slice_row_set(&del_in_parent, &window))
+            Ok(span.local_selection(&del_in_parent))
         })
     }
 }
@@ -153,9 +141,7 @@ impl WindowedLeaf {
     }
 
     fn shift_rows(&self, local_rows: &RowSet) -> RowSet {
-        let win_len = self.row_count();
-        let bounded = local_rows.intersect(&RowSet::from_range(0..win_len));
-        bounded.shifted_forward(self.window.start)
+        RowSpan::new(self.window.clone()).parent_selection(local_rows)
     }
 }
 
@@ -196,20 +182,8 @@ impl LeafNode for WindowedLeaf {
         bufs: &ReadBuffers,
     ) -> Option<VortexResult<RowSet>> {
         let res = self.inner.probe_sorted(keys, order, bufs)?;
-        Some(res.map(|full_matches| {
-            let clipped = full_matches.intersect(&RowSet::from_range(self.window.clone()));
-            if clipped.is_empty() || self.window.start == 0 {
-                clipped
-            } else {
-                let base = self.window.start;
-                let runs: Vec<Range<u64>> = clipped
-                    .to_runs_vec()
-                    .into_iter()
-                    .map(|r| (r.start - base)..(r.end - base))
-                    .collect();
-                RowSet::from_ranges(runs)
-            }
-        }))
+        let span = RowSpan::new(self.window.clone());
+        Some(res.map(|matches| span.local_selection(&matches)))
     }
 }
 
@@ -237,14 +211,15 @@ impl FieldTable for WindowedFieldTable {
         let raw_fields = self.inner.fields(masks)?;
         let mut out = Vec::with_capacity(raw_fields.len());
         for (idx, field_plan) in raw_fields {
-            out.push((idx, WindowedPlan::slice(&field_plan, self.window.clone())));
+            out.push((idx, WindowedPlan::slice(&field_plan, self.window.clone())?));
         }
         Ok(out)
     }
 
     fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
         let opt = self.inner.validity()?;
-        Ok(opt.map(|p| WindowedPlan::slice(&p, self.window.clone())))
+        opt.map(|p| WindowedPlan::slice(&p, self.window.clone()))
+            .transpose()
     }
 
     fn field_groups(&self, masks: &[FieldMask]) -> VortexResult<Vec<crate::plan::FieldGroup>> {
@@ -274,18 +249,20 @@ impl WindowedPlan {
     /// Returns a self-contained `Arc<Plan>` restricted to `[window.start .. window.end)`.
     ///
     /// Fast path: returns `Arc::clone(plan)` with zero wrapper allocation when `window` covers `0..plan.row_count()`.
-    #[must_use]
-    pub fn slice(plan: &Arc<Plan>, window: Range<u64>) -> Arc<Plan> {
-        let total = plan.row_count();
+    /// Estimated extents cannot locate a window, even if the estimate matches its end.
+    pub fn slice(plan: &Arc<Plan>, window: Range<u64>) -> VortexResult<Arc<Plan>> {
+        let Some(total) = plan.row_domain().exact_count() else {
+            vortex_bail!("windowing requires exact physical row counts");
+        };
         let start = window.start.min(total);
         let end = window.end.min(total).max(start);
         let clamped = start..end;
         if clamped == (0..total) {
-            return Arc::clone(plan);
+            return Ok(Arc::clone(plan));
         }
         let win_len = clamped.end - clamped.start;
 
-        match plan.as_ref() {
+        Ok(match plan.as_ref() {
             Plan::Empty { dtype } => Arc::new(Plan::Empty {
                 dtype: dtype.clone(),
             }),
@@ -303,14 +280,14 @@ impl WindowedPlan {
                 share_id,
                 ..
             } => Arc::new(Plan::dict(
-                Self::slice(codes, clamped),
+                Self::slice(codes, clamped)?,
                 Arc::clone(values),
                 false,
                 *share_id,
             )),
-            Plan::Indexed { data, .. } => Self::slice(data, clamped),
+            Plan::Indexed { data, .. } => Self::slice(data, clamped)?,
             Plan::Deleted { data, deletes } => {
-                let sliced_data = Self::slice(data, clamped.clone());
+                let sliced_data = Self::slice(data, clamped.clone())?;
                 match deletes.preloaded() {
                     PreloadedDeletes::Excluded(mask) => {
                         let local_del = Self::slice_row_set(mask, &clamped);
@@ -340,32 +317,27 @@ impl WindowedPlan {
                     }),
                 }
             }
-            Plan::Sequence(seq) => Plan::sequence_window(seq, clamped),
-            Plan::Concat(children) => {
-                let dtype = children.dtype();
+            Plan::RowSequence(RowSequence::OnDemand(seq)) => Plan::sequence_window(seq, clamped),
+            Plan::RowSequence(seq @ RowSequence::Stored(children)) => {
                 let mut sliced_children = Vec::new();
-                let mut offset = 0u64;
-                for child in children {
-                    let c_rows = child.row_count();
-                    let c_end = offset.saturating_add(c_rows);
-                    if c_end > clamped.start && offset < clamped.end {
-                        let sub_lo = clamped.start.saturating_sub(offset);
-                        let sub_hi = (clamped.end - offset).min(c_rows);
-                        if sub_lo < sub_hi {
-                            sliced_children.push(Self::slice(child, sub_lo..sub_hi));
-                        }
-                    }
-                    offset = c_end;
-                    if offset >= clamped.end {
+                // Seek directly to the first overlap when physical boundaries are known.
+                let first = children.locate(clamped.start).map_or(0, |(i, _)| i);
+                for (index, child) in children.iter().enumerate().skip(first) {
+                    let span = seq.partition_span(index)?;
+                    if span.rows().start >= clamped.end {
                         break;
+                    }
+                    let local = span.to_local(clamped.clone());
+                    if !local.is_empty() {
+                        sliced_children.push(Self::slice(child, local)?);
                     }
                 }
                 if sliced_children.len() == 1
                     && let Some(only) = sliced_children.pop()
                 {
-                    return only;
+                    return Ok(only);
                 }
-                Plan::concat(dtype.clone(), sliced_children)
+                Plan::try_from_partitions(children.dtype().clone(), sliced_children)?
             }
             Plan::List {
                 dtype,
@@ -377,14 +349,20 @@ impl WindowedPlan {
                 let offsets_win = if win_len == 0 {
                     0..0
                 } else {
-                    clamped.start..(clamped.end + 1)
+                    clamped.start
+                        ..clamped.end.checked_add(1).ok_or_else(|| {
+                            vortex_error::vortex_err!("list offset window overflow")
+                        })?
                 };
                 Arc::new(Plan::List {
                     row_count: win_len,
                     dtype: dtype.clone(),
-                    offsets: Self::slice(offsets, offsets_win),
+                    offsets: Self::slice(offsets, offsets_win)?,
                     elements: Arc::clone(elements),
-                    validity: validity.as_ref().map(|v| Self::slice(v, clamped)),
+                    validity: validity
+                        .as_ref()
+                        .map(|v| Self::slice(v, clamped))
+                        .transpose()?,
                 })
             }
             Plan::Lazy(node) => Arc::new(Plan::Lazy(Arc::new(deferred::Window {
@@ -395,43 +373,22 @@ impl WindowedPlan {
                 inner: Arc::clone(node),
                 rows: clamped,
             }))),
-        }
+        })
     }
 
     /// Slices `rows` to `window` and shifts surviving coordinates into `0..(window.end - window.start)`.
     #[must_use]
     pub fn slice_row_set(rows: &RowSet, window: &Range<u64>) -> RowSet {
-        let clipped = rows.intersect(&RowSet::from_range(window.clone()));
-        if clipped.is_empty() || window.start == 0 {
-            return clipped;
-        }
-        let base = window.start;
-        let shifted: Vec<Range<u64>> = clipped
-            .to_runs_vec()
-            .into_iter()
-            .map(|r| (r.start - base)..(r.end - base))
-            .collect();
-        RowSet::from_ranges(shifted)
+        RowSpan::new(window.clone()).local_selection(rows)
     }
 
-    /// Extracts the logical `DType` of any `Plan` node in $O(1)$.
+    /// Returns the logical type of the plan.
     #[must_use]
     pub fn dtype(plan: &Plan) -> DType {
-        match plan {
-            Plan::Concat(children) => children.dtype().clone(),
-            Plan::Dict { dtype, .. } | Plan::List { dtype, .. } | Plan::Empty { dtype } => {
-                dtype.clone()
-            }
-            Plan::Sequence(seq) => seq.dtype().clone(),
-            Plan::Struct { fields, .. } => fields.dtype().clone(),
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::dtype(data),
-            Plan::Nested(node) => node.dtype().clone(),
-            Plan::Lazy(node) => node.dtype().clone(),
-            Plan::Leaf(node) => node.dtype().clone(),
-        }
+        plan.dtype().clone()
     }
 
-    /// Inspects `SeekGranularity` in $O(1)$ (sampling `FieldId(0)` on `Plan::Struct`).
+    /// Inspect stored seek hints, sampling the first field of a struct.
     #[must_use]
     pub fn seek_granularity(plan: &Plan) -> SeekGranularity {
         match plan {
@@ -451,8 +408,8 @@ impl WindowedPlan {
             }
             Plan::Dict { codes, .. } => Self::seek_granularity(codes),
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::seek_granularity(data),
-            Plan::Sequence(seq) => {
-                if !seq.is_empty()
+            Plan::RowSequence(seq @ RowSequence::OnDemand(_)) => {
+                if seq.region_count() > 0
                     && let Ok(first) = seq.materialize(0, None)
                 {
                     Self::seek_granularity(&first)
@@ -460,7 +417,7 @@ impl WindowedPlan {
                     SeekGranularity::Row
                 }
             }
-            Plan::Concat(children) => {
+            Plan::RowSequence(RowSequence::Stored(children)) => {
                 for c in children {
                     if Self::seek_granularity(c) == SeekGranularity::RowGroup {
                         return SeekGranularity::RowGroup;
@@ -474,7 +431,7 @@ impl WindowedPlan {
         }
     }
 
-    /// Returns `Some(object_id)` iff all leaf columns in `plan` belong to the same backing `ObjectId`.
+    /// Return an object hint when sampled leaves agree. Deferred sequences have no hint.
     ///
     /// Probes at most `FieldId(0)` per struct chunk with a 1-row `RowSet` (pure synchronous 0-I/O check!).
     #[must_use]
@@ -548,21 +505,10 @@ impl WindowedPlan {
             Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
                 Self::visit_objects(data, found)
             }
-            Plan::Sequence(seq) => {
-                if seq.is_empty() {
-                    return true;
-                }
-                let sample = [0, seq.region_count() / 2, seq.region_count() - 1];
-                for idx in sample {
-                    if let Ok(c) = seq.materialize(idx, None)
-                        && !Self::visit_objects(&c, found)
-                    {
-                        return false;
-                    }
-                }
-                true
-            }
-            Plan::Concat(children) => {
+            // Resolving descriptors just to guess the source can open pruned
+            // partitions. Discover object IDs after selecting children instead.
+            Plan::RowSequence(RowSequence::OnDemand(_)) => false,
+            Plan::RowSequence(RowSequence::Stored(children)) => {
                 if children.is_empty() {
                     return true;
                 }
@@ -751,13 +697,13 @@ mod tests {
         });
         assert_eq!(WindowedPlan::discover_single_object(&st_plan), Some(obj_a));
 
-        // Multi-object `Concat` must return `None`:
+        // Multi-object `PartitionList` must return `None`:
         let other_leaf = Arc::new(Plan::Leaf(Arc::new(ObjectBackedTestLeaf {
             object: obj_b,
             dtype: i64_dt.clone(),
             rows: 1024,
         })));
-        let multi = Plan::concat(
+        let multi = Plan::from_partitions(
             i64_dt,
             vec![
                 Arc::new(Plan::Leaf(Arc::new(ObjectBackedTestLeaf {
@@ -835,7 +781,8 @@ mod tests {
     }
 
     #[test]
-    fn p0_4_windowed_plan_slice_preserves_preloaded_included_and_lazy_deletes() {
+    fn p0_4_windowed_plan_slice_preserves_preloaded_included_and_lazy_deletes() -> VortexResult<()>
+    {
         let base_leaf = Arc::new(Plan::Leaf(Arc::new(RowIdLeaf::new(0, 10))));
 
         // 1. `PreloadedDeletes::Included` (`keep = {1, 4, 6, 8}`) sliced to `[3..9)`
@@ -846,7 +793,7 @@ mod tests {
                 keep: RowSet::from_indices(vec![1, 4, 6, 8]),
             }),
         });
-        let sliced_included = WindowedPlan::slice(&included_plan, 3..9);
+        let sliced_included = WindowedPlan::slice(&included_plan, 3..9)?;
         assert_eq!(drain_scan_u64(sliced_included), vec![4, 6, 8]);
 
         // 2. `PreloadedDeletes::Lazy` (deletes odd parent rows `{1, 3, 5, 7, 9}`) sliced to `[3..8)`
@@ -855,7 +802,8 @@ mod tests {
             data: base_leaf,
             deletes: Arc::new(LazyOddDeleteSource),
         });
-        let sliced_lazy = WindowedPlan::slice(&lazy_plan, 3..8);
+        let sliced_lazy = WindowedPlan::slice(&lazy_plan, 3..8)?;
         assert_eq!(drain_scan_u64(sliced_lazy), vec![4, 6]);
+        Ok(())
     }
 }

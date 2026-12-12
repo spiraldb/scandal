@@ -18,8 +18,8 @@ use scandal::compile::evidence::ZoneFacts;
 use scandal::format::IndexProbeCounters;
 use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, AggregateFnRef, EvidenceCost, EvidenceSource, IndexEvidence, IoCx, Plan,
-    PlanSequence, RowSet, ScanQuery, ZoneBounds, ZoneMask,
+    AggRequest, AggregateFnRef, EvidenceCost, EvidenceSource, IndexEvidence, IoCx, PartitionSource,
+    Plan, RowSequence, RowSet, ScanQuery, ZoneBounds, ZoneMask,
 };
 
 use super::ParquetBloomStore;
@@ -90,22 +90,22 @@ impl ParquetBloomIndex {
         next_row: &mut u64,
     ) -> Arc<Plan> {
         match plan.as_ref() {
-            Plan::Concat(children) => Plan::concat(
+            Plan::RowSequence(RowSequence::Stored(children)) => Plan::from_partitions(
                 children.dtype().clone(),
                 children
                     .iter()
                     .map(|child| self.wrap(Arc::clone(child), counters, next_row))
                     .collect(),
             ),
-            Plan::Sequence(inner) => {
+            Plan::RowSequence(RowSequence::OnDemand(inner)) => {
                 let first_row = *next_row;
                 *next_row = next_row.saturating_add(inner.row_count());
-                Arc::new(Plan::Sequence(Arc::new(BloomSequence {
+                Plan::from_partition_source(Arc::new(BloomSequence {
                     inner: Arc::clone(inner),
                     index: Arc::clone(self),
                     first_row,
                     counters: Arc::clone(counters),
-                })))
+                }))
             }
             Plan::Deleted { data, deletes } => Arc::new(Plan::Deleted {
                 data: self.wrap(Arc::clone(data), counters, next_row),
@@ -143,13 +143,13 @@ impl ParquetBloomIndex {
 /// A sequence whose children are wrapped as they materialize.
 #[derive(Debug)]
 struct BloomSequence {
-    inner: Arc<dyn PlanSequence>,
+    inner: Arc<dyn PartitionSource>,
     index: Arc<ParquetBloomIndex>,
     first_row: u64,
     counters: Arc<IndexProbeCounters>,
 }
 
-impl PlanSequence for BloomSequence {
+impl PartitionSource for BloomSequence {
     fn may_open_files(&self) -> bool {
         self.inner.may_open_files()
     }

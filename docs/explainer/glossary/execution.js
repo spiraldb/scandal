@@ -1,7 +1,7 @@
 SCANDAL_GLOSSARY.define("execution", {
   "lease": { def: "A worker’s claim on a region and its remaining work. Transferring a lease also transfers responsibility for completing it.",
     where: "work.html#morsels", code: "Lease" },
-  "morsel": { def: "A bounded piece of work, such as filtering one block. Its size can reflect the storage granularity and available capacity.", where: "work.html#morsels", code: "Layout::Concat" },
+  "morsel": { def: "A bounded piece of work, such as filtering one block. Its size can reflect the storage granularity and available capacity.", where: "work.html#morsels", code: "Layout::RowSequence" },
   "worker": { def: "A state machine the host drives to advance discovery, reads, computation and delivery within a run.", where: "hosts.html#pull", code: "Worker" },
   "frontier": { term: "shared work queue", def: "Unclaimed or shareable work visible to workers of the same run.", where: "work.html#frontier", code: "Frontier" },
   "work-stealing": { def: "Taking ready work or splitting an unclaimed region from a busy peer while preserving exclusive responsibility for each position.", where: "work.html#frontier", code: "Frontier::steal_run" },

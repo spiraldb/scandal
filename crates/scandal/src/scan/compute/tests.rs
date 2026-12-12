@@ -11,32 +11,39 @@ use vortex_expr::ArrayExprExt;
 use vortex_mask::Mask;
 
 use crate::compile::EvidenceEvaluator;
-use crate::plan::{Lambda, RowSet, col, get_item, list_transform, pack, var};
+use crate::plan::{Lambda, Plan, RowIdLeaf, RowSet, col, get_item, list_transform, pack, var};
 
+use super::execute_projected_array;
 use super::project::contains_scalar_fn;
-use super::{execute_projected_array, slice_and_shift_rows};
 
 #[test]
-fn slice_and_shift_rows_handles_bitmap_with_base_below_offset() {
-    // Bitmap starts at base=0, but only rows 100..103 are true (`bounds == 100..103`).
-    let mut bits = vec![false; 128];
-    bits[100] = true;
-    bits[101] = true;
-    bits[102] = true;
-    let rows = RowSet::from_mask(0, Mask::from_iter(bits));
-    let bounds = rows.bounds().expect("non-empty bitmap bounds");
-    assert_eq!(bounds, 100..103);
+fn sparse_selection_rebases_bitmap_and_runs_after_skipped_partition() -> VortexResult<()> {
+    let first = RowIdLeaf::new(0, 100).into_plan();
+    let plan = Plan::try_from_partitions(
+        first.dtype().clone(),
+        vec![first, RowIdLeaf::new(100, 28).into_plan()],
+    )?;
+    let Plan::RowSequence(seq) = plan.as_ref() else {
+        panic!("expected a row sequence");
+    };
 
-    // Child chunk covers `100..128` (`offset == 100 > base == 0`).
-    let shifted = slice_and_shift_rows(&rows, &bounds, 100, 128);
-    assert_eq!(shifted.len(), 3);
-    assert_eq!(shifted.to_runs_vec(), vec![0..3]);
-
-    // Runs and Indices inside child chunk shift without re-sorting.
+    // The bitmap base precedes the selected partition even though every set bit lies inside it.
+    let bitmap = RowSet::from_mask(
+        0,
+        Mask::from_iter((0..128).map(|i| (100..103).contains(&i))),
+    );
     let runs = RowSet::from_ranges(vec![100..102, 105..107]);
-    let runs_bounds = runs.bounds().unwrap();
-    let shifted_runs = slice_and_shift_rows(&runs, &runs_bounds, 100, 128);
-    assert_eq!(shifted_runs.to_runs_vec(), vec![0..2, 5..7]);
+    for (rows, expected) in [
+        (bitmap, std::iter::once(0..3).collect()),
+        (runs, vec![0..2, 5..7]),
+    ] {
+        let mut selected = seq.selected(&rows);
+        let part = selected.next().expect("one selected partition")?;
+        assert_eq!(part.index, 1);
+        assert_eq!(part.rows.to_runs_vec(), expected);
+        assert!(selected.next().is_none());
+    }
+    Ok(())
 }
 
 #[test]

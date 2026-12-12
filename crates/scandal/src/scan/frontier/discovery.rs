@@ -7,8 +7,8 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::{ConcatRun, Frontier, LazyScoutPermit, RunSource};
-use crate::plan::RowSet;
+use super::{Frontier, LazyScoutPermit, PartitionRun};
+use crate::plan::RowSequence;
 
 #[derive(Debug)]
 enum Ordinals {
@@ -38,7 +38,7 @@ impl Ordinals {
 
 #[derive(Debug)]
 struct Source {
-    run: Arc<ConcatRun>,
+    run: Arc<PartitionRun>,
     indices: Ordinals,
     rank: u64,
 }
@@ -70,55 +70,29 @@ impl Discovery {
 pub(crate) enum DiscoveryClaim {
     Empty,
     Blocked,
-    Child(Arc<ConcatRun>, usize, Option<LazyScoutPermit>),
+    Child(Arc<PartitionRun>, usize, Option<LazyScoutPermit>),
 }
 
 impl Frontier {
     /// Split only *known* mixed inputs into two lanes. This work runs before
     /// taking the lock. Files alone and opaque sequences need no index array.
-    pub(crate) fn push_discovery(&self, run: Arc<ConcatRun>) {
+    pub(crate) fn push_discovery(&self, run: Arc<PartitionRun>) {
         debug_assert!(run.needs_admission());
         let (first, end) = run.cursor.snapshot();
         let count = end - first;
         if count == 0 {
             return;
         }
-        let mut pending = count;
-        let (files, ready) = if let RunSource::Sequence {
-            sequence,
-            selection: Some(selection),
-            ..
-        } = &run.source
-            && let RowSet::Indices(rows) = &selection.live_rows
-            && rows.len() < pending
+        let (files, ready) = if let RowSequence::Stored(children) = &run.sequence
+            && children.unopened_files() < children.len()
         {
-            // Resolve only the distinct ordinal addresses. A sparse point
-            // selection must not walk the directory or open any child here.
-            let mut indices = Vec::new();
-            let mut end = 0;
-            for &row in rows.iter() {
-                if row >= end
-                    && let Some(index) = sequence.child_index_at_row(row)
-                {
-                    end = sequence.child_row_range(index).end;
-                    indices.push(index);
-                }
-            }
-            pending = indices.len();
-            if pending == 0 {
-                return;
-            }
-            (Ordinals::Selected(indices.into_iter()), None)
-        } else if let RunSource::Eager { children, .. } = &run.source
-            && children.unopened_files() < count
-        {
-            let (files, ready): (Vec<_>, Vec<_>) = (0..count).partition(|&i| run.needs_grant(i));
+            let (files, ready): (Vec<_>, Vec<_>) = (first..end).partition(|&i| run.needs_grant(i));
             (
-                Ordinals::Selected(files.into_iter()),
-                Some(Ordinals::Selected(ready.into_iter())),
+                (!files.is_empty()).then(|| Ordinals::Selected(files.into_iter())),
+                (!ready.is_empty()).then(|| Ordinals::Selected(ready.into_iter())),
             )
         } else {
-            (Ordinals::Range(first..end), None)
+            (Some(Ordinals::Range(first..end)), None)
         };
 
         let mut state = self.state.lock();
@@ -130,7 +104,7 @@ impl Frontier {
         // virtual parent can fill memory before its first file is opened.
         let rank = queue.next_rank;
         queue.next_rank += 1;
-        queue.unclaimed += pending as u128;
+        queue.unclaimed += count as u128;
         if let Some(indices) = ready {
             queue.ready.push(Source {
                 run: Arc::clone(&run),
@@ -138,11 +112,9 @@ impl Frontier {
                 rank,
             });
         }
-        queue.files.push(Source {
-            run,
-            indices: files,
-            rank,
-        });
+        if let Some(indices) = files {
+            queue.files.push(Source { run, indices, rank });
+        }
         self.has_discovery.store(true, Ordering::Release);
         drop(state);
         self.notify_waiters();
@@ -200,13 +172,13 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_error::{VortexResult, vortex_bail};
 
-    use super::{ConcatRun, DiscoveryClaim, Frontier, RowSet};
-    use crate::plan::{Plan, PlanSequence, ScanQuery, SeekGranularity};
+    use super::{DiscoveryClaim, Frontier, PartitionRun, RowSequence};
+    use crate::plan::{PartitionSource, Plan, RowSet, ScanQuery, SeekGranularity};
 
     #[derive(Debug)]
     struct SparseDirectory;
 
-    impl PlanSequence for SparseDirectory {
+    impl PartitionSource for SparseDirectory {
         fn region_count(&self) -> usize {
             (1usize << 32) + 1
         }
@@ -227,15 +199,20 @@ mod tests {
     #[test]
     fn sparse_discovery_does_not_alias_large_ordinals() {
         let frontier = Frontier::new();
-        let (run, _) = ConcatRun::from_sequence(0, Arc::new(SparseDirectory), SeekGranularity::Row)
-            .with_selection(RowSet::from_indices(vec![0, 1_u64 << 32]), false, false)
-            .unwrap();
+        let (run, _) = PartitionRun::from_sequence(
+            0,
+            &RowSequence::OnDemand(Arc::new(SparseDirectory)),
+            false,
+            SeekGranularity::Row,
+        )
+        .with_selection(RowSet::from_indices(vec![0, 1_u64 << 32]), false)
+        .unwrap();
         frontier.push_discovery(Arc::new(run));
         for expected in [0, 1_usize << 32] {
             let DiscoveryClaim::Child(run, index, _) = frontier.discover(true) else {
                 panic!("missing selected file")
             };
-            assert_eq!(index, expected);
+            assert_eq!(run.physical_index(index), expected);
             assert_eq!(run.row_range(index).unwrap().start, expected as u64);
             frontier.finish_scout();
         }

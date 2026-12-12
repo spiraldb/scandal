@@ -325,7 +325,7 @@ mod runtime_suite {
                     fields: tbl,
                 }));
             }
-            let root = Plan::concat(struct_dtype.clone(), children);
+            let root = Plan::from_partitions(struct_dtype.clone(), children);
             let bp = Arc::new(
                 Blueprint::compile(&struct_dtype, None, ColMask::from_indices(vec![FieldId(0)]))
                     .unwrap_or_else(|_| Blueprint::project_all(&struct_dtype, None)),
@@ -1064,7 +1064,7 @@ mod runtime_suite {
                 fields: Arc::new(tbl),
             }));
         }
-        let root_plan = Plan::concat(st_dt.clone(), morsels);
+        let root_plan = Plan::from_partitions(st_dt.clone(), morsels);
 
         // Filter has a 1-col static conjunct (`k_single >= 0`), a 2-col static conjunct
         // (`d_commit < d_receipt`), AND a 1-col Vortex `DynamicExpression` range `[1_000_512, 1_000_514]`

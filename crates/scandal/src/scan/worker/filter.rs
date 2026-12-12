@@ -960,19 +960,28 @@ impl Worker {
     }
 
     pub(super) fn contains_nested_plan_masked(plan: &Plan, masks: &[FieldMask]) -> bool {
+        Self::requires_nested_stage(plan, masks, false)
+    }
+
+    pub(super) fn contains_nested_or_list_plan_masked(plan: &Plan, masks: &[FieldMask]) -> bool {
+        Self::requires_nested_stage(plan, masks, true)
+    }
+
+    fn requires_nested_stage(plan: &Plan, masks: &[FieldMask], include_lists: bool) -> bool {
+        let visit = |plan: &Plan, masks: &[FieldMask]| {
+            Self::requires_nested_stage(plan, masks, include_lists)
+        };
         if masks.is_empty() {
             return false;
         }
         match plan {
             Plan::Nested(_) => true,
             Plan::Leaf(_) => false,
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
-                Self::contains_nested_plan_masked(data, masks)
-            }
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => visit(data, masks),
             Plan::Dict { codes, values, .. } => {
-                Self::contains_nested_plan_masked(codes, &[FieldMask::All])
-                    || Self::contains_nested_plan_masked(values, masks)
+                visit(codes, &[FieldMask::All]) || visit(values, masks)
             }
+            Plan::List { .. } if include_lists => true,
             Plan::List {
                 offsets,
                 elements,
@@ -980,16 +989,15 @@ impl Worker {
                 ..
             } => {
                 let elem_masks = step_list_element_masks(masks);
-                Self::contains_nested_plan_masked(offsets, &[FieldMask::All])
-                    || Self::contains_nested_plan_masked(elements, &elem_masks)
+                visit(offsets, &[FieldMask::All])
+                    || visit(elements, &elem_masks)
                     || validity
                         .as_deref()
-                        .is_some_and(|v| Self::contains_nested_plan_masked(v, &[FieldMask::All]))
+                        .is_some_and(|v| visit(v, &[FieldMask::All]))
             }
-            Plan::Concat(children) => children
-                .iter()
-                .any(|c| Self::contains_nested_plan_masked(c, masks)),
-            Plan::Sequence(_) => false,
+            // A descriptor may synthesize a Nested node even for primitive
+            // data. Never open a directory merely to authorize a shortcut.
+            Plan::RowSequence(sequence) => sequence.may_require_nested_stage(),
             Plan::Struct { fields, .. } => {
                 let sf_opt = fields.dtype().as_struct_fields_opt();
                 let child_has_nested = fields.fields(masks).is_ok_and(|cols| {
@@ -998,7 +1006,7 @@ impl Worker {
                             Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
                             None => vec![FieldMask::All],
                         };
-                        Self::contains_nested_plan_masked(&p, &sub)
+                        visit(&p, &sub)
                     })
                 });
                 child_has_nested
@@ -1006,45 +1014,9 @@ impl Worker {
                         .validity()
                         .ok()
                         .flatten()
-                        .is_some_and(|v| Self::contains_nested_plan_masked(&v, &[FieldMask::All]))
+                        .is_some_and(|v| visit(&v, &[FieldMask::All]))
             }
             Plan::Lazy(_) | Plan::Empty { .. } => false,
-        }
-    }
-
-    pub(super) fn contains_nested_or_list_plan_masked(plan: &Plan, masks: &[FieldMask]) -> bool {
-        if masks.is_empty() {
-            return false;
-        }
-        match plan {
-            Plan::Nested(_) | Plan::List { .. } => true,
-            Plan::Leaf(_) | Plan::Sequence(_) | Plan::Lazy(_) | Plan::Empty { .. } => false,
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
-                Self::contains_nested_or_list_plan_masked(data, masks)
-            }
-            Plan::Dict { codes, values, .. } => {
-                Self::contains_nested_or_list_plan_masked(codes, &[FieldMask::All])
-                    || Self::contains_nested_or_list_plan_masked(values, masks)
-            }
-            Plan::Concat(children) => children
-                .iter()
-                .any(|c| Self::contains_nested_or_list_plan_masked(c, masks)),
-            Plan::Struct { fields, .. } => {
-                let sf_opt = fields.dtype().as_struct_fields_opt();
-                let child_has = fields.fields(masks).is_ok_and(|cols| {
-                    cols.into_iter().any(|(idx, p)| {
-                        let sub = match sf_opt.and_then(|sf| sf.field_name(idx)) {
-                            Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
-                            None => vec![FieldMask::All],
-                        };
-                        Self::contains_nested_or_list_plan_masked(&p, &sub)
-                    })
-                });
-                child_has
-                    || fields.validity().ok().flatten().is_some_and(|v| {
-                        Self::contains_nested_or_list_plan_masked(&v, &[FieldMask::All])
-                    })
-            }
         }
     }
 
@@ -1248,13 +1220,15 @@ impl Worker {
                 decode_cols,
                 &mut extra_payload_raw,
             )?;
-            state.collect_speculative_list_candidates(
-                &self.planner.request.blueprint,
-                &state.lease.plan,
-                active_rows,
-                decode_cols,
-                &mut list_cands,
-            )?;
+            if headroom_bytes != 0 {
+                state.collect_speculative_list_candidates(
+                    &self.planner.request.blueprint,
+                    &state.lease.plan,
+                    active_rows,
+                    decode_cols,
+                    &mut list_cands,
+                )?;
+            }
         }
         let mut reads = ReadDependencies::new(filter_reqs);
         let base_end = reads.requests().len();

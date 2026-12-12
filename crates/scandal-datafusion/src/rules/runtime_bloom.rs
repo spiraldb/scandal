@@ -50,8 +50,8 @@ use scandal::compile::MembershipClause;
 use scandal::format::IndexProbeCounters;
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, EvidenceCost, EvidenceSource, FieldId, FloatOrder,
-    IndexEvidence, IoCx, Plan, PlanSequence, RowSet, ScalarCompareMode, ZoneBounds, ZoneMask,
-    dynamic_expression, get_item, lit, root,
+    IndexEvidence, IoCx, PartitionSource, Plan, RowSequence, RowSet, ScalarCompareMode, ZoneBounds,
+    ZoneMask, dynamic_expression, get_item, lit, root,
 };
 use vortex::functions::dynamic_expression::{DynamicExpressionSource, input_field_name};
 use vortex::functions::expr::in_list_of_with_mode;
@@ -1745,11 +1745,13 @@ impl BloomPieces {
 
     fn wrap_piece(&self, piece: Arc<Plan>, first_row: u64) -> Arc<Plan> {
         match piece.as_ref() {
-            Plan::Sequence(seq) => Arc::new(Plan::Sequence(Arc::new(VortexBloomSequence {
-                inner: Arc::clone(seq),
-                first_row,
-                bloom: self.clone(),
-            }))),
+            Plan::RowSequence(RowSequence::OnDemand(seq)) => {
+                Plan::from_partition_source(Arc::new(VortexBloomSequence {
+                    inner: Arc::clone(seq),
+                    first_row,
+                    bloom: self.clone(),
+                }))
+            }
             Plan::Deleted { data, deletes } => Arc::new(Plan::Deleted {
                 data: self.wrap(data, first_row),
                 deletes: Arc::clone(deletes),
@@ -1795,13 +1797,13 @@ impl BloomPieces {
 
 #[derive(Debug)]
 struct VortexBloomSequence {
-    inner: Arc<dyn PlanSequence>,
+    inner: Arc<dyn PartitionSource>,
     /// The table row the sequence's first row sits at.
     first_row: u64,
     bloom: BloomPieces,
 }
 
-impl PlanSequence for VortexBloomSequence {
+impl PartitionSource for VortexBloomSequence {
     fn may_open_files(&self) -> bool {
         self.inner.may_open_files()
     }

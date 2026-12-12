@@ -22,7 +22,7 @@ use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, ColMask, EvidenceCost, EvidenceSource,
-    FieldId, IndexEvidence, IoCx, NumericalAggregateOpts, Plan, bound,
+    FieldId, IndexEvidence, IoCx, NumericalAggregateOpts, Plan, RowSequence, bound,
 };
 
 use crate::ParquetSession;
@@ -147,12 +147,12 @@ type Zone = (std::ops::Range<u64>, Arc<dyn EvidenceSource>);
 fn indexed_zones(plan: &Arc<Plan>) -> VortexResult<Vec<Zone>> {
     fn walk(plan: &Arc<Plan>, next_row: &mut u64, out: &mut Vec<Zone>) -> VortexResult<()> {
         match plan.as_ref() {
-            Plan::Concat(children) => {
+            Plan::RowSequence(RowSequence::Stored(children)) => {
                 for child in children {
                     walk(child, next_row, out)?;
                 }
             }
-            Plan::Sequence(seq) => {
+            Plan::RowSequence(RowSequence::OnDemand(seq)) => {
                 for idx in 0..seq.region_count() {
                     walk(&seq.materialize(idx, None)?, next_row, out)?;
                 }

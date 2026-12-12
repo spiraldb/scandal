@@ -11,7 +11,7 @@ These decisions were fixed before implementation and still hold unless noted:
 1. **Target Repository & Branch**: Build directly on `develop` in [`spiraldb/scandal`](https://github.com/spiraldb/scandal).
 2. **Vortex Dependency & `IoScheduler` Strategy**: Depend on a pinned `vortex-data/vortex` `develop` commit (currently [`f76cabae`](https://github.com/vortex-data/vortex/commit/f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f), set in the workspace `Cargo.toml`) for array, expression, scalar, mask, layout, row, and file crates. Own our hardened `IoScheduler` directly inside `scandal::io` (borrowing the design from PR [`#12594`](https://github.com/vortex-data/vortex/pull/12594) and hardening `EntryState::Held` + Pioneer priority) so `scandal` is never coupled to unmerged rebases.
 3. **Standalone Reader Benchmarks First — Defer Host Query Engines**: Host crates were to wait until `scandal` standalone (emitting Arrow `RecordBatch` / Vortex `ArrayRef`) matched or beat native Rust readers (`parquet-rs`, `vortex-file`, `orc-rust`, `iceberg-rust`) on NVMe, in-process throttled object stores, and `toxiproxy`. The standalone benches came first (`parquet_vs_native`, `standalone_vs_native` in `scandal-bench`); the DataFusion, DuckDB and C ABI hosts were added after them (§7.1). ClickHouse and PostgreSQL hosts are not built.
-4. **No `VTable` Pattern**: Replace all `VTable` / `PlanSlots` / downcast rule registries with a concrete `enum Plan` (matched directly in Rust) paired with **7 plain dyn-compatible traits** strictly at format/storage plug-in seams (`LeafNode`, `LazyNode`, `PlanSequence`, `EvidenceSource`, `FieldTable`, `NestedNode`, `DeleteSource`; `crates/scandal/src/plan/traits.rs`).
+4. **No `VTable` Pattern**: Replace all `VTable` / `PlanSlots` / downcast rule registries with a concrete `enum Plan` (matched directly in Rust) paired with **7 plain dyn-compatible traits** strictly at format/storage plug-in seams (`LeafNode`, `LazyNode`, `PartitionSource`, `EvidenceSource`, `FieldTable`, `NestedNode`, `DeleteSource`; `crates/scandal/src/plan/traits.rs`).
 5. **No Naked Public Functions**: Public entry points live as inherent constructors or methods on their owning struct/enum, or on extension traits. A few module-level helpers remain (`scan/group_by.rs`, `compile/mask.rs`); new code should not add more.
 6. **Explicit `enum` State Machines Only**: No loose `bool` + `Option<T>` + counter flag combinations. Every stateful phase (`MorselState`, `ListReadState`, `FlightState`, `SortedProbeState` / `SemiJoinState`, `PointProbeState`, `MergeState`, `SplitState`) is a Rust `enum` stepped via exhaustive `match`.
 7. **Relaxed Segment-Only `SegmentBudget`**: Track **only** `in_use_bytes + cached_bytes` for raw segments — drop decompressed-array pool tracking, upgrade deadlocks, and host-vector FFI drop guards, while retaining Global Pioneer, Detach-on-Retain, and `Chunking::Aligned { max_rows }` output run slicing.
@@ -40,7 +40,7 @@ Instead, ScanDAL separates **one shared columnar execution core** from a **finit
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                       SHARED CORE (crates/scandal)                          │
 │                                                                             │
-│  • Plan IR & 7 Traits: enum Plan + LeafNode / LazyNode / PlanSequence /     │
+│  • Plan IR & 7 Traits: enum Plan + LeafNode / LazyNode / PartitionSource /  │
 │                        EvidenceSource / FieldTable / NestedNode /           │
 │                        DeleteSource                                         │
 │  • Query Compiler:     Blueprint (conjunct split falsify/satisfy/eval),     │
@@ -135,11 +135,15 @@ snapshot, even across a cache wait. A format can narrow a view through a field
 or list boundary. Such a projection changes coordinates and cannot supply
 proofs back to the parent by matching expressions or positions.
 
-**Partitions.** Build horizontal partitions with `Plan::try_concat(dtype, children)?`.
+**Partitions.** Build horizontal partitions with `Plan::try_from_partitions(dtype, children)?`.
 The constructor checks physical types and overflow. It computes boundaries once
 when all child extents are known. Use `Plan::Empty` for a known empty result.
-An unopened file with an estimate of zero still requires discovery. Use
-`PlanSequence` for large virtual layouts with exact, random-access child ranges.
+An unopened file with an estimate of zero still requires discovery. Both stored and
+on-demand children use `Plan::RowSequence`. Use `Plan::from_partition_source`
+with a `PartitionSource` for a virtual layout with known partition boundaries.
+Use `RowSequence::selected` to seek to the partitions touched by a row mask.
+The returned rows are child-local. Each span stays in parent coordinates even
+when a child is pruned.
 
 **Addresses.** Keep original physical positions across pruning and deletes.
 Queries that require row addresses must preserve positions. The core validates
@@ -372,14 +376,14 @@ The table records the design targets. The shipped presets are `CoalesceConfig::{
 
 | Target Format | Concrete `Plan` Tree & Plug-Ins | Format-Specific Traps Eliminated |
 |---|---|---|
-| **Vortex** (`core2025.05+`, `scandal-vortex`) | `Sequence`, `Concat`, `Indexed` (zone maps), `Struct(FieldTable)`, `Dict` (`CanonicalSlots`), `List`, `Deleted`, `Nested`, `Leaf` | Lazy `FileStatistics` indexed $O(K)$ by projected column; raised FlatBuffers `VerifierOptions`; per-chunk `variant_get` before `Chunked(Variant)` concat; `Chunking::Aligned` output slicing. |
-| **Parquet** (v1/v2, `scandal-parquet`) | `Concat[RowGroups]` → `Indexed(ParquetZoneSource: ColumnIndex + SBBF Bloom)` → `Struct(FieldTable)` → `ParquetColumnChunk` / `Dict` / `ShreddedPack` | **`ShreddedPack`** (`0..N_parent`) caches Dremel offsets/validity once in `ColumnCache`; `CompareMode::Float` pruning restored without `NanCount`; `Plan::Dict` gated strictly on `encoding_stats` proving 100% dict pages; `seekable_granularity = RowGroup` when `OffsetIndex` absent; eager decode for `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`, `INT96`, BE-Decimal, nullable `PLAIN`. |
+| **Vortex** (`core2025.05+`, `scandal-vortex`) | `RowSequence`, `Indexed` (zone maps), `Struct(FieldTable)`, `Dict` (`CanonicalSlots`), `List`, `Deleted`, `Nested`, `Leaf` | Lazy `FileStatistics` indexed $O(K)$ by projected column; raised FlatBuffers `VerifierOptions`; per-chunk `variant_get` before `Chunked(Variant)` concat; `Chunking::Aligned` output slicing. |
+| **Parquet** (v1/v2, `scandal-parquet`) | `RowSequence[RowGroups]` → `Indexed(ParquetZoneSource: ColumnIndex + SBBF Bloom)` → `Struct(FieldTable)` → `ParquetColumnChunk` / `Dict` / `ShreddedPack` | **`ShreddedPack`** (`0..N_parent`) caches Dremel offsets/validity once in `ColumnCache`; `CompareMode::Float` pruning restored without `NanCount`; `Plan::Dict` gated strictly on `encoding_stats` proving 100% dict pages; `seekable_granularity = RowGroup` when `OffsetIndex` absent; eager decode for `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`, `INT96`, BE-Decimal, nullable `PLAIN`. |
 | **ORC** (`scandal-orc`, experimental) | Stripes → `RowIndex` stats → `OrcGroup` (`NestedNode`) / compressed streams | **1-RTT** coalesced `StripeFooter + IndexStreams`; `(+ compressionBlockSize + 3)` span covering misaligned 256 KiB compression blocks cached by `(ObjectId, stream_id, block_off)` in detached `SegmentCache`; `OrcGroup` direct seek via `RowIndex`. |
 | **Iceberg** (v2/v3, `scandal-iceberg`) | `Lazy(Snapshot)` → **Phase 1 `expand()` DELETES metadata only** → Min/Max prune data → pre-loaded `RowSet` OR lazy `Plan::Deleted(data, DeleteSource)` | Pruned files trigger **0 delete I/O**; v3 Puffin DVs parsed (8B header + CRC-32); v2 multi-file pos-deletes extracted in one sorted `Probe::Sorted` wave; v3 `initial-default` masks inside null parent structs; **equality deletes rejected in v1**. |
-| **DuckDB `.duckdb`** (`scandal-duckdb-format`, experimental) | `Lazy`, `Concat`, `Struct`, `Indexed` (row-group min/max), `Leaf`, and `Deleted` for delete vectors | Pure-Rust reader of DuckDB's storage format; 1-RTT pipelined open on object storage. |
-| **PostgreSQL** *(prototyped, removed)* | `Concat` with a sparse TID row space → `Indexed(BRIN BoundedMin/Max)` → Zero-pin `LeafNode` | Leaf-only `C_exists` prevents sparse TID `COUNT(*)` corruption even on `all_visible` pages; skips `LP_REDIRECT`; packs external TOAST into 18B `ToastRef` detoasted post-filter; `UnlockReleaseBuffer()` immediately under `CurrentResourceOwner`. |
-| **Lance v2** *(Stretch, not built)* | `Concat[Fragments]` → `Deleted` → `Struct(FieldTable)` → mini-block / full-zip `LeafNode`s | Competitive benchmark vs. native `lance` reader on sparse `RowSet::Indices` random-access hydration, `FixedSizeList<f32, 1536>` vector skipping (`S5`), and late-materializing large blob columns via `IoIntent::Announce` + `Detach-on-Retain`. |
-| **RocksDB / LSM `.sst`** *(Stretch, not built)* | `Concat[SSTs]` → `Indexed(Index + Bloom)` → sorted key-block `LeafNode` (`probe_sorted`) | Multi-driver proof outside columnar analytics: showcases Driver 2a `Probe::Sorted` (`ZoneGallop` + block `probe_sorted`) and Driver 3 `Merge` (LSM compaction with zero-decode `PassthroughZone`) over `IoScheduler`. |
+| **DuckDB `.duckdb`** (`scandal-duckdb-format`, experimental) | `Lazy`, `RowSequence`, `Struct`, `Indexed` (row-group min/max), `Leaf`, and `Deleted` for delete vectors | Pure-Rust reader of DuckDB's storage format; 1-RTT pipelined open on object storage. |
+| **PostgreSQL** *(prototyped, removed)* | `RowSequence` with a sparse TID row space → `Indexed(BRIN BoundedMin/Max)` → Zero-pin `LeafNode` | Leaf-only `C_exists` prevents sparse TID `COUNT(*)` corruption even on `all_visible` pages; skips `LP_REDIRECT`; packs external TOAST into 18B `ToastRef` detoasted post-filter; `UnlockReleaseBuffer()` immediately under `CurrentResourceOwner`. |
+| **Lance v2** *(Stretch, not built)* | `RowSequence[Fragments]` → `Deleted` → `Struct(FieldTable)` → mini-block / full-zip `LeafNode`s | Competitive benchmark vs. native `lance` reader on sparse `RowSet::Indices` random-access hydration, `FixedSizeList<f32, 1536>` vector skipping (`S5`), and late-materializing large blob columns via `IoIntent::Announce` + `Detach-on-Retain`. |
+| **RocksDB / LSM `.sst`** *(Stretch, not built)* | `RowSequence[SSTs]` → `Indexed(Index + Bloom)` → sorted key-block `LeafNode` (`probe_sorted`) | Multi-driver proof outside columnar analytics: showcases Driver 2a `Probe::Sorted` (`ZoneGallop` + block `probe_sorted`) and Driver 3 `Merge` (LSM compaction with zero-decode `PassthroughZone`) over `IoScheduler`. |
 
 **Optional Post-v1 Vortex Layout Evolutions** (zero requirement for v1, clean plug-ins later): `VariantLayout` (typed shredded sub-layouts + per-path zone maps), optional `ElementIndex` sidecar on `ListPack` (1-RTT large-list element pruning), column-indexed `FileStatistics` FlatBuffer table, per-chunk uncompressed size metadata.
 

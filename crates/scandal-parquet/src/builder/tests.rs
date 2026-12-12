@@ -7,7 +7,7 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::Blueprint;
 use scandal::format::{ScanRequest, ScanTuning};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::plan::{ColMask, IoCx, LazyNode, Plan, PreloadedDeletes, RowSet, bound};
+use scandal::plan::{ColMask, IoCx, LazyNode, Plan, PreloadedDeletes, RowSequence, RowSet, bound};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::{ParquetPlanBuilder, ParquetSession, StaticLiveRowsDeleteSource};
@@ -65,7 +65,7 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
         })
         .with_deletes(Arc::<StaticLiveRowsDeleteSource>::clone(&deletes));
     let (planned, _, _) = run_sans_io(&scheduler, &bytes, file.plan_file(&request, &mut io))?;
-    let Plan::Sequence(groups) = planned.plan.as_ref() else {
+    let Plan::RowSequence(RowSequence::OnDemand(groups)) = planned.plan.as_ref() else {
         vortex_bail!("expected lazy row groups after bloom pruning");
     };
     assert_eq!(groups.region_count(), 2);
@@ -85,7 +85,7 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
 }
 
 fn check_windows(plan: &Plan, expected: [u64; 2]) -> VortexResult<()> {
-    let Plan::Concat(children) = plan else {
+    let Plan::RowSequence(RowSequence::Stored(children)) = plan else {
         vortex_bail!("expected two page windows");
     };
     assert_eq!(children.len(), 2);

@@ -23,8 +23,8 @@ use scandal::compile::Blueprint;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::RowSet;
 use scandal::plan::{
-    Emit, Field, FieldMask, FieldMaskOps, Lambda, Plan, SlotId, UnnestNullHandling, UnnestSpec,
-    list_transform,
+    Emit, Field, FieldMask, FieldMaskOps, Lambda, Plan, RowSequence, SlotId, UnnestNullHandling,
+    UnnestSpec, list_transform,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -615,7 +615,7 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
         //    `a.b` (nested child 3) MUST wrap in `Plan::Indexed` (`VortexZoneSource`), whereas
         //    `a.f0` (nested child 0, same index as root `a`!) MUST NOT wrap in `Plan::Indexed`!
         let first_win = match plan.as_ref() {
-            Plan::Sequence(seq) => seq.materialize(0, None)?,
+            Plan::RowSequence(RowSequence::OnDemand(seq)) => seq.materialize(0, None)?,
             other => Arc::new(other.clone()),
         };
         let Plan::Struct {
@@ -875,8 +875,8 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
         // 1. Direct `VortexFlatLeaf::reads` check on `items.elements.x`:
         //    partial span (`0..2_048` of `8_192`) sets `scope_retain == true`, while full span
         //    (`0..8_192`) sets `scope_retain == false`.
-        let Plan::Sequence(seq) = plan.as_ref() else {
-            vortex_bail!("expected 4-morsel Plan::Sequence, got {plan:?}");
+        let Plan::RowSequence(RowSequence::OnDemand(seq)) = plan.as_ref() else {
+            vortex_bail!("expected 4-morsel Plan::RowSequence, got {plan:?}");
         };
         assert_eq!(seq.region_count(), 4);
         let morsel0 = seq.materialize(0, None)?;
@@ -1007,13 +1007,13 @@ fn collect_plan_targets(
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_plan_targets(data, masks, reqs)?;
         }
-        Plan::Sequence(seq) => {
+        Plan::RowSequence(RowSequence::OnDemand(seq)) => {
             for i in 0..seq.region_count() {
                 let child = seq.materialize(i, None)?;
                 collect_plan_targets(&child, masks, reqs)?;
             }
         }
-        Plan::Concat(children) => {
+        Plan::RowSequence(RowSequence::Stored(children)) => {
             for child in children {
                 collect_plan_targets(child, masks, reqs)?;
             }

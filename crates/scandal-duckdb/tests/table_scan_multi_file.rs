@@ -1,5 +1,5 @@
 //! `scandal_vortex`, `scandal_parquet` and `scandal_duckdb` over several files: each scan is one
-//! `Plan::Concat` of lazily opened files, so these compare every format against the same rows
+//! `Plan::RowSequence` of lazily opened files, so these compare every format against the same rows
 //! in a native DuckDB table, through globs and path lists, with filters and projections.
 
 #![allow(clippy::tests_outside_test_module)]

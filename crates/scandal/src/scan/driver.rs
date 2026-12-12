@@ -10,9 +10,7 @@ use vortex_array::ArrayRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
-use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
 use crate::cache::ScanKvCache;
@@ -23,8 +21,8 @@ use crate::io::{IoAdmission, IoIntent, IoRequest, IoScheduler};
 use crate::kernel::LateMatCostGate;
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{
-    AggRequest, BoundExpression, Chunking, EvidenceView, NumericalAggregateOpts, Plan,
-    PlanSequence, RowSpan, ScanQuery, ValueBound, ValueBoundOptions,
+    AggRequest, BoundExpression, Chunking, EvidenceView, NumericalAggregateOpts, Plan, ValueBound,
+    ValueBoundOptions,
 };
 use crate::split::Splitter;
 use crate::sync::{OrderBuffer, RowLimit, Waiter};
@@ -43,7 +41,7 @@ pub(super) use work::Work;
 
 /// Advisory scheduling preference for [`OrderMode::Unordered`] scans.
 ///
-/// Never affects correctness or output ordering — only reorders `Plan::Concat` children
+/// Never affects correctness or output ordering — only reorders `Plan::RowSequence` children
 /// (using [`crate::plan::LazyNode::summarize`]) and `Plan::Indexed` zones (using
 /// [`crate::plan::EvidenceSource::eval_aggregate`]) so an upstream Top-K `DynamicExpression`
 /// converges within the first 1–2 files or zones.
@@ -130,17 +128,19 @@ impl PriorityOrder {
         }
     }
 
-    /// Reorders `Plan::Concat` children best-first using `LazyNode::summarize` while preserving
+    /// Reorders `Plan::RowSequence` children best-first using `LazyNode::summarize` while preserving
     /// every child's original row range. Returns `None` if no child has summary stats.
-    pub(crate) fn order_concat_children(&self, children: &[Arc<Plan>]) -> Option<Arc<[usize]>> {
-        if children.len() <= 1 {
-            return None;
-        }
+    pub(crate) fn order_partitions(
+        &self,
+        children: &[Arc<Plan>],
+        candidates: impl Iterator<Item = usize>,
+    ) -> Option<Arc<[usize]>> {
         let req = self.bound_request();
         let exact = self.agg_request();
         let mut any_stat = false;
-        let mut scored = Vec::with_capacity(children.len());
-        for (index, child) in children.iter().enumerate() {
+        let mut scored = Vec::with_capacity(candidates.size_hint().0);
+        for index in candidates {
+            let child = &children[index];
             let mut view = child.evidence();
             let mut restricted = false;
             while let EvidenceView::Restricted(data) = view {
@@ -173,8 +173,7 @@ pub enum OrderMode {
     Unordered,
     WorkerOrdered,
     RowOrdered,
-    /// Reverse row-ordered scan (`N-1` down to `0`): traverses row-level `Plan::Concat` /
-    /// `Plan::Sequence` children back-to-front and reverses rows within each emitted batch while
+    /// Reverse row-ordered scan (`N-1` down to `0`): traverses row partitions back-to-front and reverses rows within each emitted batch while
     /// preserving `OrderBuffer` + `RowLimit` early-stop semantics (`ORDER BY col DESC LIMIT k` on
     /// ascending-sorted zones).
     Reverse,
@@ -275,55 +274,6 @@ impl OutputControl {
         if let Self::RowOrdered { buffer, .. } = self {
             drop(buffer.guard(row_range));
         }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct ReversedPlanSequence {
-    inner: Arc<dyn PlanSequence>,
-}
-
-impl ReversedPlanSequence {
-    pub(crate) fn new(inner: Arc<dyn PlanSequence>) -> Self {
-        Self { inner }
-    }
-}
-
-impl PlanSequence for ReversedPlanSequence {
-    fn may_open_files(&self) -> bool {
-        self.inner.may_open_files()
-    }
-
-    fn region_count(&self) -> usize {
-        self.inner.region_count()
-    }
-
-    fn row_count(&self) -> u64 {
-        self.inner.row_count()
-    }
-
-    fn dtype(&self) -> &DType {
-        self.inner.dtype()
-    }
-
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
-        let rows = self.row_count();
-        let child_count = self.region_count();
-        if idx >= child_count {
-            return rows..rows;
-        }
-        // Contiguous children partition 0..rows, so reflect both boundaries.
-        let range = self.inner.child_row_range(child_count - 1 - idx);
-        RowSpan::new(range).reversed(rows).rows()
-    }
-
-    fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
-        let rev_idx = self
-            .region_count()
-            .checked_sub(1)
-            .and_then(|last| last.checked_sub(idx))
-            .ok_or_else(|| vortex_err!("ReversedPlanSequence index {idx} out of bounds"))?;
-        self.inner.materialize(rev_idx, query)
     }
 }
 
@@ -551,7 +501,7 @@ impl Scan {
     }
 
     /// Returns `true` when the scan is cancelled or has no queued frontier items, active scouts,
-    /// unclaimed `ConcatRun` chunks, or stealable worker slots.
+    /// unclaimed `PartitionRun` chunks, or stealable worker slots.
     #[must_use]
     pub fn is_exhausted(&self) -> bool {
         self.is_cancelled()

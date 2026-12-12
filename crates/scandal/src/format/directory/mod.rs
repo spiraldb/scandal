@@ -11,7 +11,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use super::{FileFormat, Layout, ScanRequest};
 use crate::io::ObjectSpec;
-use crate::plan::{IoCx, LazyNode, Plan};
+use crate::plan::{IoCx, LazyNode, Plan, RowSequence};
 
 /// Keeps the files a directory opens while the scan runs, so the host can hand them to later
 /// directories already open.
@@ -20,11 +20,11 @@ pub trait KeepOpened: Send + Sync + fmt::Debug {
     fn keep(&self, object: &ObjectSpec, file: &Arc<dyn LazyNode>);
 }
 
-/// Files of one type, scanned one after another: a [`Plan::Concat`] of their nodes.
+/// Files of one type, scanned one after another: a [`Plan::RowSequence`] of their nodes.
 ///
 /// An opened file is its format's node. A file no one has opened is a small node that opens it
 /// through its format when the scan reaches it, rejects it unless it has the directory's type,
-/// and expands it. A concatenation rather than a [`crate::plan::PlanSequence`], because a
+/// and expands it. A concatenation rather than a [`crate::plan::PartitionSource`], because a
 /// sequence must know every child's exact rows and plan it synchronously, and an unopened file
 /// knows neither without reading.
 ///
@@ -107,12 +107,12 @@ impl Directory {
             .map(|file| Arc::new(Plan::Lazy(file)))
             .collect();
         let root = if self.check_types {
-            Plan::try_concat(self.dtype, children)?
+            Plan::try_from_partitions(self.dtype, children)?
         } else {
-            Plan::try_concat_for_rebinding(self.dtype, children)?
+            Plan::try_partitions_for_rebinding(self.dtype, children)?
         };
         // A single file owns its delete coordinates and can answer summaries directly.
-        if let Plan::Concat(files) = root.as_ref()
+        if let Plan::RowSequence(RowSequence::Stored(files)) = root.as_ref()
             && let [file] = &files[..]
         {
             return Ok(Arc::clone(file));

@@ -4,7 +4,7 @@
 //! 2. `RemapFieldTable` + `CastLeaf` + `ConstantLeaf` + `RowIdLeaf` schema evolution (`FieldId`
 //!    reordering, `Int32 -> Int64` / `Float32 -> Float64` / `Int32 -> Float64` widening including
 //!    `Plan::Dict`, Iceberg v3 `initial-default` & missing `NULL` columns, and exact `_row_id`
-//!    lineage across `Plan::Indexed`, `Plan::Deleted`, and multi-worker `Plan::Concat` stealing).
+//!    lineage across `Plan::Indexed`, `Plan::Deleted`, and multi-worker `Plan::RowSequence` stealing).
 //! 3. Cross-column `Compare` (`l_receiptdate > l_commitdate`) zone interval `falsify` / `satisfy` +
 //!    vectorized late-materialization skipping payload I/O (preserving SQL 3VL on `NULL`s).
 //! 4. `Like` (`PROMO%`, `%BRASS`, `\u{10FFFF}%`) `Plan::Dict` value-pushdown + UTF-8 prefix-range
@@ -90,7 +90,7 @@ fn plan_dict(codes: Arc<Plan>, values: Arc<Plan>, share_id: u64) -> Arc<Plan> {
 }
 
 fn plan_concat(children: Vec<Arc<Plan>>, dtype: DType) -> Arc<Plan> {
-    Plan::concat(dtype, children)
+    Plan::from_partitions(dtype, children)
 }
 
 fn register_obj(scheduler: &IoScheduler, name: &'static str) -> ObjectId {
@@ -575,7 +575,7 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
 
 // ============================================================================
 // Test 2: Schema Evolution (`RemapFieldTable` + `CastLeaf` + `ConstantLeaf` + `RowIdLeaf`)
-//         across `Plan::Indexed`, `Plan::Deleted`, `Plan::Dict`, and 4-worker `Plan::Concat`
+//         across `Plan::Indexed`, `Plan::Deleted`, `Plan::Dict`, and 4-worker `Plan::RowSequence`
 // ============================================================================
 
 #[test]

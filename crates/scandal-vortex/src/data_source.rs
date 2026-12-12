@@ -79,7 +79,7 @@ impl fmt::Debug for VortexV3FileEntry {
 /// Single-file or multi-file [`vortex_scan::DataSource`] executed on `scandal`.
 ///
 /// Unordered scans build ONE shared `scandal::Scan` + [`SharedIoPoller`] over a
-/// `Plan::Concat` of [`VortexLazyTableFile`] nodes so every partition cooperatively work-steals
+/// `Plan::RowSequence` of [`VortexLazyTableFile`] nodes so every partition cooperatively work-steals
 /// across files with zero runtime `Handle` or background tasks; ordered scans execute one
 /// `OrderMode::RowOrdered` partition per file in table order.
 #[derive(Clone)]

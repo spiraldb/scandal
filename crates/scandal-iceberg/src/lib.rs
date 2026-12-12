@@ -513,8 +513,8 @@ mod tests {
         );
         let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
         let exp_ok = rt.block_on(snap_identified.expand(&request, &mut io))?;
-        let Plan::Concat(c_ok) = exp_ok.as_ref() else {
-            vortex_bail!("expected Plan::Concat");
+        let Plan::RowSequence(scandal::plan::RowSequence::Stored(c_ok)) = exp_ok.as_ref() else {
+            vortex_bail!("expected Plan::RowSequence");
         };
         assert!(c_ok[0].cache_identity().is_some());
 
@@ -530,8 +530,9 @@ mod tests {
             }],
         );
         let exp_unident = rt.block_on(snap_unident.expand(&request, &mut io))?;
-        let Plan::Concat(c_unident) = exp_unident.as_ref() else {
-            vortex_bail!("expected Plan::Concat");
+        let Plan::RowSequence(scandal::plan::RowSequence::Stored(c_unident)) = exp_unident.as_ref()
+        else {
+            vortex_bail!("expected Plan::RowSequence");
         };
         assert!(
             c_unident[0].cache_identity().is_none(),

@@ -27,13 +27,13 @@ FROM orders
 WHERE country = &#x27;US&#x27;
   AND quantity &gt; 10</code></pre>
     <p>An Iceberg snapshot identifies a version of a table. Here a manifest lists two Parquet files. H contains 96 shipments to the UK, and P contains eight shipments with a mix of destinations. Because the manifest records H’s destination, the scan can exclude H before requesting its contents.</p>
-    <p>The <a class="term" data-term="layout" href="glossary.html#g-layout">layout</a> represents this organization as a tree. A <code>Sequence</code> describes data split into successive groups of rows. A <code>Lazy</code> node describes how to discover a child. Here the scan opens P and leaves H unexpanded.</p>
-    <pre><code>Sequence                      snapshot
+    <p>The <a class="term" data-term="layout" href="glossary.html#g-layout">layout</a> represents this organization as a tree. A <code>RowSequence</code> describes data split into successive groups of rows. A <code>Lazy</code> node describes how to discover a child. Here the scan opens P and leaves H unexpanded.</p>
+    <pre><code>RowSequence                   snapshot
 └─ Lazy                        manifest
-   └─ Sequence                 data files
+   └─ RowSequence              data files
       ├─ Lazy H                UK, 96 rows
       └─ Lazy P                Parquet, 8 rows
-         └─ Sequence           row groups
+         └─ RowSequence        row groups
             └─ Indexed         row group statistics
                └─ Struct       columns
                   ├─ Dict      country
@@ -49,7 +49,7 @@ WHERE country = &#x27;US&#x27;
     <p>We call the translation from a format’s structures into these common nodes <a class="term" data-term="lowering" href="glossary.html#g-lowering">lowering</a>. Each format supplies its own <a class="term" data-term="lowerer" href="glossary.html#g-lowerer">lowerer</a>. A pleasant consequence is that the code that selects rows from a sequence works equally well on a list of files, a set of Parquet row groups or the chunks of a Vortex array.</p>
 
     <h3 id="horizontal">Row partitions and field boundaries</h3>
-    <p>A <code>Sequence</code> partitions rows horizontally. To find row 5 in two successive groups of four rows, ScanDAL subtracts the first group’s extent and requests row 1 from the second. A <code>Struct</code> partitions the same rows vertically. Projecting row 5 requests position 5 from each selected field, even if their storage boundaries differ.</p>
+    <p>A <code>RowSequence</code> partitions rows horizontally. To find row 5 in two successive groups of four rows, ScanDAL subtracts the first group’s extent and requests row 1 from the second. A <code>Struct</code> partitions the same rows vertically. Projecting row 5 requests position 5 from each selected field, even if their storage boundaries differ.</p>
     <pre><code>Position    0 1 2 3 4 5 6 7
 Country    [0 1 2][3 4 5 6 7]
 Quantity   [0 1][2 3][4 5][6 7]
@@ -78,10 +78,10 @@ Price      [0 1 2 3][4 5 6 7]</code></pre>
   <section class="prose">
 
     <h2 id="discovery">Lazy discovery</h2>
-    <p>With two files, a <code>Concat</code> can hold a reference to each child. With a billion files, even 16 bytes per reference and its associated state take 16 GB before the first file opens. A <code>Sequence</code> can instead expose a directory and construct a child only when the scan requests it.</p>
+    <p>With two files, a <code>PartitionList</code> can hold a reference to each child. With a billion files, even 16 bytes per reference and its associated state take 16 GB before the first file opens. A <code>PartitionSource</code> can instead expose a directory and construct a child only when the scan requests it.</p>
     <p>A directly addressed directory can locate a child without visiting its predecessors. A linked directory may need to traverse every preceding page. Either representation can bound the number of descriptors in memory.</p>
     <p>The simplified interface separates information already in the directory from operations that can require I/O.</p>
-    <pre><code>trait Sequence {
+    <pre><code>trait PartitionSource {
     fn region_count(&amp;self) -&gt; usize;
     fn extent(&amp;self, i: usize) -&gt; Extent;
     fn child(&amp;self, i: usize) -&gt; Access&lt;Layout&gt;;

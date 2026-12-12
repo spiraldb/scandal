@@ -1283,7 +1283,9 @@ fn run_worker_blocking(
 
 fn count_plan_morsels(plan: &Plan) -> usize {
     match plan {
-        Plan::Concat(children) => children.iter().map(|c| count_plan_morsels(c)).sum(),
+        Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {
+            children.iter().map(|c| count_plan_morsels(c)).sum()
+        }
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => count_plan_morsels(data),
         _ => 1,
     }
@@ -1381,7 +1383,7 @@ fn collect_announce_reads(
         Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }
-        Plan::Concat(children) => {
+        Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {
             for c in children {
                 collect_announce_reads(c, cols, out)?;
             }

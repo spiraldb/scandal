@@ -288,7 +288,7 @@ async fn metadata_aggregate_merges_partials_across_physical_types()
 #[derive(Debug)]
 struct BrokenSequence;
 
-impl scandal::plan::PlanSequence for BrokenSequence {
+impl scandal::plan::PartitionSource for BrokenSequence {
     fn region_count(&self) -> usize {
         3
     }
@@ -315,7 +315,7 @@ impl scandal::plan::PlanSequence for BrokenSequence {
 
 #[test]
 fn topk_cannot_sort_only_the_successfully_materialized_children() {
-    let root = Arc::new(scandal::plan::Plan::Sequence(Arc::new(BrokenSequence)));
+    let root = scandal::plan::Plan::from_partition_source(Arc::new(BrokenSequence));
     assert!(super::announce::topk_units(&root).is_err());
 }
 

@@ -716,7 +716,7 @@ fn configurable_max_concurrent_lazy_scouts_overlaps_lazy_opens() -> VortexResult
                 })))
             })
             .collect();
-        Plan::concat(i32_dt.clone(), children)
+        Plan::from_partitions(i32_dt.clone(), children)
     };
 
     let backing = vec![0u8; 8192];

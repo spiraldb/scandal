@@ -6,12 +6,12 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use super::{Plan, RowDomain};
+use super::{Plan, RowDomain, RowSequence};
 
 /// An immutable list of physical children. The extent and boundaries are derived together,
 /// so a caller cannot accidentally report an empty parent for a nonempty child.
 #[derive(Clone, Debug)]
-pub struct Concat(Arc<Partitions>);
+pub struct PartitionList(Arc<Partitions>);
 
 #[derive(Debug)]
 struct Partitions {
@@ -20,9 +20,26 @@ struct Partitions {
     domain: RowDomain,
     ends: Box<[u64]>,
     files: usize,
+    may_require_nested_stage: bool,
+    has_lazy_nodes: bool,
 }
 
 impl Plan {
+    /// Conservative descriptor summary, without inspecting any field table.
+    fn may_require_nested_stage(&self) -> bool {
+        match self {
+            Self::Leaf(_) | Self::Empty { .. } => false,
+            Self::Deleted { data, .. } | Self::Indexed { data, .. } => {
+                data.may_require_nested_stage()
+            }
+            Self::RowSequence(seq) => seq.may_require_nested_stage(),
+            Self::Dict { codes, values, .. } => {
+                codes.may_require_nested_stage() || values.may_require_nested_stage()
+            }
+            Self::Lazy(_) | Self::Struct { .. } | Self::Nested(_) | Self::List { .. } => true,
+        }
+    }
+
     pub(crate) fn is_unopened_file(&self) -> bool {
         match self {
             Self::Lazy(node) => node.file_layout().is_none(),
@@ -33,18 +50,18 @@ impl Plan {
 
     /// Concatenate like-typed partitions in physical order. Keep singleton boundaries
     /// (a host may address a file by ordinal). An empty input has the supplied type.
-    pub fn try_concat(dtype: DType, children: Vec<Arc<Self>>) -> VortexResult<Arc<Self>> {
+    pub fn try_from_partitions(dtype: DType, children: Vec<Arc<Self>>) -> VortexResult<Arc<Self>> {
         for (i, child) in children.iter().enumerate() {
             if child.dtype() != &dtype {
                 vortex_bail!("partition {i} has type {}, expected {dtype}", child.dtype());
             }
         }
-        Self::try_concat_for_rebinding(dtype, children)
+        Self::try_partitions_for_rebinding(dtype, children)
     }
 
     /// A table resolving each file against its own schema explicitly opts out of
     /// homogeneous typing. Ordinal validation remains mandatory.
-    pub(crate) fn try_concat_for_rebinding(
+    pub(crate) fn try_partitions_for_rebinding(
         dtype: DType,
         children: Vec<Arc<Self>>,
     ) -> VortexResult<Arc<Self>> {
@@ -54,6 +71,8 @@ impl Plan {
         let mut rows = 0_u64;
         let mut ends = Vec::with_capacity(children.len());
         let mut files = 0;
+        let mut may_require_nested_stage = false;
+        let mut has_lazy_nodes = false;
         let mut exact = true;
         for (i, child) in children.iter().enumerate() {
             let domain = child.row_domain();
@@ -63,9 +82,13 @@ impl Plan {
             exact &= domain.exact_count().is_some();
             ends.push(rows);
             files += usize::from(child.is_unopened_file());
+            may_require_nested_stage |= child.may_require_nested_stage();
+            has_lazy_nodes |= child.has_lazy_nodes();
         }
-        Ok(Arc::new(Self::Concat(Concat(Arc::new(Partitions {
+        let list = PartitionList(Arc::new(Partitions {
             files,
+            may_require_nested_stage,
+            has_lazy_nodes,
             dtype,
             children: children.into_boxed_slice(),
             domain: if exact {
@@ -74,23 +97,38 @@ impl Plan {
                 RowDomain::Estimated(rows)
             },
             ends: ends.into_boxed_slice(),
-        })))))
+        }));
+        Ok(Arc::new(Self::RowSequence(RowSequence::Stored(list))))
     }
 
     /// Reassemble partitions with an established schema and extent. Use
-    /// [`Self::try_concat`] when constructing a layout from external metadata.
+    /// [`Self::try_from_partitions`] when constructing a layout from external metadata.
     ///
     /// # Panics
     /// If a child has a different type or the combined extent overflows.
     #[must_use]
     #[track_caller]
     #[allow(clippy::expect_used)]
-    pub fn concat(dtype: DType, children: Vec<Arc<Self>>) -> Arc<Self> {
-        Self::try_concat(dtype, children).expect("inconsistent physical partitions")
+    pub fn from_partitions(dtype: DType, children: Vec<Arc<Self>>) -> Arc<Self> {
+        Self::try_from_partitions(dtype, children).expect("inconsistent physical partitions")
     }
 }
 
-impl Concat {
+impl RowSequence {
+    pub(crate) fn may_require_nested_stage(&self) -> bool {
+        match self {
+            Self::Stored(children) => children.0.may_require_nested_stage,
+            Self::OnDemand(_) => true,
+        }
+    }
+}
+
+impl PartitionList {
+    #[must_use]
+    pub fn region_count(&self) -> usize {
+        self.0.children.len()
+    }
+
     #[must_use]
     pub fn dtype(&self) -> &DType {
         &self.0.dtype
@@ -105,6 +143,10 @@ impl Concat {
     #[must_use]
     pub fn ends(&self) -> Option<&[u64]> {
         self.domain().exact_count().map(|_| self.0.ends.as_ref())
+    }
+
+    pub(super) fn has_lazy_nodes(&self) -> bool {
+        self.0.has_lazy_nodes
     }
 
     pub(crate) fn unopened_files(&self) -> usize {
@@ -127,12 +169,12 @@ impl Concat {
     pub fn locate(&self, row: u64) -> Option<(usize, Range<u64>)> {
         let ends = self.ends()?;
         let index = ends.partition_point(|&end| end <= row);
-        let end = *ends.get(index)?;
-        Some((index, (end - self[index].row_count())..end))
+        ends.get(index)?;
+        Some((index, self.scheduling_range(index)))
     }
 }
 
-impl Deref for Concat {
+impl Deref for PartitionList {
     type Target = [Arc<Plan>];
 
     fn deref(&self) -> &Self::Target {
@@ -140,7 +182,7 @@ impl Deref for Concat {
     }
 }
 
-impl<'a> IntoIterator for &'a Concat {
+impl<'a> IntoIterator for &'a PartitionList {
     type Item = &'a Arc<Plan>;
     type IntoIter = std::slice::Iter<'a, Arc<Plan>>;
 

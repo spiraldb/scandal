@@ -437,7 +437,7 @@ impl VortexPlanBuilder {
         {
             only
         } else {
-            Plan::try_concat(footer.layout().dtype().clone(), children)?
+            Plan::try_from_partitions(footer.layout().dtype().clone(), children)?
         };
         Ok((footer, plan))
     }

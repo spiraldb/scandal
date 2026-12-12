@@ -20,7 +20,8 @@ use scandal::budget::{CacheTier, PinnedKind, S3FifoCache};
 use scandal::io::{ByteRead, IoScheduler, ObjectId, Priority, ReadTarget};
 use scandal::kernel::{ProbeKey, SortOrder, ZoneGallop, ZoneKeySpan};
 use scandal::plan::{
-    ColMask, DeleteSource, FieldId, IoCx, KeySlice, LeafNode, Plan, ReadBuffers, RowSet,
+    ColMask, DeleteSource, FieldId, IoCx, KeySlice, LeafNode, Plan, ReadBuffers, RowSequence,
+    RowSet,
 };
 use scandal::probe::random::RandomProbe;
 use scandal::probe::sorted::{SortedProbe, SortedProbeOrderMode};
@@ -143,7 +144,7 @@ impl DuckDbTableMeta {
         Ok(spans)
     }
 
-    /// Lowers this DuckDB table into an eager RowGroup-indexed [`Plan`] (`Plan::Concat` ->
+    /// Lowers this DuckDB table into an eager RowGroup-indexed [`Plan`] (`Plan::RowSequence` ->
     /// `Plan::Deleted` -> `Plan::Indexed` -> `Plan::Struct`) suitable for $O(\log R)$ `_row_id`
     /// and key-based [`RandomProbe`] point-lookup waves.
     pub fn random_probe_plan(
@@ -187,7 +188,7 @@ impl DuckDbProbeDeleteSource {
                 }
                 Arc::clone(plan)
             }
-            Plan::Concat(children) => {
+            Plan::RowSequence(RowSequence::Stored(children)) => {
                 let adapted: Vec<Arc<Plan>> = children
                     .iter()
                     .enumerate()
@@ -205,7 +206,7 @@ impl DuckDbProbeDeleteSource {
                         },
                     )
                     .collect();
-                Plan::concat(children.dtype().clone(), adapted)
+                Plan::from_partitions(children.dtype().clone(), adapted)
             }
             _ => Arc::clone(plan),
         }

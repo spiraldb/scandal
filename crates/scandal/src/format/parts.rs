@@ -16,7 +16,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::ScanRequest;
 use crate::io::IoScheduler;
-use crate::plan::{Concat, IoCx, LazyNode, Plan};
+use crate::plan::{IoCx, LazyNode, Plan, RowSequence, RowSet};
 
 /// The plan of one piece of a node's rows, as [`LazyNode::expand_parts`] planned it.
 #[derive(Clone, Debug)]
@@ -51,35 +51,29 @@ impl PlanPart {
                 dtype: dtype.clone(),
             })),
             1 => Ok(children.remove(0)),
-            _ => Plan::try_concat(children[0].dtype().clone(), children),
+            _ => Plan::try_from_partitions(children[0].dtype().clone(), children),
         }
     }
 }
 
-impl Concat {
-    /// Find each requested physical partition once, in storage order. Estimates
-    /// cannot establish a mapping, even if the estimate happens to be zero.
-    pub fn locate_rows(&self, rows: &[u64]) -> Option<Vec<PlanPart>> {
-        let ends = self.ends()?;
-        let mut indices = rows
-            .iter()
-            .map(|&row| self.locate(row).map(|(i, _)| i))
-            .collect::<Option<Vec<_>>>()?;
-        indices.sort_unstable();
-        indices.dedup();
-        Some(
-            indices
-                .into_iter()
-                .map(|i| {
-                    let end = ends[i];
-                    let plan = Arc::clone(&self[i]);
-                    PlanPart {
-                        rows: end - plan.row_count()..end,
-                        plan,
-                    }
+impl RowSequence {
+    /// Resolve requested descriptors once in physical order. A requested
+    /// address cannot silently disappear when its partition fails to open.
+    pub fn locate_rows(&self, rows: &[u64]) -> VortexResult<Vec<PlanPart>> {
+        let selection = RowSet::from_indices(rows.to_vec());
+        self.selected(&selection)
+            .map(|part| {
+                let part = part?;
+                let plan = part.materialize(None)?;
+                if plan.row_count() != part.span.row_count() {
+                    vortex_bail!("requested partition {} was pruned", part.index);
+                }
+                Ok(PlanPart {
+                    rows: part.span.rows(),
+                    plan,
                 })
-                .collect(),
-        )
+            })
+            .collect()
     }
 }
 
@@ -131,7 +125,7 @@ impl Plan {
                 Ok(parts)
             }
             Self::Empty { .. } => Ok(Vec::new()),
-            Self::Concat(children) => {
+            Self::RowSequence(crate::plan::RowSequence::Stored(children)) => {
                 let scheduler = Arc::clone(io.scheduler());
                 if request.deletes.is_some() {
                     vortex_error::vortex_bail!(
@@ -176,7 +170,7 @@ impl Plan {
             }
             let located = match self.as_ref() {
                 Self::Lazy(node) => node.locate_rows(rows),
-                Self::Concat(children) => children.locate_rows(rows),
+                Self::RowSequence(sequence) => Some(sequence.locate_rows(rows)?),
                 _ => None,
             };
             if let Some(parts) = located {
@@ -215,7 +209,7 @@ impl Plan {
                 self.dtype(),
             ),
             Self::Lazy(node) => node.expand(request, io).await,
-            Self::Concat(children) => PlanPart::into_plan(
+            Self::RowSequence(crate::plan::RowSequence::Stored(children)) => PlanPart::into_plan(
                 self.expand_parts(request, io, concurrency).await?,
                 children.dtype(),
             ),

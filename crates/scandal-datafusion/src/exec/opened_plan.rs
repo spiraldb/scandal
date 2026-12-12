@@ -142,6 +142,6 @@ impl DTypeAggGroup {
         if self.parts.len() == 1 {
             return Ok(self.parts.swap_remove(0));
         }
-        Plan::try_concat(self.dtype, self.parts).map_err(vortex_to_df_err)
+        Plan::try_from_partitions(self.dtype, self.parts).map_err(vortex_to_df_err)
     }
 }

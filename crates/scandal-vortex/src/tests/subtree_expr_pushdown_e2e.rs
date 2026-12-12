@@ -92,7 +92,7 @@ use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
 use scandal::plan::{
-    AggRequest, ConstantLeaf, Emit, EvidenceSource, IoCx, Plan, ZoneBounds, ZoneMask,
+    AggRequest, ConstantLeaf, Emit, EvidenceSource, IoCx, Plan, RowSequence, ZoneBounds, ZoneMask,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -393,7 +393,7 @@ impl VortexLayoutLowerer for CustomZoneSummaryLowerer {
         {
             return Ok(only);
         }
-        Ok(Plan::concat(col_dtype.clone(), children))
+        Ok(Plan::from_partitions(col_dtype.clone(), children))
     }
 }
 
@@ -1568,7 +1568,7 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
         let vxf = session.open_options().open_buffer(file_bytes.clone())?;
         let root_dtype = vxf.dtype().clone();
 
-        // 1. Lowering an 80-chunk file emits a zero-threshold `Plan::Sequence` (O(1) at open())!
+        // 1. Lowering an 80-chunk file emits a zero-threshold `Plan::RowSequence` (O(1) at open())!
         let proj = col("id").bind(&root_dtype)?;
         let qplan =
             VortexQueryPlan::compile_project_with_session(None, proj, &root_dtype, &session);
@@ -1589,15 +1589,17 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
             Arc::new(VortexSharedState::new()),
         )?;
         match plan.as_ref() {
-            Plan::Sequence(seq) => {
+            Plan::RowSequence(RowSequence::OnDemand(seq)) => {
                 assert_eq!(
                     seq.region_count(),
                     n_chunks,
-                    "80-chunk StructLayout lowers to 80-item Plan::Sequence"
+                    "80-chunk StructLayout lowers to 80-item Plan::RowSequence"
                 );
                 assert_eq!(seq.row_count(), total_rows as u64);
             }
-            other => panic!("expected Plan::Sequence for multi-chunk StructLayout, got {other:?}"),
+            other => {
+                panic!("expected Plan::RowSequence for multi-chunk StructLayout, got {other:?}")
+            }
         }
 
         // 2. Scanning with `RowOrdered` + `with_row_limit(130)` (crossing 17 chunks with coalescing
@@ -1631,11 +1633,11 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
         assert_eq!(got, (0..130_i64).collect::<Vec<_>>());
         assert!(
             reads.len() <= 24,
-            "LIMIT 130 over 80-chunk Plan::Sequence should only read leading chunks, got {} reads",
+            "LIMIT 130 over 80-chunk Plan::RowSequence should only read leading chunks, got {} reads",
             reads.len()
         );
 
-        // 3. `Plan::Deleted` wrapping a `Plan::Sequence` with `Emit::Aggregate([SUM(val)])` MUST
+        // 3. `Plan::Deleted` wrapping a `Plan::RowSequence` with `Emit::Aggregate([SUM(val)])` MUST
         //    propagate `has_opaque_filters = true` on partial windows so custom zone summaries
         //    never unsoundly fold deleted rows!
         // Wrap `val` in `CustomZoneSummary` on an 80-chunk file where every chunk has exact mean
@@ -1722,7 +1724,7 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
         assert_eq!(
             aggs_del.ok_or_else(|| vortex_err!("missing deleted seq agg"))?[0],
             Scalar::from(Some(expected_del_sum)),
-            "Plan::Deleted wrapping Plan::Sequence must compute exact sum (not folded zone mean)!"
+            "Plan::Deleted wrapping Plan::RowSequence must compute exact sum (not folded zone mean)!"
         );
         assert_eq!(
             del_tel.folded_agg_zones.load(Ordering::Relaxed),

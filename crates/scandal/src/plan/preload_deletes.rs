@@ -7,8 +7,27 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use vortex_error::VortexResult;
 
-use super::{DeleteSource, IoCx, Plan, PreloadedDeletes, RowSet};
+use super::{DeleteSource, IoCx, Plan, PreloadedDeletes, RowSequence, RowSet};
 use crate::split::ResolvedDeleteSource;
+
+impl dyn DeleteSource {
+    /// Resolve a lazy mask once in the source's own physical row domain.
+    pub(crate) async fn preload(
+        self: &Arc<Self>,
+        row_count: u64,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<Arc<Self>> {
+        match self.preloaded() {
+            PreloadedDeletes::Lazy => {
+                let rows = RowSet::from_range(0..row_count);
+                Ok(Arc::new(ResolvedDeleteSource::new(
+                    self.fetch_deleted(&rows, io).await?,
+                )))
+            }
+            PreloadedDeletes::Excluded(_) | PreloadedDeletes::Included(_) => Ok(Arc::clone(self)),
+        }
+    }
+}
 
 impl Plan {
     /// The plan with each lazy delete source above its sequences read now and preloaded, so
@@ -21,12 +40,12 @@ impl Plan {
     ) -> BoxFuture<'a, VortexResult<Arc<Self>>> {
         async move {
             Ok(match self.as_ref() {
-                Self::Concat(children) => {
+                Self::RowSequence(RowSequence::Stored(children)) => {
                     let mut preloaded = Vec::with_capacity(children.len());
                     for child in children {
                         preloaded.push(child.preload_deletes(io).await?);
                     }
-                    Self::try_concat(children.dtype().clone(), preloaded)?
+                    Self::try_from_partitions(children.dtype().clone(), preloaded)?
                 }
                 Self::Indexed { data, evidence } => Arc::new(Self::Indexed {
                     data: data.preload_deletes(io).await?,
@@ -34,17 +53,7 @@ impl Plan {
                 }),
                 Self::Deleted { data, deletes } => {
                     let data = data.preload_deletes(io).await?;
-                    let deletes: Arc<dyn DeleteSource> = match deletes.preloaded() {
-                        PreloadedDeletes::Lazy => {
-                            let rows = RowSet::from_range(0..data.row_count());
-                            Arc::new(ResolvedDeleteSource::new(
-                                deletes.fetch_deleted(&rows, io).await?,
-                            ))
-                        }
-                        PreloadedDeletes::Excluded(_) | PreloadedDeletes::Included(_) => {
-                            Arc::clone(deletes)
-                        }
-                    };
+                    let deletes = deletes.preload(data.row_count(), io).await?;
                     Arc::new(Self::Deleted { data, deletes })
                 }
                 _ => Arc::clone(self),
@@ -64,9 +73,11 @@ mod tests {
     use vortex_array::scalar::Scalar;
     use vortex_error::VortexResult;
 
+    use crate::compile::Blueprint;
+    use crate::format::{OrderedScanHint, ScanNeeds, ScanRequest};
     use crate::io::{IoLimits, IoScheduler};
     use crate::plan::combinators::ConstantLeaf;
-    use crate::plan::{DeleteSource, IoCx, Plan, PreloadedDeletes, RowSet};
+    use crate::plan::{DeleteSource, FieldId, IoCx, Plan, PreloadedDeletes, RowSet};
 
     /// Deletes `deleted`, read only when asked.
     #[derive(Debug)]
@@ -88,6 +99,56 @@ mod tests {
     }
 
     #[test]
+    fn ordered_scan_defers_file_deletes_but_probe_fetches_once_before_slicing() -> VortexResult<()>
+    {
+        let source = Arc::new(LazyDeletes {
+            deleted: RowSet::from_indices(vec![1, 5]),
+            fetches: AtomicUsize::new(0),
+        });
+        let chunk = ConstantLeaf::new(Scalar::from(0_i64), 3).into_plan();
+        let blueprint = Arc::new(Blueprint::project_all(chunk.dtype(), None));
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
+        for preload_deletes in [false, true] {
+            let request = ScanRequest::new(Arc::clone(&blueprint)).with_needs(ScanNeeds {
+                ordered: Some(OrderedScanHint {
+                    column: FieldId(0),
+                    descending: false,
+                    verify_within_zones: false,
+                    fine_zones: true,
+                }),
+                preload_deletes,
+                ..ScanNeeds::default()
+            });
+            let bound = request
+                .bind_file_deletes(Arc::clone(&source) as Arc<dyn DeleteSource>, 6, &mut io)
+                .now_or_never()
+                .unwrap_or_else(|| unreachable!("in-memory source"))?;
+            for (start, local) in [(0, 1), (3, 2)] {
+                let plan = Arc::clone(&chunk).with_file_deletes(bound.deletes.as_ref(), start);
+                let Plan::Deleted { deletes, .. } = plan.as_ref() else {
+                    unreachable!("both chunks contain a delete")
+                };
+                match deletes.preloaded() {
+                    PreloadedDeletes::Lazy => assert!(!preload_deletes),
+                    PreloadedDeletes::Excluded(rows) => {
+                        assert!(preload_deletes);
+                        assert_eq!(rows, &RowSet::from_indices(vec![local]));
+                    }
+                    PreloadedDeletes::Included(_) => unreachable!("source excludes rows"),
+                }
+            }
+            assert_eq!(
+                source.fetches.load(Ordering::Relaxed),
+                usize::from(preload_deletes)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn lazy_deletes_read_once_and_preload_beside_preloaded_ones() -> VortexResult<()> {
         let rows = |n| ConstantLeaf::new(Scalar::from(0_i64), n).into_plan();
         let lazy = Arc::new(LazyDeletes {
@@ -98,7 +159,7 @@ mod tests {
             RowSet::from_indices(vec![0]),
         ));
         let dtype = rows(0).dtype().clone();
-        let plan = Plan::concat(
+        let plan = Plan::from_partitions(
             dtype,
             vec![
                 Arc::new(Plan::Deleted {

@@ -40,7 +40,7 @@ fn zoned_runs_rebase_pending_deletes_before_combining_nested_masks() -> VortexRe
         Some(vec![3..6, 7..10]),
         &mut slots,
         &mut SplitterStats::default(),
-    );
+    )?;
     assert_eq!(slots.len(), 2);
     for (slot, expected) in slots.into_iter().zip([23..26, 27..30]) {
         let FrontierSlot::Unresolved(seg) = slot else {

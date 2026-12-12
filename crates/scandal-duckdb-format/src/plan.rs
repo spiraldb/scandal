@@ -521,7 +521,7 @@ impl DuckDbDatabase {
     }
 }
 
-/// Builder lowering a [`DuckDbTableMeta`] into `Plan::Concat` -> (`Plan::Lazy` | `Plan::Deleted` -> `Plan::Indexed` -> `Plan::Struct`).
+/// Builder lowering a [`DuckDbTableMeta`] into `Plan::RowSequence` -> (`Plan::Lazy` | `Plan::Deleted` -> `Plan::Indexed` -> `Plan::Struct`).
 #[derive(Clone, Debug)]
 pub struct DuckDbPlanBuilder {
     object_id: ObjectId,
@@ -629,7 +629,7 @@ impl DuckDbPlanBuilder {
             return Ok(children.remove(0));
         }
 
-        Plan::try_concat(self.table.struct_dtype.clone(), children)
+        Plan::try_from_partitions(self.table.struct_dtype.clone(), children)
     }
 }
 
