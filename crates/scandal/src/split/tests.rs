@@ -4,7 +4,6 @@ use std::sync::Arc;
 use super::WindowedPlan;
 use crate::io::{IoLimits, IoScheduler};
 use crate::plan::{FieldMask, NestedNode};
-use futures::executor::block_on;
 use futures::future::BoxFuture;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, Nullability, PType};
@@ -172,8 +171,8 @@ impl NestedNode for Groups {
     }
 }
 
-#[test]
-fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexResult<()> {
+#[tokio::test]
+async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
     let mut session = scheduler.session(&scope);
@@ -184,7 +183,7 @@ fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexResult<()
         vortex_bail!("expected nested window")
     };
     let rows = RowSet::from_ranges([0..1, 2..3]);
-    assert_eq!(block_on(node.execute(&rows, &[], &mut io))?.len(), 2);
+    assert_eq!(node.execute(&rows, &[], &mut io).await?.len(), 2);
 
     let lazy = Arc::new(Plan::Lazy(Arc::new(File::QueryAware)));
     let window = WindowedPlan::slice(&lazy, 3..5);
@@ -195,7 +194,7 @@ fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexResult<()
         .with_deletes(Arc::new(ResolvedDeleteSource::new(RowSet::from_range(
             1..2,
         ))));
-    let expanded = block_on(node.expand(&request, &mut io))?;
+    let expanded = node.expand(&request, &mut io).await?;
     let Plan::Deleted { data, deletes } = expanded.as_ref() else {
         vortex_bail!("lost mask")
     };
