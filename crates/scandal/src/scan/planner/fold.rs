@@ -4,7 +4,7 @@ use vortex_array::expr::BoundExpression;
 use vortex_mask::Mask;
 
 use crate::compile::blueprint::ResidualConjuncts;
-use crate::plan::{AggRequest, Emit, IndexEvidence, ZoneMask};
+use crate::plan::{AggRequest, Emit, ZoneMask};
 
 pub(in crate::scan) enum ZoneFold<'a> {
     Skip,
@@ -23,7 +23,7 @@ impl<'a> ZoneFold<'a> {
         emit: &'a Emit,
         ordered: bool,
         preserves_physical_rows: impl FnOnce() -> bool,
-        indexes: &[IndexEvidence],
+        indexed: bool,
         live: &[bool],
         residuals: ResidualConjuncts<'_>,
         satisfied: &[Option<Mask>],
@@ -36,11 +36,7 @@ impl<'a> ZoneFold<'a> {
             _ => return Self::Skip,
         };
         // Even an exact index can select only part of a physical zone.
-        if indexes
-            .iter()
-            .any(|ev| !matches!(ev, IndexEvidence::Unknown))
-            || !preserves_physical_rows()
-        {
+        if indexed || !preserves_physical_rows() {
             return Self::Skip;
         }
 
@@ -96,7 +92,7 @@ mod tests {
                 emit,
                 ordered,
                 || true,
-                &[index],
+                !matches!(index, IndexEvidence::Unknown),
                 &[true, true],
                 bp.residuals(&[]),
                 &[Some(Mask::from_iter([true, false]))],

@@ -6,7 +6,7 @@
 //! legal proofs before considering costs. Field demand maps remaining predicates
 //! and outputs to a projection or a guarded shortcut with a decode fallback.
 
-mod path;
+pub(super) mod progress;
 mod state;
 pub(super) use state::Planner;
 
@@ -24,7 +24,7 @@ use vortex_array::expr::BoundExpression;
 
 use crate::compile::evidence::CompiledProof;
 use crate::compile::{Blueprint, CompiledConjunct};
-use crate::plan::{ColMask, ConjunctSatisfaction, IndexEvidence, PreparedIndex};
+use crate::plan::{ColMask, ConjunctSatisfaction, IndexEvidence};
 
 #[derive(Clone, Debug)]
 pub(super) struct CachedDynamicProofs {
@@ -102,18 +102,6 @@ pub(super) struct EvidenceBinding {
     pub(super) strength: ProofStrength,
 }
 
-impl From<Option<(usize, bool)>> for EvidenceScope {
-    fn from(path: Option<(usize, bool)>) -> Self {
-        match path {
-            Some((conjunct, nullable_parent)) => Self::Path {
-                conjunct,
-                nullable_parent,
-            },
-            None => Self::Root,
-        }
-    }
-}
-
 impl EvidenceScope {
     pub(super) fn bind(
         self,
@@ -183,69 +171,19 @@ impl EvidenceScope {
     }
 }
 
-/// A pending probe needs an I/O-capable slot. In-memory probes run inline
-/// unless the source itself yields.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum IndexAction {
-    Skip(IndexSkip),
-    Probe,
-    Defer { estimated_bytes: usize },
-}
-
-/// A declined probe keeps the predicate as a residual. Reasons are stable
-/// across inline and deferred execution, including in decision replay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum IndexSkip {
-    Unavailable,
-    UnknownLeafSize,
-    TooManyBytes,
-    ExtraRoundTrip,
-    Bypassed,
-}
-
-impl IndexAction {
-    pub(super) fn should_probe(self) -> bool {
-        !matches!(self, Self::Skip(_))
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(super) enum IndexProbe {
-    Prepared(Arc<dyn PreparedIndex>),
-    Direct(BoundExpression),
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct EvidencePlan {
-    pub(super) falsify: Option<Arc<CompiledProof>>,
-    pub(super) satisfy: Option<Arc<CompiledProof>>,
-    pub(super) strength: ProofStrength,
-    pub(super) index: Option<IndexProbe>,
-    pub(super) deferred_bytes: Option<usize>,
-    /// The zone table is shared by all selected proofs on this source.
-    pub(super) zone_bytes: usize,
-}
-
-impl EvidenceBinding {
-    pub(super) fn evaluate(
-        self,
-        action: IndexAction,
-        prepared: Option<Arc<dyn PreparedIndex>>,
-    ) -> EvidencePlan {
-        let index = action.should_probe().then(|| match prepared {
-            Some(index) => IndexProbe::Prepared(index),
-            None => IndexProbe::Direct(self.predicate),
-        });
-        EvidencePlan {
-            falsify: self.falsify,
-            satisfy: self.satisfy,
-            strength: self.strength,
-            index,
-            zone_bytes: 0,
-            deferred_bytes: match action {
-                IndexAction::Defer { estimated_bytes } => Some(estimated_bytes),
-                _ => None,
-            },
-        }
+impl Planner {
+    /// Scope and bind the predicate before any source is asked about cost.
+    pub(super) fn evidence_binding(
+        &self,
+        idx: usize,
+        scope: EvidenceScope,
+        satisfaction: &[ConjunctSatisfaction],
+    ) -> Option<EvidenceBinding> {
+        scope.bind(
+            idx,
+            &self.request.blueprint.conjuncts[idx],
+            self.proofs.get(idx).and_then(Option::as_ref),
+            satisfaction,
+        )
     }
 }

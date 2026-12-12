@@ -1,6 +1,6 @@
 //! Decisions made at a physical boundary, before materializing a child or starting I/O.
 
-use crate::plan::{ConjunctSatisfaction, EvidenceCost, PreloadedDeletes, RowSet};
+use crate::plan::{ConjunctSatisfaction, PreloadedDeletes, RowSet};
 
 /// A sequence can reuse its format binding only in the original row and predicate scope.
 /// Even partial proofs must reach the child, although they cannot drop a whole filter.
@@ -48,8 +48,7 @@ pub(in crate::scan) enum ZoneDemand {
     Prune,
     Descend,
     FoldOnly,
-    TryInline,
-    Fetch { estimated_bytes: usize },
+    Evaluate,
 }
 
 impl ZoneDemand {
@@ -58,7 +57,6 @@ impl ZoneDemand {
         zones: usize,
         ordered: bool,
         residual: impl FnOnce() -> bool,
-        cost: impl FnOnce() -> EvidenceCost,
     ) -> Self {
         if rows == 0 && ordered {
             Self::Prune
@@ -67,10 +65,7 @@ impl ZoneDemand {
         } else if !residual() {
             Self::FoldOnly
         } else {
-            match cost() {
-                EvidenceCost::InMemory => Self::TryInline,
-                EvidenceCost::IoIndex { estimated_bytes } => Self::Fetch { estimated_bytes },
-            }
+            Self::Evaluate
         }
     }
 }
@@ -78,7 +73,7 @@ impl ZoneDemand {
 #[cfg(test)]
 mod tests {
     use super::{ChildQuery, DeleteAction, ZoneDemand};
-    use crate::plan::{ConjunctSatisfaction, EvidenceCost, PreloadedDeletes, RowSet};
+    use crate::plan::{ConjunctSatisfaction, PreloadedDeletes, RowSet};
 
     #[test]
     fn child_binding_preserves_row_restrictions_and_partial_proofs() {
@@ -126,38 +121,24 @@ mod tests {
     }
 
     #[test]
-    fn zone_demand_checks_scope_before_cost() {
-        let no_cost = || unreachable!("unneeded evidence must not be priced");
+    fn zone_demand_checks_scope_before_binding() {
         let no_filter = || unreachable!("there are no zones to evaluate");
+        assert_eq!(ZoneDemand::choose(0, 1, true, no_filter), ZoneDemand::Prune);
         assert_eq!(
-            ZoneDemand::choose(0, 1, true, no_filter, no_cost),
-            ZoneDemand::Prune
-        );
-        assert_eq!(
-            ZoneDemand::choose(0, 1, false, no_filter, no_cost),
+            ZoneDemand::choose(0, 1, false, no_filter),
             ZoneDemand::Descend
         );
         assert_eq!(
-            ZoneDemand::choose(8, 0, true, no_filter, no_cost),
+            ZoneDemand::choose(8, 0, true, no_filter),
             ZoneDemand::Descend
         );
         assert_eq!(
-            ZoneDemand::choose(8, 1, true, || false, no_cost),
+            ZoneDemand::choose(8, 1, true, || false),
             ZoneDemand::FoldOnly
         );
         assert_eq!(
-            ZoneDemand::choose(8, 1, false, || true, || EvidenceCost::InMemory),
-            ZoneDemand::TryInline
-        );
-        assert_eq!(
-            ZoneDemand::choose(
-                8,
-                1,
-                true,
-                || true,
-                || EvidenceCost::IoIndex { estimated_bytes: 7 }
-            ),
-            ZoneDemand::Fetch { estimated_bytes: 7 }
+            ZoneDemand::choose(8, 1, false, || true),
+            ZoneDemand::Evaluate
         );
     }
 }

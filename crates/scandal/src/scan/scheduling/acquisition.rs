@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use vortex_array::expr::BoundExpression;
 
-use super::{EvidenceBinding, EvidencePlan, IndexAction};
+use super::{EvidencePlan, IndexAction, IndexSkip};
 use crate::plan::{EvidenceCost, PreparedIndex};
 use crate::scan::EvidencePolicy;
+use crate::scan::planner::EvidenceBinding;
 use crate::scan::scheduling::Opportunity;
 
 impl EvidenceBinding {
@@ -36,11 +37,14 @@ impl EvidenceBinding {
             } else {
                 zone_bytes = Some(estimated_bytes);
                 if !wait && matches!(action, IndexAction::Defer { .. }) {
-                    action = IndexAction::Skip(super::IndexSkip::Bypassed);
+                    action = IndexAction::Skip(IndexSkip::Bypassed);
                 }
             }
         }
+        let feedback =
+            (zone_bytes.is_some() || matches!(action, IndexAction::Defer { .. })).then(price);
         let mut plan = self.evaluate(action, prepared);
+        plan.opportunity = feedback;
         if let Some(bytes) = zone_bytes {
             plan.zone_bytes = bytes;
             plan.deferred_bytes =
@@ -66,9 +70,10 @@ mod tests {
     use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
     use vortex_error::VortexResult;
 
-    use super::super::{EvidenceScope, IndexProbe};
     use crate::compile::Blueprint;
     use crate::plan::{EvidenceCost, col, lit, lt};
+    use crate::scan::planner::EvidenceScope;
+    use crate::scan::scheduling::IndexProbe;
     use crate::scan::scheduling::Opportunity;
 
     #[test]

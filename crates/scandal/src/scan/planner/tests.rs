@@ -7,7 +7,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use super::fields::{FieldDemand, Projection};
-use super::{EvidenceScope, IndexAction, IndexProbe, IndexSkip, Planner};
+use super::{EvidenceScope, Planner};
 use crate::compile::{Blueprint, EvidenceEvaluator};
 use crate::format::ScanRequest;
 use crate::plan::{
@@ -15,6 +15,7 @@ use crate::plan::{
     dynamic, is_null, lit, lt,
 };
 use crate::scan::scheduling::Opportunity;
+use crate::scan::scheduling::{IndexAction, IndexProbe, IndexSkip};
 
 fn schema() -> DType {
     DType::Struct(

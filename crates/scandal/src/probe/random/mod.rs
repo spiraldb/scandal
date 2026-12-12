@@ -15,19 +15,25 @@ pub type RandomProbe = Probe;
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::{Wake, Waker};
 
     use futures::future::BoxFuture;
     use vortex_array::arrays::struct_::StructArrayExt;
     use vortex_array::arrays::{PrimitiveArray, StructArray};
+    use vortex_array::buffer::BufferHandle;
     use vortex_array::dtype::{DType, FieldNames, Nullability, PType};
     use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+    use vortex_buffer::ByteBuffer;
     use vortex_error::{VortexResult, vortex_bail};
 
-    use crate::io::IoRequest;
+    use crate::io::{
+        ByteRead, IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
+        ReadTarget,
+    };
     use crate::plan::{
-        DeleteSource, EvalCx, EvidenceSource, FieldId, FieldMask, FieldTable, IoCx, LeafNode, Plan,
-        ReadBuffers, RowSet, ZoneBounds,
+        ColMask, DeleteSource, EvalCx, EvidenceSource, FieldId, FieldMask, FieldTable, IoCx,
+        LeafNode, Plan, ReadBuffers, RowSet, ZoneBounds,
     };
 
     use super::{KeySchema, PointProbeProgress, Probe, ProbeWave, RandomProbe, RowAddress};
@@ -147,6 +153,75 @@ mod tests {
             let out = surviving.intersect(&self.deleted);
             Box::pin(async move { Ok(out) })
         }
+    }
+
+    #[derive(Debug)]
+    struct RemoteDelete(ReadTarget);
+
+    impl DeleteSource for RemoteDelete {
+        fn fetch_deleted<'a>(
+            &'a self,
+            _surviving: &'a RowSet,
+            io: &'a mut IoCx<'_>,
+        ) -> BoxFuture<'a, VortexResult<RowSet>> {
+            Box::pin(async move {
+                io.fetch([self.0]).await?;
+                Ok(RowSet::from_range(0..1))
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct ProbeHost(AtomicBool);
+
+    impl Wake for ProbeHost {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn last_delete_read_wakes_parked_probe_without_more_scheduler_demand() {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let object = scheduler.register(ObjectSpec::new(
+            ObjectIdentity::named("deletes"),
+            1,
+            None,
+            Some(1),
+        ));
+        let target = ReadTarget::new(object, ByteRead::range(0, 1));
+        let plan = Arc::new(Plan::Deleted {
+            data: Arc::new(Plan::Leaf(Arc::new(MemLeaf {
+                dtype: DType::Primitive(PType::I64, Nullability::NonNullable),
+                values: vec![10, 20],
+            }))),
+            deletes: Arc::new(RemoteDelete(target)),
+        });
+        let mut probe = Probe::open(plan, ColMask::all(), Arc::clone(&scheduler));
+        probe
+            .push_wave(ProbeWave::from_row_ids(vec![
+                RowAddress::global(0),
+                RowAddress::global(1),
+            ]))
+            .expect("push wave");
+        probe.finish();
+
+        let PointProbeProgress::Blocked(waiter) = probe.step().expect("start delete read") else {
+            panic!("expected pending delete read");
+        };
+        let mut reads = Vec::new();
+        assert_eq!(scheduler.take_reads(2, &mut reads), 1);
+        let host = Arc::new(ProbeHost::default());
+        assert!(!waiter.register(Waker::from(Arc::clone(&host))));
+        let buffer = BufferHandle::new_host(ByteBuffer::full(1, 1));
+        scheduler.complete(reads[0].id, Ok(ReadResult::new(buffer, None)));
+        assert!(host.0.load(Ordering::Acquire));
+        assert!(waiter.has_advanced());
+
+        let PointProbeProgress::Batch(batch) = probe.step().expect("resume probe") else {
+            panic!("expected batch");
+        };
+        assert_eq!(batch.request_indices, vec![1]);
     }
 
     #[derive(Debug)]
