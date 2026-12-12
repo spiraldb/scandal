@@ -4,6 +4,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
@@ -22,9 +23,9 @@ use crate::scan::worker::WORKER_SESSION;
 use crate::split::ResolvedDeleteSource;
 use crate::split::window::ResolvedKeepDeleteSource;
 
-static DTYPE: DType = DType::Primitive(PType::I64, Nullability::NonNullable);
+pub(super) static DTYPE: DType = DType::Primitive(PType::I64, Nullability::NonNullable);
 
-fn leaf(keys: &[i64]) -> Arc<Plan> {
+pub(super) fn leaf(keys: &[i64]) -> Arc<Plan> {
     Arc::new(Plan::Leaf(Arc::new(SortedLeaf::in_mem(
         DTYPE.clone(),
         keys.to_vec(),
@@ -249,6 +250,108 @@ fn wide_keys_probe_narrow_dictionary_without_truncating() -> VortexResult<()> {
 }
 
 #[test]
+fn ordered_anti_merge_waits_for_survivors_in_open_runs() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
+    for high in [10, i64::from(i32::MAX) + 1] {
+        let runs = if high == 10 {
+            let bounded = |min, max, len| {
+                Some(vec![(
+                    0..len,
+                    ZoneKeySpan::Bounded {
+                        min,
+                        max,
+                        has_nulls: false,
+                    },
+                )])
+            };
+            vec![
+                (leaf(&[5]), bounded(5, 5, 1)),
+                (leaf(&[1, high]), bounded(1, 10, 2)),
+            ]
+        } else {
+            // No i32 bound can describe the largest i64 survivor.
+            vec![(leaf(&[5]), None), (leaf(&[1, high]), None)]
+        };
+        let mut probe = SortedProbe::<i32>::open_runs(
+            runs,
+            FieldId(0),
+            ColMask::all(),
+            SortOrder::ascending_sql(),
+            SortedProbeOrderMode::KeyOrdered,
+            Arc::clone(&scheduler),
+        )
+        .with_match_mode(MatchMode::Exclude)
+        .with_max_wave_keys(1);
+        probe.push_keys(&[6, 11])?;
+        probe.finish_keys();
+        let mut result = Vec::new();
+        for batch in drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())? {
+            let values = batch.execute::<PrimitiveArray>(&mut ctx)?;
+            result.extend_from_slice(values.as_slice::<i64>());
+        }
+        assert_eq!(result, [1, 5, high]);
+    }
+    Ok(())
+}
+
+#[test]
+fn ordered_projection_merges_mixed_width_keys_before_stripping_them() -> VortexResult<()> {
+    let run = |key: Scalar, value| {
+        Arc::new(Plan::Struct {
+            row_count: 1,
+            fields: Arc::new(TwoColTable {
+                dtype: DType::Struct(
+                    StructFields::new(
+                        FieldNames::from(["k", "v"]),
+                        vec![key.dtype().clone(), DTYPE.clone()],
+                    ),
+                    Nullability::NonNullable,
+                ),
+                key: ConstantLeaf::new(key, 1).into_plan(),
+                payload: leaf(&[value]),
+            }),
+        })
+    };
+    let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
+    for (mode, keys) in [
+        (MatchMode::Include, &[1_i64, 2][..]),
+        (MatchMode::Exclude, &[][..]),
+    ] {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let mut probe = SortedProbe::<i64>::open_runs(
+            vec![
+                (run(Scalar::from(2_i32), 20), None),
+                (run(Scalar::from(1_i64), 10), None),
+            ],
+            FieldId(0),
+            ColMask::from_indices(vec![FieldId(1)]),
+            SortOrder::ascending_sql(),
+            SortedProbeOrderMode::KeyOrdered,
+            Arc::clone(&scheduler),
+        )
+        .with_match_mode(mode)
+        .with_max_wave_keys(2);
+        probe.push_keys(keys)?;
+        probe.finish_keys();
+        let mut payloads = Vec::new();
+        for batch in drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())? {
+            let st = batch
+                .as_opt::<vortex_array::arrays::Struct>()
+                .expect("projected StructArray");
+            assert_eq!(st.names(), &FieldNames::from(["v"]));
+            let values = st
+                .unmasked_field(0)
+                .clone()
+                .execute::<PrimitiveArray>(&mut ctx)?;
+            payloads.extend_from_slice(values.as_slice::<i64>());
+        }
+        assert_eq!(payloads, [10, 20], "{mode:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn ordered_runs_compare_dates_by_days() -> VortexResult<()> {
     let day = |n: i32| Scalar::extension::<Date>(TimeUnit::Days, Scalar::from(n));
     let runs = [5, -2].map(|n| (ConstantLeaf::new(day(n), 1).into_plan(), None));
@@ -271,5 +374,74 @@ fn ordered_runs_compare_dates_by_days() -> VortexResult<()> {
         }
     }
     assert_eq!(result, [day(-2), day(5)]);
+    Ok(())
+}
+
+#[test]
+fn seek_hints_track_physical_cuts_through_gaps() -> VortexResult<()> {
+    let mut probe = SortedProbe::<i64>::new(leaf(&[1, 3, 9]));
+    probe.push_keys(&[3, 4])?;
+    assert!(matches!(probe.step()?, SortedProbeProgress::Batch(_)));
+    assert!(matches!(
+        probe.step()?,
+        SortedProbeProgress::NeedKeys { seek_hint: 2 }
+    ));
+    probe.push_keys(&[6])?;
+    assert!(matches!(
+        probe.step()?,
+        SortedProbeProgress::NeedKeys { seek_hint: 2 }
+    ));
+
+    let data = Pairs(vec![Some(leaf(&[1, 2])), Some(leaf(&[8, 9]))]).into_plan();
+    let mut probe = SortedProbe::<i64>::new(data)
+        .with_match_mode(MatchMode::Exclude)
+        .with_zone_spans(vec![
+            (
+                0..2,
+                ZoneKeySpan::Bounded {
+                    min: 1,
+                    max: 2,
+                    has_nulls: false,
+                },
+            ),
+            (
+                2..4,
+                ZoneKeySpan::Bounded {
+                    min: 8,
+                    max: 9,
+                    has_nulls: false,
+                },
+            ),
+        ]);
+    probe.push_keys(&[4, 5])?;
+    let SortedProbeProgress::Batch(rows) = probe.step()? else {
+        return Err(vortex_err!("a gap should seal the earlier zone"));
+    };
+    assert_eq!(rows.len(), 2);
+    assert!(matches!(
+        probe.step()?,
+        SortedProbeProgress::NeedKeys { seek_hint: 2 }
+    ));
+    Ok(())
+}
+
+#[test]
+fn exact_match_retires_unindexed_chunks_after_split_duplicate_run() -> VortexResult<()> {
+    let data = Pairs(vec![Some(leaf(&[1, 2])), Some(leaf(&[2, 9]))]).into_plan();
+    let mut probe = SortedProbe::<i64>::new(data);
+    probe.push_keys(&[2])?;
+    assert!(matches!(
+        probe.step()?,
+        SortedProbeProgress::NeedKeys { .. }
+    ));
+    probe.push_keys(&[2, 9])?;
+    for _ in 0..2 {
+        assert!(matches!(probe.step()?, SortedProbeProgress::Batch(_)));
+    }
+    assert_eq!(probe.cursor().zone_idx, 1);
+    probe.finish_keys();
+    assert!(matches!(probe.step()?, SortedProbeProgress::Batch(_)));
+    assert_eq!(probe.cursor().zone_idx, 2);
+    assert!(matches!(probe.step()?, SortedProbeProgress::Done));
     Ok(())
 }

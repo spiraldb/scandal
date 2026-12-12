@@ -90,6 +90,19 @@ cargo +ohm test --profile ci --locked -p scandal-datafusion --features iceberg,p
   skewed_footer_first_row_trials -- --ignored --nocapture
 ```
 
+## Ordered merge input accounting
+
+The local file backing simulated storage can return a file descriptor with a range response. Vortex retained that descriptor and read subsequent ranges directly, bypassing simulated latency and byte accounting. In the eight-run decode-all benchmark, the simulator counted only 524,280 bytes across 16 requests for a 44,028,632-byte input. Returning a stream for every simulated GET brought the count to 44,448,224 bytes across 24 requests, including overlapping reads. The DataFusion TPC-H harness already applied this conversion separately. These observations do not establish that its historical Q6 timings were affected.
+
+One run of `cargo +ohm bench --profile ci --locked -p scandal-bench --bench drivers_bench -- --only merge --iters 1` on simulated 50 ms storage produced the following counts after the correction.
+
+| Policy | Output rows | Decode-all requests | Decode-all bytes | Scandal requests | Scandal bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Keep all | 1,048,576 | 24 | 44,448,224 | 48 | 15,013,656 |
+| Last write wins | 761,856 | 24 | 44,448,224 | 27 | 3,090,736 |
+
+Scandal returned 87 of 128 zones as passthrough references in each case. The driver counts those rows without copying them into a destination file. This measures input work only. It excludes the cost of moving passthrough data, encoding output and writing a compacted file. The unoptimized run checks row counts and request accounting. Use the writer round-trip tests for value comparisons.
+
 ## Correctness and rollout criteria
 
 - The core, format and Tokio suites passed 465 tests. The production worker tests cover fixed threads and Tokio, a flat plan and a million-child virtual table, early and late evidence, and both always-wait and always-read controls. The late matching case took one dependency round instead of two. A late negative result could waste one 4 KiB read and still avoid decode. The structured case resolves a filter by physical name and checks that a negative probe never lowers the projected payload.

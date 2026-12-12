@@ -64,7 +64,7 @@ pub struct MergeStats {
 /// 5-arm progress result returned by [`super::Merge::step_io`].
 #[derive(Debug)]
 pub enum MergeProgress {
-    /// Entire non-overlapping zone (`has_nulls == false`) proven disjoint via `LoserTree::check_passthrough_zone`,
+    /// Entire non-overlapping zone (`has_nulls == false`) strictly before every other live run,
     /// returned with its source `Plan` and `row_range` with **0 key decode and 0 payload I/O**!
     PassthroughZone {
         source_idx: usize,

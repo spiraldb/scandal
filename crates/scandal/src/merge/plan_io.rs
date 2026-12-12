@@ -1,15 +1,17 @@
 //! Sans-IO `Plan` read collection and leaf-chunk column decoding for `Merge`.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use vortex_array::arrays::{BoolArray, ChunkedArray, DictArray, StructArray};
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldNames, Nullability};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::BitBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::kernel::ZoneKeySpan;
+use crate::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{
     ColMask, EvalCx, FieldId, FieldMask, IoRequest, Plan, PreloadedDeletes, ReadBuffers, RowSet,
@@ -66,6 +68,9 @@ impl MergePlanIo {
                     if child.is_proven_empty() {
                         continue;
                     }
+                    if child.dtype() != plan.dtype() {
+                        vortex_bail!("Inconsistent merge schema in partition {i}");
+                    }
                     let kept = Self::surviving_preloaded_rows(&child, 0..span.row_count())?;
                     out.extend(kept.to_runs_vec().into_iter().map(|r| span.to_parent(r)));
                 }
@@ -78,9 +83,10 @@ impl MergePlanIo {
         })
     }
 
-    pub(crate) fn build_run_zones<K>(
+    pub(crate) fn build_run_zones<K: ProbeKey>(
         mut plan: &Plan,
         explicit_spans: Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>,
+        order: SortOrder,
     ) -> VortexResult<RunZones<K>> {
         let total_rows = Self::physical_count(plan)?;
         if total_rows == 0 {
@@ -89,9 +95,7 @@ impl MergePlanIo {
         // Metadata is optional. Only a complete partition can replace the run's
         // natural ranges without dropping rows or emitting them twice.
         if let Some(spans) = explicit_spans
-            && spans.iter().try_fold(0, |next, (r, _)| {
-                (r.start == next && r.start < r.end).then_some(r.end)
-            }) == Some(total_rows)
+            && ZoneKeySpan::covers(&spans, total_rows, order)
         {
             return Ok(spans.into_iter().map(|(r, sp)| (r, Some(sp))).collect());
         }
@@ -143,20 +147,20 @@ impl MergePlanIo {
                 Self::collect_plan_reads(values, &val_rows, cols, include_struct_validity, out)?;
             }
             Plan::List {
+                row_count,
                 offsets,
                 elements,
                 validity,
                 ..
             } => {
+                // decode_scalar_col_chunks constructs the full list before
+                // filtering winners. Its buffers must cover that same domain.
                 let all = ColMask::all();
-                let off_rows = if let Some(b) = rows.bounds() {
-                    RowSet::from_range(b.start..b.end.saturating_add(1).min(offsets.row_count()))
-                } else {
-                    RowSet::empty()
-                };
+                let off_rows = RowSet::from_range(0..offsets.row_count());
                 Self::collect_plan_reads(offsets, &off_rows, &all, true, out)?;
                 if let Some(val_plan) = validity {
-                    Self::collect_plan_reads(val_plan, rows, &all, true, out)?;
+                    let full_rows = RowSet::from_range(0..*row_count);
+                    Self::collect_plan_reads(val_plan, &full_rows, &all, true, out)?;
                 }
                 let elem_rows = RowSet::from_range(0..elements.row_count());
                 Self::collect_plan_reads(elements, &elem_rows, &all, true, out)?;
@@ -262,6 +266,35 @@ impl MergePlanIo {
         }
     }
 
+    /// Vortex field access intersects each child's validity with its parent.
+    /// Child chunk boundaries can differ from one field to the next.
+    pub(crate) fn comparison_keys<'a>(
+        columns: &'a [Vec<ArrayRef>],
+        validity: Option<&BoolArray>,
+    ) -> VortexResult<Cow<'a, [Vec<ArrayRef>]>> {
+        let Some(validity) = validity else {
+            return Ok(Cow::Borrowed(columns));
+        };
+        let mut masked = Vec::with_capacity(columns.len());
+        for chunks in columns {
+            let mut offset = 0;
+            let mut keys = Vec::with_capacity(chunks.len());
+            for chunk in chunks {
+                let end = offset + chunk.len();
+                if end > validity.len() {
+                    vortex_bail!("Merge key longer than parent validity");
+                }
+                keys.push(chunk.clone().mask(validity.slice(offset..end)?)?);
+                offset = end;
+            }
+            if offset != validity.len() {
+                vortex_bail!("Merge key shorter than parent validity");
+            }
+            masked.push(keys);
+        }
+        Ok(Cow::Owned(masked))
+    }
+
     pub(crate) fn decode_scalar_col_chunks(
         plan: &Plan,
         rows: &RowSet,
@@ -279,16 +312,17 @@ impl MergePlanIo {
                 out_chunks.push(leaf.decode(rows, bufs, &mut cx)?);
                 Ok(())
             }
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
-                Self::decode_scalar_col_chunks(
-                    data,
-                    rows,
-                    bufs,
-                    canonical_slots,
-                    col_cache,
-                    out_chunks,
-                )
+            Plan::Deleted { .. } => {
+                vortex_bail!("Merge cannot align deletes nested inside a column")
             }
+            Plan::Indexed { data, .. } => Self::decode_scalar_col_chunks(
+                data,
+                rows,
+                bufs,
+                canonical_slots,
+                col_cache,
+                out_chunks,
+            ),
             Plan::Dict { codes, values, .. } => {
                 let mut code_chunks = Vec::new();
                 Self::decode_scalar_col_chunks(
@@ -561,3 +595,6 @@ impl MergePlanIo {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

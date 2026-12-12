@@ -59,10 +59,10 @@ use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
 use scandal::host::HostIoDriver;
-use scandal::io::{ByteRead, IoScheduler, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep};
+use scandal::io::{ByteRead, IoScheduler, Priority, ReadBatchBuilder, ReadBatchStep};
 use scandal::merge::{Merge, MergeKey, MergeProgress, MergeStats};
 
-use crate::VortexMergeRun;
+use crate::VortexRun;
 
 /// Default zone length (`8,192` rows) matching upstream `WriteStrategyBuilder`.
 const DEFAULT_ZONE_BLOCK_ROWS: usize = 8_192;
@@ -96,23 +96,6 @@ pub struct PassthroughWriteResult {
     pub write_stats: PassthroughWriteStats,
     /// Underlying `MergeStats` from Driver 3 (`Merge`).
     pub merge_stats: MergeStats,
-}
-
-/// Input SST run metadata registered with [`VortexPassthroughWriter`] so `PassthroughZone`
-/// windows can fetch and splice raw compressed segment slices directly by `source_idx`.
-#[derive(Clone, Debug)]
-pub struct PassthroughRunSource {
-    pub footer: Footer,
-    pub object_id: ObjectId,
-}
-
-impl From<&VortexMergeRun> for PassthroughRunSource {
-    fn from(run: &VortexMergeRun) -> Self {
-        Self {
-            footer: run.footer.clone(),
-            object_id: run.object_id,
-        }
-    }
 }
 
 /// One contiguous piece of a column's output stream together with its exact zone-summary partials.
@@ -706,7 +689,7 @@ impl SegmentCollector {
 /// Zero-recompression `.vortex` compaction writer consuming [`MergeProgress`] from [`Merge`].
 pub struct VortexPassthroughWriter {
     session: VortexSession,
-    runs: Vec<PassthroughRunSource>,
+    runs: Vec<VortexRun>,
     dtype: DType,
     struct_fields: StructFields,
     zone_block_rows: usize,
@@ -726,7 +709,7 @@ impl VortexPassthroughWriter {
     /// Creates a new `VortexPassthroughWriter` over `runs` (`0..K`, matching `Merge`'s `source_idx` order).
     pub fn try_new(
         session: VortexSession,
-        runs: Vec<PassthroughRunSource>,
+        runs: Vec<VortexRun>,
         dtype: DType,
     ) -> VortexResult<Self> {
         Self::try_with_zone_block_rows(session, runs, dtype, DEFAULT_ZONE_BLOCK_ROWS)
@@ -735,7 +718,7 @@ impl VortexPassthroughWriter {
     /// Creates a new `VortexPassthroughWriter` with an explicit `zone_block_rows` granularity.
     pub fn try_with_zone_block_rows(
         session: VortexSession,
-        runs: Vec<PassthroughRunSource>,
+        runs: Vec<VortexRun>,
         dtype: DType,
         zone_block_rows: usize,
     ) -> VortexResult<Self> {
@@ -765,12 +748,11 @@ impl VortexPassthroughWriter {
         })
     }
 
-    /// Drives `merge` to `MergeProgress::Done` against `scheduler` + `driver`, writing all
+    /// Verifies source identity before driving `merge` with its scheduler and writing all
     /// passthrough zones (zero-recompression byte splice!) and merged batches into `sink`.
     pub async fn compact<K, W>(
         mut self,
         merge: &mut Merge<K>,
-        scheduler: &Arc<IoScheduler>,
         driver: &dyn HostIoDriver,
         mut sink: W,
     ) -> VortexResult<PassthroughWriteResult>
@@ -778,6 +760,32 @@ impl VortexPassthroughWriter {
         K: MergeKey,
         W: VortexWrite + Unpin,
     {
+        // Equal schemas and row counts do not identify a file. Check every
+        // source before consuming any merge progress so callers can retry.
+        vortex_ensure!(
+            self.runs.len() == merge.num_sources(),
+            "Writer has {} runs for {} merge sources",
+            self.runs.len(),
+            merge.num_sources()
+        );
+        vortex_ensure!(
+            merge.projects_all_fields(),
+            "Passthrough compaction requires a full merge projection"
+        );
+        for (index, run) in self.runs.iter().enumerate() {
+            let plan = run.plan_on(merge.scheduler())?;
+            vortex_ensure!(
+                plan.dtype() == &self.dtype,
+                "Writer schema does not match merge source {index}"
+            );
+            vortex_ensure!(
+                merge
+                    .source_plan(index)
+                    .is_some_and(|source| Arc::ptr_eq(source, &plan)),
+                "Writer run {index} does not match the merge source"
+            );
+        }
+
         loop {
             match merge.step_io()? {
                 MergeProgress::PassthroughZone {
@@ -785,7 +793,7 @@ impl VortexPassthroughWriter {
                     row_range,
                     ..
                 } => {
-                    self.write_passthrough_zone(source_idx, row_range, scheduler, driver)
+                    self.write_passthrough_zone(source_idx, row_range, merge.scheduler(), driver)
                         .await?;
                 }
                 MergeProgress::Batch(batch) => {
@@ -793,7 +801,7 @@ impl VortexPassthroughWriter {
                 }
                 MergeProgress::Yield => {}
                 MergeProgress::Blocked(_) => {
-                    let completed = driver.drive_async(scheduler, 128).await;
+                    let completed = driver.drive_async(merge.scheduler(), 128).await;
                     if completed == 0 {
                         vortex_bail!(
                             "Merge blocked on IoScheduler with 0 queued physical reads during compaction"
@@ -819,7 +827,7 @@ impl VortexPassthroughWriter {
     /// file-wide `DictLayout` shared across multiple zones where `[row_range)` is not a standalone
     /// chunk boundary), falls back cleanly on a per-slot basis while splicing all chunk-aligned
     /// `FlatLayout` columns verbatim.
-    pub async fn write_passthrough_zone(
+    async fn write_passthrough_zone(
         &mut self,
         source_idx: usize,
         row_range: Range<u64>,
@@ -829,13 +837,13 @@ impl VortexPassthroughWriter {
         if row_range.is_empty() {
             return Ok(());
         }
-        let Some(src) = self.runs.get(source_idx).cloned() else {
+        let Some(src) = self.runs.get(source_idx) else {
             vortex_bail!(
                 "PassthroughZone source_idx {source_idx} out of bounds for {} runs",
                 self.runs.len()
             );
         };
-        let root = src.footer.layout();
+        let root = src.footer().layout();
         vortex_ensure!(
             root.dtype() == &self.dtype,
             "PassthroughZone run {source_idx} dtype {} != writer dtype {}",
@@ -893,7 +901,7 @@ impl VortexPassthroughWriter {
         needed_seg_ids.dedup();
 
         // Fetch all required raw segment bytes from `src.object_id` in ONE coalesced `IoScheduler` wave!
-        let seg_buffers = fetch_raw_segments(&src, &needed_seg_ids, scheduler, driver).await?;
+        let seg_buffers = fetch_raw_segments(src, &needed_seg_ids, scheduler, driver).await?;
 
         let mut copied_data_bytes = 0_u64;
         for (slot_idx, action_opt) in slot_actions.into_iter().enumerate() {
@@ -915,7 +923,7 @@ impl VortexPassthroughWriter {
                         })?;
                         let raw_host = raw_handle.try_to_host_sync()?;
                         let src_spec = src
-                            .footer
+                            .footer()
                             .segment_map()
                             .get(usize::try_from(old_seg_id).unwrap_or(usize::MAX))
                             .ok_or_else(|| vortex_err!("missing SegmentSpec for {old_seg_id}"))?;
@@ -1599,7 +1607,7 @@ fn collect_data_segments_for_range(
 }
 
 async fn fetch_raw_segments(
-    src: &PassthroughRunSource,
+    src: &VortexRun,
     seg_ids: &[u32],
     scheduler: &Arc<IoScheduler>,
     driver: &dyn HostIoDriver,
@@ -1613,12 +1621,12 @@ async fn fetch_raw_segments(
     let mut builder = ReadBatchBuilder::with_capacity(seg_ids.len());
     for &sid in seg_ids {
         let spec = src
-            .footer
+            .footer()
             .segment_map()
             .get(usize::try_from(sid).unwrap_or(usize::MAX))
             .ok_or_else(|| vortex_err!("SegmentId({sid}) out of bounds in source footer"))?;
         builder.add_fetch(scandal::io::ReadTarget::new(
-            src.object_id,
+            src.object_id(),
             ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
         ));
     }

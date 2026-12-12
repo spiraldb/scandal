@@ -25,6 +25,7 @@ use scandal_duckdb_format::{
     DuckDbCatalog, DuckDbDatabase, DuckDbLazyTable, DuckDbOpenOptions, DuckDbSession,
     DuckDbStatValue, DuckDbStats,
 };
+use scandal_vortex::VortexRun;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -2415,12 +2416,9 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
 -> VortexResult<()> {
     use std::collections::BTreeMap;
 
-    use scandal::format::{ScanRequest, ScanTuning};
     use scandal::kernel::{MergePolicy, SortOrder};
-    use scandal::merge::{CombineMode, Merge, MergeProgress, RunZoneSpanDecoder};
-    use scandal::plan::LazyNode;
+    use scandal::merge::{CombineMode, Merge, MergeProgress};
     use scandal_duckdb_format::DuckDbMergeExt;
-    use scandal_vortex::{VortexFileNode, VortexSemiJoinZones};
 
     let dir = tempfile::tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
     let r0_path = dir.path().join("merge_r0.duckdb");
@@ -2820,39 +2818,26 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
         s
     };
 
-    let (vx_footer, vx_plan) = {
+    let vx_run = {
         let scope = sched.scope();
         let mut io_sess = scope.session();
         let mut io_cx = IoCx::new(&scope, &mut io_sess);
         let vx_object = sched
             .object_spec(vx_oid)
             .ok_or_else(|| vortex_err!("merge_vx.vortex is not registered"))?;
-        let open = async {
-            let node =
-                VortexFileNode::open(&vx_object, vx_open_session.clone(), &mut io_cx).await?;
-            let blueprint = Blueprint::compile(node.dtype(), None, ColMask::all())?;
-            let request = ScanRequest::new(Arc::new(blueprint)).with_tuning(ScanTuning {
-                target_morsel_rows: Some(512),
-                ..ScanTuning::default()
-            });
-            let plan = node.expand(&request, &mut io_cx).await?;
-            Ok((node.footer().clone(), plan))
-        };
+        let open = VortexRun::open(&vx_object, vx_open_session, Some(512), &mut io_cx);
         drive_async_with_driver(&sched, drv.as_ref(), open)?
     };
-    let vx_spec =
-        VortexSemiJoinZones::resolve_spec(&vx_footer, FieldId(0), vx_oid, &vx_open_session)?
-            .ok_or_else(|| vortex_err!("Expected ZonedLayout stats spec on merge_vx.vortex"))?;
-    let vx_target = vx_spec.target;
-    let vx_decoder: RunZoneSpanDecoder<i64> =
-        Box::new(move |handle, ord| VortexSemiJoinZones::decode_spec::<i64>(&vx_spec, handle, ord));
+    let vx_fetch = vx_run
+        .key_span_fetch(FieldId(0))?
+        .ok_or_else(|| vortex_err!("Expected ZonedLayout stats spec on merge_vx.vortex"))?;
 
     // Stream order: `0 = db0 (.duckdb)`, `1 = vx (.vortex)`, `2 = db1 (.duckdb)`, `3 = db2 (.duckdb)`
     let ord = SortOrder::ascending_sql();
     let mixed_merge = Merge::<i64>::open_runs(
         vec![
             db0.merge_run::<i64>("lsm_run", FieldId(0), ord)?.into(),
-            (vx_plan, None),
+            (vx_run.plan_on(&sched)?, None),
             db1.merge_run::<i64>("lsm_run", FieldId(0), ord)?.into(),
             db2.merge_run::<i64>("lsm_run", FieldId(0), ord)?.into(),
         ],
@@ -2862,7 +2847,7 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
         MergePolicy::LastWriteWins,
         Arc::clone(&sched),
     )
-    .with_pending_zone_fetches(vec![(1, vx_target, vx_decoder)]);
+    .with_pending_zone_fetches(vec![(1, vx_fetch)]);
 
     let (pt_mixed, rows_mixed, stats_mixed) = run_duckdb_merge(mixed_merge, &mut ctx)?;
     // Both `.duckdb` (`source_idx` 0, 2, 3) AND `.vortex` (`source_idx` 1) must emit `PassthroughZone`!

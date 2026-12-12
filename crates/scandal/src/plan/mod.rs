@@ -12,6 +12,7 @@ mod is_sorted_desc;
 mod partitions;
 mod pieces;
 mod preload_deletes;
+mod projection;
 mod runs;
 mod sequence;
 mod value_bound;

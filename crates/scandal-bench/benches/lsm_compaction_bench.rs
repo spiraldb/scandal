@@ -25,16 +25,12 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use futures::TryStreamExt;
-use scandal::format::ScanTuning;
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{LoserTree, MergeOutput, MergePolicy, SortOrder};
 use scandal::merge::{CombineMode, Merge};
-use scandal::plan::{ColMask, FieldId, IoCx, LazyNode};
-use scandal_bench::open::full_request;
-use scandal_vortex::{
-    PassthroughRunSource, VortexFileNode, VortexMergeExt, VortexMergeRun, VortexPassthroughWriter,
-};
+use scandal::plan::{ColMask, FieldId, IoCx};
+use scandal_vortex::{VortexMergeExt, VortexPassthroughWriter, VortexRun};
 use vortex::VortexSessionDefault;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray, StructArray, VarBinViewArray};
@@ -591,7 +587,6 @@ async fn bench_zero_recompress_passthrough(
         let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
         let driver = LocalFileDriver::new();
 
-        let mut oids = Vec::with_capacity(NUM_RUNS);
         let mut specs = Vec::with_capacity(NUM_RUNS);
         for i in 0..NUM_RUNS {
             let spec = ObjectSpec::new(
@@ -602,7 +597,6 @@ async fn bench_zero_recompress_passthrough(
             );
             let oid = scheduler.register(spec.clone());
             driver.register_file(oid, &wl.sst_paths[i])?;
-            oids.push(oid);
             specs.push(spec);
         }
 
@@ -612,27 +606,15 @@ async fn bench_zero_recompress_passthrough(
         let merge_runs = {
             let mut futs = Vec::with_capacity(NUM_RUNS);
             for (i, io_sess) in sessions.iter_mut().enumerate() {
-                let oid = oids[i];
                 let spec = &specs[i];
                 let vx_s = session.clone();
                 let scope_r = &open_scope;
                 futs.push(Box::pin(async move {
                     let mut io_cx = IoCx::new(scope_r, io_sess);
-                    let node = VortexFileNode::open(spec, vx_s.clone(), &mut io_cx).await?;
-                    let request = full_request(node.dtype())?.with_tuning(ScanTuning {
-                        target_morsel_rows: Some(ZONE_ROWS as u64),
-                        ..ScanTuning::default()
-                    });
-                    let plan = node.expand(&request, &mut io_cx).await?;
-                    Ok::<VortexMergeRun, vortex_error::VortexError>(VortexMergeRun {
-                        footer: node.footer().clone(),
-                        plan,
-                        object_id: oid,
-                        session: vx_s,
-                    })
+                    VortexRun::open(spec, vx_s, Some(ZONE_ROWS as u64), &mut io_cx).await
                 }));
             }
-            let mut resolved: Vec<Option<VortexMergeRun>> = (0..NUM_RUNS).map(|_| None).collect();
+            let mut resolved: Vec<Option<VortexRun>> = (0..NUM_RUNS).map(|_| None).collect();
             loop {
                 let mut all_done = true;
                 for (i, fut) in futs.iter_mut().enumerate() {
@@ -658,12 +640,10 @@ async fn bench_zero_recompress_passthrough(
             resolved.into_iter().flatten().collect::<Vec<_>>()
         };
 
-        let pt_sources: Vec<PassthroughRunSource> =
-            merge_runs.iter().map(PassthroughRunSource::from).collect();
-        let dtype = pt_sources[0].footer.dtype().clone();
+        let dtype = merge_runs[0].footer().dtype().clone();
 
         let mut merge = Merge::<i64>::open_vortex_runs(
-            merge_runs,
+            merge_runs.clone(),
             FieldId(0),
             ColMask::all(),
             sort_order,
@@ -674,14 +654,12 @@ async fn bench_zero_recompress_passthrough(
 
         let writer = VortexPassthroughWriter::try_with_zone_block_rows(
             session.clone(),
-            pt_sources,
+            merge_runs,
             dtype,
             ZONE_ROWS,
         )?;
         let out_file = tokio::fs::File::create(out_path).await?;
-        let res = writer
-            .compact(&mut merge, &scheduler, &driver, out_file)
-            .await?;
+        let res = writer.compact(&mut merge, &driver, out_file).await?;
 
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
         if iter > 0 {

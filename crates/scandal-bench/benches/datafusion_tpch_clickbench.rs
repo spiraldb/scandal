@@ -546,27 +546,7 @@ impl ObjectStore for BenchS3Store {
         location: &ObjPath,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        let mut res = self.current().get_opts(location, options).await?;
-        // Real S3 never returns `GetResultPayload::File(std::fs::File, _)`; materializing file
-        // payloads into a stream prevents `vortex-io`'s `ObjectStoreReadAt` from stashing the raw
-        // local `File` descriptor in `OnceLock<Arc<File>>` and bypassing `BenchS3Store` throttling!
-        if matches!(res.payload, object_store::GetResultPayload::File(..)) {
-            let meta = res.meta.clone();
-            let range = res.range.clone();
-            let attributes = res.attributes.clone();
-            let extensions = res.extensions.clone();
-            let bytes = res.bytes().await?;
-            res = GetResult {
-                payload: object_store::GetResultPayload::Stream(
-                    futures::stream::once(async move { Ok(bytes) }).boxed(),
-                ),
-                meta,
-                range,
-                attributes,
-                extensions,
-            };
-        }
-        Ok(res)
+        self.current().get_opts(location, options).await
     }
 
     async fn get_ranges(

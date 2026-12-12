@@ -3,7 +3,7 @@
 
 use scandal::plan::{AggRequest, IsSortedDescending, ValueBound};
 use vortex_array::aggregate_fn::AggregateFnVTableExt as _;
-use vortex_array::aggregate_fn::fns::bounded_max::BOUNDED_MAX_BOUND;
+use vortex_array::aggregate_fn::fns::bounded_max::{BOUNDED_MAX_BOUND, BOUNDED_MAX_UNKNOWN};
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -28,7 +28,7 @@ use super::zone_stats::{canonical_field, canonical_prefixed, canonical_stat};
 
 /// One column's zone map, canonical and cut to the zones that cover the file's rows.
 #[derive(Debug)]
-pub(super) struct VortexZoneTable {
+pub(crate) struct VortexZoneTable {
     /// Rows in each zone; the last zone is cut to the file's end.
     rows: Buffer<u64>,
     /// The column's type in the file.
@@ -83,7 +83,7 @@ impl VortexZoneTable {
     /// The table of a column of type `dtype` and `file_rows` rows, zoned every `zone_len` rows,
     /// from its canonical-able zone-map `stats`; `file_sorted` when the file's own statistics
     /// prove the whole column sorted ascending.
-    pub(super) fn new(
+    pub(crate) fn new(
         stats: &StructArray,
         zone_len: u64,
         file_rows: u64,
@@ -115,9 +115,16 @@ impl VortexZoneTable {
         let min = cut(canonical_stat(stats, Stat::Min, ctx)?)?;
         let max = cut(canonical_stat(stats, Stat::Max, ctx)?)?;
         let bounded_min = cut(canonical_prefixed(stats, "vortex.bounded_min", ctx)?)?;
-        let bounded_max = cut(canonical_prefixed(stats, "vortex.bounded_max", ctx)?
-            .map(|c| c.get_item(BOUNDED_MAX_BOUND))
-            .transpose()?)?;
+        let bounded_max = match cut(canonical_prefixed(stats, "vortex.bounded_max", ctx)?)? {
+            Some(partial) => {
+                let unknown = partial.get_item(BOUNDED_MAX_UNKNOWN)?;
+                let valid = validity_bits(&unknown, ctx)?;
+                let unknown = unknown.execute::<BoolArray>(ctx)?.to_bit_buffer();
+                let known = BitBuffer::collect_bool(zones, |z| valid.value(z) && !unknown.value(z));
+                Some(mask(partial.get_item(BOUNDED_MAX_BOUND)?, known)?)
+            }
+            None => None,
+        };
         let min_truncated = flags(
             cut(canonical_field(stats, MIN_IS_TRUNCATED, ctx)?)?,
             zones,
@@ -172,7 +179,7 @@ impl VortexZoneTable {
     }
 
     /// Rows in each zone.
-    pub(super) fn rows(&self) -> &Buffer<u64> {
+    pub(crate) fn rows(&self) -> &Buffer<u64> {
         &self.rows
     }
 
@@ -182,7 +189,7 @@ impl VortexZoneTable {
 
     /// Answers `request` for every zone at once, typed as its return type made nullable; `None`
     /// when the request is not one the table answers column-wise.
-    pub(super) fn answer(
+    pub(crate) fn answer(
         &self,
         request: &AggRequest,
         ctx: &mut ExecutionCtx,
@@ -253,7 +260,12 @@ impl VortexZoneTable {
             return Ok(None);
         };
         let bound = widen_float_zeros(bound, true, ctx)?;
-        // An inexact string max equal to its min is an unincremented truncated prefix: no bound.
+        // BoundedMax explicitly marks unknown bounds. A known bound equal to the
+        // lower bound is valid (e.g. a constant leading key). Legacy truncated
+        // maxima lack this guarantee and may be unincremented prefixes.
+        if self.bounded_max.is_some() {
+            return Ok(Some(bound));
+        }
         if matches!(self.dtype, DType::Utf8(_) | DType::Binary(_)) {
             let equal =
                 lower.compare(bound.clone(), CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;

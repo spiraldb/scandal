@@ -66,16 +66,13 @@ use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
-use crate::{
-    PassthroughRunSource, VortexMergeExt, VortexMergeRun, VortexPassthroughWriter,
-    VortexPlanBuilder,
-};
+use crate::{VortexMergeExt, VortexPassthroughWriter, VortexPlanBuilder};
 use scandal::compile::Blueprint;
 use scandal::format::ScanRequest;
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::kernel::{MergePolicy, SortOrder};
-use scandal::merge::{CombineMode, Merge};
+use scandal::kernel::{MergePolicy, SortOrder, ZoneKeySpan};
+use scandal::merge::{CombineMode, Merge, MergeStats};
 use scandal::plan::{ColMask, FieldId, IoCx, bound};
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -464,7 +461,6 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
         let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
         let mem_driver = MemoryObjectDriver::new();
         let mut merge_runs = Vec::with_capacity(4);
-        let mut passthrough_sources = Vec::with_capacity(4);
 
         for (idx, sst_buf) in sst_buffers.iter().enumerate() {
             let name = format!("sst_{label}_{idx}.vortex");
@@ -484,9 +480,9 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
                 .with_target_morsel_rows(None);
             let mut open_fut = Box::pin(async {
                 let mut io_cx = IoCx::new(&scope, &mut io_sess);
-                builder.open_sans_io(Some(sz), &mut io_cx).await
+                builder.open_run(&mut io_cx).await
             });
-            let (footer, plan) = loop {
+            let vmr = loop {
                 let step = poll_fn(|cx| match open_fut.as_mut().poll(cx) {
                     Poll::Ready(r) => Poll::Ready(Some(r)),
                     Poll::Pending => Poll::Ready(None),
@@ -497,19 +493,12 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
                 }
                 mem_driver.drive_sync(&scheduler, 64);
             };
-            let vmr = VortexMergeRun {
-                footer,
-                plan,
-                object_id: oid,
-                session: session.clone(),
-            };
-            passthrough_sources.push(PassthroughRunSource::from(&vmr));
             merge_runs.push(vmr);
         }
 
-        let file_dtype = passthrough_sources[0].footer.dtype().clone();
+        let file_dtype = merge_runs[0].footer().dtype().clone();
         let mut merge = Merge::<i64>::open_vortex_runs(
-            merge_runs,
+            merge_runs.clone(),
             FieldId(0),
             ColMask::all(),
             sort_order,
@@ -518,9 +507,66 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
         )?
         .with_combine_mode(CombineMode::SumNumeric);
 
+        if policy == MergePolicy::KeepAll {
+            // A single disjoint run would otherwise splice all four columns
+            // even though the merge only requested the key.
+            let run = merge_runs[0].clone();
+            let plan = run.plan_on(&scheduler)?;
+            let spans = vec![(
+                0..plan.row_count(),
+                ZoneKeySpan::Bounded {
+                    min: i64::MIN,
+                    max: i64::MAX,
+                    has_nulls: false,
+                },
+            )];
+            let mut partial = Merge::<i64>::open_runs(
+                vec![(plan, Some(spans))],
+                FieldId(0),
+                ColMask::from_indices(vec![FieldId(0)]),
+                sort_order,
+                policy,
+                Arc::clone(&scheduler),
+            );
+            let partial_writer = VortexPassthroughWriter::try_with_zone_block_rows(
+                session.clone(),
+                vec![run],
+                file_dtype.clone(),
+                ZONE_ROWS,
+            )?;
+            let mut sink = ByteBufferMut::empty();
+            let gets_before = mem_driver.total_gets();
+            let result = partial_writer
+                .compact(&mut partial, &mem_driver, &mut sink)
+                .await;
+            assert!(matches!(result, Err(e) if e.to_string().contains("full merge projection")));
+            assert!(sink.is_empty());
+            assert_eq!(mem_driver.total_gets(), gets_before);
+            assert_eq!(partial.stats(), MergeStats::default());
+
+            // Files 0 and 1 have identical schemas and lengths but different keys.
+            // A rejected binding must leave this same merge usable below.
+            let mut swapped = merge_runs.clone();
+            swapped.swap(0, 1);
+            let wrong_writer = VortexPassthroughWriter::try_with_zone_block_rows(
+                session.clone(),
+                swapped,
+                file_dtype.clone(),
+                ZONE_ROWS,
+            )?;
+            let gets_before = mem_driver.total_gets();
+            let mut sink = ByteBufferMut::empty();
+            let result = wrong_writer
+                .compact(&mut merge, &mem_driver, &mut sink)
+                .await;
+            assert!(result.is_err());
+            assert!(sink.is_empty());
+            assert_eq!(mem_driver.total_gets(), gets_before);
+        }
+
         let writer = VortexPassthroughWriter::try_with_zone_block_rows(
             session.clone(),
-            passthrough_sources,
+            merge_runs,
             file_dtype,
             ZONE_ROWS,
         )?;
@@ -528,7 +574,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
         let out_path = temp_dir.path().join(format!("compacted_{label}.vortex"));
         let mut out_bytes = ByteBufferMut::empty();
         let res = writer
-            .compact(&mut merge, &scheduler, &mem_driver, &mut out_bytes)
+            .compact(&mut merge, &mem_driver, &mut out_bytes)
             .await?;
         let compacted_blob = out_bytes.freeze();
         std::fs::write(&out_path, compacted_blob.as_slice())
@@ -638,7 +684,6 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
     let l2_sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let l2_drv = MemoryObjectDriver::new();
     let mut l2_merge_runs = Vec::with_capacity(2);
-    let mut l2_pt_sources = Vec::with_capacity(2);
     for (idx, buf) in [&l1_lww_bytes, &delta_sst].into_iter().enumerate() {
         let sz = u64::try_from(buf.len()).unwrap_or(0);
         let oid = l2_sched.register(ObjectSpec::new(
@@ -655,9 +700,9 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             .with_target_morsel_rows(None);
         let mut open_fut = Box::pin(async {
             let mut io_cx = IoCx::new(&scope, &mut io_sess);
-            builder.open_sans_io(Some(sz), &mut io_cx).await
+            builder.open_run(&mut io_cx).await
         });
-        let (footer, plan) = loop {
+        let vmr = loop {
             let step = poll_fn(|cx| match open_fut.as_mut().poll(cx) {
                 Poll::Ready(r) => Poll::Ready(Some(r)),
                 Poll::Pending => Poll::Ready(None),
@@ -668,18 +713,11 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             }
             l2_drv.drive_sync(&l2_sched, 64);
         };
-        let vmr = VortexMergeRun {
-            footer,
-            plan,
-            object_id: oid,
-            session: session.clone(),
-        };
-        l2_pt_sources.push(PassthroughRunSource::from(&vmr));
         l2_merge_runs.push(vmr);
     }
-    let l2_dtype = l2_pt_sources[0].footer.dtype().clone();
+    let l2_dtype = l2_merge_runs[0].footer().dtype().clone();
     let mut l2_merge = Merge::<i64>::open_vortex_runs(
-        l2_merge_runs,
+        l2_merge_runs.clone(),
         FieldId(0),
         ColMask::all(),
         sort_order,
@@ -688,14 +726,14 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
     )?;
     let l2_writer = VortexPassthroughWriter::try_with_zone_block_rows(
         session.clone(),
-        l2_pt_sources,
+        l2_merge_runs,
         l2_dtype,
         ZONE_ROWS,
     )?;
     let l2_out_path = temp_dir.path().join("compacted_l2.vortex");
     let mut l2_out_bytes = ByteBufferMut::empty();
     let l2_res = l2_writer
-        .compact(&mut l2_merge, &l2_sched, &l2_drv, &mut l2_out_bytes)
+        .compact(&mut l2_merge, &l2_drv, &mut l2_out_bytes)
         .await?;
     std::fs::write(&l2_out_path, l2_out_bytes.freeze().as_slice())
         .map_err(|e| vortex_err!("write l2 file: {e}"))?;
@@ -748,7 +786,6 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
     let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let mem_driver = MemoryObjectDriver::new();
     let mut merge_runs = Vec::with_capacity(2);
-    let mut passthrough_sources = Vec::with_capacity(2);
     for (idx, sst_buf) in [&dict_sst0, &dict_sst1].into_iter().enumerate() {
         let sz = u64::try_from(sst_buf.len()).unwrap_or(0);
         let oid = scheduler.register(ObjectSpec::new(
@@ -765,9 +802,9 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             .with_target_morsel_rows(None);
         let mut open_fut = Box::pin(async {
             let mut io_cx = IoCx::new(&scope, &mut io_sess);
-            builder.open_sans_io(Some(sz), &mut io_cx).await
+            builder.open_run(&mut io_cx).await
         });
-        let (footer, plan) = loop {
+        let vmr = loop {
             let step = poll_fn(|cx| match open_fut.as_mut().poll(cx) {
                 Poll::Ready(r) => Poll::Ready(Some(r)),
                 Poll::Pending => Poll::Ready(None),
@@ -778,19 +815,12 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             }
             mem_driver.drive_sync(&scheduler, 64);
         };
-        let vmr = VortexMergeRun {
-            footer,
-            plan,
-            object_id: oid,
-            session: session.clone(),
-        };
-        passthrough_sources.push(PassthroughRunSource::from(&vmr));
         merge_runs.push(vmr);
     }
 
-    let dict_dtype = passthrough_sources[0].footer.dtype().clone();
+    let dict_dtype = merge_runs[0].footer().dtype().clone();
     let mut dict_merge = Merge::<i64>::open_vortex_runs(
-        merge_runs,
+        merge_runs.clone(),
         FieldId(0),
         ColMask::all(),
         sort_order,
@@ -799,19 +829,14 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
     )?;
     let dict_writer = VortexPassthroughWriter::try_with_zone_block_rows(
         session.clone(),
-        passthrough_sources,
+        merge_runs,
         dict_dtype,
         ZONE_ROWS,
     )?;
     let dict_out_path = temp_dir.path().join("compacted_dict_hybrid.vortex");
     let mut dict_out_bytes = ByteBufferMut::empty();
     let dict_res = dict_writer
-        .compact(
-            &mut dict_merge,
-            &scheduler,
-            &mem_driver,
-            &mut dict_out_bytes,
-        )
+        .compact(&mut dict_merge, &mem_driver, &mut dict_out_bytes)
         .await?;
     std::fs::write(&dict_out_path, dict_out_bytes.freeze().as_slice())
         .map_err(|e| vortex_err!("write dict compacted file: {e}"))?;

@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
 use parking_lot::Mutex;
 
@@ -174,20 +174,33 @@ impl ObjectStore for ThrottledObjectStore {
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         let _guard = self.enter_in_flight(1);
         let head = options.head;
-        let mut res = self.inner.get_opts(location, options).await;
-        if let Ok(r) = &mut res {
-            // LocalFileSystem can return a full file range and an open descriptor
-            // on HEAD. Keep metadata and request latency, but never transfer data
-            // or expose a descriptor that would bypass future throttling.
-            if head {
-                r.range = 0..0;
-                r.payload =
-                    object_store::GetResultPayload::Stream(Box::pin(futures::stream::empty()));
-            }
-            let len = r.range.end.saturating_sub(r.range.start);
-            self.throttle(1, len).await;
+        let mut result = self.inner.get_opts(location, options).await?;
+        if head {
+            // A local HEAD can carry a file descriptor and a full-file range.
+            result.range = 0..0;
+            result.payload = GetResultPayload::Stream(Box::pin(futures::stream::empty()));
         }
-        res
+        self.throttle(1, result.range.end.saturating_sub(result.range.start))
+            .await;
+        if matches!(result.payload, GetResultPayload::File(..)) {
+            // Expose only the requested bytes. ObjectStoreReadAt can retain
+            // an open descriptor and bypass all later simulated requests.
+            let meta = result.meta.clone();
+            let range = result.range.clone();
+            let attributes = std::mem::take(&mut result.attributes);
+            let extensions = std::mem::take(&mut result.extensions);
+            let bytes = result.bytes().await?;
+            return Ok(GetResult {
+                payload: GetResultPayload::Stream(Box::pin(futures::stream::once(async move {
+                    Ok(bytes)
+                }))),
+                meta,
+                range,
+                attributes,
+                extensions,
+            });
+        }
+        Ok(result)
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
@@ -217,6 +230,12 @@ mod tests {
     use object_store::local::LocalFileSystem;
     use object_store::memory::InMemory;
     use std::ops::Range;
+    use vortex::VortexSessionDefault;
+    use vortex_buffer::Alignment;
+    use vortex_io::VortexReadAt;
+    use vortex_io::object_store::ObjectStoreReadAt;
+    use vortex_io::session::RuntimeSessionExt;
+    use vortex_session::VortexSession;
 
     #[tokio::test]
     #[allow(clippy::expect_used)]
@@ -265,6 +284,29 @@ mod tests {
         assert_eq!(store.metrics().gets, 1);
         assert_eq!(store.metrics().bytes, 0);
         assert_eq!(store.get_range(&path, 4..12).await?.len(), 8);
+        assert_eq!(store.metrics().bytes, 8);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vortex_range_after_the_footer_still_uses_the_store()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let fs = Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
+        let path = Path::from("two-ranges");
+        fs.put(&path, Vec::from(&b"datameta"[..]).into()).await?;
+        let store = Arc::new(ThrottledObjectStore::new(fs, Duration::ZERO, 1024));
+        let session = VortexSession::default().with_tokio();
+        let reader = ObjectStoreReadAt::new(
+            Arc::<ThrottledObjectStore>::clone(&store),
+            path,
+            session.handle(),
+        );
+        for (offset, expected) in [(4, b"meta"), (0, b"data")] {
+            let result = reader.read_at(offset, 4, Alignment::new(1)).await?;
+            assert_eq!(result.to_host().await.as_slice(), expected);
+        }
+        assert_eq!(store.metrics().gets, 2);
         assert_eq!(store.metrics().bytes, 8);
         Ok(())
     }

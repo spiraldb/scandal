@@ -63,7 +63,7 @@ use scandal_iceberg::{PosDeleteSource, PuffinDv};
 use scandal_parquet::{ParquetFile, ParquetSession, ParquetStatsExtractor};
 use scandal_tokio::ObjectStoreDriver;
 use scandal_vortex::{
-    VortexFileNode, VortexLazyTableFile, VortexMergeExt, VortexMergeRun, VortexQueryPlan,
+    VortexFileNode, VortexLazyTableFile, VortexMergeExt, VortexQueryPlan, VortexRun,
     VortexSemiJoinZones,
 };
 use vortex::VortexSessionDefault;
@@ -1631,7 +1631,6 @@ async fn bench_scandal_merge(
             None,
         ));
 
-        let mut obj_ids = Vec::with_capacity(NUM_SST_RUNS);
         let mut specs = Vec::with_capacity(NUM_SST_RUNS);
         let mut by_id_path: Vec<(ObjectId, ObjPath, u64)> = Vec::with_capacity(NUM_SST_RUNS);
         #[cfg(unix)]
@@ -1655,7 +1654,6 @@ async fn bench_scandal_merge(
             };
             let id = scheduler.register(spec.clone());
             specs.push(spec);
-            obj_ids.push(id);
             by_id_path.push((id, obj_paths[i].clone(), sizes[i]));
             #[cfg(unix)]
             if !is_cloud {
@@ -1669,25 +1667,16 @@ async fn bench_scandal_merge(
         let vortex_runs = {
             let mut open_futs = Vec::with_capacity(NUM_SST_RUNS);
             for (i, sess_i) in sess_vec.iter_mut().enumerate() {
-                let id = obj_ids[i];
                 let spec = &specs[i];
                 let vx_s = session.clone();
                 let scope_r = &open_scope;
                 open_futs.push(Box::pin(async move {
                     let mut io_cx = IoCx::new(scope_r, sess_i);
-                    let (footer, plan) =
-                        open_vortex_plan(spec, &vx_s, Some(ZONE_LEN as u64), &mut io_cx).await?;
-                    Ok::<VortexMergeRun, vortex::error::VortexError>(VortexMergeRun {
-                        footer,
-                        plan,
-                        object_id: id,
-                        session: vx_s,
-                    })
+                    VortexRun::open(spec, vx_s, Some(ZONE_LEN as u64), &mut io_cx).await
                 }));
             }
 
-            let mut results: Vec<Option<VortexMergeRun>> =
-                (0..NUM_SST_RUNS).map(|_| None).collect();
+            let mut results: Vec<Option<VortexRun>> = (0..NUM_SST_RUNS).map(|_| None).collect();
             loop {
                 let mut all_ready = true;
                 for (i, fut_opt) in open_futs.iter_mut().enumerate() {
@@ -1724,7 +1713,7 @@ async fn bench_scandal_merge(
 
         let arrow_field = build_arrow_target_field_fast(
             session,
-            vortex_runs[0].footer.layout().dtype(),
+            vortex_runs[0].footer().layout().dtype(),
             &[0, 1, 2, 3, 4],
         )?;
 

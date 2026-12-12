@@ -13,8 +13,11 @@ pub mod cursor;
 pub mod dict_filter;
 pub mod gallop;
 pub mod key_runs;
+pub(crate) mod key_span;
 pub mod late_mat;
 pub mod loser_tree;
+#[cfg(feature = "probe")]
+pub(crate) mod ordered_rows;
 pub(crate) mod partitions;
 pub mod probe;
 #[cfg(any(feature = "probe", feature = "merge"))]
@@ -25,8 +28,9 @@ mod sorted_array;
 pub use coalesce::CoalesceConfig;
 pub use cursor::Cursor;
 pub use dict_filter::eval_codes_mask;
-pub use gallop::{ZoneGallop, ZoneKeySpan};
+pub use gallop::ZoneGallop;
 pub use key_runs::{KeyRun, KeyRunEncoder};
+pub use key_span::ZoneKeySpan;
 pub use late_mat::{
     LateMatCostGate, LateMatDecision, LateMaterializationMode, ObjectLatencyProfile,
 };

@@ -6,6 +6,10 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use scandal::format::{ZoneAnswers, ZoneGrain};
+#[cfg(feature = "probe")]
+use scandal::io::ObjectId;
+#[cfg(feature = "probe")]
+use scandal::kernel::{SortOrder, ZoneKeySpan};
 use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId,
@@ -33,6 +37,8 @@ use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
 
 use super::VortexFileNode;
+#[cfg(feature = "probe")]
+use crate::VortexSemiJoinZones;
 use crate::tests::make_vortex_session;
 
 /// Rows per zone of the zone map.
@@ -514,5 +520,45 @@ fn zone_table_answers_match_scalar_zone_answers() -> VortexResult<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Dropping NullCount from a nullable column's zone map leaves even a zone with
+/// two numeric extremes unable to prove all its keys non-null.
+#[cfg(feature = "probe")]
+#[test]
+fn sorted_bounds_keep_unknown_nulls_in_a_mixed_zone() -> VortexResult<()> {
+    let mut keys = sorted(2 * ZONE_ROWS - 1);
+    keys.push(None);
+    let column = PrimitiveArray::from_option_iter(keys).into_array();
+    let file = write_zoned(
+        vec![("key", column)],
+        false,
+        Some(Arc::from([
+            Min.bind(NumericalAggregateOpts::default()),
+            Max.bind(NumericalAggregateOpts::default()),
+        ])),
+    )?;
+    let spec =
+        VortexSemiJoinZones::resolve_spec(&file.footer, FieldId(0), ObjectId(0), &file.session)?
+            .ok_or_else(|| vortex_err!("expected a zoned key"))?;
+    let segment = spec.stats_layout.segment_ids()[0];
+    let handle = file
+        .zone_segments
+        .get(&*segment)
+        .ok_or_else(|| vortex_err!("missing stats segment"))?;
+    let spans =
+        VortexSemiJoinZones::decode_spec::<i64>(&spec, handle.clone(), SortOrder::ascending_sql())?
+            .ok_or_else(|| vortex_err!("expected numeric bounds"))?;
+    assert!(matches!(
+        spans.last(),
+        Some((
+            _,
+            ZoneKeySpan::Bounded {
+                has_nulls: true,
+                ..
+            }
+        ))
+    ));
     Ok(())
 }

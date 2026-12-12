@@ -3,6 +3,11 @@
 //! Galloping past zones only needs valid bounds, so the questions are [`ValueBound`]s rather
 //! than exact `Min`/`Max`: truncated string statistics and widened float zeros still answer.
 
+mod fetch;
+
+pub use fetch::KeySpanFetch;
+pub(crate) use fetch::KeySpanWave;
+
 use std::ops::Range;
 
 use vortex_array::ExecutionCtx;
@@ -14,7 +19,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::format::{ZoneAnswers, ZoneGrain};
-use crate::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
+use crate::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortDirection, SortOrder, ZoneKeySpan};
 use crate::plan::{AggRequest, FieldId, LazyNode, Plan, ValueBound, ValueBoundOptions};
 
 /// Index of each question in the request list.
@@ -37,8 +42,8 @@ impl<K: ProbeKey> ZoneKeySpan<K> {
         order: SortOrder,
         ctx: &mut ExecutionCtx,
     ) -> Option<ZoneKeySpans<K>> {
-        let requests = Self::questions(plan.dtype(), key)?;
-        let answers = plan.zone_aggregates(&requests, ZoneGrain::Finest)?;
+        let request = KeySpanRequest::new(plan.dtype(), key)?;
+        let answers = plan.zone_aggregates(request.aggregates(), ZoneGrain::Finest)?;
         Self::from_answers(&answers, order, ctx).ok().flatten()
     }
 
@@ -51,14 +56,27 @@ impl<K: ProbeKey> ZoneKeySpan<K> {
         order: SortOrder,
         ctx: &mut ExecutionCtx,
     ) -> Option<ZoneKeySpans<K>> {
-        let requests = Self::questions(node.dtype(), key)?;
-        let answers = node.zone_aggregates(&requests, ZoneGrain::Finest)?;
-        Self::from_answers(&answers, order, ctx).ok().flatten()
+        if !node.has_exact_row_count() {
+            return None;
+        }
+        let request = KeySpanRequest::new(node.dtype(), key)?;
+        let answers = node.zone_aggregates(request.aggregates(), ZoneGrain::Finest)?;
+        request
+            .resolve(&answers, node.row_count(), order, ctx)
+            .ok()
+            .flatten()
     }
+}
 
-    /// The questions [`Self::from_answers`] reads: lower bound, upper bound, null count, and for
-    /// float keys the `NaN` count, since bounds leave `NaN` out.
-    fn questions(dtype: &DType, key: FieldId) -> Option<Vec<AggRequest>> {
+/// The questions and interpretation of one physical column's zone bounds.
+/// Formats answer these aggregates in order. Validate each source before
+/// translating its rows into a larger coordinate system.
+pub struct KeySpanRequest(Vec<AggRequest>);
+
+impl KeySpanRequest {
+    /// Request both bounds and the counts of values the bounds exclude.
+    #[must_use]
+    pub fn new(dtype: &DType, key: FieldId) -> Option<Self> {
         let ask = |func| AggRequest::top_field(dtype, key, func).ok();
         let mut requests = vec![
             ask(ValueBound.bind(ValueBoundOptions { upper: false }))?,
@@ -72,13 +90,90 @@ impl<K: ProbeKey> ZoneKeySpan<K> {
         if is_float {
             requests.push(ask(NanCount.bind(EmptyOptions))?);
         }
-        Some(requests)
+        Some(Self(requests))
     }
 
-    /// Spans from answers to [`Self::questions`], each zone's bounds put in `order`; `None` when
-    /// a zone with non-null keys lacks either bound. A zone that may hold `NaN`, which no bound
-    /// covers, has its span stretched to `NaN`.
-    pub fn from_answers(
+    #[must_use]
+    pub fn aggregates(&self) -> &[AggRequest] {
+        &self.0
+    }
+
+    /// Scalar sort order puts all NaNs together, so a possible NaN can
+    /// conservatively extend the numeric interval.
+    pub fn resolve<K: ProbeKey>(
+        &self,
+        answers: &ZoneAnswers,
+        physical_rows: u64,
+        order: SortOrder,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ZoneKeySpans<K>>> {
+        if !answers.covers(self.aggregates(), physical_rows) {
+            return Ok(None);
+        }
+        ZoneKeySpan::from_answers(answers, order, ctx)
+    }
+
+    /// Encode both bound columns in batches using the same leading field
+    /// as the data. A NaN payload can sort on either side of finite values
+    /// in vortex-row. Finite bounds then prove no composite interval.
+    pub fn resolve_prefix(
+        &self,
+        answers: &ZoneAnswers,
+        physical_rows: u64,
+        spec: &CompositeKeySpec,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ZoneKeySpans<RowKey>>> {
+        if !answers.covers(self.aggregates(), physical_rows) {
+            return Ok(None);
+        }
+        if self.0.len() > NANS && answers.counts(NANS, ctx)?.iter().any(|&n| n != Some(0)) {
+            return Ok(None);
+        }
+        let leading = spec.leading();
+        let encoder = CompositeKeySpec::single(leading.field, leading.order);
+        let encode = |index, ctx: &mut ExecutionCtx| {
+            let column = answers.column(index)?;
+            let valid = column.validity()?.execute_mask(column.len(), ctx)?;
+            let keys = encoder.encode_columns(std::slice::from_ref(column), ctx)?;
+            VortexResult::Ok((keys, valid))
+        };
+        let (lo, valid_lo) = encode(LOWER, ctx)?;
+        let (hi, valid_hi) = encode(UPPER, ctx)?;
+        let nulls = answers.counts(NULLS, ctx)?;
+        let mut spans = Vec::with_capacity(answers.zone_count());
+        for (idx, range) in answers.row_ranges().enumerate() {
+            let rows = answers.rows[idx];
+            let null_count = nulls[idx];
+            if null_count == Some(rows) {
+                spans.push((range, ZoneKeySpan::NullOnly));
+                continue;
+            }
+            if null_count.is_some_and(|n| n > rows) || !valid_lo.value(idx) || !valid_hi.value(idx)
+            {
+                return Ok(None);
+            }
+            let (min, max) = match leading.order.direction {
+                SortDirection::Ascending => (lo.key_at(idx), hi.key_at(idx)),
+                SortDirection::Descending => (hi.key_at(idx), lo.key_at(idx)),
+            };
+            if min > max {
+                return Ok(None);
+            }
+            spans.push((
+                range,
+                ZoneKeySpan::Bounded {
+                    min,
+                    max,
+                    has_nulls: null_count != Some(0),
+                },
+            ));
+        }
+        Ok(Some(spans))
+    }
+}
+
+impl<K: ProbeKey> ZoneKeySpan<K> {
+    fn from_answers(
         answers: &ZoneAnswers,
         order: SortOrder,
         ctx: &mut ExecutionCtx,
@@ -106,6 +201,14 @@ impl<K: ProbeKey> ZoneKeySpan<K> {
             if rows == 0 {
                 continue;
             }
+            if nulls.is_some_and(|n| n > rows)
+                || nans
+                    .as_ref()
+                    .and_then(|v| v[zone])
+                    .is_some_and(|n| n > rows - nulls.unwrap_or(0))
+            {
+                return Ok(None);
+            }
             if nulls == Some(rows) {
                 spans.push((range, Self::NullOnly));
                 continue;
@@ -113,10 +216,13 @@ impl<K: ProbeKey> ZoneKeySpan<K> {
             let (Some(lo), Some(hi)) = (lo, hi) else {
                 return Ok(None);
             };
-            let (mut min, mut max) = match lo.cmp_order(&hi, order).is_gt() {
-                true => (hi, lo),
-                false => (lo, hi),
+            let (mut min, mut max) = match order.direction {
+                SortDirection::Ascending => (lo, hi),
+                SortDirection::Descending => (hi, lo),
             };
+            if max.upper_before(&min, order) {
+                return Ok(None);
+            }
             if nans.as_ref().is_some_and(|nans| nans[zone] != Some(0)) {
                 let Some(nan) = &nan else {
                     return Ok(None);
@@ -137,29 +243,6 @@ impl<K: ProbeKey> ZoneKeySpan<K> {
             ));
         }
         Ok(Some(spans))
-    }
-}
-
-impl<K: ProbeKey> ZoneKeySpan<K> {
-    /// Whether a zone with this span may hold one of `keys`, sorted under `order`. Nulls count
-    /// only under `IS NOT DISTINCT FROM` (`order.null_eq`), and then conservatively.
-    #[must_use]
-    pub fn may_hold_any(&self, keys: &[K], order: SortOrder) -> bool {
-        match self {
-            Self::NullOnly => order.null_eq,
-            Self::Bounded {
-                min,
-                max,
-                has_nulls,
-            } => {
-                if *has_nulls && order.null_eq {
-                    return true;
-                }
-                let first = keys.partition_point(|key| key.cmp_order(min, order).is_lt());
-                keys.get(first)
-                    .is_some_and(|key| !key.cmp_order(max, order).is_gt())
-            }
-        }
     }
 }
 

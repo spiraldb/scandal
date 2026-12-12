@@ -1,37 +1,35 @@
 //! Sans-IO Vortex `ZonedLayout` zone-span extractor and [`SortedProbe`] opener (`#[cfg(feature = "probe")]`).
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_array::VortexSessionExecute;
-use vortex_array::arrays::StructArray;
-use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::scalar::{PValue, Scalar};
-use vortex_array::serde::SerializedArray;
-use vortex_array::stats::Stat;
-use vortex_array::{ArrayRef, Canonical, IntoArray};
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_array::dtype::{DType, FieldPath};
+use vortex_error::VortexResult;
 use vortex_file::{Footer, SegmentSpec};
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::flat::Flat;
-use vortex_layout::layouts::zoned::{MAX_IS_TRUNCATED, MIN_IS_TRUNCATED, Zoned};
+use vortex_layout::layouts::struct_::Struct;
+use vortex_layout::layouts::zoned::Zoned;
 use vortex_session::VortexSession;
 
+use crate::VortexRun;
+use crate::format::VortexZoneTable;
+use crate::stats::{VortexFileZoneSource, decode_flat_stats_handle};
+use scandal::format::ZoneAnswers;
 use scandal::io::{ByteRead, IoScheduler, ObjectId, Priority, ReadBatch, ReadTarget};
-use scandal::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortOrder, ZoneKeySpan};
-use scandal::plan::{ColMask, FieldId, IoCx, Plan};
-use scandal::probe::sorted::{SortedProbe, SortedProbeOrderMode};
-
-/// Per-zone `(row_range, ZoneKeySpan<K>)` list returned by [`VortexZoneMeta::decode_spans`].
-pub type ZoneKeySpanList<K> = Vec<(Range<u64>, ZoneKeySpan<K>)>;
+use scandal::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortOrder};
+use scandal::plan::{AggRequest, ColMask, FieldId, IoCx};
+use scandal::probe::sorted::{KeySpanRequest, SortedProbe, SortedProbeOrderMode, ZoneKeySpans};
 
 /// Resolved Vortex `ZonedLayout` statistics segment descriptor (`slot(1)`) without an active `ReadBatch`,
 /// scoped to `[base_row .. base_row + row_count)`.
 #[derive(Clone, Debug)]
 pub struct VortexZoneMetaSpec {
     pub target: ReadTarget,
+    /// Key type, narrowed to non-nullable when proven by the footer.
+    pub column_dtype: DType,
     pub base_row: u64,
     pub zone_len: u64,
     pub row_count: u64,
@@ -43,10 +41,7 @@ pub struct VortexZoneMetaSpec {
 #[derive(Debug)]
 pub struct VortexZoneMetaFetch {
     pub batch: ReadBatch,
-    pub zone_len: u64,
-    pub row_count: u64,
-    pub stats_layout: LayoutRef,
-    pub session: VortexSession,
+    pub spec: VortexZoneMetaSpec,
 }
 
 /// Sans-IO helper extracting `Vec<(Range<u64>, ZoneKeySpan<K>)>` for `key_col` from a Vortex `Footer`.
@@ -68,9 +63,23 @@ impl VortexSemiJoinZones {
             return Ok(None);
         }
         let field_layout = if root.dtype().is_struct() {
+            // Child statistics do not include the struct's own validity.
+            if root.as_opt::<Struct>().is_none() || root.dtype().is_nullable() {
+                return Ok(None);
+            }
+            let Some(expected) = root
+                .dtype()
+                .as_struct_fields_opt()
+                .and_then(|sf| sf.field_by_index(key_col.0))
+            else {
+                return Ok(None);
+            };
             let Some(fl) = root.slot(key_col.0 + 1)? else {
                 return Ok(None);
             };
+            if fl.dtype() != &expected {
+                return Ok(None);
+            }
             fl
         } else if key_col.0 == 0 {
             Arc::clone(root)
@@ -78,6 +87,9 @@ impl VortexSemiJoinZones {
             return Ok(None);
         };
 
+        if field_layout.row_count() != row_count {
+            return Ok(None);
+        }
         let mut out = Vec::new();
         if !collect_zoned_specs_recursive(
             &field_layout,
@@ -90,9 +102,25 @@ impl VortexSemiJoinZones {
         {
             return Ok(None);
         }
-        let covered: u64 = out.iter().map(|s| s.row_count).sum();
-        if covered != row_count {
-            return Ok(None);
+        // A file-wide exact zero remains true in each segment, even if its
+        // zone map omitted null counts. Never transfer a positive file count.
+        if field_layout.dtype().is_nullable()
+            && let Some(stats) = footer.statistics()
+        {
+            let path = root
+                .dtype()
+                .as_struct_fields_opt()
+                .and_then(|fields| fields.field_name(key_col.0))
+                .map_or_else(FieldPath::root, |name| FieldPath::from_name(name.clone()));
+            if let Some((facts, dtype)) = stats.get_by_path(&path)
+                && dtype == field_layout.dtype()
+                && VortexFileZoneSource::physical_column_stats(facts, dtype)
+                    .is_some_and(|zone| zone.null_count == Some(0))
+            {
+                for spec in &mut out {
+                    spec.column_dtype = dtype.as_nonnullable();
+                }
+            }
         }
         Ok(Some(out))
     }
@@ -128,285 +156,108 @@ impl VortexSemiJoinZones {
             return Ok(None);
         };
         let batch = io.submit_fetch([spec.target], Priority::Pioneer);
-        Ok(Some(VortexZoneMetaFetch {
-            batch,
-            zone_len: spec.zone_len,
-            row_count: spec.row_count,
-            stats_layout: spec.stats_layout,
-            session: spec.session,
-        }))
+        Ok(Some(VortexZoneMetaFetch { batch, spec }))
     }
 
-    /// Decodes a completed `VortexZoneMetaFetch` buffer into per-zone `(Range<u64>, ZoneKeySpan<K>)`s
-    /// normalized into `order` (`span.min <= span.max` in `order`).
+    /// Decodes a completed single-segment fetch.
     pub fn decode_spans<K: ProbeKey>(
         meta: &VortexZoneMetaFetch,
         handle: BufferHandle,
         order: SortOrder,
-    ) -> VortexResult<Option<ZoneKeySpanList<K>>> {
-        Self::decode_spans_from_spec::<K>(
-            0,
-            meta.zone_len,
-            meta.row_count,
-            &meta.stats_layout,
-            &meta.session,
-            handle,
-            order,
-        )
+    ) -> VortexResult<Option<ZoneKeySpans<K>>> {
+        Self::decode_spec(&meta.spec, handle, order)
     }
 
-    /// Decodes a completed [`VortexZoneMetaSpec`] buffer into per-zone `(Range<u64>, ZoneKeySpan<K>)`s.
+    /// Uses the same typed questions and bounds as an opened file's zone table.
     pub fn decode_spec<K: ProbeKey>(
         spec: &VortexZoneMetaSpec,
         handle: BufferHandle,
         order: SortOrder,
-    ) -> VortexResult<Option<ZoneKeySpanList<K>>> {
-        Self::decode_spans_from_spec::<K>(
-            spec.base_row,
-            spec.zone_len,
-            spec.row_count,
-            &spec.stats_layout,
-            &spec.session,
-            handle,
-            order,
-        )
+    ) -> VortexResult<Option<ZoneKeySpans<K>>> {
+        let Some(request) = KeySpanRequest::new(&spec.column_dtype, FieldId(0)) else {
+            return Ok(None);
+        };
+        let Some(answers) = spec.answers(handle, request.aggregates())? else {
+            return Ok(None);
+        };
+        let mut ctx = spec.session.create_execution_ctx();
+        let spans = request.resolve(&answers, spec.row_count, order, &mut ctx)?;
+        Ok(spans.map(|spans| spec.in_file_rows(spans)))
     }
 
-    /// Decodes raw leading-column `(Range<u64>, ZoneKeySpan<Scalar>)` bounds from `spec` without
-    /// converting to a typed `ProbeKey`, then encodes conservative `vortex-row` leading-prefix
-    /// [`ZoneKeySpan<RowKey>`] bounds for `key_spec`!
-    ///
-    /// Note on `ZonedLayout` truncated string/binary bounds (`BoundedMin` / `BoundedMax`):
-    /// - `BoundedMin` stores `min <= actual_min` and `BoundedMax` stores `max >= actual_max`
-    ///   (widening the interval conservatively!).
-    /// - Under `Ascending`, `encode(min) <= encode(actual_min)` and `encode(max) >= encode(actual_max)`.
-    /// - Under `Descending`, `vortex-row` bit-inverts the varlen payload bytes, so `encode(max) <= encode(actual_max)`
-    ///   and `encode(min) >= encode(actual_min)` — again widening `[encode(max), encode(min)]`
-    ///   conservatively (`encode_leading_zone_spans` normalizes `min_rk <= max_rk`)!
-    /// - Therefore `BoundedMin`/`BoundedMax` NEVER cause an unsafe `PassthroughZone` or false
-    ///   `ZoneGallop` skip!
+    /// A composite prefix uses row encoding's float and null order. Neither a nullable
+    /// prefix nor an arbitrary NaN payload fits in a pair of non-null numeric bounds.
     pub fn decode_composite_leading_spec(
         spec: &VortexZoneMetaSpec,
         handle: BufferHandle,
         key_spec: &CompositeKeySpec,
-    ) -> VortexResult<Option<ZoneKeySpanList<RowKey>>> {
-        let Some(raw_scalars) = Self::decode_raw_scalar_spans(
-            spec.base_row,
-            spec.zone_len,
-            spec.row_count,
-            &spec.stats_layout,
-            &spec.session,
-            handle,
-        )?
-        else {
+    ) -> VortexResult<Option<ZoneKeySpans<RowKey>>> {
+        let Some(request) = KeySpanRequest::new(&spec.column_dtype, FieldId(0)) else {
+            return Ok(None);
+        };
+        let Some(answers) = spec.answers(handle, request.aggregates())? else {
             return Ok(None);
         };
         let mut ctx = spec.session.create_execution_ctx();
-        let encoded = key_spec.encode_leading_zone_spans(&raw_scalars, &mut ctx)?;
-        Ok(Some(encoded))
+        let spans = request.resolve_prefix(&answers, spec.row_count, key_spec, &mut ctx)?;
+        Ok(spans.map(|spans| spec.in_file_rows(spans)))
+    }
+}
+
+impl VortexZoneMetaSpec {
+    fn answers(
+        &self,
+        handle: BufferHandle,
+        requests: &[AggRequest],
+    ) -> VortexResult<Option<ZoneAnswers>> {
+        let Some(flat) = self.stats_layout.as_opt::<Flat>() else {
+            return Ok(None);
+        };
+        if self.zone_len == 0
+            || self.row_count == 0
+            || self.base_row.checked_add(self.row_count).is_none()
+            || self.stats_layout.row_count() != self.row_count.div_ceil(self.zone_len)
+        {
+            return Ok(None);
+        }
+        if usize::try_from(self.stats_layout.row_count()).is_err() {
+            return Ok(None);
+        }
+        let stats = decode_flat_stats_handle(&self.stats_layout, flat, handle, &self.session)?;
+        let mut ctx = self.session.create_execution_ctx();
+        if !stats.all_valid(&mut ctx)? {
+            return Ok(None);
+        }
+        let table = VortexZoneTable::new(
+            &stats,
+            self.zone_len,
+            self.row_count,
+            self.column_dtype.clone(),
+            false,
+            &mut ctx,
+        )?;
+        let Some(columns) = requests
+            .iter()
+            .map(|request| table.answer(request, &mut ctx))
+            .collect::<VortexResult<Option<Vec<_>>>>()?
+        else {
+            return Ok(None);
+        };
+        let answers = ZoneAnswers {
+            rows: table.rows().clone(),
+            columns,
+            fine: false,
+        };
+        Ok(Some(answers))
     }
 
-    fn decode_raw_scalar_spans(
-        base_row: u64,
-        zone_len: u64,
-        row_count: u64,
-        stats_layout: &LayoutRef,
-        session: &VortexSession,
-        handle: BufferHandle,
-    ) -> VortexResult<Option<ZoneKeySpanList<Scalar>>> {
-        let Some(flat) = stats_layout.as_opt::<Flat>() else {
-            return Ok(None);
-        };
-        let nzones = usize::try_from(stats_layout.row_count()).unwrap_or(0);
-        if nzones == 0 {
-            return Ok(Some(Vec::new()));
+    fn in_file_rows<K>(&self, mut spans: ZoneKeySpans<K>) -> ZoneKeySpans<K> {
+        // The complete extent was checked before decoding this segment.
+        for (range, _) in &mut spans {
+            range.start += self.base_row;
+            range.end += self.base_row;
         }
-        let parts = match flat.array_tree() {
-            Some(tree) => SerializedArray::from_flatbuffer_and_segment(tree.clone(), handle)?,
-            None => SerializedArray::try_from(handle)?,
-        };
-        let arr = parts.decode(stats_layout.dtype(), nzones, flat.array_ctx(), session)?;
-        let mut ctx = session.create_execution_ctx();
-        let st = arr.execute::<StructArray>(&mut ctx)?;
-
-        let min_col = canon_stat_col(&st, Stat::Min, &mut ctx)?;
-        let max_col = canon_stat_col(&st, Stat::Max, &mut ctx)?;
-        let nc_col = canon_stat_col(&st, Stat::NullCount, &mut ctx)?;
-        let min_trunc_col = canon_named_col(&st, MIN_IS_TRUNCATED, &mut ctx)?;
-        let max_trunc_col = canon_named_col(&st, MAX_IS_TRUNCATED, &mut ctx)?;
-
-        let (Some(min_c), Some(max_c)) = (min_col, max_col) else {
-            return Ok(None);
-        };
-
-        let mut out = Vec::with_capacity(nzones);
-        for z in 0..nzones {
-            let z_u64 = u64::try_from(z).unwrap_or(0);
-            let start = z_u64.saturating_mul(zone_len);
-            if start >= row_count {
-                break;
-            }
-            let end = start.saturating_add(zone_len).min(row_count);
-            let zone_rows = end - start;
-
-            let null_count = match nc_col.as_ref() {
-                Some(c) => scalar_u64(&c.execute_scalar(z, &mut ctx)?).unwrap_or(0),
-                None => 0,
-            };
-            let global_range = (base_row + start)..(base_row + end);
-            if null_count >= zone_rows {
-                out.push((global_range, ZoneKeySpan::NullOnly));
-                continue;
-            }
-
-            let min_trunc = match min_trunc_col.as_ref() {
-                Some(c) => c
-                    .execute_scalar(z, &mut ctx)?
-                    .as_bool_opt()
-                    .and_then(|b| b.value())
-                    .unwrap_or(false),
-                None => false,
-            };
-            let max_trunc = match max_trunc_col.as_ref() {
-                Some(c) => c
-                    .execute_scalar(z, &mut ctx)?
-                    .as_bool_opt()
-                    .and_then(|b| b.value())
-                    .unwrap_or(false),
-                None => false,
-            };
-
-            let Some((min_s, min_is_bounded)) =
-                unwrap_bounded_stat_scalar(min_c.execute_scalar(z, &mut ctx)?)
-            else {
-                return Ok(None);
-            };
-            let Some((max_s, max_is_bounded)) =
-                unwrap_bounded_stat_scalar(max_c.execute_scalar(z, &mut ctx)?)
-            else {
-                return Ok(None);
-            };
-            if (!min_is_bounded && min_trunc) || (!max_is_bounded && max_trunc) {
-                return Ok(None);
-            }
-
-            out.push((
-                global_range,
-                ZoneKeySpan::Bounded {
-                    min: min_s,
-                    max: max_s,
-                    has_nulls: null_count > 0,
-                },
-            ));
-        }
-        Ok(Some(out))
-    }
-
-    fn decode_spans_from_spec<K: ProbeKey>(
-        base_row: u64,
-        zone_len: u64,
-        row_count: u64,
-        stats_layout: &LayoutRef,
-        session: &VortexSession,
-        handle: BufferHandle,
-        order: SortOrder,
-    ) -> VortexResult<Option<ZoneKeySpanList<K>>> {
-        let Some(flat) = stats_layout.as_opt::<Flat>() else {
-            return Ok(None);
-        };
-        let nzones = usize::try_from(stats_layout.row_count()).unwrap_or(0);
-        if nzones == 0 {
-            return Ok(Some(Vec::new()));
-        }
-        let parts = match flat.array_tree() {
-            Some(tree) => SerializedArray::from_flatbuffer_and_segment(tree.clone(), handle)?,
-            None => SerializedArray::try_from(handle)?,
-        };
-        let arr = parts.decode(stats_layout.dtype(), nzones, flat.array_ctx(), session)?;
-        let mut ctx = session.create_execution_ctx();
-        let st = arr.execute::<StructArray>(&mut ctx)?;
-
-        let min_col = canon_stat_col(&st, Stat::Min, &mut ctx)?;
-        let max_col = canon_stat_col(&st, Stat::Max, &mut ctx)?;
-        let nc_col = canon_stat_col(&st, Stat::NullCount, &mut ctx)?;
-        let min_trunc_col = canon_named_col(&st, MIN_IS_TRUNCATED, &mut ctx)?;
-        let max_trunc_col = canon_named_col(&st, MAX_IS_TRUNCATED, &mut ctx)?;
-
-        let (Some(min_c), Some(max_c)) = (min_col, max_col) else {
-            return Ok(None);
-        };
-
-        let mut out = Vec::with_capacity(nzones);
-        for z in 0..nzones {
-            let z_u64 = u64::try_from(z).unwrap_or(0);
-            let start = z_u64.saturating_mul(zone_len);
-            if start >= row_count {
-                break;
-            }
-            let end = start.saturating_add(zone_len).min(row_count);
-            let zone_rows = end - start;
-
-            let null_count = match nc_col.as_ref() {
-                Some(c) => scalar_u64(&c.execute_scalar(z, &mut ctx)?).unwrap_or(0),
-                None => 0,
-            };
-            let global_range = (base_row + start)..(base_row + end);
-            if null_count >= zone_rows {
-                out.push((global_range, ZoneKeySpan::NullOnly));
-                continue;
-            }
-
-            let min_trunc = match min_trunc_col.as_ref() {
-                Some(c) => c
-                    .execute_scalar(z, &mut ctx)?
-                    .as_bool_opt()
-                    .and_then(|b| b.value())
-                    .unwrap_or(false),
-                None => false,
-            };
-            let max_trunc = match max_trunc_col.as_ref() {
-                Some(c) => c
-                    .execute_scalar(z, &mut ctx)?
-                    .as_bool_opt()
-                    .and_then(|b| b.value())
-                    .unwrap_or(false),
-                None => false,
-            };
-
-            let Some((min_s, min_is_bounded)) =
-                unwrap_bounded_stat_scalar(min_c.execute_scalar(z, &mut ctx)?)
-            else {
-                return Ok(None);
-            };
-            let Some((max_s, max_is_bounded)) =
-                unwrap_bounded_stat_scalar(max_c.execute_scalar(z, &mut ctx)?)
-            else {
-                return Ok(None);
-            };
-            if (!min_is_bounded && min_trunc) || (!max_is_bounded && max_trunc) {
-                return Ok(None);
-            }
-
-            let (Some(mut min_k), Some(mut max_k)) =
-                (K::from_scalar(&min_s), K::from_scalar(&max_s))
-            else {
-                vortex_bail!(
-                    "SortedProbe ProbeKey type incompatible with Vortex zone stat scalars ({min_s:?}..={max_s:?})"
-                );
-            };
-            if min_k.cmp_order(&max_k, order).is_gt() {
-                std::mem::swap(&mut min_k, &mut max_k);
-            }
-            out.push((
-                global_range,
-                ZoneKeySpan::Bounded {
-                    min: min_k,
-                    max: max_k,
-                    has_nulls: null_count > 0,
-                },
-            ));
-        }
-        Ok(Some(out))
+        spans
     }
 }
 
@@ -451,6 +302,7 @@ fn collect_zoned_specs_recursive(
         );
         out.push(VortexZoneMetaSpec {
             target,
+            column_dtype: layout.dtype().clone(),
             base_row,
             zone_len,
             row_count,
@@ -467,6 +319,9 @@ fn collect_zoned_specs_recursive(
                 let Some(child) = layout.slot(idx)? else {
                     return Ok(false);
                 };
+                if child.row_count() != c_len || child.dtype() != layout.dtype() {
+                    return Ok(false);
+                }
                 if !collect_zoned_specs_recursive(
                     &child,
                     cur,
@@ -478,9 +333,12 @@ fn collect_zoned_specs_recursive(
                     return Ok(false);
                 }
             }
-            cur = cur.saturating_add(c_len);
+            let Some(next) = cur.checked_add(c_len) else {
+                return Ok(false);
+            };
+            cur = next;
         }
-        return Ok(true);
+        return Ok(cur - base_row == row_count);
     }
     Ok(false)
 }
@@ -489,60 +347,32 @@ fn collect_zoned_specs_recursive(
 pub trait VortexSortedProbeExt<K: ProbeKey>: Sized {
     /// Opens a `SortedProbe` over a sorted Vortex file, queuing its `ZonedLayout` auxiliary stats
     /// segment onto `scheduler` (`Priority::Pioneer`) before probing begins.
-    #[allow(clippy::too_many_arguments)]
     fn open_vortex(
-        footer: &Footer,
-        plan: Arc<Plan>,
-        object_id: ObjectId,
-        session: &VortexSession,
+        run: VortexRun,
         key_col: FieldId,
         proj_cols: ColMask,
         order: SortOrder,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<Self>;
-
-    /// Alias for [`Self::open_vortex`].
-    #[allow(clippy::too_many_arguments)]
-    fn open_vortex_file(
-        footer: &Footer,
-        plan: Arc<Plan>,
-        object_id: ObjectId,
-        session: &VortexSession,
-        key_col: FieldId,
-        proj_cols: ColMask,
-        order: SortOrder,
-        order_mode: SortedProbeOrderMode,
-        scheduler: Arc<IoScheduler>,
-    ) -> VortexResult<Self> {
-        Self::open_vortex(
-            footer, plan, object_id, session, key_col, proj_cols, order, order_mode, scheduler,
-        )
-    }
 }
 
 impl<K: ProbeKey + 'static> VortexSortedProbeExt<K> for SortedProbe<K> {
     fn open_vortex(
-        footer: &Footer,
-        plan: Arc<Plan>,
-        object_id: ObjectId,
-        session: &VortexSession,
+        run: VortexRun,
         key_col: FieldId,
         proj_cols: ColMask,
         order: SortOrder,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<Self> {
+        let plan = run.plan_on(&scheduler)?;
+        let fetch = run.key_span_fetch(key_col)?;
         let probe = SortedProbe::open(plan, key_col, proj_cols, order, order_mode, scheduler);
-        let Some(spec) = VortexSemiJoinZones::resolve_spec(footer, key_col, object_id, session)?
-        else {
-            return Ok(probe);
-        };
-        let target = spec.target;
-        Ok(probe.with_pending_zone_fetch(
-            target,
-            Box::new(move |handle, ord| VortexSemiJoinZones::decode_spec::<K>(&spec, handle, ord)),
-        ))
+        Ok(match fetch {
+            Some(fetch) => probe.with_pending_zone_fetches(fetch),
+            None => probe,
+        })
     }
 }
 
@@ -552,12 +382,8 @@ pub trait VortexCompositeSortedProbeExt: Sized {
     /// Opens a `SortedProbe<RowKey>` over a sorted Vortex file ordered by `key_spec`, queuing
     /// leading-column `ZonedLayout` statistics onto `scheduler` (`Priority::Pioneer`) for $O(\log Z)$
     /// `ZoneGallop` zone skipping.
-    #[allow(clippy::too_many_arguments)]
     fn open_vortex_composite(
-        footer: &Footer,
-        plan: Arc<Plan>,
-        object_id: ObjectId,
-        session: &VortexSession,
+        run: VortexRun,
         key_spec: CompositeKeySpec,
         proj_cols: ColMask,
         order_mode: SortedProbeOrderMode,
@@ -567,114 +393,18 @@ pub trait VortexCompositeSortedProbeExt: Sized {
 
 impl VortexCompositeSortedProbeExt for SortedProbe<RowKey> {
     fn open_vortex_composite(
-        footer: &Footer,
-        plan: Arc<Plan>,
-        object_id: ObjectId,
-        session: &VortexSession,
+        run: VortexRun,
         key_spec: CompositeKeySpec,
         proj_cols: ColMask,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<Self> {
-        let leading_col = key_spec.leading().field;
-        let probe =
-            SortedProbe::open_composite(plan, key_spec.clone(), proj_cols, order_mode, scheduler);
-        let Some(spec) =
-            VortexSemiJoinZones::resolve_spec(footer, leading_col, object_id, session)?
-        else {
-            return Ok(probe);
-        };
-        let target = spec.target;
-        Ok(probe.with_pending_zone_fetch(
-            target,
-            Box::new(move |handle, _ord| {
-                VortexSemiJoinZones::decode_composite_leading_spec(&spec, handle, &key_spec)
-            }),
-        ))
-    }
-}
-
-fn canon_stat_col(
-    st: &StructArray,
-    stat: Stat,
-    ctx: &mut vortex_array::ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
-    let (prefix_a, prefix_b) = match stat {
-        Stat::Min => ("vortex.min", "vortex.bounded_min"),
-        Stat::Max => ("vortex.max", "vortex.bounded_max"),
-        Stat::NullCount => ("vortex.null_count", "vortex.null_count"),
-        _ => ("", ""),
-    };
-    let col = stat
-        .aggregate_fn()
-        .and_then(|f| st.unmasked_field_by_name_opt(f.to_string()))
-        .or_else(|| st.unmasked_field_by_name_opt(stat.name()))
-        .or_else(|| {
-            if prefix_a.is_empty() {
-                return None;
-            }
-            let sf = st.struct_fields();
-            for idx in 0..sf.nfields() {
-                if sf.field_name(idx).is_some_and(|n| {
-                    let s = n.as_ref();
-                    s.starts_with(prefix_a) || s.starts_with(prefix_b)
-                }) {
-                    return Some(st.unmasked_field(idx));
-                }
-            }
-            None
-        });
-    match col {
-        Some(c) => c
-            .clone()
-            .execute::<Canonical>(ctx)
-            .map(|can| Some(can.into_array())),
-        None => Ok(None),
-    }
-}
-
-fn canon_named_col(
-    st: &StructArray,
-    name: &str,
-    ctx: &mut vortex_array::ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
-    match st.unmasked_field_by_name_opt(name) {
-        Some(c) => c
-            .clone()
-            .execute::<Canonical>(ctx)
-            .map(|can| Some(can.into_array())),
-        None => Ok(None),
-    }
-}
-
-fn unwrap_bounded_stat_scalar(
-    s: vortex_array::scalar::Scalar,
-) -> Option<(vortex_array::scalar::Scalar, bool)> {
-    if s.is_null() {
-        return None;
-    }
-    if let Some(st) = s.as_struct_opt() {
-        if let Some(unknown_f) = st.field_by_idx(1)
-            && unknown_f.as_bool_opt().and_then(|b| b.value()) == Some(true)
-        {
-            return None;
-        }
-        let bound_f = st.field_by_idx(0)?;
-        return (!bound_f.is_null()).then_some((bound_f, true));
-    }
-    Some((s, false))
-}
-
-fn scalar_u64(s: &vortex_array::scalar::Scalar) -> Option<u64> {
-    match s.as_primitive_opt()?.pvalue()? {
-        PValue::U8(v) => Some(u64::from(v)),
-        PValue::U16(v) => Some(u64::from(v)),
-        PValue::U32(v) => Some(u64::from(v)),
-        PValue::U64(v) => Some(v),
-        PValue::I8(v) => u64::try_from(v).ok(),
-        PValue::I16(v) => u64::try_from(v).ok(),
-        PValue::I32(v) => u64::try_from(v).ok(),
-        PValue::I64(v) => u64::try_from(v).ok(),
-        _ => None,
+        let plan = run.plan_on(&scheduler)?;
+        let fetch = run.prefix_fetch(&key_spec)?;
+        let probe = SortedProbe::open_composite(plan, key_spec, proj_cols, order_mode, scheduler);
+        Ok(match fetch {
+            Some(fetch) => probe.with_pending_zone_fetches(fetch),
+            None => probe,
+        })
     }
 }

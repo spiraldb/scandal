@@ -15,5 +15,5 @@ pub use random::{
 pub use sorted::{
     FileCursor, KeyEncode, KeyStream, MatchMode, ProbeKey, ProbeProgress, SemiJoin,
     SemiJoinOrderMode, SemiJoinState, SemiJoinStats, SortedChunkPlan, SortedFileState, SortedProbe,
-    SortedProbeOrderMode, SortedProbeProgress, SortedProbeState, SortedProbeStats, ZoneSpanDecoder,
+    SortedProbeOrderMode, SortedProbeProgress, SortedProbeState, SortedProbeStats,
 };
