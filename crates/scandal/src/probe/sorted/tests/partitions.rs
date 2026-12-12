@@ -1,10 +1,11 @@
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use futures::future::BoxFuture;
 use vortex_array::ExecutionCtx;
-use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
@@ -20,8 +21,8 @@ use crate::plan::{
 };
 use crate::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode, SortedProbeProgress};
 use crate::scan::worker::WORKER_SESSION;
-use crate::split::ResolvedDeleteSource;
 use crate::split::window::ResolvedKeepDeleteSource;
+use crate::split::{ResolvedDeleteSource, WindowedPlan};
 
 pub(super) static DTYPE: DType = DType::Primitive(PType::I64, Nullability::NonNullable);
 
@@ -178,13 +179,9 @@ fn pruned_column_cannot_supply_positional_rows() -> VortexResult<()> {
         })),
     ])
     .into_plan();
-    for (key, payload, reason) in [
-        (
-            Arc::clone(&pruned),
-            leaf(&[10, 11, 12, 13]),
-            "pruned key partition",
-        ),
-        (leaf(&[0, 1, 2, 3]), pruned, "selected payload rows"),
+    for (key, payload) in [
+        (Arc::clone(&pruned), leaf(&[10, 11, 12, 13])),
+        (leaf(&[0, 1, 2, 3]), pruned),
     ] {
         let plan = Arc::new(Plan::Struct {
             row_count: 4,
@@ -213,7 +210,7 @@ fn pruned_column_cannot_supply_positional_rows() -> VortexResult<()> {
             probe.finish_keys();
             let err = drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())
                 .expect_err("a pruned column cannot preserve positional alignment");
-            assert!(err.to_string().contains(reason), "{err}");
+            assert!(err.to_string().contains("pruned partition 1"), "{err}");
         }
     }
     Ok(())
@@ -443,5 +440,97 @@ fn exact_match_retires_unindexed_chunks_after_split_duplicate_run() -> VortexRes
     assert!(matches!(probe.step()?, SortedProbeProgress::Batch(_)));
     assert_eq!(probe.cursor().zone_idx, 2);
     assert!(matches!(probe.step()?, SortedProbeProgress::Done));
+    Ok(())
+}
+
+#[test]
+fn partitioned_key_lifts_both_halves_of_a_duplicate_run() -> VortexResult<()> {
+    let keys =
+        [[1, 2], [2, 9]].map(|values| Arc::new(SortedLeaf::in_mem(DTYPE.clone(), values.to_vec())));
+    let key = Pairs(
+        keys.iter()
+            .map(|k| Some(Arc::new(Plan::Leaf(k.clone()))))
+            .collect(),
+    )
+    .into_plan();
+    let plan = Arc::new(Plan::Struct {
+        row_count: 4,
+        fields: Arc::new(TwoColTable {
+            dtype: DType::Struct(
+                StructFields::new(FieldNames::from(["k", "v"]), vec![DTYPE.clone(); 2]),
+                Nullability::NonNullable,
+            ),
+            key,
+            payload: leaf(&[10, 11, 12, 13]),
+        }),
+    });
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let mut probe = SortedProbe::<i64>::open(
+        plan,
+        FieldId(0),
+        ColMask::from_indices(vec![FieldId(1)]),
+        SortOrder::ascending_sql(),
+        SortedProbeOrderMode::Unordered,
+        Arc::clone(&scheduler),
+    );
+    probe.push_keys(&[2])?;
+    probe.finish_keys();
+    let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
+    let mut actual = Vec::new();
+    for batch in drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())? {
+        let st = batch.execute::<StructArray>(&mut ctx)?;
+        let values = st
+            .unmasked_field(0)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        actual.extend_from_slice(values.as_slice::<i64>());
+    }
+    assert_eq!(actual, [11, 12]);
+    for key in keys {
+        assert_eq!(key.probe_calls.load(Ordering::Relaxed), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn sortedness_is_local_to_the_window() -> VortexResult<()> {
+    let plan = WindowedPlan::slice(&leaf(&[99, 1, 2, 0]), 1..3)?;
+    let mut probe = SortedProbe::<i64>::new(plan);
+    probe.push_keys(&[1])?;
+    probe.finish_keys();
+    let io = probe.scheduler().clone();
+    let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
+    let batches = drive_probe(&mut probe, &io, &MemoryObjectDriver::new())?;
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        batches[0]
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<i64>(),
+        [1]
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_key_input_cannot_seal_a_complement() -> VortexResult<()> {
+    let mut probe = SortedProbe::<i64>::new(leaf(&[1, 2, 3])).with_match_mode(MatchMode::Exclude);
+    probe.push_keys(&[1])?;
+    assert!(probe.push_keys(&[3, 2]).is_err());
+    assert!(probe.push_keys(&[4]).is_err());
+    probe.finish_keys();
+    assert!(matches!(probe.step()?, SortedProbeProgress::Done));
+
+    let mut missing = SortedProbe::<i64>::open(
+        leaf(&[1, 2, 3]),
+        FieldId(9),
+        ColMask::all(),
+        SortOrder::ascending_sql(),
+        SortedProbeOrderMode::Unordered,
+        probe.scheduler().clone(),
+    )
+    .with_match_mode(MatchMode::Exclude);
+    missing.finish_keys();
+    assert!(missing.step().is_err());
     Ok(())
 }

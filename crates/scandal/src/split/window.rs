@@ -182,9 +182,12 @@ impl LeafNode for WindowedLeaf {
         order: &SortOrder,
         bufs: &ReadBuffers,
     ) -> Option<VortexResult<RowSet>> {
-        let res = self.inner.probe_sorted(keys, order, bufs)?;
-        let span = RowSpan::new(self.window.clone());
-        Some(res.map(|matches| span.local_selection(&matches)))
+        // Neither sortedness nor read coverage extends past the advertised
+        // window. Clipping the results of a wider search cannot recover misses.
+        if self.row_count() != self.inner.row_count() {
+            return None;
+        }
+        self.inner.probe_sorted(keys, order, bufs)
     }
 }
 

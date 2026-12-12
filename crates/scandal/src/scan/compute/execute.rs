@@ -509,8 +509,8 @@ impl ComputeWork {
                 {
                     let target_rows = if read_full { &active_rows } else { &eval_rows };
                     let slot = bp.slot_for_field_id(*id);
-                    if !state.col_cache.has(slot, target_rows)
-                        && (!is_partial || !state.col_cache.has(slot, &active_rows))
+                    if !state.selection.col_cache.has(slot, target_rows)
+                        && (!is_partial || !state.selection.col_cache.has(slot, &active_rows))
                     {
                         let _ = resolve_ready_lists_at_plan_path(
                             &mut state,
@@ -877,7 +877,7 @@ fn execute_single_filter_step(
 
         for (id, child, child_masks) in filter_fields {
             let slot = bp.slot_for_field_id(id);
-            if let Some(full_arr) = state.col_cache.get_full(slot, morsel_rows) {
+            if let Some(full_arr) = state.selection.col_cache.get_full(slot, morsel_rows) {
                 eval_cols.push((id, full_arr));
                 continue;
             }
@@ -905,6 +905,7 @@ fn execute_single_filter_step(
                 });
                 if in_decode || in_later {
                     state
+                        .selection
                         .col_cache
                         .insert_full(slot, morsel_rows, full_arr.clone());
                 }
@@ -962,7 +963,7 @@ fn execute_single_filter_step(
         if surv < active_len {
             let prev_rows = active_rows.clone();
             *active_rows = RowSet::from_mask(0, Mask::from_buffer(combined));
-            if !state.col_cache.is_empty() {
+            if !state.selection.col_cache.is_empty() {
                 let live_slots = compute_live_slots(
                     bp,
                     decode_cols,
@@ -971,17 +972,20 @@ fn execute_single_filter_step(
                     state.lease.plan.dtype(),
                 );
                 if state
+                    .selection
                     .col_cache
                     .has_live_narrowed(|slot| live_slots.get(slot.0).copied().unwrap_or(false))
                 {
                     let rel_mask = subset_positional_mask(&prev_rows, active_rows);
-                    state
-                        .col_cache
-                        .narrow_rows_live(&prev_rows, active_rows, &rel_mask, |slot| {
-                            live_slots.get(slot.0).copied().unwrap_or(false)
-                        });
+                    state.selection.col_cache.narrow_rows_live(
+                        &prev_rows,
+                        active_rows,
+                        &rel_mask,
+                        |slot| live_slots.get(slot.0).copied().unwrap_or(false),
+                    );
                 } else {
                     state
+                        .selection
                         .col_cache
                         .retain_live(|slot| live_slots.get(slot.0).copied().unwrap_or(false));
                 }
@@ -1003,7 +1007,11 @@ fn execute_single_filter_step(
         let is_full_child = child_masks.iter().any(FieldMask::matches_all);
         let slot = bp.slot_for_field_id(id);
         let field_plan_path = PlanPath::root_field(id.0);
-        if let Some(full_arr) = state.col_cache.get_or_materialize(slot, active_rows)? {
+        if let Some(full_arr) = state
+            .selection
+            .col_cache
+            .get_or_materialize(slot, active_rows)?
+        {
             let sub_arr = match &eval_pos_mask {
                 Some(pm) => full_arr.filter(pm.clone())?,
                 None => full_arr.clone(),
@@ -1032,23 +1040,26 @@ fn execute_single_filter_step(
             }
             eval_cols.push((id, sub_arr));
         } else {
-            let sub_arr =
-                if let Some(cached_sub) = state.col_cache.get_or_materialize(slot, eval_rows)? {
-                    cached_sub
-                } else {
-                    decode_plan_at_plan_path(
-                        state,
-                        runtime,
-                        &child,
-                        eval_rows,
-                        bufs,
-                        &child_masks,
-                        &field_plan_path,
-                        None,
-                        false,
-                        exec_ctx,
-                    )?
-                };
+            let sub_arr = if let Some(cached_sub) = state
+                .selection
+                .col_cache
+                .get_or_materialize(slot, eval_rows)?
+            {
+                cached_sub
+            } else {
+                decode_plan_at_plan_path(
+                    state,
+                    runtime,
+                    &child,
+                    eval_rows,
+                    bufs,
+                    &child_masks,
+                    &field_plan_path,
+                    None,
+                    false,
+                    exec_ctx,
+                )?
+            };
             eval_cols.push((id, sub_arr));
         }
     }
@@ -1098,7 +1109,7 @@ fn execute_single_filter_step(
         if surv_eval_count < eval_len {
             let prev_rows = active_rows.clone();
             *active_rows = narrow_active_rows(&prev_rows, &eval_mask, surv_eval_count);
-            if !state.col_cache.is_empty() {
+            if !state.selection.col_cache.is_empty() {
                 let live_slots = compute_live_slots(
                     bp,
                     decode_cols,
@@ -1106,11 +1117,12 @@ fn execute_single_filter_step(
                     &state.satisfaction,
                     state.lease.plan.dtype(),
                 );
-                state
-                    .col_cache
-                    .narrow_rows_live(&prev_rows, active_rows, &eval_mask, |slot| {
-                        live_slots.get(slot.0).copied().unwrap_or(false)
-                    });
+                state.selection.col_cache.narrow_rows_live(
+                    &prev_rows,
+                    active_rows,
+                    &eval_mask,
+                    |slot| live_slots.get(slot.0).copied().unwrap_or(false),
+                );
             }
             cache_remaining_filter_cols(
                 state,
@@ -1151,7 +1163,7 @@ fn execute_single_filter_step(
             return Ok(false);
         }
         let keep_mask = subset_positional_mask(active_rows, &new_active);
-        if !state.col_cache.is_empty() {
+        if !state.selection.col_cache.is_empty() {
             let live_slots = compute_live_slots(
                 bp,
                 decode_cols,
@@ -1159,11 +1171,12 @@ fn execute_single_filter_step(
                 &state.satisfaction,
                 state.lease.plan.dtype(),
             );
-            state
-                .col_cache
-                .narrow_rows_live(active_rows, &new_active, &keep_mask, |slot| {
-                    live_slots.get(slot.0).copied().unwrap_or(false)
-                });
+            state.selection.col_cache.narrow_rows_live(
+                active_rows,
+                &new_active,
+                &keep_mask,
+                |slot| live_slots.get(slot.0).copied().unwrap_or(false),
+            );
         }
         if !full_decoded_cols.is_empty() {
             cache_remaining_filter_cols(
@@ -1222,7 +1235,7 @@ fn run_sync_filter_loop(
         return Ok(true);
     };
     if *cur_step + 1 >= order.len()
-        || (!state.wave1_fused_filters && state.col_cache.is_empty())
+        || (!state.wave1_fused_filters && state.selection.col_cache.is_empty())
         || !state.kv_probed_conjuncts.is_empty()
         || state.pending_result_cache.is_some()
     {
@@ -1375,7 +1388,11 @@ fn run_sync_filter_loop(
             let slot = bp.slot_for_field_id(*id);
             if let Some(full_rs) = &full_rows {
                 next_col_needs_full.push(true);
-                if state.col_cache.get_full(slot, morsel_rows).is_none()
+                if state
+                    .selection
+                    .col_cache
+                    .get_full(slot, morsel_rows)
+                    .is_none()
                     && state
                         .collect_reads_at_plan_path(
                             bp,
@@ -1402,8 +1419,8 @@ fn run_sync_filter_loop(
             } else {
                 &next_eval_rows
             };
-            if !state.col_cache.has(slot, target_rows)
-                && (!next_is_partial || !state.col_cache.has(slot, active_rows))
+            if !state.selection.col_cache.has(slot, target_rows)
+                && (!next_is_partial || !state.selection.col_cache.has(slot, active_rows))
                 && state
                     .collect_reads_at_plan_path(
                         bp,
@@ -1478,8 +1495,12 @@ fn try_chain_decode_lease(
     let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
     if !state.wave1_fused_payload {
         let all_cached = decode_cols.indices().is_some_and(|ids| {
-            ids.iter()
-                .all(|&id| state.col_cache.has(bp.slot_for_field_id(id), active_rows))
+            ids.iter().all(|&id| {
+                state
+                    .selection
+                    .col_cache
+                    .has(bp.slot_for_field_id(id), active_rows)
+            })
         });
         if !all_cached {
             return Ok(None);

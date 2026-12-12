@@ -15,7 +15,9 @@ mod partial;
 mod preview;
 mod project;
 mod rows;
+mod selection;
 mod staging;
+pub(crate) use selection::{SelectionInputs, SelectionState};
 pub(in crate::scan) use staging::ReadGoal;
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,499 @@
+//! Deferred list coordinates must select the same payload positions for
+//! row addresses, key hits, semi joins and anti joins.
+use std::sync::Arc;
+use std::task::Poll;
+
+use futures::future::{BoxFuture, poll_fn};
+use vortex_array::arrays::listview::ListViewArrayExt;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::{ListViewArray, PrimitiveArray, StructArray};
+use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_buffer::ByteBuffer;
+use vortex_error::{VortexResult, vortex_err};
+
+use crate::io::{
+    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
+    ObjectSpec, Priority, ReadResult, ReadTarget,
+};
+use crate::kernel::SortOrder;
+use crate::plan::{
+    ColMask, EvalCx, FieldId, FieldMask, IoCx, LeafNode, ListMapping, NestedNode, Plan,
+    ReadBuffers, RowSet,
+};
+use crate::probe::{
+    KeySchema, MatchMode, PointProbeProgress, Probe, ProbeWave, SortedProbe, SortedProbeOrderMode,
+    SortedProbeProgress,
+};
+use crate::scan::worker::WORKER_SESSION;
+use crate::sync::Waiter;
+
+use super::partitions::{DTYPE, leaf};
+use super::{SortedLeaf, TwoColTable};
+
+#[derive(Debug)]
+struct Offsets(ReadTarget);
+
+impl NestedNode for Offsets {
+    fn row_count(&self) -> u64 {
+        4
+    }
+    fn dtype(&self) -> &DType {
+        &DType::Primitive(PType::U64, Nullability::NonNullable)
+    }
+    fn execute<'a>(
+        &'a self,
+        rows: &'a RowSet,
+        _: &'a [FieldMask],
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
+        Box::pin(async move {
+            assert_eq!(rows.to_runs_vec(), RowSet::from_range(1..3).to_runs_vec());
+            io.fetch([self.0]).await?;
+            Ok(PrimitiveArray::from_iter([4_u64, 6]).into_array())
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Elements(ReadTarget);
+
+impl LeafNode for Elements {
+    fn row_count(&self) -> u64 {
+        10
+    }
+    fn dtype(&self) -> &DType {
+        &DTYPE
+    }
+    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+        assert_eq!(rows.to_runs_vec(), RowSet::from_range(4..6).to_runs_vec());
+        out.push(IoRequest::new(
+            IoRequestId(0),
+            self.0,
+            IoIntent::Fetch(Priority::Demand),
+        ));
+    }
+    fn decode(
+        &self,
+        rows: &RowSet,
+        bufs: &ReadBuffers,
+        _: &mut EvalCx<'_>,
+    ) -> VortexResult<ArrayRef> {
+        assert!(bufs.get(&self.0).is_some());
+        Ok(
+            PrimitiveArray::from_iter(rows.to_runs_vec().into_iter().flatten().map(|i| i as i64))
+                .into_array(),
+        )
+    }
+}
+
+fn layout(io: &IoScheduler) -> Arc<Plan> {
+    let obj = io.register(ObjectSpec::new(
+        ObjectIdentity::named("lists"),
+        1,
+        None,
+        Some(2),
+    ));
+    let at = |offset| ReadTarget::new(obj, ByteRead::range(offset, 1));
+    let payload = Arc::new(Plan::List {
+        row_count: 3,
+        dtype: DType::List(Arc::new(DTYPE.clone()), Nullability::NonNullable),
+        mapping: ListMapping::Offsets(Arc::new(Plan::Nested(Arc::new(Offsets(at(0)))))),
+        elements: Arc::new(Plan::Leaf(Arc::new(Elements(at(1))))),
+        validity: None,
+    });
+    Arc::new(Plan::Struct {
+        row_count: 3,
+        fields: Arc::new(TwoColTable {
+            dtype: DType::Struct(
+                StructFields::new(
+                    FieldNames::from(["id", "items"]),
+                    vec![DTYPE.clone(), payload.dtype().clone()],
+                ),
+                Nullability::NonNullable,
+            ),
+            key: leaf(&[10, 20, 30]),
+            payload,
+        }),
+    })
+}
+
+fn complete(io: &IoScheduler, waiter: &Waiter, offset: u64) {
+    let mut reads = Vec::new();
+    assert_eq!(io.take_reads(8, &mut reads), 1);
+    assert_eq!(reads[0].read, ByteRead::range(offset, 1));
+    io.complete(
+        reads[0].id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::full(1, 1)),
+            None,
+        )),
+    );
+    assert!(waiter.has_advanced());
+}
+
+fn verify(batch: ArrayRef, expected_rows: usize) -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
+    let st = batch.execute::<StructArray>(&mut ctx)?;
+    assert_eq!(st.len(), expected_rows);
+    let lists = st
+        .unmasked_field_by_name("items")?
+        .clone()
+        .execute::<ListViewArray>(&mut ctx)?;
+    for i in 0..expected_rows {
+        let values = lists
+            .list_elements_at(i, &mut ctx)?
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        assert_eq!(values.as_slice::<i64>(), [4, 5]);
+    }
+    Ok(())
+}
+
+#[test]
+fn point_wave_resumes_mapping_before_fetching_only_selected_elements() -> VortexResult<()> {
+    for wave in [
+        ProbeWave::from_global_row_ids([1, 1]),
+        ProbeWave::from_scalar_keys([20_i64, 20]),
+    ] {
+        let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let mut probe = Probe::open(
+            layout(&io),
+            ColMask::from_indices(vec![FieldId(1)]),
+            io.clone(),
+        )
+        .with_key_schema(KeySchema::single(FieldId(0)));
+        probe.push_wave(wave)?;
+        probe.finish();
+        for offset in 0..2 {
+            let PointProbeProgress::Blocked(waiter) = probe.step()? else {
+                panic!("expected blocked stage {offset}")
+            };
+            complete(&io, &waiter, offset);
+        }
+        let PointProbeProgress::Batch(batch) = probe.step()? else {
+            panic!("expected payload")
+        };
+        assert_eq!(batch.request_indices, [0, 1]);
+        assert_eq!(probe.stats().io_targets_fetched, 2);
+        verify(batch.batch, 2)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn semi_and_anti_probe_stage_only_surviving_list_positions() -> VortexResult<()> {
+    for (mode, keys) in [
+        (MatchMode::Include, vec![20_i64]),
+        (MatchMode::Exclude, vec![10, 30]),
+    ] {
+        let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let mut probe = SortedProbe::open(
+            layout(&io),
+            FieldId(0),
+            ColMask::from_indices(vec![FieldId(1)]),
+            SortOrder::ascending_sql(),
+            SortedProbeOrderMode::Unordered,
+            io.clone(),
+        )
+        .with_match_mode(mode);
+        probe.push_keys(&keys)?;
+        probe.finish_keys();
+        for offset in 0..2 {
+            let SortedProbeProgress::Blocked(waiter) = probe.step()? else {
+                panic!("expected blocked stage {offset}")
+            };
+            complete(&io, &waiter, offset);
+        }
+        let SortedProbeProgress::Batch(batch) = probe.step()? else {
+            panic!("expected payload")
+        };
+        assert_eq!(probe.stats().payload_io_requests, 2);
+        verify(batch, 1)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct NestedFailure {
+    yield_once: bool,
+}
+
+impl NestedNode for NestedFailure {
+    fn row_count(&self) -> u64 {
+        1
+    }
+    fn dtype(&self) -> &DType {
+        &DTYPE
+    }
+    fn execute<'a>(
+        &'a self,
+        _: &'a RowSet,
+        _: &'a [FieldMask],
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
+        let mut pending = self.yield_once;
+        Box::pin(poll_fn(move |cx| {
+            if pending {
+                pending = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(vortex_err!("nested failure")))
+        }))
+    }
+}
+
+#[test]
+fn nested_wake_and_error_do_not_wait_for_ordinary_reads() -> VortexResult<()> {
+    for yield_once in [false, true] {
+        let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let obj = io.register(ObjectSpec::new(
+            ObjectIdentity::named("flat"),
+            1,
+            None,
+            Some(64),
+        ));
+        let plan = one_row(
+            Arc::new(Plan::Leaf(Arc::new(SortedLeaf::with_io(
+                DTYPE.clone(),
+                vec![10],
+                obj,
+                0,
+            )))),
+            Arc::new(Plan::Nested(Arc::new(NestedFailure { yield_once }))),
+        );
+        let mut probe = Probe::open(plan, ColMask::all(), io.clone());
+        probe.push_wave(ProbeWave::from_global_row_ids([0]))?;
+        probe.finish();
+        if yield_once {
+            let PointProbeProgress::Blocked(waiter) = probe.step()? else {
+                panic!("expected nested yield")
+            };
+            assert!(waiter.has_advanced());
+        }
+        let Err(err) = probe.step() else {
+            panic!("expected nested failure")
+        };
+        assert!(err.to_string().contains("nested failure"));
+        assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
+        drop(probe);
+    }
+    Ok(())
+}
+
+impl LeafNode for Offsets {
+    fn row_count(&self) -> u64 {
+        4
+    }
+    fn dtype(&self) -> &DType {
+        &DType::Primitive(PType::U64, Nullability::NonNullable)
+    }
+    fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
+        out.push(IoRequest::new(
+            IoRequestId(0),
+            self.0,
+            IoIntent::Fetch(Priority::Demand),
+        ));
+        for intent in [IoIntent::Announce, IoIntent::Prefetch] {
+            out.push(IoRequest::new(
+                IoRequestId(1),
+                ReadTarget::new(self.0.object, ByteRead::range(2, 1)),
+                intent,
+            ));
+        }
+    }
+    fn decode(&self, _: &RowSet, bufs: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+        assert!(bufs.get(&self.0).is_some());
+        Ok(PrimitiveArray::from_iter([4_u64, 6]).into_array())
+    }
+}
+
+#[derive(Debug)]
+struct DelayedSibling(ReadTarget);
+
+impl NestedNode for DelayedSibling {
+    fn row_count(&self) -> u64 {
+        3
+    }
+    fn dtype(&self) -> &DType {
+        &DTYPE
+    }
+    fn execute<'a>(
+        &'a self,
+        _: &'a RowSet,
+        _: &'a [FieldMask],
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
+        Box::pin(async move {
+            io.fetch([self.0]).await?;
+            Ok(PrimitiveArray::from_iter([20_i64]).into_array())
+        })
+    }
+}
+
+#[test]
+fn list_elements_can_start_before_sibling_payload_and_without_hints() -> VortexResult<()> {
+    for nested in [false, true] {
+        elements_before_sibling(nested)?;
+    }
+    Ok(())
+}
+
+fn elements_before_sibling(nested: bool) -> VortexResult<()> {
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let obj = io.register(ObjectSpec::new(
+        ObjectIdentity::named("metadata"),
+        1,
+        None,
+        Some(3),
+    ));
+    let slow = io.register(ObjectSpec::new(
+        ObjectIdentity::named("slow"),
+        1,
+        None,
+        Some(64),
+    ));
+    let at = |offset| ReadTarget::new(obj, ByteRead::range(offset, 1));
+    let payload = Arc::new(Plan::List {
+        row_count: 3,
+        dtype: DType::List(Arc::new(DTYPE.clone()), Nullability::NonNullable),
+        mapping: ListMapping::Offsets(Arc::new(Plan::Leaf(Arc::new(Offsets(at(0)))))),
+        elements: Arc::new(Plan::Leaf(Arc::new(Elements(at(1))))),
+        validity: None,
+    });
+    let plan = Arc::new(Plan::Struct {
+        row_count: 3,
+        fields: Arc::new(TwoColTable {
+            dtype: DType::Struct(
+                StructFields::new(
+                    FieldNames::from(["id", "items"]),
+                    vec![DTYPE.clone(), payload.dtype().clone()],
+                ),
+                Nullability::NonNullable,
+            ),
+            key: if nested {
+                Arc::new(Plan::Nested(Arc::new(DelayedSibling(ReadTarget::new(
+                    slow,
+                    ByteRead::range(0, 64),
+                )))))
+            } else {
+                Arc::new(Plan::Leaf(Arc::new(SortedLeaf::with_io(
+                    DTYPE.clone(),
+                    vec![10, 20, 30],
+                    slow,
+                    0,
+                ))))
+            },
+            payload,
+        }),
+    });
+    let mut probe = Probe::open(plan, ColMask::all(), io.clone());
+    probe.push_wave(ProbeWave::from_global_row_ids([1]))?;
+    let PointProbeProgress::Blocked(wait) = probe.step()? else {
+        panic!("expected offsets and sibling")
+    };
+    let mut reads = Vec::new();
+    assert_eq!(io.take_reads(4, &mut reads), 2);
+    let metadata = reads
+        .iter()
+        .find(|r| r.read == ByteRead::range(0, 1))
+        .expect("metadata");
+    let other = reads
+        .iter()
+        .find(|r| r.read == ByteRead::range(0, 64))
+        .expect("sibling");
+    io.complete(
+        metadata.id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::full(1, 1)),
+            None,
+        )),
+    );
+    assert!(wait.has_advanced());
+    let PointProbeProgress::Blocked(elements) = probe.step()? else {
+        panic!("expected elements")
+    };
+    complete(&io, &elements, 1);
+    let PointProbeProgress::Blocked(sibling) = probe.step()? else {
+        panic!("expected sibling")
+    };
+    io.complete(
+        other.id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::full(1, 64)),
+            None,
+        )),
+    );
+    assert!(sibling.has_advanced());
+    let PointProbeProgress::Batch(batch) = probe.step()? else {
+        panic!("expected row")
+    };
+    verify(batch.batch, 1)
+}
+
+fn one_row(key: Arc<Plan>, payload: Arc<Plan>) -> Arc<Plan> {
+    Arc::new(Plan::Struct {
+        row_count: 1,
+        fields: Arc::new(TwoColTable {
+            dtype: DType::Struct(
+                StructFields::new(
+                    FieldNames::from(["id", "item"]),
+                    vec![DTYPE.clone(), DTYPE.clone()],
+                ),
+                Nullability::NonNullable,
+            ),
+            key,
+            payload,
+        }),
+    })
+}
+
+#[test]
+fn anti_probe_does_not_emit_unverified_rows_after_key_failure() -> VortexResult<()> {
+    let key = Arc::new(Plan::Nested(Arc::new(NestedFailure { yield_once: false })));
+    let mut probe = SortedProbe::open(
+        one_row(key, leaf(&[42])),
+        FieldId(0),
+        ColMask::from_indices(vec![FieldId(1)]),
+        SortOrder::ascending_sql(),
+        SortedProbeOrderMode::Unordered,
+        Arc::new(IoScheduler::new(IoLimits::unlimited(), None)),
+    )
+    .with_match_mode(MatchMode::Exclude);
+    probe.push_keys(&[10_i64])?;
+    probe.finish_keys();
+    let Err(err) = probe.step() else {
+        panic!("expected nested key failure")
+    };
+    assert!(err.to_string().contains("nested failure"));
+    assert!(matches!(probe.step()?, SortedProbeProgress::Done));
+    Ok(())
+}
+
+#[test]
+fn point_read_error_releases_pending_sibling_before_drop() -> VortexResult<()> {
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let valid = io.register(ObjectSpec::new(
+        ObjectIdentity::named("flat"),
+        1,
+        None,
+        Some(64),
+    ));
+    let flat = |obj| {
+        Arc::new(Plan::Leaf(Arc::new(SortedLeaf::with_io(
+            DTYPE.clone(),
+            vec![10],
+            obj,
+            0,
+        ))))
+    };
+    let plan = one_row(flat(valid), flat(ObjectId(999)));
+    let mut probe = Probe::open(plan, ColMask::all(), io.clone());
+    probe.push_wave(ProbeWave::from_global_row_ids([0]))?;
+    probe.finish();
+    assert!(probe.step().is_err());
+    assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
+    drop(probe);
+    Ok(())
+}

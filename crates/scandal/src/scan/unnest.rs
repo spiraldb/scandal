@@ -834,7 +834,7 @@ fn build_ends_array(ends_u64: &[u64], last_end: u64) -> ArrayRef {
 }
 
 /// Collects Wave-U3 I/O requests for surviving parent columns (`parent_masks` on
-/// `surviving_parent_rows`, consulting `state.col_cache` on `orig_parent_rows` first!) and any
+/// `surviving_parent_rows`, consulting `state.selection.col_cache` on `orig_parent_rows` first!) and any
 /// remaining projected element subfields (`elem_remaining_project_masks` on `final_elem_rows`).
 pub(crate) fn collect_unnest_project_reads(
     state: &LeaseState,
@@ -894,8 +894,8 @@ fn collect_parent_reads_with_orig_cache(
             let is_full_child = child_masks.iter().any(FieldMask::matches_all);
             let slot = blueprint.slot_for_field_id(FieldId(idx));
             let in_cache = is_full_child
-                && (state.col_cache.has(slot, surviving_parent_rows)
-                    || state.col_cache.has(slot, orig_parent_rows));
+                && (state.selection.col_cache.has(slot, surviving_parent_rows)
+                    || state.selection.col_cache.has(slot, orig_parent_rows));
             if !in_cache {
                 let field_plan_path = PlanPath::root_field(idx);
                 state.collect_reads_at_plan_path(
@@ -1171,14 +1171,17 @@ fn decode_parent_plan_with_orig_cache(
             names.push(name);
             if is_full_child
                 && let Some(cached_surv) = state
+                    .selection
                     .col_cache
                     .get_or_materialize(slot, surviving_parent_rows)?
             {
                 cols.push(cached_surv);
             } else if is_full_child
                 && surviving_parent_rows != orig_parent_rows
-                && let Some(cached_orig) =
-                    state.col_cache.get_or_materialize(slot, orig_parent_rows)?
+                && let Some(cached_orig) = state
+                    .selection
+                    .col_cache
+                    .get_or_materialize(slot, orig_parent_rows)?
             {
                 let sub_mask = subset_positional_mask(orig_parent_rows, surviving_parent_rows);
                 let sub_arr = materialize_filter_preserving_encodings(
@@ -1201,9 +1204,11 @@ fn decode_parent_plan_with_orig_cache(
                     exec_ctx,
                 )?;
                 if is_full_child {
-                    state
-                        .col_cache
-                        .insert(slot, surviving_parent_rows.clone(), arr.clone());
+                    state.selection.col_cache.insert(
+                        slot,
+                        surviving_parent_rows.clone(),
+                        arr.clone(),
+                    );
                 }
                 cols.push(arr);
             }

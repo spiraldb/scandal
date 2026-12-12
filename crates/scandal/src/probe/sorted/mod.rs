@@ -22,6 +22,7 @@ mod tests {
     mod composite;
     mod nullable;
     mod partitions;
+    mod staged;
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -37,7 +37,7 @@ pub(super) struct ProjectedFields<'a> {
     schema: &'a StructFields,
     masks: &'a [FieldMask],
     path: Option<&'a FieldPath>,
-    blueprint: &'a Blueprint,
+    blueprint: Option<&'a Blueprint>,
     pub groups: Vec<ProjectedGroup<'a>>,
     pub singles: Vec<(usize, Arc<Plan>)>,
 }
@@ -48,7 +48,7 @@ impl<'a> ProjectedFields<'a> {
         row_count: u64,
         masks: &'a [FieldMask],
         path: Option<&'a FieldPath>,
-        blueprint: &'a Blueprint,
+        blueprint: Option<&'a Blueprint>,
     ) -> VortexResult<Self> {
         let schema = table
             .dtype()
@@ -66,6 +66,9 @@ impl<'a> ProjectedFields<'a> {
         if groups.is_empty() {
             // Keep the format's allocation and bind one field at a time on the common path.
             projection.singles = table.fields(masks)?;
+            if !projection.singles.is_sorted_by_key(|(idx, _)| *idx) {
+                projection.singles.sort_unstable_by_key(|(idx, _)| *idx);
+            }
             return Ok(projection);
         }
 
@@ -132,13 +135,15 @@ impl<'a> ProjectedFields<'a> {
             vortex_bail!("FieldTable returned unrequested field {index}");
         }
         let path = self.path.map(|p| p.clone().push(field));
-        let slot = if !masks.iter().any(FieldMask::matches_all) {
-            None
-        } else if self.path.is_some_and(FieldPath::is_root) {
-            Some(self.blueprint.slot_for_field_id(FieldId(index)))
-        } else {
-            path.as_ref().and_then(|p| self.blueprint.slot_for_path(p))
-        };
+        let slot = self.blueprint.and_then(|bp| {
+            if !masks.iter().any(FieldMask::matches_all) {
+                None
+            } else if self.path.is_some_and(FieldPath::is_root) {
+                Some(bp.slot_for_field_id(FieldId(index)))
+            } else {
+                path.as_ref().and_then(|p| bp.slot_for_path(p))
+            }
+        });
         Ok(ProjectedField {
             index,
             name,

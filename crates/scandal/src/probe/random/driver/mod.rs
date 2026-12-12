@@ -17,7 +17,6 @@ use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::FieldNames;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::BitBufferMut;
@@ -25,24 +24,21 @@ use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
-use crate::budget::{CacheTier, S3FifoCache};
-use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, IoScope, IoSession, Priority, ReadBatch,
-    ReadBatchBuilder, ReadBatchStep, ReadTarget,
-};
+use crate::budget::S3FifoCache;
+use crate::io::{IoLimits, IoScheduler, IoScope, IoSession, ReadTarget};
 use crate::kernel::SortOrder;
-use crate::morsel::{CanonicalSlots, ColumnCache};
+use crate::morsel::CanonicalSlots;
 use crate::plan::{
-    AggRequest, ColMask, DeleteSource, EvidenceSource, FieldId, NodeTask, Plan, ReadBuffers,
-    RowSet, ZoneSelection,
+    AggRequest, ColMask, DeleteSource, EvidenceSource, FieldId, FieldMaskOps, NodeTask, Plan,
+    ReadBuffers, RowSet, ZoneSelection,
 };
+use crate::probe::projection::{ProbeWake, Projection, Projections};
+use crate::probe::reads::Cache;
 use crate::scan::worker::WORKER_SESSION;
 use crate::sync::Waiter;
 
 use self::chunks::FileEntry;
-use self::decode::collect_tiered_reads;
 use self::key_match::{expand_row_set_ordinals, prune_chunk_zones_for_keys, shift_row_set_left};
-use self::prereqs::PrereqWake;
 use super::batch::{
     CompositeKey, PointProbeProgress, PointProbeState, PointProbeStats, ProbeBatch, ProbeWave,
     RowAddress,
@@ -52,18 +48,7 @@ const DEFAULT_DATA_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_PINNED_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 type CachedColBoundsMap = FxHashMap<FieldId, Vec<(Option<Scalar>, Option<Scalar>)>>;
-type CachedChunkReadList = Vec<(ReadTarget, CacheTier)>;
-type BufferedEntries = Vec<(ReadTarget, BufferHandle)>;
-type PollIoOutcome = Result<ReadBuffers, (ReadBatch, BufferedEntries, Waiter)>;
 type ZoneBoundsFuture = NodeTask<VortexResult<Vec<Option<Scalar>>>>;
-
-#[derive(Clone, Debug)]
-pub(super) struct CachedProjStruct {
-    pub(super) field_names: FieldNames,
-    pub(super) field_plans: Vec<Arc<Plan>>,
-    pub(super) validity_plan: Option<Arc<Plan>>,
-    pub(super) is_nullable: bool,
-}
 
 #[derive(Clone, Debug)]
 pub(super) struct ChunkDesc {
@@ -77,11 +62,6 @@ pub(super) struct ChunkDesc {
     pub(super) cached_col_bounds: CachedColBoundsMap,
     /// Cached in-memory delete set in chunk-local `0..chunk_rows` coordinates once resolved.
     pub(super) resolved_deleted: Option<RowSet>,
-    /// Memoized projected `FieldTable` children + `FieldNames` resolved on first touch of this chunk.
-    pub(super) cached_proj_struct: Option<CachedProjStruct>,
-    /// Memoized chunk-invariant `(ReadTarget, CacheTier)` list when every leaf in the projected chunk
-    /// has chunk-level `reads()`.
-    pub(super) cached_chunk_reads: Option<CachedChunkReadList>,
 }
 
 /// Specification of logical key columns for `ProbeWave::Keys`.
@@ -90,11 +70,36 @@ pub struct KeySchema {
     /// Ordered key `FieldId`s matching `CompositeKey::fields()`.
     pub key_cols: Vec<FieldId>,
     /// Optional `SortOrder` when `key_cols[0]` is physically sorted within chunks (enables
-    /// `LeafNode::probe_sorted` compressed binary search!).
+    /// `LeafNode::probe_sorted` compressed binary search). Its null and NaN equality
+    /// rules also apply when the physical search is unavailable. Unsorted keys use SQL equality.
     pub primary_sort: Option<SortOrder>,
 }
 
 impl KeySchema {
+    fn check(&self, files: &[FileEntry]) -> VortexResult<Vec<key_match::KeyType>> {
+        if self.key_cols.is_empty() {
+            vortex_bail!("point probe requires at least one key column");
+        }
+        let mut types = vec![key_match::KeyType::Null; self.key_cols.len()];
+        for file in files {
+            let dtype = file.root.dtype();
+            if let Some(fields) = dtype.as_struct_fields_opt() {
+                FieldMaskOps::check_names(dtype)?;
+                for (kind, id) in types.iter_mut().zip(&self.key_cols) {
+                    let Some(field) = fields.field_by_index(id.0) else {
+                        vortex_bail!("point key column out of bounds");
+                    };
+                    *kind = kind.check(&field)?;
+                }
+            } else if self.key_cols == [FieldId(0)] {
+                types[0] = types[0].check(dtype)?;
+            } else {
+                vortex_bail!("scalar point keys require exactly FieldId(0)");
+            }
+        }
+        Ok(types)
+    }
+
     /// Single-column unsorted key schema (`FieldId`).
     #[must_use]
     pub fn single(col: FieldId) -> Self {
@@ -124,15 +129,15 @@ impl KeySchema {
 }
 
 #[derive(Debug)]
-pub(super) struct RowIdChunkTask {
-    pub(super) file_idx: usize,
-    pub(super) chunk_idx: usize,
-    pub(super) unique_local_rows: RowSet,
-    pub(super) req_mappings: Vec<(u64, u32)>,
+pub(super) struct Payload {
+    projection: Projection,
+    rows: RowSet,
+    mappings: Vec<(u64, u32)>,
 }
 
 #[derive(Debug)]
 pub(super) struct KeyChunkTask {
+    projection: Projection,
     pub(super) file_idx: usize,
     pub(super) chunk_idx: usize,
     pub(super) candidates: Vec<(u32, CompositeKey)>,
@@ -143,7 +148,7 @@ pub(super) struct KeyChunkTask {
 pub(super) struct MatchedKeyChunk {
     pub(super) file_idx: usize,
     pub(super) chunk_idx: usize,
-    pub(super) unique_local_rows: Vec<u64>,
+    pub(super) unique_local_rows: RowSet,
     pub(super) req_mappings: Vec<(u64, u32)>,
 }
 
@@ -170,26 +175,15 @@ pub(super) enum WaveExecState {
         acc_mins: Vec<Option<Scalar>>,
         task: ZoneBoundsFuture,
     },
-    FetchingRowIdPayloads {
-        wave_len: usize,
-        tasks: Vec<RowIdChunkTask>,
-        batch: Option<ReadBatch>,
-        targets: CachedChunkReadList,
-        cached_entries: BufferedEntries,
-    },
     FetchingKeyColumns {
         wave_len: usize,
         tasks: Vec<KeyChunkTask>,
-        batch: Option<ReadBatch>,
-        targets: CachedChunkReadList,
-        cached_entries: BufferedEntries,
+        wave: Projections,
     },
-    FetchingKeyPayloads {
+    FetchingPayload {
         wave_len: usize,
-        matches: Vec<MatchedKeyChunk>,
-        batch: Option<ReadBatch>,
-        targets: CachedChunkReadList,
-        cached_entries: BufferedEntries,
+        chunks: Vec<Payload>,
+        wave: Projections,
     },
 }
 
@@ -200,16 +194,16 @@ pub struct Probe {
     pub(super) total_rows: u64,
     pub(super) proj_cols: ColMask,
     pub(super) key_schema: Option<KeySchema>,
+    key_types: Option<Vec<key_match::KeyType>>,
     queued_waves: VecDeque<ProbeWave>,
     finished_input: bool,
     state: PointProbeState,
     exec: WaveExecState,
-    prereq_wake: Arc<PrereqWake>,
+    prereq_wake: Arc<ProbeWake>,
     pub(super) io_scope: IoScope,
     pub(super) io_session: IoSession,
     cache: Arc<S3FifoCache<ReadTarget, BufferHandle>>,
     pub(super) canonical_slots: CanonicalSlots,
-    pub(super) col_cache: ColumnCache,
     pub(super) exec_ctx: ExecutionCtx,
     pub(super) stats: PointProbeStats,
 }
@@ -273,6 +267,7 @@ impl Probe {
             total_rows: global_cursor,
             proj_cols,
             key_schema,
+            key_types: None,
             queued_waves: VecDeque::new(),
             finished_input: false,
             state: PointProbeState::NeedWave,
@@ -282,7 +277,6 @@ impl Probe {
             io_session,
             cache,
             canonical_slots: CanonicalSlots::new(),
-            col_cache: ColumnCache::new(),
             exec_ctx: ExecutionCtx::new(WORKER_SESSION.clone()),
             stats: PointProbeStats::default(),
         }
@@ -298,10 +292,28 @@ impl Probe {
         )
     }
 
-    /// Attaches or updates the [`KeySchema`] used for `ProbeWave::Keys` waves.
+    /// Sets the schema for subsequent key lookups. Changing it while
+    /// key evidence or key columns are outstanding invalidates the probe.
     #[must_use]
     pub fn with_key_schema(mut self, key_schema: KeySchema) -> Self {
-        self.key_schema = Some(key_schema);
+        match self.exec {
+            WaveExecState::Idle
+            | WaveExecState::FetchingPayload { .. }
+            | WaveExecState::ResolvingDeletes {
+                pending_wave: ProbeWave::RowIds(_),
+                ..
+            } => {
+                self.key_types = None;
+                self.key_schema = Some(key_schema);
+            }
+            WaveExecState::OpenFailed(_) => {}
+            _ => {
+                self.exec = WaveExecState::OpenFailed(vortex_err!(
+                    "cannot change point key schema while a wave is blocked"
+                ));
+                self.io_scope.clear();
+            }
+        }
         self
     }
 
@@ -369,6 +381,10 @@ impl Probe {
 
     /// Advances the sans-IO `Probe` state machine by one non-blocking step (`0` syscalls).
     pub fn step(&mut self) -> VortexResult<PointProbeProgress> {
+        self.advance().inspect_err(|_| self.io_scope.clear())
+    }
+
+    fn advance(&mut self) -> VortexResult<PointProbeProgress> {
         loop {
             match mem::replace(&mut self.exec, WaveExecState::Idle) {
                 WaveExecState::OpenFailed(err) => {
@@ -394,6 +410,25 @@ impl Probe {
                             found: Mask::new_false(0),
                             wave_len: 0,
                         }));
+                    }
+                    if let ProbeWave::Keys(keys) = &wave {
+                        let Some(schema) = &self.key_schema else {
+                            vortex_bail!("missing KeySchema for point keys");
+                        };
+                        let types = match &self.key_types {
+                            Some(types) => types,
+                            None => self.key_types.insert(schema.check(&self.files)?),
+                        };
+                        for key in keys {
+                            if key.fields().len() != types.len() {
+                                vortex_bail!("point key arity differs from key schema");
+                            }
+                            for (expected, field) in types.iter().zip(key.fields()) {
+                                if !field.is_null() {
+                                    expected.check(field.dtype())?;
+                                }
+                            }
+                        }
                     }
                     if let Err(err) = self.resolve_wave_chunks(&wave) {
                         self.exec = WaveExecState::OpenFailed(err.clone());
@@ -561,113 +596,80 @@ impl Probe {
                     }
                 }
 
-                WaveExecState::FetchingRowIdPayloads {
-                    wave_len,
-                    tasks,
-                    batch,
-                    targets,
-                    cached_entries,
-                } => {
-                    let bufs = match self.poll_or_merge_io(batch, &targets, cached_entries)? {
-                        Ok(b) => b,
-                        Err((pending_batch, carried, waiter)) => {
-                            self.exec = WaveExecState::FetchingRowIdPayloads {
-                                wave_len,
-                                tasks,
-                                batch: Some(pending_batch),
-                                targets,
-                                cached_entries: carried,
-                            };
-                            return Ok(PointProbeProgress::Blocked(waiter));
-                        }
-                    };
-                    let out = self.finish_row_id_wave(wave_len, &tasks, &bufs)?;
-                    return Ok(PointProbeProgress::Batch(out));
-                }
-
                 WaveExecState::FetchingKeyColumns {
                     wave_len,
                     tasks,
-                    batch,
-                    targets,
-                    cached_entries,
+                    mut wave,
                 } => {
-                    let key_bufs = match self.poll_or_merge_io(batch, &targets, cached_entries)? {
-                        Ok(b) => b,
-                        Err((pending_batch, carried, waiter)) => {
-                            self.exec = WaveExecState::FetchingKeyColumns {
-                                wave_len,
-                                tasks,
-                                batch: Some(pending_batch),
-                                targets,
-                                cached_entries: carried,
-                            };
-                            return Ok(PointProbeProgress::Blocked(waiter));
-                        }
-                    };
-                    let matches = self.evaluate_key_tasks(&tasks, &key_bufs)?;
-                    if matches.is_empty() {
-                        let empty_arr = self.build_empty_output()?;
-                        self.stats.waves_completed += 1;
-                        self.stats.requests_probed += wave_len as u64;
-                        self.stats.requests_missing += wave_len as u64;
-                        return Ok(PointProbeProgress::Batch(ProbeBatch {
-                            batch: empty_arr,
-                            request_indices: Vec::new(),
-                            found: Mask::new_false(wave_len),
+                    if let Some(waiter) = self.poll_wave(&mut wave)? {
+                        self.exec = WaveExecState::FetchingKeyColumns {
                             wave_len,
-                        }));
+                            tasks,
+                            wave,
+                        };
+                        return Ok(PointProbeProgress::Blocked(waiter));
                     }
-
-                    let mut reqs: Vec<(IoRequest, CacheTier)> = Vec::new();
-                    for m in &matches {
-                        let rows = RowSet::from_sorted_unique_indices(m.unique_local_rows.clone());
-                        self.collect_chunk_projected_reads(
-                            m.file_idx,
-                            m.chunk_idx,
-                            &rows,
-                            &mut reqs,
-                        )?;
-                    }
-                    let (batch_opt, target_tiers, cached) = self.submit_cached_reads(reqs);
-                    self.exec = WaveExecState::FetchingKeyPayloads {
-                        wave_len,
-                        matches,
-                        batch: batch_opt,
-                        targets: target_tiers,
-                        cached_entries: cached,
-                    };
-                    if let WaveExecState::FetchingKeyPayloads { batch: Some(_), .. } = &self.exec {
-                        return Ok(PointProbeProgress::Yield);
-                    }
-                    continue;
+                    let matches = self.evaluate_key_tasks(&tasks, &mut wave)?;
+                    self.exec = self.payload(wave_len, matches, wave.into_buffers())?;
                 }
-
-                WaveExecState::FetchingKeyPayloads {
+                WaveExecState::FetchingPayload {
                     wave_len,
-                    matches,
-                    batch,
-                    targets,
-                    cached_entries,
+                    chunks,
+                    mut wave,
                 } => {
-                    let bufs = match self.poll_or_merge_io(batch, &targets, cached_entries)? {
-                        Ok(b) => b,
-                        Err((pending_batch, carried, waiter)) => {
-                            self.exec = WaveExecState::FetchingKeyPayloads {
-                                wave_len,
-                                matches,
-                                batch: Some(pending_batch),
-                                targets,
-                                cached_entries: carried,
-                            };
-                            return Ok(PointProbeProgress::Blocked(waiter));
-                        }
-                    };
-                    let out = self.finish_key_wave(wave_len, &matches, &bufs)?;
+                    if let Some(waiter) = self.poll_wave(&mut wave)? {
+                        self.exec = WaveExecState::FetchingPayload {
+                            wave_len,
+                            chunks,
+                            wave,
+                        };
+                        return Ok(PointProbeProgress::Blocked(waiter));
+                    }
+                    let out = self.decode_and_scatter(wave_len, &chunks, &mut wave)?;
                     return Ok(PointProbeProgress::Batch(out));
                 }
             }
         }
+    }
+
+    fn poll_wave(&mut self, wave: &mut Projections) -> VortexResult<Option<Waiter>> {
+        let mut submitted = 0;
+        let result = wave.poll(
+            Cache::Random(&self.cache),
+            &self.io_scope,
+            &mut self.io_session,
+            &mut submitted,
+            &self.canonical_slots,
+            &mut self.exec_ctx,
+        );
+        self.stats.io_targets_fetched += submitted as u64;
+        result
+    }
+
+    fn payload(
+        &self,
+        wave_len: usize,
+        matches: Vec<MatchedKeyChunk>,
+        carried: ReadBuffers,
+    ) -> VortexResult<WaveExecState> {
+        let mut wave = Projections::default();
+        let mut chunks = Vec::with_capacity(matches.len());
+        for m in matches {
+            let plan = &self.files[m.file_idx].chunks[m.chunk_idx].plan;
+            let rows = m.unique_local_rows;
+            let projection = wave.bind(plan, &rows, &self.proj_cols, &self.io_scope)?;
+            chunks.push(Payload {
+                projection,
+                rows,
+                mappings: m.req_mappings,
+            });
+        }
+        wave.reuse(carried);
+        Ok(WaveExecState::FetchingPayload {
+            wave_len,
+            chunks,
+            wave,
+        })
     }
 
     pub(super) fn start_row_id_wave(&mut self, wave: ProbeWave) -> VortexResult<WaveExecState> {
@@ -684,8 +686,7 @@ impl Probe {
         }
         grouped.sort_unstable_by_key(|&(fi, ci, r, req_i)| (fi, ci, r, req_i));
 
-        let mut tasks: Vec<RowIdChunkTask> = Vec::new();
-        let mut reqs: Vec<(IoRequest, CacheTier)> = Vec::new();
+        let mut tasks: Vec<MatchedKeyChunk> = Vec::new();
 
         let mut idx = 0;
         while idx < grouped.len() {
@@ -705,8 +706,7 @@ impl Probe {
             }
             let row_set = RowSet::from_sorted_unique_indices(unique_rows);
             self.stats.zones_touched += 1;
-            self.collect_chunk_projected_reads(fi, ci, &row_set, &mut reqs)?;
-            tasks.push(RowIdChunkTask {
+            tasks.push(MatchedKeyChunk {
                 file_idx: fi,
                 chunk_idx: ci,
                 unique_local_rows: row_set,
@@ -715,14 +715,7 @@ impl Probe {
             idx = end;
         }
 
-        let (batch, targets, cached_entries) = self.submit_cached_reads(reqs);
-        Ok(WaveExecState::FetchingRowIdPayloads {
-            wave_len,
-            tasks,
-            batch,
-            targets,
-            cached_entries,
-        })
+        self.payload(wave_len, tasks, ReadBuffers::empty())
     }
 
     pub(super) fn start_key_wave(&mut self, wave: ProbeWave) -> VortexResult<WaveExecState> {
@@ -736,7 +729,7 @@ impl Probe {
         let key_col_mask = ColMask::from_indices(ks.key_cols.clone());
 
         let mut tasks: Vec<KeyChunkTask> = Vec::new();
-        let mut reqs: Vec<(IoRequest, CacheTier)> = Vec::new();
+        let mut wave = Projections::default();
 
         for fi in 0..self.files.len() {
             for ci in self.files[fi].physical_order() {
@@ -766,14 +759,10 @@ impl Probe {
                     continue;
                 }
 
-                collect_tiered_reads(
-                    &chunk.plan,
-                    &live_cand_rows,
-                    &key_col_mask,
-                    false,
-                    &mut reqs,
-                )?;
+                let projection =
+                    wave.bind(&chunk.plan, &live_cand_rows, &key_col_mask, &self.io_scope)?;
                 tasks.push(KeyChunkTask {
+                    projection,
                     file_idx: fi,
                     chunk_idx: ci,
                     candidates: cands,
@@ -782,150 +771,18 @@ impl Probe {
             }
         }
 
-        let (batch, targets, cached_entries) = self.submit_cached_reads(reqs);
         Ok(WaveExecState::FetchingKeyColumns {
             wave_len,
             tasks,
-            batch,
-            targets,
-            cached_entries,
+            wave,
         })
-    }
-
-    fn submit_cached_reads(
-        &mut self,
-        reqs: Vec<(IoRequest, CacheTier)>,
-    ) -> (Option<ReadBatch>, CachedChunkReadList, BufferedEntries) {
-        let mut seen: FxHashMap<ReadTarget, CacheTier> = FxHashMap::default();
-        for (req, tier) in reqs {
-            if matches!(req.intent, IoIntent::Prefetch) {
-                continue;
-            }
-            seen.entry(req.target)
-                .and_modify(|cur| {
-                    if matches!(tier, CacheTier::Pinned(_)) {
-                        *cur = tier;
-                    }
-                })
-                .or_insert(tier);
-        }
-
-        let unique: CachedChunkReadList = seen.into_iter().collect();
-        let mut cached_entries = Vec::with_capacity(unique.len());
-        let mut misses = Vec::new();
-
-        if self.cache.is_disabled() {
-            misses = unique;
-        } else {
-            self.cache
-                .partition_batch(unique, &mut cached_entries, &mut misses);
-        }
-
-        if misses.is_empty() {
-            return (None, Vec::new(), cached_entries);
-        }
-
-        misses.sort_unstable_by_key(|(t, _)| {
-            let off = match t.read {
-                ByteRead::Range { offset, .. } => offset,
-                ByteRead::Suffix { .. } => u64::MAX,
-            };
-            (t.object.0, off)
-        });
-
-        self.stats.io_targets_fetched += misses.len() as u64;
-        let mut builder = ReadBatchBuilder::with_capacity(misses.len());
-        for (target, _) in &misses {
-            builder.add_fetch(*target);
-        }
-        let batch = self.io_session.submit_batch(builder, Priority::Demand);
-        self.io_scope.flush(&mut self.io_session);
-        (Some(batch), misses, cached_entries)
-    }
-
-    fn poll_or_merge_io(
-        &mut self,
-        batch_opt: Option<ReadBatch>,
-        targets: &[(ReadTarget, CacheTier)],
-        mut cached_entries: BufferedEntries,
-    ) -> VortexResult<PollIoOutcome> {
-        let Some(batch) = batch_opt else {
-            return Ok(Ok(ReadBuffers::from_entries(cached_entries)));
-        };
-        match batch.poll() {
-            ReadBatchStep::Ready(res) => {
-                let handles = res.map_err(|e| vortex_err!("{e}"))?;
-                if self.cache.is_disabled() {
-                    cached_entries.reserve(handles.len());
-                    for ((target, _), handle) in targets.iter().zip(handles) {
-                        cached_entries.push((*target, handle));
-                    }
-                } else {
-                    let mut to_insert = Vec::with_capacity(handles.len());
-                    cached_entries.reserve(handles.len());
-                    for ((target, tier), handle) in targets.iter().zip(handles) {
-                        let weight = handle.len().max(1);
-                        to_insert.push((*target, handle.clone(), weight, *tier));
-                        cached_entries.push((*target, handle));
-                    }
-                    self.cache.insert_batch(to_insert);
-                }
-                Ok(Ok(ReadBuffers::from_entries(cached_entries)))
-            }
-            ReadBatchStep::Blocked(waiter) => Ok(Err((batch, cached_entries, waiter))),
-        }
-    }
-}
-
-struct ScatterChunkSpec<'a> {
-    file_idx: usize,
-    chunk_idx: usize,
-    rows: RowSet,
-    mappings: &'a [(u64, u32)],
-}
-
-impl Probe {
-    fn finish_row_id_wave(
-        &mut self,
-        wave_len: usize,
-        tasks: &[RowIdChunkTask],
-        bufs: &ReadBuffers,
-    ) -> VortexResult<ProbeBatch> {
-        let chunk_specs: Vec<ScatterChunkSpec<'_>> = tasks
-            .iter()
-            .map(|t| ScatterChunkSpec {
-                file_idx: t.file_idx,
-                chunk_idx: t.chunk_idx,
-                rows: t.unique_local_rows.clone(),
-                mappings: t.req_mappings.as_slice(),
-            })
-            .collect();
-        self.decode_and_scatter(wave_len, &chunk_specs, bufs)
-    }
-
-    fn finish_key_wave(
-        &mut self,
-        wave_len: usize,
-        matches: &[MatchedKeyChunk],
-        bufs: &ReadBuffers,
-    ) -> VortexResult<ProbeBatch> {
-        let chunk_specs: Vec<ScatterChunkSpec<'_>> = matches
-            .iter()
-            .map(|m| ScatterChunkSpec {
-                file_idx: m.file_idx,
-                chunk_idx: m.chunk_idx,
-                rows: RowSet::from_sorted_unique_indices(m.unique_local_rows.clone()),
-                mappings: m.req_mappings.as_slice(),
-            })
-            .collect();
-        self.decode_and_scatter(wave_len, &chunk_specs, bufs)
     }
 
     fn decode_and_scatter(
         &mut self,
         wave_len: usize,
-        chunk_specs: &[ScatterChunkSpec<'_>],
-        bufs: &ReadBuffers,
+        chunk_specs: &[Payload],
+        wave: &mut Projections,
     ) -> VortexResult<ProbeBatch> {
         let mut chunk_arrays: Vec<ArrayRef> = Vec::with_capacity(chunk_specs.len());
         let mut scatter_pairs: Vec<(u32, u64)> = Vec::with_capacity(wave_len);
@@ -936,16 +793,15 @@ impl Probe {
             if spec.rows.is_empty() {
                 continue;
             }
-            self.col_cache.clear();
             let decoded =
-                self.decode_chunk_projected(spec.file_idx, spec.chunk_idx, &spec.rows, bufs)?;
+                wave.decode(spec.projection, &self.canonical_slots, &mut self.exec_ctx)?;
             let decoded_len = u64::try_from(decoded.len()).unwrap_or(0);
 
             let mappings_sorted = spec.mappings.windows(2).all(|w| w[0].0 <= w[1].0);
             if mappings_sorted {
                 let mut cur_local: Option<u64> = None;
                 let mut cur_pos: u64 = 0;
-                for &(local_r, req_idx) in spec.mappings {
+                for &(local_r, req_idx) in &spec.mappings {
                     match cur_local {
                         None => {
                             cur_local = Some(local_r);
@@ -965,7 +821,7 @@ impl Probe {
                 }
             } else {
                 let unique_ordinals = expand_row_set_ordinals(&spec.rows);
-                for &(local_r, req_idx) in spec.mappings {
+                for &(local_r, req_idx) in &spec.mappings {
                     if let Ok(pos) = unique_ordinals.binary_search(&local_r) {
                         let global_pos = concat_offset + (pos as u64);
                         scatter_pairs.push((req_idx, global_pos));

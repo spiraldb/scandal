@@ -32,7 +32,7 @@ use std::task::Poll;
 
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{PrimitiveArray, RunEnd, StructArray, VarBinViewArray};
+use vortex_array::arrays::{DictArray, PrimitiveArray, RunEnd, StructArray, VarBinViewArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::session::DTypeSession;
@@ -985,20 +985,7 @@ fn semi_join_vortex_dict_runend_and_descending_sort_order() -> VortexResult<()> 
         n_rows,
         Validity::NonNullable,
     )?;
-    let sess_re = session.clone();
-    let desc_bytes = vx_block_on(|handle| async move {
-        let sess_re = sess_re.with_handle(handle);
-        let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
-        let strategy = Arc::new(TableStrategy::new(Arc::clone(&flat), flat));
-        let mut out = ByteBufferMut::empty();
-        sess_re
-            .write_options()
-            .disable_editions()
-            .with_strategy(strategy)
-            .write(&mut out, st_desc.into_array().to_array_stream())
-            .await?;
-        Ok::<ByteBuffer, VortexError>(out.freeze())
-    })?;
+    let desc_bytes = write_flat(&session, st_desc)?;
     let desc_order = SortOrder {
         direction: SortDirection::Descending,
         nulls: NullsOrder::Last,
@@ -1197,5 +1184,68 @@ fn semi_join_composite_vortex_row_zone_gallop_and_anti_join() -> VortexResult<()
     let total_ex_rows: usize = ex_batches.iter().map(ArrayRef::len).sum();
     assert_eq!(total_ex_rows, 510);
     assert_eq!(sj_ex.stats().zones_skipped, 2);
+    Ok(())
+}
+
+fn write_flat(session: &VortexSession, st_desc: StructArray) -> VortexResult<ByteBuffer> {
+    let sess_re = session.clone();
+    vx_block_on(|handle| async move {
+        let sess_re = sess_re.with_handle(handle);
+        let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+        let strategy = Arc::new(TableStrategy::new(Arc::clone(&flat), flat));
+        let mut out = ByteBufferMut::empty();
+        sess_re
+            .write_options()
+            .disable_editions()
+            .with_strategy(strategy)
+            .write(&mut out, st_desc.into_array().to_array_stream())
+            .await?;
+        Ok::<ByteBuffer, VortexError>(out.freeze())
+    })
+}
+
+#[test]
+fn sorted_u32_falls_back_for_encoded_leaves() -> VortexResult<()> {
+    let session = make_vortex_session();
+    let mut ctx = session.create_execution_ctx();
+    let runs = RunEnd::encode(
+        PrimitiveArray::from_iter([1u32, 4, 4, 7, u32::MAX]).into_array(),
+        &mut ctx,
+    )?
+    .into_array();
+    let dict = DictArray::try_new(
+        PrimitiveArray::from_iter([1u8, 2, 2, 0, 3]).into_array(),
+        PrimitiveArray::from_iter([7u32, 1, 4, u32::MAX]).into_array(),
+    )?
+    .into_array();
+    for encoded in [runs, dict] {
+        let table = StructArray::try_new(
+            FieldNames::from(["key", "tag"]),
+            vec![encoded, PrimitiveArray::from_iter(0i64..5).into_array()],
+            5,
+            Validity::NonNullable,
+        )?;
+        let bytes = write_flat(&session, table)?;
+        let (scheduler, file, _) = open_vortex_uncoalesced(&session, &bytes, Some(5))?;
+        let mut join = SemiJoin::open(
+            file.plan_on(&scheduler)?,
+            FieldId(0),
+            ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
+            SortOrder::ascending_sql(),
+            SemiJoinOrderMode::KeyOrdered,
+            scheduler,
+        );
+        let (batches, _, _) = run_semi_join_batches(&mut join, &[vec![4u32, 5, u32::MAX]], &bytes)?;
+        let mut tags = Vec::new();
+        for batch in batches {
+            let fields = batch.execute::<StructArray>(&mut ctx)?;
+            let tag = fields
+                .unmasked_field(1)
+                .clone()
+                .execute::<PrimitiveArray>(&mut ctx)?;
+            tags.extend_from_slice(tag.as_slice::<i64>());
+        }
+        assert_eq!(tags, [1, 2, 4]);
+    }
     Ok(())
 }

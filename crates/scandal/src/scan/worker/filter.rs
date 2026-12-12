@@ -414,12 +414,13 @@ impl Worker {
                     };
                     let top_col = resolved_path.top_field_id;
                     let top_cached = state
+                        .selection
                         .col_cache
                         .get(bp.slot_for_field_id(top_col), &active_rows)
                         .is_some();
                     let path_cached = bp
                         .slot_for_path(cand_path)
-                        .is_some_and(|s| state.col_cache.has(s, &active_rows));
+                        .is_some_and(|s| state.selection.col_cache.has(s, &active_rows));
                     if let DictPathPushdownEligibility::Eligible(target_path) = elig
                         && &target_path == cand_path
                         && filter_fields[0].0 == top_col
@@ -521,7 +522,12 @@ impl Worker {
                     if let Some(full_rs) = &full_rows {
                         col_needs_full.push(true);
                         let slot = bp.slot_for_field_id(*id);
-                        if state.col_cache.get_full(slot, morsel_rows).is_none() {
+                        if state
+                            .selection
+                            .col_cache
+                            .get_full(slot, morsel_rows)
+                            .is_none()
+                        {
                             let field_plan_path = PlanPath::root_field(id.0);
                             state.collect_reads_at_plan_path(
                                 &self.planner.request.blueprint,
@@ -555,8 +561,8 @@ impl Worker {
                     col_needs_full.push(read_full);
                     let target_rows = if read_full { &active_rows } else { &eval_rows };
                     let slot = bp.slot_for_field_id(*id);
-                    if !state.col_cache.has(slot, target_rows)
-                        && (!is_partial || !state.col_cache.has(slot, &active_rows))
+                    if !state.selection.col_cache.has(slot, target_rows)
+                        && (!is_partial || !state.selection.col_cache.has(slot, &active_rows))
                     {
                         let field_plan_path = PlanPath::root_field(id.0);
                         state.collect_reads_at_plan_path(
@@ -621,8 +627,8 @@ impl Worker {
                 {
                     let target_rows = if read_full { &active_rows } else { &eval_rows };
                     let slot = bp.slot_for_field_id(*id);
-                    if !state.col_cache.has(slot, target_rows)
-                        && (!is_partial || !state.col_cache.has(slot, &active_rows))
+                    if !state.selection.col_cache.has(slot, target_rows)
+                        && (!is_partial || !state.selection.col_cache.has(slot, &active_rows))
                         && state.has_ready_unresolved_lists_at_plan_path(
                             &self.planner.request.blueprint,
                             child,

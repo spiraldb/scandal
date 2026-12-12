@@ -5,7 +5,10 @@
 //! - **`random`** ([`Probe`] / [`RandomProbe`]): Streaming / unsorted point-lookup waves (`_row_id`
 //!   & composite keys), scan-resistant `S3FifoCache` pinning, and cluster-affinity [`ProbeRouter`].
 
+mod projection;
 pub mod random;
+mod reads;
+mod search;
 pub mod sorted;
 
 pub use random::{

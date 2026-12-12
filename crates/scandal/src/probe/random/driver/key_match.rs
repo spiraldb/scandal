@@ -12,8 +12,10 @@ use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::kernel::{SortDirection, SortOrder};
-use crate::plan::{FieldId, FieldMaskOps, KeySlice, LeafNode, Plan, ReadBuffers, RowSet};
+use crate::plan::{FieldId, KeySlice, RowSet};
+use crate::probe::projection::{Projections, logical_keys};
 use crate::probe::random::batch::CompositeKey;
+use crate::probe::search::Search;
 
 use super::{ChunkDesc, KeyChunkTask, MatchedKeyChunk, Probe};
 
@@ -23,7 +25,7 @@ impl Probe {
     pub(super) fn evaluate_key_tasks(
         &mut self,
         tasks: &[KeyChunkTask],
-        bufs: &ReadBuffers,
+        wave: &mut Projections,
     ) -> VortexResult<Vec<MatchedKeyChunk>> {
         let Some(ks) = self.key_schema.clone() else {
             vortex_bail!("missing KeySchema");
@@ -32,39 +34,29 @@ impl Probe {
 
         for task in tasks {
             let chunk_plan = Arc::clone(&self.files[task.file_idx].chunks[task.chunk_idx].plan);
-            let chunk_rows = self.files[task.file_idx].chunks[task.chunk_idx]
-                .local_range
-                .end
-                .saturating_sub(
-                    self.files[task.file_idx].chunks[task.chunk_idx]
-                        .local_range
-                        .start,
-                );
             let primary_col = ks.key_cols[0];
 
             let mut narrowed_rows = task.candidate_rows.clone();
             if let Some(sort_order) = ks.primary_sort
-                && let Some(leaf_hits) = try_probe_sorted_primary_leaf(
-                    &chunk_plan,
-                    primary_col,
-                    &task.candidates,
-                    sort_order,
-                    bufs,
-                )?
+                && let Some(search) = wave.search(task.projection, primary_col)?
+                && let Some(bounded) =
+                    try_probe_sorted_primary(&search, &task.candidates, sort_order)?
             {
-                let bounded = leaf_hits.intersect(&RowSet::from_range(0..chunk_rows));
-                narrowed_rows = narrowed_rows.intersect(&bounded);
-                if narrowed_rows.is_empty() {
+                if bounded.is_empty() {
                     continue;
+                }
+                if wave.narrow(task.projection, &bounded)? {
+                    narrowed_rows = bounded;
                 }
             }
 
-            self.col_cache.clear();
-            let decoded_key_cols =
-                self.decode_selected_columns(&chunk_plan, &narrowed_rows, &ks.key_cols, bufs)?;
-            if decoded_key_cols.is_empty() {
-                continue;
-            }
+            let batch = wave.decode(task.projection, &self.canonical_slots, &mut self.exec_ctx)?;
+            let decoded_key_cols = logical_keys(
+                batch,
+                &chunk_plan,
+                ks.key_cols.iter().copied(),
+                &mut self.exec_ctx,
+            )?;
 
             let local_ordinals = expand_row_set_ordinals(&narrowed_rows);
             if local_ordinals.is_empty() {
@@ -75,6 +67,7 @@ impl Probe {
                 &decoded_key_cols,
                 &local_ordinals,
                 &task.candidates,
+                ks.primary_sort.unwrap_or_else(SortOrder::ascending_sql),
                 &mut self.exec_ctx,
             )?;
             if matches_in_chunk.is_empty() {
@@ -93,7 +86,7 @@ impl Probe {
             matched_chunks.push(MatchedKeyChunk {
                 file_idx: task.file_idx,
                 chunk_idx: task.chunk_idx,
-                unique_local_rows: unique_rows,
+                unique_local_rows: RowSet::from_sorted_unique_indices(unique_rows),
                 req_mappings: matches_in_chunk,
             });
         }
@@ -205,17 +198,11 @@ fn key_might_exist_in_zone(
     true
 }
 
-fn try_probe_sorted_primary_leaf(
-    plan: &Plan,
-    primary_col: FieldId,
+fn try_probe_sorted_primary(
+    search: &Search<'_>,
     candidates: &[(u32, CompositeKey)],
     order: SortOrder,
-    bufs: &ReadBuffers,
 ) -> VortexResult<Option<RowSet>> {
-    let Some(leaf) = find_col_leaf(plan, primary_col)? else {
-        return Ok(None);
-    };
-
     let mut scalar_keys: Vec<&Scalar> = Vec::with_capacity(candidates.len());
     for (_, ck) in candidates {
         let Some(first) = ck.fields().first() else {
@@ -232,7 +219,7 @@ fn try_probe_sorted_primary_leaf(
     let mut encoded = Vec::with_capacity(scalar_keys.len() * 8);
     let mut encoded_count = 0usize;
     for s in scalar_keys {
-        if !encode_scalar_key_le(s, leaf.dtype(), &mut encoded) {
+        if !encode_scalar_key_le(s, search.plan.dtype(), &mut encoded) {
             return Ok(None);
         }
         encoded_count += 1;
@@ -245,32 +232,17 @@ fn try_probe_sorted_primary_leaf(
         data: &encoded,
         len: encoded_count,
     };
-    match leaf.probe_sorted(&key_slice, &order, bufs) {
-        Some(res) => res.map(Some),
-        None => Ok(None),
-    }
-}
-
-fn find_col_leaf(plan: &Plan, col: FieldId) -> VortexResult<Option<Arc<dyn LeafNode>>> {
-    match plan {
-        Plan::Leaf(l) => Ok(Some(Arc::clone(l))),
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => find_col_leaf(data, col),
-        Plan::Struct { fields, .. } => {
-            let masks = FieldMaskOps::from_field_indices(fields.dtype(), &[col.0]);
-            let mut v = fields.fields(&masks)?;
-            let Some((_, child)) = v.pop() else {
-                return Ok(None);
-            };
-            find_col_leaf(&child, FieldId(0))
-        }
-        _ => Ok(None),
-    }
+    search.probe(&key_slice, &order)
 }
 
 fn cmp_probe_scalars(a: &Scalar, b: &Scalar, order: SortOrder) -> Ordering {
-    if let (Some(da), Some(db)) = (DynamicValue::from_scalar(a), DynamicValue::from_scalar(b))
-        && let Some(ord) = da.partial_cmp_value(&db)
-    {
+    let (Some(da), Some(db)) = (DynamicValue::from_scalar(a), DynamicValue::from_scalar(b)) else {
+        return Ordering::Equal;
+    };
+    if let (DynamicValue::F64Bits(a), DynamicValue::F64Bits(b)) = (&da, &db) {
+        return order.cmp_f64_order(f64::from_bits(*a), f64::from_bits(*b));
+    }
+    if let Some(ord) = da.partial_cmp_value(&db) {
         return match order.direction {
             SortDirection::Ascending => ord,
             SortDirection::Descending => ord.reverse(),
@@ -349,6 +321,7 @@ fn match_decoded_keys_to_requests(
     decoded_cols: &[ArrayRef],
     local_ordinals: &[u64],
     candidates: &[(u32, CompositeKey)],
+    primary: SortOrder,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Vec<(u64, u32)>> {
     let nrows = local_ordinals.len();
@@ -366,8 +339,13 @@ fn match_decoded_keys_to_requests(
     for (req_idx, ck) in candidates {
         let mut dyn_fields = Vec::with_capacity(ncols);
         let mut valid_key = true;
-        for f in ck.fields().iter().take(ncols) {
-            if let Some(dv) = DynamicValue::from_scalar(f) {
+        for (pos, f) in ck.fields().iter().enumerate() {
+            let equality = if pos == 0 {
+                primary
+            } else {
+                SortOrder::ascending_sql()
+            };
+            if let Some(dv) = DynamicValue::key(f, equality) {
                 dyn_fields.push(dv);
             } else {
                 valid_key = false;
@@ -390,7 +368,7 @@ fn match_decoded_keys_to_requests(
     let mut out = Vec::new();
     for (row_pos, &local_ord) in local_ordinals.iter().enumerate() {
         let s0 = canon_cols[0].execute_scalar(row_pos, ctx)?;
-        let Some(dv0) = DynamicValue::from_scalar(&s0) else {
+        let Some(dv0) = DynamicValue::key(&s0, primary) else {
             continue;
         };
         let Some(bucket) = key_index.get(&dv0) else {
@@ -408,7 +386,7 @@ fn match_decoded_keys_to_requests(
                 let mut all_non_null = true;
                 for c in &canon_cols[1..] {
                     let sc = c.execute_scalar(row_pos, ctx)?;
-                    if let Some(dv) = DynamicValue::from_scalar(&sc) {
+                    if let Some(dv) = DynamicValue::key(&sc, SortOrder::ascending_sql()) {
                         tail.push(dv);
                     } else {
                         all_non_null = false;
@@ -476,8 +454,41 @@ pub(super) fn shift_row_set_left(rows: &RowSet, offset: u64) -> RowSet {
     RowSet::from_sorted_disjoint_runs(runs)
 }
 
+/// The comparison domains supported by DynamicValue. A null-only column
+/// does not constrain the type used by non-null partitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeyType {
+    Null,
+    Signed,
+    Unsigned,
+    Float,
+    Bool,
+    Utf8,
+    Binary,
+}
+
+impl KeyType {
+    pub(super) fn check(self, dtype: &DType) -> VortexResult<Self> {
+        let actual = match dtype {
+            DType::Null => return Ok(self),
+            DType::Primitive(PType::I8 | PType::I16 | PType::I32 | PType::I64, _) => Self::Signed,
+            DType::Primitive(PType::U8 | PType::U16 | PType::U32 | PType::U64, _) => Self::Unsigned,
+            DType::Primitive(PType::F16 | PType::F32 | PType::F64, _) => Self::Float,
+            DType::Bool(_) => Self::Bool,
+            DType::Utf8(_) => Self::Utf8,
+            DType::Binary(_) => Self::Binary,
+            _ => vortex_bail!("unsupported point key type {dtype}"),
+        };
+        if self != Self::Null && self != actual {
+            vortex_bail!("expected {self:?} point key, got {dtype}");
+        }
+        Ok(actual)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum DynamicValue {
+    Null,
     I64(i64),
     U64(u64),
     F64Bits(u64),
@@ -487,6 +498,18 @@ enum DynamicValue {
 }
 
 impl DynamicValue {
+    fn key(s: &Scalar, order: SortOrder) -> Option<Self> {
+        if s.is_null() {
+            return order.null_eq.then_some(Self::Null);
+        }
+        match Self::from_scalar(s)? {
+            Self::F64Bits(bits) if f64::from_bits(bits).is_nan() => {
+                order.nan_eq.then_some(Self::F64Bits(f64::NAN.to_bits()))
+            }
+            value => Some(value),
+        }
+    }
+
     fn from_scalar(s: &Scalar) -> Option<Self> {
         if s.is_null() {
             return None;

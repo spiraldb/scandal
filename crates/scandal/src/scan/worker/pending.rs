@@ -232,7 +232,7 @@ impl Worker {
                             Poll::Ready(Err(e)) => return Err(e),
                             Poll::Ready(Ok(arr)) => {
                                 let (key, _) = tasks.swap_remove(i);
-                                state.nested_cache.push((key, arr));
+                                state.selection.insert_nested(key, arr);
                                 any_ready = true;
                             }
                             Poll::Pending => {

@@ -171,9 +171,10 @@ pub extern "C" fn scandal_probe_row_ids(
                             })?;
                         batches.push(RecordBatch::from(struct_arr));
                     }
-                    PointProbeProgress::Blocked(_) => {
+                    PointProbeProgress::Blocked(waiter) => {
                         let completed = p.io_driver.drive_sync(&p.scheduler, 64);
-                        if completed == 0 {
+                        // A deferred decoder may have woken itself during the poll.
+                        if completed == 0 && !waiter.has_advanced() {
                             return Err((
                                 ScandalStatus::Internal,
                                 "probe stalled with no pending I/O".to_owned(),

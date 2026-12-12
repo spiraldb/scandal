@@ -2,7 +2,6 @@
 //! `(min, max)` zone-bound extraction) for [`Probe`].
 
 use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
 
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
@@ -17,33 +16,10 @@ use crate::plan::{
     RowSet, ZoneBounds, ZoneSelection,
 };
 use crate::probe::random::batch::ProbeWave;
-use crate::sync::{WaitQueue, Waiter};
 
 use super::decode::unwrap_top_struct;
 use super::key_match::{shift_row_set_left, shift_row_set_right, surviving_arg_from};
 use super::{Probe, WaveExecState};
-
-/// A probe waits for its prerequisite even when the scheduler has no more reads to issue.
-#[derive(Debug, Default)]
-pub(super) struct PrereqWake(WaitQueue);
-
-impl Wake for PrereqWake {
-    fn wake(self: Arc<Self>) {
-        self.0.notify_all();
-    }
-}
-
-impl PrereqWake {
-    pub(super) fn poll<T: Send + 'static>(
-        self: &Arc<Self>,
-        task: &mut NodeTask<T>,
-    ) -> (Poll<T>, Waiter) {
-        // Snapshot before polling so even a wake during poll is visible to Waiter::register.
-        let waiter = self.0.waiter();
-        let waker = Waker::from(Arc::clone(self));
-        (task.poll(&mut Context::from_waker(&waker)), waiter)
-    }
-}
 
 #[derive(Debug)]
 struct PerColumnStructZoneSource {

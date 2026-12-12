@@ -1,13 +1,12 @@
 //! Prepare lease read batches, speculative list reads and coalescing hints.
 
-mod batch;
 #[cfg(test)]
 mod tests;
 
 use super::*;
+pub(super) use crate::io::ReadDependencies;
 use crate::io::scheduler::ReadAhead;
 use crate::scan::planner::fields::FieldDemand;
-pub(super) use batch::ReadDependencies;
 
 impl Worker {
     pub(super) fn maybe_append_speculative_list_reads(

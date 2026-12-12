@@ -11,7 +11,6 @@ use vortex_mask::Mask;
 use crate::cache::CacheKey;
 use crate::compile::Blueprint;
 use crate::io::{IoRequest, scheduler::ReadAhead};
-use crate::morsel::ColumnCache;
 use crate::plan::{
     ColMask, Field, FieldId, FieldMask, FieldMaskOps, LeafNode, NestedNode, PinnedArcKey, Plan,
     ReadBuffers, RowSet, ShareId,
@@ -21,8 +20,9 @@ use crate::scan::frontier::{Lease, SatisfactionVec};
 use crate::scan::unnest::UnnestResume;
 use crate::sync::SpanGuard;
 
+use super::SelectionState;
 use super::fields::ProjectedFields;
-use super::lists::{ListMetadata, ResolvedList};
+use super::lists::ListMetadata;
 use super::preview::preview_elements;
 use super::{dtype_contains_list, masks_for_plan, step_list_element_masks};
 
@@ -59,6 +59,31 @@ pub(crate) enum PlanStep {
 pub(crate) struct PlanPath(SmallVec<[PlanStep; 4]>);
 
 impl PlanPath {
+    pub(crate) fn in_list(&self) -> bool {
+        self.0.iter().any(|step| {
+            matches!(
+                step,
+                PlanStep::ListOffsets
+                    | PlanStep::ListSizes
+                    | PlanStep::ListValidity
+                    | PlanStep::ListElements
+            )
+        })
+    }
+
+    pub(crate) fn in_list_metadata(&self) -> bool {
+        self.0.iter().any(|step| {
+            matches!(
+                step,
+                PlanStep::ListOffsets | PlanStep::ListSizes | PlanStep::ListValidity
+            )
+        })
+    }
+
+    pub(crate) fn in_dictionary(&self) -> bool {
+        self.0.contains(&PlanStep::DictValues)
+    }
+
     #[inline]
     #[must_use]
     pub(crate) fn root() -> Self {
@@ -236,9 +261,7 @@ pub(crate) struct LeaseState {
     pub(crate) aggregate_inputs: Option<Box<super::AggregateInputs>>,
     pub(crate) satisfaction: SatisfactionVec,
     pub(crate) span_guard: Option<SpanGuard<DeliveryBatch>>,
-    pub(crate) col_cache: ColumnCache,
-    pub(crate) nested_cache: Vec<(NestedCacheKey, ArrayRef)>,
-    list_resolved: FxHashMap<PlanPath, Vec<(RowSet, ResolvedList)>>,
+    pub(crate) selection: SelectionState,
     pub(crate) evaluated_col_evidence: FxHashSet<(usize, FieldPath, u64)>,
     pub(crate) unnest_resume: Option<UnnestResume>,
     pub(crate) pending_unnest_subpages: Vec<ArrayRef>,
@@ -264,9 +287,7 @@ impl LeaseState {
             lease,
             satisfaction,
             span_guard: None,
-            col_cache: ColumnCache::new(),
-            nested_cache: Vec::new(),
-            list_resolved: FxHashMap::default(),
+            selection: SelectionState::default(),
             evaluated_col_evidence: FxHashSet::default(),
             unnest_resume: None,
             pending_unnest_subpages: Vec::new(),
@@ -292,34 +313,7 @@ impl LeaseState {
     /// Physical selections and nested values are valid for a single output
     /// page. A split parent can have many pages within one lease.
     pub(crate) fn finish_unnest_page(&mut self) {
-        self.nested_cache.clear();
-        self.list_resolved.clear();
-    }
-
-    #[inline]
-    pub(crate) fn get_resolved_list(
-        &self,
-        plan_path: &PlanPath,
-        rows: &RowSet,
-    ) -> Option<&ResolvedList> {
-        self.list_resolved
-            .get(plan_path)
-            .and_then(|entries| entries.iter().find(|(r, _)| r == rows).map(|(_, v)| v))
-    }
-
-    #[inline]
-    pub(crate) fn insert_resolved_list(
-        &mut self,
-        plan_path: PlanPath,
-        rows: RowSet,
-        resolved: ResolvedList,
-    ) {
-        let entries = self.list_resolved.entry(plan_path).or_default();
-        if let Some((_, existing)) = entries.iter_mut().find(|(r, _)| r == &rows) {
-            *existing = resolved;
-        } else {
-            entries.push((rows, resolved));
-        }
+        self.selection.finish_page();
     }
 
     pub(crate) fn collect_reads(
@@ -393,155 +387,8 @@ impl LeaseState {
         cur_path: Option<&FieldPath>,
         out: &mut Vec<IoRequest>,
     ) -> VortexResult<()> {
-        let is_root = cur_path.is_some_and(FieldPath::is_root);
-        match plan {
-            Plan::Leaf(leaf) => {
-                let cached = is_root
-                    && self
-                        .col_cache
-                        .get(blueprint.slot_for_field_id(FieldId(0)), rows)
-                        .is_some();
-                if !cached {
-                    Self::collect_leaf_reads_masked(leaf.as_ref(), rows, masks, out);
-                }
-                Ok(())
-            }
-            Plan::Struct { fields, row_count } => {
-                let projected = ProjectedFields::resolve(
-                    fields.as_ref(),
-                    *row_count,
-                    masks,
-                    cur_path,
-                    blueprint,
-                )?;
-                for group in &projected.groups {
-                    if group.fields.iter().all(|field| {
-                        field
-                            .slot
-                            .is_some_and(|slot| self.col_cache.has(slot, rows))
-                    }) {
-                        continue;
-                    }
-                    self.collect_reads_at_plan_path(
-                        blueprint,
-                        &group.plan,
-                        rows,
-                        &[FieldMask::All],
-                        &plan_path.push(group.step),
-                        None,
-                        out,
-                    )?;
-                }
-                for (index, child) in &projected.singles {
-                    let field = projected.field(*index)?;
-                    if field
-                        .slot
-                        .is_some_and(|slot| self.col_cache.has(slot, rows))
-                    {
-                        continue;
-                    }
-                    self.collect_reads_at_plan_path(
-                        blueprint,
-                        child,
-                        rows,
-                        &field.masks,
-                        &plan_path.push(field.step()),
-                        field.path.as_ref(),
-                        out,
-                    )?;
-                }
-                if let Some(val_plan) = fields.validity()? {
-                    let val_plan_path = plan_path.push(PlanStep::StructValidity);
-                    self.collect_reads_at_plan_path(
-                        blueprint,
-                        &val_plan,
-                        rows,
-                        &[FieldMask::All],
-                        &val_plan_path,
-                        None,
-                        out,
-                    )?;
-                }
-                Ok(())
-            }
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => self
-                .collect_reads_at_plan_path(blueprint, data, rows, masks, plan_path, cur_path, out),
-            Plan::RowSequence(seq) => {
-                for part in seq.selected(rows) {
-                    let part = part?;
-                    let child = part.materialize(None)?;
-                    self.collect_reads_at_plan_path(
-                        blueprint,
-                        &child,
-                        &part.rows,
-                        masks,
-                        &plan_path.push(PlanStep::Child(part.index)),
-                        cur_path,
-                        out,
-                    )?;
-                }
-                Ok(())
-            }
-            Plan::Dict { codes, values, .. } => {
-                if masks.is_empty() {
-                    return Ok(());
-                }
-                let codes_path = plan_path.push(PlanStep::DictCodes);
-                self.collect_reads_at_plan_path(
-                    blueprint,
-                    codes,
-                    rows,
-                    &[FieldMask::All],
-                    &codes_path,
-                    None,
-                    out,
-                )?;
-                let val_rows = values.dictionary_value_rows()?;
-                let values_path = plan_path.push(PlanStep::DictValues);
-                self.collect_reads_at_plan_path(
-                    blueprint,
-                    values,
-                    &val_rows,
-                    masks,
-                    &values_path,
-                    None,
-                    out,
-                )
-            }
-            Plan::List {
-                row_count,
-                mapping,
-                elements,
-                validity,
-                ..
-            } => {
-                if masks.is_empty() || rows.is_empty() {
-                    return Ok(());
-                }
-                if let Some(resolved) = self.get_resolved_list(plan_path, rows) {
-                    if !resolved.elem_rows.is_empty() {
-                        let elem_rows = resolved.elem_rows.clone();
-                        let elem_masks = step_list_element_masks(masks);
-                        let elem_path = plan_path.push(PlanStep::ListElements);
-                        return self.collect_reads_at_plan_path(
-                            blueprint,
-                            elements,
-                            &elem_rows,
-                            &elem_masks,
-                            &elem_path,
-                            None,
-                            out,
-                        );
-                    }
-                    return Ok(());
-                }
-                let selected = mapping.select(rows, *row_count)?;
-                ListMetadata::new(mapping, &selected, validity.as_deref())
-                    .collect(self, blueprint, plan_path, out)?;
-                Ok(())
-            }
-            _ => Ok(()),
-        }
+        self.selection
+            .collect_inputs(Some(blueprint), plan, rows, masks, plan_path, cur_path, out)
     }
 
     /// Collects speculative Wave-1 element read candidates for unresolved [`Plan::List`] nodes
@@ -597,7 +444,7 @@ impl LeaseState {
                     };
                     if is_root && child_masks.iter().any(FieldMask::matches_all) {
                         let slot = blueprint.slot_for_field_id(FieldId(idx));
-                        if self.col_cache.has(slot, rows) {
+                        if self.selection.col_cache.has(slot, rows) {
                             continue;
                         }
                     }
@@ -637,7 +484,7 @@ impl LeaseState {
             } => {
                 let elem_masks = step_list_element_masks(masks);
                 let elem_path = plan_path.push(PlanStep::ListElements);
-                if let Some(resolved) = self.get_resolved_list(plan_path, rows) {
+                if let Some(resolved) = self.selection.get_resolved_list(plan_path, rows) {
                     if !resolved.elem_rows.is_empty() {
                         self.collect_speculative_list_candidates_at_path(
                             blueprint,
@@ -682,154 +529,15 @@ impl LeaseState {
         } else {
             PlanPath::sub_root()
         };
-        self.collect_uncached_nested_at_plan_path(
-            blueprint, plan, rows, masks, &plan_path, is_root, out,
+        self.selection.collect_inputs(
+            Some(blueprint),
+            plan,
+            rows,
+            masks,
+            &plan_path,
+            is_root.then_some(&FieldPath::root()),
+            out,
         )
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn collect_uncached_nested_at_plan_path(
-        &self,
-        blueprint: &Blueprint,
-        plan: &Plan,
-        rows: &RowSet,
-        masks: &[FieldMask],
-        plan_path: &PlanPath,
-        is_root: bool,
-        out: &mut Vec<PendingNestedNode>,
-    ) -> VortexResult<()> {
-        match plan {
-            Plan::Leaf(_) | Plan::Empty { .. } => Ok(()),
-            Plan::Struct { fields, .. } => {
-                let sf_opt = fields.dtype().as_struct_fields_opt();
-                for (idx, child) in fields.fields(masks)? {
-                    let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
-                        Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
-                        None => vec![FieldMask::All],
-                    };
-                    let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                    let slot = blueprint.slot_for_field_id(FieldId(idx));
-                    if !(is_root && is_full_child && self.col_cache.has(slot, rows)) {
-                        let next_plan_path = plan_path.push(PlanStep::Field(idx));
-                        self.collect_uncached_nested_at_plan_path(
-                            blueprint,
-                            &child,
-                            rows,
-                            &child_masks,
-                            &next_plan_path,
-                            false,
-                            out,
-                        )?;
-                    }
-                }
-                if let Some(val_plan) = fields.validity()? {
-                    let val_plan_path = plan_path.push(PlanStep::StructValidity);
-                    self.collect_uncached_nested_at_plan_path(
-                        blueprint,
-                        &val_plan,
-                        rows,
-                        &[FieldMask::All],
-                        &val_plan_path,
-                        false,
-                        out,
-                    )?;
-                }
-                Ok(())
-            }
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => self
-                .collect_uncached_nested_at_plan_path(
-                    blueprint, data, rows, masks, plan_path, is_root, out,
-                ),
-            Plan::RowSequence(seq) => {
-                for part in seq.selected(rows) {
-                    let part = part?;
-                    let child = part.materialize(None)?;
-                    self.collect_uncached_nested_at_plan_path(
-                        blueprint,
-                        &child,
-                        &part.rows,
-                        masks,
-                        &plan_path.push(PlanStep::Child(part.index)),
-                        is_root,
-                        out,
-                    )?;
-                }
-                Ok(())
-            }
-            Plan::Dict { codes, values, .. } => {
-                if masks.is_empty() {
-                    return Ok(());
-                }
-                let codes_path = plan_path.push(PlanStep::DictCodes);
-                self.collect_uncached_nested_at_plan_path(
-                    blueprint,
-                    codes,
-                    rows,
-                    &[FieldMask::All],
-                    &codes_path,
-                    false,
-                    out,
-                )?;
-                let val_rows = values.dictionary_value_rows()?;
-                let values_path = plan_path.push(PlanStep::DictValues);
-                self.collect_uncached_nested_at_plan_path(
-                    blueprint,
-                    values,
-                    &val_rows,
-                    masks,
-                    &values_path,
-                    false,
-                    out,
-                )
-            }
-            Plan::List {
-                row_count,
-                mapping,
-                elements,
-                validity,
-                ..
-            } => {
-                if masks.is_empty() || rows.is_empty() {
-                    return Ok(());
-                }
-                let Some(resolved) = self.get_resolved_list(plan_path, rows) else {
-                    let selected = mapping.select(rows, *row_count)?;
-                    return ListMetadata::new(mapping, &selected, validity.as_deref())
-                        .collect_nested(self, blueprint, plan_path, out);
-                };
-                if !resolved.elem_rows.is_empty() {
-                    let elem_rows = resolved.elem_rows.clone();
-                    let elem_masks = step_list_element_masks(masks);
-                    let elem_path = plan_path.push(PlanStep::ListElements);
-                    return self.collect_uncached_nested_at_plan_path(
-                        blueprint,
-                        elements,
-                        &elem_rows,
-                        &elem_masks,
-                        &elem_path,
-                        false,
-                        out,
-                    );
-                }
-                Ok(())
-            }
-            Plan::Nested(nested) => {
-                let already_cached = self
-                    .nested_cache
-                    .iter()
-                    .any(|((p, r, m), _)| p == plan_path && r == rows && m.as_slice() == masks);
-                if !already_cached {
-                    out.push((
-                        plan_path.clone(),
-                        rows.clone(),
-                        masks.to_vec(),
-                        PinnedArcKey::new(Arc::clone(nested)),
-                    ));
-                }
-                Ok(())
-            }
-            Plan::Lazy(_) => Ok(()),
-        }
     }
 
     /// Returns `true` if `plan` contains at least one unresolved [`Plan::List`] node whose
@@ -874,26 +582,29 @@ impl LeaseState {
                 .has_ready_unresolved_lists_at_plan_path(
                     blueprint, data, rows, masks, plan_path, is_root, bufs,
                 ),
-            Plan::Struct { fields, .. } => {
-                let sf_opt = fields.dtype().as_struct_fields_opt();
-                for (idx, child) in fields.fields(masks)? {
-                    let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
-                        Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
-                        None => vec![FieldMask::All],
-                    };
-                    let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                    if is_root && is_full_child {
-                        let slot = blueprint.slot_for_field_id(FieldId(idx));
-                        if self.col_cache.has(slot, rows) {
-                            continue;
-                        }
+            Plan::Struct { fields, row_count } => {
+                let root = FieldPath::root();
+                let projection = ProjectedFields::resolve(
+                    fields.as_ref(),
+                    *row_count,
+                    masks,
+                    is_root.then_some(&root),
+                    Some(blueprint),
+                )?;
+                for (idx, child) in &projection.singles {
+                    let field = projection.field(*idx)?;
+                    if field
+                        .slot
+                        .is_some_and(|slot| self.selection.col_cache.has(slot, rows))
+                    {
+                        continue;
                     }
-                    let next_plan_path = plan_path.push(PlanStep::Field(idx));
+                    let next_plan_path = plan_path.push(field.step());
                     if self.has_ready_unresolved_lists_at_plan_path(
                         blueprint,
-                        &child,
+                        child,
                         rows,
-                        &child_masks,
+                        &field.masks,
                         &next_plan_path,
                         false,
                         bufs,
@@ -953,7 +664,7 @@ impl LeaseState {
                 validity,
                 ..
             } => {
-                if let Some(existing) = self.get_resolved_list(plan_path, rows) {
+                if let Some(existing) = self.selection.get_resolved_list(plan_path, rows) {
                     if existing.elem_rows.is_empty() {
                         return Ok(false);
                     }
@@ -970,8 +681,12 @@ impl LeaseState {
                     );
                 }
                 let selected = mapping.select(rows, *row_count)?;
-                ListMetadata::new(mapping, &selected, validity.as_deref())
-                    .ready(self, blueprint, plan_path, bufs)
+                ListMetadata::new(mapping, &selected, validity.as_deref()).ready(
+                    &self.selection,
+                    Some(blueprint),
+                    plan_path,
+                    bufs,
+                )
             }
         }
     }

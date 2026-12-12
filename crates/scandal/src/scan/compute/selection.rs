@@ -1,0 +1,340 @@
+//! Physical state for one row selection. It has no scheduler, lease or query lifetime.
+//! A scan can bind field slots. A probe can still use the same physical paths,
+//! including synthesized children and list coordinate changes.
+use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
+use vortex_array::dtype::FieldPath;
+use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_error::VortexResult;
+
+use crate::compile::Blueprint;
+use crate::io::IoRequest;
+use crate::morsel::{CanonicalSlots, ColumnCache};
+use crate::plan::{FieldId, FieldMask, LeafNode, PinnedArcKey, Plan, ReadBuffers, RowSet};
+
+use super::decode::{DecodeBindings, decode_selection};
+use super::fields::ProjectedFields;
+use super::lists::{ListMetadata, ResolvedList, resolve_lists};
+use super::{NestedCacheKey, PendingNestedNode, PlanPath, PlanStep, step_list_element_masks};
+
+/// Consumers select which physical dependencies to retain during one traversal.
+pub(crate) trait SelectionInputs {
+    fn leaf(&mut self, _leaf: &dyn LeafNode, _rows: &RowSet, _path: &PlanPath) {}
+    fn nested(&mut self, _node: impl FnOnce() -> PendingNestedNode) {}
+    fn unresolved_list(&mut self) {}
+}
+
+impl SelectionInputs for Vec<IoRequest> {
+    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) {
+        leaf.reads(rows, self);
+    }
+}
+
+impl SelectionInputs for Vec<PendingNestedNode> {
+    fn nested(&mut self, node: impl FnOnce() -> PendingNestedNode) {
+        self.push(node());
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SelectionState {
+    pub(crate) col_cache: ColumnCache,
+    nested_cache: FxHashMap<PlanPath, Vec<(RowSet, Vec<FieldMask>, ArrayRef)>>,
+    list_resolved: FxHashMap<PlanPath, Vec<(RowSet, ResolvedList)>>,
+}
+
+impl SelectionState {
+    /// A column can be searched directly only if it is independently
+    /// readable. Values hidden by parent validity need not be ordered.
+    pub(crate) fn direct_column(
+        plan: &Arc<Plan>,
+        masks: &[FieldMask],
+        col: FieldId,
+    ) -> VortexResult<Option<Arc<Plan>>> {
+        match plan.as_ref() {
+            Plan::Leaf(_) | Plan::RowSequence(_) if col.0 == 0 && !plan.dtype().is_struct() => {
+                Ok(Some(Arc::clone(plan)))
+            }
+            Plan::Indexed { data, .. } => Self::direct_column(data, masks, col),
+            Plan::Struct { fields, row_count } if fields.validity()?.is_none() => {
+                let projected =
+                    ProjectedFields::resolve(fields.as_ref(), *row_count, masks, None, None)?;
+                let Some((_, child)) = projected.singles.iter().find(|(i, _)| *i == col.0) else {
+                    return Ok(None);
+                };
+                if child.dtype().is_struct() {
+                    return Ok(None);
+                }
+                Self::direct_column(child, &[FieldMask::All], FieldId(0))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn decode(
+        &mut self,
+        plan: &Plan,
+        rows: &RowSet,
+        masks: &[FieldMask],
+        bufs: &ReadBuffers,
+        slots: &CanonicalSlots,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        decode_selection(
+            self,
+            DecodeBindings::positional(slots),
+            plan,
+            rows,
+            bufs,
+            masks,
+            &PlanPath::root(),
+            None,
+            false,
+            ctx,
+        )
+    }
+
+    pub(crate) fn resolve_lists(
+        &mut self,
+        plan: &Plan,
+        rows: &RowSet,
+        masks: &[FieldMask],
+        bufs: &ReadBuffers,
+        slots: &CanonicalSlots,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        resolve_lists(
+            self,
+            DecodeBindings::positional(slots),
+            plan,
+            rows,
+            masks,
+            &PlanPath::root(),
+            false,
+            bufs,
+            ctx,
+        )
+    }
+
+    pub(crate) fn insert_nested(&mut self, (path, rows, masks): NestedCacheKey, array: ArrayRef) {
+        self.nested_cache
+            .entry(path)
+            .or_default()
+            .push((rows, masks, array));
+    }
+
+    pub(super) fn nested(
+        &self,
+        path: &PlanPath,
+        rows: &RowSet,
+        masks: &[FieldMask],
+    ) -> Option<&ArrayRef> {
+        self.nested_cache
+            .get(path)?
+            .iter()
+            .find(|(r, m, _)| r == rows && m.as_slice() == masks)
+            .map(|(_, _, array)| array)
+    }
+
+    pub(super) fn finish_page(&mut self) {
+        self.nested_cache.clear();
+        self.list_resolved.clear();
+    }
+
+    #[inline]
+    pub(crate) fn get_resolved_list(
+        &self,
+        plan_path: &PlanPath,
+        rows: &RowSet,
+    ) -> Option<&ResolvedList> {
+        self.list_resolved
+            .get(plan_path)
+            .and_then(|entries| entries.iter().find(|(r, _)| r == rows).map(|(_, v)| v))
+    }
+
+    #[inline]
+    pub(crate) fn insert_resolved_list(
+        &mut self,
+        plan_path: PlanPath,
+        rows: RowSet,
+        resolved: ResolvedList,
+    ) {
+        let entries = self.list_resolved.entry(plan_path).or_default();
+        if let Some((_, existing)) = entries.iter_mut().find(|(r, _)| r == &rows) {
+            *existing = resolved;
+        } else {
+            entries.push((rows, resolved));
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn collect_inputs(
+        &self,
+        blueprint: Option<&Blueprint>,
+        plan: &Plan,
+        rows: &RowSet,
+        masks: &[FieldMask],
+        plan_path: &PlanPath,
+        cur_path: Option<&FieldPath>,
+        out: &mut impl SelectionInputs,
+    ) -> VortexResult<()> {
+        let is_root = cur_path.is_some_and(FieldPath::is_root);
+        match plan {
+            Plan::Leaf(leaf) => {
+                let cached = is_root
+                    && blueprint.is_some_and(|bp| {
+                        self.col_cache
+                            .get(bp.slot_for_field_id(FieldId(0)), rows)
+                            .is_some()
+                    });
+                if !cached && (blueprint.is_none() || !masks.is_empty()) && !rows.is_empty() {
+                    out.leaf(leaf.as_ref(), rows, plan_path);
+                }
+                Ok(())
+            }
+            Plan::Struct { fields, row_count } => {
+                let projected = ProjectedFields::resolve(
+                    fields.as_ref(),
+                    *row_count,
+                    masks,
+                    cur_path,
+                    blueprint,
+                )?;
+                for group in &projected.groups {
+                    if group.fields.iter().all(|field| {
+                        field
+                            .slot
+                            .is_some_and(|slot| self.col_cache.has(slot, rows))
+                    }) {
+                        continue;
+                    }
+                    self.collect_inputs(
+                        blueprint,
+                        &group.plan,
+                        rows,
+                        &[FieldMask::All],
+                        &plan_path.push(group.step),
+                        None,
+                        out,
+                    )?;
+                }
+                for (index, child) in &projected.singles {
+                    let field = projected.field(*index)?;
+                    if field
+                        .slot
+                        .is_some_and(|slot| self.col_cache.has(slot, rows))
+                    {
+                        continue;
+                    }
+                    self.collect_inputs(
+                        blueprint,
+                        child,
+                        rows,
+                        &field.masks,
+                        &plan_path.push(field.step()),
+                        field.path.as_ref(),
+                        out,
+                    )?;
+                }
+                if let Some(val_plan) = fields.validity()? {
+                    let val_plan_path = plan_path.push(PlanStep::StructValidity);
+                    self.collect_inputs(
+                        blueprint,
+                        &val_plan,
+                        rows,
+                        &[FieldMask::All],
+                        &val_plan_path,
+                        None,
+                        out,
+                    )?;
+                }
+                Ok(())
+            }
+            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+                self.collect_inputs(blueprint, data, rows, masks, plan_path, cur_path, out)
+            }
+            Plan::RowSequence(seq) => {
+                for part in seq.selected(rows) {
+                    let part = part?;
+                    let child = part.materialize(None)?;
+                    self.collect_inputs(
+                        blueprint,
+                        &child,
+                        &part.rows,
+                        masks,
+                        &plan_path.push(PlanStep::Child(part.index)),
+                        cur_path,
+                        out,
+                    )?;
+                }
+                Ok(())
+            }
+            Plan::Dict { codes, values, .. } => {
+                if blueprint.is_some() && masks.is_empty() {
+                    return Ok(());
+                }
+                let codes_path = plan_path.push(PlanStep::DictCodes);
+                self.collect_inputs(
+                    blueprint,
+                    codes,
+                    rows,
+                    &[FieldMask::All],
+                    &codes_path,
+                    None,
+                    out,
+                )?;
+                let val_rows = values.dictionary_value_rows()?;
+                let values_path = plan_path.push(PlanStep::DictValues);
+                self.collect_inputs(blueprint, values, &val_rows, masks, &values_path, None, out)
+            }
+            Plan::List {
+                row_count,
+                mapping,
+                elements,
+                validity,
+                ..
+            } => {
+                if masks.is_empty() || rows.is_empty() {
+                    return Ok(());
+                }
+                if let Some(resolved) = self.get_resolved_list(plan_path, rows) {
+                    if !resolved.elem_rows.is_empty() {
+                        let elem_rows = resolved.elem_rows.clone();
+                        let elem_masks = step_list_element_masks(masks);
+                        let elem_path = plan_path.push(PlanStep::ListElements);
+                        return self.collect_inputs(
+                            blueprint,
+                            elements,
+                            &elem_rows,
+                            &elem_masks,
+                            &elem_path,
+                            None,
+                            out,
+                        );
+                    }
+                    return Ok(());
+                }
+                out.unresolved_list();
+                let selected = mapping.select(rows, *row_count)?;
+                ListMetadata::new(mapping, &selected, validity.as_deref())
+                    .collect(self, blueprint, plan_path, out)?;
+                Ok(())
+            }
+            Plan::Nested(nested) => {
+                if self.nested(plan_path, rows, masks).is_none() {
+                    out.nested(|| {
+                        (
+                            plan_path.clone(),
+                            rows.clone(),
+                            masks.to_vec(),
+                            PinnedArcKey::new(Arc::clone(nested)),
+                        )
+                    });
+                }
+                Ok(())
+            }
+            Plan::Lazy(_) | Plan::Empty { .. } => Ok(()),
+        }
+    }
+}

@@ -6,6 +6,8 @@ use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
+use super::SelectionState;
+use crate::compile::Blueprint;
 use crate::morsel::CanonicalSlots;
 use crate::plan::{ColMask, EvalCx, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet};
 use crate::scan::planner::expansion::DeleteAction;
@@ -107,13 +109,84 @@ pub(crate) fn decode_plan_at_plan_path(
     allow_canonicalize: bool,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
+    decode_selection(
+        &mut state.selection,
+        DecodeBindings::scan(runtime),
+        plan,
+        rows,
+        bufs,
+        masks,
+        plan_path,
+        cur_path,
+        allow_canonicalize,
+        exec_ctx,
+    )
+}
+
+/// Scans bind logical slots and expression-specific dictionary policy.
+/// Positional consumers only need the physical dictionary cache.
+#[derive(Clone, Copy)]
+pub(super) struct DecodeBindings<'a> {
+    pub(super) canonical_slots: &'a CanonicalSlots,
+    pub(super) blueprint: Option<&'a Blueprint>,
+}
+
+impl<'a> DecodeBindings<'a> {
+    pub(super) fn scan(runtime: &'a LeaseRuntime) -> Self {
+        Self {
+            canonical_slots: &runtime.bindings.canonical_slots,
+            blueprint: Some(&runtime.bindings.blueprint),
+        }
+    }
+
+    fn project_leaf(
+        self,
+        array: ArrayRef,
+        masks: &[FieldMask],
+        is_root: bool,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        if self.blueprint.is_some() {
+            return FieldMaskOps::project_leaf(array, masks, is_root, ctx);
+        }
+        if masks.iter().any(FieldMask::matches_all) {
+            return Ok(array);
+        }
+        let output = FieldMaskOps::project_dtype(array.dtype(), masks);
+        FieldMaskOps::project_array(array, &output, true, ctx)
+    }
+
+    pub(super) fn positional(canonical_slots: &'a CanonicalSlots) -> Self {
+        Self {
+            canonical_slots,
+            blueprint: None,
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(super) fn decode_selection(
+    state: &mut SelectionState,
+    runtime: DecodeBindings<'_>,
+    plan: &Plan,
+    rows: &RowSet,
+    bufs: &ReadBuffers,
+    masks: &[FieldMask],
+    plan_path: &PlanPath,
+    cur_path: Option<&FieldPath>,
+    allow_canonicalize: bool,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
     let is_root = cur_path.is_some_and(FieldPath::is_root);
     match plan {
-        Plan::Empty { dtype } => Ok(vortex_array::Canonical::empty(dtype).into_array()),
+        Plan::Empty { dtype } => {
+            let array = Canonical::try_empty(dtype)?.into_array();
+            runtime.project_leaf(array, masks, is_root, exec_ctx)
+        }
         Plan::Leaf(leaf) => {
-            let mut cx = EvalCx::new(&runtime.bindings.canonical_slots, &mut state.col_cache);
+            let mut cx = EvalCx::new(runtime.canonical_slots, &mut state.col_cache);
             let array = leaf.decode(rows, bufs, &mut cx)?;
-            FieldMaskOps::project_leaf(array, masks, is_root, exec_ctx)
+            runtime.project_leaf(array, masks, is_root, exec_ctx)
         }
         Plan::Struct { fields, row_count } => {
             let projected = ProjectedFields::resolve(
@@ -121,7 +194,7 @@ pub(crate) fn decode_plan_at_plan_path(
                 *row_count,
                 masks,
                 cur_path,
-                &runtime.bindings.blueprint,
+                runtime.blueprint,
             )?;
             let mut assembled: Vec<(usize, FieldName, ArrayRef)> = Vec::new();
             for group in &projected.groups {
@@ -137,7 +210,7 @@ pub(crate) fn decode_plan_at_plan_path(
                     continue;
                 }
                 assembled.truncate(start);
-                let array = decode_plan_at_plan_path(
+                let array = decode_selection(
                     state,
                     runtime,
                     &group.plan,
@@ -159,10 +232,11 @@ pub(crate) fn decode_plan_at_plan_path(
                     );
                 }
                 for (field, col) in group.fields.iter().zip(packed.iter_unmasked_fields()) {
+                    let col = runtime.project_leaf(col.clone(), &field.masks, false, exec_ctx)?;
                     if is_root && let Some(slot) = field.slot {
                         state.col_cache.insert(slot, rows.clone(), col.clone());
                     }
-                    assembled.push((field.index, field.name.clone(), col.clone()));
+                    assembled.push((field.index, field.name.clone(), col));
                 }
             }
             let count = assembled.len() + projected.singles.len();
@@ -175,7 +249,7 @@ pub(crate) fn decode_plan_at_plan_path(
                 {
                     cached
                 } else {
-                    let arr = decode_plan_at_plan_path(
+                    let arr = decode_selection(
                         state,
                         runtime,
                         child,
@@ -209,7 +283,7 @@ pub(crate) fn decode_plan_at_plan_path(
                 .map_or_else(|| usize::try_from(rows.len()).unwrap_or(0), ArrayRef::len);
             let validity = if let Some(val_plan) = fields.validity()? {
                 let val_plan_path = plan_path.push(PlanStep::StructValidity);
-                let val_arr = decode_plan_at_plan_path(
+                let val_arr = decode_selection(
                     state,
                     runtime,
                     &val_plan,
@@ -239,7 +313,7 @@ pub(crate) fn decode_plan_at_plan_path(
         {
             vortex_bail!("Nested deletes cannot remove or shift selected positions within a column")
         }
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => decode_plan_at_plan_path(
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => decode_selection(
             state,
             runtime,
             data,
@@ -254,7 +328,7 @@ pub(crate) fn decode_plan_at_plan_path(
         Plan::RowSequence(seq) => {
             let single = seq.region_count() == 1;
             // Root slots are keyed by local rows, which can coincide in adjacent partitions.
-            let isolate_slots = is_root && !single;
+            let isolate_slots = (is_root || runtime.blueprint.is_none()) && !single;
             let mut chunks = Vec::new();
             for part in seq.selected(rows) {
                 let part = part?;
@@ -268,7 +342,7 @@ pub(crate) fn decode_plan_at_plan_path(
                 if isolate_slots {
                     state.col_cache.clear();
                 }
-                let chunk = decode_plan_at_plan_path(
+                let chunk = decode_selection(
                     state,
                     runtime,
                     &child,
@@ -316,7 +390,7 @@ pub(crate) fn decode_plan_at_plan_path(
             ..
         } => {
             let codes_path = plan_path.push(PlanStep::DictCodes);
-            let codes_arr = decode_plan_at_plan_path(
+            let codes_arr = decode_selection(
                 state,
                 runtime,
                 codes,
@@ -329,57 +403,59 @@ pub(crate) fn decode_plan_at_plan_path(
                 exec_ctx,
             )?;
             let values_path = plan_path.push(PlanStep::DictValues);
-            let mut values_arr = if masks.iter().any(FieldMask::matches_all) {
-                runtime
-                    .bindings
-                    .canonical_slots
-                    .get_or_decode_values(*share_id, values, || {
-                        let val_rows = values.dictionary_value_rows()?;
-                        decode_plan_at_plan_path(
-                            state,
-                            runtime,
-                            values,
-                            &val_rows,
-                            bufs,
-                            masks,
-                            &values_path,
-                            None,
-                            false,
-                            exec_ctx,
-                        )
-                    })?
-            } else {
-                let val_rows = values.dictionary_value_rows()?;
-                decode_plan_at_plan_path(
-                    state,
-                    runtime,
-                    values,
-                    &val_rows,
-                    bufs,
-                    masks,
-                    &values_path,
-                    None,
-                    false,
-                    exec_ctx,
-                )?
-            };
+            let mut values_arr =
+                if runtime.blueprint.is_some() && masks.iter().any(FieldMask::matches_all) {
+                    runtime
+                        .canonical_slots
+                        .get_or_decode_values(*share_id, values, || {
+                            let val_rows = values.dictionary_value_rows()?;
+                            decode_selection(
+                                state,
+                                runtime,
+                                values,
+                                &val_rows,
+                                bufs,
+                                masks,
+                                &values_path,
+                                None,
+                                false,
+                                exec_ctx,
+                            )
+                        })?
+                } else {
+                    let val_rows = values.dictionary_value_rows()?;
+                    decode_selection(
+                        state,
+                        runtime,
+                        values,
+                        &val_rows,
+                        bufs,
+                        masks,
+                        &values_path,
+                        None,
+                        false,
+                        exec_ctx,
+                    )?
+                };
             let canon_this_dict = allow_canonicalize
-                && cur_path
-                    .is_none_or(|p| runtime.bindings.blueprint.should_canonicalize_dict_path(p));
+                && cur_path.is_none_or(|p| {
+                    runtime
+                        .blueprint
+                        .is_some_and(|bp| bp.should_canonicalize_dict_path(p))
+                });
             if canon_this_dict
                 && masks.iter().any(FieldMask::matches_all)
                 && !values_arr.is_canonical()
                 && !CanonicalSlots::should_sparse_take(codes_arr.len(), values_arr.len())
             {
-                values_arr = runtime.bindings.canonical_slots.get_or_insert_with(
-                    *share_id,
-                    &values_arr,
-                    |v| {
-                        v.clone()
-                            .execute::<Canonical>(exec_ctx)
-                            .map(IntoArray::into_array)
-                    },
-                )?;
+                values_arr =
+                    runtime
+                        .canonical_slots
+                        .get_or_insert_with(*share_id, &values_arr, |v| {
+                            v.clone()
+                                .execute::<Canonical>(exec_ctx)
+                                .map(IntoArray::into_array)
+                        })?;
             }
             let mut dict_arr = DictArray::try_new(codes_arr, values_arr)?;
             if *all_values_referenced
@@ -421,7 +497,7 @@ pub(crate) fn decode_plan_at_plan_path(
                 Canonical::try_empty(&elem_dtype)?.into_array()
             } else {
                 let elem_path = plan_path.push(PlanStep::ListElements);
-                decode_plan_at_plan_path(
+                decode_selection(
                     state,
                     runtime,
                     elements,
@@ -437,11 +513,7 @@ pub(crate) fn decode_plan_at_plan_path(
             resolved.assemble(elements_arr, exec_ctx)
         }
         Plan::Nested(_) => {
-            if let Some((_, arr)) = state
-                .nested_cache
-                .iter()
-                .find(|((p, r, m), _)| p == plan_path && r == rows && m.as_slice() == masks)
-            {
+            if let Some(arr) = state.nested(plan_path, rows, masks) {
                 return Ok(arr.clone());
             }
             vortex_bail!("Internal error: NestedNode cache miss in ComputeWork::execute")
