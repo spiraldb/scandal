@@ -23,7 +23,7 @@ use scandal::io::IoRequest;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, BoundExpression, EvalCx, EvidenceCost, EvidenceSource,
     IndexEvidence, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
-    ZoneMask, lit, lt, root,
+    ZoneSelection, lit, lt, root,
 };
 use scandal::scan::{OrderMode, PriorityOrder, Progress, Scan};
 use scandal::split::ResolvedDeleteSource;
@@ -63,7 +63,7 @@ struct LessThanTen {
 
 impl EvidenceSource for LessThanTen {
     fn zone_bounds(&self) -> ZoneBounds {
-        ZoneBounds::Ragged(Arc::from([0..3, 3..8, 8..10]))
+        ZoneBounds::Ragged(Arc::from([0..3, 3..8, 8..10, 10..12]))
     }
 
     fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
@@ -77,7 +77,7 @@ impl EvidenceSource for LessThanTen {
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async move {
-            let hits = RowSet::from_ranges([0..4, 7..8]);
+            let hits = RowSet::from_ranges([0..4, 7..8, 10..12]);
             let selected = hits.intersect(&RowSet::from_range(span));
             Ok(IndexEvidence::Exact(selected))
         })
@@ -86,12 +86,13 @@ impl EvidenceSource for LessThanTen {
     fn eval_aggregate<'a>(
         &'a self,
         req: &'a AggRequest,
-        zones: &'a ZoneMask,
+        zones: &'a ZoneSelection,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             assert!(req.func.is::<SumV2>());
-            assert_eq!(zones.live, [true, false, false]);
+            assert_eq!(zones.zone_count(), 4);
+            assert!(zones.ordinals().eq([0, 3]));
             let first = if self.has_partial {
                 Some(SumV2::partial_from_sum(
                     Scalar::primitive(6_u64, Nullability::Nullable),
@@ -100,7 +101,10 @@ impl EvidenceSource for LessThanTen {
             } else {
                 None
             };
-            Ok(vec![first, None, None])
+            // The last partial occupies slot 1 but belongs to physical zone 3.
+            let last =
+                SumV2::partial_from_sum(Scalar::primitive(16_u64, Nullability::Nullable), false)?;
+            Ok(vec![first, Some(last)])
         })
     }
 }
@@ -112,7 +116,7 @@ fn exact_hits_survive_partial_zone_folding_and_missing_metadata() -> VortexResul
     for has_partial in [true, false] {
         for delete in [false, true] {
             let values = Arc::new(Values {
-                array: PrimitiveArray::from_iter([1_u64, 2, 3, 4, 40, 50, 60, 8, 80, 90])
+                array: PrimitiveArray::from_iter([1_u64, 2, 3, 4, 40, 50, 60, 8, 80, 90, 7, 9])
                     .into_array(),
                 decoded: Mutex::default(),
             });
@@ -153,7 +157,7 @@ fn exact_hits_survive_partial_zone_folding_and_missing_metadata() -> VortexResul
             assert_eq!(
                 result,
                 [Scalar::primitive(
-                    if delete { 14_u64 } else { 18_u64 },
+                    if delete { 30_u64 } else { 34_u64 },
                     Nullability::Nullable
                 )]
             );
@@ -185,15 +189,15 @@ impl EvidenceSource for LaterFirst {
     fn eval_aggregate<'a>(
         &'a self,
         request: &'a AggRequest,
-        _: &'a ZoneMask,
+        selected: &'a ZoneSelection,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         assert!(request.func.is::<First>());
-        Box::pin(async {
-            Ok(vec![
-                None,
-                Some(Scalar::primitive(6_i64, Nullability::Nullable)),
-            ])
+        Box::pin(async move {
+            Ok(selected
+                .ordinals()
+                .map(|z| (z == 1).then(|| Scalar::primitive(6_i64, Nullability::Nullable)))
+                .collect())
         })
     }
 }
@@ -242,19 +246,27 @@ impl EvidenceSource for LaterSums {
     fn eval_aggregate<'a>(
         &'a self,
         req: &'a AggRequest,
-        _: &'a ZoneMask,
+        selected: &'a ZoneSelection,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             if req.func.is::<Min>() || req.func.is::<Max>() {
-                return Ok([-1_i64, i64::MAX, 1]
-                    .map(|n| Some(Scalar::from(n)))
-                    .to_vec());
+                return Ok(selected
+                    .ordinals()
+                    .map(|z| Some(Scalar::from([-1_i64, i64::MAX, 1][z])))
+                    .collect());
             }
             let partial = |n: i64| {
                 SumV2::partial_from_sum(Scalar::primitive(n, Nullability::Nullable), false)
             };
-            Ok(vec![None, Some(partial(i64::MAX)?), Some(partial(1)?)])
+            selected
+                .ordinals()
+                .map(|z| match z {
+                    0 => Ok(None),
+                    1 => partial(i64::MAX).map(Some),
+                    _ => partial(1).map(Some),
+                })
+                .collect()
         })
     }
 }

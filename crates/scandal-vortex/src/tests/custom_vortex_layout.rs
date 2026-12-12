@@ -84,7 +84,7 @@ use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, Ob
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, ColMask, EvalCx, EvidenceSource, FieldId,
     FieldMaskOps, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSequence, RowSet,
-    SeekGranularity, ZoneBounds, ZoneMask, bound,
+    SeekGranularity, ZoneBounds, ZoneSelection, bound,
 };
 use scandal::scan::{OrderMode, Scan};
 use scandal::split::SplitProgress;
@@ -337,19 +337,19 @@ impl EvidenceSource for CustomTenantZoneSource {
     fn eval_aggregate(
         &self,
         req: &AggRequest,
-        live_zones: &ZoneMask,
+        live_zones: &ZoneSelection,
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         self.metrics
             .zone_agg_queries
             .fetch_add(1, Ordering::Relaxed);
-        let is_live = live_zones.live.first().copied().unwrap_or(false);
+        if !live_zones.contains(0) {
+            return Box::pin(async { Ok(Vec::new()) });
+        }
         let rows = self.rows;
         let min_key = self.min_key;
         let max_key = self.max_key;
-        let partial = if !is_live {
-            None
-        } else if req.is_row_count()
+        let partial = if req.is_row_count()
             || (req.func.is::<Count>() && req.top_field_id() == Some(FieldId(0)))
         {
             Some(Scalar::primitive(rows, Nullability::NonNullable))

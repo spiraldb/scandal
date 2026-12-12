@@ -7,7 +7,7 @@ use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::plan::{
-    AggRequest, EvidenceSource, Field, FieldId, FieldMaskOps, IoCx, ZoneBounds, ZoneMask,
+    AggRequest, EvidenceSource, FieldId, FieldMaskOps, IoCx, ZoneBounds, ZoneSelection,
 };
 use vortex_array::aggregate_fn::fns::{sum::Sum, sum_v2::SumV2};
 use vortex_array::dtype::DType;
@@ -34,22 +34,7 @@ pub(super) struct VortexWindowZoneStats {
 
 impl VortexWindowZoneStats {
     fn column(&self, input: &BoundExpression) -> Option<FieldId> {
-        let path = FieldMaskOps::pure_field_path(input)?;
-        let col = match path.parts() {
-            // Column zone maps do not account for parent validity.
-            [Field::Name(name)] if !self.struct_dtype.is_nullable() => {
-                let fields = self.struct_dtype.as_struct_fields_opt()?;
-                let idx = fields.find(name)?;
-                if &fields.field_by_index(idx)? != input.dtype() {
-                    return None;
-                }
-                FieldId(idx)
-            }
-            [] if !self.struct_dtype.is_struct() && input.dtype() == &self.struct_dtype => {
-                FieldId(0)
-            }
-            _ => return None,
-        };
+        let col = FieldMaskOps::physical_field(input, &self.struct_dtype)?;
         self.cols.contains_key(&col).then_some(col)
     }
 
@@ -58,88 +43,51 @@ impl VortexWindowZoneStats {
         self.cols.get(&col)?.get(self.zone_offset..end)
     }
 
-    pub(super) fn aggregate(
-        &self,
-        req: &AggRequest,
-        live: &ZoneMask,
-    ) -> VortexResult<Vec<Option<Scalar>>> {
-        let facts = self.resident_zone_facts(req.input.as_ref())?;
-        Ok(self.partials(req, live, facts.as_deref()))
-    }
-
-    fn aggregates(
-        &self,
-        reqs: &[AggRequest],
-        live: &ZoneMask,
-    ) -> VortexResult<Vec<Vec<Option<Scalar>>>> {
-        if let [req] = reqs {
-            return Ok(vec![self.aggregate(req, live)?]);
+    // Borrow the physical facts directly. Even when a proof has not populated
+    // the projection cache, sparse folds need only the requested entries.
+    pub(super) fn aggregate(&self, req: &AggRequest, live: &ZoneSelection) -> Vec<Option<Scalar>> {
+        if self.bounds.len() != live.zone_count() {
+            return vec![None; live.selected_count()];
         }
-
-        // Group request positions, not projected columns. Even above the cache
-        // budget we project each distinct input once and release it before the next.
-        #[expect(
-            clippy::mutable_key_type,
-            reason = "BoundExpression equality uses the immutable expression tree, including its input schema"
-        )]
-        let mut groups = FxHashMap::<Option<&BoundExpression>, Vec<usize>>::default();
-        for (i, req) in reqs.iter().enumerate() {
-            groups.entry(req.input.as_ref()).or_default().push(i);
+        let entries = req
+            .input
+            .as_ref()
+            .and_then(|input| self.column(input))
+            .and_then(|col| self.entries(col));
+        if req.input.is_some() && entries.is_none() {
+            return vec![None; live.selected_count()];
         }
-        let mut out = vec![Vec::new(); reqs.len()];
-        for (input, positions) in groups {
-            let facts = self.resident_zone_facts(input)?;
-            for i in positions {
-                out[i] = self.partials(&reqs[i], live, facts.as_deref());
-            }
-        }
-        Ok(out)
-    }
-
-    fn partials(
-        &self,
-        req: &AggRequest,
-        live: &ZoneMask,
-        facts: Option<&ZoneFacts>,
-    ) -> Vec<Option<Scalar>> {
-        let Some(facts) = facts else {
-            return vec![None; live.live.len()];
-        };
-        let mut out = facts.partials(req, live);
-        // A stored sum can be more precise than a product derived from extrema.
-        // Projection already stripped the sum from every partial parent zone.
-        if self.bounds.len() == live.live.len()
-            && (req.func.is::<Sum>() || req.func.is::<SumV2>())
-            && let Some(entries) = req
-                .input
-                .as_ref()
-                .and_then(|e| self.column(e))
-                .and_then(|c| self.entries(c))
-        {
-            for (z, entry) in entries.iter().enumerate() {
-                if !live.live[z] || entry.has_nan {
-                    continue;
+        let sum = req.func.is::<Sum>();
+        let sum_v2 = req.func.is::<SumV2>();
+        let mut out = Vec::with_capacity(live.selected_count());
+        out.extend(live.ordinals().map(|z| {
+            let range = self.bounds.range(z)?;
+            let rows = range.end.checked_sub(range.start)?;
+            let entry = entries.map(|column| &column[z]);
+            // Stored sums can be more precise than products of extrema.
+            // Window projection already stripped sums from partial parent zones.
+            if (sum || sum_v2)
+                && let Some(entry) = entry
+                && !entry.has_nan
+                && entry.null_count.is_none_or(|nc| nc < rows)
+                && let Some(value) = &entry.sum
+            {
+                if sum {
+                    return Some(value.clone());
                 }
-                let Some(sum) = &entry.sum else { continue };
-                let Some(range) = self.bounds.range(z) else {
-                    continue;
-                };
-                let Some(rows) = range.end.checked_sub(range.start) else {
-                    continue;
-                };
-                if entry.null_count.is_some_and(|nc| nc >= rows) {
-                    continue;
-                }
-                if req.func.is::<Sum>() {
-                    out[z] = Some(sum.clone());
-                } else if (entry.null_count.is_some() || entry.min.is_some())
-                    && let Ok(partial) = SumV2::partial_from_sum(sum.clone(), false)
+                if (entry.null_count.is_some() || entry.min.is_some())
+                    && let Ok(partial) = SumV2::partial_from_sum(value.clone(), false)
                 {
-                    out[z] = Some(partial);
+                    return Some(partial);
                 }
             }
-        }
+            req.try_satisfy_from_zone_stats(entry.map(|e| &e.zone_stats), rows, None)
+        }));
         out
+    }
+
+    fn aggregates(&self, reqs: &[AggRequest], live: &ZoneSelection) -> Vec<Vec<Option<Scalar>>> {
+        reqs.iter().map(|req| self.aggregate(req, live)).collect()
     }
 }
 
@@ -188,18 +136,18 @@ impl EvidenceSource for VortexWindowZoneStats {
     fn eval_aggregate<'a>(
         &'a self,
         req: &'a AggRequest,
-        live_zones: &'a ZoneMask,
+        live_zones: &'a ZoneSelection,
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        Box::pin(async move { self.aggregate(req, live_zones) })
+        Box::pin(async move { Ok(self.aggregate(req, live_zones)) })
     }
 
     fn eval_aggregates<'a>(
         &'a self,
         reqs: &'a [AggRequest],
-        live_zones: &'a ZoneMask,
+        live_zones: &'a ZoneSelection,
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
-        Box::pin(async move { self.aggregates(reqs, live_zones) })
+        Box::pin(async move { Ok(self.aggregates(reqs, live_zones)) })
     }
 }

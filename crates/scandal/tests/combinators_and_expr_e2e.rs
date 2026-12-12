@@ -60,8 +60,8 @@ use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, ArrayExprExt,
     BoundExpression, CastLeaf, ColMask, ConstantEvidenceSource, ConstantLeaf, DeleteSource, EvalCx,
     EvidenceSource, FieldId, FieldMapping, FieldMaskOps, FieldPath, FieldTable, IoCx, LeafNode,
-    NumericOperator, Plan, ReadBuffers, RemapFieldTable, RowSet, ShareId, ZoneBounds, ZoneMask,
-    and, col, eq, gt, gt_eq, is_null, like, lit, not, numeric, root,
+    NumericOperator, Plan, ReadBuffers, RemapFieldTable, RowSet, ShareId, ZoneBounds,
+    ZoneSelection, and, col, eq, gt, gt_eq, is_null, like, lit, not, numeric, root,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -406,7 +406,7 @@ fn partition_null_counts_require_the_same_physical_column() -> VortexResult<()> 
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
-    let mask = ZoneMask { live: vec![true] };
+    let mask = ZoneSelection::all(1);
     let mut answer = |req: AggRequest| {
         evidence
             .eval_aggregate(&req, &mask, &mut io)

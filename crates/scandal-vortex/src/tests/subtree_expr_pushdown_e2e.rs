@@ -92,7 +92,7 @@ use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
 use scandal::plan::{
-    AggRequest, ConstantLeaf, Emit, EvidenceSource, IoCx, Plan, RowSequence, ZoneBounds, ZoneMask,
+    AggRequest, ConstantLeaf, Emit, EvidenceSource, IoCx, Plan, RowSequence, ZoneBounds,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -210,15 +210,6 @@ impl EvidenceSource for SingleZoneEvidence {
         let res =
             ZoneStats::bind_stat_array(&self.stats, &bounds, &self.col_dtype, agg, stat_dtype);
         Box::pin(async move { res })
-    }
-
-    fn eval_aggregate(
-        &self,
-        _req: &AggRequest,
-        _live_zones: &ZoneMask,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-        Box::pin(async { Ok(Vec::new()) })
     }
 }
 

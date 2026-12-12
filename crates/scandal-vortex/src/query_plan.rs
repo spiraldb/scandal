@@ -29,7 +29,7 @@ use scandal::kernel::RowSet;
 use scandal::plan::{
     AggRequest, DeleteSource, DynamicExprUpdates, Emit, EvidenceSource, Field, FieldId, FieldMask,
     FieldMaskOps, IoCx, LazyNode, PartitionIndex, PartitionSource, Plan, ScanQuery, ValueBound,
-    ZoneMask,
+    ZoneSelection,
 };
 use vortex_array::VortexSessionExecute as _;
 use vortex_array::buffer::BufferHandle;
@@ -1266,7 +1266,7 @@ impl LazyNode for VortexLazyTableFile {
         if req.func.is::<ValueBound>() {
             let source = self.cached_source()?;
             let facts = source.resident_zone_facts(req.input.as_ref()).ok()??;
-            return facts.partials(req, &ZoneMask { live: vec![true] }).pop()?;
+            return facts.partials(req, &ZoneSelection::all(1)).pop()?;
         }
         self.summarize_cached_stats(req)
     }

@@ -136,12 +136,15 @@ impl<'a> ProofBatch<'a> {
                 stat_dtype: &slot.stat_dtype,
             });
         }
-        let mut acquired = if requests.is_empty() {
+        let acquired = if requests.is_empty() {
             Vec::new()
         } else {
             self.source.bind_zone_stats(&requests, io).await?
+        };
+        if acquired.len() != requests.len() {
+            return Ok(Mask::new_false(nzones));
         }
-        .into_iter();
+        let mut acquired = acquired.into_iter();
         let mut fields = Vec::with_capacity(proof.stat_slots.len());
         let mut hits = hits.into_iter().peekable();
         for (idx, slot) in proof.stat_slots.iter().enumerate() {
@@ -162,6 +165,17 @@ impl<'a> ProofBatch<'a> {
                 columns.insert(slot.key(), column.clone());
             }
             fields.push(column);
+        }
+        // An index-only source can describe billions of zones. If none
+        // of the requested statistics supplied information, decline this
+        // optional proof instead of executing a full-width null expression.
+        // A proof with no statistical dependencies is still evaluated.
+        if !fields.is_empty()
+            && fields
+                .iter()
+                .all(|field| field.as_constant().is_some_and(Scalar::is_null))
+        {
+            return Ok(Mask::new_false(nzones));
         }
         proof.apply(fields, self.bounds, &mut self.row_counts, ctx)
     }
@@ -285,6 +299,15 @@ impl CompiledProof {
         }
         if !matches!(applied.dtype(), DType::Bool(_)) {
             return Ok(Mask::new_false(bounds.len()));
+        }
+        // A constant proof applies to the whole partition.
+        // Preserve that encoding through the boolean-to-selection boundary.
+        if let Some(value) = applied.as_constant() {
+            return Ok(if value.as_bool().value() == Some(true) {
+                Mask::new_true(bounds.len())
+            } else {
+                Mask::new_false(bounds.len())
+            });
         }
         applied
             .execute::<BoolArray>(ctx)?

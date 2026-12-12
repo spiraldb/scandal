@@ -118,7 +118,6 @@ impl Worker {
             }
             Resolution::Continue => {}
         }
-        let bounds = &index.bounds;
         let Lease {
             row_range,
             plan: data,
@@ -127,58 +126,8 @@ impl Worker {
             ..
         } = lease;
         let total_rows = data.row_count();
-        // Reverse-scan multi-zone `Plan::Indexed`: emit zones back-to-front with exact
-        //    reversed `OrderBuffer` ranges while keeping `data` and `live_rs` in original coords.
-        if self.output.is_reverse_rows() && self.output.segments().is_none() && bounds.len() > 1 {
-            if matches!(data.as_ref(), Plan::RowSequence(_)) {
-                self.push_sliced_leases(
-                    row_range,
-                    &data,
-                    live_rs,
-                    &satisfaction,
-                    &retained_evidence,
-                )?;
-                return Ok(());
-            }
-            // A zone-only range gives row_idx and unnest page guards the wrong
-            // origin because live rows still address the entire data plan.
-            if !plan_has_multi_child_split(&data)
-                && !self.planner.request.blueprint.is_unnest()
-                && !self.emit_depends_on_global_row_idx()
-            {
-                for z in 0..bounds.len() {
-                    if let Some(zr) = bounds.range(z) {
-                        let rev_start = row_range
-                            .start
-                            .saturating_add(total_rows.saturating_sub(zr.end));
-                        let rev_end = row_range
-                            .start
-                            .saturating_add(total_rows.saturating_sub(zr.start))
-                            .min(row_range.end);
-                        let rev_range = rev_start..rev_end;
-                        let z_live = live_rs.intersect(&RowSet::from_range(zr));
-                        if z_live.is_empty() {
-                            if rev_range.start < rev_range.end {
-                                self.output.mark_pruned(rev_range);
-                            }
-                        } else {
-                            self.frontier.push_lease_with_satisfaction(
-                                Lease::with_evidence(
-                                    rev_range,
-                                    z_live,
-                                    Arc::clone(&data),
-                                    retained_evidence.clone(),
-                                ),
-                                satisfaction.clone(),
-                            );
-                        }
-                    }
-                }
-                return Ok(());
-            }
-        }
-
-        // Push sliced `Lease`s whenever rows were narrowed OR any conjunct is partially satisfied!
+        // A zone is a proof domain. Traversal and reverse delivery use the
+        // same physical selection as any other source of surviving rows.
         let has_partial_sat = satisfaction
             .iter()
             .any(|s| matches!(s, ConjunctSatisfaction::Partial(_)));
@@ -196,14 +145,5 @@ impl Worker {
             retained_evidence,
         );
         Ok(())
-    }
-}
-
-fn plan_has_multi_child_split(plan: &Plan) -> bool {
-    match plan {
-        Plan::RowSequence(seq) => seq.region_count() > 1,
-        Plan::Lazy(_) => true,
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => plan_has_multi_child_split(data),
-        _ => false,
     }
 }

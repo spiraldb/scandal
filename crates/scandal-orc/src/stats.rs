@@ -9,7 +9,7 @@ use vortex_array::scalar::{PValue, Scalar};
 use vortex_error::VortexResult;
 
 use scandal::compile::ZoneStats;
-use scandal::plan::{AggRequest, EvidenceSource, FieldMaskOps, IoCx, ZoneBounds, ZoneMask};
+use scandal::plan::{AggRequest, EvidenceSource, IoCx, ZoneBounds, ZoneSelection};
 
 /// ORC `RowIndex` stride (default 10,000 rows).
 pub const ORC_ROW_INDEX_STRIDE: u64 = 10_000;
@@ -23,7 +23,8 @@ fn is_float_scalar(s: &Scalar) -> bool {
     })
 }
 
-/// `EvidenceSource` over ORC 10K-row `RowIndex` entries.
+/// Evidence for one physical ORC column. Bind it to the column root.
+/// Struct-level requests need a schema-aware source to identify their field.
 #[derive(Debug)]
 pub struct OrcRowIndexZoneSource {
     row_count: u64,
@@ -99,7 +100,7 @@ impl EvidenceSource for OrcRowIndexZoneSource {
         stat_dtype: &DType,
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        if FieldMaskOps::pure_field_path(input).is_none_or(|fp| fp.parts().len() > 1) {
+        if !input.is_root() || input.dtype().is_struct() {
             return Box::pin(async { Ok(None) });
         }
         let bounds = self.zone_bounds();
@@ -113,26 +114,23 @@ impl EvidenceSource for OrcRowIndexZoneSource {
     fn eval_aggregate(
         &self,
         req: &AggRequest,
-        live_zones: &ZoneMask,
+        live_zones: &ZoneSelection,
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         let bounds = self.zone_bounds();
-        let n = bounds.len();
-        let req = req.clone();
-        let col_dt = req.input.as_ref().map(BoundExpression::dtype).cloned();
-        let live = live_zones.live.clone();
-        let mut out = Vec::with_capacity(n);
-        for z in 0..n {
-            if !live.get(z).copied().unwrap_or(false) {
-                out.push(None);
-                continue;
-            }
+        if live_zones.zone_count() != bounds.len()
+            || req
+                .input
+                .as_ref()
+                .is_some_and(|input| !input.is_root() || input.dtype().is_struct())
+        {
+            let n = live_zones.selected_count();
+            return Box::pin(async move { Ok(vec![None; n]) });
+        }
+        let mut out = Vec::with_capacity(live_zones.selected_count());
+        for z in live_zones.ordinals() {
             let z_rows = bounds.range(z).map_or(0, |r| r.end.saturating_sub(r.start));
-            out.push(req.try_satisfy_from_zone_stats(
-                self.zone_stats.get(z),
-                z_rows,
-                col_dt.as_ref(),
-            ));
+            out.push(req.try_satisfy_from_zone_stats(self.zone_stats.get(z), z_rows, None));
         }
         Box::pin(async move { Ok(out) })
     }

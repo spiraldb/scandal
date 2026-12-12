@@ -18,7 +18,7 @@ use crate::format::ScanRequest;
 use crate::io::IoRequest;
 use crate::plan::{
     Emit, EvalCx, EvidenceSource, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan,
-    ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneMask,
+    ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSelection,
 };
 use crate::scan::{OrderMode, Progress, Scan};
 
@@ -123,15 +123,11 @@ impl EvidenceSource for ColZoneEvidence {
     fn eval_aggregate(
         &self,
         req: &AggRequest,
-        live_zones: &ZoneMask,
+        live_zones: &ZoneSelection,
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-        let mut out = Vec::with_capacity(self.bounds.len());
-        for z in 0..self.bounds.len() {
-            if !live_zones.live.get(z).copied().unwrap_or(false) {
-                out.push(None);
-                continue;
-            }
+        let mut out = Vec::with_capacity(live_zones.selected_count());
+        for z in live_zones.ordinals() {
             let zr = self.bounds.range(z).unwrap();
             out.push(req.try_satisfy_from_zone_stats(
                 self.zones.get(z),

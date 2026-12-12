@@ -12,7 +12,7 @@ use scandal::format::IndexProbeCounters;
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, EvidenceCost, EvidenceSource, FieldId,
     IndexEvidence, IoCx, PartitionIndex, PartitionSource, Plan, RowSequence, RowSet, ZoneBounds,
-    ZoneMask, ZoneStatRequest,
+    ZoneSelection, ZoneStatRequest,
 };
 use std::convert::Infallible;
 use std::ops::Range;
@@ -469,13 +469,13 @@ impl EvidenceSource for VortexBloomEvidenceSource {
     fn eval_aggregate<'a>(
         &'a self,
         req: &'a AggRequest,
-        live_zones: &'a ZoneMask,
+        live_zones: &'a ZoneSelection,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         match &self.inner {
             Some(src) => src.eval_aggregate(req, live_zones, io),
             None => {
-                let n = live_zones.live.len();
+                let n = live_zones.selected_count();
                 Box::pin(async move { Ok(vec![None; n]) })
             }
         }
@@ -484,12 +484,16 @@ impl EvidenceSource for VortexBloomEvidenceSource {
     fn eval_aggregates<'a>(
         &'a self,
         requests: &'a [AggRequest],
-        zones: &'a ZoneMask,
+        zones: &'a ZoneSelection,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         match &self.inner {
             Some(source) => source.eval_aggregates(requests, zones, io),
-            None => Box::pin(async move { Ok(vec![vec![None; zones.live.len()]; requests.len()]) }),
+            None => {
+                Box::pin(
+                    async move { Ok(vec![vec![None; zones.selected_count()]; requests.len()]) },
+                )
+            }
         }
     }
 

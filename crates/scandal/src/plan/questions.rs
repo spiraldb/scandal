@@ -6,7 +6,7 @@ use std::sync::Arc;
 use vortex_array::scalar::Scalar;
 
 use super::{
-    AggRequest, EvidenceSource, FieldId, LazyNode, Plan, RowSequence, ValueBound, ZoneMask,
+    AggRequest, EvidenceSource, FieldId, LazyNode, Plan, RowSequence, ValueBound, ZoneSelection,
 };
 use crate::format::{ZoneAnswers, ZoneGrain};
 
@@ -117,9 +117,7 @@ impl EvidenceView<'_> {
                 if !facts.covers(&bounds, rows) {
                     return None;
                 }
-                let all = ZoneMask {
-                    live: vec![true; bounds.len()],
-                };
+                let all = ZoneSelection::all(bounds.len());
                 combine(request, facts.partials(request, &all).into_iter())
             }
             Self::Empty if request.is_row_count() => Some(Scalar::from(0_u64)),

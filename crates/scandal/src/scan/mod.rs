@@ -50,7 +50,7 @@ mod tests {
     use crate::plan::{
         AggRequest, AggregateFnRef, AggregateFnVTableExt, BoundExpression, ColMask, EvalCx,
         EvidenceSource, FieldId, FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan,
-        ReadBuffers, RowSet, ZoneBounds, ZoneMask,
+        ReadBuffers, RowSet, ZoneBounds, ZoneSelection,
     };
 
     use super::{OrderMode, Progress, Scan};
@@ -295,10 +295,10 @@ mod tests {
             fn eval_aggregate(
                 &self,
                 _req: &AggRequest,
-                _live_zones: &ZoneMask,
+                selected: &ZoneSelection,
                 _io: &mut IoCx<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-                std::future::ready(Ok(Vec::new())).boxed()
+                std::future::ready(Ok(vec![None; selected.selected_count()])).boxed()
             }
         }
 
@@ -756,7 +756,7 @@ mod tests {
             fn eval_aggregate(
                 &self,
                 req: &AggRequest,
-                _zones: &ZoneMask,
+                selected: &ZoneSelection,
                 _io: &mut IoCx<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
                 let s0 = if req.is_row_count() || req.func.is::<Count>() {
@@ -779,7 +779,12 @@ mod tests {
                 } else {
                     None
                 };
-                ready(Ok(vec![s0, s1])).boxed()
+                let mut partials = [s0, s1];
+                ready(Ok(selected
+                    .ordinals()
+                    .map(|z| partials[z].take())
+                    .collect()))
+                .boxed()
             }
         }
 
@@ -921,10 +926,10 @@ mod tests {
             fn eval_aggregate(
                 &self,
                 _req: &AggRequest,
-                _zones: &ZoneMask,
+                selected: &ZoneSelection,
                 _io: &mut IoCx<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-                futures::future::ready(Ok(vec![None])).boxed()
+                futures::future::ready(Ok(vec![None; selected.selected_count()])).boxed()
             }
         }
 
