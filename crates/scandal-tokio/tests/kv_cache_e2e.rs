@@ -1597,10 +1597,18 @@ mod kv_cache_e2e_suite {
             .with_kv_cache(Arc::clone(&shared_kv))
             .build();
         let obj5 = rt5.register_object_store_with_spec(os_spec, mem_store, os_path);
+        let initial = rt5.scheduler().latency_profile(obj5);
         let (plan5, bp5) = build_unidentified_single_col_plan(obj5, &os_vals);
         let scan5 = rt5.open_scan(plan5, bp5, OrderMode::RowOrdered);
         let out5 = drive_runtime_scan_i64(&rt5, &scan5).await?;
         assert_eq!(out5, os_vals);
+        // InMemory delivers one chunk. The pump should train RTT while leaving bandwidth alone.
+        let learned = rt5.scheduler().latency_profile(obj5);
+        assert_ne!(learned, initial);
+        assert_eq!(
+            learned.map(|p| p.bandwidth_bytes_per_sec),
+            initial.map(|p| p.bandwidth_bytes_per_sec)
+        );
         Ok(())
     }
 }

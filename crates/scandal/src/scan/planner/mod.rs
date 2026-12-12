@@ -24,7 +24,7 @@ use vortex_array::expr::BoundExpression;
 
 use crate::compile::evidence::CompiledProof;
 use crate::compile::{Blueprint, CompiledConjunct};
-use crate::plan::{ColMask, ConjunctSatisfaction, EvidenceCost, IndexEvidence, PreparedIndex};
+use crate::plan::{ColMask, ConjunctSatisfaction, IndexEvidence, PreparedIndex};
 
 #[derive(Clone, Debug)]
 pub(super) struct CachedDynamicProofs {
@@ -200,35 +200,12 @@ pub(super) enum IndexSkip {
     UnknownLeafSize,
     TooManyBytes,
     ExtraRoundTrip,
+    Bypassed,
 }
 
 impl IndexAction {
     pub(super) fn should_probe(self) -> bool {
         !matches!(self, Self::Skip(_))
-    }
-
-    pub(super) fn choose(
-        cost: Option<EvidenceCost>,
-        leaf_bytes: impl FnOnce() -> u64,
-        high_latency: impl FnOnce() -> bool,
-    ) -> Self {
-        match cost {
-            None => Self::Skip(IndexSkip::Unavailable),
-            Some(EvidenceCost::InMemory) => Self::Probe,
-            Some(EvidenceCost::IoIndex { estimated_bytes }) => {
-                let bytes = leaf_bytes();
-                // At most 20% of the leaf cost, with a 1 MiB floor for remote reads.
-                if bytes == 0 {
-                    Self::Skip(IndexSkip::UnknownLeafSize)
-                } else if estimated_bytes as u64 > bytes / 5 {
-                    Self::Skip(IndexSkip::TooManyBytes)
-                } else if bytes < 1_048_576 && high_latency() {
-                    Self::Skip(IndexSkip::ExtraRoundTrip)
-                } else {
-                    Self::Defer { estimated_bytes }
-                }
-            }
-        }
     }
 }
 

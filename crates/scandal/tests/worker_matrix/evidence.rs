@@ -1,0 +1,311 @@
+//! Vary the completion order at the last opportunity to overlap a page with its index.
+
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
+use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
+use scandal::plan::{
+    BoundExpression, EvalCx, EvidenceCost, EvidenceSource, IndexEvidence, IoCx, LeafNode, Plan,
+    PlanSequence, ReadBuffers, RowIdLeaf, RowSet, ScanQuery, ZoneBounds, gt, lit, root,
+};
+use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, Step, Worker};
+use tokio::runtime::Builder;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::DType;
+use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_buffer::ByteBuffer;
+use vortex_error::VortexResult;
+
+use super::{DataPage, Host, ID, run_fixed};
+
+const PAGE_BYTES: u32 = 4096;
+
+#[derive(Debug)]
+struct Page {
+    data: DataPage,
+    decodes: Arc<AtomicUsize>,
+}
+
+impl LeafNode for Page {
+    fn row_count(&self) -> u64 {
+        1
+    }
+
+    fn dtype(&self) -> &DType {
+        &ID
+    }
+
+    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+        self.data.reads(rows, out);
+    }
+
+    fn decode(
+        &self,
+        rows: &RowSet,
+        bufs: &ReadBuffers,
+        cx: &mut EvalCx<'_>,
+    ) -> VortexResult<ArrayRef> {
+        self.decodes.fetch_add(1, Ordering::Relaxed);
+        self.data.decode(rows, bufs, cx)
+    }
+}
+
+/// One-bit membership index for the fixture's only predicate, value > 0.
+#[derive(Debug)]
+struct PositiveIndex(ReadTarget);
+
+impl EvidenceSource for PositiveIndex {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: 1,
+            row_count: 1,
+        }
+    }
+
+    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
+        Some(EvidenceCost::IoIndex { estimated_bytes: 1 })
+    }
+
+    fn eval_index<'a>(
+        &'a self,
+        _: &'a BoundExpression,
+        rows: Range<u64>,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
+        Box::pin(async move {
+            let buffers = io.fetch([self.0]).await?;
+            let bits = buffers.get(&self.0).expect("membership byte");
+            Ok(IndexEvidence::Exact(if bits.as_host().as_slice()[0] == 0 {
+                RowSet::empty()
+            } else {
+                RowSet::from_range(rows)
+            }))
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Manifest(Arc<Plan>);
+
+impl PlanSequence for Manifest {
+    fn len(&self) -> usize {
+        1_000_000
+    }
+
+    fn row_count(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn dtype(&self) -> &DType {
+        &ID
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        idx as u64..idx as u64 + 1
+    }
+
+    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        match idx {
+            0 => Ok(Arc::clone(&self.0)),
+            1 => Ok(RowIdLeaf::new(1, 1).into_plan()),
+            _ => panic!("LIMIT 1 opened unnecessary child {idx}"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Trace {
+    batches: Vec<ArrayRef>,
+    probes: usize,
+    pages: usize,
+    wasted_bytes: usize,
+    // Count dependent I/O rounds, excluding repolls in the same round.
+    stalls: usize,
+}
+
+async fn drive(
+    mut worker: Worker,
+    io: Arc<IoScheduler>,
+    index: ReadTarget,
+    page: ReadTarget,
+    value: u8,
+    late: bool,
+    repoll_first: bool,
+) -> VortexResult<Trace> {
+    let mut trace = Trace::default();
+    loop {
+        match worker.poll()? {
+            Step::Batch(batch) => trace.batches.push(batch),
+            Step::Compute(work) => trace.batches.extend(worker.complete(work.execute()?)?),
+            Step::Done => return Ok(trace),
+            Step::Blocked(mut waiter) => {
+                let mut reads = Vec::new();
+                if repoll_first {
+                    let Step::Blocked(next) = worker.poll()? else {
+                        panic!("no work ready before first dispatch");
+                    };
+                    waiter = next;
+                    assert_eq!(io.take_reads(2, &mut reads), 2);
+                } else {
+                    assert_eq!(io.take_reads(2, &mut reads), 1);
+                }
+                trace.stalls += 1;
+                if late && !repoll_first && reads[0].object == index.object {
+                    // One more scheduling opportunity while the index is in flight.
+                    let Step::Blocked(next) = worker.poll()? else {
+                        panic!("no runnable data before either read completes");
+                    };
+                    waiter = next;
+                    io.take_reads(1, &mut reads);
+                }
+                for read in reads {
+                    let bytes = if read.object == index.object {
+                        trace.probes += 1;
+                        vec![u8::from(value > 0)]
+                    } else {
+                        assert_eq!(read.object, page.object);
+                        assert_eq!(read.read, page.read);
+                        trace.pages += 1;
+                        if value == 0 {
+                            trace.wasted_bytes += PAGE_BYTES as usize;
+                        }
+                        vec![value; PAGE_BYTES as usize]
+                    };
+                    let buffer = BufferHandle::new_host(ByteBuffer::from(bytes));
+                    io.complete(read.id, Ok(ReadResult::new(buffer, None)));
+                }
+                waiter.wait().await;
+            }
+        }
+    }
+}
+
+fn trial(
+    host: Host,
+    manifest: bool,
+    policy: EvidencePolicy,
+    value: u8,
+    late: bool,
+    repoll_first: bool,
+) -> VortexResult<()> {
+    let io = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let target = |path, len| {
+        let object = io.register(ObjectSpec::object_storage(path, Some(u64::from(len))));
+        ReadTarget::new(object, ByteRead::range(0, len))
+    };
+    let index = target("s3://fixture/index", 1);
+    let page = target("s3://fixture/page", PAGE_BYTES);
+    let decodes = Arc::new(AtomicUsize::new(0));
+    let first = Arc::new(Plan::Indexed {
+        evidence: Arc::new(PositiveIndex(index)),
+        data: Arc::new(Plan::Leaf(Arc::new(Page {
+            data: DataPage(page),
+            decodes: Arc::clone(&decodes),
+        }))),
+    });
+    let plan = if manifest {
+        Arc::new(Plan::Sequence(Arc::new(Manifest(first))))
+    } else {
+        Arc::new(Plan::Concat {
+            row_count: 2,
+            dtype: ID.clone(),
+            children: vec![first, RowIdLeaf::new(1, 1).into_plan()],
+        })
+    };
+    let filter = gt(root(), lit(0_u64)).bind(&ID)?;
+    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, Some(filter))));
+    let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&io), OrderMode::RowOrdered)
+        .with_options(ScanOptions::new().with_evidence_policy(policy))
+        .with_row_limit(1);
+    let task = drive(scan.worker(), io, index, page, value, late, repoll_first);
+    let trace = match host {
+        Host::Fixed => thread::spawn(move || run_fixed(task))
+            .join()
+            .expect("fixed worker"),
+        Host::Tokio => Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), tokio::spawn(task))
+                    .await
+                    .expect("Tokio worker stalled")
+                    .expect("Tokio worker")
+            }),
+    }?;
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    let mut ids = Vec::new();
+    for batch in trace.batches {
+        ids.extend_from_slice(batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<u64>());
+    }
+    let expected = [u64::from(value), 1].into_iter().find(|&id| id > 0);
+    assert_eq!(ids, expected.into_iter().collect::<Vec<_>>());
+
+    let direct = matches!(policy, EvidencePolicy::AlwaysRead);
+    let overlap = late && matches!(policy, EvidencePolicy::Adaptive);
+    let calls = decodes.load(Ordering::Relaxed);
+    let name = match host {
+        Host::Fixed => "fixed",
+        Host::Tokio => "tokio",
+    };
+    eprintln!(
+        "{name} manifest={manifest} {policy:?} value={value} late={late} probes={} skipped={} wasted_bytes={} decodes={calls} stalls={}",
+        trace.probes,
+        usize::from(trace.pages == 0),
+        trace.wasted_bytes,
+        trace.stalls,
+    );
+    assert_eq!(trace.probes, usize::from(!direct));
+    assert_eq!(trace.pages, usize::from(value > 0 || direct || overlap));
+    assert_eq!(
+        trace.wasted_bytes,
+        if value == 0 && (direct || overlap) {
+            PAGE_BYTES as usize
+        } else {
+            0
+        }
+    );
+    assert_eq!(
+        trace.stalls,
+        1 + usize::from(value > 0 && !direct && !overlap)
+    );
+    assert_eq!(calls > 0, value > 0 || direct);
+    let io = scan.admission().scheduler;
+    assert_eq!(io.retained_bytes, 0, "no page retained beyond its region");
+    assert_eq!(
+        (io.queued_reads, io.submitted_reads, io.submitted_bytes),
+        (0, 0, 0)
+    );
+    Ok(())
+}
+
+#[test]
+fn optional_evidence_at_the_payload_dispatch_boundary() -> VortexResult<()> {
+    for host in [Host::Fixed, Host::Tokio] {
+        for manifest in [false, true] {
+            for policy in [
+                EvidencePolicy::AlwaysWait,
+                EvidencePolicy::AlwaysRead,
+                EvidencePolicy::Adaptive,
+            ] {
+                for value in [0, 2] {
+                    for late in [false, true] {
+                        trial(host, manifest, policy, value, late, false)?;
+                        if late && policy == EvidencePolicy::Adaptive {
+                            trial(host, manifest, policy, value, late, true)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

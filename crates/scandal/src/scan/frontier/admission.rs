@@ -1,0 +1,179 @@
+//! File admission follows work until the last descendant retires.
+//! Only the counter and notifier are shared with a permit. A queued child
+//! therefore cannot keep the frontier that owns it alive.
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use parking_lot::Mutex;
+use smallvec::SmallVec;
+
+use super::{ConcatRun, Frontier, FrontierWork, RetainedEvidence, RunSource};
+use crate::plan::Plan;
+use crate::sync::WaitQueue;
+
+#[derive(Debug)]
+pub(super) struct Admission {
+    limit: AtomicUsize,
+    active: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl Default for Admission {
+    fn default() -> Self {
+        Self {
+            limit: AtomicUsize::new(usize::MAX),
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        }
+    }
+}
+
+pub(crate) type LazyScoutPermit = Arc<RegionGrant>;
+
+#[derive(Debug)]
+pub(crate) struct RegionGrant {
+    pool: Arc<Admission>,
+    waiters: WaitQueue,
+}
+
+impl Drop for RegionGrant {
+    fn drop(&mut self) {
+        self.pool.active.fetch_sub(1, Ordering::AcqRel);
+        let _ = self.waiters.notify_all();
+    }
+}
+
+/// Values inherited by scouts, leases, pending operations and stolen work.
+/// Only the evidence vector determines whether proofs need revalidation.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RegionContext {
+    pub(crate) evidence: SmallVec<[RetainedEvidence; 1]>,
+    pub(crate) grant: Option<LazyScoutPermit>,
+    /// Retain a racing filter page only until its region is pruned or consumed.
+    pub(crate) speculative: Option<Arc<crate::io::IoScope>>,
+}
+
+impl RegionContext {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.evidence.is_empty() && self.grant.is_none() && self.speculative.is_none()
+    }
+}
+
+/// A split shares the outstanding claim count. Stale cursors may outlive
+/// their last claim, so the final child takes the run's reference.
+#[derive(Debug)]
+pub(super) struct RunGrant {
+    remaining: u32,
+    grant: Option<LazyScoutPermit>,
+}
+
+impl ConcatRun {
+    pub(crate) fn with_retained_evidence(mut self, mut context: RegionContext) -> Self {
+        self.grant = context.grant.take().map(|grant| {
+            Arc::new(Mutex::new(RunGrant {
+                remaining: self.cursor.remaining(),
+                grant: Some(grant),
+            }))
+        });
+        self.retained_evidence = context;
+        self
+    }
+
+    pub(crate) fn child_context(&self, permit: Option<LazyScoutPermit>) -> RegionContext {
+        let mut context = self.retained_evidence.clone();
+        context.grant = match &self.grant {
+            None => permit,
+            Some(shared) => {
+                let mut run = shared.lock();
+                run.remaining -= 1;
+                if run.remaining == 0 {
+                    run.grant.take()
+                } else {
+                    run.grant.clone()
+                }
+            }
+        };
+        context
+    }
+
+    pub(crate) fn needs_admission(&self) -> bool {
+        self.grant.is_none()
+            && (self.is_lazy_parent || matches!(self.source, RunSource::Sequence { .. }))
+    }
+
+    pub(super) fn needs_grant(&self, idx: usize) -> bool {
+        self.grant.is_none()
+            && match &self.source {
+                RunSource::Eager { children, .. } => {
+                    children.get(idx).is_some_and(|child| is_file(child))
+                }
+                // A sequence may reveal a file only after materialization. Reserve
+                // before advancing its cursor to bound discovery on virtual tables.
+                RunSource::Sequence { .. } => true,
+            }
+    }
+}
+
+pub(in crate::scan) fn is_file(plan: &Plan) -> bool {
+    match plan {
+        Plan::Lazy(_) => true,
+        Plan::Deleted { data, .. } | Plan::Indexed { data, .. } => is_file(data),
+        _ => false,
+    }
+}
+
+impl FrontierWork {
+    pub(super) fn needs_grant(&self, context: &RegionContext) -> bool {
+        match self {
+            Self::Lease(l) => l.lease_evidence.grant.is_none() && is_file(&l.plan),
+            Self::Scout(s) => context.grant.is_none() && is_file(&s.plan),
+        }
+    }
+
+    pub(super) fn attach(&mut self, context: &mut RegionContext, grant: LazyScoutPermit) {
+        match self {
+            Self::Lease(l) => l.lease_evidence.grant = Some(grant),
+            Self::Scout(_) => context.grant = Some(grant),
+        }
+    }
+}
+
+impl Frontier {
+    pub(crate) fn set_lazy_scout_limit(&self, limit: usize) {
+        self.admission.limit.store(limit.max(1), Ordering::Release);
+        self.notify_waiters();
+    }
+
+    pub(crate) fn lazy_scout_counts(&self) -> (usize, usize) {
+        (
+            self.admission.active.load(Ordering::Acquire),
+            self.admission.peak.load(Ordering::Acquire),
+        )
+    }
+
+    pub(crate) fn lazy_scout_limit(&self) -> usize {
+        self.admission.limit.load(Ordering::Acquire)
+    }
+
+    /// Called under the frontier lock. Drop may return capacity concurrently.
+    pub(super) fn reserve(
+        &self,
+        needed: bool,
+        reserve_head: bool,
+    ) -> Option<Option<LazyScoutPermit>> {
+        let limit = self.lazy_scout_limit();
+        if !needed || limit == usize::MAX {
+            return Some(None);
+        }
+        let available = limit.saturating_sub(usize::from(reserve_head));
+        if self.admission.active.load(Ordering::Acquire) >= available {
+            return None;
+        }
+        let active = self.admission.active.fetch_add(1, Ordering::AcqRel) + 1;
+        self.admission.peak.fetch_max(active, Ordering::Relaxed);
+        Some(Some(Arc::new(RegionGrant {
+            pool: Arc::clone(&self.admission),
+            waiters: self.waiters.clone(),
+        })))
+    }
+}

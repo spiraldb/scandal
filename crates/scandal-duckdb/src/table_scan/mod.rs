@@ -95,13 +95,9 @@ pub(crate) fn table_scan_bind(
         Arc::new(reader),
     );
     let file_format = format.file_format(&args, is_remote)?;
-    // The cache key: the format, and the arguments that pick what it reads of each file.
-    let reader: Arc<str> = Arc::from(
-        std::iter::once(file_format.name())
-            .chain(args.iter().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join("\0"),
-    );
+    // Each registration lives for the process lifetime. Its address distinguishes custom
+    // readers with the same name but different configuration, such as two DuckDB tables.
+    let reader = Arc::from(format!("{format:p}:{args:?}"));
     let table = TableFiles::bind(file_format, reader, first_path, &io)?;
     let bind = BindState::from_dtype(
         table.dtype().clone(),

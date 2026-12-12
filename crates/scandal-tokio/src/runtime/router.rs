@@ -8,7 +8,6 @@ use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use futures::stream::{FuturesUnordered, StreamExt};
 use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
 use parking_lot::{Mutex, RwLock};
@@ -396,6 +395,14 @@ impl HostIoDriver for RuntimeIoRouter {
         &'a self,
         pr: PhysicalRead,
     ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+        self.execute_read_with_scheduler(pr, None)
+    }
+
+    fn execute_read_with_scheduler<'a>(
+        &'a self,
+        pr: PhysicalRead,
+        scheduler: Option<&'a IoScheduler>,
+    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
         self.ensure_kv_writer_started();
         let obj = pr.object;
         let Some(drv) = self.lookup_driver(obj) else {
@@ -418,9 +425,9 @@ impl HostIoDriver for RuntimeIoRouter {
                 .map(|(_, b)| *b)
                 .or_else(|| self.kv_cache.as_ref().map(|(_, b)| *b))
                 .unwrap_or(256 * 1024);
-            return self.execute_cached_async(drv, l1_cache, block_size, meta, pr);
+            return self.execute_cached_async(drv, l1_cache, block_size, meta, pr, scheduler);
         }
-        Box::pin(async move { drv.execute_read(pr).await })
+        Box::pin(async move { drv.execute_read_with_scheduler(pr, scheduler).await })
     }
 
     fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {
@@ -438,31 +445,5 @@ impl HostIoDriver for RuntimeIoRouter {
             scheduler.complete(id, res);
         }
         count
-    }
-
-    fn drive_async<'a>(
-        &'a self,
-        scheduler: &'a Arc<IoScheduler>,
-        max_batch: usize,
-    ) -> BoxFuture<'a, usize> {
-        Box::pin(async move {
-            let mut reads = Vec::new();
-            scheduler.take_reads(max_batch, &mut reads);
-            let count = reads.len();
-            if count == 0 {
-                return 0;
-            }
-            let mut futs: FuturesUnordered<_> = reads
-                .into_iter()
-                .map(|pr| {
-                    let id = pr.id;
-                    async move { (id, self.execute_read(pr).await) }
-                })
-                .collect();
-            while let Some((id, res)) = futs.next().await {
-                scheduler.complete(id, res);
-            }
-            count
-        })
     }
 }

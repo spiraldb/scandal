@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use crate::lease::StreamLease;
 use futures::Stream;
 use scandal::host::HostScanTelemetry;
-use scandal::scan::{DriveStep, OrderMode, Scan, Worker, WorkerExecutor};
+use scandal::scan::{DriveStep, OrderMode, Scan, ScanAdmission, Worker, WorkerExecutor};
 use scandal::sync::WaitRegistration;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::DType;
@@ -144,6 +144,12 @@ impl ScanArrayStream {
     pub fn with_target_batch_rows(mut self, target_batch_rows: usize) -> Self {
         self.target_batch_rows = target_batch_rows.max(1);
         self
+    }
+
+    /// Samples scan admission and shared scheduler demand for diagnostics.
+    #[must_use]
+    pub fn admission(&self) -> ScanAdmission {
+        self.scan.admission()
     }
 
     /// Returns a snapshot of scan-wide telemetry.

@@ -82,6 +82,8 @@ pub(super) struct CoalescedSlab {
 }
 
 pub(super) struct Demand {
+    /// Set under the demand lock before draining, including for flushes that pinned the old shard.
+    pub(super) retired: bool,
     pub(super) object_len: Option<u64>,
     pub(super) in_flight_count: usize,
     pub(super) next_read_seq: u32,
@@ -106,6 +108,7 @@ pub(super) struct Demand {
 impl Demand {
     pub(super) fn new(object_len: Option<u64>) -> Self {
         Self {
+            retired: false,
             object_len,
             in_flight_count: 0,
             next_read_seq: 1,

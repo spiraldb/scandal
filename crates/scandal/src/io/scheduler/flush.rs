@@ -67,7 +67,7 @@ impl IoScheduler {
                             .0
                             .fetch_sub(released_held_bytes, Ordering::Relaxed);
                     }
-                    if any_removed_held && self.formable_len.0.load(Ordering::Acquire) > 0 {
+                    if any_removed_held && self.may_have_waiting_demand(0) {
                         newly_formable = true;
                     }
                 }
@@ -110,7 +110,20 @@ impl IoScheduler {
                 }
                 let run_end = idx;
 
-                let Some(shard) = shard_opt else {
+                if let Some(sc) = scope
+                    && shard_opt.is_some()
+                    && !touched_this_flush.contains(&obj_id)
+                {
+                    touched_this_flush.push(obj_id);
+                    sc.record_touched(obj_id);
+                }
+
+                // The slot guard can outlive unregistration. Either the drain will see
+                // our fetches under this lock, or we must reject them here.
+                let Some((shard, live_demand)) = shard_opt.and_then(|shard| {
+                    let demand = shard.sub_shards[sub_idx].demand.lock();
+                    (!demand.retired).then_some((shard, demand))
+                }) else {
                     for (req, batch_opt) in session.flushing[run_start..run_end].iter_mut() {
                         if req.intent.delivers_completion() {
                             immediate_hits.push((
@@ -123,16 +136,9 @@ impl IoScheduler {
                     continue;
                 };
 
-                if let Some(sc) = scope
-                    && !touched_this_flush.contains(&obj_id)
-                {
-                    touched_this_flush.push(obj_id);
-                    sc.record_touched(obj_id);
-                }
-
                 let mut shard_has_seeds = false;
                 {
-                    let mut demand = shard.sub_shards[sub_idx].demand.lock();
+                    let mut demand = live_demand;
                     if demand.object_len.is_none()
                         && let Some(len) = shard.object_len()
                     {

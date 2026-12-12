@@ -25,6 +25,33 @@ use crate::io::{ByteRead, IoScheduler, ObjectId, PhysicalRead, PhysicalReadId, R
 /// individual read in a [`HostIoDriver::execute_batch`] submission finishes.
 pub type HostIoBatchStream = BoxStream<'static, (PhysicalReadId, SharedVortexResult<ReadResult>)>;
 
+// A popped read owns its scheduler reservation even before its future is first polled.
+struct SubmittedRead<'a> {
+    scheduler: &'a IoScheduler,
+    id: PhysicalReadId,
+    completed: bool,
+}
+
+impl SubmittedRead<'_> {
+    fn complete(mut self, result: SharedVortexResult<ReadResult>) {
+        self.completed = true;
+        self.scheduler.complete(self.id, result);
+    }
+}
+
+impl Drop for SubmittedRead<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.scheduler.complete(
+                self.id,
+                Err(Arc::new(vortex_err!(
+                    "host read cancelled before completion"
+                ))),
+            );
+        }
+    }
+}
+
 /// Host I/O execution adapter bridging `scandal`'s sans-IO [`IoScheduler`] to async or blocking storage.
 pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
     /// Returns `true` when this driver satisfies reads synchronously on the calling thread in minimal
@@ -47,6 +74,16 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
         &'a self,
         pr: PhysicalRead,
     ) -> BoxFuture<'a, SharedVortexResult<ReadResult>>;
+
+    /// Executes a read with an optional scheduler for reporting physical transfer samples.
+    /// Wrappers should forward the scheduler on cache misses. Completion stays with the caller.
+    fn execute_read_with_scheduler<'a>(
+        &'a self,
+        pr: PhysicalRead,
+        _scheduler: Option<&'a IoScheduler>,
+    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+        self.execute_read(pr)
+    }
 
     /// Submits a batch of popped [`PhysicalRead`]s together and yields each `(PhysicalReadId, result)`
     /// as soon as it completes (avoiding per-read async task spawns when the underlying storage
@@ -87,13 +124,18 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
             let mut futs: FuturesUnordered<_> = reads
                 .into_iter()
                 .map(|pr| {
-                    let id = pr.id;
-                    async move { (id, self.execute_read(pr).await) }
+                    let submission = SubmittedRead {
+                        scheduler,
+                        id: pr.id,
+                        completed: false,
+                    };
+                    async move {
+                        let res = self.execute_read_with_scheduler(pr, Some(scheduler)).await;
+                        submission.complete(res);
+                    }
                 })
                 .collect();
-            while let Some((id, res)) = futs.next().await {
-                scheduler.complete(id, res);
-            }
+            while futs.next().await.is_some() {}
             count
         })
     }
@@ -523,13 +565,63 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use futures::future::{BoxFuture, pending};
+    use std::task::{Context, Waker};
     use vortex_buffer::Alignment;
+    use vortex_error::SharedVortexResult;
 
     use crate::io::{
-        ByteRead, MemoryPlacement, ObjectId, ObjectIdentity, PhysicalRead, PhysicalReadId, Priority,
+        ByteRead, IoIntent, IoScheduler, MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec,
+        PhysicalRead, PhysicalReadId, Priority, ReadResult, ReadTarget,
     };
 
     use super::{HostIoDriver, LocalFileDriver};
+
+    #[derive(Debug)]
+    struct PendingDriver;
+
+    impl HostIoDriver for PendingDriver {
+        fn execute_read<'a>(
+            &'a self,
+            _pr: PhysicalRead,
+        ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+            Box::pin(pending())
+        }
+
+        fn drive_sync(&self, _scheduler: &IoScheduler, _max_batch: usize) -> usize {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn cancelling_async_drive_releases_all_submitted_reads() {
+        let scheduler = Arc::new(IoScheduler::default());
+        let scope = scheduler.scope();
+        let mut session = scheduler.session(&scope);
+        for path in ["pending-a", "pending-b"] {
+            let object = scheduler.register(ObjectSpec::nvme(path, Some(64)));
+            let _ = session.submit(
+                ReadTarget::new(object, ByteRead::range(0, 64)),
+                IoIntent::Fetch(Priority::Demand),
+            );
+        }
+        scheduler.flush(&mut session, Some(&scope));
+        let mut drive = PendingDriver.drive_async(&scheduler, 2);
+        assert!(
+            drive
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let before = scheduler.admission();
+        assert_eq!((before.submitted_reads, before.submitted_bytes), (2, 128));
+        drop(drive);
+        let after = scheduler.admission();
+        assert_eq!((after.submitted_reads, after.submitted_bytes), (0, 0));
+        let mut completions = Vec::new();
+        assert_eq!(session.poll_completions(&mut completions), 2);
+        assert!(completions.iter().all(|c| c.result.is_err()));
+    }
 
     fn unique_temp_path(tag: &str) -> PathBuf {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);

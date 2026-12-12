@@ -93,11 +93,24 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
 
     sched.flush(&mut session, Some(&scope));
 
+    let queued = sched.admission();
+    assert_eq!((queued.queued_reads, queued.queued_bytes), (2, 8192));
+    assert_eq!(queued.submitted_bytes, 0);
+    assert_eq!(queued.retained_bytes, 0);
+
     let mut phys = Vec::new();
     assert_eq!(sched.take_reads(1, &mut phys), 1);
     // Pioneer MUST win over earlier FIFO Prefetch!
     assert_eq!(phys[0].priority, Priority::Pioneer);
     assert_eq!(phys[0].read.len(), 512 * 1024);
+
+    let dispatched = sched.admission();
+    assert_eq!(
+        (dispatched.queued_reads, dispatched.queued_bytes),
+        (1, 4096)
+    );
+    assert_eq!(dispatched.submitted_reads, 1);
+    assert_eq!(dispatched.submitted_bytes, phys[0].read.len());
 
     // Complete with a giant 14 MiB backing buffer (`slice_len * 4 < parent_len` -> 3,584x ratio!).
     let giant_buf = ByteBuffer::full(0x5A, phys[0].read.len());
@@ -106,6 +119,11 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
         phys[0].id,
         Ok(ReadResult::new(BufferHandle::new_host(giant_buf), None)),
     );
+
+    let completed = sched.admission();
+    assert_eq!(completed.submitted_bytes, 0);
+    // Nine detached announcements and the coalesced gap slab have separate permits.
+    assert_eq!(completed.retained_bytes, 9 * 4096 + phys[0].read.len());
 
     let mut completions = Vec::new();
     assert_eq!(session.poll_completions(&mut completions), 1);
@@ -135,6 +153,7 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
     // Dropping `IoScope` cleans up remaining `Held` slices -> cached_bytes returns to 0!
     drop(scope);
     assert_eq!(budget.cached_bytes(), 0);
+    assert_eq!(sched.admission().retained_bytes, 0);
 }
 
 #[test]
@@ -605,4 +624,125 @@ fn concurrent_shard_publication_preserves_neighbors_and_pinned_readers() {
         .filter(|&i| i != 16 && (i <= 32 || i % 2 != 0))
         .collect();
     assert_eq!(live, expected);
+}
+
+#[test]
+fn release_wakes_a_drain_while_its_only_seed_is_off_queue() {
+    let budget = SegmentBudget::new(64).with_host_io_reservation(true);
+    let sched = Arc::new(IoScheduler::new(
+        IoLimits::unlimited(),
+        Some(budget.clone()),
+    ));
+    let scope = sched.scope();
+    let mut session = sched.session(&scope);
+    let mut reads = Vec::new();
+    for name in ["first", "waiting"] {
+        let id = sched.register(ObjectSpec::nvme(name, Some(64)));
+        let _ = session.submit(
+            ReadTarget::new(id, ByteRead::range(0, 64)),
+            IoIntent::Fetch(Priority::Demand),
+        );
+        sched.flush(&mut session, Some(&scope));
+        if reads.is_empty() {
+            assert_eq!(sched.take_reads(1, &mut reads), 1);
+        }
+    }
+    let waiter = sched.driver_waiter();
+    // Suspend the second drain between a failed reservation and requeue.
+    sched.forming_reads.0.fetch_add(1, Ordering::AcqRel);
+    let (shard, index) = sched.pop_formable().unwrap();
+    assert!(!sched.has_formable_io());
+    assert_eq!(budget.in_use_bytes(), 64);
+    sched.complete(
+        reads[0].id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::full(0, 64)),
+            None,
+        )),
+    );
+    sched.enqueue_formable(&shard, index);
+    sched.forming_reads.0.fetch_sub(1, Ordering::AcqRel);
+    assert!(waiter.has_advanced());
+    assert_eq!(sched.take_reads(1, &mut reads), 1);
+    sched.complete(
+        reads[1].id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::full(0, 64)),
+            None,
+        )),
+    );
+    assert_eq!(budget.in_use_bytes(), 0);
+}
+
+#[test]
+fn retirement_wakes_driver_for_other_objects_at_global_capacity() {
+    let sched = Arc::new(IoScheduler::new(IoLimits::new(64, 1), None));
+    let a = sched.register(ObjectSpec::nvme("a", Some(64)));
+    let b = sched.register(ObjectSpec::nvme("b", Some(64)));
+    let scope = sched.scope();
+    let mut session = sched.session(&scope);
+    let intent = IoIntent::Fetch(Priority::Demand);
+    let read = ByteRead::range(0, 64);
+    let first = session.submit(ReadTarget::new(a, read), intent);
+    sched.flush(&mut session, Some(&scope));
+    let mut physical = Vec::new();
+    assert_eq!(sched.take_reads(1, &mut physical), 1);
+    let second = session.submit(ReadTarget::new(b, read), intent);
+    sched.flush(&mut session, Some(&scope));
+
+    let waiter = sched.driver_waiter();
+    assert_eq!(sched.take_reads(1, &mut physical), 0);
+    assert!(!waiter.has_advanced());
+    assert!(sched.unregister(a));
+    assert!(waiter.has_advanced());
+    assert_eq!(sched.take_reads(1, &mut physical), 1);
+    assert_eq!(physical[1].object, b);
+
+    // Late completion of A cannot release B's credit or deliver A twice.
+    for read in physical {
+        assert_eq!(sched.in_flight_reads(), 1);
+        sched.complete(
+            read.id,
+            Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::full(42, 64)),
+                None,
+            )),
+        );
+    }
+    let mut done = Vec::new();
+    assert_eq!(session.poll_completions(&mut done), 2);
+    assert_eq!(done[0].request_id, first);
+    assert!(done[0].result.is_err());
+    assert_eq!(done[1].request_id, second);
+    assert!(done[1].result.is_ok());
+    assert!(!sched.has_pending_io());
+}
+
+#[test]
+fn flush_with_a_pinned_retired_shard_rejects_inbox_and_batch_fetches() {
+    let sched = Arc::new(IoScheduler::default());
+    let id = sched.register(ObjectSpec::nvme("retiring", Some(64)));
+    let scope = sched.scope();
+    let mut session = sched.session(&scope);
+    let target = ReadTarget::new(id, ByteRead::range(0, 64));
+    let request = session.submit(target, IoIntent::Fetch(Priority::Demand));
+    let mut builder = ReadBatchBuilder::with_capacity(1);
+    let _ = builder.add_fetch(target);
+    let batch = session.submit_batch(builder, Priority::Demand);
+
+    // Replay the interleaving where flush already loaded the shard but unregister
+    // took the demand lock first. Give only this flush the pinned pre-drain view.
+    let pinned = sched.shard(id);
+    assert!(pinned.is_some());
+    assert!(sched.unregister(id));
+    sched.shards.publish(id, pinned);
+    sched.flush(&mut session, Some(&scope));
+    sched.shards.publish(id, None);
+
+    let mut done = Vec::new();
+    assert_eq!(session.poll_completions(&mut done), 1);
+    assert_eq!(done[0].request_id, request);
+    assert!(done[0].result.is_err());
+    assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+    assert!(!sched.has_pending_io());
 }

@@ -346,20 +346,7 @@ impl WorkerDeque {
 
     /// Drains and drops all slots in this deque (used on `abort_early` / `Drop`).
     pub(crate) fn clear(&self) {
-        if self.len.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        let drained = {
-            let mut guard = self.slots.lock();
-            let n = guard.len();
-            guard.clear();
-            self.len.store(0, Ordering::Release);
-            self.est_bytes.store(0, Ordering::Relaxed);
-            n
-        };
-        if drained > 0 {
-            self.pool.dec_total(drained);
-        }
+        drop(self.drain_all());
     }
 }
 
