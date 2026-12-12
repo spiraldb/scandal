@@ -72,7 +72,10 @@ impl ParquetFile {
             .with_object_identity_opt(io.scheduler().object_identity(object))
             .with_projected_cols(self.open_cols(request))
             .with_expected_workers(tuning.expected_workers)
-            .with_dict_pushdown_cols(dict_pushdown_cols(blueprint.conjuncts(), &tuning.dict_cols))
+            .with_dict_pushdown_cols(dict_pushdown_cols(
+                request.open_conjuncts(),
+                &tuning.dict_cols,
+            ))
             .with_dynamic_zone_cols(needs.dynamic_zone_cols.clone())
             .with_skip_runtime_zone_index(skip_runtime_zones)
             .with_file_len(self.file_len)
@@ -100,10 +103,10 @@ impl ParquetFile {
 
     /// The projected columns plus every column the needs ask zone evidence on.
     pub(super) fn open_cols(&self, request: &ScanRequest) -> ColMask {
-        let total = &request.blueprint().masks().total_cols;
+        let total = request.physical_columns();
         let zone_cols = &request.needs.dynamic_zone_cols;
         if zone_cols.is_empty() {
-            return total.clone();
+            return total;
         }
         if let Some(existing) = total.indices() {
             let mut merged = existing.to_vec();
@@ -121,7 +124,7 @@ impl ParquetFile {
             }
             return ColMask::from_masks(merged);
         }
-        total.clone()
+        total
     }
 
     /// Plans with pruning by row-group statistics, bloom filters, then page indexes.

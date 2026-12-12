@@ -27,7 +27,7 @@ use scandal::compile::Blueprint;
 use scandal::format::{
     OrderedScanHint, PrunedZones, ScanNeeds, ScanRequest, ScanTuning, ZoneOrderHint,
 };
-use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan, RowSequence};
+use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan};
 use scandal::scan::{OrderMode, ScanAdmission};
 
 use vortex_array::dtype::DType;
@@ -865,26 +865,22 @@ impl ScandalExec {
             file_request = file_request.with_index_probes(index_probes);
         }
         let file_request = Arc::new(file_request);
-        // Exact lazy directories build a concat of direct lazy file nodes for multiple
-        // files. Only those runs share admission across partitions.
         let footer_budget = self.config.lazy_footer_concurrency.max(1);
-        if self.lazy_files
-            && let Some(layout) = self.table.lazy_layout()
-            && !self.table.may_have_deletes()
-            && self.order_mode == OrderMode::Unordered
-            && self.zone_sort_order.is_none()
-            && !one_zone
-            && !with_row_addr
-            && layout.dtype() == &schema_fallback_dtype
-            && (matches!(
-                self.table.plan().as_ref(),
-                Plan::RowSequence(RowSequence::Stored(_))
-            ) || workers <= footer_budget)
+        // These consumers still need placed parts to order or decorate in
+        // table coordinates. Embedded membership indexes, per-file deletes
+        // and runtime predicates are handled by ordinary worker discovery.
+        let needs_parts = self.order_mode != OrderMode::Unordered
+            || is_ordered_scan
+            || self.zone_sort_order.is_some()
+            || vx_bloom_idx_opt.is_some()
+            || with_row_addr;
+        if !needs_parts
+            && let Some(root) = self.table.incremental_root()
+            && root.dtype() == &schema_fallback_dtype
         {
-            // Unopened files may estimate zero rows. Only expansion knows what survives.
             return Ok(OpenedPlan {
                 input: ScanInput::Directory {
-                    layout: layout.clone(),
+                    root: Arc::clone(root),
                     footer_budget,
                 },
                 parts: Vec::new(),

@@ -38,6 +38,7 @@ vortex-io = { workspace = true, optional = true }
 vortex-mask = { workspace = true }
 vortex-row = { workspace = true, optional = true }
 vortex-session = { workspace = true }
+vortex-temporal = { workspace = true }
 vortex-utils = { workspace = true }
 
 [dev-dependencies]

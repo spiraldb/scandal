@@ -2,6 +2,13 @@
 use std::sync::Arc;
 
 use vortex_array::ExecutionCtx;
+use vortex_array::dtype::DType;
+use vortex_array::expr::BoundExpression;
+
+use super::ScanRequest;
+use crate::compile::QueryMasks;
+use crate::compile::mask::rebind_bound_expr_to_dtype;
+use crate::plan::FieldMaskOps;
 
 use crate::compile::{Blueprint, CompiledConjunct, EvidenceEvaluator};
 
@@ -45,6 +52,54 @@ impl OpenPredicates {
             all,
             static_only: Some(static_only),
         }))
+    }
+
+    /// Keep each independently valid predicate, even if a sibling field
+    /// needs a cast or a default. A successful rebind alone is insufficient:
+    /// changing integer widths could change the meaning of an expression.
+    pub(super) fn for_file(request: &ScanRequest, file: &DType) -> Self {
+        if !request.allows_open_pruning() || request.open_conjuncts().is_empty() {
+            return Self::default();
+        }
+        let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+        let mut rebind = |filters: &[CompiledConjunct]| {
+            filters
+                .iter()
+                .filter_map(|c| {
+                    if !Self::unchanged_inputs(&c.eval, file) {
+                        return None;
+                    }
+                    let eval = rebind_bound_expr_to_dtype(&c.eval, file).ok()?;
+                    let masks = QueryMasks::referenced_field_masks(&eval);
+                    let cols = QueryMasks::masks_to_col_mask(&masks, Some(file));
+                    let mut bound = Blueprint::compile_single_conjunct(eval, cols, None, &mut ctx);
+                    // File predicates are only pruning hints. The table owns
+                    // discharge, including dependencies on live generations.
+                    bound.satisfy_proof = None;
+                    bound.single_col_satisfy = None;
+                    bound.single_path_satisfy = None;
+                    Some(bound)
+                })
+                .collect()
+        };
+        Self {
+            all: rebind(request.open_conjuncts()),
+            static_only: request
+                .has_open_dynamic_conjuncts()
+                .then(|| rebind(request.static_conjuncts())),
+        }
+    }
+
+    fn unchanged_inputs(expr: &BoundExpression, file: &DType) -> bool {
+        if expr.is_root() {
+            return false;
+        }
+        if expr.children().iter().any(BoundExpression::is_root) {
+            return FieldMaskOps::physical_field(expr, file).is_some();
+        }
+        expr.children()
+            .iter()
+            .all(|child| Self::unchanged_inputs(child, file))
     }
 
     /// Slots are ordinals in compiled order. Never recover them from an

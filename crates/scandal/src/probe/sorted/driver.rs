@@ -24,7 +24,8 @@ use crate::io::{
     ReadBatchStep, ReadTarget,
 };
 use crate::kernel::{
-    CompositeKeySpec, ProbeKey, RowKey, SortDirection, SortOrder, ZoneGallop, ZoneKeySpan,
+    CompositeKeySpec, CompressedProbe, ProbeKey, RowKey, SortDirection, SortOrder, SortedNullSpan,
+    ZoneGallop, ZoneKeySpan,
 };
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{
@@ -621,10 +622,29 @@ impl<K: ProbeKey> SortedProbe<K> {
                         };
                         for (chunk_idx, key_indices) in candidate_chunks {
                             let mut key_bytes = Vec::with_capacity(key_indices.len() * 8);
-                            for &ki in &key_indices {
-                                wave_runs[ki].key.encode_le(&mut key_bytes);
-                            }
                             let chunk_plan = &file_state.chunks()[chunk_idx].plan;
+                            let field;
+                            let dtype = if !is_composite
+                                && let Some(root) = chunk_struct_dtype(chunk_plan)
+                            {
+                                field = root
+                                    .as_struct_fields_opt()
+                                    .and_then(|fields| fields.field_by_index(self.key_col.0))
+                                    .ok_or_else(|| {
+                                        vortex_err!("missing sorted key column {}", self.key_col.0)
+                                    })?;
+                                &field
+                            } else {
+                                chunk_plan.dtype()
+                            };
+                            let key_count = K::encode_batch(
+                                key_indices.iter().map(|&ki| &wave_runs[ki].key),
+                                dtype,
+                                &mut key_bytes,
+                            )?;
+                            if key_count == 0 {
+                                continue;
+                            }
                             let all_rows = RowSet::from_range(0..chunk_plan.row_count());
                             let mut reqs = Vec::new();
                             collect_plan_reads(
@@ -647,7 +667,7 @@ impl<K: ProbeKey> SortedProbe<K> {
                                 file_idx,
                                 chunk_idx,
                                 key_bytes,
-                                key_count: key_indices.len(),
+                                key_count,
                             });
                         }
                     }
@@ -1182,7 +1202,7 @@ impl<K: ProbeKey> SortedProbe<K> {
         if row_count == 0 || keys.len == 0 {
             return Ok(RowSet::empty());
         }
-        let probe_bytes = decode_length_prefixed_keys(keys)?;
+        let probe_bytes = keys.decode_bytes()?;
         let all_rows = RowSet::from_range(0..row_count);
         let key_mask = spec.col_mask();
         let decoded = self.decode_chunk_plan_with_cols(plan, &all_rows, bufs, &key_mask)?;
@@ -1234,14 +1254,25 @@ impl<K: ProbeKey> SortedProbe<K> {
             return self.probe_composite_chunk_plan(plan, keys, bufs);
         }
         match plan {
-            Plan::Leaf(leaf) => {
-                if let Some(res) = leaf.probe_sorted(keys, &self.order, bufs) {
-                    return res;
+            Plan::Leaf(_) | Plan::Dict { .. } => {
+                if let Plan::Leaf(leaf) = plan
+                    && let Some(result) = leaf.probe_sorted(keys, &self.order, bufs)
+                {
+                    return result;
                 }
-                vortex_bail!(
-                    "LeafNode {:?} does not implement probe_sorted",
-                    leaf.dtype()
-                )
+                let rows = RowSet::from_range(0..plan.row_count());
+                let values =
+                    self.decode_chunk_plan_with_cols(plan, &rows, bufs, &ColMask::all())?;
+                let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+                let nulls = SortedNullSpan {
+                    row_count: values.len(),
+                    null_count: values
+                        .validity()?
+                        .execute_mask(values.len(), &mut ctx)?
+                        .false_count(),
+                };
+                let array = values.execute::<Canonical>(&mut ctx)?;
+                CompressedProbe::probe_array(&array, nulls, keys, self.order, &mut ctx)
             }
             Plan::Indexed { data, .. } => self.probe_chunk_plan(data, keys, bufs),
             Plan::Struct { fields, .. } => {
@@ -1254,27 +1285,6 @@ impl<K: ProbeKey> SortedProbe<K> {
                     );
                 };
                 self.probe_chunk_plan(&key_plan, keys, bufs)
-            }
-            Plan::Dict { codes, values, .. } => {
-                let all_codes = RowSet::from_range(0..codes.row_count());
-                let all_vals = RowSet::from_range(0..values.row_count());
-                let codes_arr = self.decode_chunk_plan(codes, &all_codes, bufs)?;
-                let vals_arr = self.decode_chunk_plan(values, &all_vals, bufs)?;
-                let dict_arr = DictArray::try_new(codes_arr, vals_arr)?.into_array();
-                let mut exec_ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
-                let canon = dict_arr.execute::<Canonical>(&mut exec_ctx)?.into_array();
-                let mut matched = Vec::new();
-                for idx in 0..canon.len() {
-                    let s = canon.execute_scalar(idx, &mut exec_ctx)?;
-                    if let Some(k) = K::from_scalar(&s) {
-                        let mut enc = Vec::new();
-                        k.encode_le(&mut enc);
-                        if keys_contains_encoded(keys, &enc) {
-                            matched.push(u64::try_from(idx).unwrap_or(0));
-                        }
-                    }
-                }
-                Ok(RowSet::from_indices(matched))
             }
             Plan::RowSequence(seq) => {
                 let mut combined = Vec::new();
@@ -1444,25 +1454,6 @@ fn collect_plan_reads(
     Ok(())
 }
 
-fn decode_length_prefixed_keys<'a>(keys: &'a KeySlice<'a>) -> VortexResult<Vec<&'a [u8]>> {
-    let mut out = Vec::with_capacity(keys.len);
-    let mut pos = 0usize;
-    let data = keys.data;
-    for _ in 0..keys.len {
-        let Some(lb) = data.get(pos..pos + 4) else {
-            vortex_bail!("truncated composite KeySlice length at byte {pos}");
-        };
-        let slen = u32::from_le_bytes([lb[0], lb[1], lb[2], lb[3]]) as usize;
-        pos += 4;
-        let Some(slice) = data.get(pos..pos + slen) else {
-            vortex_bail!("truncated composite KeySlice payload ({slen}B) at byte {pos}");
-        };
-        out.push(slice);
-        pos += slen;
-    }
-    Ok(out)
-}
-
 /// Compares a composite zone boundary `bound` (which may be a 1-column leading `vortex-row` prefix
 /// of length `B` or a full composite `RowKey`) against a full composite `probe_key` (`len >= B`):
 /// - Because `vortex-row` concatenates each column's self-delimiting byte encoding left-to-right,
@@ -1486,25 +1477,4 @@ fn cmp_composite_prefix_encoded<K: ProbeKey>(
         };
     }
     bound.cmp_order(probe_key, order)
-}
-
-fn keys_contains_encoded(keys: &KeySlice<'_>, needle: &[u8]) -> bool {
-    if needle.is_empty() || keys.len == 0 {
-        return false;
-    }
-    if keys.data.len() == keys.len.saturating_mul(needle.len()) {
-        return keys.data.chunks_exact(needle.len()).any(|c| c == needle);
-    }
-    let mut pos = 0usize;
-    for _ in 0..keys.len {
-        let Some(lb) = keys.data.get(pos..pos + 4) else {
-            return false;
-        };
-        let slen = u32::from_le_bytes([lb[0], lb[1], lb[2], lb[3]]) as usize;
-        if keys.data.get(pos..pos + 4 + slen) == Some(needle) {
-            return true;
-        }
-        pos += 4 + slen;
-    }
-    false
 }

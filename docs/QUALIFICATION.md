@@ -53,10 +53,21 @@ The [test](../crates/scandal-datafusion/tests/io_budget_e2e/skew.rs) runs `SELEC
 | Version | Median first row | Submitted GETs | Bytes returned | Unreleased slow requests |
 | --- | ---: | ---: | ---: | ---: |
 | [Original develop at 90f4197](qualification/skew-90f4197.csv) | 329.486 ms | 2,049 | 1,531,994 | 0 |
-| [Current eager control](qualification/skew.csv) | 311.006 ms | 2,049 | 1,531,994 | 0 |
-| [Current exact lazy directory](qualification/skew.csv) | 10.032 ms | 5 | 838 | 3 |
+| [Earlier eager control](qualification/skew.csv) | 311.006 ms | 2,049 | 1,531,994 | 0 |
+| [Earlier exact directory](qualification/skew.csv) | 10.032 ms | 5 | 838 | 3 |
+| [Parent fac718c, default, sizes only](qualification/skew-fac718c.csv) | 325.908 ms | 2,049 | 1,531,994 | 0 |
+| [Parent fac718c, exact, sizes only](qualification/skew-fac718c.csv) | 10.674 ms | 5 | 838 | 3 |
+| [Resolved directory, default, sizes only](qualification/skew-resolved.csv) | 10.243 ms | 5 | 838 | 3 |
+| [Resolved directory, default, pinned](qualification/skew-resolved.csv) | 10.062 ms | 5 | 838 | 3 |
+| [Exact directory, pinned](qualification/skew-resolved.csv) | 10.148 ms | 5 | 838 | 3 |
+| [Nullable table over required fields, pinned](qualification/skew-resolved.csv) | 10.057 ms | 5 | 838 | 3 |
+| [Iceberg manifest, pinned](qualification/skew-resolved.csv) | 10.413 ms | 5 | 838 | 3 |
 
-The 97.0% reduction versus the pinned baseline clears the 50% target on this fixture. The timer includes SQL planning and excludes registration. Registration performed no I/O. The result combines avoiding the directory barrier with less planning work. It does not predict latency on a cold device. The fixture used the unoptimized `ci` profile for both versions. The original ran five times, followed by five alternating trials of each current path. The change measures the whole lazy path. It does not isolate the effect of scheduling or include cancellation and drain. DataFusion still registers the directory up front, so startup CPU and memory can scale with the file count even when I/O stays bounded.
+The size-only default path previously waited for every footer. Now it returns a row with three slow requests still in flight. Every new run issued five GETs. The matching file's footer and data contributed the 838 returned bytes. Strict schema checking and resolving a nullability difference had the same physical work on this query.
+
+Each row reports five trials under the unoptimized `ci` profile. The resolved-directory trials rotated registration modes. The timer includes SQL planning and stops before cancellation and drain. Registration was outside the timer and issued no requests. Pinned entries carry immutable revisions as well as sizes. Iceberg registration still issues a bounded set of concurrent HEAD requests for entries missing a size or revision, even for files that a later query prunes.
+
+These are simulated delays on an in-memory store. They measure the combined change in planning and scheduling. DataFusion still constructs directory descriptors and registers host routes up front, so CPU and memory can grow with the file count even when the first I/O window stays bounded.
 
 ### Discovery and physical ownership
 
@@ -64,11 +75,11 @@ The [scan frontier](../crates/scandal/src/scan/frontier/discovery.rs) owns the n
 
 A [read reservation](../crates/scandal/src/io/scheduler/reservation.rs) survives the last interested consumer. A retired registration can release its waiters while the host still owns a read. The physical byte, read and per-object charges remain until completion or acknowledged cancellation, even across a new registration of the same storage identity. Scoped leases and persistent runtime registrations have separate lifetimes.
 
-To reproduce, run the following from the current checkout. For the pinned control, copy the two test files into a clean checkout of `90f4197`, remove the unavailable `.with_exact_lazy_schema(exact)` call and use only `false` in the timed test's `PATHS`. Run only the ignored timing test there.
+Run both commands below for the five registration modes. At `fac718c` the same ignored test measures the two size-only controls using that revision's test fixture. Use the toolchain and trusted local environment described in the development instructions.
 
 ```sh
-cargo +ohm test --profile ci -p scandal-datafusion --all-features --test io_budget_e2e skew::
-cargo +ohm test --profile ci -p scandal-datafusion --all-features --test io_budget_e2e \
+cargo +ohm test --profile ci --locked -p scandal-datafusion --features iceberg,probe --test io_budget_e2e skew::
+cargo +ohm test --profile ci --locked -p scandal-datafusion --features iceberg,probe --test io_budget_e2e \
   skewed_footer_first_row_trials -- --ignored --nocapture
 ```
 

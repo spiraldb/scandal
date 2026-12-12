@@ -9,7 +9,7 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
 use super::{PrunedZones, ScanRequest, ZoneAnswers, ZoneGrain};
-use crate::plan::{AggRequest, FieldId, IoCx, LazyNode, Plan};
+use crate::plan::{AggRequest, FieldId, FileProjection, IoCx, LazyNode, Plan};
 
 /// A file's expanded plan and what expanding it learned.
 #[derive(Clone, Debug)]
@@ -90,6 +90,39 @@ impl FilePlan {
     }
 }
 
+impl FileProjection {
+    /// A finest-zone request can leave a metadata node around the lowered file.
+    /// Open it with the physical request before adapting its data. The request
+    /// preserves positions, so the same zone boundaries apply after projection.
+    pub(super) async fn apply_file(
+        self: &Arc<Self>,
+        plan: &Arc<Plan>,
+        request: &ScanRequest,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<Arc<Plan>> {
+        if let Plan::Lazy(zones) = plan.as_ref()
+            && !request.needs.finest_zones.is_empty()
+        {
+            let data = zones.expand(request, io).await?;
+            let projected = self.apply(&data)?;
+            if !request.allows_open_pruning()
+                && request.deletes.is_none()
+                && zones.has_exact_row_count()
+                && projected.has_exact_row_count()
+                && zones.row_count() == projected.row_count()
+                && zones.dtype() == data.dtype()
+            {
+                return Ok(Arc::new(Plan::Lazy(Arc::new(ZonedPlan {
+                    plan: projected,
+                    zones: Arc::clone(zones),
+                }))));
+            }
+            return Ok(projected);
+        }
+        self.apply(plan)
+    }
+}
+
 /// An expanded plan with the node that answers its zone questions.
 #[derive(Debug)]
 struct ZonedPlan {
@@ -111,10 +144,24 @@ impl LazyNode for ZonedPlan {
     }
 
     fn has_membership_index(&self, column: FieldId) -> bool {
-        self.zones.has_membership_index(column)
+        self.dtype() == self.zones.dtype() && self.zones.has_membership_index(column)
     }
 
     fn zone_aggregates(&self, requests: &[AggRequest], grain: ZoneGrain) -> Option<ZoneAnswers> {
+        let physical = self.zones.dtype();
+        let rebound;
+        let requests = if self.dtype() == physical {
+            requests
+        } else {
+            // Resolve by name and exact type. A cast or synthesized field
+            // needs the probe's ordinary key scan instead of physical bounds.
+            let field = AggRequest::shared_physical_field(requests, physical)?;
+            rebound = requests
+                .iter()
+                .map(|r| AggRequest::top_field(physical, field, r.func.clone()).ok())
+                .collect::<Option<Vec<_>>>()?;
+            &rebound
+        };
         let answers = self.zones.zone_aggregates(requests, grain)?;
         let rows = answers
             .rows

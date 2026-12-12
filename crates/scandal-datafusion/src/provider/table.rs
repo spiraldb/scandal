@@ -21,12 +21,12 @@ pub struct ScandalTable {
     may_have_deletes: bool,
 }
 
-/// The exact-schema directory validates each file against the declared type.
+/// A directory guarantees the declared type for each file it opens.
 /// Other providers may need to bind their parts to distinct types.
 #[derive(Clone, Debug)]
 enum TableRoot {
     Plan(Arc<Plan>),
-    ExactDirectory(Layout),
+    Directory(Layout),
 }
 
 impl ScandalTable {
@@ -62,18 +62,23 @@ impl ScandalTable {
         self
     }
 
-    pub(super) fn exact_directory(layout: Layout) -> Self {
+    pub(super) fn directory(layout: Layout) -> Self {
         Self {
-            root: TableRoot::ExactDirectory(layout),
+            root: TableRoot::Directory(layout),
             formats: Arc::from("scandal"),
             may_have_deletes: false,
         }
     }
 
-    pub(crate) const fn lazy_layout(&self) -> Option<&Layout> {
+    /// A directory or a table with a resident file layout can let the scan
+    /// bind each file independently. Keep the enclosing node for its summaries.
+    pub(crate) fn incremental_root(&self) -> Option<&Arc<Plan>> {
         match &self.root {
-            TableRoot::ExactDirectory(layout) => Some(layout),
-            TableRoot::Plan(_) => None,
+            TableRoot::Directory(layout) => Some(layout.root()),
+            TableRoot::Plan(plan) => match plan.as_ref() {
+                Plan::Lazy(node) if node.file_layout().is_some() => Some(plan),
+                _ => None,
+            },
         }
     }
 
@@ -81,7 +86,7 @@ impl ScandalTable {
     #[must_use]
     pub const fn plan(&self) -> &Arc<Plan> {
         match &self.root {
-            TableRoot::ExactDirectory(layout) => layout.root(),
+            TableRoot::Directory(layout) => layout.root(),
             TableRoot::Plan(plan) => plan,
         }
     }

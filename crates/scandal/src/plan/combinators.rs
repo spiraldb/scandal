@@ -10,6 +10,8 @@
 //! - [`CastLeaf`] & [`RemapFieldTable`]: `O(K)` table-to-file schema evolution (field-ID remapping,
 //!   type widening `Int32 -> Int64` / `Float32 -> Float64`, missing defaults, and `_row_id` injection).
 
+mod projection;
+
 use std::sync::Arc;
 
 use futures::FutureExt;
@@ -26,11 +28,13 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::compile::ZoneStats;
 
+pub(crate) use projection::FileProjection;
+
 use super::Plan;
 use super::traits::{
-    AggRequest, AggregateFnRef, BoundExpression, EvalCx, EvidenceSource, FieldId, FieldMask,
-    FieldMaskOps, FieldTable, IoCx, IoRequest, LeafNode, ReadBuffers, RowSet, SeekGranularity,
-    ZoneBounds, ZoneMask,
+    AggRequest, AggregateFnRef, BoundExpression, EvalCx, EvidenceSource, Field, FieldId, FieldMask,
+    FieldMaskOps, FieldPath, FieldTable, IoCx, IoRequest, LeafNode, ReadBuffers, RowSet,
+    SeekGranularity, ZoneBounds, ZoneMask,
 };
 
 // ============================================================================
@@ -435,63 +439,13 @@ impl CastLeaf {
     /// - Returns `Arc::clone(plan)` unchanged when a [`Plan::Leaf`] already matches `target_dtype`.
     /// - Pushes the cast onto `values` inside [`Plan::Dict`] (casting $D$ dictionary entries
     ///   instead of $N$ row codes!).
-    /// - Preserves [`Plan::Indexed`], [`Plan::Deleted`], and [`Plan::RowSequence`] wrappers transparently.
+    /// - Keeps partition and deletion coordinates. Evidence expressed in the old type
+    ///   cannot be used to prove predicates on the cast result.
     pub fn wrap_plan(plan: &Arc<Plan>, target_dtype: DType) -> VortexResult<Arc<Plan>> {
-        match plan.as_ref() {
-            Plan::Leaf(leaf) => {
-                if leaf.dtype() == &target_dtype {
-                    Ok(Arc::clone(plan))
-                } else {
-                    Ok(Arc::new(Plan::Leaf(Arc::new(Self::new(
-                        Arc::clone(leaf),
-                        target_dtype,
-                    )))))
-                }
-            }
-            Plan::Dict {
-                codes,
-                values,
-                all_values_referenced,
-                share_id,
-                ..
-            } => {
-                let cast_values = Self::wrap_plan(values, target_dtype)?;
-                Ok(Arc::new(Plan::dict(
-                    Arc::clone(codes),
-                    cast_values,
-                    *all_values_referenced,
-                    *share_id,
-                )))
-            }
-            Plan::Indexed { data, evidence } => Ok(Arc::new(Plan::Indexed {
-                data: Self::wrap_plan(data, target_dtype)?,
-                evidence: Arc::clone(evidence),
-            })),
-            Plan::Deleted { data, deletes } => Ok(Arc::new(Plan::Deleted {
-                data: Self::wrap_plan(data, target_dtype)?,
-                deletes: Arc::clone(deletes),
-            })),
-            Plan::RowSequence(crate::plan::RowSequence::Stored(children)) => {
-                let mut new_children = Vec::with_capacity(children.len());
-                for c in children {
-                    new_children.push(Self::wrap_plan(c, target_dtype.clone())?);
-                }
-                Plan::try_from_partitions(target_dtype, new_children)
-            }
-            Plan::RowSequence(crate::plan::RowSequence::OnDemand(seq))
-                if seq.dtype() == &target_dtype =>
-            {
-                Ok(Arc::clone(plan))
-            }
-            Plan::Struct { fields, .. } if fields.dtype() == &target_dtype => Ok(Arc::clone(plan)),
-            Plan::List { dtype, .. } if dtype == &target_dtype => Ok(Arc::clone(plan)),
-            Plan::Nested(node) if node.dtype() == &target_dtype => Ok(Arc::clone(plan)),
-            Plan::Lazy(node) if node.dtype() == &target_dtype => Ok(Arc::clone(plan)),
-            other => vortex_bail!(
-                "CastLeaf::wrap_plan requires scalar/dict/indexed/concat column plan, got {:?}",
-                other
-            ),
+        if plan.dtype() == &target_dtype {
+            return Ok(Arc::clone(plan));
         }
+        FileProjection::cast(plan.dtype(), target_dtype).apply(plan)
     }
 }
 
@@ -580,6 +534,53 @@ impl RemapFieldTable {
         })
     }
 
+    /// Translate the leading field name only. A wildcard covers the table's
+    /// physical columns, which may be a strict subset of the file.
+    fn physical_masks(&self, masks: &[FieldMask], requested: &[usize]) -> Vec<FieldMask> {
+        if masks.iter().any(FieldMask::matches_all) {
+            let indices = requested
+                .iter()
+                .filter_map(|&idx| match self.mappings[idx] {
+                    FieldMapping::Physical(id) => Some(id.0),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            return FieldMaskOps::from_field_indices(self.inner.dtype(), &indices);
+        }
+        masks
+            .iter()
+            .filter_map(|mask| {
+                let (FieldMask::Exact(path) | FieldMask::Prefix(path)) = mask else {
+                    return None;
+                };
+                let (Field::Name(name), tail) = path.parts().split_first()? else {
+                    return None;
+                };
+                let idx = self.table_dtype.as_struct_fields_opt()?.find(name)?;
+                let FieldMapping::Physical(id) = self.mappings[idx] else {
+                    return None;
+                };
+                let physical = self
+                    .inner
+                    .dtype()
+                    .as_struct_fields_opt()?
+                    .field_name(id.0)?;
+                if physical == name {
+                    return Some(mask.clone());
+                }
+                let mut parts = Vec::with_capacity(path.parts().len());
+                parts.push(Field::Name(physical.clone()));
+                parts.extend_from_slice(tail);
+                let path = FieldPath::from(parts);
+                Some(if matches!(mask, FieldMask::Exact(_)) {
+                    FieldMask::Exact(path)
+                } else {
+                    FieldMask::Prefix(path)
+                })
+            })
+            .collect()
+    }
+
     /// Wraps this [`RemapFieldTable`] into `Arc<Plan::Struct { row_count, fields }>`.
     #[must_use]
     pub fn into_plan(self) -> Arc<Plan> {
@@ -602,17 +603,10 @@ impl FieldTable for RemapFieldTable {
         };
         let requested = FieldMaskOps::resolve_struct_indices(&self.table_dtype, masks);
 
-        // Batch all required physical file field indices into ONE `O(K)` call to `self.inner.fields`.
-        let mut phys_indices = Vec::with_capacity(requested.len());
-        for &t_idx in &requested {
-            if let FieldMapping::Physical(src_id) = self.mappings[t_idx] {
-                phys_indices.push(src_id.0);
-            }
-        }
-        let phys_plans: FxHashMap<usize, Arc<Plan>> = if phys_indices.is_empty() {
+        let inner_masks = self.physical_masks(masks, &requested);
+        let phys_plans: FxHashMap<usize, Arc<Plan>> = if inner_masks.is_empty() {
             FxHashMap::default()
         } else {
-            let inner_masks = FieldMaskOps::from_field_indices(self.inner.dtype(), &phys_indices);
             self.inner.fields(&inner_masks)?.into_iter().collect()
         };
 
@@ -629,7 +623,20 @@ impl FieldTable for RemapFieldTable {
                             src_id
                         )
                     })?;
-                    CastLeaf::wrap_plan(src_plan, target_dt)?
+                    // A format can lower only the requested nested subfields. Keep
+                    // that projected type when the declared field is unchanged.
+                    if target_dt.is_nested()
+                        && self
+                            .inner
+                            .dtype()
+                            .as_struct_fields_opt()
+                            .and_then(|fields| fields.field_by_index(src_id.0))
+                            .is_some_and(|source| source == target_dt)
+                    {
+                        Arc::clone(src_plan)
+                    } else {
+                        CastLeaf::wrap_plan(src_plan, target_dt)?
+                    }
                 }
                 FieldMapping::Constant(val) => {
                     let cast_val = if val.dtype() == &target_dt {

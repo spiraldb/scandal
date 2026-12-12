@@ -23,6 +23,7 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 
 pub use chunk_deletes::ChunkDeletes;
+pub(crate) use combinators::FileProjection;
 pub use combinators::{
     CastLeaf, ConstantEvidenceSource, ConstantLeaf, FieldMapping, RemapFieldTable, RowIdLeaf,
 };

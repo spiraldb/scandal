@@ -242,6 +242,26 @@ fn parquet() -> Arc<dyn FileFormat> {
 }
 
 #[test]
+fn renamed_nullable_column_needs_iceberg_identity() -> VortexResult<()> {
+    let bytes = data_file()?;
+    let dtype = DType::Struct(
+        [("renamed", Scalar::from(0_i64).dtype().as_nullable())]
+            .into_iter()
+            .collect(),
+        Nullability::NonNullable,
+    );
+    let file = IcebergDataFile::new(data_spec(&bytes), manifest(), dtype.clone(), parquet());
+    let mut store = Store::new();
+    store.put(data_spec(&bytes), bytes);
+    let query = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let Err(error) = store.plan(&file, &query) else {
+        vortex_bail!("missing name incorrectly accepted as a column of nulls");
+    };
+    assert!(error.to_string().contains("Iceberg field IDs"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn manifest_pruned_file_reads_neither_data_nor_deletes() -> VortexResult<()> {
     let format = parquet();
     let bytes = data_file()?;

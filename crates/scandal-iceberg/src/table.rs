@@ -30,21 +30,29 @@ pub struct IcebergTable {
     dtype: DType,
     files: Arc<Plan>,
     data_files: Vec<Arc<IcebergDataFile>>,
+    live_rows: Option<u64>,
 }
 
 impl IcebergTable {
     /// The table of type `dtype` holding `files`, in scan order.
     #[must_use]
     pub fn new(dtype: DType, files: Vec<Arc<IcebergDataFile>>) -> Self {
+        let mut live_rows = Some(0_u64);
         let children: Vec<Arc<Plan>> = files
             .iter()
-            .map(|file| Arc::new(Plan::Lazy(Arc::clone(file) as Arc<dyn LazyNode>)))
+            .map(|file| {
+                live_rows = live_rows
+                    .filter(|_| !file.has_deletes())
+                    .and_then(|rows| rows.checked_add(file.row_count()));
+                Arc::new(Plan::Lazy(Arc::clone(file) as Arc<dyn LazyNode>))
+            })
             .collect();
         let plan = Plan::from_partitions(dtype.clone(), children);
         Self {
             dtype,
             files: plan,
             data_files: files,
+            live_rows,
         }
     }
 
@@ -80,6 +88,11 @@ impl LazyNode for IcebergTable {
     }
 
     fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
+        // Even a LIMIT 1 scan checks for an empty root. Never reduce all
+        // manifest entries to decide whether to start discovering files.
+        if request.is_row_count() {
+            return request.try_satisfy_from_zone_stats(None, self.live_rows?, None);
+        }
         self.files.summarize(request)
     }
 

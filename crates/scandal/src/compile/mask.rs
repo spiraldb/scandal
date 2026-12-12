@@ -487,7 +487,7 @@ impl QueryMasks {
         }
     }
 
-    fn masks_to_col_mask(masks: &[FieldMask], root_dt: Option<&DType>) -> ColMask {
+    pub(crate) fn masks_to_col_mask(masks: &[FieldMask], root_dt: Option<&DType>) -> ColMask {
         if masks.is_empty() {
             return ColMask::from_indices(Vec::new());
         }

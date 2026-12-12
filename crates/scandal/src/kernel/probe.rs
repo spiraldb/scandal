@@ -16,7 +16,8 @@ use fsst::{Decompressor, ESCAPE_CODE as FSST_ESCAPE_CODE, Symbol};
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::varbinview::build_views::{MAX_BUFFER_LEN, build_views};
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
-use vortex_array::dtype::{DType, NativePType, Nullability};
+use vortex_array::dtype::{DType, NativePType, Nullability, PType};
+use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx};
@@ -26,6 +27,7 @@ use vortex_mask::Mask;
 
 use crate::kernel::gallop::ZoneGallop;
 use crate::kernel::row_set::RowSet;
+use crate::kernel::sorted_array::is_temporal;
 
 /// Extra tail headroom keeping [`fsst::Decompressor::decompress_into`] on its wide 8-byte store loop.
 const FSST_DECODE_SLACK: usize = 7;
@@ -292,6 +294,20 @@ impl KeyEncode for String {
 
 /// Ordered key contract for sorted `Probe` and `Merge`, supporting integers, IEEE/ALP floats (`±0.0`), and strings.
 pub trait ProbeKey: Clone + fmt::Debug + KeyEncode {
+    /// Encode one ordered batch for the key column the leaf will see.
+    /// Values outside its representable domain cannot match. Return the
+    /// number of keys actually encoded, excluding those values.
+    fn encode_batch<'a>(
+        keys: impl Iterator<Item = &'a Self>,
+        _dtype: &DType,
+        out: &mut Vec<u8>,
+    ) -> VortexResult<usize>
+    where
+        Self: 'a,
+    {
+        Ok(keys.inspect(|k| k.encode_le(out)).count())
+    }
+
     /// Compares `self` and `other` under `order` (`±0.0` equal in float order).
     fn cmp_order(&self, other: &Self, order: SortOrder) -> Ordering;
 
@@ -318,13 +334,48 @@ pub trait ProbeKey: Clone + fmt::Debug + KeyEncode {
 macro_rules! impl_int_probe_key {
     ($t:ty, $extract:expr) => {
         impl ProbeKey for $t {
+            fn encode_batch<'a>(
+                keys: impl Iterator<Item = &'a Self>,
+                dtype: &DType,
+                out: &mut Vec<u8>,
+            ) -> VortexResult<usize>
+            where
+                Self: 'a,
+            {
+                let dtype = match dtype {
+                    DType::Extension(ext) if is_temporal(dtype) => ext.storage_dtype(),
+                    other => other,
+                };
+                let DType::Primitive(ptype, _) = dtype else {
+                    return Err(vortex_err!(
+                        "expected an integer probe column, found {dtype}"
+                    ));
+                };
+                if !ptype.is_int() || ptype.is_signed_int() != Self::PTYPE.is_signed_int() {
+                    return Err(vortex_err!("incompatible integer probe key for {dtype}"));
+                }
+                match_each_integer_ptype!(*ptype, |T| {
+                    Ok(keys
+                        .filter_map(|&key| T::try_from(key).ok())
+                        .inspect(|key| key.encode_le(out))
+                        .count())
+                })
+            }
+
             #[inline]
             fn cmp_order(&self, other: &Self, order: SortOrder) -> Ordering {
                 order.cmp_ord(self, other)
             }
 
             fn from_scalar(s: &Scalar) -> Option<Self> {
-                let pv = s.as_primitive_opt()?.pvalue()?;
+                let storage;
+                let value = if is_temporal(s.dtype()) {
+                    storage = s.as_extension_opt()?.to_storage_scalar();
+                    &storage
+                } else {
+                    s
+                };
+                let pv = value.as_primitive_opt()?.pvalue()?;
                 let f: fn(PValue) -> Option<$t> = $extract;
                 f(pv)
             }
@@ -376,7 +427,42 @@ impl_int_probe_key!(u64, |pv| match pv {
     _ => None,
 });
 
+fn encode_floats(
+    keys: impl Iterator<Item = f64>,
+    dtype: &DType,
+    out: &mut Vec<u8>,
+) -> VortexResult<usize> {
+    match dtype {
+        DType::Primitive(PType::F64, _) => Ok(keys.inspect(|k| k.encode_le(out)).count()),
+        DType::Primitive(PType::F32, _) => Ok(keys
+            .filter_map(|key| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "only exact conversions survive"
+                )]
+                let narrow = key as f32;
+                (key.is_nan() || f64::from(narrow) == key).then_some(narrow)
+            })
+            .inspect(|k| k.encode_le(out))
+            .count()),
+        _ => Err(vortex_err!(
+            "incompatible floating point probe key for {dtype}"
+        )),
+    }
+}
+
 impl ProbeKey for f32 {
+    fn encode_batch<'a>(
+        keys: impl Iterator<Item = &'a Self>,
+        dtype: &DType,
+        out: &mut Vec<u8>,
+    ) -> VortexResult<usize>
+    where
+        Self: 'a,
+    {
+        encode_floats(keys.map(|&key| f64::from(key)), dtype, out)
+    }
+
     #[inline]
     fn cmp_order(&self, other: &Self, order: SortOrder) -> Ordering {
         order.cmp_f64_order(f64::from(*self), f64::from(*other))
@@ -402,6 +488,17 @@ impl ProbeKey for f32 {
 }
 
 impl ProbeKey for f64 {
+    fn encode_batch<'a>(
+        keys: impl Iterator<Item = &'a Self>,
+        dtype: &DType,
+        out: &mut Vec<u8>,
+    ) -> VortexResult<usize>
+    where
+        Self: 'a,
+    {
+        encode_floats(keys.copied(), dtype, out)
+    }
+
     #[inline]
     fn cmp_order(&self, other: &Self, order: SortOrder) -> Ordering {
         order.cmp_f64_order(*self, *other)
@@ -426,6 +523,20 @@ impl ProbeKey for f64 {
 }
 
 impl ProbeKey for String {
+    fn encode_batch<'a>(
+        keys: impl Iterator<Item = &'a Self>,
+        dtype: &DType,
+        out: &mut Vec<u8>,
+    ) -> VortexResult<usize>
+    where
+        Self: 'a,
+    {
+        if !matches!(dtype, DType::Utf8(_)) {
+            return Err(vortex_err!("incompatible byte probe key for {dtype}"));
+        }
+        Ok(keys.inspect(|k| k.encode_le(out)).count())
+    }
+
     #[inline]
     fn cmp_order(&self, other: &Self, order: SortOrder) -> Ordering {
         order.cmp_ord(&self.as_bytes(), &other.as_bytes())
@@ -446,6 +557,20 @@ impl ProbeKey for String {
 }
 
 impl ProbeKey for Vec<u8> {
+    fn encode_batch<'a>(
+        keys: impl Iterator<Item = &'a Self>,
+        dtype: &DType,
+        out: &mut Vec<u8>,
+    ) -> VortexResult<usize>
+    where
+        Self: 'a,
+    {
+        if !matches!(dtype, DType::Utf8(_) | DType::Binary(_)) {
+            return Err(vortex_err!("incompatible byte probe key for {dtype}"));
+        }
+        Ok(keys.inspect(|k| k.encode_le(out)).count())
+    }
+
     #[inline]
     fn cmp_order(&self, other: &Self, order: SortOrder) -> Ordering {
         order.cmp_ord(&self.as_slice(), &other.as_slice())

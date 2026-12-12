@@ -9,9 +9,7 @@ use std::sync::Arc;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::runend::{RunEndArrayExt, RunEndArraySlotsExt};
-use vortex_array::arrays::{
-    Dict, DictArray, Extension, ExtensionArray, PrimitiveArray, RunEnd, VarBinViewArray,
-};
+use vortex_array::arrays::{Dict, DictArray, Extension, ExtensionArray, PrimitiveArray, RunEnd};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::PValue;
@@ -33,7 +31,6 @@ use scandal::io::{
 };
 use scandal::kernel::{
     AlpExponents, AlpF64Chunk, CompressedProbe, FsstChunk, FsstSymbolTable, SortedNullSpan,
-    ZoneGallop,
 };
 use scandal::plan::{
     EvalCx, IoRequest, KeySlice, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity, SortOrder,
@@ -505,7 +502,7 @@ impl VortexFlatLeaf {
         order: SortOrder,
         exec_ctx: &mut vortex_array::ExecutionCtx,
     ) -> VortexResult<RowSet> {
-        let f64_keys = decode_f64_keys(keys)?;
+        let f64_keys = keys.decode_fixed(f64::from_le_bytes)?;
         let ser = self
             .session
             .array_serialize(raw)?
@@ -553,7 +550,7 @@ impl VortexFlatLeaf {
         order: SortOrder,
         exec_ctx: &mut vortex_array::ExecutionCtx,
     ) -> VortexResult<RowSet> {
-        let utf8_keys = decode_bytes_keys(keys)?;
+        let utf8_keys = keys.decode_bytes()?;
         let bufs = raw.buffers();
         if bufs.len() < 3 {
             vortex_bail!("vortex.fsst expected 3 buffers, got {}", bufs.len());
@@ -678,14 +675,7 @@ impl VortexFlatLeaf {
         }
 
         let canon = raw.clone().execute::<Canonical>(exec_ctx)?;
-        match canon {
-            Canonical::Primitive(prim) => probe_primitive(&prim, nulls, keys, order),
-            Canonical::VarBinView(vbv) => probe_varbinview(&vbv, nulls, keys, order),
-            other => vortex_bail!(
-                "unsupported Canonical variant {:?} in VortexFlatLeaf::probe_sorted",
-                other.into_array().dtype()
-            ),
-        }
+        CompressedProbe::probe_array(&canon, nulls, keys, order, exec_ctx)
     }
 }
 
@@ -838,206 +828,6 @@ fn first_last_u64_key(ptype: PType, keys: &KeySlice<'_>) -> (Option<u64>, Option
     }
 }
 
-fn probe_primitive(
-    prim: &PrimitiveArray,
-    nulls: SortedNullSpan,
-    keys: &KeySlice<'_>,
-    order: SortOrder,
-) -> VortexResult<RowSet> {
-    match prim.ptype() {
-        PType::I8 => {
-            let k = decode_fixed_keys(keys, 1, |b| b[0] as i8)?;
-            Ok(CompressedProbe::probe_plain_ord(
-                prim.as_slice::<i8>(),
-                nulls,
-                &k,
-                false,
-                order,
-            ))
-        }
-        PType::I16 => {
-            let k = decode_fixed_keys(keys, 2, |b| i16::from_le_bytes([b[0], b[1]]))?;
-            Ok(CompressedProbe::probe_plain_ord(
-                prim.as_slice::<i16>(),
-                nulls,
-                &k,
-                false,
-                order,
-            ))
-        }
-        PType::I32 => {
-            let k = decode_fixed_keys(keys, 4, |b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))?;
-            Ok(CompressedProbe::probe_plain_ord(
-                prim.as_slice::<i32>(),
-                nulls,
-                &k,
-                false,
-                order,
-            ))
-        }
-        PType::I64 => {
-            let k = decode_fixed_keys(keys, 8, |b| {
-                i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            })?;
-            Ok(CompressedProbe::probe_plain_ord(
-                prim.as_slice::<i64>(),
-                nulls,
-                &k,
-                false,
-                order,
-            ))
-        }
-        PType::U8 => {
-            let k = decode_fixed_keys(keys, 1, |b| b[0])?;
-            Ok(CompressedProbe::probe_plain_ord(
-                prim.as_slice::<u8>(),
-                nulls,
-                &k,
-                false,
-                order,
-            ))
-        }
-        PType::U16 => {
-            let k = decode_fixed_keys(keys, 2, |b| u16::from_le_bytes([b[0], b[1]]))?;
-            Ok(CompressedProbe::probe_plain_ord(
-                prim.as_slice::<u16>(),
-                nulls,
-                &k,
-                false,
-                order,
-            ))
-        }
-        PType::U32 => {
-            let k = decode_fixed_keys(keys, 4, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))?;
-            Ok(CompressedProbe::probe_plain_ord(
-                prim.as_slice::<u32>(),
-                nulls,
-                &k,
-                false,
-                order,
-            ))
-        }
-        PType::U64 => {
-            let k = decode_fixed_keys(keys, 8, |b| {
-                u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            })?;
-            Ok(CompressedProbe::probe_plain_ord(
-                prim.as_slice::<u64>(),
-                nulls,
-                &k,
-                false,
-                order,
-            ))
-        }
-        PType::F32 => {
-            let k: Vec<f64> = decode_fixed_keys(keys, 4, |b| {
-                f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            })?;
-            let vals = prim.as_slice::<f32>();
-            Ok(probe_float_slice(
-                vals.len(),
-                |idx| f64::from(vals[idx]),
-                nulls,
-                &k,
-                order,
-            ))
-        }
-        PType::F64 => {
-            let k = decode_f64_keys(keys)?;
-            let vals = prim.as_slice::<f64>();
-            Ok(probe_float_slice(
-                vals.len(),
-                |idx| vals[idx],
-                nulls,
-                &k,
-                order,
-            ))
-        }
-        other => vortex_bail!("unsupported float/half PType {other:?} in probe_sorted"),
-    }
-}
-
-fn probe_float_slice<F>(
-    _len: usize,
-    val_at: F,
-    nulls: SortedNullSpan,
-    keys: &[f64],
-    order: SortOrder,
-) -> RowSet
-where
-    F: Fn(usize) -> f64,
-{
-    let (_, valid_range) = nulls.split_ranges(order.nulls);
-    if valid_range.is_empty() || keys.is_empty() {
-        return RowSet::empty();
-    }
-    let mut runs = Vec::with_capacity(keys.len());
-    let mut cursor = valid_range.start;
-    for &key in keys {
-        if cursor >= valid_range.end {
-            break;
-        }
-        if key.is_nan() && !order.nan_eq {
-            continue;
-        }
-        let lo = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
-            order.cmp_f64_order(val_at(idx), key) == Ordering::Less
-        });
-        cursor = lo;
-        if lo < valid_range.end && order.float_eq(val_at(lo), key) {
-            let hi = ZoneGallop::partition_point_from(lo, valid_range.end, |idx| {
-                order.float_eq(val_at(idx), key)
-            });
-            runs.push(lo as u64..hi as u64);
-            cursor = hi;
-        }
-    }
-    RowSet::from_ranges(runs)
-}
-
-fn probe_varbinview(
-    vbv: &VarBinViewArray,
-    nulls: SortedNullSpan,
-    keys: &KeySlice<'_>,
-    order: SortOrder,
-) -> VortexResult<RowSet> {
-    let utf8_keys = decode_bytes_keys(keys)?;
-    let (_, valid_range) = nulls.split_ranges(order.nulls);
-    if valid_range.is_empty() || utf8_keys.is_empty() {
-        return Ok(RowSet::empty());
-    }
-    let views = vbv.views();
-    let slice_at = |idx: usize| -> &[u8] {
-        let v = &views[idx];
-        if v.is_inlined() {
-            v.as_inlined().value()
-        } else {
-            let view = v.as_view();
-            let off = view.offset as usize;
-            let len = view.size as usize;
-            &vbv.buffer(view.buffer_index as usize).as_slice()[off..off + len]
-        }
-    };
-    let mut runs = Vec::with_capacity(utf8_keys.len());
-    let mut cursor = valid_range.start;
-    for &key in &utf8_keys {
-        if cursor >= valid_range.end {
-            break;
-        }
-        let lo = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
-            order.cmp_ord(&slice_at(idx), &key) == Ordering::Less
-        });
-        cursor = lo;
-        if lo < valid_range.end && slice_at(lo) == key {
-            let hi =
-                ZoneGallop::partition_point_from(lo, valid_range.end, |idx| slice_at(idx) == key);
-            runs.push(lo as u64..hi as u64);
-            cursor = hi;
-        }
-    }
-    Ok(RowSet::from_ranges(runs))
-}
-
 fn probe_dict_canonical(
     codes: &[u32],
     nulls: SortedNullSpan,
@@ -1050,8 +840,7 @@ fn probe_dict_canonical(
             PType::I32 => {
                 let d = prim.as_slice::<i32>();
                 let sorted = d.windows(2).all(|w| w[0] <= w[1]);
-                let k =
-                    decode_fixed_keys(keys, 4, |b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))?;
+                let k = keys.decode_fixed(i32::from_le_bytes)?;
                 Ok(CompressedProbe::probe_dict_ord(
                     codes, nulls, d, sorted, &k, false, order,
                 ))
@@ -1059,18 +848,15 @@ fn probe_dict_canonical(
             PType::I64 => {
                 let d = prim.as_slice::<i64>();
                 let sorted = d.windows(2).all(|w| w[0] <= w[1]);
-                let k = decode_fixed_keys(keys, 8, |b| {
-                    i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-                })?;
+                let k = keys.decode_fixed(i64::from_le_bytes)?;
                 Ok(CompressedProbe::probe_dict_ord(
                     codes, nulls, d, sorted, &k, false, order,
                 ))
             }
             PType::F64 => {
                 let d = prim.as_slice::<f64>();
-                let k = decode_f64_keys(keys)?;
-                Ok(probe_float_slice(
-                    codes.len(),
+                let k = keys.decode_fixed(f64::from_le_bytes)?;
+                Ok(CompressedProbe::probe_float_slice(
                     |idx| d[codes[idx] as usize],
                     nulls,
                     &k,
@@ -1094,7 +880,7 @@ fn probe_dict_canonical(
                 }
             }
             let sorted = dict_slices.windows(2).all(|w| w[0] <= w[1]);
-            let utf8_keys = decode_bytes_keys(keys)?;
+            let utf8_keys = keys.decode_bytes()?;
             Ok(CompressedProbe::probe_dict_ord(
                 codes,
                 nulls,
@@ -1122,8 +908,7 @@ fn probe_runend_canonical(
     match vals_canon {
         Canonical::Primitive(prim) => match prim.ptype() {
             PType::I32 => {
-                let k =
-                    decode_fixed_keys(keys, 4, |b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))?;
+                let k = keys.decode_fixed(i32::from_le_bytes)?;
                 Ok(CompressedProbe::probe_run_end_ord(
                     ends,
                     prim.as_slice::<i32>(),
@@ -1134,9 +919,7 @@ fn probe_runend_canonical(
                 ))
             }
             PType::I64 => {
-                let k = decode_fixed_keys(keys, 8, |b| {
-                    i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-                })?;
+                let k = keys.decode_fixed(i64::from_le_bytes)?;
                 Ok(CompressedProbe::probe_run_end_ord(
                     ends,
                     prim.as_slice::<i64>(),
@@ -1162,7 +945,7 @@ fn probe_runend_canonical(
                         .push(&vbv.buffer(view.buffer_index as usize).as_slice()[off..off + len]);
                 }
             }
-            let utf8_keys = decode_bytes_keys(keys)?;
+            let utf8_keys = keys.decode_bytes()?;
             Ok(CompressedProbe::probe_run_end_ord(
                 ends,
                 &run_slices,
@@ -1177,46 +960,6 @@ fn probe_runend_canonical(
             other.into_array().dtype()
         ),
     }
-}
-
-fn decode_fixed_keys<T, F>(keys: &KeySlice<'_>, width: usize, parse: F) -> VortexResult<Vec<T>>
-where
-    F: Fn(&[u8]) -> T,
-{
-    if keys.data.len() != keys.len.saturating_mul(width) {
-        vortex_bail!(
-            "KeySlice byte length {} does not match {} keys * {width}B",
-            keys.data.len(),
-            keys.len
-        );
-    }
-    Ok(keys.data.chunks_exact(width).map(parse).collect())
-}
-
-fn decode_f64_keys(keys: &KeySlice<'_>) -> VortexResult<Vec<f64>> {
-    decode_fixed_keys(keys, 8, |b| {
-        f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-    })
-}
-
-fn decode_bytes_keys<'a>(keys: &'a KeySlice<'a>) -> VortexResult<Vec<&'a [u8]>> {
-    let mut out = Vec::with_capacity(keys.len);
-    let mut pos = 0usize;
-    let data = keys.data;
-    for _ in 0..keys.len {
-        let Some(len_bytes) = data.get(pos..pos + 4) else {
-            vortex_bail!("truncated length-prefixed KeySlice at byte {pos}");
-        };
-        let slen =
-            u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
-        pos += 4;
-        let Some(slice) = data.get(pos..pos + slen) else {
-            vortex_bail!("truncated KeySlice payload of {slen}B at byte {pos}");
-        };
-        out.push(slice);
-        pos += slen;
-    }
-    Ok(out)
 }
 
 fn prim_to_u32_cow(prim: &PrimitiveArray) -> VortexResult<Cow<'_, [u32]>> {

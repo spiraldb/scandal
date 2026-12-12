@@ -20,13 +20,15 @@ pub trait KeepOpened: Send + Sync + fmt::Debug {
     fn keep(&self, object: &ObjectSpec, file: &Arc<dyn LazyNode>);
 }
 
-/// Files of one type, scanned one after another: a [`Plan::RowSequence`] of their nodes.
-///
-/// An opened file is its format's node. A file no one has opened is a small node that opens it
-/// through its format when the scan reaches it, rejects it unless it has the directory's type,
-/// and expands it. A concatenation rather than a [`crate::plan::PartitionSource`], because a
-/// sequence must know every child's exact rows and plan it synchronously, and an unopened file
-/// knows neither without reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileSchema {
+    Exact,
+    Resolve,
+    Physical,
+}
+
+/// Files in scan order. A stored descriptor may still need to fetch its
+/// footer before it knows its extent or physical schema.
 ///
 /// The directory lists nothing: the host lists the files (and, for hive partitioning, would
 /// attach each file's partition values) and the directory plans what it is given.
@@ -35,7 +37,7 @@ pub struct Directory {
     dtype: DType,
     files: Vec<Arc<dyn LazyNode>>,
     unopened_rows: u64,
-    check_types: bool,
+    schema: FileSchema,
 }
 
 impl Directory {
@@ -46,7 +48,17 @@ impl Directory {
             dtype,
             files: Vec::new(),
             unopened_rows: 0,
-            check_types: true,
+            schema: FileSchema::Exact,
+        }
+    }
+
+    /// Resolve each unopened file against the supplied table type before
+    /// it participates in a scan. Already opened nodes must expose that type.
+    #[must_use]
+    pub fn resolving(dtype: DType) -> Self {
+        Self {
+            schema: FileSchema::Resolve,
+            ..Self::new(dtype)
         }
     }
 
@@ -54,7 +66,7 @@ impl Directory {
     /// The host must use [`Self::into_plan`] and resolve each file against the table schema.
     #[must_use]
     pub const fn accepting_other_types(mut self) -> Self {
-        self.check_types = false;
+        self.schema = FileSchema::Physical;
         self
     }
 
@@ -81,7 +93,7 @@ impl Directory {
             format,
             dtype: self.dtype.clone(),
             rows: self.unopened_rows,
-            check_type: self.check_types,
+            schema: self.schema,
         });
         self.files.push(file);
         self
@@ -89,7 +101,7 @@ impl Directory {
 
     /// Freeze a homogeneous snapshot of reusable metadata without opening files.
     pub fn into_layout(self) -> VortexResult<Layout> {
-        if !self.check_types {
+        if self.schema == FileSchema::Physical {
             vortex_bail!("a directory requiring per-file schema resolution needs a direct plan");
         }
         if self.files.iter().any(|file| !file.is_reusable_metadata()) {
@@ -106,7 +118,7 @@ impl Directory {
             .into_iter()
             .map(|file| Arc::new(Plan::Lazy(file)))
             .collect();
-        let root = if self.check_types {
+        let root = if self.schema != FileSchema::Physical {
             Plan::try_from_partitions(self.dtype, children)?
         } else {
             Plan::try_partitions_for_rebinding(self.dtype, children)?
@@ -129,8 +141,7 @@ struct UnopenedFile {
     dtype: DType,
     /// The rows the file is expected to hold, until it is open.
     rows: u64,
-    /// Whether to reject the file unless it has the directory's type.
-    check_type: bool,
+    schema: FileSchema,
 }
 
 impl UnopenedFile {
@@ -140,7 +151,7 @@ impl UnopenedFile {
         io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Plan>> {
         let file = self.format.open(&self.object, io).await?;
-        if self.check_type && file.dtype() != &self.dtype {
+        if self.schema == FileSchema::Exact && file.dtype() != &self.dtype {
             vortex_bail!(
                 "{} has type {}, which does not match the directory's type {}",
                 self.object.identity.location,
@@ -152,6 +163,9 @@ impl UnopenedFile {
             && file.is_reusable_metadata()
         {
             keep.keep(&self.object, &file);
+        }
+        if self.schema == FileSchema::Resolve {
+            return request.expand_table_file(&self.dtype, &file, io).await;
         }
         if request.folds_from(file.as_ref()) {
             return Ok(Arc::new(Plan::Lazy(file)));

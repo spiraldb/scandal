@@ -5,13 +5,18 @@ use futures::future::BoxFuture;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
+use vortex_temporal::datetime::{Date, TimeUnit};
 
 use super::{SortedLeaf, TwoColTable, drive_probe};
 use crate::host::MemoryObjectDriver;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{SortOrder, ZoneKeySpan};
-use crate::plan::{ColMask, DeleteSource, FieldId, IoCx, PartitionSource, Plan, RowSet, ScanQuery};
+use crate::plan::{
+    ColMask, ConstantLeaf, DeleteSource, FieldId, IoCx, PartitionSource, Plan, RowSet, ScanQuery,
+    ShareId,
+};
 use crate::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode, SortedProbeProgress};
 use crate::scan::worker::WORKER_SESSION;
 use crate::split::ResolvedDeleteSource;
@@ -204,5 +209,61 @@ fn pruned_column_cannot_supply_positional_rows() -> VortexResult<()> {
             assert!(err.to_string().contains(reason), "{err}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn wide_keys_probe_narrow_dictionary_without_truncating() -> VortexResult<()> {
+    let plan = Arc::new(Plan::dict(
+        ConstantLeaf::new(Scalar::from(0_u32), 4).into_plan(),
+        ConstantLeaf::new(Scalar::from(7_i32), 1).into_plan(),
+        true,
+        ShareId(0),
+    ));
+    // An empty UTF-8 key encodes to four zero bytes. Those bytes
+    // must never be interpreted as an integer probe.
+    let mut wrong = SortedProbe::<String>::new(Arc::clone(&plan));
+    wrong.push_keys(&[String::new()])?;
+    wrong.finish_keys();
+    assert!(wrong.step().is_err());
+
+    let outside = (1_i64 << 32) + 7;
+    for (keys, expected) in [(vec![outside], 0), (vec![i64::MIN, 7, outside], 4)] {
+        let mut probe = SortedProbe::<i64>::new(Arc::clone(&plan));
+        let scheduler = Arc::clone(probe.scheduler());
+        probe.push_keys(&keys)?;
+        probe.finish_keys();
+        let batches = drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())?;
+        assert_eq!(
+            batches.iter().map(|batch| batch.len()).sum::<usize>(),
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ordered_runs_compare_dates_by_days() -> VortexResult<()> {
+    let day = |n: i32| Scalar::extension::<Date>(TimeUnit::Days, Scalar::from(n));
+    let runs = [5, -2].map(|n| (ConstantLeaf::new(day(n), 1).into_plan(), None));
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let mut probe = SortedProbe::<i32>::open_runs(
+        runs.into(),
+        FieldId(0),
+        ColMask::all(),
+        SortOrder::ascending_sql(),
+        SortedProbeOrderMode::KeyOrdered,
+        Arc::clone(&scheduler),
+    );
+    probe.push_keys(&[-2, 5])?;
+    probe.finish_keys();
+    let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
+    let mut result = Vec::new();
+    for batch in drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())? {
+        for i in 0..batch.len() {
+            result.push(batch.execute_scalar(i, &mut ctx)?);
+        }
+    }
+    assert_eq!(result, [day(-2), day(5)]);
     Ok(())
 }

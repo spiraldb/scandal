@@ -1,0 +1,150 @@
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use vortex_array::dtype::Nullability::{NonNullable, Nullable};
+use vortex_array::dtype::{DType, PType};
+use vortex_array::scalar::Scalar;
+use vortex_error::VortexResult;
+
+use crate::plan::{
+    ConstantEvidenceSource, ConstantLeaf, FieldId, FieldMask, FieldPath, FieldTable,
+    PartitionSource, Plan, ScanQuery, ShareId,
+};
+
+use super::FileProjection;
+
+fn schema<const N: usize>(fields: [(&'static str, DType); N]) -> DType {
+    DType::Struct(fields.into_iter().collect(), NonNullable)
+}
+
+#[test]
+fn validates_unread_fields_and_rejects_lossy_conversions() {
+    let table = schema([("required", DType::Primitive(PType::I32, NonNullable))]);
+    assert!(FileProjection::try_new(&table, &table).unwrap().is_none());
+    for physical in [
+        schema([]),
+        schema([
+            ("required", DType::Primitive(PType::I32, NonNullable)),
+            ("required", DType::Primitive(PType::I32, NonNullable)),
+        ]),
+        schema([("required", DType::Primitive(PType::I32, Nullable))]),
+        schema([("required", DType::Primitive(PType::U32, NonNullable))]),
+        schema([("required", DType::Primitive(PType::I64, NonNullable))]),
+        schema([("required", DType::Primitive(PType::F32, NonNullable))]),
+        table.as_nullable(),
+    ] {
+        assert!(FileProjection::try_new(&table, &physical).is_err());
+    }
+}
+
+#[derive(Debug)]
+struct File {
+    dtype: DType,
+    opened: AtomicUsize,
+}
+
+impl PartitionSource for File {
+    fn region_count(&self) -> usize {
+        2
+    }
+
+    fn row_count(&self) -> u64 {
+        8
+    }
+
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        if idx == 0 { 0..4 } else { 4..8 }
+    }
+
+    fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        assert!(query.is_none());
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        let data = Arc::new(Plan::Struct {
+            row_count: if idx == 0 { 3 } else { 4 },
+            fields: Arc::new(Columns(self.dtype.clone())),
+        });
+        Ok(ConstantEvidenceSource::wrap(data, []))
+    }
+}
+
+#[derive(Debug)]
+struct Columns(DType);
+
+impl FieldTable for Columns {
+    fn dtype(&self) -> &DType {
+        &self.0
+    }
+
+    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        assert_eq!(
+            masks,
+            &[subfield(), FieldMask::Exact(FieldPath::from_name("key"))]
+        );
+        let codes = ConstantLeaf::null(DType::Primitive(PType::U8, Nullable), 4).into_plan();
+        let values = ConstantLeaf::new(Scalar::from(5_i32), 1).into_plan();
+        let key = Arc::new(Plan::dict(codes, values, false, ShareId(7)));
+        let nested = ConstantLeaf::null(schema([("x", DType::Bool(Nullable))]), 4).into_plan();
+        Ok(vec![(1, key), (2, nested)])
+    }
+}
+
+fn subfield() -> FieldMask {
+    FieldMask::Prefix(FieldPath::from_name("pair").push("x"))
+}
+
+#[test]
+fn adapts_only_requested_regions_and_preserves_projected_subfields() -> VortexResult<()> {
+    let pair = schema([("x", DType::Bool(Nullable)), ("y", DType::Bool(Nullable))]).as_nullable();
+    let physical = schema([
+        ("unused", DType::Bool(NonNullable)),
+        ("key", DType::Primitive(PType::I32, Nullable)),
+        ("pair", pair.clone()),
+    ]);
+    let table = schema([
+        ("pair", pair),
+        ("added", DType::Utf8(Nullable)),
+        ("key", DType::Primitive(PType::I64, Nullable)),
+    ]);
+    let projection = FileProjection::try_new(&table, &physical)?.unwrap();
+    assert_eq!(projection.physical_column(FieldId(2)), Some(FieldId(1)));
+    assert_eq!(projection.physical_column(FieldId(1)), None);
+    let file = Arc::new(File {
+        dtype: physical,
+        opened: AtomicUsize::new(0),
+    });
+    let projected = projection.apply(&Plan::from_partition_source(file.clone()))?;
+    assert_eq!(file.opened.load(Ordering::Relaxed), 0);
+    let Plan::RowSequence(sequence) = projected.as_ref() else {
+        panic!()
+    };
+    let region = sequence.materialize(1, None)?;
+    assert_eq!(file.opened.load(Ordering::Relaxed), 1);
+    assert_eq!(region.dtype(), &table);
+    let Plan::Struct { fields, .. } = region.as_ref() else {
+        panic!()
+    };
+    let plans = fields.fields(&[
+        subfield(),
+        FieldMask::Exact(FieldPath::from_name("added")),
+        FieldMask::Exact(FieldPath::from_name("key")),
+    ])?;
+    assert_eq!(
+        plans[0].1.dtype(),
+        &schema([("x", DType::Bool(Nullable))]).as_nullable()
+    );
+    assert_eq!(plans[1].1.dtype(), &DType::Utf8(Nullable));
+    assert_eq!(plans[1].1.row_count(), 4);
+    let Plan::Dict { codes, values, .. } = plans[2].1.as_ref() else {
+        panic!()
+    };
+    assert_eq!(codes.row_count(), 4);
+    assert_eq!(values.row_count(), 1);
+    assert_eq!(values.dtype(), &DType::Primitive(PType::I64, Nullable));
+    assert!(sequence.materialize(0, None).is_err());
+    Ok(())
+}
