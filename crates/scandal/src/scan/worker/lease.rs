@@ -190,7 +190,12 @@ impl Worker {
             state.span_guard = Some(ob.guard(state.lease.row_range.clone()));
         }
 
-        if state.pending_result_cache.is_none() && self.try_start_lease_kv_lookup(&mut state)? {
+        if !state.lease.lease_evidence.aggregates.shared() {
+            // A full-query tuple would count previously folded slots twice.
+            state.pending_result_cache = None;
+        } else if state.pending_result_cache.is_none()
+            && self.try_start_lease_kv_lookup(&mut state)?
+        {
             return Ok(());
         }
 

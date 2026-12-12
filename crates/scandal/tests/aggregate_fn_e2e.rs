@@ -721,6 +721,80 @@ impl AggregateFnVTable for SumOfSquares {
 // ============================================================================
 
 #[test]
+fn lazy_counts_do_not_repeat_when_other_measures_descend() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let mut children = Vec::new();
+    let mut covered = Vec::new();
+    for (name, start) in [("left", 1_i64), ("right", 3)] {
+        let object = register_obj(&scheduler, name);
+        let (k, _, _) = TrackedLeaf::new(
+            object,
+            0,
+            PrimitiveArray::from_iter([start, start + 1]).into_array(),
+        );
+        let (v, reads, decodes) = TrackedLeaf::new(
+            object,
+            64,
+            PrimitiveArray::from_option_iter([Some(start), None]).into_array(),
+        );
+        covered.push((reads, decodes));
+        children.push(Arc::new(Plan::Struct {
+            row_count: 2,
+            fields: StaticStructTable::new(&["k", "val"], vec![k, v]),
+        }));
+    }
+    let dtype = children[0].dtype().clone();
+    let plan = Arc::new(Plan::Lazy(Arc::new(SummarizableLazyNode {
+        dtype: dtype.clone(),
+        row_count: 4,
+        expand_calls: Arc::default(),
+        fallback_plan: Plan::from_partitions(dtype.clone(), children),
+        sum_val: 4,
+        min_val: 1,
+        max_val: 3,
+        nulls: 2,
+        xor_hash: 4,
+        sum_sq: 10,
+    })));
+    let count = AggRequest::top_field(
+        &dtype,
+        FieldId(1),
+        Count.bind(NumericalAggregateOpts::default()),
+    )?;
+    let max = AggRequest::top_field(
+        &dtype,
+        FieldId(0),
+        Max.bind(NumericalAggregateOpts::default()),
+    )?;
+    let query = Blueprint::compile_aggregates(
+        None,
+        vec![count.clone(), max, count, AggRequest::row_count()],
+    );
+    let scan = Scan::open_with_scheduler(
+        plan,
+        ScanRequest::new(Arc::new(query)),
+        scheduler,
+        OrderMode::Unordered,
+    );
+    let (out, reads) = drive_aggregate_scan(&scan, 2)?;
+    assert_eq!(
+        out,
+        [
+            Scalar::from(2_u64),
+            Scalar::primitive(4_i64, Nullability::Nullable),
+            Scalar::from(2_u64),
+            Scalar::from(4_u64)
+        ]
+    );
+    assert_eq!(reads.len(), 2);
+    for (reads, decodes) in covered {
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        assert_eq!(decodes.load(Ordering::Relaxed), 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj_z0 = register_obj(&scheduler, "z0");

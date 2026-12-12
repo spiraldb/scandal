@@ -148,7 +148,7 @@ impl Worker {
             return Ok(());
         }
         let bp = Arc::clone(&self.planner.request.blueprint);
-        let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
+        let decode_cols = FieldDemand::payload(&bp, &state.lease);
 
         while step < order.len() {
             let c_idx = order[step];
@@ -463,6 +463,7 @@ impl Worker {
                         if !missing_vals.is_empty() {
                             let fused = self.maybe_fuse_late_mat_reads(
                                 &mut state,
+                                &decode_cols,
                                 &order,
                                 step,
                                 &active_rows,
@@ -595,6 +596,7 @@ impl Worker {
                 if !missing.is_empty() {
                     let fused = self.maybe_fuse_late_mat_reads(
                         &mut state,
+                        &decode_cols,
                         &order,
                         step,
                         &active_rows,
@@ -802,8 +804,8 @@ impl Worker {
             return Ok(());
         }
         let root_dtype = state.lease.plan.dtype();
-        let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
-        let in_decode = col_mask_contains_path(decode_cols, &target_path, root_dtype);
+        let decode_cols = FieldDemand::payload(&bp, &state.lease);
+        let in_decode = col_mask_contains_path(&decode_cols, &target_path, root_dtype);
         let still_needed = in_decode
             || order[step + 1..].iter().any(|&next_c| {
                 state.satisfaction.get(next_c).is_none_or(|s| !s.is_all())
@@ -859,6 +861,7 @@ impl Worker {
         if !missing_codes.is_empty() {
             let fused = self.maybe_fuse_late_mat_reads(
                 &mut state,
+                &decode_cols,
                 &order,
                 step,
                 &active_rows,
@@ -945,6 +948,7 @@ impl Worker {
     fn maybe_fuse_late_mat_reads(
         &mut self,
         state: &mut LeaseState,
+        decode_cols: &ColMask,
         order: &[usize],
         step: usize,
         active_rows: &RowSet,
@@ -990,12 +994,6 @@ impl Worker {
             }
             observed_ppms.push(self.bindings.ewma.selectivity_ppm(c_idx, 0));
         }
-        let decode_cols = self
-            .planner
-            .request
-            .blueprint
-            .masks
-            .decode_cols(self.planner.request.blueprint.is_aggregate());
         let row_sel_ppm = self.late_mat_gate.combined_selectivity_ppm(&observed_ppms);
         let remaining_conjuncts = observed_ppms.len().saturating_sub(1) as u64;
         let decode_col_count = decode_cols

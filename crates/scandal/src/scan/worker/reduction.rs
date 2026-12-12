@@ -35,15 +35,14 @@ impl Worker {
             }
             // Earlier leases may still have reads pending. A selected
             // reduction must not overtake an order-sensitive aggregate.
-            if (!selected || self.planner.request.blueprint.reorder_partials)
-                && let Some(reduction) = self.fold_region(
-                    &lease.plan,
-                    evidence.as_ref(),
-                    bounds,
-                    &decision,
-                    satisfaction,
-                )?
-            {
+            if let Some(reduction) = self.fold_region(
+                lease,
+                selected,
+                evidence.as_ref(),
+                bounds,
+                &decision,
+                satisfaction,
+            )? {
                 if reduction.residual.is_empty() {
                     return Ok(Resolution::Retire(reduction.batch));
                 }
@@ -88,7 +87,9 @@ impl Worker {
             true,
         )? {
             Resolution::Continue => {
-                if original != state.lease.live_rows.len() {
+                if original != state.lease.live_rows.len()
+                    || !state.lease.lease_evidence.aggregates.shared()
+                {
                     state.pending_result_cache = None;
                 }
                 return Ok(Some(state));
@@ -131,7 +132,7 @@ impl Worker {
         let has_partial_sat = satisfaction
             .iter()
             .any(|s| matches!(s, ConjunctSatisfaction::Partial(_)));
-        if live_rs.len() < total_rows || has_partial_sat {
+        if live_rs.len() < total_rows || has_partial_sat || !retained_evidence.aggregates.shared() {
             self.push_sliced_leases(row_range, &data, live_rs, &satisfaction, &retained_evidence)?;
             return Ok(());
         }

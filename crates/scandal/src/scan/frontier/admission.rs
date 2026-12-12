@@ -9,6 +9,7 @@ use smallvec::SmallVec;
 
 use super::{Frontier, FrontierWork, PartitionRun, RetainedEvidence};
 use crate::plan::RowSequence;
+use crate::scan::planner::fold::AggregateDemand;
 use crate::sync::WaitQueue;
 
 #[derive(Debug)]
@@ -47,6 +48,7 @@ impl Drop for RegionGrant {
 /// Only the evidence vector determines whether proofs need revalidation.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RegionContext {
+    pub(crate) aggregates: AggregateDemand,
     pub(crate) evidence: SmallVec<[RetainedEvidence; 1]>,
     /// A ranked span keeps its owner's row origin. Credit only zone starts
     /// within this particular visit when a dynamic proof advances.
@@ -59,7 +61,8 @@ pub(crate) struct RegionContext {
 
 impl RegionContext {
     pub(crate) fn is_empty(&self) -> bool {
-        self.evidence.is_empty()
+        self.aggregates.shared()
+            && self.evidence.is_empty()
             && self.hints.is_none()
             && self.grant.is_none()
             && self.speculative.is_none()

@@ -407,6 +407,8 @@ pub struct Worker {
     planner: Planner,
     /// The plan's root, when lazy: the one node that gets the request's deletes.
     root: Option<Arc<dyn LazyNode>>,
+    /// A local bound cannot justify reordering outside this domain.
+    reduction_row_count: Option<u64>,
     scheduler: Arc<IoScheduler>,
     io_session: IoSession,
     io_scope: Arc<IoScope>,
@@ -454,7 +456,7 @@ impl Worker {
     pub(in crate::scan) fn bind(
         work: &Work,
         priority_order: Option<PriorityOrder>,
-        root: Option<Arc<dyn LazyNode>>,
+        root: &Plan,
     ) -> Self {
         let blueprint = &work.request.blueprint;
         let session = work.session.clone();
@@ -473,8 +475,16 @@ impl Worker {
             steal_pool: Arc::clone(&work.steal_pool),
             deque,
             steal_victim_hint: worker_idx.wrapping_add(1),
+            root: match root {
+                Plan::Lazy(lazy) => Some(Arc::clone(lazy)),
+                _ => None,
+            },
+            reduction_row_count: if planner.ordered_reduction {
+                root.row_domain().exact_count()
+            } else {
+                None
+            },
             planner,
-            root,
             scheduler: Arc::clone(&work.scheduler),
             io_session,
             io_scope: Arc::clone(&work.io_scope),
@@ -1603,15 +1613,11 @@ impl Worker {
                         }
                         Ok(None)
                     }
-                    DecodedOutput::AggregateBatch(agg_arr, inputs) => {
+                    DecodedOutput::AggregateBatch(agg_arr) => {
                         let bp = Arc::clone(&self.planner.request.blueprint);
                         let reqs = bp.aggregates();
-                        self.agg_state.fold_inputs(
-                            &agg_arr,
-                            reqs,
-                            inputs.as_deref(),
-                            &mut self.exec_ctx,
-                        )?;
+                        self.agg_state
+                            .fold_inputs(&agg_arr, reqs, &mut self.exec_ctx)?;
                         self.after_unnest_offsets_resolved(
                             state,
                             target,
@@ -1661,29 +1667,20 @@ impl Worker {
                     }
                     Ok(None)
                 }
-                DecodedOutput::AggregateBatch(agg_arr, inputs) => {
+                DecodedOutput::AggregateBatch(agg_arr) => {
                     let bp = Arc::clone(&self.planner.request.blueprint);
                     let reqs = bp.aggregates();
                     if let Some(rc) = result_cache {
                         let mut lease_agg = ScanAggState::try_new(reqs)?;
-                        lease_agg.fold_inputs(
-                            &agg_arr,
-                            reqs,
-                            inputs.as_deref(),
-                            &mut self.exec_ctx,
-                        )?;
-                        let rows_out = u64::try_from(agg_arr.len()).unwrap_or(u64::MAX);
+                        lease_agg.fold_inputs(&agg_arr, reqs, &mut self.exec_ctx)?;
+                        let rows_out = agg_arr.row_count();
                         if let Ok(partials) = lease_agg.export_partials() {
                             self.maybe_enqueue_agg_partials_cache(rc, partials, rows_out);
                         }
                         self.agg_state.merge_from(&mut lease_agg)?;
                     } else {
-                        self.agg_state.fold_inputs(
-                            &agg_arr,
-                            reqs,
-                            inputs.as_deref(),
-                            &mut self.exec_ctx,
-                        )?;
+                        self.agg_state
+                            .fold_inputs(&agg_arr, reqs, &mut self.exec_ctx)?;
                     }
                     if let Some(guard) = span_guard {
                         drop(guard);

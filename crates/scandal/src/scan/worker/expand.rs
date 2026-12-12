@@ -34,7 +34,7 @@ impl Worker {
         &mut self,
         scout: Scout,
         mut satisfaction: SatisfactionVec,
-        retained_evidence: RegionContext,
+        mut retained_evidence: RegionContext,
         is_lookahead: bool,
     ) -> VortexResult<()> {
         self.check_scout_domain(&scout.plan, &scout.row_range, &retained_evidence)
@@ -237,27 +237,46 @@ impl Worker {
                     self.frontier.finish_scout();
                     return Ok(());
                 }
-                if let Some(reqs) = self
+                let demand = &mut retained_evidence.aggregates;
+                let bp = &self.planner.request.blueprint;
+                if let Some(requests) = self
                     .planner
                     .request
                     .summary_requests(self.planner.residuals(&satisfaction), pending_deletes)
-                    && let Some(partials) = reqs
-                        .iter()
-                        .map(|req| lazy.summarize(req))
-                        .collect::<Option<Vec<_>>>()
                 {
-                    for (idx, partial) in partials.iter().enumerate() {
-                        self.agg_state
-                            .fold_partial(idx, partial)
-                            .inspect_err(|_| self.frontier.finish_scout())?;
+                    let summaries: Vec<_> = requests
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, req)| {
+                            if demand.needs_whole(slot) && bp.can_fold_slot(slot) {
+                                lazy.summarize(req).map(|partial| (slot, partial))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let whole = summaries.len() == requests.len();
+                    for (slot, partial) in summaries {
+                        if whole
+                            || (bp.can_reorder_slot(slot)
+                                && !self.planner.has_any_dynamic_conjunct())
+                        {
+                            self.agg_state
+                                .fold_partial(slot, &partial)
+                                .inspect_err(|_| self.frontier.finish_scout())?;
+                            demand.consume_whole(slot, requests.len());
+                        }
                     }
-                    self.stats.zones_folded_zero_io += 1;
-                    self.flush_telemetry();
-                    self.output.mark_pruned(scout.row_range);
-                    self.frontier.finish_scout();
-                    return Ok(());
+                    if !(0..requests.len()).any(|slot| demand.outstanding(slot)) {
+                        self.stats.zones_folded_zero_io += 1;
+                        self.flush_telemetry();
+                        self.output.mark_pruned(scout.row_range);
+                        self.frontier.finish_scout();
+                        return Ok(());
+                    }
                 }
                 if !pending_deletes
+                    && demand.shared()
                     && self.try_start_scout_lazy_kv_lookup(
                         &scout.row_range,
                         lazy,
@@ -292,7 +311,7 @@ impl Worker {
                     self.frontier.finish_scout();
                     return Ok(());
                 }
-                let lazy_cache_meta = if pending_deletes {
+                let lazy_cache_meta = if pending_deletes || !retained_evidence.aggregates.shared() {
                     None
                 } else {
                     self.build_scout_lazy_fallback_cache_meta(lazy, &satisfaction)

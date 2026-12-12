@@ -1,13 +1,15 @@
 //! Select the physical fields and legal shortcuts at the current proof boundary.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
-use crate::compile::Blueprint;
 use crate::compile::blueprint::ResidualConjuncts;
+use crate::compile::{Blueprint, QueryMasks};
 use crate::plan::{ColMask, ConjunctSatisfaction, Emit, FieldMaskOps, Plan, RowSequence, RowSet};
+use crate::scan::Lease;
 use crate::scan::compute::{dtype_contains_list, peel_dict_plan, resolve_path_in_plan};
 
 /// A shortcut may decline at execution time. The fallback always reads `columns`.
@@ -26,6 +28,22 @@ pub(in crate::scan) struct FieldDemand {
 }
 
 impl FieldDemand {
+    /// Look ahead only to measures still owed by this region. Rebuild the
+    /// union from surviving expressions so shared inputs remain available.
+    pub(in crate::scan) fn payload<'a>(bp: &'a Blueprint, lease: &Lease) -> Cow<'a, ColMask> {
+        let demand = &lease.lease_evidence.aggregates;
+        if demand.shared() {
+            return Cow::Borrowed(bp.masks.decode_cols(bp.is_aggregate()));
+        }
+        Cow::Owned(QueryMasks::aggregate_columns(
+            bp.aggregates()
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, request)| demand.outstanding(slot).then_some(request)),
+            lease.plan.dtype(),
+        ))
+    }
+
     /// A sibling predicate or index may have removed the last unproven row.
     /// Only static proofs can be partial. Leave versioned proofs untouched.
     pub(in crate::scan) fn promote_partial(
@@ -138,12 +156,65 @@ fn plan_contains_list_or_lazy(plan: &Plan) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use vortex_array::aggregate_fn::fns::first::First;
+    use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions};
     use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
     use vortex_error::VortexResult;
 
     use super::{FieldDemand, Projection};
     use crate::compile::Blueprint;
-    use crate::plan::{AggRequest, ConjunctSatisfaction, Emit, RowSet, col, eq, lit};
+    use crate::plan::{AggRequest, ConjunctSatisfaction, Emit, Plan, RowSet, col, eq, lit};
+    use crate::scan::Lease;
+
+    #[test]
+    fn covered_measures_match_recompiling_only_outstanding_expressions() -> VortexResult<()> {
+        let dtype = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["a", "b", "c"]),
+                vec![DType::Bool(Nullability::NonNullable); 3],
+            ),
+            Nullability::NonNullable,
+        );
+        let predicate = col("a").bind(&dtype)?;
+        let requests = [col("a"), eq(col("a"), col("b")), col("c")]
+            .into_iter()
+            .map(|expr| {
+                Ok(AggRequest::expr(
+                    expr.bind(&dtype)?,
+                    First.bind(EmptyOptions),
+                ))
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let bp = Blueprint::compile_aggregates(Some(predicate.clone()), requests.clone());
+        let plan = Arc::new(Plan::Empty {
+            dtype: dtype.clone(),
+        });
+        for covered in 0..7 {
+            let mut lease = Lease::new(0..0, RowSet::empty(), Arc::clone(&plan));
+            let mut remaining = Vec::new();
+            for (slot, request) in requests.iter().enumerate() {
+                if covered & (1 << slot) == 0 {
+                    remaining.push(request.clone());
+                } else {
+                    lease
+                        .lease_evidence
+                        .aggregates
+                        .consume_whole(slot, requests.len());
+                }
+            }
+            let expected = Blueprint::compile_aggregates(Some(predicate.clone()), remaining);
+            let payload = FieldDemand::payload(&bp, &lease);
+            assert_eq!(*payload, expected.masks.agg_cols);
+            assert_eq!(
+                bp.masks
+                    .with_filters(&payload, &dtype, bp.residuals(&[]).remaining()),
+                expected.masks.total_cols,
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn surviving_proofs_match_row_by_row_evaluation() {

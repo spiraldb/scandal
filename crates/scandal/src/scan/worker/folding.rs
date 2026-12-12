@@ -4,7 +4,7 @@
 use super::*;
 use crate::scan::group_by::build_zone_folded_group_batch;
 use crate::scan::planner::fold::{
-    AggregateInputs, FieldBatches, GroupRequest, SumBounds, ZoneFold,
+    AggregateInputs, FieldBatches, GroupRequest, MeasureRequests, SumBounds, ZoneFold,
 };
 
 type Columns = Vec<Vec<Option<Scalar>>>;
@@ -40,17 +40,16 @@ impl Worker {
 
     pub(super) fn fold_region(
         &mut self,
-        data: &Plan,
+        lease: &mut Lease,
+        selected: bool,
         source: &dyn EvidenceSource,
         bounds: &ZoneBounds,
         decision: &RegionDecision,
         satisfaction: &[ConjunctSatisfaction],
     ) -> VortexResult<Option<Reduction>> {
         let bp = &self.planner.request.blueprint;
-        if !bp.is_reduction()
-            || (decision.restricted && !bp.reorder_partials)
-            || source.zone_stat_cost() != EvidenceCost::InMemory
-        {
+        let data = &lease.plan;
+        if !bp.is_reduction() || source.zone_stat_cost() != EvidenceCost::InMemory {
             return Ok(None);
         }
         let bp = Arc::clone(bp);
@@ -62,9 +61,10 @@ impl Worker {
             return Ok(None);
         };
         let fold = fold.require_proofs(self.planner.residuals(satisfaction));
-        let require_all = !bp.reorder_partials;
+        let require_all = !bp.can_reorder_all();
         if let Some(group) = group {
-            if fold.possible(require_all)
+            if !(require_all && (selected || decision.restricted))
+                && fold.possible(require_all)
                 && let Some(columns) =
                     self.resident_partials(source, &group.requests, fold.selection())?
             {
@@ -73,45 +73,58 @@ impl Worker {
             return Ok(None);
         }
         let live_count = decision.live.count() as u64;
-        let mut folded_count = 0;
+        let requests = bp.aggregates();
+        let demand = &mut lease.lease_evidence.aggregates;
         let mut reduction = None;
+        let mut folded_count = 0;
+        let measures = MeasureRequests::select(requests, |slot| {
+            demand.outstanding(slot)
+                && bp.can_fold_slot(slot)
+                && (bp.can_reorder_slot(slot)
+                    || (demand.shared() && !(selected || decision.restricted)))
+        });
         if fold.possible(false)
+            && !measures.requests.is_empty()
             && let Some(columns) =
-                self.resident_partials(source, bp.aggregates(), fold.selection())?
+                self.resident_partials(source, &measures.requests, fold.selection())?
         {
-            let completed = fold.complete(&columns);
-            if require_all && (!fold.possible(true) || completed.contains(&false)) {
-                // A checked sum is reorderable only with a proof about all
-                // surviving zones, including the ones left to decode.
-                let mut proven = false;
-                if completed.contains(&true)
-                    && let Some(proof) = SumBounds::for_requests(bp.aggregates())
+            // No worker-local queue snapshot proves that earlier reads have
+            // retired. An opaque measure may only replace the original, whole
+            // reduction. Mixing requires independent proof of merge order.
+            let whole = measures.requests.len() == requests.len()
+                && fold.possible(true)
+                && columns
+                    .iter()
+                    .all(|column| column.iter().all(Option::is_some));
+            let mut inputs = AggregateInputs::new(requests.len(), demand, &decision.rows);
+            for (slot, column) in measures.slots().zip(columns) {
+                let mut reorder = bp.can_reorder_slot(slot);
+                if !reorder
+                    && !whole
+                    // Local nonnegative extrema say nothing about an earlier
+                    // negative term still outstanding in a sibling domain.
+                    && self.reduction_row_count.is_some_and(|rows| data.row_domain().exact_count() == Some(rows))
+                    && column.iter().any(Option::is_some)
+                    && let Some(proof) =
+                        SumBounds::for_requests(std::slice::from_ref(&requests[slot]))
                 {
                     let live = ZoneSelection::new(bounds.len(), decision.live.clone());
                     if let Some(extrema) = self.resident_partials(source, &proof.requests, &live)? {
-                        proven = proof.permits_reordering(&extrema, bounds, &live);
+                        reorder = proof.permits_reordering(&extrema, bounds, &live);
                     }
                 }
-                if !proven {
-                    self.stats.zones_scanned_fallback += live_count;
-                    self.flush_telemetry();
-                    return Ok(None);
+                if reorder || whole {
+                    inputs.offer(slot, &fold, column, reorder);
                 }
             }
-            for (z, &complete) in completed.iter().enumerate() {
-                if complete {
-                    folded_count += 1;
-                    for (slot, column) in columns.iter().enumerate() {
-                        if let Some(partial) = &column[z] {
-                            self.agg_state.fold_partial(slot, partial)?;
-                        }
-                    }
-                }
-            }
-            if folded_count != 0 {
+            if inputs.changed() && (inputs.complete() || !self.planner.has_any_dynamic_conjunct()) {
+                self.agg_state.fold_partials(&inputs)?;
+                let residual = inputs.split(&decision.rows, demand);
+                folded_count = live_count
+                    - crate::kernel::zone_set::ZoneSet::touched(bounds, &residual).count() as u64;
                 reduction = Some(Reduction {
                     batch: None,
-                    residual: fold.residual(&completed),
+                    residual,
                 });
             }
         }
@@ -185,50 +198,96 @@ impl Worker {
         }))
     }
 
-    /// Stage independently covered measures. A generation change can alter
-    /// the selection while reads are in flight, so only static selections
-    /// may carry partials across the decode boundary.
-    pub(super) fn try_fold_struct_indexed_aggregates(
+    /// Finish planning when the lease selection is known. Field facts refine
+    /// the same obligations that survived region evidence and lazy summaries.
+    pub(super) fn plan_aggregate_inputs(
         &mut self,
         state: &mut LeaseState,
+        residual_filter: bool,
     ) -> VortexResult<bool> {
         let lease = &state.lease;
         let bp = Arc::clone(&self.planner.request.blueprint);
         let requests = bp.aggregates();
+        let inherited = &lease.lease_evidence.aggregates;
         if requests.is_empty() || lease.live_rows.is_empty() {
             return Ok(false);
         }
-        let Some(fields) = FieldBatches::bind(&lease.plan, requests)? else {
-            return Ok(false);
+        let fields = if residual_filter {
+            None
+        } else {
+            FieldBatches::bind(&lease.plan, requests, |slot| {
+                inherited.outstanding(slot)
+                    && bp.can_fold_slot(slot)
+                    && (inherited.shared() || bp.can_reorder_slot(slot))
+            })?
+            .filter(|f| !f.batches.is_empty())
         };
-        if fields.batches.is_empty() {
+        if fields.is_none() && inherited.shared() {
             return Ok(false);
         }
-        let mut inputs = AggregateInputs::new(requests.len());
-        for slot in fields.counts {
-            inputs.count(slot, lease.live_rows.len());
-        }
-        for field in fields.batches {
-            let Some(fold) =
-                ZoneFold::selected(&field.bounds, lease.plan.row_count(), &lease.live_rows)
-            else {
-                continue;
-            };
-            if !fold.possible(true) {
-                continue;
+        let mut inputs = AggregateInputs::new(requests.len(), inherited, &lease.live_rows);
+        if let Some(fields) = fields {
+            for slot in fields.counts {
+                inputs.count(slot);
             }
-            let Some(columns) =
-                self.resident_partials(field.source.as_ref(), &field.requests, fold.selection())?
-            else {
-                continue;
-            };
-            for (slot, column) in field.slots.into_iter().zip(columns) {
-                inputs.offer(slot, &fold, column);
+            for field in fields.batches {
+                if field
+                    .slots
+                    .iter()
+                    .all(|&slot| inputs.remaining[slot].is_empty())
+                {
+                    continue;
+                }
+                let Some(fold) =
+                    ZoneFold::selected(&field.bounds, lease.plan.row_count(), &lease.live_rows)
+                        .filter(|fold| fold.possible(false))
+                else {
+                    continue;
+                };
+                let Some(columns) = self.resident_partials(
+                    field.source.as_ref(),
+                    &field.requests,
+                    fold.selection(),
+                )?
+                else {
+                    continue;
+                };
+                for (slot, column) in field.slots.into_iter().zip(columns) {
+                    inputs.offer(slot, &fold, column, bp.can_reorder_slot(slot));
+                }
             }
         }
         if !inputs.complete() {
-            if !self.planner.has_any_dynamic_conjunct() {
-                state.aggregate_inputs = inputs.residual(requests, lease.plan.dtype());
+            if self.planner.has_any_dynamic_conjunct() {
+                // No partial selection can cross a generation boundary.
+                if inherited.shared() {
+                    return Ok(false);
+                }
+                inputs = AggregateInputs::new(requests.len(), inherited, &lease.live_rows);
+            }
+            // Terminal states are combined after decoding. Regrouping a
+            // checked sum can still mask an overflow within a zone.
+            for slot in 0..requests.len() {
+                if !bp.can_reorder_slot(slot) && !inputs.partials[slot].is_empty() {
+                    inputs.partials[slot].clear();
+                    inputs.remaining[slot] = lease.live_rows.clone();
+                }
+            }
+            if !inherited.shared()
+                || inputs
+                    .partials
+                    .iter()
+                    .zip(requests)
+                    .any(|(values, req)| !values.is_empty() && !req.is_row_count())
+            {
+                state.aggregate_inputs =
+                    Some(
+                        inputs.plan(requests, &lease.plan, &lease.live_rows, |cols| {
+                            residual_filter
+                                || ReadGoal::Decode
+                                    .needs_stage(&lease.plan, &masks_for_plan(&lease.plan, cols))
+                        }),
+                    );
             }
             return Ok(false);
         }
@@ -238,11 +297,7 @@ impl Worker {
             .map(|_| ScanAggState::try_new(requests))
             .transpose()?;
         let target = cache_state.as_mut().unwrap_or(&mut self.agg_state);
-        for idx in 0..requests.len() {
-            for partial in inputs.values(idx) {
-                target.fold_partial(idx, partial)?;
-            }
-        }
+        target.fold_partials(&inputs)?;
         if let (Some(rc), Some(mut local)) = (state.pending_result_cache.take(), cache_state) {
             if let Ok(partials) = local.export_partials() {
                 self.maybe_enqueue_agg_partials_cache(rc, partials, lease.live_rows.len());
@@ -261,7 +316,7 @@ impl Worker {
             return Ok(false);
         };
         let lease = &state.lease;
-        let Some(fields) = FieldBatches::bind(&lease.plan, &group.requests)? else {
+        let Some(fields) = FieldBatches::bind(&lease.plan, &group.requests, |_| true)? else {
             return Ok(false);
         };
         let Some(bounds) = fields.common_bounds(group.requests.len()) else {
@@ -271,7 +326,7 @@ impl Worker {
         else {
             return Ok(false);
         };
-        let require_all = !bp.reorder_partials;
+        let require_all = !bp.can_reorder_all();
         if !fold.possible(require_all) {
             return Ok(false);
         }

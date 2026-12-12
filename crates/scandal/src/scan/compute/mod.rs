@@ -364,7 +364,7 @@ pub(crate) enum DecodedOutput {
     Project(ArrayRef),
     AcrossSegments(ArrayRef, Box<RowSet>),
     AggregateRows(u64),
-    AggregateBatch(ArrayRef, Option<Box<AggregateInputs>>),
+    AggregateBatch(super::agg::AggregateBatch),
 }
 
 pub(crate) enum ComputeOutcome {

@@ -26,7 +26,8 @@ use vortex_functions::list_transform::ListTransform;
 use vortex_functions::select::{FieldSelection, Select};
 
 use crate::compile::{Blueprint, DictPushdownCompiler, apply_bound_rebound, rebind_bound_expr};
-use crate::plan::{Emit, Field, FieldId, Plan, ReadBuffers};
+use crate::plan::{ColMask, Emit, Field, FieldId, Plan, ReadBuffers, RowSet};
+use crate::scan::agg::AggregateBatch;
 use crate::scan::group_by::eval_group_by_chunk;
 use crate::scan::unnest::execute_unnest_on_decoded_batch;
 
@@ -34,6 +35,35 @@ use super::decode::decode_plan_with_cols;
 use super::{
     DecodedOutput, LeaseRuntime, LeaseState, apply_residual_filters_to_decoded, peel_dict_plan,
 };
+
+fn decode_aggregate_columns(
+    state: &mut LeaseState,
+    runtime: &LeaseRuntime,
+    bufs: &ReadBuffers,
+    exec_ctx: &mut ExecutionCtx,
+    rows: &RowSet,
+    columns: &ColMask,
+) -> VortexResult<ArrayRef> {
+    if columns.is_empty() {
+        return Ok(StructArray::try_new(
+            FieldNames::empty(),
+            Vec::new(),
+            usize::try_from(rows.len())?,
+            Validity::NonNullable,
+        )?
+        .into_array());
+    }
+    let plan = Arc::clone(&state.lease.plan);
+    if (peel_dict_plan(&plan).is_some() || matches!(plan.as_ref(), Plan::Leaf(_)))
+        && let Some(cached) = state.col_cache.get_or_materialize(
+            runtime.bindings.blueprint.slot_for_field_id(FieldId(0)),
+            rows,
+        )?
+    {
+        return Ok(cached);
+    }
+    decode_plan_with_cols(state, runtime, &plan, rows, bufs, columns, exec_ctx)
+}
 
 pub(crate) fn execute_decode_lease(
     state: &mut LeaseState,
@@ -47,59 +77,75 @@ pub(crate) fn execute_decode_lease(
 
     if runtime.bindings.blueprint.is_aggregate() {
         let bp = &runtime.bindings.blueprint;
+        let mut rows = live_rows_orig;
         let inputs = state.aggregate_inputs.take();
-        let agg_cols = inputs.as_ref().map_or(&bp.masks.agg_cols, |i| &i.columns);
-        let count_only = agg_cols.is_empty() && bp.aggregates().iter().all(|r| r.is_row_count());
-        if !residual && count_only {
-            return Ok(DecodedOutput::AggregateRows(live_rows_orig.len()));
+        if !residual && let Some(inputs) = inputs {
+            let batches = inputs
+                .projections
+                .iter()
+                .map(|projection| {
+                    decode_aggregate_columns(
+                        state,
+                        runtime,
+                        bufs,
+                        exec_ctx,
+                        &projection.rows,
+                        &projection.columns,
+                    )
+                })
+                .collect::<VortexResult<Vec<_>>>()?;
+            return Ok(DecodedOutput::AggregateBatch(AggregateBatch::Projected {
+                inputs,
+                batches,
+                row_count: rows.len(),
+            }));
         }
-        let needed = if residual {
-            runtime.bindings.blueprint.masks.total_cols.clone()
-        } else {
-            agg_cols.clone()
-        };
-        let slot0 = runtime.bindings.blueprint.slot_for_field_id(FieldId(0));
-        let mut agg_arr = if !residual && needed.is_empty() {
-            StructArray::try_new(
-                FieldNames::empty(),
-                Vec::new(),
-                usize::try_from(live_rows_orig.len())?,
-                Validity::NonNullable,
-            )?
-            .into_array()
-        } else if !residual
-            && (peel_dict_plan(&plan).is_some() || matches!(plan.as_ref(), Plan::Leaf(_)))
-            && let Some(cached) = state.col_cache.get_or_materialize(slot0, &live_rows_orig)?
-        {
-            cached
-        } else {
+        let count_only = inputs.is_none()
+            && bp.masks.agg_cols.is_empty()
+            && bp.aggregates().iter().all(|r| r.is_row_count());
+        if !residual && count_only {
+            return Ok(DecodedOutput::AggregateRows(rows.len()));
+        }
+        let mut batch = if residual {
             decode_plan_with_cols(
                 state,
                 runtime,
                 &plan,
-                &live_rows_orig,
+                &rows,
                 bufs,
-                &needed,
+                inputs
+                    .as_ref()
+                    .map_or(&bp.masks.total_cols, |inputs| &inputs.columns),
                 exec_ctx,
             )?
+        } else {
+            decode_aggregate_columns(state, runtime, bufs, exec_ctx, &rows, &bp.masks.agg_cols)?
         };
         if residual
-            && !apply_residual_filters_to_decoded(
-                state,
-                runtime,
-                &mut agg_arr,
-                &mut live_rows_orig.clone(),
-                exec_ctx,
-            )?
+            && !apply_residual_filters_to_decoded(state, runtime, &mut batch, &mut rows, exec_ctx)?
         {
             return Ok(DecodedOutput::Empty);
         }
         if count_only {
-            return Ok(DecodedOutput::AggregateRows(
-                u64::try_from(agg_arr.len()).unwrap_or(0),
-            ));
+            return Ok(DecodedOutput::AggregateRows(rows.len()));
         }
-        return Ok(DecodedOutput::AggregateBatch(agg_arr, inputs));
+        let output = match inputs {
+            None => AggregateBatch::Dense(batch),
+            Some(mut inputs) => {
+                // A residual filter executes over one shared batch. Its
+                // survivors define the positions seen by every expression.
+                for remaining in &mut inputs.remaining {
+                    *remaining = remaining.intersect(&rows);
+                }
+                inputs.projections[0].rows = rows.clone();
+                AggregateBatch::Projected {
+                    inputs,
+                    batches: vec![batch],
+                    row_count: rows.len(),
+                }
+            }
+        };
+        return Ok(DecodedOutput::AggregateBatch(output));
     }
 
     let slot0 = runtime.bindings.blueprint.slot_for_field_id(FieldId(0));

@@ -58,7 +58,7 @@ mod kv_cache_e2e_suite {
 
     use scandal::cache::{
         CacheKey, CanonicalFingerprint, CostBenefitPolicy, KvCache, MemoryKvCache,
-        PlanCacheIdentity, ScanKvCache, SecondHitPolicy,
+        PlanCacheIdentity, ScanKvCache, SecondHitPolicy, encode_aggregate_partials,
     };
     use scandal::compile::{Blueprint, EvidenceEvaluator};
     use scandal::host::HostIoDriver;
@@ -805,6 +805,73 @@ mod kv_cache_e2e_suite {
             let plan = Arc::clone(&self.inner);
             Box::pin(async move { Ok(plan) })
         }
+    }
+
+    #[tokio::test]
+    async fn incomplete_aggregate_retries_scout_and_lease_before_caching_typed_null()
+    -> VortexResult<()> {
+        let fixture = FourColFixture::build(1_000, "etag-incomplete-aggregate");
+        let plan_id = fixture
+            .plan
+            .cache_identity()
+            .ok_or_else(|| vortex_err!("missing cache_identity"))?;
+        let filter = lt(col("x"), lit(0_i64)).bind(&fixture.dtype)?;
+        let emit = Emit::Aggregate(vec![
+            AggRequest::row_count(),
+            AggRequest::column(
+                &fixture.dtype,
+                &FieldPath::from_name("c"),
+                Min.bind(NumericalAggregateOpts::default()),
+            )?,
+        ]);
+        let key = CanonicalFingerprint::scan_result_key(
+            &plan_id,
+            std::slice::from_ref(&filter),
+            &emit,
+            &fixture.dtype,
+        )
+        .ok_or_else(|| vortex_err!("missing aggregate key"))?;
+        let bp = Arc::new(Blueprint::compile_emit(Some(filter), emit));
+        let expands = Arc::new(AtomicUsize::new(0));
+        let lazy = Arc::new(Plan::Lazy(Arc::new(CountingLazyNode {
+            inner: Arc::clone(&fixture.plan),
+            cache_id: plan_id,
+            expand_calls: Arc::clone(&expands),
+        })));
+        let backend = Arc::new(MemoryKvCache::new(32 * 1024 * 1024));
+        let cache = Arc::new(ScanKvCache::new(backend));
+        let scan = || {
+            Scan::builder_with_scheduler(
+                Arc::clone(&lazy),
+                ScanRequest::new(Arc::clone(&bp)),
+                Arc::clone(&fixture.scheduler),
+                OrderMode::Unordered,
+            )
+            .with_kv_cache(Arc::clone(&cache))
+            .start()
+        };
+
+        // The lazy node and its expanded lease probe the same key. Neither
+        // may apply the sentinel COUNT before discovering the missing MIN.
+        let cold = scan();
+        let incomplete =
+            encode_aggregate_partials(&[Some(Scalar::from(17_u64)), None], cold.session())?;
+        cache.backend().put(key, incomplete, None, 0).await?;
+        let result = run_scan_aggregates(&fixture, &cold).await?;
+        assert_eq!(cache.stats().hits, 2);
+        assert_eq!(expands.load(Ordering::Relaxed), 1);
+        assert!(fixture.col_gets(0) > 0);
+        assert_eq!(result[0], Scalar::from(0_u64));
+        assert!(result[1].is_null());
+
+        // No row satisfies x < 0. The actual empty MIN state must be
+        // reusable as a hit, including its SQL null.
+        cache.drain_writes_for_test().await;
+        fixture.reset_counters();
+        assert_eq!(run_scan_aggregates(&fixture, &scan()).await?, result);
+        assert_eq!(expands.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.physical_gets.load(Ordering::Relaxed), 0);
+        Ok(())
     }
 
     /// Test 4: Tier-2 `Emit::Aggregate` (`COUNT(*)` / `SUM` / `MIN` / `MAX`) over `Plan::Lazy`

@@ -1,0 +1,394 @@
+//! The same exact partials should avoid the same physical rows wherever they live.
+
+#![allow(clippy::tests_outside_test_module)]
+
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
+use parking_lot::Mutex;
+use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
+use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
+use vortex_array::arrays::{PrimitiveArray, StructArray};
+use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
+use vortex_array::scalar::Scalar;
+use vortex_array::validity::Validity;
+use vortex_array::{ArrayRef, IntoArray};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
+
+use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
+use scandal::io::IoRequest;
+use scandal::plan::{
+    AggRequest, AggregateFnRef, AggregateFnVTableExt, EvalCx, EvidenceSource, FieldId, FieldMask,
+    FieldMaskOps, FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet,
+    ZoneBounds, ZoneSelection,
+};
+use scandal::scan::{OrderMode, Progress, Scan};
+
+#[derive(Debug)]
+struct Column {
+    values: ArrayRef,
+    reads: Mutex<Vec<u64>>,
+    decoded: Mutex<Vec<u64>>,
+}
+
+impl Column {
+    fn new<const N: usize>(values: [i64; N]) -> Arc<Self> {
+        Arc::new(Self {
+            values: PrimitiveArray::from_iter(values).into_array(),
+            reads: Mutex::default(),
+            decoded: Mutex::default(),
+        })
+    }
+
+    fn assert_rows(&self, expected: &[u64]) {
+        // Read planning may inspect the same range more than once. Actual
+        // decoding must visit each residual row just once.
+        let mut reads = self.reads.lock();
+        reads.sort_unstable();
+        reads.dedup();
+        assert_eq!(reads.as_slice(), expected, "read planning");
+        let mut decoded = self.decoded.lock();
+        decoded.sort_unstable();
+        assert_eq!(decoded.as_slice(), expected, "decode");
+    }
+}
+
+impl LeafNode for Column {
+    fn row_count(&self) -> u64 {
+        self.values.len() as u64
+    }
+
+    fn dtype(&self) -> &DType {
+        self.values.dtype()
+    }
+
+    fn reads(&self, rows: &RowSet, _: &mut Vec<IoRequest>) {
+        self.reads
+            .lock()
+            .extend(rows.to_runs_vec().into_iter().flatten());
+    }
+
+    fn decode(&self, rows: &RowSet, _: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+        self.decoded
+            .lock()
+            .extend(rows.to_runs_vec().into_iter().flatten());
+        let mask = rows
+            .slice_to_mask(0..self.row_count())
+            .ok_or_else(|| vortex_err!("unexpected empty decode"))?;
+        self.values.filter(mask)
+    }
+}
+
+#[derive(Debug)]
+struct Fields {
+    dtype: DType,
+    columns: [Arc<Plan>; 2],
+}
+
+impl FieldTable for Fields {
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+            .into_iter()
+            .map(|i| (i, Arc::clone(&self.columns[i])))
+            .collect())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Facts {
+    min_a: [Option<i64>; 3],
+    max_b: [Option<i64>; 3],
+}
+
+impl Facts {
+    fn attach(self, data: Arc<Plan>) -> Arc<Plan> {
+        if self.min_a == [None; 3] && self.max_b == [None; 3] {
+            return data;
+        }
+        Arc::new(Plan::Indexed {
+            data,
+            evidence: Arc::new(self),
+        })
+    }
+}
+
+impl EvidenceSource for Facts {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: 2,
+            row_count: 6,
+        }
+    }
+
+    fn eval_aggregates<'a>(
+        &'a self,
+        requests: &'a [AggRequest],
+        zones: &'a ZoneSelection,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
+        Box::pin(async move {
+            let mut columns = Vec::new();
+            for request in requests {
+                let values = zones.ordinals().map(|z| {
+                    if request.is_row_count() {
+                        Some(Scalar::from(2_u64))
+                    } else if request.func.is::<Min>() {
+                        self.min_a[z].map(Scalar::from)
+                    } else if request.func.is::<Max>() {
+                        self.max_b[z].map(Scalar::from)
+                    } else {
+                        assert!(request.func.is::<SumV2>());
+                        None
+                    }
+                });
+                columns.push(values.collect());
+            }
+            Ok(columns)
+        })
+    }
+}
+
+fn check(region: Facts, fields: Facts, a_rows: &[u64], b_rows: &[u64]) -> VortexResult<()> {
+    let a = Column::new([7, 4, 6, 2, 9, 5]);
+    let b = Column::new([40, 30, 70, 60, 90, 80]);
+    let plan = region.attach(fields.table(&a, &b));
+    check_min_max(plan)?;
+    a.assert_rows(a_rows);
+    b.assert_rows(b_rows);
+    Ok(())
+}
+
+impl Facts {
+    fn table(self, a: &Arc<Column>, b: &Arc<Column>) -> Arc<Plan> {
+        let names = ["a", "b"].into_iter().collect::<FieldNames>();
+        let types = vec![a.dtype().clone(), b.dtype().clone()];
+        let dtype = DType::Struct(StructFields::new(names, types), Nullability::NonNullable);
+        let a_stats = Facts {
+            min_a: self.min_a,
+            ..Facts::default()
+        };
+        let b_stats = Facts {
+            max_b: self.max_b,
+            ..Facts::default()
+        };
+        Arc::new(Plan::Struct {
+            row_count: a.row_count(),
+            fields: Arc::new(Fields {
+                dtype,
+                columns: [
+                    a_stats.attach(Arc::new(Plan::Leaf(Arc::<Column>::clone(a)))),
+                    b_stats.attach(Arc::new(Plan::Leaf(Arc::<Column>::clone(b)))),
+                ],
+            }),
+        })
+    }
+}
+
+fn check_min_max(plan: Arc<Plan>) -> VortexResult<()> {
+    check_aggregates(plan, Min.bind(NumericalAggregateOpts::default()), 2)
+}
+
+fn check_aggregates(plan: Arc<Plan>, measure: AggregateFnRef, expected: i64) -> VortexResult<()> {
+    let dtype = plan.dtype();
+    let query = Blueprint::compile_aggregates(
+        None,
+        vec![
+            AggRequest::row_count(),
+            AggRequest::top_field(dtype, FieldId(0), measure)?,
+            AggRequest::top_field(
+                dtype,
+                FieldId(1),
+                Max.bind(NumericalAggregateOpts::default()),
+            )?,
+        ],
+    );
+    let scan = Scan::open(
+        plan,
+        ScanRequest::new(Arc::new(query)),
+        OrderMode::Unordered,
+    );
+    let mut worker = scan.worker();
+    for _ in 0..256 {
+        if matches!(worker.step()?, Progress::Done) {
+            assert_eq!(
+                worker.take_agg_state().finish()?,
+                [
+                    Scalar::from(6_u64),
+                    Scalar::primitive(expected, Nullability::Nullable),
+                    Scalar::primitive(90_i64, Nullability::Nullable),
+                ]
+            );
+            return Ok(());
+        }
+    }
+    vortex_bail!("in-memory scan did not finish")
+}
+
+#[test]
+fn a_missing_measure_does_not_invalidate_a_covered_sibling() -> VortexResult<()> {
+    let only_a = Facts {
+        min_a: [Some(4), Some(2), Some(5)],
+        ..Facts::default()
+    };
+    let all = &[0, 1, 2, 3, 4, 5];
+    check(only_a, Facts::default(), &[], all)?;
+    check(Facts::default(), only_a, &[], all)
+}
+
+#[test]
+fn crossed_holes_require_different_rows_for_each_measure() -> VortexResult<()> {
+    // Each extremum comes from metadata. Both columns still need decoding
+    // in a different zone, and neither needs decoding in the first zone.
+    let crossed = Facts {
+        min_a: [Some(4), Some(2), None],
+        max_b: [Some(40), None, Some(90)],
+    };
+    check(crossed, Facts::default(), &[4, 5], &[2, 3])?;
+    check(Facts::default(), crossed, &[4, 5], &[2, 3])
+}
+
+#[test]
+fn struct_leaf_decodes_the_union_of_overlapping_holes_once() -> VortexResult<()> {
+    let values = StructArray::try_new(
+        FieldNames::from(["a", "b"]),
+        vec![
+            PrimitiveArray::from_iter([7_i64, 4, 6, 2, 9, 5]).into_array(),
+            PrimitiveArray::from_iter([40_i64, 30, 70, 60, 90, 80]).into_array(),
+        ],
+        6,
+        Validity::NonNullable,
+    )?;
+    let leaf = Arc::new(Column {
+        values: values.into_array(),
+        reads: Mutex::default(),
+        decoded: Mutex::default(),
+    });
+    // Both measures need the middle zone. Only MIN needs the final zone.
+    let region = Facts {
+        min_a: [Some(4), None, None],
+        max_b: [Some(40), None, Some(90)],
+    };
+    check_min_max(region.attach(Arc::new(Plan::Leaf(Arc::<Column>::clone(&leaf)))))?;
+    leaf.assert_rows(&[2, 3, 4, 5]);
+    Ok(())
+}
+
+#[test]
+fn field_facts_fill_region_holes_without_recounting_overlapping_zones() -> VortexResult<()> {
+    let region = Facts {
+        min_a: [Some(4), Some(2), None],
+        max_b: [Some(40), None, Some(90)],
+    };
+    let fields = Facts {
+        min_a: [Some(4), None, Some(5)],
+        max_b: [Some(40), Some(70), None],
+    };
+    check(region, fields, &[], &[])
+}
+
+#[test]
+fn region_holes_rebase_into_each_child_even_when_the_union_is_dense() -> VortexResult<()> {
+    let a0 = Column::new([7, 4, 6]);
+    let b0 = Column::new([40, 30, 70]);
+    let a1 = Column::new([2, 9, 5]);
+    let b1 = Column::new([60, 90, 80]);
+    let left = Facts::default().table(&a0, &b0);
+    let right = Facts::default().table(&a1, &b1);
+    let sequence = Plan::from_partitions(left.dtype().clone(), vec![left, right]);
+    // The middle zone straddles the child boundary. Only b needs it.
+    let region = Facts {
+        min_a: [None, Some(2), None],
+        max_b: [Some(40), None, Some(90)],
+    };
+    check_min_max(region.attach(sequence))?;
+    a0.assert_rows(&[0, 1]);
+    b0.assert_rows(&[2]);
+    a1.assert_rows(&[1, 2]);
+    b1.assert_rows(&[0]);
+    Ok(())
+}
+
+#[test]
+fn signed_sum_preserves_input_order_without_reading_a_covered_max() -> VortexResult<()> {
+    let a = Column::new([-1, i64::MAX, 1, -i64::MAX, 9, 24]);
+    let b = Column::new([40, 30, 70, 60, 90, 80]);
+    let region = Facts {
+        max_b: [Some(40), Some(70), Some(90)],
+        ..Facts::default()
+    };
+    check_aggregates(
+        region.attach(Facts::default().table(&a, &b)),
+        SumV2.bind(NumericalAggregateOpts::default()),
+        33,
+    )?;
+    a.assert_rows(&[0, 1, 2, 3, 4, 5]);
+    b.assert_rows(&[]);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct PairSums;
+
+impl EvidenceSource for PairSums {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: 2,
+            row_count: 6,
+        }
+    }
+
+    fn eval_aggregate<'a>(
+        &'a self,
+        request: &'a AggRequest,
+        zones: &'a ZoneSelection,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+        Box::pin(async move {
+            zones
+                .ordinals()
+                .map(|z| {
+                    if request.func.is::<SumV2>() {
+                        SumV2::partial_from_sum(
+                            Scalar::primitive([i64::MAX, 0, 0][z], Nullability::Nullable),
+                            false,
+                        )
+                        .map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .collect()
+        })
+    }
+}
+
+#[test]
+fn a_complete_sum_column_must_not_hide_intermediate_overflow() -> VortexResult<()> {
+    // The second pair has sum zero but its first element overflows the
+    // running accumulator. A complete column of states cannot prove safety.
+    let a = Column::new([i64::MAX, 0, 1, -1, 0, 0]);
+    let b = Column::new([40, 30, 70, 60, 90, 80]);
+    let table = Facts::default().table(&a, &b);
+    for plan in [
+        Arc::clone(&table),
+        Arc::new(Plan::Indexed {
+            data: table,
+            evidence: Arc::new(PairSums),
+        }),
+    ] {
+        let Err(err) = check_aggregates(
+            plan,
+            SumV2.bind(NumericalAggregateOpts::default()),
+            i64::MAX,
+        ) else {
+            vortex_bail!("signed SUM must report overflow")
+        };
+        assert!(err.to_string().to_lowercase().contains("overflow"), "{err}");
+    }
+    Ok(())
+}
