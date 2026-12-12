@@ -454,10 +454,19 @@ impl<K: ProbeKey> SortedProbe<K> {
 
     /// Advances the `SortedProbe` state machine by one sans-IO step.
     /// The first step reports any failure to materialize the sorted runs.
+    /// An error ends the stream. A failed key wave cannot establish which
+    /// rows are safe to emit as an anti-join complement.
     pub fn step(&mut self) -> VortexResult<SortedProbeProgress> {
+        self.advance().inspect_err(|_| {
+            self.wave = ActiveWave::Idle;
+            self.state = SortedProbeState::Done;
+            self.io_scope.clear();
+        })
+    }
+
+    fn advance(&mut self) -> VortexResult<SortedProbeProgress> {
         self.metadata_locked = true;
         if let Some(error) = self.open_error.take() {
-            self.state = SortedProbeState::Done;
             return Err(error);
         }
         loop {
@@ -877,10 +886,10 @@ impl<K: ProbeKey> SortedProbe<K> {
         projection: Projection,
     ) -> VortexResult<RowSet> {
         if self.composite_spec.is_none()
-            && let Some(leaf) = wave.primary_leaf(projection, self.key_col)?
-            && let Some(result) = leaf.probe_sorted(keys, &self.order, wave.buffers())
+            && let Some(search) = wave.search(projection, self.key_col)?
+            && let Some(result) = search.probe(keys, &self.order)?
         {
-            return result;
+            return Ok(result);
         }
         let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
         let batch = wave.decode(projection, &self.canonical_slots, &mut ctx)?;

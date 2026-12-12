@@ -8,6 +8,7 @@
 mod projection;
 pub mod random;
 mod reads;
+mod search;
 pub mod sorted;
 
 pub use random::{

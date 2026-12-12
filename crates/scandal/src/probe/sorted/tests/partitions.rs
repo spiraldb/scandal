@@ -1,10 +1,11 @@
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use futures::future::BoxFuture;
 use vortex_array::ExecutionCtx;
-use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
@@ -439,5 +440,54 @@ fn exact_match_retires_unindexed_chunks_after_split_duplicate_run() -> VortexRes
     assert!(matches!(probe.step()?, SortedProbeProgress::Batch(_)));
     assert_eq!(probe.cursor().zone_idx, 2);
     assert!(matches!(probe.step()?, SortedProbeProgress::Done));
+    Ok(())
+}
+
+#[test]
+fn partitioned_key_lifts_both_halves_of_a_duplicate_run() -> VortexResult<()> {
+    let keys =
+        [[1, 2], [2, 9]].map(|values| Arc::new(SortedLeaf::in_mem(DTYPE.clone(), values.to_vec())));
+    let key = Pairs(
+        keys.iter()
+            .map(|k| Some(Arc::new(Plan::Leaf(k.clone()))))
+            .collect(),
+    )
+    .into_plan();
+    let plan = Arc::new(Plan::Struct {
+        row_count: 4,
+        fields: Arc::new(TwoColTable {
+            dtype: DType::Struct(
+                StructFields::new(FieldNames::from(["k", "v"]), vec![DTYPE.clone(); 2]),
+                Nullability::NonNullable,
+            ),
+            key,
+            payload: leaf(&[10, 11, 12, 13]),
+        }),
+    });
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let mut probe = SortedProbe::<i64>::open(
+        plan,
+        FieldId(0),
+        ColMask::from_indices(vec![FieldId(1)]),
+        SortOrder::ascending_sql(),
+        SortedProbeOrderMode::Unordered,
+        Arc::clone(&scheduler),
+    );
+    probe.push_keys(&[2])?;
+    probe.finish_keys();
+    let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
+    let mut actual = Vec::new();
+    for batch in drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())? {
+        let st = batch.execute::<StructArray>(&mut ctx)?;
+        let values = st
+            .unmasked_field(0)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        actual.extend_from_slice(values.as_slice::<i64>());
+    }
+    assert_eq!(actual, [11, 12]);
+    for key in keys {
+        assert_eq!(key.probe_calls.load(Ordering::Relaxed), 1);
+    }
     Ok(())
 }

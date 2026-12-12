@@ -14,8 +14,8 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectIdentity, ObjectSpec,
-    Priority, ReadResult, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
+    ObjectSpec, Priority, ReadResult, ReadTarget,
 };
 use crate::kernel::SortOrder;
 use crate::plan::{
@@ -254,25 +254,15 @@ fn nested_wake_and_error_do_not_wait_for_ordinary_reads() -> VortexResult<()> {
             None,
             Some(64),
         ));
-        let plan = Arc::new(Plan::Struct {
-            row_count: 1,
-            fields: Arc::new(TwoColTable {
-                dtype: DType::Struct(
-                    StructFields::new(
-                        FieldNames::from(["id", "item"]),
-                        vec![DTYPE.clone(), DTYPE.clone()],
-                    ),
-                    Nullability::NonNullable,
-                ),
-                key: Arc::new(Plan::Leaf(Arc::new(SortedLeaf::with_io(
-                    DTYPE.clone(),
-                    vec![10],
-                    obj,
-                    0,
-                )))),
-                payload: Arc::new(Plan::Nested(Arc::new(NestedFailure { yield_once }))),
-            }),
-        });
+        let plan = one_row(
+            Arc::new(Plan::Leaf(Arc::new(SortedLeaf::with_io(
+                DTYPE.clone(),
+                vec![10],
+                obj,
+                0,
+            )))),
+            Arc::new(Plan::Nested(Arc::new(NestedFailure { yield_once }))),
+        );
         let mut probe = Probe::open(plan, ColMask::all(), io.clone());
         probe.push_wave(ProbeWave::from_global_row_ids([0]))?;
         probe.finish();
@@ -319,8 +309,38 @@ impl LeafNode for Offsets {
     }
 }
 
+#[derive(Debug)]
+struct DelayedSibling(ReadTarget);
+
+impl NestedNode for DelayedSibling {
+    fn row_count(&self) -> u64 {
+        3
+    }
+    fn dtype(&self) -> &DType {
+        &DTYPE
+    }
+    fn execute<'a>(
+        &'a self,
+        _: &'a RowSet,
+        _: &'a [FieldMask],
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
+        Box::pin(async move {
+            io.fetch([self.0]).await?;
+            Ok(PrimitiveArray::from_iter([20_i64]).into_array())
+        })
+    }
+}
+
 #[test]
-fn list_elements_can_start_before_flat_payload_and_without_hints() -> VortexResult<()> {
+fn list_elements_can_start_before_sibling_payload_and_without_hints() -> VortexResult<()> {
+    for nested in [false, true] {
+        elements_before_sibling(nested)?;
+    }
+    Ok(())
+}
+
+fn elements_before_sibling(nested: bool) -> VortexResult<()> {
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let obj = io.register(ObjectSpec::new(
         ObjectIdentity::named("metadata"),
@@ -352,12 +372,19 @@ fn list_elements_can_start_before_flat_payload_and_without_hints() -> VortexResu
                 ),
                 Nullability::NonNullable,
             ),
-            key: Arc::new(Plan::Leaf(Arc::new(SortedLeaf::with_io(
-                DTYPE.clone(),
-                vec![10, 20, 30],
-                slow,
-                0,
-            )))),
+            key: if nested {
+                Arc::new(Plan::Nested(Arc::new(DelayedSibling(ReadTarget::new(
+                    slow,
+                    ByteRead::range(0, 64),
+                )))))
+            } else {
+                Arc::new(Plan::Leaf(Arc::new(SortedLeaf::with_io(
+                    DTYPE.clone(),
+                    vec![10, 20, 30],
+                    slow,
+                    0,
+                ))))
+            },
             payload,
         }),
     });
@@ -403,4 +430,70 @@ fn list_elements_can_start_before_flat_payload_and_without_hints() -> VortexResu
         panic!("expected row")
     };
     verify(batch.batch, 1)
+}
+
+fn one_row(key: Arc<Plan>, payload: Arc<Plan>) -> Arc<Plan> {
+    Arc::new(Plan::Struct {
+        row_count: 1,
+        fields: Arc::new(TwoColTable {
+            dtype: DType::Struct(
+                StructFields::new(
+                    FieldNames::from(["id", "item"]),
+                    vec![DTYPE.clone(), DTYPE.clone()],
+                ),
+                Nullability::NonNullable,
+            ),
+            key,
+            payload,
+        }),
+    })
+}
+
+#[test]
+fn anti_probe_does_not_emit_unverified_rows_after_key_failure() -> VortexResult<()> {
+    let key = Arc::new(Plan::Nested(Arc::new(NestedFailure { yield_once: false })));
+    let mut probe = SortedProbe::open(
+        one_row(key, leaf(&[42])),
+        FieldId(0),
+        ColMask::from_indices(vec![FieldId(1)]),
+        SortOrder::ascending_sql(),
+        SortedProbeOrderMode::Unordered,
+        Arc::new(IoScheduler::new(IoLimits::unlimited(), None)),
+    )
+    .with_match_mode(MatchMode::Exclude);
+    probe.push_keys(&[10_i64])?;
+    probe.finish_keys();
+    let Err(err) = probe.step() else {
+        panic!("expected nested key failure")
+    };
+    assert!(err.to_string().contains("nested failure"));
+    assert!(matches!(probe.step()?, SortedProbeProgress::Done));
+    Ok(())
+}
+
+#[test]
+fn point_read_error_releases_pending_sibling_before_drop() -> VortexResult<()> {
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let valid = io.register(ObjectSpec::new(
+        ObjectIdentity::named("flat"),
+        1,
+        None,
+        Some(64),
+    ));
+    let flat = |obj| {
+        Arc::new(Plan::Leaf(Arc::new(SortedLeaf::with_io(
+            DTYPE.clone(),
+            vec![10],
+            obj,
+            0,
+        ))))
+    };
+    let plan = one_row(flat(valid), flat(ObjectId(999)));
+    let mut probe = Probe::open(plan, ColMask::all(), io.clone());
+    probe.push_wave(ProbeWave::from_global_row_ids([0]))?;
+    probe.finish();
+    assert!(probe.step().is_err());
+    assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
+    drop(probe);
+    Ok(())
 }

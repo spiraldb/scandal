@@ -47,14 +47,16 @@ pub(crate) struct SelectionState {
 impl SelectionState {
     /// A column can be searched directly only if it is independently
     /// readable. Values hidden by parent validity need not be ordered.
-    pub(crate) fn direct_leaf(
-        plan: &Plan,
+    pub(crate) fn direct_column(
+        plan: &Arc<Plan>,
         masks: &[FieldMask],
         col: FieldId,
-    ) -> VortexResult<Option<Arc<dyn LeafNode>>> {
-        match plan {
-            Plan::Leaf(l) if col.0 == 0 && !l.dtype().is_struct() => Ok(Some(Arc::clone(l))),
-            Plan::Indexed { data, .. } => Self::direct_leaf(data, masks, col),
+    ) -> VortexResult<Option<Arc<Plan>>> {
+        match plan.as_ref() {
+            Plan::Leaf(_) | Plan::RowSequence(_) if col.0 == 0 && !plan.dtype().is_struct() => {
+                Ok(Some(Arc::clone(plan)))
+            }
+            Plan::Indexed { data, .. } => Self::direct_column(data, masks, col),
             Plan::Struct { fields, row_count } if fields.validity()?.is_none() => {
                 let projected =
                     ProjectedFields::resolve(fields.as_ref(), *row_count, masks, None, None)?;
@@ -64,7 +66,7 @@ impl SelectionState {
                 if child.dtype().is_struct() {
                     return Ok(None);
                 }
-                Self::direct_leaf(child, &[FieldMask::All], FieldId(0))
+                Self::direct_column(child, &[FieldMask::All], FieldId(0))
             }
             _ => Ok(None),
         }

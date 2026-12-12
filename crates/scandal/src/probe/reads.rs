@@ -76,18 +76,26 @@ pub(super) struct Reads {
 }
 
 impl Reads {
+    pub(super) fn can_reuse(&self) -> bool {
+        self.pending.is_none() && !self.requests.is_empty()
+    }
+
     /// Only keep key buffers named by this payload. Exact lookup is logarithmic
     /// on large waves, including misses on disjoint key and payload columns.
     pub(super) fn reuse(&mut self, keys: &ReadBuffers) {
-        let entries = self
+        if self.requests.is_empty() {
+            return;
+        }
+        let hits = self
             .requests
             .iter()
             .filter(|r| r.intent.delivers_completion())
             .filter_map(|r| {
                 keys.get_request(r)
                     .map(|buf| ((r.target, r.placement()), buf.clone()))
-            })
-            .collect();
+            });
+        let mut entries = mem::take(&mut self.buffers).into_placed_entries();
+        entries.extend(hits);
         self.buffers = ReadBuffers::from_placed_entries(entries);
     }
 
@@ -182,6 +190,9 @@ impl Reads {
             ReadBatchStep::Blocked(waiter) => return Ok(Some(waiter)),
             ReadBatchStep::Ready(res) => res.map_err(|e| vortex_err!("{e}"))?,
         };
+        // ReadBatch slots are assigned in submission order, including
+        // shared targets. A truncated completion would silently lose demand.
+        debug_assert_eq!(handles.len(), self.requests.len());
         self.pending = None;
         cache.retain(&self.requests, &handles, &self.pinned);
         let mut entries = mem::take(&mut self.buffers).into_placed_entries();

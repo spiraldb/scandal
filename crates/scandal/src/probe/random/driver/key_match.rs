@@ -12,9 +12,10 @@ use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::kernel::{SortDirection, SortOrder};
-use crate::plan::{FieldId, KeySlice, LeafNode, ReadBuffers, RowSet};
+use crate::plan::{FieldId, KeySlice, RowSet};
 use crate::probe::projection::{Projections, logical_keys};
 use crate::probe::random::batch::CompositeKey;
+use crate::probe::search::Search;
 
 use super::{ChunkDesc, KeyChunkTask, MatchedKeyChunk, Probe};
 
@@ -33,28 +34,14 @@ impl Probe {
 
         for task in tasks {
             let chunk_plan = Arc::clone(&self.files[task.file_idx].chunks[task.chunk_idx].plan);
-            let chunk_rows = self.files[task.file_idx].chunks[task.chunk_idx]
-                .local_range
-                .end
-                .saturating_sub(
-                    self.files[task.file_idx].chunks[task.chunk_idx]
-                        .local_range
-                        .start,
-                );
             let primary_col = ks.key_cols[0];
 
             let mut narrowed_rows = task.candidate_rows.clone();
-            if narrowed_rows.len() == chunk_rows
-                && let Some(sort_order) = ks.primary_sort
-                && let Some(leaf) = wave.primary_leaf(task.projection, primary_col)?
-                && let Some(leaf_hits) = try_probe_sorted_primary_leaf(
-                    leaf.as_ref(),
-                    &task.candidates,
-                    sort_order,
-                    wave.buffers(),
-                )?
+            if let Some(sort_order) = ks.primary_sort
+                && let Some(search) = wave.search(task.projection, primary_col)?
+                && let Some(bounded) =
+                    try_probe_sorted_primary(&search, &task.candidates, sort_order)?
             {
-                let bounded = leaf_hits.intersect(&RowSet::from_range(0..chunk_rows));
                 if bounded.is_empty() {
                     continue;
                 }
@@ -211,11 +198,10 @@ fn key_might_exist_in_zone(
     true
 }
 
-fn try_probe_sorted_primary_leaf(
-    leaf: &dyn LeafNode,
+fn try_probe_sorted_primary(
+    search: &Search<'_>,
     candidates: &[(u32, CompositeKey)],
     order: SortOrder,
-    bufs: &ReadBuffers,
 ) -> VortexResult<Option<RowSet>> {
     let mut scalar_keys: Vec<&Scalar> = Vec::with_capacity(candidates.len());
     for (_, ck) in candidates {
@@ -233,7 +219,7 @@ fn try_probe_sorted_primary_leaf(
     let mut encoded = Vec::with_capacity(scalar_keys.len() * 8);
     let mut encoded_count = 0usize;
     for s in scalar_keys {
-        if !encode_scalar_key_le(s, leaf.dtype(), &mut encoded) {
+        if !encode_scalar_key_le(s, search.plan.dtype(), &mut encoded) {
             return Ok(None);
         }
         encoded_count += 1;
@@ -246,10 +232,7 @@ fn try_probe_sorted_primary_leaf(
         data: &encoded,
         len: encoded_count,
     };
-    match leaf.probe_sorted(&key_slice, &order, bufs) {
-        Some(res) => res.map(Some),
-        None => Ok(None),
-    }
+    search.probe(&key_slice, &order)
 }
 
 fn cmp_probe_scalars(a: &Scalar, b: &Scalar, order: SortOrder) -> Ordering {
@@ -469,6 +452,38 @@ pub(super) fn shift_row_set_left(rows: &RowSet, offset: u64) -> RowSet {
         })
         .collect();
     RowSet::from_sorted_disjoint_runs(runs)
+}
+
+/// The comparison domains supported by DynamicValue. A null-only column
+/// does not constrain the type used by non-null partitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeyType {
+    Null,
+    Signed,
+    Unsigned,
+    Float,
+    Bool,
+    Utf8,
+    Binary,
+}
+
+impl KeyType {
+    pub(super) fn check(self, dtype: &DType) -> VortexResult<Self> {
+        let actual = match dtype {
+            DType::Null => return Ok(self),
+            DType::Primitive(PType::I8 | PType::I16 | PType::I32 | PType::I64, _) => Self::Signed,
+            DType::Primitive(PType::U8 | PType::U16 | PType::U32 | PType::U64, _) => Self::Unsigned,
+            DType::Primitive(PType::F16 | PType::F32 | PType::F64, _) => Self::Float,
+            DType::Bool(_) => Self::Bool,
+            DType::Utf8(_) => Self::Utf8,
+            DType::Binary(_) => Self::Binary,
+            _ => vortex_bail!("unsupported point key type {dtype}"),
+        };
+        if self != Self::Null && self != actual {
+            vortex_bail!("expected {self:?} point key, got {dtype}");
+        }
+        Ok(actual)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

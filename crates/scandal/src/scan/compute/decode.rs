@@ -179,7 +179,10 @@ pub(super) fn decode_selection(
 ) -> VortexResult<ArrayRef> {
     let is_root = cur_path.is_some_and(FieldPath::is_root);
     match plan {
-        Plan::Empty { dtype } => Ok(vortex_array::Canonical::empty(dtype).into_array()),
+        Plan::Empty { dtype } => {
+            let array = Canonical::try_empty(dtype)?.into_array();
+            runtime.project_leaf(array, masks, is_root, exec_ctx)
+        }
         Plan::Leaf(leaf) => {
             let mut cx = EvalCx::new(runtime.canonical_slots, &mut state.col_cache);
             let array = leaf.decode(rows, bufs, &mut cx)?;

@@ -1,4 +1,4 @@
-//! Wave 10 Track B — `Probe::Random` (`S3FifoCache` + `ProbeRouter` Cluster Affinity) &
+//! Random point probes with and without the S3-FIFO cache and
 //! `Probe::Sorted` (`MatchMode::Include` vs `MatchMode::Exclude`) Scale Benchmarks (`6,000,000` rows):
 //!
 //! 1. **Suite 1 — `Probe::Random` Streaming Zipf(1.1) + Cold Scan-Pollution Waves (`NVMe` & `s3_50ms`)**:
@@ -7,19 +7,13 @@
 //!    - Compares **`Probe::Random + S3FifoCache` (with `CacheTier::Pinned` Dict/Index tier)** vs
 //!      **`Uncached Probe::Random`** (`S3FifoCache(0, 0)`) vs **Full `Scan` (one pass extrapolated)**, asserting exact
 //!      row-by-row value parity and reporting p50/p99 warm wave latency, cache hit rate, GETs, and bytes!
-//! 2. **Suite 2 — `ProbeRouter` Cluster Affinity Simulation (`1`, `4`, `16` Reader Nodes, `s3_50ms`)**:
-//!    - Real `Probe` reader nodes (`1`, `4`, `16`), each with fixed `1.5 MiB` `S3FifoCache` capacity,
-//!      serving 12 streaming waves of `1,024` Zipf(0.95) + `18%` hot-key skew `_row_id` requests.
-//!    - Compares **Unrouted Round-Robin** vs **Strict `ProbeRouter::consistent_hash(N)`** vs
-//!      **`ProbeRouter::consistent_hash(N).with_bounded_load(1.25)`**, verifying exact coordinator
-//!      reassembly parity, aggregate cluster cache scaling, S3 GET reduction, and max node load factor!
-//! 3. **Suite 3 — `Probe::Sorted` `MatchMode::Include` vs `MatchMode::Exclude` (`NVMe` & `s3_50ms`)**:
+//! 2. **Suite 3 — `Probe::Sorted` `MatchMode::Include` vs `MatchMode::Exclude` (`NVMe` & `s3_50ms`)**:
 //!    - `6,000,000`-row sorted `lineitem_sf1_orderkey` (Vortex & Parquet) at `0.01%`, `1.00%`, and `10.0%`
 //!      key selectivity (up to 8 range-sharded workers), asserting exact anti-join complement parity
 //!      (`include_rows + exclude_rows == 6_000_000` & `include_sum + exclude_sum == TOTAL_SHIPDATE_SUM`)
 //!      and `0` key-probe I/O on all skipped disjoint zones in `MatchMode::Exclude`!
 //!
-//! Supports `--only random|router|exclude` and `--iters N` for fast bail-early checks.
+//! Supports `--only random|exclude`, `--format vortex|parquet`, `--store nvme|s3_50ms` and `--iters N`.
 
 use std::fs::File;
 use std::ops::Range;
@@ -875,6 +869,9 @@ async fn run_suite1_random_probe(
         ("Vortex", true, vx_session, vx_path, &vx_obj, vx_size),
         ("Parquet", false, pq_session, pq_path, &pq_obj, pq_size),
     ] {
+        if parse_arg_val("--format").is_some_and(|fmt| !fmt.eq_ignore_ascii_case(fmt_name)) {
+            continue;
+        }
         for is_cloud in [false, true] {
             let store_lbl = if is_cloud { "s3_50ms" } else { "nvme" };
             if store_filter.is_some_and(|sf| sf != store_lbl) {
@@ -1454,6 +1451,9 @@ async fn run_suite3_sorted_include_vs_exclude(
         ("Vortex", true, vx_session, vx_path, &vx_obj, vx_size),
         ("Parquet", false, pq_session, pq_path, &pq_obj, pq_size),
     ] {
+        if parse_arg_val("--format").is_some_and(|fmt| !fmt.eq_ignore_ascii_case(fmt_name)) {
+            continue;
+        }
         for is_cloud in [false, true] {
             let store_lbl = if is_cloud { "s3_50ms" } else { "nvme" };
             if store_filter.is_some_and(|sf| sf != store_lbl) {
@@ -1568,6 +1568,17 @@ fn main() -> BenchResult {
         .unwrap_or(3)
         .max(1);
 
+    if only
+        .as_deref()
+        .is_some_and(|s| !matches!(s, "random" | "exclude"))
+    {
+        return Err("expected --only random|exclude".into());
+    }
+    if parse_arg_val("--format")
+        .is_some_and(|s| !s.eq_ignore_ascii_case("vortex") && !s.eq_ignore_ascii_case("parquet"))
+    {
+        return Err("expected --format vortex|parquet".into());
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -1585,7 +1596,6 @@ fn main() -> BenchResult {
     let (pq_path, vx_path) = ensure_sorted_lineitem_sf1(&cache_dir, &vx_session)?;
 
     let run_random = only.as_deref().is_none_or(|s| s == "random");
-    let run_router = only.as_deref().is_none_or(|s| s == "router");
     let run_exclude = only.as_deref().is_none_or(|s| s == "exclude");
 
     rt.block_on(async {
@@ -1601,7 +1611,6 @@ fn main() -> BenchResult {
             )
             .await?;
         }
-        let _ = run_router;
         if run_exclude {
             run_suite3_sorted_include_vs_exclude(
                 &vx_session,

@@ -16,7 +16,7 @@ use crate::kernel::SortOrder;
 use crate::plan::{ColMask, EvalCx, FieldId, KeySlice, LeafNode, Plan, ReadBuffers, RowSet};
 use crate::probe::random::{KeySchema, PointProbeProgress, Probe, ProbeWave, RowAddress};
 use crate::scan::worker::WORKER_SESSION;
-use crate::split::ResolvedDeleteSource;
+use crate::split::{ResolvedDeleteSource, WindowedPlan};
 
 use super::{MemLeaf, SingleColTable};
 
@@ -148,4 +148,15 @@ fn matching_edge_reads_do_not_predict_middle_row_reads() -> VortexResult<()> {
     let mut probe = Probe::open(paged_struct(&io), ColMask::all(), Arc::clone(&io));
     probe.push_wave(ProbeWave::from_row_ids(vec![RowAddress::global(1)]))?;
     assert_middle_read(probe, &io, 0)
+}
+
+#[test]
+fn a_complete_window_can_still_lack_pages_for_the_inner_search() -> VortexResult<()> {
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let plan = WindowedPlan::slice(&paged_struct(&io), 1..2)?;
+    let mut probe = Probe::open(plan, ColMask::all(), io.clone()).with_key_schema(
+        KeySchema::sorted_primary(FieldId(0), SortOrder::ascending_sql()),
+    );
+    probe.push_wave(ProbeWave::from_scalar_keys([10_i64, 20, 30]))?;
+    assert_middle_read(probe, &io, 1)
 }

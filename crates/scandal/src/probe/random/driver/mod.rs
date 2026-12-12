@@ -76,22 +76,28 @@ pub struct KeySchema {
 }
 
 impl KeySchema {
-    fn check(&self, files: &[FileEntry]) -> VortexResult<()> {
+    fn check(&self, files: &[FileEntry]) -> VortexResult<Vec<key_match::KeyType>> {
         if self.key_cols.is_empty() {
             vortex_bail!("point probe requires at least one key column");
         }
+        let mut types = vec![key_match::KeyType::Null; self.key_cols.len()];
         for file in files {
             let dtype = file.root.dtype();
             if let Some(fields) = dtype.as_struct_fields_opt() {
                 FieldMaskOps::check_names(dtype)?;
-                if self.key_cols.iter().any(|id| id.0 >= fields.nfields()) {
-                    vortex_bail!("point key column out of bounds");
+                for (kind, id) in types.iter_mut().zip(&self.key_cols) {
+                    let Some(field) = fields.field_by_index(id.0) else {
+                        vortex_bail!("point key column out of bounds");
+                    };
+                    *kind = kind.check(&field)?;
                 }
-            } else if self.key_cols != [FieldId(0)] {
+            } else if self.key_cols == [FieldId(0)] {
+                types[0] = types[0].check(dtype)?;
+            } else {
                 vortex_bail!("scalar point keys require exactly FieldId(0)");
             }
         }
-        Ok(())
+        Ok(types)
     }
 
     /// Single-column unsorted key schema (`FieldId`).
@@ -188,7 +194,7 @@ pub struct Probe {
     pub(super) total_rows: u64,
     pub(super) proj_cols: ColMask,
     pub(super) key_schema: Option<KeySchema>,
-    keys_checked: bool,
+    key_types: Option<Vec<key_match::KeyType>>,
     queued_waves: VecDeque<ProbeWave>,
     finished_input: bool,
     state: PointProbeState,
@@ -261,7 +267,7 @@ impl Probe {
             total_rows: global_cursor,
             proj_cols,
             key_schema,
-            keys_checked: false,
+            key_types: None,
             queued_waves: VecDeque::new(),
             finished_input: false,
             state: PointProbeState::NeedWave,
@@ -286,11 +292,23 @@ impl Probe {
         )
     }
 
-    /// Attaches or updates the [`KeySchema`] used for `ProbeWave::Keys` waves.
+    /// Sets the key schema between waves. Changing it mid-wave invalidates
+    /// the probe because pending projections are bound to the earlier schema.
     #[must_use]
     pub fn with_key_schema(mut self, key_schema: KeySchema) -> Self {
-        self.keys_checked = false;
-        self.key_schema = Some(key_schema);
+        match self.exec {
+            WaveExecState::Idle => {
+                self.key_types = None;
+                self.key_schema = Some(key_schema);
+            }
+            WaveExecState::OpenFailed(_) => {}
+            _ => {
+                self.exec = WaveExecState::OpenFailed(vortex_err!(
+                    "cannot change point key schema while a wave is blocked"
+                ));
+                self.io_scope.clear();
+            }
+        }
         self
     }
 
@@ -358,6 +376,10 @@ impl Probe {
 
     /// Advances the sans-IO `Probe` state machine by one non-blocking step (`0` syscalls).
     pub fn step(&mut self) -> VortexResult<PointProbeProgress> {
+        self.advance().inspect_err(|_| self.io_scope.clear())
+    }
+
+    fn advance(&mut self) -> VortexResult<PointProbeProgress> {
         loop {
             match mem::replace(&mut self.exec, WaveExecState::Idle) {
                 WaveExecState::OpenFailed(err) => {
@@ -384,18 +406,23 @@ impl Probe {
                             wave_len: 0,
                         }));
                     }
-                    if let ProbeWave::Keys(keys) = &wave
-                        && let Some(schema) = &self.key_schema
-                    {
-                        if !self.keys_checked {
-                            schema.check(&self.files)?;
-                            self.keys_checked = true;
-                        }
-                        if keys
-                            .iter()
-                            .any(|k| k.fields().len() != schema.key_cols.len())
-                        {
-                            vortex_bail!("point key arity differs from key schema");
+                    if let ProbeWave::Keys(keys) = &wave {
+                        let Some(schema) = &self.key_schema else {
+                            vortex_bail!("missing KeySchema for point keys");
+                        };
+                        let types = match &self.key_types {
+                            Some(types) => types,
+                            None => self.key_types.insert(schema.check(&self.files)?),
+                        };
+                        for key in keys {
+                            if key.fields().len() != types.len() {
+                                vortex_bail!("point key arity differs from key schema");
+                            }
+                            for (expected, field) in types.iter().zip(key.fields()) {
+                                if !field.is_null() {
+                                    expected.check(field.dtype())?;
+                                }
+                            }
                         }
                     }
                     if let Err(err) = self.resolve_wave_chunks(&wave) {

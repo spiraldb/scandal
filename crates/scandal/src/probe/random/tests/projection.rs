@@ -3,7 +3,8 @@ use std::sync::Arc;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, FixedSizeListArray, PrimitiveArray, StructArray};
-use vortex_array::dtype::{DType, FieldNames};
+use vortex_array::dtype::{DType, DecimalDType, FieldNames, Nullability};
+use vortex_array::scalar::{DecimalValue, Scalar};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
@@ -336,6 +337,53 @@ fn scalar_key_does_not_match_a_composite_prefix() -> VortexResult<()> {
         probe.push_wave(ProbeWave::from_composite_keys(vec![CompositeKey::new(
             vec![7_i64.into(), 99_i64.into()],
         )]))?;
+        assert!(probe.step().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn blocked_lookup_cannot_resume_with_a_different_schema() -> VortexResult<()> {
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let object = io.register(ObjectSpec::new(
+        ObjectIdentity::named("key"),
+        1,
+        None,
+        Some(1),
+    ));
+    let target = ReadTarget::new(object, ByteRead::range(0, 1));
+    let array = PrimitiveArray::from_iter([7_i64]).into_array();
+    let plan = Arc::new(Plan::Leaf(Arc::new(Packed(array, Some(target)))));
+    let mut probe = Probe::open(plan, ColMask::all(), io.clone())
+        .with_key_schema(KeySchema::single(FieldId(0)));
+    probe.push_wave(ProbeWave::from_scalar_keys([7_i64]))?;
+    assert!(matches!(probe.step()?, PointProbeProgress::Blocked(_)));
+    let mut probe = probe.with_key_schema(KeySchema::composite(Vec::new(), None));
+    assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
+    assert!(probe.step().is_err());
+    assert!(probe.step().is_err());
+    Ok(())
+}
+
+#[test]
+fn each_wave_checks_key_types_even_after_a_mixed_width_hit() -> VortexResult<()> {
+    let plan = leaf(PrimitiveArray::from_iter([7_i64]).into_array());
+    let mut probe = Probe::new(plan).with_key_schema(KeySchema::single(FieldId(0)));
+    probe.push_wave(ProbeWave::from_scalar_keys([
+        Scalar::from(7_i32),
+        Scalar::null(DType::Null),
+    ]))?;
+    let PointProbeProgress::Batch(hit) = probe.step()? else {
+        panic!("expected a mixed-width hit")
+    };
+    assert_eq!(hit.request_indices, [0]);
+    let decimal = Scalar::decimal(
+        DecimalValue::I64(7),
+        DecimalDType::new(18, 0),
+        Nullability::NonNullable,
+    );
+    for key in [Scalar::from(7_u64), decimal] {
+        probe.push_wave(ProbeWave::from_scalar_keys([key]))?;
         assert!(probe.step().is_err());
     }
     Ok(())
