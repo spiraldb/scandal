@@ -80,7 +80,12 @@ impl LazyNode for File {
         &DTYPE
     }
     fn prune(&self, query: &ScanQuery) -> PruneDecision {
-        if matches!(self, Self::Predicate) && query.filters == [lit(false)] {
+        if matches!(self, Self::Predicate)
+            && query
+                .row_predicates()
+                .iter()
+                .any(|p| p.expression == lit(false))
+        {
             PruneDecision::Prune
         } else {
             PruneDecision::Keep
@@ -95,9 +100,9 @@ impl LazyNode for File {
             match self {
                 Self::Predicate => {
                     let query = request.query_for(&DTYPE);
-                    assert!(query.filters.is_empty());
+                    assert!(query.row_predicates().is_empty());
                     assert!(request.open_conjuncts().is_empty());
-                    assert!(query.has_opaque_filters && !query.compaction_allowed());
+                    assert!(!query.compaction_allowed());
                     Ok(Arc::new(Plan::Leaf(Arc::new(RowIdLeaf::new(0, 5)))))
                 }
                 Self::QueryAware
@@ -114,15 +119,13 @@ impl LazyNode for File {
 }
 
 #[test]
-fn last_splitter_binding_controls_lazy_pruning_and_expansion() -> VortexResult<()> {
+fn split_pruning_and_expansion_use_one_binding() -> VortexResult<()> {
     let file = Arc::new(Plan::Lazy(Arc::new(File::Predicate)));
     let reject = Arc::new(Blueprint::project_all(&DTYPE, Some(lit(false))));
-    let request = Arc::new(ScanRequest::new(reject).for_window(&DTYPE));
+    let request = ScanRequest::new(reject);
     let keep = Arc::new(Blueprint::project_all(&DTYPE, None));
 
-    let mut splitter = Splitter::new(Arc::clone(&file), 1)
-        .with_request(Arc::clone(&request))
-        .with_blueprint(Arc::clone(&keep));
+    let mut splitter = Splitter::new(Arc::clone(&file), 1).with_request(ScanRequest::new(keep));
     let SplitProgress::Done(splits) = splitter.step()? else {
         vortex_bail!("unexpected I/O");
     };
@@ -130,9 +133,11 @@ fn last_splitter_binding_controls_lazy_pruning_and_expansion() -> VortexResult<(
     assert_eq!(splits[0].row_range, 0..5);
     assert_eq!(splitter.stats().lazy_expansions, 1);
 
-    let mut splitter = Splitter::new(file, 1)
-        .with_blueprint(keep)
-        .with_request(request);
+    let child = request.for_window(&DTYPE);
+    let mut invalid = Splitter::new(Arc::clone(&file), 1).with_request(child);
+    assert!(invalid.step().is_err());
+    assert_eq!(invalid.stats().lazy_expansions, 0);
+    let mut splitter = Splitter::new(file, 1).with_request(request);
     assert!(matches!(splitter.step()?, SplitProgress::Done(splits) if splits.is_empty()));
     assert_eq!(splitter.stats().lazy_expansions, 0);
     Ok(())
@@ -278,7 +283,9 @@ fn distributed_ranges_require_stable_file_positions_even_without_deletes() -> Vo
         let split = |file| {
             let mut splitter = Splitter::new(Arc::new(Plan::Lazy(Arc::new(file))), 2);
             if bound {
-                splitter = splitter.with_blueprint(Arc::new(Blueprint::project_all(&DTYPE, None)));
+                splitter = splitter.with_request(ScanRequest::new(Arc::new(
+                    Blueprint::project_all(&DTYPE, None),
+                )));
             }
             splitter.step()
         };
@@ -362,10 +369,9 @@ async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexRes
     let Plan::Lazy(node) = window.as_ref() else {
         vortex_bail!("expected lazy window")
     };
-    let request = ScanRequest::from_query(&DTYPE, ScanQuery::new(vec![], None, vec![]))?
-        .with_deletes(Arc::new(ResolvedDeleteSource::new(RowSet::from_range(
-            1..2,
-        ))));
+    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&DTYPE, None))).with_deletes(
+        Arc::new(ResolvedDeleteSource::new(RowSet::from_range(1..2))),
+    );
     let expanded = node.expand(&request, &mut io).await?;
     let Plan::Deleted { data, deletes } = expanded.as_ref() else {
         vortex_bail!("lost mask")
@@ -398,7 +404,8 @@ fn incomplete_evidence_cannot_drop_rows_at_split_time() -> VortexResult<()> {
             data: RowIdLeaf::new(0, 4).into_plan(),
             evidence: Arc::new(Incomplete(ZoneBounds::Ragged(ranges.into()))),
         };
-        let mut splitter = Splitter::new(Arc::new(plan), 1).with_blueprint(Arc::clone(&bp));
+        let mut splitter =
+            Splitter::new(Arc::new(plan), 1).with_request(ScanRequest::new(Arc::clone(&bp)));
         let SplitProgress::Done(parts) = splitter.step()? else {
             vortex_bail!("unexpected I/O")
         };

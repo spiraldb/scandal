@@ -113,9 +113,10 @@ impl LazyNode for File {
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let query = request.query_for(&ID);
-        let [filter] = query.filters() else {
+        let [filter] = query.row_predicates() else {
             panic!("expected a single residual filter");
         };
+        let filter = &filter.expression;
         self.lowered.set(filter.clone()).expect("lowered twice");
         Box::pin(async move { Ok(Arc::clone(&self.plan)) })
     }

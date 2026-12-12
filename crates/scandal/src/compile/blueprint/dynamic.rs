@@ -24,7 +24,7 @@ impl Blueprint {
     #[must_use]
     pub fn with_skip_unselective_dynamic(mut self, enabled: bool) -> Self {
         self.skip_unselective_dynamic = enabled;
-        let can_skip = enabled && matches!(self.emit, Emit::Project(_) | Emit::Unnest(_));
+        let can_skip = enabled && matches!(self.emit(), Emit::Project(_) | Emit::Unnest(_));
         for conj in &mut self.conjuncts {
             conj.advisory_dynamic = can_skip && Self::is_pure_dynamic_conjunct(&conj.eval);
         }
@@ -42,7 +42,7 @@ impl Blueprint {
     /// their current concrete `BoundExpression`s at the time of the call.
     ///
     /// Used both to refresh zone-pruning proofs (`falsify_proof`) when `dyn_gen` advances and to
-    /// populate live concrete predicates in [`crate::plan::ScanQuery::filters`] for `LazyNode` /
+    /// populate live concrete predicates in [`crate::plan::ScanQuery::row_predicates`] for `LazyNode` /
     /// `PartitionSource` expansion.
     #[must_use]
     pub fn snapshot_dynamic_expr(expr: &BoundExpression) -> BoundExpression {

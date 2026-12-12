@@ -44,7 +44,7 @@ pub use list::ListMapping;
 pub(crate) use list::ListSelection;
 pub(crate) use node_task::NodeTask;
 pub use partitions::PartitionList;
-pub use query::ScanQuery;
+pub use query::{LayoutOutput, LayoutPredicate, LayoutRestrictions, PredicateId, ScanQuery};
 pub use questions::EvidenceView;
 pub use runs::PlanRun;
 pub use sequence::{RowSequence, SelectedPartition};

@@ -3,8 +3,8 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
@@ -13,7 +13,7 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::arrays::StructArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
-use vortex_array::expr::{BoundExpression, ExactBoundExpr};
+use vortex_array::expr::ExactBoundExpr;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_file::SegmentSpec;
 use vortex_layout::layouts::chunked::ChunkedLayout;
@@ -23,12 +23,10 @@ use vortex_mask::Mask;
 use vortex_scan::plan::Zoned as ScanZonedPlan;
 use vortex_session::VortexSession;
 
-use scandal::compile::{EvidenceEvaluator, ZoneStats};
+use scandal::compile::ZoneStats;
 use scandal::io::ObjectId;
 use scandal::morsel::CanonicalSlots;
-use scandal::plan::{
-    DynamicExprUpdates, Emit, FieldId, FieldMask, PinnedArcKey, Plan, ScanQuery, ShareId,
-};
+use scandal::plan::{FieldId, FieldMask, PinnedArcKey, Plan, ScanQuery, ShareId};
 
 use super::leaf::FlatLowerer;
 use super::list_pack::{ListLowerer, ListViewLowerer};
@@ -473,7 +471,7 @@ type CachedMorselWindowsEntry = (
     Option<Box<[FieldMask]>>,
     Arc<[Range<u64>]>,
 );
-type CachedListElementsEntry = (LayoutRef, Option<Arc<ScanQuery>>, Arc<Plan>);
+type CachedListElementsEntry = (LayoutRef, Option<Arc<ScanQuery>>, Weak<Plan>);
 type CachedZonedAggFnsEntry = (LayoutRef, Arc<[AggregateFnRef]>);
 
 /// Concurrent cache of decoded `ZonedLayout` statistics tables and extracted [`ZoneStats`]
@@ -640,22 +638,19 @@ fn hash_field_masks_key(field_masks: Option<&[FieldMask]>) -> u64 {
 #[derive(Debug)]
 pub struct VortexSharedState {
     dict_values: RwLock<FxHashMap<DictCacheKey, (ShareId, Arc<Plan>)>>,
-    list_elements: RwLock<FxHashMap<(usize, ObjectId), Vec<CachedListElementsEntry>>>,
+    list_elements: RwLock<FxHashMap<(usize, ObjectId), CachedListElementsEntry>>,
     slot_cache: RwLock<FxHashMap<(usize, usize), CachedSlotEntry>>,
     chunk_offsets: RwLock<FxHashMap<usize, CachedChunkOffsetsEntry>>,
     morsel_windows: RwLock<FxHashMap<MorselWindowsKey, CachedMorselWindowsEntry>>,
     zoned_agg_fns: RwLock<FxHashMap<usize, CachedZonedAggFnsEntry>>,
     #[allow(clippy::mutable_key_type)]
     zone_proof_cache: RwLock<FxHashMap<(ObjectId, u32, ExactBoundExpr), Mask>>,
-    #[allow(clippy::mutable_key_type)]
-    zone_prunable_filters: RwLock<FxHashMap<ExactBoundExpr, bool>>,
     decoded_segments: Arc<DecodedSegmentCache>,
     decoded_zone_stats: Arc<DecodedZoneStatsCache>,
     canonical_slots: Arc<CanonicalSlots>,
     preloaded_segments: FxHashMap<u32, BufferHandle>,
     preloaded_by_object: RwLock<FxHashMap<(ObjectId, u32), BufferHandle>>,
     max_morsel_rows: Option<u64>,
-    skip_zone_evidence: bool,
     defer_canonical: bool,
     expected_workers: usize,
 }
@@ -697,14 +692,12 @@ impl VortexSharedState {
             morsel_windows: RwLock::new(FxHashMap::default()),
             zoned_agg_fns: RwLock::new(FxHashMap::default()),
             zone_proof_cache: RwLock::new(FxHashMap::default()),
-            zone_prunable_filters: RwLock::new(FxHashMap::default()),
             decoded_segments: Arc::new(DecodedSegmentCache::new()),
             decoded_zone_stats: Arc::new(DecodedZoneStatsCache::new()),
             canonical_slots: Arc::new(CanonicalSlots::new()),
             preloaded_segments,
             preloaded_by_object: RwLock::new(FxHashMap::default()),
             max_morsel_rows: None,
-            skip_zone_evidence: false,
             defer_canonical: false,
             expected_workers: 1,
         }
@@ -844,21 +837,6 @@ impl VortexSharedState {
         Ok(computed)
     }
 
-    /// Configures whether `ZonedLowerer` skips wrapping data leaves in `Plan::Indexed { VortexZoneSource }`
-    /// when file-open zone pruning has already falsified all dead zones and zero surviving zones satisfy
-    /// any static conjunct (`0` redundant per-morsel `eval_index` calls).
-    #[must_use]
-    pub const fn with_skip_zone_evidence(mut self, skip: bool) -> Self {
-        self.skip_zone_evidence = skip;
-        self
-    }
-
-    /// Returns `true` when `ZonedLowerer` should emit raw data plans without per-morsel `VortexZoneSource`.
-    #[must_use]
-    pub const fn skip_zone_evidence(&self) -> bool {
-        self.skip_zone_evidence
-    }
-
     /// Configures whether `VortexFlatLeaf::decode` preserves compressed Vortex encodings (`BitPacked`,
     /// `FoR`, `ALP`, `DateTimeParts`) instead of eagerly materializing `Canonical` arrays before
     /// predicate evaluation (requires `Scan` to carry the full `vortex-file` kernel session).
@@ -905,26 +883,31 @@ impl VortexSharedState {
             Arc::as_ptr(elements_layout) as *const () as usize,
             object_id,
         );
-        if let Some(bucket) = self.list_elements.read().get(&key)
-            && let Some((_, _, cached_plan)) = bucket.iter().find(|(l, q, _)| {
-                Arc::ptr_eq(l, elements_layout) && q.as_deref() == scan_query.map(Arc::as_ref)
-            })
-        {
-            return Ok(Arc::clone(cached_plan));
+        // A field table owns its shared state. Retaining its plan here
+        // would keep the entire execution alive. Share only live children
+        // and retain at most one generation per physical element layout.
+        let active = |(layout, query, plan): &CachedListElementsEntry| {
+            (Arc::ptr_eq(layout, elements_layout)
+                && query.as_deref() == scan_query.map(Arc::as_ref))
+            .then(|| plan.upgrade())
+            .flatten()
+        };
+        if let Some(plan) = self.list_elements.read().get(&key).and_then(active) {
+            return Ok(plan);
         }
         let built = build()?;
         let mut guard = self.list_elements.write();
-        let bucket = guard.entry(key).or_default();
-        if let Some((_, _, cached_plan)) = bucket.iter().find(|(l, q, _)| {
-            Arc::ptr_eq(l, elements_layout) && q.as_deref() == scan_query.map(Arc::as_ref)
-        }) {
-            return Ok(Arc::clone(cached_plan));
+        if let Some(plan) = guard.get(&key).and_then(active) {
+            return Ok(plan);
         }
-        bucket.push((
-            Arc::clone(elements_layout),
-            scan_query.cloned(),
-            Arc::clone(&built),
-        ));
+        guard.insert(
+            key,
+            (
+                Arc::clone(elements_layout),
+                scan_query.cloned(),
+                Arc::downgrade(&built),
+            ),
+        );
         Ok(built)
     }
 
@@ -1039,28 +1022,6 @@ impl VortexSharedState {
             .or_insert(mask);
     }
 
-    /// Memoizes whether a narrowed filter conjunct can prune or satisfy `ZonedLayout` zones so
-    /// `EvidenceEvaluator::compile_falsify_with_session` / `compile_satisfy_with_session` runs at
-    /// most once per distinct narrowed filter expression per file instead of once per morsel.
-    #[must_use]
-    #[allow(clippy::mutable_key_type)]
-    pub fn is_zone_prunable_filter(&self, expr: &BoundExpression, session: &VortexSession) -> bool {
-        if DynamicExprUpdates::new(expr).is_some() {
-            return true;
-        }
-        let key = ExactBoundExpr(expr.clone());
-        if let Some(&cached) = self.zone_prunable_filters.read().get(&key) {
-            return cached;
-        }
-        let prunable = EvidenceEvaluator::compile_falsify_with_session(expr, session).is_some()
-            || EvidenceEvaluator::compile_satisfy_with_session(expr, session).is_some();
-        self.zone_prunable_filters
-            .write()
-            .entry(key)
-            .or_insert(prunable);
-        prunable
-    }
-
     /// Looks up a preloaded raw segment buffer by `segment_id` (falling back to single-file `preloaded_segments`).
     #[must_use]
     pub fn get_preloaded(&self, segment_id: u32) -> Option<BufferHandle> {
@@ -1120,11 +1081,12 @@ impl VortexSharedState {
 }
 
 /// Context passed to [`VortexLayoutLowerer::lower`] during recursive layout lowering.
-pub struct VortexLowerCx<'a> {
-    registry: &'a VortexLowererRegistry,
+#[derive(Clone)]
+pub struct VortexLowerCx {
+    registry: VortexLowererRegistry,
     segments: Arc<dyn SegmentSource>,
     segment_map: Arc<[SegmentSpec]>,
-    session: &'a VortexSession,
+    session: VortexSession,
     object_id: ObjectId,
     next_share_id: Arc<AtomicU64>,
     row_window: Option<Range<u64>>,
@@ -1134,14 +1096,13 @@ pub struct VortexLowerCx<'a> {
     is_partitioned_struct: bool,
     is_exhaustive_morsel_split: bool,
     skip_zone_evidence: bool,
-    uses_zone_aggregates: bool,
     split_cols: Option<Arc<[FieldId]>>,
     scan_query: Option<Arc<ScanQuery>>,
     object_identity: Option<scandal::io::ObjectIdentity>,
     shared_state: Arc<VortexSharedState>,
 }
 
-impl fmt::Debug for VortexLowerCx<'_> {
+impl fmt::Debug for VortexLowerCx {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VortexLowerCx")
             .field("object_id", &self.object_id)
@@ -1151,22 +1112,22 @@ impl fmt::Debug for VortexLowerCx<'_> {
     }
 }
 
-impl<'a> VortexLowerCx<'a> {
+impl VortexLowerCx {
     /// Creates a new lowering context.
     #[must_use]
     pub fn new(
-        registry: &'a VortexLowererRegistry,
+        registry: &VortexLowererRegistry,
         segments: Arc<dyn SegmentSource>,
         segment_map: Arc<[SegmentSpec]>,
-        session: &'a VortexSession,
+        session: &VortexSession,
         object_id: ObjectId,
         next_share_id: Arc<AtomicU64>,
     ) -> Self {
         Self {
-            registry,
+            registry: registry.clone(),
             segments,
             segment_map,
-            session,
+            session: session.clone(),
             object_id,
             next_share_id,
             row_window: None,
@@ -1176,7 +1137,6 @@ impl<'a> VortexLowerCx<'a> {
             is_partitioned_struct: false,
             is_exhaustive_morsel_split: false,
             skip_zone_evidence: false,
-            uses_zone_aggregates: false,
             split_cols: None,
             scan_query: None,
             object_identity: None,
@@ -1201,18 +1161,11 @@ impl<'a> VortexLowerCx<'a> {
         self.object_identity.as_ref()
     }
 
-    /// Attaches an optional narrowed [`ScanQuery`] (`filters`, `output: Option<Emit>`, and
+    /// Attaches an optional narrowed [`ScanQuery`] (`row_predicates`, `LayoutOutput`, and
     /// `field_masks`) scoped to the layout currently being lowered.
     #[must_use]
-    pub fn with_scan_query(mut self, query: Option<Arc<ScanQuery>>) -> Self {
+    pub(crate) fn with_scan_query(mut self, query: Option<Arc<ScanQuery>>) -> Self {
         self.scan_query = query;
-        self
-    }
-
-    /// Attaches a borrowed [`ScanQuery`] by cloning into an [`Arc`].
-    #[must_use]
-    pub fn with_scan_query_ref(mut self, query: Option<&ScanQuery>) -> Self {
-        self.scan_query = query.map(|q| Arc::new(q.clone()));
         self
     }
 
@@ -1271,7 +1224,7 @@ impl<'a> VortexLowerCx<'a> {
     /// Marks `row_window` as one slice of an exhaustive, disjoint morsel partition covering `0..full_rows`
     /// of the enclosing layout (as opposed to an external partial `row_range` filter).
     #[must_use]
-    pub const fn with_exhaustive_morsel_split(mut self, exhaustive: bool) -> Self {
+    pub(crate) const fn with_exhaustive_morsel_split(mut self, exhaustive: bool) -> Self {
         self.is_exhaustive_morsel_split = exhaustive;
         self
     }
@@ -1282,62 +1235,23 @@ impl<'a> VortexLowerCx<'a> {
         self.is_exhaustive_morsel_split
     }
 
-    /// Per-query override skipping `ZonedLowerer` `Plan::Indexed` wrappers (e.g. unfiltered scans),
-    /// safe even when `VortexSharedState` is shared across concurrent queries on the same file.
+    /// Offset, size and validity buffers do not describe data zones.
     #[must_use]
-    pub const fn with_skip_zone_evidence(mut self, skip: bool) -> Self {
+    pub(crate) const fn with_skip_zone_evidence(mut self, skip: bool) -> Self {
         self.skip_zone_evidence = skip;
         self
     }
 
-    /// Returns the per-query `skip_zone_evidence` flag.
-    #[must_use]
-    pub const fn skip_zone_evidence_override(&self) -> bool {
-        self.skip_zone_evidence
-    }
-
-    /// Marks whether the enclosing query uses per-zone statistics for `Emit::Aggregate` or
-    /// `Emit::GroupBy` folding (preserving `VortexZoneSource` even when ancestor filters set
-    /// `has_opaque_filters` and downgrade `ScanQuery::output` to `Emit::Project`).
-    #[must_use]
-    pub const fn with_uses_zone_aggregates(mut self, uses: bool) -> Self {
-        self.uses_zone_aggregates = uses;
-        self
-    }
-
-    /// Returns `true` when the enclosing query uses per-zone statistics for aggregate/group-by folding.
-    #[must_use]
-    pub const fn uses_zone_aggregates(&self) -> bool {
-        self.uses_zone_aggregates
-    }
-
-    /// Returns `true` when `ZonedLowerer` should skip wrapping this subtree in `VortexZoneSource`.
-    ///
-    /// Driven uniformly at every nesting depth (`0..d`, including nested `StructLayout`s and
-    /// `ListLayout::elements`) from the narrowed [`ScanQuery`], preserving default `VortexZoneSource`
-    /// wrapping when no `ScanQuery` is attached.
+    /// Offsets and validity are physical metadata. For data layouts the
+    /// same region decides evidence demand in both Vortex entry points.
     #[must_use]
     pub fn should_skip_zone_evidence(&self) -> bool {
-        if self.skip_zone_evidence || self.shared_state.skip_zone_evidence() {
-            return true;
-        }
-        let Some(q) = self.scan_query.as_deref() else {
-            return false;
-        };
-        if self.uses_zone_aggregates && !q.field_masks().is_empty() {
-            return false;
-        }
-        if matches!(q.output(), Some(Emit::Aggregate(_) | Emit::GroupBy { .. })) {
-            return false;
-        }
-        !q.filters()
-            .iter()
-            .any(|f| self.shared_state.is_zone_prunable_filter(f, self.session))
+        self.skip_zone_evidence || self.scan_query().is_some_and(|q| !q.needs_evidence())
     }
 
     /// Attaches an optional `[lo..hi)` row window and shared state for morsel-partitioned lowering.
     #[must_use]
-    pub fn with_window_and_state(
+    pub(crate) fn with_window_and_state(
         mut self,
         row_window: Option<Range<u64>>,
         shared_state: Arc<VortexSharedState>,
@@ -1347,29 +1261,49 @@ impl<'a> VortexLowerCx<'a> {
         self
     }
 
-    /// Creates a derived context with a replaced `row_window`, sharing all other state.
+    /// Narrow a physical window without transferring a whole-domain proof.
     #[must_use]
     pub fn with_row_window(&self, row_window: Option<Range<u64>>) -> Self {
-        Self {
-            registry: self.registry,
-            segments: Arc::clone(&self.segments),
-            segment_map: Arc::clone(&self.segment_map),
-            session: self.session,
-            object_id: self.object_id,
-            next_share_id: Arc::clone(&self.next_share_id),
-            row_window,
-            target_morsel_rows: self.target_morsel_rows,
-            retain_segments: self.retain_segments,
-            in_list_elements: self.in_list_elements,
-            is_partitioned_struct: self.is_partitioned_struct,
-            is_exhaustive_morsel_split: self.is_exhaustive_morsel_split,
-            skip_zone_evidence: self.skip_zone_evidence,
-            uses_zone_aggregates: self.uses_zone_aggregates,
-            split_cols: self.split_cols.clone(),
-            scan_query: self.scan_query.clone(),
-            object_identity: self.object_identity.clone(),
-            shared_state: Arc::clone(&self.shared_state),
+        let mut child = self.window(row_window);
+        if child.row_window != self.row_window
+            && let Some(query) = child.scan_query.take()
+        {
+            child.scan_query = Some(Arc::new(Arc::unwrap_or_clone(query).with_row_restriction()));
         }
+        child
+    }
+
+    /// A partition of an exhaustive layout, or a translation of its coordinates.
+    pub(crate) fn window(&self, row_window: Option<Range<u64>>) -> Self {
+        Self {
+            row_window,
+            ..self.clone()
+        }
+    }
+
+    /// Offsets, sizes and validity have their own physical coordinates.
+    #[must_use]
+    pub fn metadata(&self, window: Option<Range<u64>>) -> Self {
+        self.window(window)
+            .with_partitioned_struct()
+            .with_skip_zone_evidence(true)
+            .with_scan_query(None)
+            .with_object_identity(None)
+    }
+
+    /// Bind list elements. Only a complete, non-nullable offset mapping
+    /// can pass a whole-list reduction into the element domain.
+    #[must_use]
+    pub fn list_elements(&self, dtype: &DType, exhaustive_offsets: bool) -> Self {
+        let query = self
+            .scan_query()
+            .map(|q| Arc::new(q.narrow_list_elements_for_layout(dtype, exhaustive_offsets)));
+        self.window(None)
+            .with_partitioned_struct()
+            .with_exhaustive_morsel_split(false)
+            .with_in_list_elements()
+            .with_scan_query(query)
+            .with_object_identity(None)
     }
 
     /// Marks lowered `FlatLayout` leaves in this subtree (e.g. `Dict` `values` or `List` `elements`)
@@ -1432,7 +1366,7 @@ impl<'a> VortexLowerCx<'a> {
     /// Returns the `VortexSession`.
     #[must_use]
     pub fn session(&self) -> &VortexSession {
-        self.session
+        &self.session
     }
 
     /// Returns the `ObjectId` of the file being lowered.
@@ -1455,8 +1389,8 @@ impl<'a> VortexLowerCx<'a> {
 
     /// Returns a reference to the [`VortexLowererRegistry`].
     #[must_use]
-    pub fn registry(&self) -> &'a VortexLowererRegistry {
-        self.registry
+    pub fn registry(&self) -> &VortexLowererRegistry {
+        &self.registry
     }
 }
 
@@ -1467,7 +1401,7 @@ pub trait VortexLayoutLowerer: Send + Sync + fmt::Debug + 'static {
     fn id(&self) -> LayoutId;
 
     /// Lowers `layout` into a `scandal::Plan`.
-    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>>;
+    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>>;
 }
 
 /// Registry of [`VortexLayoutLowerer`]s keyed by Vortex [`LayoutId`].
@@ -1516,7 +1450,7 @@ impl VortexLowererRegistry {
     }
 
     /// Lowers `layout` using the registered lowerer for `layout.encoding_id()`.
-    pub fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
+    pub fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>> {
         let id = layout.encoding_id();
         let Some(lowerer) = self.lowerers.get(&id) else {
             vortex_bail!("no VortexLayoutLowerer registered for layout id `{id}`");

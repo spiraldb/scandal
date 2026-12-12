@@ -222,6 +222,7 @@ impl Worker {
             lazy.dtype(),
             satisfaction,
             !retained_evidence.evidence.is_empty(),
+            &retained_evidence.aggregates,
         );
         if query.is_empty() {
             return Ok(false);

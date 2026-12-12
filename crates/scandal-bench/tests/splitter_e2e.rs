@@ -45,7 +45,7 @@ use scandal::split::{LazyExpansion, Split, SplitProgress, SplitState};
 use scandal::{OrderMode, Progress, Scan};
 use scandal_bench::open::{full_request, open_planned};
 use scandal_parquet::{ParquetFormat, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession};
-use scandal_vortex::{VortexFormat, VortexLazyTableFile, VortexQueryPlan};
+use scandal_vortex::{VortexFormat, VortexLazyTableFile};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
@@ -418,13 +418,9 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
     let id_3 = store.register_object(&scheduler, "s3://lake/part-3.parquet", pq_3.clone(), None);
 
     let dt = table_dtype();
-    let qp = Arc::new(VortexQueryPlan::from_blueprint(
-        Arc::new(Blueprint::project_all(&dt, None)),
-        &dt,
-    ));
     let lazy_children: Vec<Arc<Plan>> = vec![
         Arc::new(Plan::Lazy(Arc::new(
-            VortexLazyTableFile::new(id_0, dt.clone(), session.clone(), Arc::clone(&qp))
+            VortexLazyTableFile::new(id_0, dt.clone(), session.clone())
                 .with_known_row_count(600)
                 .with_known_file_size(Some(vx_0.len() as u64)),
         ))),
@@ -435,7 +431,7 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
             session.clone(),
         )))),
         Arc::new(Plan::Lazy(Arc::new(
-            VortexLazyTableFile::new(id_2, dt.clone(), session.clone(), Arc::clone(&qp))
+            VortexLazyTableFile::new(id_2, dt.clone(), session.clone())
                 .with_known_row_count(1_500)
                 .with_known_file_size(Some(vx_2.len() as u64)),
         ))),
@@ -551,12 +547,11 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
     let id4 = store.register_object(&scheduler, "f4.vortex", f4_vx.clone(), None);
     let id5 = store.register_object(&scheduler, "f5.parquet", f5_pq.clone(), None);
 
-    let qp = Arc::new(VortexQueryPlan::from_blueprint(Arc::clone(&bp), &dt));
     let plan = Plan::try_from_partitions(
         dt.clone(),
         vec![
             Arc::new(Plan::Lazy(Arc::new(
-                VortexLazyTableFile::new(id0, dt.clone(), session.clone(), Arc::clone(&qp))
+                VortexLazyTableFile::new(id0, dt.clone(), session.clone())
                     .with_known_row_count(1_000)
                     .with_known_file_size(Some(f0_vx.len() as u64)),
             ))),
@@ -567,7 +562,7 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
                 session.clone(),
             )))),
             Arc::new(Plan::Lazy(Arc::new(
-                VortexLazyTableFile::new(id2, dt.clone(), session.clone(), Arc::clone(&qp))
+                VortexLazyTableFile::new(id2, dt.clone(), session.clone())
                     .with_known_row_count(1_000)
                     .with_known_file_size(Some(f2_vx.len() as u64)),
             ))),
@@ -578,7 +573,7 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
                 session.clone(),
             )))),
             Arc::new(Plan::Lazy(Arc::new(
-                VortexLazyTableFile::new(id4, dt.clone(), session.clone(), Arc::clone(&qp))
+                VortexLazyTableFile::new(id4, dt.clone(), session.clone())
                     .with_known_row_count(1_000)
                     .with_known_file_size(Some(f4_vx.len() as u64)),
             ))),
@@ -593,7 +588,7 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
 
     let mut splitter = Scan::splitter(plan, 4)
         .with_scheduler(Arc::clone(&scheduler))
-        .with_blueprint(Arc::clone(&bp))
+        .with_request(ScanRequest::new(Arc::clone(&bp)))
         .with_child_sources([
             "f0.vortex",
             "f1.parquet",
@@ -725,14 +720,13 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
     let every_4th: Vec<u64> = (0..1_000_u64).filter(|r| r % 4 == 0).collect();
     let del_quarter = RowSet::from_indices(every_4th);
 
-    let qp = Arc::new(VortexQueryPlan::from_blueprint(Arc::clone(&bp), &dt));
     let plan = Plan::try_from_partitions(
         dt.clone(),
         vec![
             // File 0 (`0..1000`): Pruned by `id >= 1000` -> `CountingDeleteSource` MUST NOT be called!
             Arc::new(Plan::Deleted {
                 data: Arc::new(Plan::Lazy(Arc::new(
-                    VortexLazyTableFile::new(id0, dt.clone(), session.clone(), Arc::clone(&qp))
+                    VortexLazyTableFile::new(id0, dt.clone(), session.clone())
                         .with_known_row_count(1_000)
                         .with_known_file_size(Some(f0_pruned.len() as u64)),
                 ))),
@@ -757,7 +751,7 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
             // File 2 (`2000..3000`): 250 deleted -> 750 live!
             Arc::new(Plan::Deleted {
                 data: Arc::new(Plan::Lazy(Arc::new(
-                    VortexLazyTableFile::new(id2, dt.clone(), session.clone(), Arc::clone(&qp))
+                    VortexLazyTableFile::new(id2, dt.clone(), session.clone())
                         .with_known_row_count(1_000)
                         .with_known_file_size(Some(f2_vx.len() as u64)),
                 ))),
@@ -784,7 +778,7 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
 
     let mut splitter = Scan::splitter(plan, 3)
         .with_scheduler(Arc::clone(&scheduler))
-        .with_blueprint(Arc::clone(&bp));
+        .with_request(ScanRequest::new(Arc::clone(&bp)));
     let (splits, _) = drive_splitter(&mut splitter, &mut store)?;
 
     assert_eq!(
@@ -993,7 +987,7 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
 
     let mut splitter = Scan::splitter(zoned_plan, 4)
         .with_scheduler(Arc::clone(&sched))
-        .with_blueprint(Arc::clone(&bp));
+        .with_request(ScanRequest::new(Arc::clone(&bp)));
     let (splits, _) = drive_splitter(&mut splitter, &mut store)?;
     assert_eq!(splitter.stats().pruned_rows, 500);
     assert_eq!(splits.len(), 4);
@@ -1066,12 +1060,8 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
     let err_sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let bad_id = err_sched.register(ObjectSpec::nvme("broken.vortex", Some(4_096)));
     let bad_dt = table_dtype();
-    let bad_qp = Arc::new(VortexQueryPlan::from_blueprint(
-        Arc::new(Blueprint::project_all(&bad_dt, None)),
-        &bad_dt,
-    ));
     let bad_lazy = Arc::new(Plan::Lazy(Arc::new(
-        VortexLazyTableFile::new(bad_id, bad_dt, session, bad_qp)
+        VortexLazyTableFile::new(bad_id, bad_dt, session)
             .with_known_row_count(1_000)
             .with_known_file_size(Some(4_096)),
     )));
@@ -1241,7 +1231,11 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
 
     let mut splitter = Scan::splitter(root, 4)
         .with_scheduler(Arc::clone(&sched))
-        .with_cols(ColMask::from_indices(vec![FieldId(0), FieldId(2)]));
+        .with_request(ScanRequest::new(Arc::new(Blueprint::compile(
+            &table_dtype(),
+            None,
+            ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+        )?)));
 
     // Step 1 -> RTT 1 Blocked across both concurrent slots!
     assert!(matches!(splitter.step()?, SplitProgress::Blocked(_)));
@@ -1282,7 +1276,7 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
     let bp_neg_zero = Arc::new(Blueprint::project_all(&dt, Some(pred_neg_zero)));
     let mut sp_nz = Scan::splitter(Arc::clone(&float_zoned), 2)
         .with_scheduler(Arc::clone(&sched))
-        .with_blueprint(bp_neg_zero);
+        .with_request(ScanRequest::new(bp_neg_zero));
     let (nz_splits, _) = drive_splitter(&mut sp_nz, &mut store)?;
     assert_eq!(
         nz_splits.len(),
@@ -1301,7 +1295,7 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
     let bp_neq = Arc::new(Blueprint::project_all(&dt, Some(pred_neq)));
     let mut sp_neq = Scan::splitter(Arc::clone(&float_zoned), 2)
         .with_scheduler(Arc::clone(&sched))
-        .with_blueprint(bp_neq);
+        .with_request(ScanRequest::new(bp_neq));
     let (neq_splits, _) = drive_splitter(&mut sp_neq, &mut store)?;
     assert_eq!(
         neq_splits.len(),
@@ -1315,7 +1309,7 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
     let bp_gt = Arc::new(Blueprint::project_all(&dt, Some(pred_gt)));
     let mut sp_gt = Scan::splitter(float_zoned, 2)
         .with_scheduler(Arc::clone(&sched))
-        .with_blueprint(bp_gt);
+        .with_request(ScanRequest::new(bp_gt));
     let (gt_splits, _) = drive_splitter(&mut sp_gt, &mut store)?;
     assert!(
         gt_splits.is_empty(),

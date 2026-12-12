@@ -495,7 +495,7 @@ impl PartitionRun {
         }
     }
 
-    /// Do not call materialize(None): that can already apply a compiled query.
+    /// Looking up a descriptor must not materialize a partition.
     /// A selected visit needs a lease, and must keep its selection until demand.
     pub(super) fn descriptor(&self, visit: usize) -> Option<(Range<u64>, Arc<dyn LazyNode>)> {
         if self.selection.is_some() {

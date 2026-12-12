@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, LazyLock};
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use scandal::io::ObjectId;
 use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, Plan, ZoneBounds};
 use vortex_error::VortexResult;
@@ -39,7 +39,6 @@ type WindowZoneStats = (
 struct Pruned {
     windows: Vec<Range<u64>>,
     rows: u64,
-    satisfiable_cols: FxHashSet<FieldId>,
     dynamic_zones_pruned: u64,
 }
 
@@ -63,10 +62,7 @@ impl VortexFileNode {
             return Ok((self.empty_plan(), dyn_pruned));
         }
 
-        let skip_zone_evidence = !params.one_zone_per_morsel
-            && !params.static_conjuncts.is_empty()
-            && pruned.satisfiable_cols.is_empty();
-        let base_cx = self.lower_cx(object, params, skip_zone_evidence, true, io);
+        let base_cx = self.lower_cx(object, params, true, io);
 
         if pruned.windows.len() == 1 && pruned.windows[0] == (0..full_rows) {
             let data = BUILTIN_LOWERERS
@@ -142,10 +138,7 @@ impl VortexFileNode {
                 decoded.push((col, zone_len, entries));
             }
         }
-        let all_decoded = decoded.len() == params.dynamic_zone_cols.len();
-        let skip_zone_evidence =
-            !params.one_zone_per_morsel && pruned.satisfiable_cols.is_empty() && all_decoded;
-        let base_cx = self.lower_cx(object, params, skip_zone_evidence, false, io);
+        let base_cx = self.lower_cx(object, params, false, io);
 
         let base_zl = decoded
             .iter()
@@ -272,13 +265,10 @@ impl VortexFileNode {
             .await?;
             window_rows(&windows)
         };
-        let (windows, mut satisfiable_cols) = if params.open_conjuncts.is_empty() {
-            (
-                std::iter::once(0..full_rows).collect(),
-                FxHashSet::default(),
-            )
+        let windows = if params.open_conjuncts.is_empty() {
+            std::iter::once(0..full_rows).collect()
         } else {
-            VortexZonePruner::prune_windows_with_satisfiable_cols(
+            VortexZonePruner::prune_windows_cached(
                 &self.footer,
                 params.open_conjuncts,
                 &self.zone_segments,
@@ -288,16 +278,8 @@ impl VortexFileNode {
                 io,
             )
             .await?
+            .0
         };
-        if has_dyn {
-            let static_cols: FxHashSet<FieldId> = params
-                .static_conjuncts
-                .iter()
-                .filter_map(|c| c.filter_cols.indices())
-                .flat_map(|ids| ids.iter().copied())
-                .collect();
-            satisfiable_cols.retain(|f| static_cols.contains(f));
-        }
         let rows = window_rows(&windows);
         let dynamic_zones_pruned = if has_dyn && static_rows > rows {
             ((static_rows - rows) / ROWS_PER_PRUNED_ZONE).max(1)
@@ -307,7 +289,6 @@ impl VortexFileNode {
         Ok(Pruned {
             windows,
             rows,
-            satisfiable_cols,
             dynamic_zones_pruned,
         })
     }
@@ -316,13 +297,11 @@ impl VortexFileNode {
         &self,
         object: ObjectId,
         params: &VortexScanParams<'_>,
-        skip_zone_evidence: bool,
         size_for_workers: bool,
         io: &IoCx<'_>,
-    ) -> VortexLowerCx<'_> {
+    ) -> VortexLowerCx {
         let mut state = VortexSharedState::with_preloaded_segments((*self.zone_segments).clone())
             .with_zone_stats_cache(Arc::clone(&self.zone_stats))
-            .with_skip_zone_evidence(skip_zone_evidence)
             .with_defer_canonical(true);
         if size_for_workers {
             state = state.with_expected_workers(params.expected_workers);

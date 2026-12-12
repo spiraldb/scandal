@@ -58,7 +58,7 @@ impl PartitionSource for QueryBound {
 
     fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
         assert_eq!(idx, 0, "materialized a query-bound child ahead of LIMIT");
-        assert_eq!(query.expect("dynamic snapshot").filters().len(), 1);
+        assert_eq!(query.expect("dynamic snapshot").row_predicates().len(), 1);
         Ok(Arc::new(Plan::Lazy(Arc::<File>::clone(&self.0))))
     }
 }

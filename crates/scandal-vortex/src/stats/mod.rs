@@ -37,7 +37,7 @@ impl VortexLayoutLowerer for ZonedLowerer {
         crate::layout_ids::zoned()
     }
 
-    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
+    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>> {
         let Some(data_layout) = cx.shared_state().get_or_try_slot(layout, 0)? else {
             vortex_bail!("ZonedLayout missing data child slot 0");
         };
@@ -93,7 +93,7 @@ impl VortexLayoutLowerer for LegacyStatsLowerer {
         crate::layout_ids::stats()
     }
 
-    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
+    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>> {
         let Some(data_layout) = cx.shared_state().get_or_try_slot(layout, 0)? else {
             vortex_bail!("LegacyStatsLayout missing data child slot 0");
         };

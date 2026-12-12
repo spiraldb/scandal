@@ -47,7 +47,7 @@ impl VortexLayoutLowerer for FlatLowerer {
         crate::layout_ids::flat()
     }
 
-    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
+    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>> {
         let Some(flat) = layout.as_opt::<Flat>() else {
             vortex_bail!(
                 "expected vortex.flat layout, got `{}`",

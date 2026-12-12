@@ -47,7 +47,7 @@ impl ScanRequest {
     #[must_use]
     pub fn physical_columns(&self) -> ColMask {
         match &self.region {
-            Some(view) if view.output().is_none() => {
+            Some(view) => {
                 QueryMasks::masks_to_col_mask(view.field_masks(), self.table_dtype.as_ref())
             }
             _ => self.blueprint.masks().total_cols.clone(),
@@ -91,22 +91,17 @@ impl ScanRequest {
         });
         // A sorted probe uses zones before opening their data. Keep
         // the same coordinate system across both steps.
-        child.spec.preserve_positions =
-            !self.allows_open_pruning() || !needs.finest_zones.is_empty();
+        let preserve_positions = !self.allows_open_pruning() || !needs.finest_zones.is_empty();
         // The parent still owns the residuals, active row domain and output.
         // Keep file-relative deletes attached until the format consumes them.
-        let predicates = OpenPredicates::for_file(self, file);
-        let filters = predicates.all.iter().map(|c| c.eval.clone()).collect();
-        child.region = Some(Arc::new(
-            projection
-                .input_query(&query, filters)
-                .with_compaction_allowed(
-                    query.compaction_allowed() && !child.spec.preserve_positions,
-                ),
-        ));
-        child.open = Some(Arc::new(predicates));
+        let mut inputs = projection.input_query(&query, self.allows_open_pruning());
+        if preserve_positions {
+            child.spec.needs.row_address = true;
+            inputs = inputs.preserve_positions();
+        }
+        child.open = Some(Arc::new(OpenPredicates::for_file(self, file, &inputs)));
+        child.region = Some(Arc::new(inputs));
         child.spec.table_dtype = Some(file.clone());
-        child.spec.opaque = true;
         Ok(child)
     }
 }

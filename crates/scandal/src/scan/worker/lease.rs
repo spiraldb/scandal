@@ -126,9 +126,12 @@ impl Worker {
                 Plan::Lazy(lazy) => {
                     // A lease already owns physical row indices. Even a full
                     // selection can carry partial proofs in that domain.
-                    let query =
-                        self.planner
-                            .lazy_scan_query(lazy.dtype(), &state.satisfaction, true);
+                    let query = self.planner.lazy_scan_query(
+                        lazy.dtype(),
+                        &state.satisfaction,
+                        true,
+                        &state.lease.lease_evidence.aggregates,
+                    );
                     if query.is_empty() || lazy.prune(&query) == crate::plan::PruneDecision::Prune {
                         self.prune_lease(state);
                         return Ok(());
@@ -153,10 +156,13 @@ impl Worker {
                     if seq.region_count() == 1
                         && (!seq.may_open_files() || state.lease.lease_evidence.grant.is_some())
                     {
-                        let runtime_query =
-                            self.planner
-                                .sequence_query(seq.dtype(), &state.satisfaction, true);
-                        state.lease.plan = seq.materialize(0, runtime_query.as_deref())?;
+                        let runtime_query = self.planner.lazy_scan_query(
+                            seq.dtype(),
+                            &state.satisfaction,
+                            true,
+                            &state.lease.lease_evidence.aggregates,
+                        );
+                        state.lease.plan = seq.materialize(0, Some(&runtime_query))?;
                         continue;
                     }
                     return self.split_lease(state);

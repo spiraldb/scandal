@@ -17,14 +17,16 @@ use scandal::plan::{
     ColMask, Field, FieldId, FieldMask, Lambda, Plan, RowSequence, list_transform,
 };
 
+use crate::SelectionDeletes;
 use crate::query_plan::global_next_share_id;
 use crate::splits::compute_struct_morsel_windows;
 use crate::{
     DEFAULT_MAX_MORSEL_ROWS, DEFAULT_MIN_MORSEL_ROWS, DEFAULT_VORTEX_MORSEL_ROWS,
     UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
-    VortexQueryPlan, VortexSharedState, natural_chunk_boundaries,
-    natural_chunk_boundaries_with_masks,
+    VortexSharedState, natural_chunk_boundaries, natural_chunk_boundaries_with_masks,
 };
+use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
 
 use super::make_vortex_session;
 
@@ -253,7 +255,7 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
     )?;
     assert_eq!(narrowed_bounds.as_ref(), &[0, 131_072, 262_144]);
 
-    // Verify `VortexQueryPlan` -> `StructLowerer` produces the same 2-window `Plan::RowSequence`.
+    // Verify `ScanRequest` -> `StructLowerer` produces the same 2-window `Plan::RowSequence`.
     let lambda = Lambda::new(
         ["x"],
         pack(
@@ -276,22 +278,26 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
         Nullability::NonNullable,
     )
     .bind(&root_dt)?;
-    let qplan = VortexQueryPlan::compile_project(None, proj, &root_dt);
+    let qplan = ScanRequest::new(Arc::new(Blueprint::compile_project(None, proj)));
     let session = make_vortex_session();
     let scheduler = IoScheduler::new(IoLimits::unlimited(), None);
     let obj_id = scheduler.register(ObjectSpec::nvme("vx-nested-split-test", None));
     let registry = VortexLowererRegistry::with_builtins();
-    let cx = qplan
-        .configure_lower_cx(VortexLowerCx::new(
-            &registry,
-            Arc::new(UnreachableSegmentSource),
-            Arc::from([]),
-            &session,
-            obj_id,
-            global_next_share_id(),
-        ))
-        .with_window_and_state(None, Arc::new(VortexSharedState::new()));
-    let lowered = registry.lower(&root, &cx)?;
+    let lowered = VortexLowerCx::new(
+        &registry,
+        Arc::new(UnreachableSegmentSource),
+        Arc::from([]),
+        &session,
+        obj_id,
+        global_next_share_id(),
+    )
+    .lower_selected(
+        &root,
+        qplan.query_for(&root_dt),
+        None,
+        SelectionDeletes::KeepAll,
+        Arc::new(VortexSharedState::new()),
+    )?;
     match lowered.as_ref() {
         Plan::RowSequence(RowSequence::OnDemand(seq)) => {
             assert_eq!(seq.region_count(), 2);

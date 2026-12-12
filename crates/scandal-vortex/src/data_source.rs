@@ -17,9 +17,12 @@ use async_trait::async_trait;
 use futures::StreamExt as _;
 use futures::stream::{self};
 use scandal::ObjectLatencyProfile;
+use scandal::ScanV3SessionExt;
 use scandal::budget::SegmentBudget;
+use scandal::compile::Blueprint;
 use scandal::host::VortexReadAtDriver;
 use scandal::io::{IoLimits, IoScheduler};
+use scandal::plan::Emit;
 use scandal::scan::{OrderMode, Scan};
 use vortex_array::dtype::{DType, FieldPath};
 use vortex_array::stats::{Precision, StatsSet};
@@ -35,7 +38,7 @@ use vortex_scan::{
 use vortex_session::VortexSession;
 use vortex_utils::parallelism::get_available_parallelism;
 
-use crate::query_plan::{VortexLazyTableFile, VortexQueryPlan};
+use crate::query_plan::VortexLazyTableFile;
 use crate::registry::DecodedSegmentCache;
 
 use scandal_tokio::{ScanArrayStream, SharedIoPump};
@@ -142,34 +145,26 @@ impl VortexV3DataSource {
         &self.files
     }
 
-    /// Executes a scan over this source with an explicit Scan v3 [`scandal::plan::Emit`]
-    /// target (such as [`scandal::plan::Emit::Unnest`]) and output [`DType`].
-    pub async fn scan_with_emit(
+    /// Bind an explicit batch-producing output, including a nested unnest.
+    /// The Blueprint determines the batch schema for every partition.
+    pub fn scan_with_emit(
         &self,
         scan_request: ScanRequest,
-        emit: scandal::plan::Emit,
-        output_dtype: DType,
+        emit: Emit,
     ) -> VortexResult<DataSourceScanRef> {
         let bound_filter = scan_request
             .filter
             .as_ref()
             .map(|f| f.bind(&self.dtype)?.optimize_recursive())
             .transpose()?;
-        let query_plan = Arc::new(VortexQueryPlan::compile_with_session(
+        let blueprint = Arc::new(Blueprint::compile_emit_with_session(
             bound_filter,
             emit,
-            &self.dtype,
             &self.session,
         ));
-        self.execute_query_plan(scan_request, query_plan, output_dtype)
-    }
-
-    fn execute_query_plan(
-        &self,
-        scan_request: ScanRequest,
-        query_plan: Arc<VortexQueryPlan>,
-        output_dtype: DType,
-    ) -> VortexResult<DataSourceScanRef> {
+        let Some(output_dtype) = blueprint.expected_output_dtype() else {
+            vortex_bail!("Vortex DataSource requires a batch-producing scan");
+        };
         let total_files = self.files.len() as u64;
         let part_range = scan_request
             .partition_range
@@ -201,7 +196,6 @@ impl VortexV3DataSource {
         }
 
         if !scan_request.ordered {
-            use scandal::ScanV3SessionExt;
             let budget = self
                 .session
                 .scan_budget()
@@ -219,27 +213,23 @@ impl VortexV3DataSource {
                     entry.byte_size,
                     entry.resolved_latency_profile(),
                 );
-                let mut lazy = VortexLazyTableFile::new(
-                    object_id,
-                    self.dtype.clone(),
-                    self.session.clone(),
-                    Arc::clone(&query_plan),
-                )
-                .with_decoded_cache(Arc::clone(&shared_decoded_cache))
-                .with_known_file_size(entry.byte_size)
-                .with_row_filter(
-                    scan_request.row_range.clone(),
-                    scan_request.selection.clone(),
-                );
+                let mut lazy =
+                    VortexLazyTableFile::new(object_id, self.dtype.clone(), self.session.clone())
+                        .with_decoded_cache(Arc::clone(&shared_decoded_cache))
+                        .with_known_file_size(entry.byte_size)
+                        .with_row_filter(
+                            scan_request.row_range.clone(),
+                            scan_request.selection.clone(),
+                        );
                 if let Some(footer) = &entry.cached_footer {
                     lazy = lazy.with_cached_footer(footer.clone());
                 }
                 lazy_files.push(Arc::new(lazy));
             }
-            let plan = VortexQueryPlan::build_table_plan(lazy_files, self.dtype.clone());
+            let plan = VortexLazyTableFile::build_table_plan(lazy_files, self.dtype.clone());
             let mut builder = Scan::builder_with_scheduler(
                 plan,
-                scandal::format::ScanRequest::new(Arc::clone(query_plan.blueprint())),
+                scandal::format::ScanRequest::new(blueprint),
                 scheduler,
                 OrderMode::Unordered,
             )
@@ -296,7 +286,7 @@ impl VortexV3DataSource {
                     table_dtype: self.dtype.clone(),
                     output_dtype: output_dtype.clone(),
                     session: self.session.clone(),
-                    query_plan: Arc::clone(&query_plan),
+                    blueprint: Arc::clone(&blueprint),
                     row_range: scan_request.row_range.clone(),
                     selection: scan_request.selection.clone(),
                     limit: scan_request.limit,
@@ -345,19 +335,7 @@ impl DataSource for VortexV3DataSource {
             .projection
             .bind(&self.dtype)?
             .optimize_recursive()?;
-        let bound_filter = scan_request
-            .filter
-            .as_ref()
-            .map(|f| f.bind(&self.dtype)?.optimize_recursive())
-            .transpose()?;
-        let output_dtype = bound_projection.dtype().clone();
-        let query_plan = Arc::new(VortexQueryPlan::compile_project_with_session(
-            bound_filter,
-            bound_projection,
-            &self.dtype,
-            &self.session,
-        ));
-        self.execute_query_plan(scan_request, query_plan, output_dtype)
+        self.scan_with_emit(scan_request, Emit::Project(bound_projection))
     }
 
     async fn field_statistics(&self, _field_path: &FieldPath) -> VortexResult<StatsSet> {
@@ -425,7 +403,7 @@ struct VortexV3OrderedFilePartition {
     table_dtype: DType,
     output_dtype: DType,
     session: VortexSession,
-    query_plan: Arc<VortexQueryPlan>,
+    blueprint: Arc<Blueprint>,
     row_range: Option<std::ops::Range<u64>>,
     selection: Selection,
     limit: Option<u64>,
@@ -464,14 +442,9 @@ impl Partition for VortexV3OrderedFilePartition {
             self.entry.byte_size,
             self.entry.resolved_latency_profile(),
         );
-        let mut lazy = VortexLazyTableFile::new(
-            object_id,
-            self.table_dtype,
-            self.session.clone(),
-            Arc::clone(&self.query_plan),
-        )
-        .with_known_file_size(self.entry.byte_size)
-        .with_row_filter(self.row_range, self.selection);
+        let mut lazy = VortexLazyTableFile::new(object_id, self.table_dtype, self.session.clone())
+            .with_known_file_size(self.entry.byte_size)
+            .with_row_filter(self.row_range, self.selection);
         let has_known_rows = self.entry.cached_footer.is_some();
         if let Some(footer) = self.entry.cached_footer {
             lazy = lazy.with_cached_footer(footer);
@@ -485,7 +458,7 @@ impl Partition for VortexV3OrderedFilePartition {
         };
         let mut builder = Scan::builder_with_scheduler(
             plan,
-            scandal::format::ScanRequest::new(Arc::clone(self.query_plan.blueprint())),
+            scandal::format::ScanRequest::new(self.blueprint),
             scheduler,
             order_mode,
         )

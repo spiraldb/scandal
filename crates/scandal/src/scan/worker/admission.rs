@@ -205,9 +205,11 @@ impl Worker {
                 selected = Some((rows, opaque));
             }
             self.revalidate_satisfaction(&mut run_sat);
-            let runtime_query = run
-                .sequence_dtype()
-                .and_then(|dtype| self.planner.sequence_query(dtype, &run_sat, restricted));
+            let runtime_query = run.sequence_dtype().map(|dtype| {
+                self.planner
+                    .lazy_scan_query(dtype, &run_sat, restricted, &run_ev.aggregates)
+                    .into_view()
+            });
             let materialized = match run.materialize_child(i, runtime_query.as_deref()) {
                 Ok(m) => m,
                 Err(e) => {

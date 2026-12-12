@@ -1,28 +1,6 @@
 //! Decisions made at a physical boundary, before materializing a child or starting I/O.
 
-use crate::plan::{ConjunctSatisfaction, PreloadedDeletes, RowSet};
-
-/// A sequence can reuse its format binding only in the original row and predicate scope.
-/// Even partial proofs must reach the child, although they cannot drop a whole filter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::scan) enum ChildQuery {
-    Inherit,
-    Rebind { restricted: bool },
-}
-
-impl ChildQuery {
-    pub(in crate::scan) fn choose(
-        proofs: &[ConjunctSatisfaction],
-        restricted: bool,
-        dynamic: impl FnOnce() -> bool,
-    ) -> Self {
-        if restricted || proofs.iter().any(|proof| !proof.is_none()) || dynamic() {
-            Self::Rebind { restricted }
-        } else {
-            Self::Inherit
-        }
-    }
-}
+use crate::plan::{PreloadedDeletes, RowSet};
 
 /// Scope an already available selection to the rows still owned by this expansion.
 /// A deferred mask must be fetched even when no filter remains.
@@ -72,33 +50,8 @@ impl ZoneDemand {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChildQuery, DeleteAction, ZoneDemand};
-    use crate::plan::{ConjunctSatisfaction, PreloadedDeletes, RowSet};
-
-    #[test]
-    fn child_binding_preserves_row_restrictions_and_partial_proofs() {
-        let none = [ConjunctSatisfaction::None];
-        let partial = [ConjunctSatisfaction::Partial(RowSet::from_range(1..3))];
-        for (proofs, dynamic, restricted, expected) in [
-            (&none, false, false, ChildQuery::Inherit),
-            (&none, true, false, ChildQuery::Rebind { restricted: false }),
-            (
-                &partial,
-                false,
-                false,
-                ChildQuery::Rebind { restricted: false },
-            ),
-            (
-                &partial,
-                true,
-                true,
-                ChildQuery::Rebind { restricted: true },
-            ),
-            (&none, false, true, ChildQuery::Rebind { restricted: true }),
-        ] {
-            assert_eq!(ChildQuery::choose(proofs, restricted, || dynamic), expected);
-        }
-    }
+    use super::{DeleteAction, ZoneDemand};
+    use crate::plan::{PreloadedDeletes, RowSet};
 
     #[test]
     fn preloaded_masks_cannot_restore_rows_removed_by_an_ancestor() {

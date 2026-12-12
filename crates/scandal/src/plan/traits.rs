@@ -2269,7 +2269,7 @@ pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
 
     /// Materializes child `idx` on demand, optionally narrowing with a runtime [`super::ScanQuery`]
     /// (e.g. after parent zone pruning satisfied a conjunct or `Plan::Deleted` restricted rows).
-    /// Passing `None` uses the sequence's compiled query.
+    /// Passing `None` requests physical data without any query-specific substitutions.
     fn materialize(&self, idx: usize, query: Option<&super::ScanQuery>) -> VortexResult<Arc<Plan>>;
 }
 

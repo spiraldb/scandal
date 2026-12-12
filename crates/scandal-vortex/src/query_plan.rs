@@ -1,15 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Shared per-query Scan v3 compilation and file-lowering helpers.
-//!
-//! Compiling a [`Blueprint`] (stats-pruning rewrites, conjunct ordering, zone-evidence column set,
-//! and referenced split columns) depends only on the query's bound filter, emit target, and file
-//! [`DType`]. Compiling it once per query — via [`VortexQueryPlan`] or [`VortexQueryPlanCache`] —
-//! avoids repeating expression rewrites across hundreds of files or partitions in multi-file and
-//! table-scan bridges.
+//! Vortex physical file expansion. Every open receives its layout demand
+//! from the active scan. Only physical metadata belongs to a lazy file.
 
-use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Not as _;
 use std::ops::Range;
@@ -18,28 +12,24 @@ use std::sync::LazyLock;
 use std::sync::atomic::AtomicU64;
 
 use futures::future::BoxFuture;
-use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::cache::{CanonicalFingerprint, PlanCacheIdentity};
-use scandal::compile::{Blueprint, EvidenceEvaluator};
+use scandal::compile::Blueprint;
 use scandal::io::{
     ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, ObjectIdentity, ReadTarget,
 };
 use scandal::kernel::RowSet;
 use scandal::plan::{
-    AggRequest, DeleteSource, DynamicExprUpdates, Emit, EvidenceSource, Field, FieldId, FieldMask,
-    FieldMaskOps, IoCx, LazyNode, PartitionIndex, PartitionSource, Plan, ScanQuery, ValueBound,
-    ZoneSelection,
+    AggRequest, DeleteSource, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, IoCx,
+    LazyNode, Plan, ScanQuery, ValueBound, ZoneSelection,
 };
-use vortex_array::VortexSessionExecute as _;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
-use vortex_array::expr::{BoundExpression, ExactBoundExpr};
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
-use vortex_file::{Footer, SegmentSpec, VortexFile};
+use vortex_file::{Footer, SegmentSpec};
 use vortex_layout::LayoutRef;
+#[cfg(test)]
 use vortex_layout::segments::SegmentSource;
 use vortex_scan::selection::Selection;
 use vortex_session::VortexSession;
@@ -170,218 +160,37 @@ pub fn selection_to_deletes(selection: &Selection, active_range: &Range<u64>) ->
     }
 }
 
-/// Compiled per-query Scan v3 blueprint and layout-lowering hints shared across every file and
-/// partition in a multi-file or table scan.
-#[derive(Debug, Clone)]
-pub struct VortexQueryPlan {
-    blueprint: Arc<Blueprint>,
-    scan_query: Arc<ScanQuery>,
-    skip_zone_evidence: bool,
-    uses_zone_aggregates: bool,
-    split_cols: Option<Arc<[FieldId]>>,
-}
-
-impl VortexQueryPlan {
-    /// Compiles a [`VortexQueryPlan`] for `filter` and `emit` against `root_dtype`.
-    #[must_use]
-    pub fn compile(filter: Option<BoundExpression>, emit: Emit, root_dtype: &DType) -> Self {
-        Self::from_blueprint(Arc::new(Blueprint::compile_emit(filter, emit)), root_dtype)
-    }
-
-    /// Compiles a [`VortexQueryPlan`] using `session` for extension `StatsRewriteRule` lookup
-    /// (`falsify` / `satisfy`, e.g. `vortex-spatial` AABB pruning).
-    #[must_use]
-    pub fn compile_with_session(
-        filter: Option<BoundExpression>,
-        emit: Emit,
-        root_dtype: &DType,
-        session: &VortexSession,
-    ) -> Self {
-        Self::from_blueprint(
-            Arc::new(Blueprint::compile_emit_with_session(filter, emit, session)),
-            root_dtype,
-        )
-    }
-
-    /// Compiles a projection [`VortexQueryPlan`] for `filter` and `projection` against `root_dtype`.
-    #[must_use]
-    pub fn compile_project(
-        filter: Option<BoundExpression>,
-        projection: BoundExpression,
-        root_dtype: &DType,
-    ) -> Self {
-        Self::compile(filter, Emit::Project(projection), root_dtype)
-    }
-
-    /// Compiles a projection [`VortexQueryPlan`] using `session` for extension `StatsRewriteRule` lookup.
-    #[must_use]
-    pub fn compile_project_with_session(
-        filter: Option<BoundExpression>,
-        projection: BoundExpression,
-        root_dtype: &DType,
-        session: &VortexSession,
-    ) -> Self {
-        Self::compile_with_session(filter, Emit::Project(projection), root_dtype, session)
-    }
-
-    /// Derives layout-lowering hints from an already-compiled [`Blueprint`] and `root_dtype`.
-    #[must_use]
-    pub fn from_blueprint(blueprint: Arc<Blueprint>, root_dtype: &DType) -> Self {
-        let scan_query = Arc::new(ScanQuery::for_layout_discovery(&blueprint, root_dtype));
-        let uses_zone_aggregates = blueprint.uses_zone_aggregates();
-        let has_zone_filter = blueprint.conjuncts().iter().any(|c| {
-            c.falsify_proof.is_some()
-                || c.satisfy_proof.is_some()
-                || DynamicExprUpdates::new(&c.eval).is_some()
-        }) || blueprint.compiled_unnest().is_some_and(|cu| {
-            cu.elem_conjuncts.iter().any(|c| {
-                c.falsify_proof.is_some()
-                    || c.satisfy_proof.is_some()
-                    || DynamicExprUpdates::new(&c.eval).is_some()
-            })
-        });
-        let skip_zone_evidence = !has_zone_filter && !uses_zone_aggregates;
-        let split_cols = blueprint.referenced_field_ids(root_dtype);
-        let split_cols = (!split_cols.is_empty()).then(|| Arc::from(split_cols));
-        Self {
-            blueprint,
-            scan_query,
-            skip_zone_evidence,
-            uses_zone_aggregates,
-            split_cols,
-        }
-    }
-
-    /// Returns the compiled [`Blueprint`].
-    #[must_use]
-    pub fn blueprint(&self) -> &Arc<Blueprint> {
-        &self.blueprint
-    }
-
-    /// Returns the root [`ScanQuery`] compiled for this query plan.
-    #[must_use]
-    pub fn scan_query(&self) -> &ScanQuery {
-        &self.scan_query
-    }
-
-    /// Returns the `Arc`-shared root [`ScanQuery`].
-    #[must_use]
-    pub const fn scan_query_arc(&self) -> &Arc<ScanQuery> {
-        &self.scan_query
-    }
-
-    /// Returns the top-level columns inspected for natural chunk boundary splits.
-    #[must_use]
-    pub fn split_cols(&self) -> Option<&[FieldId]> {
-        self.split_cols.as_deref()
-    }
-
-    /// Computes sorted natural row boundaries `[0, w0.end, ..., full_rows]` for `layout`,
-    /// narrowing nested `Struct` and `List::elements` split inspection to this plan's referenced
-    /// [`FieldMask`]s.
-    pub fn natural_chunk_boundaries(
-        &self,
+impl VortexLowerCx {
+    /// Lower a physical window in the region supplied by the scan. Split
+    /// columns and nested evidence follow that same view, even after schema
+    /// adaptation or discharge of an ancestor predicate.
+    pub(crate) fn lower_selected(
+        self,
         layout: &LayoutRef,
-        shared_state: &VortexSharedState,
-    ) -> VortexResult<Arc<[u64]>> {
-        crate::natural_chunk_boundaries_with_masks(
-            layout,
-            self.split_cols(),
-            Some(self.scan_query.field_masks()),
-            shared_state,
-        )
-    }
-
-    /// Configures a [`VortexLowerCx`] with this plan's split columns, zone-evidence hints,
-    /// and [`ScanQuery`].
-    #[must_use]
-    pub fn configure_lower_cx<'a>(&self, cx: VortexLowerCx<'a>) -> VortexLowerCx<'a> {
-        cx.with_target_morsel_rows(None)
-            .with_split_cols(self.split_cols.clone())
-            .with_skip_zone_evidence(self.skip_zone_evidence)
-            .with_uses_zone_aggregates(self.uses_zone_aggregates)
-            .with_scan_query(Some(Arc::clone(&self.scan_query)))
-    }
-
-    /// Lowers a [`LayoutRef`] using an explicit [`VortexLowererRegistry`] and optional runtime
-    /// [`ScanQuery`] override (used by [`LazyNode::expand_query`] for late query pushdown).
-    #[expect(clippy::too_many_arguments)]
-    pub fn lower_layout_with_registry_and_query(
-        &self,
-        layout: &LayoutRef,
-        segment_map: Arc<[SegmentSpec]>,
-        registry: &VortexLowererRegistry,
-        session: &VortexSession,
-        segment_source: Arc<dyn SegmentSource>,
-        object_id: ObjectId,
+        query: Arc<ScanQuery>,
         row_range: Option<Range<u64>>,
         selection: SelectionDeletes,
         shared_state: Arc<VortexSharedState>,
-        runtime_query: Option<Arc<ScanQuery>>,
     ) -> VortexResult<Arc<Plan>> {
-        self.lower_layout_with_registry_query_and_identity(
-            layout,
-            segment_map,
-            registry,
-            session,
-            segment_source,
-            object_id,
-            None,
-            row_range,
-            selection,
-            shared_state,
-            runtime_query,
-        )
-    }
-
-    /// Lowers a [`LayoutRef`] with an explicit [`VortexLowererRegistry`], optional runtime
-    /// [`ScanQuery`] override, and optional physical [`ObjectIdentity`] for KV caching.
-    #[expect(clippy::too_many_arguments)]
-    pub fn lower_layout_with_registry_query_and_identity(
-        &self,
-        layout: &LayoutRef,
-        segment_map: Arc<[SegmentSpec]>,
-        registry: &VortexLowererRegistry,
-        session: &VortexSession,
-        segment_source: Arc<dyn SegmentSource>,
-        object_id: ObjectId,
-        object_identity: Option<ObjectIdentity>,
-        row_range: Option<Range<u64>>,
-        selection: SelectionDeletes,
-        shared_state: Arc<VortexSharedState>,
-        runtime_query: Option<Arc<ScanQuery>>,
-    ) -> VortexResult<Arc<Plan>> {
-        if matches!(selection, SelectionDeletes::Empty)
-            || runtime_query.as_deref().is_some_and(ScanQuery::is_empty)
-        {
+        if matches!(selection, SelectionDeletes::Empty) || query.is_empty() {
             return Ok(Arc::new(Plan::Empty {
                 dtype: layout.dtype().clone(),
             }));
         }
-        let file_rows = layout.row_count();
-        let window = row_range.filter(|r| r.start != 0 || r.end < file_rows);
-        let has_external_row_restriction =
-            window.is_some() || !matches!(selection, SelectionDeletes::KeepAll);
-        let effective_query = runtime_query.unwrap_or_else(|| Arc::clone(&self.scan_query));
-        let final_query = if has_external_row_restriction {
-            Arc::new(Arc::unwrap_or_clone(effective_query).with_row_restriction())
+        let window = row_range.filter(|r| r.start != 0 || r.end < layout.row_count());
+        let query = if window.is_some() || !selection.is_keep_all() {
+            Arc::new(Arc::unwrap_or_clone(query).with_row_restriction())
         } else {
-            effective_query
+            query
         };
-        let lower_cx = self
-            .configure_lower_cx(VortexLowerCx::new(
-                registry,
-                segment_source,
-                segment_map,
-                session,
-                object_id,
-                global_next_share_id(),
-            ))
-            .with_scan_query(Some(final_query))
-            .with_object_identity(object_identity)
+        let cols = FieldMaskOps::resolve_struct_indices(layout.dtype(), query.field_masks());
+        let split_cols = (!cols.is_empty()).then(|| cols.into_iter().map(FieldId).collect());
+        let cx = self
+            .with_target_morsel_rows(None)
+            .with_split_cols(split_cols)
+            .with_scan_query(Some(query))
             .with_window_and_state(window, shared_state);
-
-        let mut plan = registry.lower(layout, &lower_cx)?;
+        let mut plan = cx.lower(layout)?;
         match selection {
             SelectionDeletes::KeepAll | SelectionDeletes::Empty => {}
             SelectionDeletes::Deleted(deleted) => {
@@ -400,207 +209,29 @@ impl VortexQueryPlan {
         Ok(plan)
     }
 
-    /// Lowers a [`LayoutRef`] using an explicit [`VortexLowererRegistry`] (including
-    /// custom user-defined [`crate::VortexLayoutLowerer`]s that inspect [`VortexLowerCx::scan_query`]).
-    #[expect(clippy::too_many_arguments)]
-    pub fn lower_layout_with_registry(
-        &self,
-        layout: &LayoutRef,
-        segment_map: Arc<[SegmentSpec]>,
-        registry: &VortexLowererRegistry,
-        session: &VortexSession,
-        segment_source: Arc<dyn SegmentSource>,
-        object_id: ObjectId,
-        row_range: Option<Range<u64>>,
-        selection: SelectionDeletes,
-        shared_state: Arc<VortexSharedState>,
-    ) -> VortexResult<Arc<Plan>> {
-        self.lower_layout_with_registry_and_query(
-            layout,
-            segment_map,
-            registry,
-            session,
-            segment_source,
-            object_id,
-            row_range,
-            selection,
-            shared_state,
-            None,
-        )
-    }
-
-    /// Lowers an already-parsed [`Footer`] using an explicit [`VortexLowererRegistry`] (including
-    /// custom user-defined [`crate::VortexLayoutLowerer`]s that inspect [`VortexLowerCx::scan_query`]).
-    #[expect(clippy::too_many_arguments)]
-    pub fn lower_footer_with_registry(
-        &self,
+    /// Prepare a context for a file opened with the built-in layout registry.
+    #[cfg(test)]
+    pub fn for_footer(
         footer: &Footer,
-        registry: &VortexLowererRegistry,
         session: &VortexSession,
-        segment_source: Arc<dyn SegmentSource>,
+        segments: Arc<dyn SegmentSource>,
         object_id: ObjectId,
-        row_range: Option<Range<u64>>,
-        selection: SelectionDeletes,
-        shared_state: Arc<VortexSharedState>,
-    ) -> VortexResult<Arc<Plan>> {
-        self.lower_layout_with_registry(
-            footer.layout(),
+    ) -> VortexLowerCx {
+        VortexLowerCx::new(
+            builtin_lowerer_registry(),
+            segments,
             Arc::clone(footer.segment_map()),
-            registry,
             session,
-            segment_source,
             object_id,
-            row_range,
-            selection,
-            shared_state,
+            global_next_share_id(),
         )
-    }
-
-    /// Lowers an already-parsed [`Footer`] (or a `row_range` window of it) with an arbitrary
-    /// [`SelectionDeletes`] summary (supporting both dense deleted masks and sparse kept indices).
-    #[expect(clippy::too_many_arguments)]
-    pub fn lower_footer_with_selection(
-        &self,
-        footer: &Footer,
-        session: &VortexSession,
-        segment_source: Arc<dyn SegmentSource>,
-        object_id: ObjectId,
-        row_range: Option<Range<u64>>,
-        selection: SelectionDeletes,
-        shared_state: Arc<VortexSharedState>,
-    ) -> VortexResult<Arc<Plan>> {
-        self.lower_footer_with_registry(
-            footer,
-            builtin_lowerer_registry(),
-            session,
-            segment_source,
-            object_id,
-            row_range,
-            selection,
-            shared_state,
-        )
-    }
-
-    /// Lowers an already-parsed [`Footer`] (or a `row_range` window of it) into a [`Plan`] using
-    /// this compiled query plan and the shared builtin lowerer registry.
-    #[expect(clippy::too_many_arguments)]
-    pub fn lower_footer(
-        &self,
-        footer: &Footer,
-        session: &VortexSession,
-        segment_source: Arc<dyn SegmentSource>,
-        object_id: ObjectId,
-        row_range: Option<Range<u64>>,
-        deleted_rows: Option<RowSet>,
-        shared_state: Arc<VortexSharedState>,
-    ) -> VortexResult<Arc<Plan>> {
-        let selection = deleted_rows.map_or(SelectionDeletes::KeepAll, SelectionDeletes::Deleted);
-        self.lower_footer_with_selection(
-            footer,
-            session,
-            segment_source,
-            object_id,
-            row_range,
-            selection,
-            shared_state,
-        )
-    }
-
-    /// Lowers a single [`VortexFile`] (or a `row_range` window of it) with an arbitrary
-    /// [`SelectionDeletes`] summary and optional physical [`ObjectIdentity`] for KV caching.
-    #[expect(clippy::too_many_arguments)]
-    pub fn lower_file_with_selection_and_identity(
-        &self,
-        file: &VortexFile,
-        session: &VortexSession,
-        segment_source: Arc<dyn SegmentSource>,
-        object_id: ObjectId,
-        object_identity: Option<ObjectIdentity>,
-        row_range: Option<Range<u64>>,
-        selection: SelectionDeletes,
-        shared_state: Arc<VortexSharedState>,
-    ) -> VortexResult<Arc<Plan>> {
-        self.lower_layout_with_registry_query_and_identity(
-            file.footer().layout(),
-            Arc::clone(file.footer().segment_map()),
-            builtin_lowerer_registry(),
-            session,
-            segment_source,
-            object_id,
-            object_identity,
-            row_range,
-            selection,
-            shared_state,
-            None,
-        )
-    }
-
-    /// Lowers a single [`VortexFile`] (or a `row_range` window of it) with an arbitrary
-    /// [`SelectionDeletes`] summary.
-    #[expect(clippy::too_many_arguments)]
-    pub fn lower_file_with_selection(
-        &self,
-        file: &VortexFile,
-        session: &VortexSession,
-        segment_source: Arc<dyn SegmentSource>,
-        object_id: ObjectId,
-        row_range: Option<Range<u64>>,
-        selection: SelectionDeletes,
-        shared_state: Arc<VortexSharedState>,
-    ) -> VortexResult<Arc<Plan>> {
-        self.lower_file_with_selection_and_identity(
-            file,
-            session,
-            segment_source,
-            object_id,
-            None,
-            row_range,
-            selection,
-            shared_state,
-        )
-    }
-
-    /// Lowers a single [`VortexFile`] (or a `row_range` window of it) into a [`Plan`] using this
-    /// compiled query plan and the shared builtin lowerer registry.
-    #[expect(clippy::too_many_arguments)]
-    pub fn lower_file(
-        &self,
-        file: &VortexFile,
-        session: &VortexSession,
-        segment_source: Arc<dyn SegmentSource>,
-        object_id: ObjectId,
-        row_range: Option<Range<u64>>,
-        deleted_rows: Option<RowSet>,
-        shared_state: Arc<VortexSharedState>,
-    ) -> VortexResult<Arc<Plan>> {
-        self.lower_footer(
-            file.footer(),
-            session,
-            segment_source,
-            object_id,
-            row_range,
-            deleted_rows,
-            shared_state,
-        )
-    }
-
-    /// Combines lazy table files into one [`Plan::RowSequence`] for cross-file work-stealing inside a
-    /// single [`scandal::scan::Scan`]. The layout retains physical file order. Supply ranking
-    /// per execution through [`scandal::scan::ScanBuilder::with_priority_order`].
-    #[must_use]
-    pub fn build_table_plan(files: Vec<Arc<VortexLazyTableFile>>, dtype: DType) -> Arc<Plan> {
-        let children: Vec<Arc<Plan>> = files
-            .into_iter()
-            .map(|file| Arc::new(Plan::Lazy(file)))
-            .collect();
-        Plan::from_partitions(dtype, children)
     }
 
     /// Collects [`IoIntent::Announce`] requests for all non-empty data segments of the columns
     /// decoded by this query plan directly from `footer`'s layout tree and `segment_map` in
     /// $O(\text{\#projected\_segments})$ without materializing per-morsel [`Plan`] children.
     pub fn collect_projected_segment_announces(
-        &self,
+        blueprint: &Blueprint,
         footer: &Footer,
         object_id: ObjectId,
     ) -> VortexResult<Vec<IoRequest>> {
@@ -608,10 +239,7 @@ impl VortexQueryPlan {
         if root_layout.row_count() == 0 {
             return Ok(Vec::new());
         }
-        let cols = self
-            .blueprint
-            .masks()
-            .decode_cols(self.blueprint.is_aggregate());
+        let cols = blueprint.masks().decode_cols(blueprint.is_aggregate());
         let masks = cols.to_field_masks(root_layout.dtype());
         if masks.is_empty() {
             return Ok(Vec::new());
@@ -837,90 +465,13 @@ fn collect_layout_segment_announces(
 /// (such as DuckDB's `MultiFileSession` or DataFusion's file metadata cache) can cache it.
 pub type FooterCacheHook = Arc<dyn Fn(&Footer) + Send + Sync>;
 
-/// Optional synchronous mid-scan file-pruning callback returning `Ok(true)` when a runtime dynamic
-/// filter (e.g. Top-K or hash-join pushdown) proves this file can contribute zero rows.
-pub type FilePruneHook = Arc<dyn Fn() -> VortexResult<bool> + Send + Sync>;
-
-struct PrunablePartitions {
-    inner: Arc<dyn PartitionSource>,
-    pruner: FilePruneHook,
-}
-
-impl fmt::Debug for PrunablePartitions {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PrunablePartitions")
-            .field("inner", &self.inner)
-            .finish_non_exhaustive()
-    }
-}
-
-impl PartitionSource for PrunablePartitions {
-    fn may_open_files(&self) -> bool {
-        self.inner.may_open_files()
-    }
-
-    fn region_count(&self) -> usize {
-        self.inner.region_count()
-    }
-
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
-        self.inner.positions()
-    }
-
-    fn dtype(&self) -> &DType {
-        self.inner.dtype()
-    }
-
-    fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
-        if (self.pruner)()? {
-            return Ok(Arc::new(Plan::Empty {
-                dtype: self.inner.dtype().clone(),
-            }));
-        }
-        self.inner.materialize(idx, query)
-    }
-}
-
-fn wrap_plan_with_pruner(plan: Arc<Plan>, pruner: &FilePruneHook) -> Arc<Plan> {
-    match plan.as_ref() {
-        Plan::RowSequence(scandal::plan::RowSequence::OnDemand(seq)) => {
-            Plan::from_partition_source(Arc::new(PrunablePartitions {
-                inner: Arc::clone(seq),
-                pruner: Arc::clone(pruner),
-            }))
-        }
-        Plan::Indexed { data, evidence } => {
-            let wrapped = wrap_plan_with_pruner(Arc::clone(data), pruner);
-            if Arc::ptr_eq(&wrapped, data) {
-                plan
-            } else {
-                Arc::new(Plan::Indexed {
-                    data: wrapped,
-                    evidence: Arc::clone(evidence),
-                })
-            }
-        }
-        Plan::Deleted { data, deletes } => {
-            let wrapped = wrap_plan_with_pruner(Arc::clone(data), pruner);
-            if Arc::ptr_eq(&wrapped, data) {
-                plan
-            } else {
-                Arc::new(Plan::Deleted {
-                    data: wrapped,
-                    deletes: Arc::clone(deletes),
-                })
-            }
-        }
-        _ => plan,
-    }
-}
-
 /// A lazy file unit inside a multi-file Scan v3 table plan.
 ///
 /// No I/O occurs until a worker claims this node; at that point it reads the footer completely
 /// sans-IO through the scan's `IoScheduler` (or reuses a cached [`Footer`]), validates that its
 /// schema matches the table `dtype`, and lowers the file into chunk/morsel plans that every worker
 /// in the scan can steal.
+#[derive(Clone)]
 pub struct VortexLazyTableFile {
     object_id: ObjectId,
     object_identity: Option<ObjectIdentity>,
@@ -928,12 +479,11 @@ pub struct VortexLazyTableFile {
     known_row_count: Option<u64>,
     dtype: DType,
     session: VortexSession,
-    query_plan: Arc<VortexQueryPlan>,
     cached_footer: Option<Footer>,
     on_footer: Option<FooterCacheHook>,
-    pruner: Option<FilePruneHook>,
     row_range: Option<Range<u64>>,
     selection: Selection,
+    registry: Option<VortexLowererRegistry>,
     shared_state: Option<Arc<VortexSharedState>>,
     decoded_cache: Option<Arc<DecodedSegmentCache>>,
     expected_workers: usize,
@@ -946,20 +496,26 @@ impl fmt::Debug for VortexLazyTableFile {
             .field("known_file_size", &self.known_file_size)
             .field("known_row_count", &self.known_row_count)
             .field("has_cached_footer", &self.cached_footer.is_some())
-            .field("has_pruner", &self.pruner.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl VortexLazyTableFile {
+    /// Combines lazy table files into one [`Plan::RowSequence`] for cross-file work-stealing inside a
+    /// single [`scandal::scan::Scan`]. The layout retains physical file order. Supply ranking
+    /// per execution through [`scandal::scan::ScanBuilder::with_priority_order`].
+    #[must_use]
+    pub fn build_table_plan(files: Vec<Arc<VortexLazyTableFile>>, dtype: DType) -> Arc<Plan> {
+        let children: Vec<Arc<Plan>> = files
+            .into_iter()
+            .map(|file| Arc::new(Plan::Lazy(file)))
+            .collect();
+        Plan::from_partitions(dtype, children)
+    }
+
     /// Creates a lazy file node registered on the scan's `IoScheduler` under `object_id`.
     #[must_use]
-    pub fn new(
-        object_id: ObjectId,
-        dtype: DType,
-        session: VortexSession,
-        query_plan: Arc<VortexQueryPlan>,
-    ) -> Self {
+    pub fn new(object_id: ObjectId, dtype: DType, session: VortexSession) -> Self {
         Self {
             object_id,
             object_identity: None,
@@ -967,16 +523,23 @@ impl VortexLazyTableFile {
             known_row_count: None,
             dtype,
             session,
-            query_plan,
             cached_footer: None,
             on_footer: None,
-            pruner: None,
             row_range: None,
             selection: Selection::All,
+            registry: None,
             shared_state: None,
             decoded_cache: None,
             expected_workers: 1,
         }
+    }
+
+    /// Custom lowerers participate in the same expansion as built-in layouts.
+    /// They receive demand only when the active scan opens the file.
+    #[must_use]
+    pub fn with_registry(mut self, registry: VortexLowererRegistry) -> Self {
+        self.registry = Some(registry);
+        self
     }
 
     /// Shares a single [`Arc<VortexSharedState>`] across multiple files in a table scan instead of
@@ -1044,17 +607,6 @@ impl VortexLazyTableFile {
         self
     }
 
-    /// Attaches a synchronous mid-scan file-pruning callback evaluated both before opening/lowering
-    /// this file and before materializing each chunk of an already-opened file.
-    #[must_use]
-    pub fn with_pruner(
-        mut self,
-        pruner: impl Fn() -> VortexResult<bool> + Send + Sync + 'static,
-    ) -> Self {
-        self.pruner = Some(Arc::new(pruner));
-        self
-    }
-
     /// Restricts this file to a per-file row range and selection.
     #[must_use]
     pub fn with_row_filter(mut self, row_range: Option<Range<u64>>, selection: Selection) -> Self {
@@ -1063,19 +615,28 @@ impl VortexLazyTableFile {
         self
     }
 
-    /// Exact partials require an unrestricted file, including when the pruner currently keeps it.
+    /// Exact partials require an unrestricted file.
     #[must_use]
     pub fn summarize_cached_stats(&self, req: &AggRequest) -> Option<Scalar> {
-        if self.pruner.is_some()
-            || self.row_range.is_some()
-            || !matches!(self.selection, Selection::All)
-        {
+        if self.row_range.is_some() || !matches!(self.selection, Selection::All) {
             return None;
         }
         self.cached_source()?.eval_aggregate_sync(req)
     }
 
+    // A custom registry can reinterpret a built-in encoding. Only its
+    // lowerers can supply evidence or identities for those logical values.
+    fn physical_identity(&self) -> Option<ObjectIdentity> {
+        self.registry
+            .is_none()
+            .then(|| self.object_identity.clone())
+            .flatten()
+    }
+
     fn cached_source(&self) -> Option<VortexFileZoneSource> {
+        if self.registry.is_some() {
+            return None;
+        }
         let footer = self.cached_footer.as_ref()?;
         if footer.dtype() != &self.dtype {
             return None;
@@ -1091,15 +652,8 @@ impl VortexLazyTableFile {
         &self,
         footer: &Footer,
         preloaded: FxHashMap<u32, BufferHandle>,
-        runtime_query: Option<Arc<ScanQuery>>,
+        query: Arc<ScanQuery>,
     ) -> VortexResult<Arc<Plan>> {
-        if let Some(pruner) = &self.pruner
-            && pruner()?
-        {
-            return Ok(Arc::new(Plan::Empty {
-                dtype: self.dtype.clone(),
-            }));
-        }
         if footer.dtype() != &self.dtype {
             vortex_bail!(
                 "Vortex table file dtype {} does not match table dtype {}",
@@ -1112,94 +666,8 @@ impl VortexLazyTableFile {
             r.start.min(file_rows)..r.end.min(file_rows)
         });
         let selection = selection_to_deletes(&self.selection, &active_range);
-        if matches!(selection, SelectionDeletes::Empty)
-            || runtime_query.as_deref().is_some_and(ScanQuery::is_empty)
-        {
-            return Ok(Arc::new(Plan::Empty {
-                dtype: self.dtype.clone(),
-            }));
-        }
-
-        let is_full_file =
-            active_range.start == 0 && active_range.end == file_rows && selection.is_keep_all();
-        let conjuncts = self.query_plan.blueprint().conjuncts();
-        let mut keep_file_indexed: Option<Arc<VortexFileZoneSource>> = None;
-
-        // Evaluate file-level `Footer::statistics()` synchronously right here (`0` layout lowering
-        // when falsified, and `0` `Plan::Indexed` / `Frontier::push_scout` hop when the file
-        // survives without satisfying any conjunct or aggregate!).
-        if is_full_file
-            && file_rows > 0
-            && let Some(file_stats) = footer.statistics()
-            && (!conjuncts.is_empty() || self.query_plan.blueprint().is_reduction())
-        {
-            let file_source = Arc::new(VortexFileZoneSource::new(
-                file_rows,
-                Some(Arc::new(file_stats.clone())),
-                self.dtype.clone(),
-            ));
-            let file_bounds = file_source.zone_bounds();
-            let mut exec_ctx = self.session.create_execution_ctx();
-            let mut any_satisfied = false;
-
-            for c in conjuncts {
-                let falsify_opt = if DynamicExprUpdates::new(&c.eval).is_some() {
-                    let snapped = Blueprint::snapshot_dynamic_expr(&c.eval);
-                    if let Some(sc) = snapped.as_opt::<Literal>()
-                        && let Some(b) = sc.as_bool_opt()
-                    {
-                        match b.value() {
-                            Some(true) => None,
-                            Some(false) | None => {
-                                return Ok(Arc::new(Plan::Empty {
-                                    dtype: self.dtype.clone(),
-                                }));
-                            }
-                        }
-                    } else {
-                        EvidenceEvaluator::compile_falsify_with_session(&snapped, &self.session)
-                            .and_then(|p| {
-                                scandal::compile::evidence::CompiledProof::compile(p)
-                                    .ok()
-                                    .map(Arc::new)
-                            })
-                    }
-                } else {
-                    c.falsify_proof.clone()
-                };
-                if let Some(proof) = &falsify_opt
-                    && let Ok(mask) = EvidenceEvaluator::eval_compiled_proof_in_memory(
-                        proof,
-                        &file_bounds,
-                        |input, agg, stat_dt| file_source.bind_zone_stat_sync(input, agg, stat_dt),
-                        &mut exec_ctx,
-                    )
-                    && !mask.is_empty()
-                    && mask.value(0)
-                {
-                    return Ok(Arc::new(Plan::Empty {
-                        dtype: self.dtype.clone(),
-                    }));
-                }
-                if !any_satisfied
-                    && let Some(sat_proof) = &c.satisfy_proof
-                    && let Ok(mask) = EvidenceEvaluator::eval_compiled_proof_in_memory(
-                        sat_proof,
-                        &file_bounds,
-                        |input, agg, stat_dt| file_source.bind_zone_stat_sync(input, agg, stat_dt),
-                        &mut exec_ctx,
-                    )
-                    && !mask.is_empty()
-                    && mask.value(0)
-                {
-                    any_satisfied = true;
-                }
-            }
-
-            if any_satisfied || self.query_plan.blueprint().is_reduction() {
-                keep_file_indexed = Some(file_source);
-            }
-        }
+        let whole = active_range == (0..file_rows) && selection.is_keep_all();
+        let needs_evidence = query.needs_evidence();
 
         let shared_state = if let Some(shared) = &self.shared_state {
             shared.insert_preloaded_for_object(self.object_id, preloaded);
@@ -1213,29 +681,42 @@ impl VortexLazyTableFile {
             }
             Arc::new(st)
         };
-        let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableSegmentSource);
-        let mut plan = self
-            .query_plan
-            .lower_layout_with_registry_query_and_identity(
-                footer.layout(),
-                Arc::clone(footer.segment_map()),
-                builtin_lowerer_registry(),
-                &self.session,
-                segments,
-                self.object_id,
-                self.object_identity.clone(),
-                Some(active_range),
-                selection,
-                shared_state,
-                runtime_query,
-            )?;
-        if let Some(pruner) = &self.pruner {
-            plan = wrap_plan_with_pruner(plan, pruner);
-        }
-        if let Some(evidence) = keep_file_indexed {
+        let plan = VortexLowerCx::new(
+            self.registry
+                .as_ref()
+                .map_or_else(|| builtin_lowerer_registry(), |registry| registry),
+            Arc::new(UnreachableSegmentSource),
+            Arc::clone(footer.segment_map()),
+            &self.session,
+            self.object_id,
+            global_next_share_id(),
+        )
+        .with_object_identity(self.physical_identity())
+        .lower_selected(
+            footer.layout(),
+            query,
+            Some(active_range),
+            selection,
+            shared_state,
+        )?;
+        // Footer statistics describe the full physical file. The scan or
+        // splitter evaluates them against its own residuals and live inputs.
+        if whole
+            && self.registry.is_none()
+            && needs_evidence
+            && file_rows > 0
+            && plan.has_exact_row_count()
+            && plan.row_count() == file_rows
+            && let Some(stats) = footer.statistics()
+        {
+            let evidence = VortexFileZoneSource::new(
+                file_rows,
+                Some(Arc::new(stats.clone())),
+                self.dtype.clone(),
+            );
             return Ok(Arc::new(Plan::Indexed {
                 data: plan,
-                evidence,
+                evidence: Arc::new(evidence),
             }));
         }
         Ok(plan)
@@ -1280,10 +761,7 @@ impl LazyNode for VortexLazyTableFile {
     }
 
     fn cache_identity(&self) -> Option<PlanCacheIdentity> {
-        if self.pruner.is_some() {
-            return None;
-        }
-        let object = self.object_identity.clone()?;
+        let object = self.physical_identity()?;
         let file_rows = self
             .cached_footer
             .as_ref()
@@ -1320,34 +798,14 @@ impl LazyNode for VortexLazyTableFile {
                 )
             });
         }
-        let query = &*request.query_for(self.dtype());
+        let query = request.query_for(self.dtype());
         if query.is_empty() {
             let dtype = self.dtype.clone();
             return Box::pin(async move { Ok(Arc::new(Plan::Empty { dtype })) });
         }
-        self.expand_with_runtime_query(Some(Arc::new(query.clone())), io)
-    }
-}
-
-impl VortexLazyTableFile {
-    fn expand_with_runtime_query(
-        &self,
-        runtime_query: Option<Arc<ScanQuery>>,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
-        if let Some(pruner) = &self.pruner {
-            match pruner() {
-                Ok(true) => {
-                    let dtype = self.dtype.clone();
-                    return Box::pin(async move { Ok(Arc::new(Plan::Empty { dtype })) });
-                }
-                Ok(false) => {}
-                Err(err) => return Box::pin(async move { Err(err) }),
-            }
-        }
         if let Some(footer) = self.cached_footer.clone() {
             return Box::pin(async move {
-                self.lower_opened_footer(&footer, FxHashMap::default(), runtime_query)
+                self.lower_opened_footer(&footer, FxHashMap::default(), query)
             });
         }
         let object_id = self.object_id;
@@ -1363,174 +821,19 @@ impl VortexLazyTableFile {
             if let Some(hook) = &self.on_footer {
                 hook(&footer);
             }
-            self.lower_opened_footer(&footer, preloaded, runtime_query)
+            self.lower_opened_footer(&footer, preloaded, query)
         })
-    }
-}
-
-/// Default maximum number of compiled [`VortexQueryPlan`] entries retained in a
-/// [`VortexQueryPlanCache`] (`256`, bounded FIFO eviction).
-pub const DEFAULT_QUERY_PLAN_CACHE_CAPACITY: usize = 256;
-
-type QueryPlanCacheKey = (ExactBoundExpr, Option<ExactBoundExpr>, DType, bool);
-
-#[derive(Debug, Default)]
-struct QueryPlanCacheInner {
-    entries: FxHashMap<QueryPlanCacheKey, Arc<VortexQueryPlan>>,
-    fifo: VecDeque<QueryPlanCacheKey>,
-}
-
-/// Thread-safe bounded cache of [`VortexQueryPlan`]s keyed by `(projection, filter, file_dtype)`.
-///
-/// In homogeneous multi-file scans every file shares the exact same entry (1 hit after the first
-/// file); under schema evolution or ad-hoc parameter churn, entries are capped at `capacity`
-/// ([`DEFAULT_QUERY_PLAN_CACHE_CAPACITY`] by default) via FIFO eviction so long-lived sessions
-/// never grow unbounded.
-#[derive(Debug)]
-pub struct VortexQueryPlanCache {
-    inner: RwLock<QueryPlanCacheInner>,
-    capacity: usize,
-}
-
-impl Default for VortexQueryPlanCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl VortexQueryPlanCache {
-    /// Creates an empty [`VortexQueryPlanCache`] bounded to [`DEFAULT_QUERY_PLAN_CACHE_CAPACITY`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_capacity(DEFAULT_QUERY_PLAN_CACHE_CAPACITY)
-    }
-
-    /// Creates an empty [`VortexQueryPlanCache`] with an explicit FIFO `capacity`.
-    #[must_use]
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            inner: RwLock::new(QueryPlanCacheInner::default()),
-            capacity,
-        }
-    }
-
-    /// Returns the configured maximum number of cached query plans.
-    #[inline]
-    #[must_use]
-    pub const fn capacity(&self) -> usize {
-        self.capacity
-    }
-
-    /// Returns the number of currently cached query plans.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.inner.read().entries.len()
-    }
-
-    /// Returns `true` when zero query plans are cached.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.inner.read().entries.is_empty()
-    }
-
-    /// Looks up or compiles a projection [`VortexQueryPlan`] for `(filter, projection, root_dtype)`.
-    #[must_use]
-    pub fn get_or_compile_project(
-        &self,
-        filter: Option<BoundExpression>,
-        projection: BoundExpression,
-        root_dtype: &DType,
-    ) -> Arc<VortexQueryPlan> {
-        self.get_or_compile_project_inner(filter, projection, root_dtype, None, false)
-    }
-
-    /// Looks up or compiles a projection [`VortexQueryPlan`] using `session` for extension
-    /// `StatsRewriteRule` lookup (`falsify` / `satisfy`).
-    #[must_use]
-    pub fn get_or_compile_project_with_session(
-        &self,
-        filter: Option<BoundExpression>,
-        projection: BoundExpression,
-        root_dtype: &DType,
-        session: &VortexSession,
-    ) -> Arc<VortexQueryPlan> {
-        self.get_or_compile_project_inner(filter, projection, root_dtype, Some(session), false)
-    }
-
-    /// Looks up or compiles a projection [`VortexQueryPlan`] whose dynamic filter conjuncts are
-    /// advisory (re-enforced by an upstream operator such as DataFusion `SortExec`/`HashJoinExec`),
-    /// enabling [`Blueprint::with_skip_unselective_dynamic`].
-    #[must_use]
-    pub fn get_or_compile_advisory_project_with_session(
-        &self,
-        filter: Option<BoundExpression>,
-        projection: BoundExpression,
-        root_dtype: &DType,
-        session: &VortexSession,
-    ) -> Arc<VortexQueryPlan> {
-        self.get_or_compile_project_inner(filter, projection, root_dtype, Some(session), true)
-    }
-
-    fn get_or_compile_project_inner(
-        &self,
-        filter: Option<BoundExpression>,
-        projection: BoundExpression,
-        root_dtype: &DType,
-        session: Option<&VortexSession>,
-        skip_unselective_dynamic: bool,
-    ) -> Arc<VortexQueryPlan> {
-        let key = (
-            ExactBoundExpr(projection.clone()),
-            filter.clone().map(ExactBoundExpr),
-            root_dtype.clone(),
-            skip_unselective_dynamic,
-        );
-        if self.capacity > 0
-            && let Some(cached) = self.inner.read().entries.get(&key)
-        {
-            return Arc::clone(cached);
-        }
-        let mut guard = self.inner.write();
-        if self.capacity > 0
-            && let Some(cached) = guard.entries.get(&key)
-        {
-            return Arc::clone(cached);
-        }
-        let mut plan = match session {
-            Some(s) => {
-                VortexQueryPlan::compile_project_with_session(filter, projection, root_dtype, s)
-            }
-            None => VortexQueryPlan::compile_project(filter, projection, root_dtype),
-        };
-        if skip_unselective_dynamic {
-            plan.blueprint = Arc::new(
-                plan.blueprint
-                    .as_ref()
-                    .clone()
-                    .with_skip_unselective_dynamic(true),
-            );
-        }
-        let compiled = Arc::new(plan);
-        if self.capacity == 0 {
-            return compiled;
-        }
-        while guard.entries.len() >= self.capacity {
-            let Some(oldest) = guard.fifo.pop_front() else {
-                break;
-            };
-            guard.entries.remove(&oldest);
-        }
-        guard.fifo.push_back(key.clone());
-        guard.entries.insert(key, Arc::clone(&compiled));
-        compiled
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use scandal::plan::{CompareOperator, dynamic};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicI64, Ordering};
 
+    use crate::VortexV3DataSource;
+    use futures::TryStreamExt;
     use scandal::compile::Blueprint;
     use scandal::io::{
         ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
@@ -1542,33 +845,31 @@ mod tests {
         NumericalAggregateOpts, Plan, ValueBound, ValueBoundOptions,
     };
     use scandal::scan::{OrderMode, PriorityOrder, Progress, Scan};
-    use vortex_array::IntoArray;
     use vortex_array::aggregate_fn::fns::min::Min;
     use vortex_array::aggregate_fn::session::AggregateFnSession;
     use vortex_array::arrays::{PrimitiveArray, StructArray};
     use vortex_array::buffer::BufferHandle;
     use vortex_array::dtype::session::DTypeSession;
-    use vortex_array::dtype::{DType, Nullability, PType};
     use vortex_array::memory::MemorySession;
     use vortex_array::optimizer::kernels::KernelSession;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::session::ScalarFnSession;
     use vortex_array::session::ArraySession;
+    use vortex_array::{IntoArray, VortexSessionExecute};
     use vortex_buffer::{Buffer, ByteBufferMut};
     use vortex_error::VortexResult;
     use vortex_expr::stats::StatsSession;
-    use vortex_expr::{col, eq, lit, root};
+    use vortex_expr::{col, eq, lit};
     use vortex_file::{OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyBuilder};
     use vortex_io::runtime::single::block_on as vx_block_on;
     use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
     use vortex_layout::session::LayoutSession;
     use vortex_scan::selection::Selection;
     use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
+    use vortex_scan::{DataSource, ScanRequest};
     use vortex_session::VortexSession;
 
-    use super::{
-        SelectionDeleteSource, VortexLazyTableFile, VortexQueryPlan, VortexQueryPlanCache,
-    };
+    use super::{SelectionDeleteSource, SelectionDeletes, VortexLazyTableFile, VortexLowerCx};
     use crate::{ObjectStoreIoPump, VortexPlanBuilder, VortexSharedState};
 
     fn test_session() -> VortexSession {
@@ -1588,6 +889,65 @@ mod tests {
         vortex_scan::initialize(&session);
         vortex_file::register_default_encodings(&session);
         session
+    }
+
+    #[test]
+    fn data_source_binds_each_projection_in_both_partition_modes() -> VortexResult<()> {
+        vx_block_on(|handle| async {
+            let session = test_session().with_handle(handle);
+            let mut ctx = session.create_execution_ctx();
+            let input = StructArray::from_fields(&[
+                ("key", PrimitiveArray::from_iter(0_i64..16).into_array()),
+                (
+                    "value",
+                    PrimitiveArray::from_iter(100_i64..116).into_array(),
+                ),
+            ])?
+            .into_array();
+            let mut bytes = ByteBufferMut::empty();
+            session
+                .write_options()
+                .disable_editions()
+                .write(&mut bytes, input.to_array_stream())
+                .await?;
+            let bytes = bytes.freeze();
+            let file = session.open_options().open_buffer(bytes.clone())?;
+            let source = VortexV3DataSource::from_file(
+                &file,
+                Arc::new(bytes.clone()),
+                "in-memory",
+                Some(bytes.len() as u64),
+            );
+            for ordered in [false, true] {
+                for (key, column, expected) in [
+                    (-1_i64, "value", vec![]),
+                    (7, "value", vec![107_i64]),
+                    (7, "key", vec![7]),
+                ] {
+                    let request = ScanRequest {
+                        ordered,
+                        filter: Some(eq(col("key"), lit(key))),
+                        projection: col(column),
+                        split_concurrency: std::num::NonZeroUsize::new(1),
+                        ..ScanRequest::default()
+                    };
+                    let scan = source.scan(request).await?;
+                    let dtype = scan.dtype().clone();
+                    let mut partitions = scan.partitions();
+                    let mut values = Vec::new();
+                    while let Some(partition) = partitions.try_next().await? {
+                        let mut batches = partition.execute()?;
+                        while let Some(batch) = batches.try_next().await? {
+                            assert_eq!(batch.dtype(), &dtype);
+                            let array = batch.execute::<PrimitiveArray>(&mut ctx)?;
+                            values.extend_from_slice(array.as_slice::<i64>());
+                        }
+                    }
+                    assert_eq!(values, expected);
+                }
+            }
+            Ok(())
+        })
     }
 
     #[test]
@@ -1621,14 +981,12 @@ mod tests {
                 None,
                 ColMask::from_indices(vec![FieldId(0)]),
             )?);
-            let qp_a = VortexQueryPlan::from_blueprint(bp_a, &root_dt);
 
             let bp_b = Arc::new(Blueprint::compile(
                 &root_dt,
                 None,
                 ColMask::from_indices(vec![FieldId(1)]),
             )?);
-            let qp_b = VortexQueryPlan::from_blueprint(bp_b, &root_dt);
 
             let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
             let obj_id = scheduler.register(ObjectSpec::new(
@@ -1638,8 +996,10 @@ mod tests {
                 Some(file_bytes.len() as u64),
             ));
 
-            let announces_a = qp_a.collect_projected_segment_announces(vxf.footer(), obj_id)?;
-            let announces_b = qp_b.collect_projected_segment_announces(vxf.footer(), obj_id)?;
+            let announces_a =
+                VortexLowerCx::collect_projected_segment_announces(&bp_a, vxf.footer(), obj_id)?;
+            let announces_b =
+                VortexLowerCx::collect_projected_segment_announces(&bp_b, vxf.footer(), obj_id)?;
             assert!(
                 announces_a.len() >= 2,
                 "expected >= 2 chunks for col_a, got {}",
@@ -1654,19 +1014,19 @@ mod tests {
             }
 
             let shared_state = Arc::new(VortexSharedState::new());
-            let plan = qp_a.lower_file(
-                &vxf,
-                &session,
-                vxf.segment_source(),
-                obj_id,
-                None,
-                None,
-                shared_state,
-            )?;
-
+            let request = scandal::format::ScanRequest::new(bp_a);
+            let plan =
+                VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
+                    .lower_selected(
+                        vxf.footer().layout(),
+                        request.query_for(&root_dt),
+                        None,
+                        SelectionDeletes::KeepAll,
+                        shared_state,
+                    )?;
             let scan = Scan::builder_with_scheduler(
                 plan,
-                scandal::format::ScanRequest::new(Arc::clone(qp_a.blueprint())),
+                request,
                 Arc::clone(&scheduler),
                 OrderMode::Unordered,
             )
@@ -1748,15 +1108,7 @@ mod tests {
             }
 
             let root_dt = footers[0].dtype().clone();
-            let bp = Arc::new(Blueprint::compile(
-                &root_dt,
-                None,
-                ColMask::from_indices(vec![FieldId(0)]),
-            )?);
-            let qp = Arc::new(VortexQueryPlan::from_blueprint(Arc::clone(&bp), &root_dt));
-
             let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-            let winner = Arc::new(AtomicUsize::new(usize::MAX));
             let mut obj_to_idx = rustc_hash::FxHashMap::default();
             let mut lazy_files = Vec::with_capacity(num_files);
 
@@ -1768,31 +1120,42 @@ mod tests {
                     Some(bytes.len() as u64),
                 ));
                 obj_to_idx.insert(obj_id, file_idx);
-                let winning_file = Arc::clone(&winner);
-                let lazy = super::VortexLazyTableFile::new(
-                    obj_id,
-                    root_dt.clone(),
-                    session.clone(),
-                    Arc::clone(&qp),
-                )
-                .with_known_file_size(Some(bytes.len() as u64))
-                .with_cached_footer(footer)
-                .with_pruner(move || {
-                    let best = winning_file.load(Ordering::Acquire);
-                    Ok(best != usize::MAX && best != file_idx)
-                });
-                assert!(lazy.summarize(&AggRequest::row_count()).is_none());
+                let lazy =
+                    super::VortexLazyTableFile::new(obj_id, root_dt.clone(), session.clone())
+                        .with_known_file_size(Some(bytes.len() as u64))
+                        .with_cached_footer(footer);
                 lazy_files.push(Arc::new(lazy));
             }
 
             lazy_files.reverse();
             let key = col("event_time").bind(&root_dt)?;
-            let plan = VortexQueryPlan::build_table_plan(lazy_files, root_dt);
+            let plan = VortexLazyTableFile::build_table_plan(lazy_files, root_dt.clone());
             for (best, priority) in [
                 (0, PriorityOrder::ascending(key.clone())),
-                (num_files - 1, PriorityOrder::descending(key)),
+                (num_files - 1, PriorityOrder::descending(key.clone())),
             ] {
-                winner.store(usize::MAX, Ordering::Release);
+                // A cutoff belongs to one execution. No state on a physical
+                // file is reset when another scan chooses the opposite order.
+                let (op, initial, limit) = if best == 0 {
+                    (CompareOperator::Lt, i64::MAX, rows_per_file)
+                } else {
+                    (CompareOperator::Gte, i64::MIN, (best as i64) * 1_000_000)
+                };
+                let cutoff = Arc::new(AtomicI64::new(initial));
+                let current = Arc::clone(&cutoff);
+                let predicate = dynamic(
+                    op,
+                    move || Scalar::from(current.load(Ordering::Acquire)).into_value(),
+                    key.dtype().clone(),
+                    true,
+                    col("event_time"),
+                )
+                .bind(&root_dt)?;
+                let bp = Arc::new(Blueprint::compile(
+                    &root_dt,
+                    Some(predicate),
+                    ColMask::from_indices(vec![FieldId(0)]),
+                )?);
                 let scan = Scan::builder_with_scheduler(
                     Arc::clone(&plan),
                     scandal::format::ScanRequest::new(Arc::clone(&bp)),
@@ -1822,7 +1185,7 @@ mod tests {
                                 progressed = true;
                                 // Simulate a Top-K cutoff that leaves only the best file.
                                 if batches == 1 {
-                                    winner.store(best, Ordering::Release);
+                                    cutoff.store(limit, Ordering::Release);
                                 }
                             }
                             Progress::Yield => {
@@ -1879,44 +1242,6 @@ mod tests {
             }
             Ok(())
         })
-    }
-
-    #[test]
-    fn query_plan_cache_enforces_bounded_fifo_eviction() -> VortexResult<()> {
-        let dt = DType::struct_(
-            [("k", DType::Primitive(PType::I64, Nullability::NonNullable))],
-            Nullability::NonNullable,
-        );
-        let proj = root().bind(&dt)?;
-        let cache = VortexQueryPlanCache::with_capacity(2);
-        assert_eq!(cache.capacity(), 2);
-
-        let f0 = eq(col("k"), lit(0_i64)).bind(&dt)?;
-        let f1 = eq(col("k"), lit(1_i64)).bind(&dt)?;
-        let f2 = eq(col("k"), lit(2_i64)).bind(&dt)?;
-
-        let p0_first = cache.get_or_compile_project(Some(f0.clone()), proj.clone(), &dt);
-        let p0_hit = cache.get_or_compile_project(Some(f0.clone()), proj.clone(), &dt);
-        assert!(Arc::ptr_eq(&p0_first, &p0_hit));
-        assert_eq!(cache.len(), 1);
-
-        let p1 = cache.get_or_compile_project(Some(f1.clone()), proj.clone(), &dt);
-        assert_eq!(cache.len(), 2);
-
-        // Inserting `f2` must evict `f0` (FIFO) while retaining `f1`.
-        let _p2 = cache.get_or_compile_project(Some(f2), proj.clone(), &dt);
-        assert_eq!(cache.len(), 2);
-
-        let p1_hit = cache.get_or_compile_project(Some(f1), proj.clone(), &dt);
-        assert!(Arc::ptr_eq(&p1, &p1_hit));
-
-        let p0_recompiled = cache.get_or_compile_project(Some(f0), proj, &dt);
-        assert!(
-            !Arc::ptr_eq(&p0_first, &p0_recompiled),
-            "oldest FIFO entry f0 should have been evicted when capacity=2 was exceeded"
-        );
-        assert_eq!(cache.len(), 2);
-        Ok(())
     }
 
     #[test]
@@ -2016,45 +1341,30 @@ mod tests {
 
             let vxf = session.open_options().open_buffer(bytes.clone())?;
             let root_dt = vxf.dtype().clone();
-            let qp = Arc::new(VortexQueryPlan::compile_project(
-                None,
-                root().bind(&root_dt)?,
-                &root_dt,
-            ));
             let lazy_a = Arc::new(
-                VortexLazyTableFile::new(
-                    ObjectId(1),
-                    root_dt.clone(),
-                    session.clone(),
-                    Arc::clone(&qp),
-                )
-                .with_object_identity(id_v1_a)
-                .with_cached_footer(vxf.footer().clone())
-                .with_row_filter(
-                    None,
-                    Selection::IncludeByIndex(StrictSortedBuffer::try_new(Buffer::from_iter([
-                        2_u64, 10,
-                    ]))?),
-                ),
+                VortexLazyTableFile::new(ObjectId(1), root_dt.clone(), session.clone())
+                    .with_object_identity(id_v1_a)
+                    .with_cached_footer(vxf.footer().clone())
+                    .with_row_filter(
+                        None,
+                        Selection::IncludeByIndex(StrictSortedBuffer::try_new(Buffer::from_iter(
+                            [2_u64, 10],
+                        ))?),
+                    ),
             );
             let lazy_b = Arc::new(
-                VortexLazyTableFile::new(
-                    ObjectId(2),
-                    root_dt.clone(),
-                    session.clone(),
-                    Arc::clone(&qp),
-                )
-                .with_object_identity(ObjectIdentity::versioned(
-                    "s3://bucket/data.vortex",
-                    "etag-v1",
-                ))
-                .with_cached_footer(vxf.footer().clone())
-                .with_row_filter(
-                    None,
-                    Selection::IncludeByIndex(StrictSortedBuffer::try_new(Buffer::from_iter([
-                        2_u64, 11,
-                    ]))?),
-                ),
+                VortexLazyTableFile::new(ObjectId(2), root_dt.clone(), session.clone())
+                    .with_object_identity(ObjectIdentity::versioned(
+                        "s3://bucket/data.vortex",
+                        "etag-v1",
+                    ))
+                    .with_cached_footer(vxf.footer().clone())
+                    .with_row_filter(
+                        None,
+                        Selection::IncludeByIndex(StrictSortedBuffer::try_new(Buffer::from_iter(
+                            [2_u64, 11],
+                        ))?),
+                    ),
             );
             let id_lazy_a = lazy_a
                 .cache_identity()
@@ -2069,7 +1379,7 @@ mod tests {
             let key = col("k").bind(&root_dt)?;
             let min = AggRequest::expr(key.clone(), Min.bind(NumericalAggregateOpts::default()));
             let lower = AggRequest::expr(key, ValueBound.bind(ValueBoundOptions { upper: false }));
-            let plan = VortexQueryPlan::build_table_plan(vec![lazy_a, lazy_b], root_dt);
+            let plan = VortexLazyTableFile::build_table_plan(vec![lazy_a, lazy_b], root_dt);
             let Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) = plan.as_ref()
             else {
                 vortex_error::vortex_bail!("expected a stored table sequence");

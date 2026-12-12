@@ -155,6 +155,7 @@ mod tests {
 
     use super::EqSet;
     use crate::compile::{Blueprint, CompiledConjunct, ZoneStats};
+    use crate::format::ScanRequest;
     use crate::io::{MetadataCache, ObjectIdentity};
     use crate::plan::{
         EvidenceCost, EvidenceSource, IndexEvidence, IoCx, LazyNode, Plan, PreparedIndex,
@@ -279,11 +280,11 @@ mod tests {
         assert_eq!(empty.dtype(), &dt);
         assert!(empty.cache_identity().is_none());
 
-        let q = ScanQuery::default();
+        let q = ScanRequest::new(Arc::new(Blueprint::project_all(&dt, None))).query_for(&dt);
         assert!(q.compaction_allowed());
         assert!(
-            !q.clone()
-                .with_compaction_allowed(false)
+            !Arc::unwrap_or_clone(q.clone())
+                .preserve_positions()
                 .compaction_allowed()
         );
         let elem_q =
@@ -365,7 +366,7 @@ mod tests {
             &self.0
         }
         fn prune(&self, query: &ScanQuery) -> PruneDecision {
-            if !query.filters.is_empty() {
+            if !query.row_predicates().is_empty() {
                 PruneDecision::Prune
             } else {
                 PruneDecision::Keep
@@ -384,9 +385,13 @@ mod tests {
     fn lazy_node_prune_hook_decides_before_expand() {
         let dt = test_schema();
         let node = PrunableLazy(dt.clone());
-        let empty_q = ScanQuery::default();
+        let empty_q = ScanRequest::new(Arc::new(Blueprint::project_all(&dt, None))).query_for(&dt);
         assert_eq!(node.prune(&empty_q), PruneDecision::Keep);
-        let filtered_q = empty_q.with_filters(vec![eq(col("id"), lit(1i32)).bind(&dt).unwrap()]);
+        let filtered_q = ScanRequest::new(Arc::new(Blueprint::project_all(
+            &dt,
+            Some(eq(col("id"), lit(1i32)).bind(&dt).unwrap()),
+        )))
+        .query_for(&dt);
         assert_eq!(node.prune(&filtered_q), PruneDecision::Prune);
     }
 }

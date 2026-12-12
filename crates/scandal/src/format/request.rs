@@ -16,7 +16,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail};
-use vortex_expr::bound::and;
 
 use super::IndexProbeCounters;
 use crate::compile::blueprint::{MergeLaw, ResidualConjuncts};
@@ -30,8 +29,6 @@ use crate::plan::{AggRequest, DeleteSource, FieldId, IoCx, LazyNode, ScanQuery};
 pub struct ScanSpec {
     pub(crate) blueprint: Arc<Blueprint>,
     table_dtype: Option<DType>,
-    opaque: bool,
-    preserve_positions: bool,
     require_field_tables: bool,
     /// What the engine needs of the plan: a format honours each or fails the plan.
     pub needs: ScanNeeds,
@@ -111,8 +108,6 @@ impl ScanRequest {
         ScanSpec {
             blueprint,
             table_dtype: None,
-            opaque: false,
-            preserve_positions: false,
             require_field_tables: false,
             needs: ScanNeeds::default(),
             tuning: ScanTuning::default(),
@@ -144,33 +139,6 @@ impl ScanRequest {
     pub fn with_table_dtype(mut self, dtype: DType) -> Self {
         self.spec.table_dtype = Some(dtype);
         self
-    }
-
-    /// Compile a standalone region for direct expansion. A view with no emit
-    /// selects its demanded fields. Preserve pruning-only list semantics in the
-    /// original view handed to the format.
-    pub fn from_query(dtype: &DType, query: ScanQuery) -> VortexResult<Self> {
-        let filter = query.filters.iter().cloned().reduce(and);
-        let blueprint = match &query.output {
-            Some(emit) => Blueprint::compile_emit(filter, emit.clone()),
-            None => Blueprint::compile_masks(dtype, filter, &query.field_masks)?,
-        };
-        let mut request = Self::new(Arc::new(blueprint));
-        request.spec.opaque = query.has_opaque_filters;
-        request.spec.preserve_positions = !query.compaction_allowed();
-        if query.output.is_none() {
-            // A pruning-only subtree must not become a row-producing projection.
-            let mut region = query;
-            region.filters = request
-                .open_conjuncts()
-                .iter()
-                .map(|c| c.eval.clone())
-                .collect();
-            request.region = Some(Arc::new(region));
-        } else {
-            request.spec.table_dtype = Some(dtype.clone());
-        }
-        Ok(request)
     }
 
     /// An expansion view may contain ancestor proofs that hold only for
@@ -209,7 +177,6 @@ impl ScanRequest {
     #[must_use]
     pub fn requires_positions(&self) -> bool {
         self.needs.row_address
-            || self.preserve_positions
             || self
                 .needs
                 .ordered
@@ -233,34 +200,29 @@ impl ScanRequest {
     /// stay aligned with the file's deletion vector.
     #[must_use]
     pub fn query_for(&self, dtype: &DType) -> Arc<ScanQuery> {
-        let mut query = self.region.clone().unwrap_or_else(|| {
-            let filters = self
-                .open_conjuncts()
-                .iter()
-                .map(|c| c.eval.clone())
-                .collect();
-            Arc::new(self.restrict(ScanQuery::from_snapshots(
-                &self.blueprint,
-                self.table_dtype.as_ref().unwrap_or(dtype),
-                filters,
-            )))
-        });
-        if self.deletes.is_some() && (!query.has_opaque_filters || query.compaction_allowed()) {
+        let mut query = self
+            .region
+            .clone()
+            .unwrap_or_else(|| Arc::new(self.root_demand(dtype)));
+        if self.deletes.is_some() && (!query.has_opaque_filters() || query.compaction_allowed()) {
             query = Arc::new(Arc::unwrap_or_clone(query).with_row_restriction());
         } else if self.requires_positions() && query.compaction_allowed() {
-            query = Arc::new(Arc::unwrap_or_clone(query).with_compaction_allowed(false));
+            query = Arc::new(Arc::unwrap_or_clone(query).preserve_positions());
         }
         query
     }
 
-    fn restrict(&self, query: ScanQuery) -> ScanQuery {
-        let mut query = query
-            .with_has_opaque_filters(self.opaque)
-            .with_compaction_allowed(!self.requires_positions());
-        if let Some(parent) = &self.region {
-            query.inherit_restrictions(parent);
+    fn root_demand(&self, dtype: &DType) -> ScanQuery {
+        let query = ScanQuery::from_snapshots(
+            &self.blueprint,
+            self.table_dtype.as_ref().unwrap_or(dtype),
+            self.open_conjuncts(),
+        );
+        if self.requires_positions() {
+            query.preserve_positions()
+        } else {
+            query
         }
-        query
     }
 
     /// Use after a format has incorporated this file's deletes into its physical plan.
@@ -292,31 +254,14 @@ impl ScanRequest {
         if !self.blueprint.is_aggregate()
             || pending_deletes
             || residuals.any_remaining()
-            || self.opaque
             || self
                 .region
                 .as_deref()
-                .is_some_and(|query| query.has_opaque_filters)
+                .is_some_and(|query| query.has_opaque_filters())
         {
             return None;
         }
         Some(self.blueprint.aggregates())
-    }
-
-    /// The request for `blueprint` instead, pruning with all its conjuncts and resolving its
-    /// query against each node's type, while keeping the needs, tuning, deletes, index probes and
-    /// pruned-zone counter: for a host that recompiles its blueprint once the plan's type is known.
-    #[must_use]
-    pub fn with_blueprint(mut self, blueprint: Arc<Blueprint>) -> Self {
-        if let Some(parent) = self.region.take() {
-            self.spec.opaque |= parent.has_opaque_filters;
-            self.spec.preserve_positions |= !parent.compaction_allowed();
-        }
-        self.open = OpenPredicates::snapshot(&blueprint);
-        self.spec.table_dtype = None;
-        self.bound_merges = None;
-        self.spec.blueprint = blueprint;
-        self
     }
 
     /// Counts the zones nodes prune while expanding in `pruned`.

@@ -13,18 +13,13 @@ use vortex_layout::LayoutRef;
 use vortex_layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 use vortex_session::VortexSession;
 
-use scandal::ScanQuery;
 use scandal::budget::DetachPolicy;
-#[cfg(test)]
-use scandal::compile::Blueprint;
 use scandal::compile::CompiledConjunct;
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity, Priority, ReadTarget};
 use scandal::plan::{ColMask, Field, FieldMask, FieldMaskOps, IoCx, Plan};
 
 use crate::DEFAULT_VORTEX_MORSEL_ROWS;
 use crate::query_plan::global_next_share_id;
-#[cfg(test)]
-use crate::registry::VortexLayoutLowerer;
 use crate::registry::{
     DecodedZoneStatsCache, VortexLowerCx, VortexLowererRegistry, VortexSharedState,
 };
@@ -46,7 +41,6 @@ pub(crate) struct VortexPlanBuilder {
     object_id: ObjectId,
     target_morsel_rows: Option<u64>,
     initial_read_size: Option<u32>,
-    scan_query: Option<Arc<ScanQuery>>,
     object_identity: Option<ObjectIdentity>,
 }
 
@@ -209,7 +203,6 @@ impl VortexPlanBuilder {
             object_id,
             target_morsel_rows: Some(DEFAULT_VORTEX_MORSEL_ROWS),
             initial_read_size: None,
-            scan_query: None,
             object_identity: None,
         }
     }
@@ -220,14 +213,6 @@ impl VortexPlanBuilder {
     #[must_use]
     pub fn with_object_identity(mut self, identity: ObjectIdentity) -> Self {
         self.object_identity = Some(identity);
-        self
-    }
-
-    #[cfg(test)]
-    /// Derives and attaches a root [`ScanQuery`] from a compiled [`Blueprint`].
-    #[must_use]
-    pub fn with_blueprint(mut self, blueprint: &Blueprint, root_dtype: &DType) -> Self {
-        self.scan_query = Some(Arc::new(ScanQuery::from_blueprint(blueprint, root_dtype)));
         self
     }
 
@@ -251,21 +236,6 @@ impl VortexPlanBuilder {
     }
 
     #[cfg(test)]
-    /// Replaces or extends the [`VortexLowererRegistry`] with custom layout lowerers.
-    #[must_use]
-    pub fn with_registry(mut self, registry: VortexLowererRegistry) -> Self {
-        self.registry = registry;
-        self
-    }
-
-    #[cfg(test)]
-    /// Registers a single custom [`VortexLayoutLowerer`].
-    pub fn register_lowerer(&mut self, lowerer: Arc<dyn VortexLayoutLowerer>) -> &mut Self {
-        self.registry.register(lowerer);
-        self
-    }
-
-    #[cfg(test)]
     /// Lowers `layout` into a `scandal::Plan` using `segments` and `segment_map`.
     pub fn build(
         &self,
@@ -283,7 +253,6 @@ impl VortexPlanBuilder {
             next_share_id,
         )
         .with_target_morsel_rows(self.target_morsel_rows)
-        .with_scan_query(self.scan_query.clone())
         .with_object_identity(self.object_identity.clone())
         .with_window_and_state(
             None,
@@ -388,7 +357,6 @@ impl VortexPlanBuilder {
             next_share_id,
         )
         .with_target_morsel_rows(self.target_morsel_rows)
-        .with_scan_query(self.scan_query.clone())
         .with_object_identity(resolved_identity)
         .with_window_and_state(None, shared_state);
 

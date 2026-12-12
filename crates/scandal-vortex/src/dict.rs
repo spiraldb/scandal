@@ -23,7 +23,7 @@ impl VortexLayoutLowerer for DictLowerer {
         crate::layout_ids::dict()
     }
 
-    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx<'_>) -> VortexResult<Arc<Plan>> {
+    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>> {
         let Some(values_layout) = layout.slot(0)? else {
             vortex_bail!("DictLayout missing values child slot 0");
         };
