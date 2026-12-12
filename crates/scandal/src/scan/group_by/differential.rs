@@ -10,7 +10,7 @@ use vortex_expr::{get_item, root};
 use vortex_session::VortexSession;
 
 use super::*;
-use crate::plan::TotalOrderFloatOpts;
+use crate::plan::{IntegerSum, SumWidth, TotalOrderFloatOpts};
 
 /// Compare the typed partial itself with an independent accumulator over the
 /// original rows, so loss of state during premature finalization is visible.
@@ -27,13 +27,16 @@ fn check_groups(key: ArrayRef, values: ArrayRef, rows: &[&[u32]]) -> VortexResul
     let k = get_item("k", root()).bind(batch.dtype())?;
     let v = get_item("v", root()).bind(batch.dtype())?;
     let skip = NumericalAggregateOpts { skip_nans: true };
-    let aggs = [
+    let mut aggs = vec![
         AggRequest::expr(v.clone(), NullCount.bind(EmptyOptions)),
         AggRequest::expr(v.clone(), Count.bind(skip)),
         AggRequest::expr(v.clone(), AllNull.bind(EmptyOptions)),
         AggRequest::expr(v.clone(), First.bind(EmptyOptions)),
-        AggRequest::expr(v, SumV2.bind(skip)),
+        AggRequest::expr(v.clone(), SumV2.bind(skip)),
     ];
+    if values.dtype().is_int() {
+        aggs.push(AggRequest::expr(v, IntegerSum.bind(SumWidth::Wrapping)));
+    }
     let groups =
         eval_group_by_chunk(&batch, &[k], &aggs, &mut ctx)?.execute::<StructArray>(&mut ctx)?;
     assert_eq!(groups.len(), rows.len());

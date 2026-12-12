@@ -5,14 +5,13 @@ use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
 use vortex_array::aggregate_fn::fns::sum::Sum;
-use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnSatisfaction};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{ConstantArray, StructArray};
 use vortex_array::dtype::{DType, FieldPath};
 use vortex_array::expr::{BoundExpression, ExactBoundExpr};
 use vortex_array::scalar::Scalar;
-use vortex_array::stats::Precision;
+use vortex_array::stats::{Precision, Stat};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_file::{FileStatistics, SegmentSpec};
@@ -27,8 +26,8 @@ use scandal::compile::evidence::ZoneFacts;
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::io::{ByteRead, ObjectId, ReadBatch, ReadTarget};
 use scandal::plan::{
-    AggRequest, DynamicExprUpdates, EvidenceCost, EvidenceSource, Field, FieldMaskOps, IoCx,
-    ZoneBounds, ZoneSelection,
+    AggRequest, DynamicExprUpdates, EvidenceCost, EvidenceSource, Field, FieldMaskOps, IntegerSum,
+    IoCx, ZoneBounds, ZoneSelection,
 };
 
 use crate::registry::VortexSharedState;
@@ -40,6 +39,7 @@ use super::extract::{
 };
 use super::{await_zone_read_batch, decode_flat_stats_handle, stage_zone_read_batch};
 
+mod sums;
 #[cfg(test)]
 mod tests;
 
@@ -561,13 +561,16 @@ impl EvidenceSource for VortexZoneSource {
                 return Ok(out);
             }
 
-            // 2. Bridge stored legacy `vortex.sum` + `vortex.null_count` into `SumV2` partial scalars,
-            //    and synthesize `Count`, `Min`, `Max`, `NullCount`, `NanCount`, or constant `Sum` from `ZoneStats`.
+            if req.func.is::<IntegerSum>() {
+                return self.integer_sums(&st, req, live, base_z, &mut ctx);
+            }
+
+            // A stored legacy sum may satisfy a different SQL partial type.
             let z_stats = self.get_or_extract_zone_stats(&st)?;
-            let mut sum_col = if let Some(sum_v2_opts) = req.func.as_opt::<SumV2>() {
+            let mut sum_col = if let Some(opts) = req.stored_sum_options() {
                 self.aggregate_fns
                     .iter()
-                    .find(|stored| stored.as_opt::<Sum>() == Some(sum_v2_opts))
+                    .find(|stored| stored.as_opt::<Sum>() == Some(&opts))
                     .and_then(|stored| st.unmasked_field_by_name_opt(stored.to_string()))
                     .map(|c| c.repeated_probe())
             } else {
@@ -588,23 +591,15 @@ impl EvidenceSource for VortexZoneSource {
 
                 if let Some(s_col) = &mut sum_col
                     && z_idx < s_col.array().len()
-                    && let Some(nc) = z_stats.get(z_idx).and_then(|zs| zs.null_count)
+                    && z_stats
+                        .get(z_idx)
+                        .and_then(|zs| zs.null_count)
+                        .is_some_and(|n| n < zone_rows)
+                    && let Some(partial) =
+                        req.partial_from_stored_sum(&s_col.execute_scalar(z_idx, &mut ctx)?, true)
                 {
-                    if nc == zone_rows {
-                        if let Some(ret_dt) = req.func.return_dtype(&self.col_dtype) {
-                            let zero = Scalar::zero_value(&ret_dt.as_nonnullable());
-                            out.push(SumV2::partial_from_sum(zero, true).ok());
-                            continue;
-                        }
-                    } else {
-                        let sum_sc = s_col.execute_scalar(z_idx, &mut ctx)?;
-                        if !sum_sc.is_null()
-                            && let Ok(partial) = SumV2::partial_from_sum(sum_sc, false)
-                        {
-                            out.push(Some(partial));
-                            continue;
-                        }
-                    }
+                    out.push(Some(partial));
+                    continue;
                 }
 
                 out.push(req.try_satisfy_from_zone_stats(
@@ -652,9 +647,17 @@ impl VortexFileZoneSource {
     }
 
     fn lookup_path_stats(&self, path: &FieldPath) -> Option<(&AggregateStats, &DType)> {
+        Self::path_stats(self.file_stats.as_deref()?, &self.dtype, path)
+    }
+
+    fn path_stats<'a>(
+        file_stats: &'a FileStatistics,
+        root: &DType,
+        path: &FieldPath,
+    ) -> Option<(&'a AggregateStats, &'a DType)> {
         // A non-null child of a nullable struct still has logical nulls.
         // File statistics on its physical values cannot describe that mapping.
-        let mut current = self.dtype.clone();
+        let mut current = root.clone();
         for part in path.parts() {
             if current.is_nullable() {
                 return None;
@@ -663,7 +666,7 @@ impl VortexFileZoneSource {
             let fields = current.as_struct_fields_opt()?;
             current = fields.field_by_index(fields.find(name)?)?;
         }
-        let (stats, dtype) = self.file_stats.as_ref()?.get_by_path(path)?;
+        let (stats, dtype) = file_stats.get_by_path(path)?;
         (dtype == &current).then_some((stats, dtype))
     }
 
@@ -681,11 +684,21 @@ impl VortexFileZoneSource {
     }
 
     fn satisfy_from_file_stats(&self, req: &AggRequest) -> Option<Scalar> {
+        Self::footer_partial(self.row_count, self.file_stats.as_deref(), &self.dtype, req)
+    }
+
+    /// Borrow footer metadata for both lazy summaries and indexed file folds.
+    pub(crate) fn footer_partial(
+        rows: u64,
+        file_stats: Option<&FileStatistics>,
+        root: &DType,
+        req: &AggRequest,
+    ) -> Option<Scalar> {
         if req.is_row_count() {
-            return req.try_satisfy_from_zone_stats(None, self.row_count, None);
+            return req.try_satisfy_from_zone_stats(None, rows, None);
         }
         let path = req.pure_field_path()?;
-        let (agg_stats, col_dtype) = self.lookup_path_stats(&path)?;
+        let (agg_stats, col_dtype) = Self::path_stats(file_stats?, root, &path)?;
 
         if req.input.as_ref()?.dtype() != col_dtype {
             return None;
@@ -716,27 +729,32 @@ impl VortexFileZoneSource {
 
         let z_stats = Self::physical_column_stats(agg_stats, col_dtype);
 
-        // 2. Bridge recorded `vortex.sum` + `vortex.null_count` into `SumV2` partial scalar!
-        if let Some(sum_v2_opts) = req.func.as_opt::<SumV2>()
-            && let Some(zs) = &z_stats
-            && let Some(nc) = zs.null_count
-        {
-            if nc == self.row_count {
-                let ret_dt = req.func.return_dtype(col_dtype)?;
-                let zero = Scalar::zero_value(&ret_dt.as_nonnullable());
-                return SumV2::partial_from_sum(zero, true).ok();
-            }
+        if let Some(opts) = req.stored_sum_options() {
+            let count = z_stats.as_ref().and_then(|zs| zs.null_count);
+            let has_values = count.is_some_and(|n| n < rows)
+                || (count.is_none()
+                    && req.func.is::<IntegerSum>()
+                    && rows > 0
+                    && Stat::Min.aggregate_fn().is_some_and(|min| {
+                        matches!(agg_stats.get(&min), Precision::Exact(s)
+                            if !s.is_null() && s.dtype().eq_ignore_nullability(col_dtype))
+                    }));
             for stat in agg_stats.iter() {
-                if stat.aggregate_fn().as_opt::<Sum>() == Some(sum_v2_opts)
+                // NaN handling cannot distinguish sums of integers.
+                if stat
+                    .aggregate_fn()
+                    .as_opt::<Sum>()
+                    .is_some_and(|stored| *stored == opts || req.func.is::<IntegerSum>())
                     && let Precision::Exact(val) = stat.value()
-                    && !val.is_null()
+                    && count.is_none_or(|n| n < rows)
+                    && let Some(partial) = req.partial_from_stored_sum(val, has_values)
                 {
-                    return SumV2::partial_from_sum(val.clone(), false).ok();
+                    return Some(partial);
                 }
             }
         }
 
-        req.try_satisfy_from_zone_stats(z_stats.as_ref(), self.row_count, Some(col_dtype))
+        req.try_satisfy_from_zone_stats(z_stats.as_ref(), rows, Some(col_dtype))
     }
     /// Synchronously evaluates a file-level aggregate from cached `FileStatistics` (0 I/O).
     #[must_use]

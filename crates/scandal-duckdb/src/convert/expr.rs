@@ -6,13 +6,14 @@ use std::fmt::Formatter;
 use std::fmt::Result;
 use std::str::FromStr;
 
+use scandal::plan::IntegerSum;
+use scandal::plan::SumWidth;
 use tracing::debug;
-use vortex::aggregate_fn::Accumulator;
 use vortex::aggregate_fn::AggregateFnRef;
 use vortex::aggregate_fn::AggregateFnVTableExt;
-use vortex::aggregate_fn::DynAccumulator;
 use vortex::aggregate_fn::EmptyOptions as AggregateEmptyOptions;
 use vortex::aggregate_fn::NumericalAggregateOpts;
+use vortex::aggregate_fn::combined::Combined;
 use vortex::aggregate_fn::combined::PairOptions;
 use vortex::aggregate_fn::fns::count::Count;
 use vortex::aggregate_fn::fns::first::First;
@@ -73,6 +74,7 @@ use crate::convert::compare::between_with_mode;
 use crate::convert::compare::compare;
 use crate::convert::compare::compare_mode;
 use crate::convert::dtype::FromLogicalType;
+use crate::convert::integer_mean::IntegerMean;
 use crate::convert::table_filter::dynamic_filter_expr;
 use crate::cpp::DUCKDB_TYPE;
 use crate::cpp::DUCKDB_VX_EXPR_TYPE;
@@ -621,27 +623,6 @@ impl FromStr for PushedAggregate {
 }
 
 impl PushedAggregate {
-    pub fn build(self, dtype: DType) -> VortexResult<Box<dyn DynAccumulator>> {
-        let opts = if dtype.is_float() {
-            // duckdb treats nan as a real value, vortex defaults skip nans
-            NumericalAggregateOpts::include_nans()
-        } else {
-            NumericalAggregateOpts::default()
-        };
-        Ok(match self {
-            Self::Min => Box::new(Accumulator::try_new(Min, opts, dtype)?),
-            Self::Max => Box::new(Accumulator::try_new(Max, opts, dtype)?),
-            Self::Sum => Box::new(Accumulator::try_new(SumV2, opts, dtype)?),
-            Self::Mean => Box::new(Accumulator::try_new(
-                Mean::combined(),
-                PairOptions(opts, opts),
-                dtype,
-            )?),
-            Self::AnyValue => Box::new(Accumulator::try_new(First, AggregateEmptyOptions, dtype)?),
-            Self::Count => Box::new(Accumulator::try_new(Count, opts, dtype)?),
-        })
-    }
-
     pub fn to_vortex_fn(self, dtype: &DType) -> AggregateFnRef {
         let opts = if dtype.is_float() {
             NumericalAggregateOpts::include_nans()
@@ -651,7 +632,11 @@ impl PushedAggregate {
         match self {
             Self::Min => Min.bind(opts),
             Self::Max => Max.bind(opts),
+            Self::Sum if dtype.is_signed_int() => IntegerSum.bind(SumWidth::Wide),
             Self::Sum => SumV2.bind(opts),
+            Self::Mean if dtype.is_signed_int() => {
+                Combined(IntegerMean).bind(PairOptions(SumWidth::Wide, opts))
+            }
             Self::Mean => Mean::combined().bind(PairOptions(opts, opts)),
             Self::AnyValue => First.bind(AggregateEmptyOptions),
             Self::Count => Count.bind(opts),
@@ -663,10 +648,7 @@ impl PushedAggregate {
 pub fn try_from_projection_aggregate(
     expr: &ExpressionRef,
 ) -> VortexResult<Option<PushedAggregate>> {
-    let Some(expr) = expr.as_class() else {
-        return Ok(None);
-    };
-    let ExpressionClass::BoundAggregate(agg) = expr else {
+    let Some(ExpressionClass::BoundAggregate(agg)) = expr.as_class() else {
         return Ok(None);
     };
     Ok(Some(match agg.aggregate_function.name() {

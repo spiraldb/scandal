@@ -249,7 +249,7 @@ mod tests {
                 DistinctCount.bind(AggregateEmptyOptions),
             );
             let bp = Blueprint::compile_aggregates(None, vec![request])
-                .with_commutative_aggregates(|req| req.func.is::<DistinctCount>());
+                .with_reorderable_aggregates(|req| req.func.is::<DistinctCount>());
             let scan = Scan::builder(root, ScanRequest::new(Arc::new(bp)), OrderMode::Unordered)
                 .start_partials(MAX_INPUT_ROWS)?;
             let mut worker = scan.worker();

@@ -8,7 +8,7 @@ use super::Blueprint;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MergeLaw {
-    Commutative,
+    Reorderable,
     /// Source order is part of the state during execution. Untagged
     /// Vortex partials must still be combined in physical order.
     Positioned,
@@ -19,7 +19,7 @@ pub(crate) enum MergeLaw {
 impl MergeLaw {
     fn for_request(req: &AggRequest, accepts: impl FnOnce(&AggRequest) -> bool) -> Self {
         if req.permits_reordered_partials() || accepts(req) {
-            Self::Commutative
+            Self::Reorderable
         } else if req.func.is::<First>() || req.func.is::<Last>() {
             Self::Positioned
         } else if req.permits_concatenated_partials() {
@@ -55,12 +55,14 @@ impl PartialPolicy {
 }
 
 impl Blueprint {
-    /// Declare additional host aggregates that can combine partial states in
-    /// arbitrary order, including across a mix of metadata and decoded rows.
-    /// The declaration must preserve values, nulls and overflow behavior for
-    /// the bound input and function options. Replacing the emit resets this decision.
+    /// Permit arbitrary grouping and order of partials for selected measures,
+    /// including mixtures of metadata and decoded rows. The host must accept
+    /// all such evaluation trees under its SQL semantics. Floating-point sums
+    /// can change even between finite, infinite and NaN results. This permission
+    /// does not change the accumulator's width or its handling of empty input.
+    /// Replacing the emit resets the declaration.
     #[must_use]
-    pub fn with_commutative_aggregates(mut self, accepts: impl Fn(&AggRequest) -> bool) -> Self {
+    pub fn with_reorderable_aggregates(mut self, accepts: impl Fn(&AggRequest) -> bool) -> Self {
         let requests = Self::aggregate_requests(&self.emit);
         for (policy, req) in self.partials.iter_mut().zip(requests) {
             policy.merge = MergeLaw::for_request(req, &accepts);
@@ -157,7 +159,7 @@ mod tests {
             },
         ] {
             let bp = Blueprint::compile_emit(None, emit.clone())
-                .with_commutative_aggregates(|req| req.func.is::<AllNull>())
+                .with_reorderable_aggregates(|req| req.func.is::<AllNull>())
                 .with_filter(Some(gt(root(), lit(0_i64)).bind(&dtype)?));
             let request = ScanRequest::new(bp.clone().into());
             assert!(!request.can_reorder_all());
@@ -188,7 +190,7 @@ mod tests {
                 AggRequest::row_count(),
             ],
         )
-        .with_commutative_aggregates(|req| req.func.is::<AllNull>());
+        .with_reorderable_aggregates(|req| req.func.is::<AllNull>());
         assert!(ScanRequest::new(bp.clone().into()).can_reorder_all());
         assert!(!bp.can_fold_slot(0));
         assert!(bp.can_fold_slot(1));

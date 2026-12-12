@@ -4,6 +4,7 @@
 mod compare;
 mod dtype;
 mod expr;
+pub(crate) mod integer_mean;
 mod scalar;
 mod table_filter;
 mod vector;

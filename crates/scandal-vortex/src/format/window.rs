@@ -9,7 +9,6 @@ use scandal::compile::evidence::ZoneFacts;
 use scandal::plan::{
     AggRequest, EvidenceSource, FieldId, FieldMaskOps, IoCx, ZoneBounds, ZoneSelection,
 };
-use vortex_array::aggregate_fn::fns::{sum::Sum, sum_v2::SumV2};
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
@@ -57,8 +56,7 @@ impl VortexWindowZoneStats {
         if req.input.is_some() && entries.is_none() {
             return vec![None; live.selected_count()];
         }
-        let sum = req.func.is::<Sum>();
-        let sum_v2 = req.func.is::<SumV2>();
+        let sum = req.stored_sum_options().is_some();
         let mut out = Vec::with_capacity(live.selected_count());
         out.extend(live.ordinals().map(|z| {
             let range = self.bounds.range(z)?;
@@ -66,20 +64,17 @@ impl VortexWindowZoneStats {
             let entry = entries.map(|column| &column[z]);
             // Stored sums can be more precise than products of extrema.
             // Window projection already stripped sums from partial parent zones.
-            if (sum || sum_v2)
+            if sum
                 && let Some(entry) = entry
                 && !entry.has_nan
                 && entry.null_count.is_none_or(|nc| nc < rows)
                 && let Some(value) = &entry.sum
+                && let Some(partial) = req.partial_from_stored_sum(
+                    value,
+                    entry.null_count.is_some() || entry.min.is_some(),
+                )
             {
-                if sum {
-                    return Some(value.clone());
-                }
-                if (entry.null_count.is_some() || entry.min.is_some())
-                    && let Ok(partial) = SumV2::partial_from_sum(value.clone(), false)
-                {
-                    return Some(partial);
-                }
+                return Some(partial);
             }
             req.try_satisfy_from_zone_stats(entry.map(|e| &e.zone_stats), rows, None)
         }));

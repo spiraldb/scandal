@@ -10,6 +10,8 @@ pub mod unnest;
 
 mod chunk_deletes;
 mod domain;
+mod integer_sum;
+pub use integer_sum::{IntegerSum, SumWidth};
 mod is_sorted_desc;
 mod list;
 mod node_task;

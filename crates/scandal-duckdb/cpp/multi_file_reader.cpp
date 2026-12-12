@@ -132,11 +132,7 @@ void VortexReaderInterface::BindReader(ClientContext &context,
     const void *const ffi_file = initial_reader.ffi_file->DataPtr();
     duckdb_bind_result ffi_result = reinterpret_cast<duckdb_bind_result>(&result);
 
-    // Snapshot the original list before filename or hive filters can leave a different
-    // file as the sole survivor. A zero minimum asks for no further glob expansion.
-    const auto files = bind_data.file_list->GetFileCount(0);
-    const bool single_file = files.type == FileExpansionType::ALL_FILES_EXPANDED && files.count == 1;
-    duckdb_vx_data ffi_bind_data = duckdb_reader_bind(ffi_file, single_file, ffi_result, &error);
+    duckdb_vx_data ffi_bind_data = duckdb_reader_bind(ffi_file, ffi_result, &error);
     if (error) {
         throw BinderException(IntoErrString(error));
     }

@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 #include "aggregate_fn_pushdown.hpp"
+#include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "table_function.h"
 #include "table_function.hpp"
 
 using enum LogicalOperatorType;
+
+// Match DuckDB's INTEGER and BIGINT AVG, including platforms where long double
+// carries more precision than double. The caller has already handled empty input.
+double duckdb_vx_hugeint_average(duckdb_hugeint sum, uint64_t count) {
+    const hugeint_t value(sum.upper, sum.lower);
+    return static_cast<double>(Hugeint::Cast<long double>(value) / static_cast<long double>(count));
+}
 
 LogicalOperatorPtr TryPushdownAggregateFunctions(ClientContext &context, LogicalOperatorPtr plan) {
     Analyses analyses;
@@ -60,7 +69,8 @@ LogicalOperatorPtr TryReplaceAggregate(ClientContext &context,
         }
         const auto &bound_aggr = expr->Cast<BoundAggregateExpression>();
         if (bound_aggr.IsDistinct() || bound_aggr.GetFilter() != nullptr ||
-            bound_aggr.GetOrderBys() != nullptr) {
+            bound_aggr.GetOrderBys() != nullptr ||
+            bound_aggr.StateExportMode() != AggregateStateExportMode::NONE) {
             return op;
         }
 

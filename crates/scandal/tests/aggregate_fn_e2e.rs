@@ -1474,7 +1474,7 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
         AggRequest::row_count(),
     ];
     let bp = Arc::new(
-        Blueprint::compile_aggregates(None, reqs).with_commutative_aggregates(|req| {
+        Blueprint::compile_aggregates(None, reqs).with_reorderable_aggregates(|req| {
             req.func.is::<XorHash>() || req.func.is::<SumOfSquares>()
         }),
     );

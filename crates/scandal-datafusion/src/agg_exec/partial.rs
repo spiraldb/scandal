@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::metrics::BaselineMetrics;
@@ -13,8 +13,9 @@ use futures::StreamExt;
 use scandal_tokio::ScanArrayStream;
 use vortex_array::{ArrayRef, ExecutionCtx};
 
-use super::{ScandalAggExpr, SharedAggScanState, map_agg_vortex_err, output_agg_batch};
+use super::{ScandalAggExpr, SharedAggScanState, output_agg_batch};
 use crate::exec::execution::Partition;
+use crate::provider::vortex_to_df_err;
 
 pub(super) const MAX_INPUT_ROWS: NonZeroUsize = NonZeroUsize::new(8_192).unwrap();
 
@@ -24,11 +25,12 @@ impl ScandalAggExpr {
     }
 
     /// Each companion must have a stable input and a single, order-independent
-    /// state compatible with the existing count or extremum conversion.
+    /// state. Wrapping SUM already emits DataFusion's nullable integer state.
     pub(crate) fn supports_streaming_partial(&self) -> bool {
         match self {
             Self::CountDistinct { .. } | Self::CountStar | Self::CountCol { .. } => true,
             Self::Min { data_type, .. } | Self::Max { data_type, .. } => data_type.is_integer(),
+            Self::Sum { data_type, .. } => matches!(data_type, DataType::Int64 | DataType::UInt64),
             _ => false,
         }
     }
@@ -67,7 +69,7 @@ impl Partials {
             self.baseline.done();
             return Ok(None);
         };
-        let array = item.map_err(map_agg_vortex_err)?;
+        let array = item.map_err(vortex_to_df_err)?;
         let batch = convert(array, ctx, &self.aggs, &self.schema)?;
         self.ticket.check()?;
         self.baseline.record_output(batch.num_rows());
@@ -87,7 +89,7 @@ fn convert(
             array.len()
         )));
     }
-    let row = array.execute_scalar(0, ctx).map_err(map_agg_vortex_err)?;
+    let row = array.execute_scalar(0, ctx).map_err(vortex_to_df_err)?;
     let states = row.as_struct_opt().ok_or_else(|| {
         DataFusionError::Internal("Expected a struct of aggregate partials".into())
     })?;

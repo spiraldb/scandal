@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, Float64Array, Int32Array, Int64Array, RecordBatch, StructArray,
+    Array, ArrayRef, Float64Array, Int32Array, Int64Array, RecordBatch, StructArray, UInt64Array,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
@@ -169,7 +169,7 @@ fn xy_file(x: i64, y: i64, nullable_y: bool, reversed: bool) -> RecordBatch {
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
 }
 
-async fn check_aggregates(files: &[RecordBatch], schema: SchemaRef, expected: Option<[i64; 3]>) {
+async fn check_aggregates(files: &[RecordBatch], schema: SchemaRef, expected: [i64; 3]) {
     for workers in [1, 3] {
         for format in FORMATS {
             for registration in [
@@ -197,12 +197,6 @@ async fn check_aggregates(files: &[RecordBatch], schema: SchemaRef, expected: Op
                 let explain = displayable(plan.as_ref()).indent(false).to_string();
                 assert!(explain.contains("ScandalAggExec"), "{case}\n{explain}");
                 let result = collect(plan, ctx.task_ctx()).await;
-                let Some(expected) = expected else {
-                    assert!(result.is_err(), "{case}: expected overflow, got {result:?}");
-                    let err = result.unwrap_err();
-                    assert!(err.to_string().contains("overflow"), "{case}: {err}");
-                    continue;
-                };
                 assert!(result.is_ok(), "{case}: {result:?}");
                 let batches = result.unwrap();
                 let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
@@ -229,7 +223,7 @@ async fn pushed_aggregates_follow_table_field_names() {
         xy_file(20, 200, false, true),
         xy_file(30, 300, false, false),
     ];
-    check_aggregates(&files, files[0].schema(), Some([60, 10, 30])).await;
+    check_aggregates(&files, files[0].schema(), [60, 10, 30]).await;
     let physical = register(
         ScandalFormat::Parquet,
         files[1].schema(),
@@ -301,17 +295,72 @@ async fn avg_rounds_each_integer_before_summing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pushed_aggregates_preserve_checked_sum_order() {
-    // Regrouping A/B/A by physical type swaps the last two additions.
-    // Changing the nullability of an unused field must not affect overflow.
+async fn pushed_aggregates_wrap_across_schema_changes() {
+    // Regrouping A/B/A by physical type must preserve the modular sum.
     for sign in [1, -1] {
         let files = [
             xy_file(i64::MAX, 100, false, false),
             xy_file(sign, 200, true, false),
             xy_file(-sign, 300, false, false),
         ];
-        let expected = (sign == -1).then_some([i64::MAX, -1, i64::MAX]);
-        check_aggregates(&files, files[1].schema(), expected).await;
+        check_aggregates(&files, files[1].schema(), [i64::MAX, -1, i64::MAX]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pushed_integer_sums_match_datafusion_across_files_and_groups() {
+    // Each file fits separately. Group 0 wraps when partials merge, group 1 is all NULL.
+    let files = [(i64::MAX, i64::MIN, u64::MAX), (1, -1, 1)].map(|(x, y, z)| {
+        RecordBatch::try_from_iter([
+            ("k", Arc::new(Int64Array::from(vec![0, 1])) as ArrayRef),
+            ("x", Arc::new(Int64Array::from(vec![Some(x), None]))),
+            ("y", Arc::new(Int64Array::from(vec![Some(y), None]))),
+            ("z", Arc::new(UInt64Array::from(vec![Some(z), None]))),
+        ])
+        .unwrap()
+    });
+    let reference = SessionContext::new();
+    let oracle = MemTable::try_new(files[0].schema(), vec![files.to_vec()]).unwrap();
+    reference.register_table("t", Arc::new(oracle)).unwrap();
+    for format in FORMATS {
+        let ctx = context(format, files[0].schema(), &files, ScandalTableConfig::new()).await;
+        for (sql, operator) in [
+            ("SELECT SUM(x), SUM(y), SUM(z) FROM t", "ScandalAggExec"),
+            (
+                "SELECT SUM(x + 1), AVG(x + 1), MIN(y - 1), MAX(z * arrow_cast(2, 'UInt64')) FROM t",
+                "ScandalAggExec",
+            ),
+            ("SELECT SUM(x) FROM t WHERE x + 1 < 0", "ScandalAggExec"),
+            (
+                "SELECT x + 1 AS key_x, SUM(y - 1), AVG(x + 1) FROM t GROUP BY x + 1 ORDER BY key_x",
+                "ScandalGroupByExec",
+            ),
+            (
+                "SELECT k, SUM(x + 1), AVG(x + 1) FROM t GROUP BY k ORDER BY k",
+                "ScandalGroupByExec",
+            ),
+            (
+                "SELECT k, SUM(x), SUM(y), SUM(z) FROM t GROUP BY k ORDER BY k",
+                "ScandalGroupByExec",
+            ),
+        ] {
+            let expected = reference.sql(sql).await.unwrap().collect().await.unwrap();
+            let plan = ctx
+                .sql(sql)
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
+            let explain = displayable(plan.as_ref()).indent(false).to_string();
+            assert!(explain.contains(operator), "{format:?} {sql}\n{explain}");
+            let actual = collect(plan, ctx.task_ctx()).await.unwrap();
+            assert_eq!(
+                concat_batches(&actual[0].schema(), &actual).unwrap(),
+                concat_batches(&expected[0].schema(), &expected).unwrap(),
+                "{format:?} {sql}\n{explain}"
+            );
+        }
     }
 }
 

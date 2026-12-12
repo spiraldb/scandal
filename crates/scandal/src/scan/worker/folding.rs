@@ -63,7 +63,7 @@ impl Worker {
             return Ok(MergeLaw::NeedsProof);
         };
         if whole_domain.is_some() && proof.permits_reordering(&columns, fold.bounds(), selected) {
-            return Ok(MergeLaw::Commutative);
+            return Ok(MergeLaw::Reorderable);
         }
         Ok(
             if proof.permits_concatenation(&columns, fold.bounds(), selected) {

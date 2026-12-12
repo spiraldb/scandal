@@ -163,6 +163,7 @@ async fn streamed_distinct_unions_overlapping_sets_and_preserves_scalar_states()
             for sql in [
                 COUNTS.to_owned(),
                 "SELECT COUNT(DISTINCT a), COUNT(*) FROM t".to_owned(),
+                "SELECT COUNT(DISTINCT a), COUNT(DISTINCT b), SUM(a) FROM t".to_owned(),
                 MIXED.to_owned(),
                 format!("{MIXED} WHERE b = 0"),
                 format!("{MIXED} WHERE b < 0"),
@@ -211,7 +212,6 @@ async fn streamed_distinct_declines_unsupported_calls() -> TestResult<()> {
     for sql in [
         "SELECT COUNT(DISTINCT a + 1), COUNT(DISTINCT b) FROM t",
         "SELECT COUNT(DISTINCT CAST(a AS INT)), COUNT(DISTINCT b) FROM t",
-        "SELECT COUNT(DISTINCT a), COUNT(DISTINCT b), SUM(a) FROM t",
         "SELECT COUNT(DISTINCT a), COUNT(DISTINCT b) FILTER (WHERE b > 5) FROM t",
         "SELECT COUNT(DISTINCT a), COUNT(DISTINCT b) FROM t GROUP BY a % 3",
     ] {

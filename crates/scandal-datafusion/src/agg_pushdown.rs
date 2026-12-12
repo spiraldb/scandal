@@ -8,8 +8,10 @@ use arrow_schema::{DataType, FieldRef, Schema};
 use datafusion::common::Result as DFResult;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::functions_aggregate::average::Avg;
 use datafusion::functions_aggregate::count::Count;
 use datafusion::functions_aggregate::min_max::{Max, Min};
+use datafusion::functions_aggregate::sum::Sum;
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion::physical_expr::utils::collect_columns;
@@ -25,10 +27,10 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion_physical_expr_common::physical_expr::is_volatile;
 use scandal::plan::FieldId;
-use vortex_datafusion::convert::{DefaultExpressionConverter, ExpressionConverter};
 
 use crate::agg_exec::{ScandalAggExec, ScandalAggExpr};
 use crate::exec::ScandalExec;
+use crate::expr::convert_table_expr;
 use crate::group_by_exec::ScandalGroupByExec;
 use crate::optimizer::{downcast_plan, peel_coop, supports_minmax_or_count_col};
 
@@ -60,7 +62,7 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
             if agg_exec.filter_expr().iter().any(Option::is_some) || agg_exec.fetch().is_some() {
                 return Ok(Transformed::no(node));
             }
-            if !agg_exec.group_expr().is_empty() {
+            if !agg_exec.group_expr().is_true_no_grouping() {
                 return match try_rewrite_grouped_aggregate(agg_exec)? {
                     Some(rewritten) => Ok(Transformed::yes(rewritten)),
                     None => Ok(Transformed::no(node)),
@@ -75,8 +77,7 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                 // `AggregateExec(Final) -> CoalescePartitionsExec -> AggregateExec(Partial) | ScandalAggExec(Partial)`
                 AggregateMode::Final => {
                     if agg_exec.aggr_expr().iter().any(|agg| agg.is_distinct()) {
-                        if agg_exec.group_expr().is_true_no_grouping()
-                            && agg_exec.input().properties().partitioning.partition_count() == 1
+                        if agg_exec.input().properties().partitioning.partition_count() == 1
                             && let Some(input) = stream_into_final(agg_exec.input(), agg_exec)?
                         {
                             return Ok(Transformed::yes(node.replace_children(
@@ -103,6 +104,12 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                     if let Some(scandal_agg) = downcast_plan::<ScandalAggExec>(&inner)
                         && scandal_agg.output_partitions() <= 1
                         && !scandal_agg.streams_partials()
+                        && scandal_agg.aggs().len() == agg_exec.aggr_expr().len()
+                        && scandal_agg
+                            .aggs()
+                            .iter()
+                            .zip(agg_exec.aggr_expr())
+                            .all(|(state, consumer)| state.matches_final(consumer))
                     {
                         let single_aggs: Vec<ScandalAggExpr> = scandal_agg
                             .aggs()
@@ -131,10 +138,10 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                     // Case B: `AggregateExec(Partial)` over `ScandalExec`.
                     if let Some(partial_agg) = downcast_plan::<AggregateExec>(&inner)
                         && *partial_agg.mode() == AggregateMode::Partial
-                        && partial_agg.group_expr().is_empty()
+                        && partial_agg.group_expr().is_true_no_grouping()
                         && partial_agg.filter_expr().iter().all(Option::is_none)
                         && partial_agg.fetch().is_none()
-                        && physical_exprs_equal_aggs(agg_exec.aggr_expr(), partial_agg.aggr_expr())
+                        && matching_aggregates(partial_agg, agg_exec)
                         && let Some((scandal_exec, proj_exprs)) =
                             extract_scandal_with_proj_exprs(partial_agg.input())
                         && scandal_exec.output_partitions() <= 1
@@ -166,9 +173,7 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                         return Ok(Transformed::no(node));
                     };
                     let output = if agg_exec.aggr_expr().iter().any(|agg| agg.is_distinct()) {
-                        if !agg_exec.group_expr().is_true_no_grouping()
-                            || *agg_exec.mode() != AggregateMode::Single
-                        {
+                        if *agg_exec.mode() != AggregateMode::Single {
                             return Ok(Transformed::no(node));
                         }
                         AggOutput::Streamed
@@ -270,19 +275,9 @@ fn stream_into_final(
     if *partial.mode() != AggregateMode::Partial
         || !partial.group_expr().is_true_no_grouping()
         || partial.filter_expr().iter().any(Option::is_some)
-        || partial.aggr_expr() != merge.aggr_expr()
+        || !matching_aggregates(partial, merge)
     {
         return Ok(None);
-    }
-    // AggregateFunctionExpr equality omits distinctness and ordering.
-    for (state, consumer) in partial.aggr_expr().iter().zip(merge.aggr_expr()) {
-        if state.is_distinct() != consumer.is_distinct()
-            || consumer.ignore_nulls()
-            || !consumer.order_bys().is_empty()
-            || state.fun().inner().as_ref().type_id() != consumer.fun().inner().as_ref().type_id()
-        {
-            return Ok(None);
-        }
     }
     let Some((scan, projection)) = extract_scandal_with_proj_exprs(partial.input()) else {
         return Ok(None);
@@ -452,16 +447,50 @@ fn direct_table_col(expr: &PhysicalExprRef, table_schema: &Schema) -> Option<Fie
     (col.index() < table_schema.fields().len()).then_some(FieldId(col.index()))
 }
 
-fn physical_exprs_equal_aggs(
-    final_aggs: &[Arc<AggregateFunctionExpr>],
-    partial_aggs: &[Arc<AggregateFunctionExpr>],
-) -> bool {
-    if final_aggs.len() != partial_aggs.len() {
-        return false;
+// AggregateFunctionExpr equality omits distinctness and ordering. A UDAF
+// sharing a SQL name with a built-in can also have different merge semantics.
+fn matching_aggregates(partial: &AggregateExec, merge: &AggregateExec) -> bool {
+    partial.aggr_expr() == merge.aggr_expr()
+        && partial
+            .aggr_expr()
+            .iter()
+            .zip(merge.aggr_expr())
+            .all(|(state, consumer)| {
+                state.is_distinct() == consumer.is_distinct()
+                    && !consumer.ignore_nulls()
+                    && consumer.order_bys().is_empty()
+                    && state.fun().inner().as_ref().type_id()
+                        == consumer.fun().inner().as_ref().type_id()
+            })
+}
+
+impl ScandalAggExpr {
+    /// A bottom-up rewrite has already replaced the native partial. Check
+    /// the remaining consumer before removing it from the physical plan.
+    fn matches_final(&self, consumer: &AggregateFunctionExpr) -> bool {
+        if consumer.is_distinct() || consumer.ignore_nulls() || !consumer.order_bys().is_empty() {
+            return false;
+        }
+        let function = consumer.fun().inner();
+        let field = consumer.field();
+        let dtype = field.data_type();
+        match self {
+            Self::CountStar | Self::CountCol { .. } | Self::CountExpr { .. } => {
+                function.is::<Count>() && dtype == &DataType::Int64
+            }
+            Self::Min { data_type, .. } | Self::MinExpr { data_type, .. } => {
+                function.is::<Min>() && dtype == data_type
+            }
+            Self::Max { data_type, .. } | Self::MaxExpr { data_type, .. } => {
+                function.is::<Max>() && dtype == data_type
+            }
+            Self::Sum { data_type, .. } | Self::SumExpr { data_type, .. } => {
+                function.is::<Sum>() && dtype == data_type
+            }
+            Self::AvgPartial { .. } => function.is::<Avg>() && dtype == &DataType::Float64,
+            Self::CountDistinct { .. } | Self::AvgSingle { .. } => false,
+        }
     }
-    final_aggs.iter().zip(partial_aggs).all(|(a, b)| {
-        a.fun().name() == b.fun().name() && a.field().data_type() == b.field().data_type()
-    })
 }
 
 fn try_rewrite_grouped_aggregate(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
@@ -480,7 +509,8 @@ fn try_rewrite_grouped_aggregate(agg: &AggregateExec) -> DFResult<Option<Arc<dyn
     };
 
     let gby = agg.group_expr();
-    if gby.expr().len() != 1
+    if gby.has_grouping_set()
+        || gby.expr().len() != 1
         || !gby.null_expr().is_empty()
         || gby.groups().len() > 1
         || gby
@@ -510,8 +540,9 @@ fn try_rewrite_grouped_aggregate(agg: &AggregateExec) -> DFResult<Option<Arc<dyn
     {
         return Ok(None);
     }
-    let converter = DefaultExpressionConverter::new(scandal_exec.vortex_session().clone());
-    let Some(key_vx_expr) = converter.try_convert(&key_table_expr, table_schema)? else {
+    let Some(key_vx_expr) =
+        convert_table_expr(&key_table_expr, table_schema, scandal_exec.vortex_session())?
+    else {
         return Ok(None);
     };
     let key_col = direct_table_col(&key_table_expr, table_schema);
@@ -601,7 +632,6 @@ fn try_lower_aggs_full(
     proj_exprs: Option<&[PhysicalExprRef]>,
 ) -> DFResult<Option<Vec<ScandalAggExpr>>> {
     let table_schema = scandal_exec.table_schema().as_ref();
-    let converter = DefaultExpressionConverter::new(scandal_exec.vortex_session().clone());
     let mut out = Vec::with_capacity(aggs.len());
 
     let is_partial = !matches!(output, AggOutput::Final);
@@ -636,10 +666,6 @@ fn try_lower_aggs_full(
             out.push(ScandalAggExpr::CountDistinct { col });
             continue;
         }
-        if streamed && !(function.is::<Count>() || function.is::<Min>() || function.is::<Max>()) {
-            return Ok(None);
-        }
-        let fn_name = agg.fun().name();
         let state_or_ret = if is_partial {
             agg.state_fields()?
         } else {
@@ -647,7 +673,7 @@ fn try_lower_aggs_full(
         };
         let exprs = agg.expressions();
 
-        if fn_name.eq_ignore_ascii_case("count") {
+        if function.is::<Count>() {
             if state_or_ret.len() != 1 || state_or_ret[0].data_type() != &DataType::Int64 {
                 return Ok(None);
             }
@@ -677,14 +703,16 @@ fn try_lower_aggs_full(
                 out.push(ScandalAggExpr::CountCol { col });
                 continue;
             }
-            let Some(vx_expr) = converter.try_convert(&table_expr, table_schema)? else {
+            let Some(vx_expr) =
+                convert_table_expr(&table_expr, table_schema, scandal_exec.vortex_session())?
+            else {
                 return Ok(None);
             };
             out.push(ScandalAggExpr::CountExpr {
                 expr: vx_expr,
                 cols: collect_table_cols(&table_expr, table_schema),
             });
-        } else if fn_name.eq_ignore_ascii_case("min") || fn_name.eq_ignore_ascii_case("max") {
+        } else if function.is::<Min>() || function.is::<Max>() {
             if exprs.len() != 1 || state_or_ret.len() != 1 {
                 return Ok(None);
             }
@@ -699,7 +727,7 @@ fn try_lower_aggs_full(
             if table_expr.data_type(table_schema)? != ret_dt {
                 return Ok(None);
             }
-            let is_min = fn_name.eq_ignore_ascii_case("min");
+            let is_min = function.is::<Min>();
             if let Some(col) = direct_table_col(&table_expr, table_schema) {
                 out.push(if is_min {
                     ScandalAggExpr::Min {
@@ -714,7 +742,9 @@ fn try_lower_aggs_full(
                 });
                 continue;
             }
-            let Some(vx_expr) = converter.try_convert(&table_expr, table_schema)? else {
+            let Some(vx_expr) =
+                convert_table_expr(&table_expr, table_schema, scandal_exec.vortex_session())?
+            else {
                 return Ok(None);
             };
             let cols = collect_table_cols(&table_expr, table_schema);
@@ -731,7 +761,7 @@ fn try_lower_aggs_full(
                     data_type: ret_dt,
                 }
             });
-        } else if fn_name.eq_ignore_ascii_case("sum") {
+        } else if function.is::<Sum>() {
             if exprs.len() != 1 || state_or_ret.len() != 1 {
                 return Ok(None);
             }
@@ -753,7 +783,9 @@ fn try_lower_aggs_full(
                 });
                 continue;
             }
-            let Some(vx_expr) = converter.try_convert(&table_expr, table_schema)? else {
+            let Some(vx_expr) =
+                convert_table_expr(&table_expr, table_schema, scandal_exec.vortex_session())?
+            else {
                 return Ok(None);
             };
             out.push(ScandalAggExpr::SumExpr {
@@ -761,7 +793,7 @@ fn try_lower_aggs_full(
                 cols: collect_table_cols(&table_expr, table_schema),
                 data_type: ret_dt,
             });
-        } else if fn_name.eq_ignore_ascii_case("avg") {
+        } else if function.is::<Avg>() {
             if exprs.len() != 1 {
                 return Ok(None);
             }
@@ -774,7 +806,9 @@ fn try_lower_aggs_full(
                 return Ok(None);
             }
             let non_null = !table_expr.nullable(table_schema)?;
-            let Some(vx_expr) = converter.try_convert(&table_expr, table_schema)? else {
+            let Some(vx_expr) =
+                convert_table_expr(&table_expr, table_schema, scandal_exec.vortex_session())?
+            else {
                 return Ok(None);
             };
             let cols = collect_table_cols(&table_expr, table_schema);

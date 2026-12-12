@@ -133,14 +133,9 @@ pub(super) fn singleton_groups(
                         .into_array()
                 }
             }
-            Some(
-                FastAggKind::MinI64
-                | FastAggKind::MaxI64
-                | FastAggKind::MinU64
-                | FastAggKind::MaxU64
-                | FastAggKind::TotalMinF64
-                | FastAggKind::TotalMaxF64,
-            ) => input.cast(output_dtype(req)?)?,
+            Some(FastAggKind::Integer(_) | FastAggKind::TotalMinF64 | FastAggKind::TotalMaxF64) => {
+                input.cast(output_dtype(req)?)?
+            }
             _ => {
                 let groups = FixedSizeListArray::try_new(input, 1, Validity::NonNullable, n)?;
                 aggregate_lists(req, groups.into_array(), ctx)?

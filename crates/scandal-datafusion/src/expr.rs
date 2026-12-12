@@ -6,13 +6,13 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use arrow_array::{Array as ArrowArray, BooleanArray, RecordBatch};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_array::RecordBatch;
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{DFSchema, ScalarValue};
+use datafusion::common::{DFSchema, Result as DFResult, ScalarValue};
 use datafusion::execution::context::ExecutionProps;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion::logical_expr::{ColumnarValue, Expr, Operator};
+use datafusion::logical_expr::{Expr, Operator};
 use datafusion::physical_expr::expressions::{
     BinaryExpr as PhysicalBinaryExpr, CastExpr, Column as PhysicalColumn,
     DynamicFilterPhysicalExpr, InListExpr as PhysicalInListExpr, IsNullExpr,
@@ -24,7 +24,7 @@ use datafusion::physical_expr::{
     split_conjunction as split_physical_conjunction,
 };
 use datafusion::physical_expr_common::physical_expr::{
-    snapshot_generation, snapshot_physical_expr,
+    is_volatile, snapshot_generation, snapshot_physical_expr,
 };
 use scandal::plan::FieldId;
 
@@ -66,15 +66,12 @@ use vortex::expr::dynamic_expression;
 use vortex::functions::between::find_between;
 use vortex::functions::dynamic_expression::{DynamicExpressionSource, input_field_name};
 use vortex::functions::expr::in_list_of_with_mode;
-use vortex_array::arrays::BoolArray;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::expr::BoundExpression;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
-use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
+use vortex_array::{ArrayRef, ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
-use vortex_buffer::BitBuffer;
 use vortex_datafusion::convert::{DefaultExpressionConverter, ExpressionConverter};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_expr::traversal::{NodeExt, Transformed as VortexTransformed};
@@ -241,13 +238,12 @@ fn translate_remapped_physical_expr(
     {
         return in_list_filter;
     }
-    let converter = DefaultExpressionConverter::new(session.clone());
-    let Ok(Some(vx_expr)) = converter.try_convert(remapped, table_schema) else {
+    let Ok(Some(vx_expr)) = convert_table_expr(remapped, table_schema, session) else {
         return try_translate_decimal_cast_comparison(
             remapped,
             table_schema,
             &table_dtype,
-            &converter,
+            &DefaultExpressionConverter::new(session.clone()),
         )
         .unwrap_or(TranslatedFilter::Unsupported);
     };
@@ -1037,53 +1033,112 @@ fn extract_topk_lex_prefix_bound(
     has_matching_eq.then_some((col, proj_idx, relaxed_op, sv))
 }
 
+/// Keep the native converter's eligibility checks. Its integer arithmetic is
+/// checked, while DataFusion's BinaryExpr carries an overflow policy per node.
+/// Evaluate the original expression as one batch in that case, including any
+/// enclosing casts or short-circuiting CASE branches.
+pub(crate) fn convert_table_expr(
+    expr: &Arc<dyn PhysicalExpr>,
+    schema: &Schema,
+    session: &VortexSession,
+) -> DFResult<Option<Expression>> {
+    let converter = DefaultExpressionConverter::new(session.clone());
+    let Some(native) = converter.try_convert(expr, schema)? else {
+        return Ok(None);
+    };
+    let integer_math = expr.exists(|node| {
+        Ok(expr_any(node)
+            .downcast_ref::<PhysicalBinaryExpr>()
+            .is_some_and(|bin| {
+                matches!(
+                    bin.op(),
+                    Operator::Plus | Operator::Minus | Operator::Multiply
+                )
+            })
+            && node.data_type(schema)?.is_integer())
+    })?;
+    if !integer_math {
+        return Ok(Some(native));
+    }
+    if is_volatile(expr) {
+        return Ok(None);
+    }
+    let mut indices = collect_columns(expr)
+        .into_iter()
+        .map(|col| col.index())
+        .collect::<Vec<_>>();
+    indices.sort_unstable();
+    indices.dedup();
+    let compact = Arc::new(schema.project(&indices)?);
+    let field = expr.return_field(schema)?;
+    let Ok(dtype) = session.arrow().from_arrow_field(field.as_ref()) else {
+        return Ok(None);
+    };
+    let Some(options) = physical_expr_options(expr, &compact, &indices.into(), field, dtype) else {
+        return Ok(None);
+    };
+    let inputs = compact
+        .fields()
+        .iter()
+        .map(|field| get_item(field.name().as_str(), root()))
+        .collect::<Vec<_>>();
+    Ok(Some(DataFusionExprFn.new_expr(options, inputs)))
+}
+
 #[derive(Clone)]
-struct OpaquePhysicalFilterOpts {
+struct PhysicalExprOptions {
     /// Remapped `PhysicalExpr` whose `Column` indices point directly into `0..eval_schema.fields().len()`.
     expr: Arc<dyn PhysicalExpr>,
-    /// Compact precomputed schema containing ONLY the `0..k` referenced columns (marked nullable).
+    /// Compact schema containing only the referenced columns.
     eval_schema: SchemaRef,
+    field: FieldRef,
+    dtype: DType,
     /// Original `PhysicalExpr` retained alive for ABA-safe `Arc::ptr_eq` / `Hash` identity.
     orig_expr: Arc<dyn PhysicalExpr>,
     input_proj_indices: Arc<[usize]>,
 }
 
-impl fmt::Debug for OpaquePhysicalFilterOpts {
+impl fmt::Debug for PhysicalExprOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OpaquePhysicalFilterOpts")
+        f.debug_struct("PhysicalExprOptions")
             .field("expr", &format_args!("{}", self.expr))
             .field("input_proj_indices", &self.input_proj_indices)
             .finish()
     }
 }
 
-impl fmt::Display for OpaquePhysicalFilterOpts {
+impl fmt::Display for PhysicalExprOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.expr, f)
     }
 }
 
-impl PartialEq for OpaquePhysicalFilterOpts {
+impl PartialEq for PhysicalExprOptions {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.orig_expr, &other.orig_expr)
             && self.input_proj_indices == other.input_proj_indices
+            && self.eval_schema == other.eval_schema
+            && self.field == other.field
+            && self.dtype == other.dtype
     }
 }
 
-impl Eq for OpaquePhysicalFilterOpts {}
+impl Eq for PhysicalExprOptions {}
 
-impl Hash for OpaquePhysicalFilterOpts {
+impl Hash for PhysicalExprOptions {
     fn hash<H: Hasher>(&self, state: &mut H) {
         (Arc::as_ptr(&self.orig_expr) as *const () as usize).hash(state);
         self.input_proj_indices.hash(state);
     }
 }
 
-fn build_opaque_filter_opts(
+fn physical_expr_options(
     conj: &Arc<dyn PhysicalExpr>,
     eval_schema: &SchemaRef,
     input_proj_indices: &Arc<[usize]>,
-) -> Option<OpaquePhysicalFilterOpts> {
+    field: FieldRef,
+    dtype: DType,
+) -> Option<PhysicalExprOptions> {
     let mut valid = true;
     let remapped = Arc::clone(conj)
         .transform_down(|node| {
@@ -1100,22 +1155,24 @@ fn build_opaque_filter_opts(
             Ok(Transformed::no(node))
         })
         .ok()?;
-    valid.then(|| OpaquePhysicalFilterOpts {
+    valid.then(|| PhysicalExprOptions {
         expr: remapped.data,
         eval_schema: Arc::clone(eval_schema),
+        field,
+        dtype,
         orig_expr: Arc::clone(conj),
         input_proj_indices: Arc::clone(input_proj_indices),
     })
 }
 
 #[derive(Clone, Debug)]
-struct DataFusionOpaqueFilterFn;
+struct DataFusionExprFn;
 
-impl ScalarFnVTable for DataFusionOpaqueFilterFn {
-    type Options = OpaquePhysicalFilterOpts;
+impl ScalarFnVTable for DataFusionExprFn {
+    type Options = PhysicalExprOptions;
 
     fn id(&self) -> ScalarFnId {
-        static ID: CachedId = CachedId::new("scandal.df.opaque_physical_filter");
+        static ID: CachedId = CachedId::new("scandal.df.physical_expr");
         *ID
     }
 
@@ -1128,7 +1185,7 @@ impl ScalarFnVTable for DataFusionOpaqueFilterFn {
         _metadata: &[u8],
         _session: &VortexSession,
     ) -> VortexResult<Self::Options> {
-        vortex_bail!("DataFusionOpaqueFilterFn is an in-memory host function")
+        vortex_bail!("DataFusionExprFn is an in-memory host function")
     }
 
     fn arity(&self, options: &Self::Options) -> Arity {
@@ -1139,8 +1196,8 @@ impl ScalarFnVTable for DataFusionOpaqueFilterFn {
         ChildName::from(Arc::<str>::from(format!("col_{child_idx}")))
     }
 
-    fn return_dtype(&self, _options: &Self::Options, _arg_dtypes: &[DType]) -> VortexResult<DType> {
-        Ok(DType::Bool(Nullability::Nullable))
+    fn return_dtype(&self, options: &Self::Options, _arg_dtypes: &[DType]) -> VortexResult<DType> {
+        Ok(options.dtype.clone())
     }
 
     fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
@@ -1165,27 +1222,15 @@ impl ScalarFnVTable for DataFusionOpaqueFilterFn {
             columns,
             &arrow_array::RecordBatchOptions::new().with_row_count(Some(len)),
         )
-        .map_err(|e| vortex_err!("opaque filter RecordBatch build failed: {e}"))?;
-        let val = options
+        .map_err(|e| vortex_err!("DataFusion expression RecordBatch build failed: {e}"))?;
+        let result = options
             .expr
             .evaluate(&batch)
-            .map_err(|e| vortex_err!("opaque filter eval failed: {e}"))?;
-        let bool_arr = match val {
-            ColumnarValue::Array(a) => a,
-            ColumnarValue::Scalar(s) => s
-                .to_array_of_size(len)
-                .map_err(|e| vortex_err!("opaque filter scalar expand failed: {e}"))?,
-        };
-        let b = bool_arr
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .ok_or_else(|| vortex_err!("opaque filter returned non-boolean array"))?;
-        let vals = BitBuffer::from(b.values().clone());
-        let validity = match b.nulls() {
-            Some(nb) if nb.null_count() > 0 => Validity::from(BitBuffer::from(nb.inner().clone())),
-            _ => Validity::AllValid,
-        };
-        Ok(BoolArray::new(vals, validity).into_array())
+            .and_then(|value| value.into_array_of_size(len))
+            .map_err(|e| vortex_err!("DataFusion expression evaluation failed: {e}"))?;
+        ctx.session()
+            .arrow()
+            .from_arrow_array(result, options.field.as_ref())
     }
 }
 
@@ -1307,10 +1352,12 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
             // Opaque runtime filter conjunct (e.g. DataFusion `HashTableLookupExpr`): evaluate
             // directly against the remapped `0..k` input columns inside the scan filter loop!
             if !self.input_proj_indices.is_empty()
-                && let Some(opts) = build_opaque_filter_opts(
+                && let Some(opts) = physical_expr_options(
                     conj,
                     &self.opaque_eval_schema,
                     &self.input_proj_indices,
+                    Arc::new(Field::new("predicate", DataType::Boolean, true)),
+                    DType::Bool(Nullability::Nullable),
                 )
             {
                 let fn_children: Vec<Expression> = self
@@ -1318,7 +1365,7 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
                     .iter()
                     .map(|c| get_item(self.table_schema.field(c.0).name().as_str(), root()))
                     .collect();
-                parts.push(DataFusionOpaqueFilterFn.new_expr(opts, fn_children));
+                parts.push(DataFusionExprFn.new_expr(opts, fn_children));
             }
         }
 
