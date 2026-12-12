@@ -16,6 +16,7 @@ use crate::io::{ReadBatchBuilder, ReadBatchStep};
 use std::sync::atomic::Ordering;
 
 mod pressure;
+mod subscribers;
 
 #[test]
 fn callback_can_retire_or_replace_the_seed_during_admission() {

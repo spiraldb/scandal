@@ -437,15 +437,10 @@ fn expected(fmt: ScandalFormat, lazy: bool) -> Reads {
     let (register, query) = match (fmt, lazy) {
         (ScandalFormat::Parquet, false) => (io(1, 1, 65_536), io(0, 1, 81_225)),
         (ScandalFormat::Parquet, true) => (io(0, 0, 0), io(0, 2, 146_761)),
-        (ScandalFormat::Vortex, false) => (io(1, 2, 263_996), io(0, 2, 131_304)),
-        // A lazy Vortex file opens through `VortexFormat::open` like a cached one: the 256 KiB
-        // footer tail, then the zone maps of all four columns in one batched 1,852-byte read,
-        // then the surviving zone's data. It used to read the tail, then `k`'s 460-byte zone map
-        // twice and `a`'s once (3 GETs, 1,380 bytes), so 6 GETs and 394,828 bytes: now two
-        // round trips fewer for 472 bytes more (the maps of `b` and `c`, less `k`'s second
-        // read). Every map is read at open because a `LazyNode`'s zone answers must not
-        // depend on what a plan fetched.
-        (ScandalFormat::Vortex, true) => (io(0, 0, 0), io(0, 4, 395_300)),
+        // The 256 KiB footer tail covers all four Vortex zone maps. Reusing
+        // those segments saves a separate 1,852-byte GET on every open.
+        (ScandalFormat::Vortex, false) => (io(1, 1, 262_144), io(0, 2, 131_304)),
+        (ScandalFormat::Vortex, true) => (io(0, 0, 0), io(0, 3, 393_448)),
         _ => unreachable!("only Parquet and Vortex are measured"),
     };
     Reads {

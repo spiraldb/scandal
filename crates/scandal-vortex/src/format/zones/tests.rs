@@ -2,18 +2,20 @@
 
 use std::cmp::Ordering;
 use std::num::NonZeroUsize;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 
-use rustc_hash::FxHashMap;
+use futures::poll;
 use scandal::format::{ZoneAnswers, ZoneGrain};
 #[cfg(feature = "probe")]
 use scandal::io::ObjectId;
+use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
 #[cfg(feature = "probe")]
 use scandal::kernel::{SortOrder, ZoneKeySpan};
-use scandal::plan::LazyNode;
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId,
-    IsSortedDescending, NumericalAggregateOpts, ValueBound, ValueBoundOptions,
+    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, IoCx,
+    IsSortedDescending, LazyNode, NumericalAggregateOpts, ValueBound, ValueBoundOptions,
 };
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -21,13 +23,12 @@ use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::arrays::{DecimalArray, PrimitiveArray, StructArray, VarBinViewArray};
-use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DecimalDType, FieldPath};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBufferMut;
 use vortex_error::{VortexResult, vortex_err};
-use vortex_file::{OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyBuilder};
+use vortex_file::{WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex_io::runtime::single::block_on;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_layout::LayoutStrategy;
@@ -39,7 +40,7 @@ use vortex_layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
 use super::VortexFileNode;
 #[cfg(feature = "probe")]
 use crate::VortexSemiJoinZones;
-use crate::tests::make_vortex_session;
+use crate::tests::{ObjectStoreIoPump, make_vortex_session};
 
 /// Rows per zone of the zone map.
 const ZONE_ROWS: usize = 8;
@@ -65,7 +66,7 @@ fn scrambled(n: usize) -> Vec<Option<i64>> {
 }
 
 /// A file of `s` (non-null) and `u` (nullable), zoned every [`ZONE_ROWS`] rows unless `flat`,
-/// opened with every zone-map segment prefetched as `VortexFileNode::open` does.
+/// opened through the production metadata path.
 fn write(s: &[Option<i64>], u: &[Option<i64>], flat: bool) -> VortexResult<VortexFileNode> {
     let s = PrimitiveArray::from_iter(s.iter().flatten().copied()).into_array();
     let u = PrimitiveArray::from_option_iter(u.iter().copied()).into_array();
@@ -127,28 +128,22 @@ fn write_zoned(
         let mut out = ByteBufferMut::empty();
         options.write(&mut out, table.to_array_stream()).await?;
         let bytes = out.freeze();
-        let footer = session
-            .open_options()
-            .open_buffer(bytes.clone())?
-            .footer()
-            .clone();
-        let segments: FxHashMap<u32, BufferHandle> = footer
-            .segment_map()
-            .iter()
-            .enumerate()
-            .filter_map(|(id, spec)| {
-                let start = usize::try_from(spec.offset).ok()?;
-                let end = start + usize::try_from(spec.length).ok()?;
-                let segment = bytes.slice_unaligned(start..end).aligned(spec.alignment);
-                Some((u32::try_from(id).ok()?, BufferHandle::new_host(segment)))
-            })
-            .collect();
-        Ok(VortexFileNode::new(
-            scandal::io::ObjectSpec::nvme("test.vortex", None),
-            footer,
-            segments,
-            session.clone(),
-        ))
+        // These small fixtures fit in one footer read. Exercise decoding after dropping
+        // the scheduler and the original bytes, with only the zone maps retained.
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+        let object = ObjectSpec::object_storage("test.vortex", None);
+        let scope = scheduler.scope();
+        let mut io_session = scope.session();
+        let mut io = IoCx::new(&scope, &mut io_session);
+        let mut open = pin!(VortexFileNode::open(&object, session, &mut io));
+        assert!(poll!(&mut open).is_pending());
+        assert_eq!(ObjectStoreIoPump::pump_in_memory(&scheduler, &bytes), 1);
+        let Poll::Ready(result) = poll!(&mut open) else {
+            return Err(vortex_err!("tail-covered zone maps required another read"));
+        };
+        let file = result?;
+        assert!(file.zone_segments().len() <= names.len());
+        Ok(file)
     })
 }
 

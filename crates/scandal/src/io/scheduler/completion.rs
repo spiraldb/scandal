@@ -204,7 +204,7 @@ impl IoScheduler {
                 if !fetches.is_empty() {
                     entry
                         .retainers
-                        .retain(|scope| !fetches.iter().any(|fetch| fetch.scope_id == *scope));
+                        .retain(|r| !fetches.iter().any(|fetch| fetch.scope_id == r.scope));
                 }
                 let held = retention
                     .as_mut()
@@ -341,7 +341,7 @@ impl IoScheduler {
         let mut freed_host_held = 0usize;
         let should_remove = if let Some(entry) = demand.entries.get_mut(&key) {
             let was_used = entry.has_consumers();
-            entry.retainers.retain(|s| *s != scope_id);
+            entry.retainers.retain(|r| r.scope != scope_id);
             entry.shared_scopes.retain(|s| *s != scope_id);
             let mut index = 0;
             while index < entry.fetches.len() {
@@ -365,13 +365,19 @@ impl IoScheduler {
                     unused
                 }
                 EntryState::Wanted { seed_key } => {
-                    // A passive announcement can retain the range, but it
-                    // cannot inherit the last subscriber's demand credit.
-                    if unused
-                        || (entry.fetches.is_empty()
-                            && seed_key.is_some_and(|(priority, _)| priority != Priority::Prefetch))
-                    {
-                        changed = seed_key.take().is_some();
+                    // Only downgrade a live seed. A previously declined hint
+                    // stays passive until a new subscriber requests it.
+                    if let Some((priority, sequence)) = *seed_key {
+                        let live = entry.live_priority();
+                        if live != Some(priority) {
+                            changed = true;
+                            entry.state = EntryState::Wanted {
+                                seed_key: live.map(|next| {
+                                    demand.seeds[next as usize].push_back((sequence, key));
+                                    (next, sequence)
+                                }),
+                            };
+                        }
                     }
                     unused
                 }

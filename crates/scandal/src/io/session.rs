@@ -256,6 +256,9 @@ impl IoSession {
             batch.complete_slot(slot, result);
         } else {
             self.local_ready.push(Completion { request_id, result });
+            if self.local_ready.len() == 1 {
+                let _ = self.inbox.queue.notify_all();
+            }
         }
     }
 }

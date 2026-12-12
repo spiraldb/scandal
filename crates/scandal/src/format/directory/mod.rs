@@ -14,7 +14,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use super::{FileFormat, Layout, PlanPart, ScanRequest};
 use crate::io::ObjectSpec;
-use crate::plan::{IoCx, LazyNode, Plan, RowSequence};
+use crate::plan::{FileDiscovery, FileProjection, IoCx, LazyNode, Plan, RowSequence};
 
 /// Keeps the files a directory opens while the scan runs, so the host can hand them to later
 /// directories already open.
@@ -154,11 +154,11 @@ struct UnopenedFile {
 }
 
 impl UnopenedFile {
-    async fn open_and_expand(
+    async fn open_metadata(
         &self,
-        request: &ScanRequest,
+        keep: Option<&dyn KeepOpened>,
         io: &mut IoCx<'_>,
-    ) -> VortexResult<(Arc<Plan>, Option<u64>)> {
+    ) -> VortexResult<Arc<dyn LazyNode>> {
         let descriptor;
         let (object, format) = match &self.source {
             FileSource::Known(object, format) => (object, format),
@@ -171,6 +171,12 @@ impl UnopenedFile {
         // how to look up an existing identity on the scheduler.
         io.bind_object(object)?;
         let file = format.open(object, io).await?;
+        if file.discovery().is_some() {
+            vortex_bail!(
+                "format returned an unopened descriptor for {}",
+                object.identity.location
+            );
+        }
         if self.schema == Some(FileSchema::Exact) && file.dtype() != &self.dtype {
             vortex_bail!(
                 "{} has type {}, which does not match the directory's type {}",
@@ -179,17 +185,35 @@ impl UnopenedFile {
                 self.dtype,
             );
         }
-        if let Some(keep) = &request.keep_opened
+        if let Some(keep) = keep
             && file.is_reusable_metadata()
         {
             keep.keep(object, &file);
         }
+        if self.schema == Some(FileSchema::Resolve)
+            && let Some(projection) = FileProjection::try_new(&self.dtype, file.dtype())?
+        {
+            return Ok(Arc::new(ProjectedFile {
+                table: self.dtype.clone(),
+                file,
+                projection,
+            }));
+        }
+        Ok(file)
+    }
+
+    async fn open_and_expand(
+        &self,
+        request: &ScanRequest,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<(Arc<Plan>, Option<u64>)> {
+        let file = self
+            .open_metadata(request.keep_opened.as_deref(), io)
+            .await?;
         // Preserve the original physical extent for consumers collecting
         // placed parts. Open-time pruning can change the expanded length.
         let rows = file.has_exact_row_count().then(|| file.row_count());
-        let plan = if self.schema == Some(FileSchema::Resolve) {
-            request.expand_table_file(&self.dtype, &file, io).await?
-        } else if request.folds_from(file.as_ref()) {
+        let plan = if request.folds_from(file.as_ref()) {
             Arc::new(Plan::Lazy(file))
         } else {
             file.expand(request, io).await?
@@ -198,7 +222,21 @@ impl UnopenedFile {
     }
 }
 
+impl FileDiscovery for UnopenedFile {
+    fn open<'a>(
+        &'a self,
+        keep: Option<&'a dyn KeepOpened>,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+        self.open_metadata(keep, io).boxed()
+    }
+}
+
 impl LazyNode for UnopenedFile {
+    fn discovery(&self) -> Option<&dyn FileDiscovery> {
+        self.schema.map(|_| self as &dyn FileDiscovery)
+    }
+
     fn is_reusable_metadata(&self) -> bool {
         true
     }
@@ -231,6 +269,47 @@ impl LazyNode for UnopenedFile {
             Ok(vec![PlanPart::whole(plan, rows)])
         }
         .boxed()
+    }
+}
+
+/// Only a changed schema needs an adapter. Physical column ordinals,
+/// summaries and cache keys cannot be forwarded as table-level facts.
+#[derive(Debug)]
+struct ProjectedFile {
+    table: DType,
+    file: Arc<dyn LazyNode>,
+    projection: Arc<FileProjection>,
+}
+
+impl LazyNode for ProjectedFile {
+    fn is_unopened_file(&self) -> bool {
+        false
+    }
+
+    fn is_reusable_metadata(&self) -> bool {
+        self.file.is_reusable_metadata()
+    }
+
+    fn row_count(&self) -> u64 {
+        self.file.row_count()
+    }
+
+    fn has_exact_row_count(&self) -> bool {
+        self.file.has_exact_row_count()
+    }
+
+    fn dtype(&self) -> &DType {
+        &self.table
+    }
+
+    fn expand<'a>(
+        &'a self,
+        request: &'a ScanRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        request
+            .expand_projected_file(&self.table, &self.file, &self.projection, io)
+            .boxed()
     }
 }
 

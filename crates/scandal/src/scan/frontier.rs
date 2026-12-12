@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 
+use super::planner::regions::RegionStep;
 use crate::plan::{ConjunctSatisfaction, EvidenceSource, Plan, RowSet, SeekGranularity};
 use crate::sync::{WaitQueue, Waiter};
 
@@ -96,11 +97,22 @@ pub enum FrontierWork {
     Scout(Scout),
 }
 
+type ReadyWork = (FrontierWork, SatisfactionVec, RegionContext);
+
+#[derive(Debug)]
+struct ReadyVisit {
+    work: ReadyWork,
+    step: RegionStep,
+}
+
 #[derive(Debug, Default)]
 struct FrontierState {
     prefix: prefix::PrefixQueue,
     discovery: discovery::Discovery,
-    queue: VecDeque<(FrontierWork, SatisfactionVec, RegionContext)>,
+    queue: VecDeque<ReadyVisit>,
+    // Failed speculation owns no grant. Successful visits and existing
+    // partition runs must be able to satisfy demand before a retry.
+    retries: VecDeque<ReadyVisit>,
     runs: Vec<Arc<PartitionRun>>,
     active_scouts: usize,
     closed: bool,
@@ -117,6 +129,7 @@ impl FrontierState {
             && self.prefix.unclaimed == 0
             && self.discovery.unclaimed() == 0
             && self.queue.is_empty()
+            && self.retries.is_empty()
             && self.runs.iter().all(|r| r.cursor.remaining() == 0)
     }
 }
@@ -173,11 +186,14 @@ impl Frontier {
         let needs_capacity = self.lazy_scout_limit() != usize::MAX
             && lease.lease_evidence.grant.is_none()
             && lease.plan.is_unopened_file();
-        let item = (
-            FrontierWork::Lease(lease),
-            satisfaction,
-            RegionContext::default(),
-        );
+        let item = ReadyVisit {
+            step: RegionStep::for_plan(&lease.plan, !lease.lease_evidence.evidence.is_empty()),
+            work: (
+                FrontierWork::Lease(lease),
+                satisfaction,
+                RegionContext::default(),
+            ),
+        };
         if needs_capacity {
             state.queue.push_back(item);
         } else {
@@ -202,15 +218,41 @@ impl Frontier {
         satisfaction: SatisfactionVec,
         retained_evidence: RegionContext,
     ) {
+        let step = RegionStep::for_plan(&scout.plan, !retained_evidence.evidence.is_empty());
+        self.queue_scout(scout, satisfaction, retained_evidence, step);
+    }
+
+    pub(crate) fn retry_open(
+        &self,
+        scout: Scout,
+        proofs: SatisfactionVec,
+        mut context: RegionContext,
+    ) {
+        context.grant = None;
+        self.queue_scout(scout, proofs, context, RegionStep::RetryOpen);
+    }
+
+    fn queue_scout(
+        &self,
+        scout: Scout,
+        proofs: SatisfactionVec,
+        context: RegionContext,
+        step: RegionStep,
+    ) {
         let mut state = self.state.lock();
         if state.closed {
             return;
         }
-        // An already-admitted child can release a grant. Never queue it
-        // behind a sibling that needs this very grant to start.
-        let admitted = retained_evidence.grant.is_some();
-        let entry = (FrontierWork::Scout(scout), satisfaction, retained_evidence);
-        if admitted {
+        // A live grant must never wait behind a visit needing that grant.
+        // When multiple grants exist, prefer completed opens to retries.
+        let admitted = context.grant.is_some();
+        let entry = ReadyVisit {
+            step,
+            work: (FrontierWork::Scout(scout), proofs, context),
+        };
+        if step == RegionStep::RetryOpen {
+            state.retries.push_back(entry);
+        } else if admitted {
             state.queue.push_front(entry);
         } else {
             state.queue.push_back(entry);
@@ -230,35 +272,35 @@ impl Frontier {
         let _ = self.waiters.notify_all();
     }
 
-    /// Returns the starting row of the front item in `queue`, if any, without popping it.
-    #[must_use]
-    pub(crate) fn peek_front_row_start(&self) -> Option<u64> {
-        let state = self.state.lock();
-        state.queue.front().map(|(work, _, _)| match work {
-            FrontierWork::Lease(l) => l.row_range.start,
-            FrontierWork::Scout(s) => s.row_range.start,
-        })
-    }
-
-    /// Atomically checks `predicate(row_start, is_lazy_scout)` on the front item of `queue`
+    /// Atomically checks `predicate(row_start, step)` on the front item of `queue`
     /// under a single mutex acquisition and pops it if `predicate` returns `true`.
     /// Increments `active_scouts` when returning a `Scout`.
     #[must_use]
-    pub(crate) fn pop_front_if(
+    pub(super) fn pop_front_if(
         &self,
-        predicate: impl FnOnce(u64, bool) -> bool,
+        predicate: impl FnOnce(u64, RegionStep) -> bool,
     ) -> Option<(FrontierWork, SatisfactionVec, RegionContext)> {
         let mut state = self.state.lock();
-        let (row_start, is_lazy_scout) = match state.queue.front()? {
-            (FrontierWork::Lease(l), _, _) => (l.row_range.start, l.plan.is_unopened_file()),
-            (FrontierWork::Scout(s), _, _) => (s.row_range.start, s.plan.is_unopened_file()),
+        let queue = if state.queue.is_empty() {
+            if state.retries.is_empty() || state.runs.iter().any(|run| run.cursor.remaining() != 0)
+            {
+                return None;
+            }
+            &mut state.retries
+        } else {
+            &mut state.queue
         };
-        if !predicate(row_start, is_lazy_scout) {
+        let visit = queue.front()?;
+        let (work, _, context) = &visit.work;
+        let row_start = match work {
+            FrontierWork::Lease(l) => l.row_range.start,
+            FrontierWork::Scout(s) => s.row_range.start,
+        };
+        if !predicate(row_start, visit.step) {
             return None;
         }
-        let (work, _, context) = state.queue.front()?;
         let permit = self.reserve(work.needs_grant(context), false)?;
-        let (mut work, satisfaction, mut retained_evidence) = state.queue.pop_front()?;
+        let (mut work, satisfaction, mut retained_evidence) = queue.pop_front()?.work;
         if let Some(grant) = permit {
             work.attach(&mut retained_evidence, grant);
         }
@@ -410,6 +452,7 @@ impl Frontier {
             self.has_returned.store(false, Ordering::Release);
             (
                 std::mem::take(&mut state.queue),
+                std::mem::take(&mut state.retries),
                 std::mem::take(&mut state.runs),
                 std::mem::take(&mut state.discovery),
                 std::mem::take(&mut state.prefix),
@@ -443,6 +486,7 @@ impl Frontier {
     pub fn unclaimed_work(&self) -> usize {
         let state = self.state.lock();
         let queued = state.queue.len() as u128
+            + state.retries.len() as u128
             + state.prefix.unclaimed
             + state.discovery.unclaimed()
             + state.returned.len() as u128

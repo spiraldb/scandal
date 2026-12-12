@@ -16,7 +16,7 @@ use crate::io::types::{ByteRead, IoIntent, MemoryPlacement, Priority};
 use super::IoScheduler;
 use super::demand::{
     CoalescedSlab, DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter,
-    ImmediateHit,
+    ImmediateHit, Retainer,
 };
 
 impl IoScheduler {
@@ -40,6 +40,7 @@ impl IoScheduler {
 
         let scope_id = session.scope_id();
         let session_id = session.id();
+        let optional = scope.prefetch_only;
         let mut newly_formable = false;
         let mut orphaned = false;
         let mut withdrawn = Vec::new();
@@ -179,8 +180,30 @@ impl IoScheduler {
                         }
 
                         let norm_read = req.target.read.resolve_suffix(object_len);
+                        let seed_priority = if optional && req.intent.delivers_completion() {
+                            Some(Priority::Prefetch)
+                        } else {
+                            req.intent.seed_priority()
+                        };
                         let req_align = norm_read.alignment();
                         let d_key: DemandKey = (norm_read, placement);
+                        let hint = || Retainer {
+                            scope: scope_id,
+                            prefetch: req.intent == IoIntent::Prefetch,
+                        };
+                        let fetch_priority =
+                            seed_priority.filter(|_| req.intent.delivers_completion());
+                        let subscriber = |priority, batch| FetchWaiter {
+                            priority,
+                            alignment: req_align,
+                            session_id,
+                            scope_id,
+                            request_id: req.request_id,
+                            sink: match batch {
+                                Some((batch, slot)) => CompletionSink::Batch { batch, slot },
+                                None => CompletionSink::Inbox(Arc::clone(&session.inbox)),
+                            },
+                        };
 
                         let Demand {
                             in_flight_count,
@@ -192,7 +215,34 @@ impl IoScheduler {
                             ..
                         } = &mut *demand;
 
+                        // Charge only for starting a new read. A fetch joining an
+                        // existing seed, flight or cache hit needs no extra credit.
+                        let mut decline = || {
+                            if !optional || !req.intent.delivers_completion() {
+                                return false;
+                            }
+                            let bytes = norm_read.len();
+                            let limit = self.limits.in_flight_bytes;
+                            if (limit == 0 || bytes <= limit)
+                                && self.budget.as_ref().is_none_or(|budget| {
+                                    budget.allows_prefetch_for(bytes, placement)
+                                })
+                            {
+                                return false;
+                            }
+                            immediate_hits.push((
+                                req.request_id,
+                                batch_opt.take(),
+                                Err(Arc::new(vortex_err!("optional I/O declined"))),
+                            ));
+                            true
+                        };
                         if let Some(entry) = entries.get_mut(&d_key) {
+                            if matches!(entry.state, EntryState::Wanted { seed_key: None })
+                                && decline()
+                            {
+                                continue;
+                            }
                             if req_align > entry.alignment {
                                 entry.alignment = req_align;
                                 if has_coalesce
@@ -207,6 +257,9 @@ impl IoScheduler {
                                 entry.shared_scopes.push(scope_id);
                             }
 
+                            if !req.intent.delivers_completion() {
+                                entry.retain(hint());
+                            }
                             match &mut entry.state {
                                 EntryState::Held { buffer, .. } => {
                                     if req.intent.delivers_completion() {
@@ -214,7 +267,7 @@ impl IoScheduler {
                                         let should_evict_held = entry.shared_scopes.is_empty()
                                             && (entry.retainers.is_empty()
                                                 || (entry.retainers.len() == 1
-                                                    && entry.retainers[0] == scope_id));
+                                                    && entry.retainers[0].scope == scope_id));
                                         if should_evict_held {
                                             if placement == MemoryPlacement::Host {
                                                 *held_host_count -= 1;
@@ -224,60 +277,26 @@ impl IoScheduler {
                                             }
                                             deferred.entry(entries.remove(&d_key));
                                         } else {
-                                            entry.retainers.retain(|s| *s != scope_id);
+                                            entry.retainers.retain(|r| r.scope != scope_id);
                                         }
                                         immediate_hits.push((
                                             req.request_id,
                                             batch_opt.take(),
                                             Ok((buf_clone, req_align)),
                                         ));
-                                    } else if !entry.retainers.contains(&scope_id) {
-                                        entry.retainers.push(scope_id);
                                     }
                                 }
                                 EntryState::InFlight { .. } => {
-                                    if req.intent.delivers_completion() {
-                                        let sink = match batch_opt.take() {
-                                            Some((batch, slot)) => {
-                                                CompletionSink::Batch { batch, slot }
-                                            }
-                                            None => {
-                                                CompletionSink::Inbox(Arc::clone(&session.inbox))
-                                            }
-                                        };
-                                        entry.fetches.push(FetchWaiter {
-                                            alignment: req_align,
-                                            session_id,
-                                            scope_id,
-                                            request_id: req.request_id,
-                                            sink,
-                                        });
-                                    } else if !entry.retainers.contains(&scope_id) {
-                                        entry.retainers.push(scope_id);
+                                    if let Some(priority) = fetch_priority {
+                                        entry.fetches.push(subscriber(priority, batch_opt.take()));
                                     }
                                 }
                                 EntryState::Wanted { seed_key } => {
-                                    if req.intent.delivers_completion() {
-                                        let sink = match batch_opt.take() {
-                                            Some((batch, slot)) => {
-                                                CompletionSink::Batch { batch, slot }
-                                            }
-                                            None => {
-                                                CompletionSink::Inbox(Arc::clone(&session.inbox))
-                                            }
-                                        };
-                                        entry.fetches.push(FetchWaiter {
-                                            alignment: req_align,
-                                            session_id,
-                                            scope_id,
-                                            request_id: req.request_id,
-                                            sink,
-                                        });
-                                    } else if !entry.retainers.contains(&scope_id) {
-                                        entry.retainers.push(scope_id);
+                                    if let Some(priority) = fetch_priority {
+                                        entry.fetches.push(subscriber(priority, batch_opt.take()));
                                     }
 
-                                    if let Some(new_prio) = req.intent.seed_priority() {
+                                    if let Some(new_prio) = seed_priority {
                                         let should_upgrade = match *seed_key {
                                             None => true,
                                             Some((old_prio, _)) => new_prio < old_prio,
@@ -322,7 +341,11 @@ impl IoScheduler {
                                 continue;
                             }
 
-                            let seed_key = req.intent.seed_priority().map(|prio| {
+                            if decline() {
+                                continue;
+                            }
+
+                            let seed_key = seed_priority.map(|prio| {
                                 let seq = self.next_seed_seq.0.fetch_add(1, Ordering::Relaxed);
                                 let key = (prio, seq);
                                 seeds[prio as usize].push_back((seq, d_key));
@@ -336,20 +359,10 @@ impl IoScheduler {
                             if req.scope_retain() {
                                 shared_scopes.push(scope_id);
                             }
-                            if req.intent.delivers_completion() {
-                                let sink = match batch_opt.take() {
-                                    Some((batch, slot)) => CompletionSink::Batch { batch, slot },
-                                    None => CompletionSink::Inbox(Arc::clone(&session.inbox)),
-                                };
-                                fetches.push(FetchWaiter {
-                                    alignment: req_align,
-                                    session_id,
-                                    scope_id,
-                                    request_id: req.request_id,
-                                    sink,
-                                });
+                            if let Some(priority) = fetch_priority {
+                                fetches.push(subscriber(priority, batch_opt.take()));
                             } else {
-                                retainers.push(scope_id);
+                                retainers.push(hint());
                             }
 
                             if has_coalesce && let ByteRead::Range { offset, len, .. } = norm_read {

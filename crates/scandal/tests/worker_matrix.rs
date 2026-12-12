@@ -181,7 +181,13 @@ impl Host {
     }
 
     fn drive(self, workers: impl Iterator<Item = (Worker, Rendezvous)>) -> Vec<ArrayRef> {
-        let tasks = workers.map(|(worker, role)| collect(worker, role));
+        self.drive_tasks(workers.map(|(worker, role)| collect(worker, role)))
+    }
+
+    fn drive_tasks<F>(self, tasks: impl Iterator<Item = F>) -> Vec<ArrayRef>
+    where
+        F: Future<Output = Vec<ArrayRef>> + Send + 'static,
+    {
         match self {
             Self::Tokio => {
                 let runtime = Builder::new_multi_thread()
@@ -527,6 +533,9 @@ fn ordered_handoff_wakes_a_parked_peer_without_a_limit() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[path = "worker_matrix/discovery.rs"]
+mod discovery;
 
 #[path = "worker_matrix/evidence.rs"]
 mod evidence;

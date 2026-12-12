@@ -419,7 +419,7 @@ impl DuckDbIo {
                 Ok(DriveStep::Batch(array)) => return Polled::Ready(Some(Ok(array))),
                 Ok(DriveStep::Done) => return Polled::Ready(None),
                 Err(err) => return Polled::Ready(Some(Err(err))),
-                Ok(DriveStep::Blocked(waiter)) => {
+                Ok(progress @ (DriveStep::Yield | DriveStep::Blocked(_))) => {
                     match self.try_drain_or_defer(worker.session_id()) {
                         DrainOutcome::PerformedInline => continue,
                         DrainOutcome::Blocked(polled) => return polled,
@@ -432,6 +432,11 @@ impl DuckDbIo {
                     } else if let Some(reads) = self.blocked_on_reads() {
                         return reads;
                     }
+                    // Format operations can publish reads from a separate
+                    // session. Drain those too before resuming a yielded worker.
+                    let DriveStep::Blocked(waiter) = progress else {
+                        continue;
+                    };
                     let progress_waiter = self.0.io_progress.waiter();
                     let budget_waiter = self.0.scheduler.budget().map(|b| b.waiter());
                     match waiting {

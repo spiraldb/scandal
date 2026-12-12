@@ -81,7 +81,7 @@ pub(super) enum KvLookupContinuation {
 
 impl Worker {
     /// Resolves the storage RTT (`ns`) for a plan slice, consulting `plan_id.object`, registered
-    /// `ObjectId`s inside `plan`, `self.last_object_rtt_ns`, and `scheduler.object_rtt_ns_hint()`
+    /// `ObjectId`s inside `plan`, `self.scheduling.rtt_ns`, and `scheduler.object_rtt_ns_hint()`
     /// so cold Tier-1 / Tier-2 cache lookups know S3 is `50 ms` BEFORE the first physical GET!
     pub(super) fn resolve_object_rtt_ns(
         &self,
@@ -100,8 +100,8 @@ impl Worker {
         {
             return p.rtt_ns;
         }
-        if self.last_object_rtt_ns > 0 {
-            return self.last_object_rtt_ns;
+        if self.scheduling.rtt_ns > 0 {
+            return self.scheduling.rtt_ns;
         }
         self.scheduler.object_rtt_ns_hint()
     }
@@ -557,7 +557,7 @@ impl Worker {
                     row_range,
                     satisfaction,
                     retained_evidence,
-                    lazy_cache_meta: Some(meta),
+                    step: super::LazyStep::Expand(Some(meta)),
                     task,
                 };
                 let _ = self.poll_pending_node_slot(pending_node, 0)?;

@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use crate::lease::StreamLease;
 use futures::Stream;
 use scandal::host::HostScanTelemetry;
-use scandal::scan::{DriveStep, OrderMode, Scan, ScanAdmission, Worker, WorkerExecutor};
+use scandal::scan::{
+    ComputeResult, ComputeWork, DriveStep, OrderMode, Scan, ScanAdmission, Worker, WorkerExecutor,
+};
 use scandal::sync::WaitRegistration;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::DType;
@@ -123,7 +125,8 @@ impl ScanArrayStream {
         self
     }
 
-    /// Overrides the cooperative yield interval (default `1ms`; `Duration::ZERO` disables).
+    /// Overrides the batch yield interval (default `1ms`; zero yields after each batch).
+    /// The compute budget also applies when no rows survive.
     #[must_use]
     pub fn with_yield_interval(mut self, interval: Duration) -> Self {
         self.yield_interval = interval;
@@ -224,12 +227,52 @@ impl Drop for ScanArrayStream {
 
 impl Unpin for ScanArrayStream {}
 
-pub(crate) struct PumpExecutor<'a>(pub(crate) &'a Arc<SharedIoPump>);
+/// A turn may span multiple drive calls when small batches are coalesced
+/// or the pump satisfies a wait inline.
+pub(crate) const COMPUTE_PER_TURN: usize = 16;
+
+pub(crate) struct PumpExecutor<'a> {
+    pub(crate) pump: &'a Arc<SharedIoPump>,
+    pub(crate) remaining: &'a mut usize,
+}
+
+impl PumpExecutor<'_> {
+    pub(crate) fn drive(
+        mut self,
+        worker: &mut Worker,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<DriveStep> {
+        if *self.remaining == 0 {
+            return Ok(DriveStep::Yield);
+        }
+        let before = *self.remaining;
+        let step = worker.drive(ctx, &mut self)?;
+        // Synchronous storage can satisfy every wait inline without any
+        // compute, for instance when footer statistics reject each file.
+        if *self.remaining == before {
+            *self.remaining -= 1;
+        }
+        Ok(step)
+    }
+}
 
 impl WorkerExecutor for PumpExecutor<'_> {
+    fn compute_budget(&self) -> usize {
+        *self.remaining
+    }
+
+    fn execute_compute(
+        &mut self,
+        work: ComputeWork,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ComputeResult> {
+        *self.remaining -= 1;
+        work.execute_with(exec_ctx)
+    }
+
     #[inline]
     fn kick_io(&mut self) {
-        self.0.kick();
+        self.pump.kick();
     }
 }
 
@@ -251,6 +294,7 @@ impl Stream for ScanArrayStream {
             return Poll::Pending;
         }
 
+        let mut remaining = COMPUTE_PER_TURN;
         loop {
             this.parked_registration = None;
             let StreamState::Active(worker) = &mut this.state else {
@@ -260,15 +304,18 @@ impl Stream for ScanArrayStream {
                 return Poll::Ready(None);
             };
 
-            let mut exec = PumpExecutor(&this.pump);
-            match worker.drive(&mut this.exec_ctx, &mut exec) {
+            let exec = PumpExecutor {
+                pump: &this.pump,
+                remaining: &mut remaining,
+            };
+            match exec.drive(worker, &mut this.exec_ctx) {
                 Ok(DriveStep::Batch(array)) => {
                     let rows = array.len();
                     if rows == 0 {
                         continue;
                     }
                     if this.pending_batches.is_empty() && rows >= this.target_batch_rows {
-                        this.yield_next = this.should_yield_now();
+                        this.yield_next = remaining == 0 || this.should_yield_now();
                         return Poll::Ready(Some(Ok(array)));
                     }
                     this.pending_rows = this.pending_rows.saturating_add(rows);
@@ -276,9 +323,18 @@ impl Stream for ScanArrayStream {
                     if this.pending_rows >= this.target_batch_rows
                         && let Some(batch) = this.flush_pending()
                     {
-                        this.yield_next = this.should_yield_now();
+                        this.yield_next = remaining == 0 || this.should_yield_now();
                         return Poll::Ready(Some(Ok(batch)));
                     }
+                }
+                Ok(DriveStep::Yield) => {
+                    this.pump.kick();
+                    if let Some(batch) = this.flush_pending() {
+                        this.yield_next = true;
+                        return Poll::Ready(Some(Ok(batch)));
+                    }
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
                 }
                 Ok(DriveStep::Blocked(waiter)) => {
                     this.pump.kick();

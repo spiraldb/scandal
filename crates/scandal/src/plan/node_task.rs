@@ -7,8 +7,8 @@ use std::task::{Context, Poll};
 
 use futures::future::BoxFuture;
 
-use super::{IoScheduler, IoScope};
-use crate::plan::IoCx;
+use super::IoCx;
+use crate::io::{IoScheduler, IoScope};
 
 /// A node operation with a dedicated session, driven by the caller's waker.
 ///

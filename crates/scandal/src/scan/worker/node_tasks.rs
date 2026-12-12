@@ -25,6 +25,43 @@ impl Worker {
             .is_some_and(|root| std::ptr::addr_eq(Arc::as_ptr(root), Arc::as_ptr(lazy)))
     }
 
+    pub(super) fn open_metadata(
+        &self,
+        lazy: Arc<dyn LazyNode>,
+        speculative: bool,
+    ) -> NodeTask<VortexResult<Arc<Plan>>> {
+        NodeTask::new_in_scope(
+            lazy,
+            self.planner.request.keep_opened.clone(),
+            if speculative {
+                // A declined batch may still have other published slots.
+                // Drop just this visit's remaining interest on completion.
+                Arc::new(self.io_scope.speculative_child())
+            } else {
+                Arc::clone(&self.io_scope)
+            },
+            |node, keep, io| {
+                Box::pin(async move {
+                    let Some(source) = node.discovery() else {
+                        vortex_bail!("file no longer offers metadata discovery");
+                    };
+                    let file = source.open(keep.as_deref(), io).await?;
+                    if file.dtype() != node.dtype() {
+                        vortex_bail!(
+                            "opened metadata changed the descriptor type from {} to {}",
+                            node.dtype(),
+                            file.dtype()
+                        );
+                    }
+                    if file.discovery().is_some() {
+                        vortex_bail!("metadata discovery returned another unopened file");
+                    }
+                    Ok(Arc::new(Plan::Lazy(file)))
+                })
+            },
+        )
+    }
+
     pub(super) fn spawn_lazy_task(
         &self,
         lazy: Arc<dyn LazyNode>,

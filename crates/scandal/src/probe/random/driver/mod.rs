@@ -27,13 +27,14 @@ use vortex_session::VortexSession;
 
 use crate::budget::{CacheTier, S3FifoCache};
 use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, IoScope, IoSession, NodeTask, Priority,
-    ReadBatch, ReadBatchBuilder, ReadBatchStep, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, IoScope, IoSession, Priority, ReadBatch,
+    ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 use crate::kernel::SortOrder;
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{
-    AggRequest, ColMask, DeleteSource, EvidenceSource, FieldId, Plan, ReadBuffers, RowSet, ZoneMask,
+    AggRequest, ColMask, DeleteSource, EvidenceSource, FieldId, NodeTask, Plan, ReadBuffers,
+    RowSet, ZoneMask,
 };
 use crate::scan::worker::WORKER_SESSION;
 use crate::sync::Waiter;

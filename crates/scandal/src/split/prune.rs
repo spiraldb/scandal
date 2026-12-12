@@ -9,9 +9,9 @@ use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
 use crate::compile::{Blueprint, EvidenceEvaluator};
-use crate::io::{IoScheduler, NodeTask};
+use crate::io::IoScheduler;
 use crate::plan::{
-    EvidenceCost, EvidenceSource, IndexEvidence, Plan, PreparedIndex, RowSet, ZoneBounds,
+    EvidenceCost, EvidenceSource, IndexEvidence, NodeTask, Plan, PreparedIndex, RowSet, ZoneBounds,
 };
 
 #[derive(Debug)]

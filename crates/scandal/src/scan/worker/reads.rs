@@ -98,11 +98,11 @@ impl Worker {
         if let Some((first_target, _)) = targets.first()
             && let Some(spec) = self.scheduler.registration(first_target.object)
         {
-            self.last_coalesce_max_size = Some(
+            self.scheduling.coalesce_bytes = Some(
                 spec.coalesce
                     .map_or(0, |cfg| usize::try_from(cfg.max_size).unwrap_or(usize::MAX)),
             );
-            self.last_object_rtt_ns = spec.latency_profile().rtt_ns;
+            self.scheduling.rtt_ns = spec.latency_profile().rtt_ns;
         }
 
         let priority = if self.is_pioneer(state.lease.row_range.start) {

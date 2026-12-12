@@ -14,10 +14,10 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use crate::compile::Blueprint;
 use crate::format::ScanRequest;
-use crate::io::{IoLimits, IoScheduler, NodeTask};
+use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::RowSet;
 use crate::plan::{
-    AggRequest, ColMask, DeleteSource, Plan, PreloadedDeletes, RowSequence, RowSpan,
+    AggRequest, ColMask, DeleteSource, NodeTask, Plan, PreloadedDeletes, RowSequence, RowSpan,
     SeekGranularity, SelectedPartition,
 };
 use crate::sync::{WaitQueue, Waiter};

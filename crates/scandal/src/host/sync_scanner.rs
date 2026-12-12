@@ -111,6 +111,7 @@ impl SyncArrayScanner {
                         }
                         return Ok(Some(arr));
                     }
+                    Ok(DriveStep::Yield) => saw_yield = true,
                     Ok(DriveStep::Blocked(waiter)) => {
                         self.pending_waiters.push(waiter);
                     }
@@ -134,10 +135,6 @@ impl SyncArrayScanner {
                 self.workers.clear();
                 self.pending_waiters.clear();
                 return Ok(None);
-            }
-
-            if saw_yield && self.pending_waiters.is_empty() {
-                continue;
             }
 
             let completed = self.io_driver.drive_sync(self.scan.scheduler(), 64);

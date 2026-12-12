@@ -8,6 +8,7 @@ use vortex_buffer::ByteBuffer;
 
 use crate::budget::SegmentBudget;
 use crate::io::object::ObjectSpec;
+use crate::io::read_batch::{ReadBatchBuilder, ReadBatchStep};
 use crate::io::scheduler::IoScheduler;
 use crate::io::types::{
     ByteRead, DeviceId, IoIntent, IoLimits, MemoryPlacement, Priority, ReadResult, ReadTarget,
@@ -19,7 +20,7 @@ fn scheduler() -> (Arc<IoScheduler>, SegmentBudget) {
     (Arc::new(sched), budget)
 }
 
-fn target(sched: &IoScheduler, name: &'static str, len: u32) -> ReadTarget {
+pub(super) fn target(sched: &IoScheduler, name: &'static str, len: u32) -> ReadTarget {
     let object = sched.register(ObjectSpec::nvme(name, None));
     ReadTarget::new(object, ByteRead::range(0, len))
 }
@@ -194,4 +195,136 @@ fn release_while_a_blocked_stripe_is_parked_wakes_a_late_driver() {
     assert!(driver.lock().as_ref().is_some_and(|w| w.has_advanced()));
     assert_eq!(sched.take_reads(1, &mut reads), 1);
     assert_eq!(budget.in_use_bytes(), 70);
+}
+
+#[test]
+fn optional_metadata_rejection_settles_inbox_and_direct_builder() {
+    for (window, pressure_before_flush) in [(16, false), (0, true), (0, false)] {
+        let budget = SegmentBudget::new(100).with_host_io_reservation(true);
+        let sched = Arc::new(IoScheduler::new(
+            IoLimits::new(window, 1),
+            Some(budget.clone()),
+        ));
+        let scope = sched.scope().speculative_child().child();
+        let mut session = scope.session();
+        let metadata = target(&sched, "metadata", 32);
+        let mut builder = ReadBatchBuilder::with_capacity(1);
+        builder.add_fetch(metadata);
+        let batch = builder.submit_into(&mut session, Priority::Pioneer);
+        let request = session.submit(metadata, IoIntent::Fetch(Priority::Demand));
+        let waiter = session.waiter();
+        let claim = || budget.try_force_acquire(50).expect("concurrent use");
+        let _early = pressure_before_flush.then(claim);
+        scope.flush(&mut session);
+        let _late = (!pressure_before_flush && window == 0).then(claim);
+        assert_eq!(sched.take_reads(1, &mut Vec::new()), 0);
+        assert!(waiter.has_advanced());
+        assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+        let mut done = Vec::new();
+        assert_eq!(session.poll_completions(&mut done), 1);
+        assert_eq!(done[0].request_id, request);
+        assert!(done[0].result.is_err());
+        assert_eq!(sched.admission().queued_reads, 0);
+        scope.clear();
+        assert_eq!(session.poll_completions(&mut done), 0);
+    }
+}
+
+#[test]
+fn shared_metadata_borrows_progress_only_while_required() {
+    for withdraw in [false, true] {
+        let (sched, budget) = scheduler();
+        let scope = sched.scope().speculative_child().child();
+        let mut optional = scope.session();
+        let metadata = target(&sched, "shared", 32);
+        let mut builder = ReadBatchBuilder::with_capacity(1);
+        builder.add_fetch(metadata);
+        let batch = optional.submit_batch(builder, Priority::Pioneer);
+        scope.flush(&mut optional);
+
+        let _busy = budget.try_force_acquire(50).expect("concurrent use");
+        let sibling = sched.scope();
+        let mut payload = sibling.session();
+        // Ordinary payload lookahead still has a required completion.
+        let _ = payload.submit(metadata, IoIntent::Fetch(Priority::Prefetch));
+        sibling.flush(&mut payload);
+        let mut reads = Vec::new();
+        if withdraw {
+            sibling.clear();
+            assert_eq!(sched.take_reads(1, &mut reads), 0);
+            assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+        } else {
+            assert_eq!(sched.take_reads(1, &mut reads), 1);
+            assert_eq!(reads[0].priority, Priority::Demand);
+            let bytes = BufferHandle::new_host(ByteBuffer::full(0, 32));
+            sched.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
+            assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
+            let mut done = Vec::new();
+            assert_eq!(payload.poll_completions(&mut done), 1);
+            assert!(done[0].result.is_ok());
+        }
+    }
+}
+
+#[test]
+fn optional_metadata_joins_in_flight_without_another_grant() {
+    let (sched, budget) = scheduler();
+    let scope = sched.scope().speculative_child().child();
+    let mut session = scope.session();
+    let metadata = target(&sched, "in-flight", 48);
+    let mut builder = ReadBatchBuilder::with_capacity(1);
+    builder.add_fetch(metadata);
+    let batch = builder.submit_into(&mut session, Priority::Pioneer);
+    scope.flush(&mut session);
+    let mut reads = Vec::new();
+    assert_eq!(sched.take_reads(1, &mut reads), 1);
+    assert_eq!(reads[0].priority, Priority::Prefetch);
+    assert_eq!(budget.in_use_bytes(), 48);
+    let _ = session.submit(metadata, IoIntent::Fetch(Priority::Demand));
+    scope.flush(&mut session);
+    assert_eq!(session.poll_completions(&mut Vec::new()), 0);
+    let bytes = BufferHandle::new_host(ByteBuffer::full(0, 48));
+    sched.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
+    assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
+    let mut done = Vec::new();
+    assert_eq!(session.poll_completions(&mut done), 1);
+    assert!(done[0].result.is_ok());
+    assert_eq!(sched.take_reads(1, &mut reads), 0);
+}
+
+#[test]
+fn optional_neighbor_cannot_borrow_pioneer_credit() {
+    for (cap, width) in [(4, 4), (0, 40)] {
+        let budget = SegmentBudget::new(100).with_host_io_reservation(true);
+        let sched = Arc::new(IoScheduler::new(
+            IoLimits::new(cap, 2),
+            Some(budget.clone()),
+        ));
+        let object = sched.register(ObjectSpec::nvme("shared-file", None));
+        let scope = sched.scope();
+        let speculative = scope.speculative_child();
+        let mut primary = scope.session();
+        let mut optional = speculative.session();
+        let key = ByteRead::range(0, width);
+        let _ = primary.submit(
+            ReadTarget::new(object, key),
+            IoIntent::Fetch(Priority::Pioneer),
+        );
+        let _ = optional.submit(
+            ReadTarget::new(object, ByteRead::range(u64::from(width), width)),
+            IoIntent::Fetch(Priority::Pioneer),
+        );
+        scope.flush(&mut primary);
+        speculative.flush(&mut optional);
+        let mut reads = Vec::new();
+        assert_eq!(sched.take_reads(1, &mut reads), 1);
+        assert_eq!(reads[0].read, key);
+        assert_eq!(budget.in_use_bytes(), width as usize);
+        speculative.clear();
+        let bytes = BufferHandle::new_host(ByteBuffer::full(0, width as usize));
+        sched.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
+        let mut done = Vec::new();
+        assert_eq!(primary.poll_completions(&mut done), 1);
+        assert!(done[0].result.is_ok());
+    }
 }
