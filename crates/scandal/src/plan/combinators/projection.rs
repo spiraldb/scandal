@@ -1,12 +1,17 @@
 //! Validate a file schema once, then adapt its expanded regions on demand.
 
+use std::ops::Range;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::plan::{FieldId, PartitionIndex, PartitionSource, Plan, RowSequence, ScanQuery};
+use crate::plan::{
+    BoundExpression, EvidenceCost, EvidenceSource, FieldId, FieldMaskOps, IndexEvidence, IoCx,
+    PartitionIndex, PartitionSource, Plan, RowSequence, ScanQuery, ZoneBounds,
+};
 
 use super::{CastLeaf, FieldMapping, RemapFieldTable};
 
@@ -118,8 +123,19 @@ impl FileProjection {
                     .ok_or_else(|| vortex_err!("cannot cast struct to {}", self.table))?,
             }
             .into_plan()),
-            // Ordinals, types and even the set of available fields can differ.
-            Plan::Indexed { data, .. } => self.apply(data),
+            Plan::Indexed { data, evidence } => {
+                let data = self.apply(data)?;
+                if self.mappings.is_none() || !evidence.supports_projected_index() {
+                    return Ok(data);
+                }
+                Ok(Arc::new(Plan::Indexed {
+                    data,
+                    evidence: Arc::new(ProjectedIndex {
+                        source: Arc::clone(evidence),
+                        projection: Arc::clone(self),
+                    }),
+                }))
+            }
             Plan::Deleted { data, deletes } => Ok(Arc::new(Plan::Deleted {
                 data: self.apply(data)?,
                 deletes: Arc::clone(deletes),
@@ -174,6 +190,45 @@ impl FileProjection {
                 self.table
             ),
         }
+    }
+}
+
+/// The projection preserves row coordinates. Only direct, unchanged field
+/// references can cross the schema boundary in a table-bound predicate.
+#[derive(Debug)]
+struct ProjectedIndex {
+    source: Arc<dyn EvidenceSource>,
+    projection: Arc<FileProjection>,
+}
+
+impl ProjectedIndex {
+    fn compatible(&self, expr: &BoundExpression) -> bool {
+        FieldMaskOps::unchanged_inputs(expr, &[&self.projection.table, &self.projection.physical])
+    }
+}
+
+impl EvidenceSource for ProjectedIndex {
+    fn zone_bounds(&self) -> ZoneBounds {
+        self.source.zone_bounds()
+    }
+
+    fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
+        if !self.compatible(predicate) {
+            return None;
+        }
+        self.source.index_cost(predicate)
+    }
+
+    fn eval_index<'a>(
+        &'a self,
+        predicate: &'a BoundExpression,
+        rows: Range<u64>,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
+        if !self.compatible(predicate) {
+            return Box::pin(async { Ok(IndexEvidence::Unknown) });
+        }
+        self.source.eval_index(predicate, rows, io)
     }
 }
 

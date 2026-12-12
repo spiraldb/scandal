@@ -9,7 +9,7 @@ use vortex_error::VortexResult;
 
 use crate::plan::{
     ConstantEvidenceSource, ConstantLeaf, FieldId, FieldMask, FieldPath, FieldTable,
-    PartitionIndex, PartitionSource, Plan, ScanQuery, ShareId,
+    PartitionIndex, PartitionSource, Plan, ReadPreview, RowSet, ScanQuery, ShareId,
 };
 
 use super::FileProjection;
@@ -86,6 +86,13 @@ impl FieldTable for Columns {
         &self.0
     }
 
+    fn preview_reads(&self, field: FieldId, row_count: u64, rows: &RowSet) -> Option<ReadPreview> {
+        assert_eq!(field, FieldId(1));
+        assert_eq!(row_count, 4);
+        assert_eq!(rows, &RowSet::from_range(1..3));
+        Some(ReadPreview::Estimate(Vec::new()))
+    }
+
     fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         assert_eq!(
             masks,
@@ -134,6 +141,16 @@ fn adapts_only_requested_regions_and_preserves_projected_subfields() -> VortexRe
     let Plan::Struct { fields, .. } = region.as_ref() else {
         panic!()
     };
+    let rows = RowSet::from_range(1..3);
+    assert!(matches!(
+        fields.preview_reads(FieldId(2), 4, &rows),
+        Some(ReadPreview::Estimate(_))
+    ));
+    assert!(matches!(
+        fields.preview_reads(FieldId(1), 4, &rows),
+        Some(ReadPreview::Exact(reads)) if reads.is_empty()
+    ));
+    assert!(fields.preview_reads(FieldId(2), 3, &rows).is_none());
     let plans = fields.fields(&[
         subfield(),
         FieldMask::Exact(FieldPath::from_name("added")),

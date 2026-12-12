@@ -34,8 +34,9 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use scandal::compile::Blueprint;
 use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
-    AggRequest, ColMask, CompareOperator, EvidenceSource, FieldId, FieldMask, FloatOrder, IoCx,
-    Plan, RowSequence, RowSet, ScalarCompareMode, SeekGranularity, ZoneMask, bound,
+    AggRequest, ColMask, CompareOperator, EvidenceSource, FieldId, FieldMask, FieldMaskOps,
+    FloatOrder, IndexEvidence, IoCx, Plan, ReadPreview, RowSequence, RowSet, ScalarCompareMode,
+    SeekGranularity, ZoneMask, bound,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -439,16 +440,15 @@ fn bloom_filter_1rtt_and_2rtt_arrow_sbbf_and_signed_zero_pruning() -> VortexResu
 
     // `tiny == 25` sits INSIDE min..max `[10, 30]`, so min/max CANNOT prune it — ONLY 2-RTT `ArrowSbbf` prunes it!
     let eq_absent = bound::eq(bound::col("tiny", root_dt.clone()), bound::lit(25_i8));
-    let bp_absent = Blueprint::compile(&root_dt, Some(eq_absent), ColMask::all())?;
     let mut io_cx = IoCx::new(&scope, &mut io_sess);
-    let ((falsified, _), gets, _) = run_sans_io(
+    let (answer, gets, _) = run_sans_io(
         &scheduler,
         &file_bytes,
-        zone_src.eval_conjunct_row_sets(&bp_absent.conjuncts()[0], &mut io_cx),
+        zone_src.eval_index(&eq_absent, 0..3, &mut io_cx),
     )?;
     assert_eq!(
-        falsified,
-        RowSet::from_range(0..3),
+        answer,
+        IndexEvidence::Candidates(RowSet::empty()),
         "Bloom filter must prune in-range missing value 25"
     );
     assert_eq!(
@@ -460,18 +460,19 @@ fn bloom_filter_1rtt_and_2rtt_arrow_sbbf_and_signed_zero_pruning() -> VortexResu
     let eq_pos_zero = bound::compare_with_mode(
         CompareOperator::Eq,
         ScalarCompareMode::new(FloatOrder::Ieee754),
-        bound::col("flt", root_dt.clone()),
+        bound::col("flt", root_dt),
         bound::lit(0.0_f64),
     );
-    let bp_zero = Blueprint::compile(&root_dt, Some(eq_pos_zero), ColMask::all())?;
     let mut io_cx2 = IoCx::new(&scope, &mut io_sess);
-    let ((falsified_zero, _), _, _) = run_sans_io(
+    let (answer, gets, _) = run_sans_io(
         &scheduler,
         &file_bytes,
-        zone_src.eval_conjunct_row_sets(&bp_zero.conjuncts()[0], &mut io_cx2),
+        zone_src.eval_index(&eq_pos_zero, 0..3, &mut io_cx2),
     )?;
-    assert!(
-        falsified_zero.is_empty(),
+    assert_eq!(gets, 1, "A known filter length needs only one read");
+    assert_eq!(
+        answer,
+        IndexEvidence::Unknown,
         "Bloom filter must check both +0.0 and -0.0 under FloatOrder::Ieee754!"
     );
     Ok(())
@@ -583,6 +584,12 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
     let Plan::Struct { fields, .. } = data.as_ref() else {
         vortex_bail!("Expected Plan::Struct");
     };
+    let rows = RowSet::from_range(0..data.row_count());
+    assert!(matches!(
+        fields.preview_reads(FieldId(0), data.row_count(), &rows),
+        Some(ReadPreview::Estimate(reads)) if !reads.is_empty()
+    ));
+    assert!(fields.resident_field(FieldId(0)).is_none());
     let all_fields = fields.fields(&[FieldMask::All])?;
 
     // Field 0 (`pure_dict`) MUST be `Plan::Dict`, and decoding `values` alone reads ONLY the dict page (< data_page_offset)!
@@ -931,7 +938,38 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
         .with_target_morsel_rows(None)
         .with_skip_runtime_zone_index(true)
         .build_with_schema_map(Arc::clone(&meta), schema_map)?;
-    assert!(matches!(*unindexed_plan, Plan::Struct { .. }));
+    let Plan::Struct { fields, row_count } = unindexed_plan.as_ref() else {
+        vortex_bail!("Expected Plan::Struct");
+    };
+
+    // A cold preview must use the second page alone for this selection.
+    // Compare it to actual demand after lowering and check that previewing
+    // never populated the field cache or accepted a different parent window.
+    let rows = RowSet::from_range(117..122);
+    assert!(
+        fields
+            .preview_reads(FieldId(0), row_count - 1, &rows)
+            .is_none()
+    );
+    let Some(ReadPreview::Exact(reads)) = fields.preview_reads(FieldId(0), *row_count, &rows)
+    else {
+        vortex_bail!("Expected exact plain page preview");
+    };
+    assert!(fields.resident_field(FieldId(0)).is_none());
+    let masks = FieldMaskOps::from_field_indices(fields.dtype(), &[0]);
+    let selected = fields.fields(&masks)?;
+    let Plan::Leaf(leaf) = selected[0].1.as_ref() else {
+        vortex_bail!("Expected flat key leaf");
+    };
+    let mut demand = Vec::new();
+    leaf.reads(&rows, &mut demand);
+    assert_eq!(reads, demand);
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].target.object, reg_id);
+    assert!(
+        reads[0].target.read.len()
+            < usize::try_from(meta.row_group(0).column(0).compressed_size()).unwrap_or_default()
+    );
 
     let scoped = Arc::new(scoped);
     let indexed = Plan::Indexed {

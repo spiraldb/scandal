@@ -1,10 +1,19 @@
 //! Bloom filter probe tests.
-use super::*;
-use parquet::schema::types::{ColumnPath, Type as SchemaType};
-use scandal::plan::{ScalarCompareMode, ScalarFnExprExt, col, lit};
+use std::sync::Arc;
+
+use parquet::basic::Type as PhysicalType;
+use parquet::bloom_filter::Sbbf;
+use parquet::schema::types::{ColumnDescriptor, ColumnPath, Type as SchemaType};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
-use vortex_error::vortex_err;
+use vortex_array::scalar::Scalar;
+use vortex_error::{VortexResult, vortex_err};
 use vortex_functions::list_contains::{InList, ListContains};
+
+use scandal::compile::MembershipClause;
+use scandal::plan::{FloatOrder, ScalarCompareMode, ScalarFnExprExt, col, lit};
+
+use super::ParquetBloomStore;
+use crate::metadata::pq_err;
 
 #[test]
 fn list_contains_signed_zero_respects_compare_mode_float_order() -> VortexResult<()> {
@@ -63,3 +72,6 @@ fn list_contains_signed_zero_respects_compare_mode_float_order() -> VortexResult
     }
     Ok(())
 }
+
+mod integration;
+mod unsupported;

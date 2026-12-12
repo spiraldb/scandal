@@ -33,8 +33,8 @@ pub(crate) use projection::FileProjection;
 use super::Plan;
 use super::traits::{
     AggRequest, AggregateFnRef, BoundExpression, EvalCx, EvidenceSource, Field, FieldId, FieldMask,
-    FieldMaskOps, FieldPath, FieldTable, IoCx, IoRequest, LeafNode, ReadBuffers, RowSet,
-    SeekGranularity, ZoneBounds, ZoneMask,
+    FieldMaskOps, FieldPath, FieldTable, IoCx, IoRequest, LeafNode, ReadBuffers, ReadPreview,
+    RowSet, SeekGranularity, ZoneBounds, ZoneMask,
 };
 
 // ============================================================================
@@ -595,6 +595,19 @@ impl RemapFieldTable {
 impl FieldTable for RemapFieldTable {
     fn dtype(&self) -> &DType {
         &self.table_dtype
+    }
+
+    fn preview_reads(&self, field: FieldId, row_count: u64, rows: &RowSet) -> Option<ReadPreview> {
+        if row_count != self.row_count {
+            return None;
+        }
+        match self.mappings.get(field.0)? {
+            // A cast changes the decoded values, but reads the same physical rows.
+            FieldMapping::Physical(id) => self.inner.preview_reads(*id, row_count, rows),
+            FieldMapping::Constant(_) | FieldMapping::RowId { .. } => {
+                Some(ReadPreview::Exact(Vec::new()))
+            }
+        }
     }
 
     fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {

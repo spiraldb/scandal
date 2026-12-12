@@ -5,12 +5,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use scandal::compile::CompiledConjunct;
 use scandal::format::ScanRequest;
 use scandal::io::{ObjectId, ObjectSpec};
 use scandal::plan::{FieldId, IoCx};
-use vortex_error::VortexResult;
+use vortex_array::expr::BoundExpression;
+use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
 use super::ParquetFile;
@@ -19,9 +21,9 @@ use crate::{
 };
 
 /// The footer and column mapping one plan reads its file with.
-pub(super) struct PageIndexed {
-    pub(super) metadata: Arc<ParquetMetaData>,
-    pub(super) schema_map: ParquetSchemaMap,
+pub(crate) struct PageIndexed {
+    pub(crate) metadata: Arc<ParquetMetaData>,
+    pub(crate) schema_map: ParquetSchemaMap,
     /// Leaves whose page indexes the plan read for [`ScanNeeds::finest_zones`], beyond those
     /// resident.
     ///
@@ -44,6 +46,53 @@ pub(super) enum PageIndexes {
 }
 
 impl ParquetFile {
+    /// Open an already bound file for one expansion. Only this path can
+    /// omit unused types because its schema is specific to the request.
+    pub(crate) async fn open_for_scan(
+        loader: &ParquetMetadataLoader,
+        preloaded: Option<&Arc<ParquetMetaData>>,
+        request: &ScanRequest,
+        session: VortexSession,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<Self> {
+        let object = io
+            .scheduler()
+            .registration(loader.object_id())
+            .ok_or_else(|| vortex_err!("unregistered Parquet object {:?}", loader.object_id()))?;
+        let (metadata, tail) = match preloaded {
+            Some(footer) => (Arc::clone(footer), None),
+            None => loader.load_footer_with_tail(io).await?,
+        };
+        // Field-table consumers resolve a physical schema before they
+        // select columns. Null placeholders would change that schema when
+        // the table reorders fields or inserts missing columns.
+        let schema = if request.requires_field_tables() {
+            ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?
+        } else {
+            let mut extra = Self::indexed_hint_cols(request);
+            extra.extend_from_slice(&request.needs.finest_zones);
+            extra.extend_from_slice(&request.tuning.dict_cols);
+            ParquetSchemaMap::for_scan(
+                &metadata,
+                &request.physical_columns(),
+                request.open_conjuncts(),
+                &extra,
+                &session,
+            )?
+        };
+        let file_len = loader.file_len();
+        Ok(Self::from_schema(
+            object,
+            schema,
+            file_len,
+            session,
+            PageIndexes::Leaves {
+                resident: Vec::new(),
+                tail: tail.and_then(|tail| Self::before_footer(tail, file_len)),
+            },
+        ))
+    }
+
     /// Reads the footer of the file `object`, registering it on `io`'s scheduler: one read when
     /// the footer fits the speculative tail, which also resolves an unknown length.
     pub async fn open(
@@ -174,8 +223,24 @@ impl ParquetFile {
             schema_map: self.schema_map.clone(),
             finest_read: Vec::new(),
         };
-        let PageIndexes::Leaves { resident, tail } = &self.page_indexes else {
+        let Some(pages) = self.page_refinement(request, conjuncts, row_groups.len()) else {
             return Ok(opened());
+        };
+        pages
+            .read(object, &self.metadata, &self.schema_map, row_groups, io)
+            .await
+    }
+
+    /// Select leaves once for a scan. Workers can acquire them independently
+    /// for each group that still has live rows after testing the footer.
+    pub(super) fn page_refinement(
+        &self,
+        request: &ScanRequest,
+        conjuncts: &[CompiledConjunct],
+        group_count: usize,
+    ) -> Option<PageRefinement> {
+        let PageIndexes::Leaves { resident, tail } = &self.page_indexes else {
+            return None;
         };
         let unread = |leaves: Vec<usize>| -> Vec<usize> {
             leaves
@@ -199,7 +264,7 @@ impl ParquetFile {
             conjuncts,
             extra_indexed_cols: &extra,
             load_offset_index: true,
-            surviving_row_groups: row_groups.len(),
+            surviving_row_groups: group_count,
         };
         let (mut column_index_leaves, mut offset_index_leaves) =
             match PageIndexLeaves::for_scan(&self.metadata, &self.schema_map, scan) {
@@ -212,21 +277,14 @@ impl ParquetFile {
             leaves.dedup();
         }
         if column_index_leaves.is_empty() && offset_index_leaves.is_empty() {
-            return Ok(opened());
+            return None;
         }
-        let metadata = ChunkIndexes {
-            row_groups,
-            column_index_leaves: &column_index_leaves,
-            offset_index_leaves: &offset_index_leaves,
-        }
-        .read(object, &self.metadata, tail.as_ref(), io)
-        .await?;
-        let mut schema_map = self.schema_map.clone();
-        schema_map.refresh_metadata(&metadata)?;
-        Ok(PageIndexed {
-            metadata,
-            schema_map,
-            finest_read: finest,
+        Some(PageRefinement {
+            column_index_leaves,
+            offset_index_leaves,
+            offered: conjuncts.iter().map(|c| c.eval.clone()).collect(),
+            finest,
+            tail: tail.clone(),
         })
     }
 
@@ -266,5 +324,54 @@ impl ParquetFile {
         cols.sort_unstable();
         cols.dedup();
         cols
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PageRefinement {
+    pub(crate) offered: Arc<[BoundExpression]>,
+    column_index_leaves: Vec<usize>,
+    offset_index_leaves: Vec<usize>,
+    finest: Vec<usize>,
+    tail: Option<(Range<u64>, Bytes)>,
+}
+
+impl PageRefinement {
+    /// A group with no page locations should never need a refinement task.
+    pub(crate) fn has_entries(&self, metadata: &ParquetMetaData, group: usize) -> bool {
+        let cols = metadata.row_group(group).columns();
+        self.column_index_leaves.iter().any(|&i| {
+            cols.get(i)
+                .is_some_and(|c| c.column_index_range().is_some())
+        }) || self.offset_index_leaves.iter().any(|&i| {
+            cols.get(i)
+                .is_some_and(|c| c.offset_index_range().is_some())
+        })
+    }
+
+    pub(crate) async fn read(
+        &self,
+        object: ObjectId,
+        metadata: &Arc<ParquetMetaData>,
+        schema: &ParquetSchemaMap,
+        row_groups: &[usize],
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<PageIndexed> {
+        let metadata = ChunkIndexes {
+            row_groups,
+            column_index_leaves: &self.column_index_leaves,
+            offset_index_leaves: &self.offset_index_leaves,
+        }
+        .read(object, metadata, self.tail.as_ref(), io)
+        .await?;
+        let mut schema_map = schema.clone();
+        if !Arc::ptr_eq(&metadata, schema.arrow_metadata().metadata()) {
+            schema_map.refresh_metadata(&metadata)?;
+        }
+        Ok(PageIndexed {
+            metadata,
+            schema_map,
+            finest_read: self.finest.clone(),
+        })
     }
 }

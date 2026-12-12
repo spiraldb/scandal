@@ -241,8 +241,7 @@ impl<'a> VortexScanParams<'a> {
     #[must_use]
     pub fn for_request(request: &'a ScanRequest, dtype: &DType) -> Self {
         let (needs, tuning) = (&request.needs, &request.tuning);
-        let one_zone_per_morsel =
-            needs.zone_order.is_some() || needs.ordered.is_some() || request.index_probes.is_some();
+        let one_zone_per_morsel = needs.zone_order.is_some() || needs.ordered.is_some();
         let prune = request.allows_open_pruning();
         Self {
             static_conjuncts: if prune {

@@ -2,6 +2,8 @@
 //! with every page index does, reading the page indexes it needs from the footer tail, and its
 //! zone answers never depend on what a plan read.
 
+mod acquisition;
+
 use std::sync::Arc;
 
 use arrow_array::{Int64Array, RecordBatch};

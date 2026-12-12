@@ -42,7 +42,7 @@ impl Plan {
 
     pub(crate) fn is_unopened_file(&self) -> bool {
         match self {
-            Self::Lazy(node) => node.file_layout().is_none(),
+            Self::Lazy(node) => node.is_unopened_file(),
             Self::Deleted { data, .. } | Self::Indexed { data, .. } => data.is_unopened_file(),
             _ => false,
         }

@@ -1,18 +1,18 @@
-//! Planning one scan of an opened Parquet file: prune row groups by statistics and bloom
-//! filters, read the page indexes the survivors need when they are not resident, then prune
-//! pages and lower the plan.
+//! Classify groups using the open footer. Advertise optional membership
+//! and defer fine-grained page reads until workers need the group.
 
 use std::sync::Arc;
 
-use parquet::file::metadata::ParquetMetaDataBuilder;
 use rustc_hash::FxHashSet;
+use scandal::compile::MembershipClause;
 use scandal::format::FilePlan;
-use scandal::format::{ScanNeeds, ScanRequest};
-use scandal::io::ObjectId;
+use scandal::format::ScanRequest;
+use scandal::io::{ObjectId, ObjectIdentity};
 use scandal::plan::{ColMask, FieldMask, FieldPath, IoCx};
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
+use super::PageRefinement;
 use super::{ParquetFile, dict_pushdown_cols};
 use crate::{ParquetBloomStore, ParquetPlanBuilder, ParquetStatsExtractor};
 
@@ -27,24 +27,21 @@ impl ParquetFile {
         io: &mut IoCx<'_>,
     ) -> VortexResult<FilePlan> {
         let object = io.bind_object(&self.object)?;
-        let builder = self.builder(object, request, io);
-        let (mut file_plan, zones) = if !request.allows_open_pruning() {
-            // Row addresses span the whole file, so nothing is pruned at open time.
-            let all: Vec<usize> = (0..self.metadata.num_row_groups()).collect();
-            let indexed = self.page_indexed(object, request, &[], &all, io).await?;
-            let plan = builder
-                .build_with_schema_map(Arc::clone(&indexed.metadata), indexed.schema_map.clone())?;
-            (
-                FilePlan::new(plan),
-                self.file_zones(request, self.with_planned_zones(indexed)),
-            )
-        } else {
-            self.plan_pruned(builder, object, request, io).await?
-        };
-        if let Some(counters) = &request.index_probes {
-            file_plan.plan =
-                Arc::new(self.bloom_index(object)).attach(file_plan.plan, Arc::clone(counters));
-        }
+        self.plan_bound(object, request, io, None).await
+    }
+
+    /// A directly registered file already has its execution-local object id.
+    pub(crate) async fn plan_bound(
+        &self,
+        object: ObjectId,
+        request: &ScanRequest,
+        io: &mut IoCx<'_>,
+        identity: Option<ObjectIdentity>,
+    ) -> VortexResult<FilePlan> {
+        let builder = self
+            .builder(object, request)
+            .with_object_identity_opt(identity.or_else(|| io.scheduler().object_identity(object)));
+        let (file_plan, zones) = self.plan_groups(builder, object, request, io).await?;
         // Row groups are lowered in file order. Page pruning can still reduce
         // the extent, which with_file_zones checks after lowering.
         Ok(match zones {
@@ -53,23 +50,18 @@ impl ParquetFile {
         })
     }
 
-    fn builder(
-        &self,
-        object: ObjectId,
-        request: &ScanRequest,
-        io: &IoCx<'_>,
-    ) -> ParquetPlanBuilder {
+    fn builder(&self, object: ObjectId, request: &ScanRequest) -> ParquetPlanBuilder {
         let (needs, tuning) = (&request.needs, &request.tuning);
         let blueprint = request.blueprint();
-        let one_zone =
-            tuning.zone_aggregation || needs.ordered.is_some() || request.index_probes.is_some();
+        let one_zone = tuning.zone_aggregation || needs.ordered.is_some();
         let skip_runtime_zones = needs.dynamic_zone_cols.is_empty()
             && needs.zone_order.is_none()
             && !one_zone
             && !needs.row_address
             && !blueprint.is_aggregate();
         let mut builder = ParquetPlanBuilder::new(self.session.clone(), object)
-            .with_object_identity_opt(io.scheduler().object_identity(object))
+            .with_membership_leaves(self.membership_leaves(request))
+            .with_probe_counters(request.index_probes.clone())
             .with_projected_cols(self.open_cols(request))
             .with_expected_workers(tuning.expected_workers)
             .with_dict_pushdown_cols(dict_pushdown_cols(
@@ -127,132 +119,143 @@ impl ParquetFile {
         total
     }
 
-    /// Plans with pruning by row-group statistics, bloom filters, then page indexes.
-    async fn plan_pruned(
+    /// Bind keys once per file. Keeping a predicate for runtime evidence is
+    /// independent of permission to compact rows while opening the file.
+    fn membership_leaves(&self, request: &ScanRequest) -> Vec<usize> {
+        let dynamic = request
+            .needs
+            .dynamic_zone_cols
+            .iter()
+            .filter_map(|&field| ParquetBloomStore::leaf(&self.schema_map, field));
+        let current = request
+            .open_conjuncts()
+            .iter()
+            .flat_map(|c| MembershipClause::extract_all(&c.eval))
+            .filter_map(|clause| ParquetBloomStore::membership_leaf(&self.schema_map, &clause));
+        let mut leaves: Vec<_> = dynamic.chain(current).collect();
+        leaves.sort_unstable();
+        leaves.dedup();
+        leaves
+    }
+
+    /// Unless an independent probe can avoid the read, let the existing
+    /// batched page-index request cover all surviving groups.
+    fn deferred_pages(
+        &self,
+        builder: &ParquetPlanBuilder,
+        request: &ScanRequest,
+        groups: &[usize],
+    ) -> Option<PageRefinement> {
+        if request.requires_field_tables()
+            || request.blueprint().is_aggregate()
+            || builder.membership_leaves.is_empty()
+        {
+            return None;
+        }
+        let pages = self.page_refinement(request, request.open_conjuncts(), groups.len())?;
+        groups
+            .iter()
+            .any(|&id| {
+                builder.has_membership(&self.metadata, id) && pages.has_entries(&self.metadata, id)
+            })
+            .then_some(pages)
+    }
+
+    /// Apply cheap footer proofs before requesting any page metadata.
+    async fn plan_groups(
         &self,
         builder: ParquetPlanBuilder,
         object: ObjectId,
         request: &ScanRequest,
         io: &mut IoCx<'_>,
     ) -> VortexResult<(FilePlan, Option<Self>)> {
-        let has_open_dyn = request.has_open_dynamic_conjuncts();
+        let prune = request.allows_open_pruning();
+        let has_open_dyn = prune && request.has_open_dynamic_conjuncts();
         let metadata = &self.metadata;
-        let static_rgs = if has_open_dyn {
-            Some(ParquetStatsExtractor::prune_row_groups(
+        let predicates = request.open_conjuncts();
+        let open_rgs = if prune {
+            ParquetStatsExtractor::prune_row_groups(
+                metadata,
+                &self.schema_map,
+                predicates,
+                &self.session,
+            )?
+        } else {
+            (0..metadata.num_row_groups()).collect()
+        };
+        let (static_zones_pruned, mut dynamic_zones_pruned) = if has_open_dyn {
+            let static_rgs = ParquetStatsExtractor::prune_row_groups(
                 metadata,
                 &self.schema_map,
                 request.static_conjuncts(),
                 &self.session,
-            )?)
+            )?;
+            let skipped = self.zones_outside(&static_rgs);
+            (
+                skipped,
+                self.zones_outside(&open_rgs).saturating_sub(skipped),
+            )
         } else {
-            None
+            (self.zones_outside(&open_rgs), 0)
         };
-        let open_rgs = ParquetStatsExtractor::prune_row_groups(
-            metadata,
-            &self.schema_map,
-            request.open_conjuncts(),
-            &self.session,
-        )?;
-        if open_rgs.is_empty() {
-            let plan = builder
-                .with_surviving_row_groups(Vec::new())
-                .build_with_schema_map(Arc::clone(metadata), self.schema_map.clone())?;
-            let static_survivors = static_rgs.unwrap_or_default();
-            return Ok((
-                FilePlan {
-                    plan,
-                    static_zones_pruned: self.zones_outside(&static_survivors),
-                    dynamic_zones_pruned: self.zone_count(&static_survivors),
-                },
-                None,
-            ));
-        }
-        // The plan probes the same bloom filters again per page zone: share what this pass reads.
-        let bloom_store = Arc::new(ParquetBloomStore::new(object, Arc::clone(metadata)));
-        // Runtime membership probes belong to the worker's cost gate and
-        // counter scope. Use current bounds for cheap footer statistics above,
-        // but don't issue speculative Bloom reads for those keys here.
-        let eager = if request.index_probes.is_some() {
-            request.static_conjuncts()
-        } else {
-            request.open_conjuncts()
-        };
-        let surviving_rgs = bloom_store
-            .prune_row_groups(&open_rgs, eager, &self.schema_map, io)
-            .await?;
-        let static_zones_pruned =
-            self.zones_outside(static_rgs.as_deref().unwrap_or(&surviving_rgs));
-        let mut dynamic_zones_pruned = static_rgs.map_or(0, |static_rgs| {
-            let surviving: FxHashSet<usize> = surviving_rgs.iter().copied().collect();
-            let dropped: Vec<usize> = static_rgs
-                .into_iter()
-                .filter(|rg| !surviving.contains(rg))
-                .collect();
-            self.zone_count(&dropped)
-        });
-        let surviving_rows: u64 = surviving_rgs
+        let fold_zones =
+            prune && request.tuning.zone_aggregation && !request.requires_field_tables();
+        let footer_only = open_rgs.is_empty() || (fold_zones && metadata.num_row_groups() > 1);
+        let complete = (!prune || fold_zones || predicates.is_empty() || open_rgs.len() == 1)
+            && open_rgs.iter().copied().eq(0..metadata.num_row_groups());
+        let surviving_rows: u64 = open_rgs
             .iter()
             .map(|&rg| u64::try_from(metadata.row_group(rg).num_rows()).unwrap_or(0))
             .sum();
-        let surviving = surviving_rgs.clone();
-        let builder = builder
-            .with_surviving_row_groups(surviving_rgs)
-            .with_bloom_store(bloom_store);
-        let (needs, tuning) = (&request.needs, &request.tuning);
-        let fold_zones =
-            tuning.zone_aggregation && needs.ordered.is_none() && request.index_probes.is_none();
-        // A row group sequence can prune pages when materialized, even if its
-        // current extent spans the file. Only certify such a sequence when it
-        // has no deferred page predicates.
-        let complete = (fold_zones || eager.is_empty() || surviving.len() == 1)
-            && surviving.iter().copied().eq(0..metadata.num_row_groups());
         let mut zones = None;
-        let plan = if fold_zones {
-            if metadata.num_row_groups() > 1 {
-                // Without page indexes, each row group is one zone the aggregate folds whole.
-                let row_group_meta = Arc::new(
-                    ParquetMetaDataBuilder::new(metadata.file_metadata().clone())
-                        .set_row_groups(metadata.row_groups().to_vec())
+        let plan = if footer_only {
+            let mut schema = self.schema_map.clone();
+            let footer = if metadata.page_index().is_some() {
+                // Preserve sharing of the row group and column descriptors.
+                let footer = Arc::new(
+                    metadata
+                        .as_ref()
+                        .clone()
+                        .into_builder()
+                        .set_page_index(None)
                         .build(),
                 );
-                let mut schema_map = self.schema_map.clone();
-                schema_map.refresh_metadata(&row_group_meta)?;
-                builder.build_with_schema_map(row_group_meta, schema_map)?
+                schema.refresh_metadata(&footer)?;
+                footer
             } else {
-                let indexed = self
-                    .page_indexed(object, request, request.open_conjuncts(), &surviving, io)
-                    .await?;
-                let plan = builder.build_with_schema_map(
-                    Arc::clone(&indexed.metadata),
-                    indexed.schema_map.clone(),
-                )?;
-                if complete {
-                    zones = self.with_planned_zones(indexed);
-                }
-                plan
-            }
-        } else {
-            let indexed = self
-                .page_indexed(object, request, request.open_conjuncts(), &surviving, io)
-                .await?;
-            let builder = builder.with_conjuncts(eager.to_vec());
-            let metadata = Arc::clone(&indexed.metadata);
-            let schema_map = indexed.schema_map.clone();
-            // The bloom pass above already checked every eager conjunct. Ordinary scans can
-            // prune pages as workers claim groups. Keep eager pruning available for dynamic
-            // accounting and requests that depend on the layout of the surviving zones.
-            let plan = if surviving.len() > 1
-                && !has_open_dyn
-                && needs == &ScanNeeds::default()
-                && request.index_probes.is_none()
-                && !request.blueprint().is_aggregate()
-            {
-                builder.build_with_schema_map(metadata, schema_map)?
+                Arc::clone(metadata)
+            };
+            builder
+                .with_surviving_row_groups(open_rgs)
+                .build_with_schema_map(footer, schema)?
+        } else if let Some(pages) = self.deferred_pages(&builder, request, &open_rgs) {
+            let builder = builder
+                .with_surviving_row_groups(open_rgs)
+                .with_page_refinement(pages);
+            let builder = if prune {
+                builder.with_conjuncts(predicates.to_vec())
             } else {
                 builder
-                    .build_pruned_with_schema_map(metadata, schema_map, io)
-                    .await?
             };
+            builder.build_with_schema_map(Arc::clone(metadata), self.schema_map.clone())?
+        } else {
+            let indexed = self
+                .page_indexed(
+                    object,
+                    request,
+                    if prune { predicates } else { &[] },
+                    &open_rgs,
+                    io,
+                )
+                .await?;
+            let builder = builder.with_surviving_row_groups(open_rgs);
+            let builder = if fold_zones || !prune {
+                builder
+            } else {
+                builder.with_conjuncts(predicates.to_vec())
+            };
+            let plan = builder
+                .build_with_schema_map(Arc::clone(&indexed.metadata), indexed.schema_map.clone())?;
             if complete {
                 zones = self.with_planned_zones(indexed);
             }
@@ -292,6 +295,9 @@ impl ParquetFile {
 
     /// Zones in the row groups `row_groups` leaves out.
     fn zones_outside(&self, row_groups: &[usize]) -> u64 {
+        if row_groups.len() == self.metadata.num_row_groups() {
+            return 0;
+        }
         let kept: FxHashSet<usize> = row_groups.iter().copied().collect();
         let dropped: Vec<usize> = (0..self.metadata.num_row_groups())
             .filter(|rg| !kept.contains(rg))

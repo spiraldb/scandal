@@ -1,10 +1,10 @@
-//! Parquet (v1/v2) sans-IO format lowering into `scandal::Plan` and the 6 plug-in traits.
+//! Parquet v1/v2 format lowering into Scandal’s sans-IO physical plan.
 //!
 //! Lowers unmodified Parquet v1/v2 files into:
 //! `Plan::RowSequence[RowGroups / PageMorsels]` -> `Plan::Indexed(ParquetZoneSource)` ->
 //! `Plan::Struct(ParquetRowGroupFieldTable)` -> `{ParquetColumnChunk, Plan::Dict, ShreddedPack}`.
 
-pub mod bloom;
+mod bloom;
 mod builder;
 pub mod chunk;
 pub mod format;
@@ -16,7 +16,7 @@ pub mod stats;
 #[cfg(test)]
 mod tests;
 
-pub use bloom::{ParquetBloomIndex, ParquetBloomStore};
+pub(crate) use bloom::ParquetBloomStore;
 pub(crate) use builder::ParquetPlanBuilder;
 pub use builder::{ParquetIoPump, ParquetSession};
 pub use chunk::{

@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
-use vortex_array::expr::BoundExpression;
 
 use super::ScanRequest;
 use crate::compile::QueryMasks;
@@ -66,7 +65,7 @@ impl OpenPredicates {
             filters
                 .iter()
                 .filter_map(|c| {
-                    if !Self::unchanged_inputs(&c.eval, file) {
+                    if !FieldMaskOps::unchanged_inputs(&c.eval, &[file]) {
                         return None;
                     }
                     let eval = rebind_bound_expr_to_dtype(&c.eval, file).ok()?;
@@ -88,18 +87,6 @@ impl OpenPredicates {
                 .has_open_dynamic_conjuncts()
                 .then(|| rebind(request.static_conjuncts())),
         }
-    }
-
-    fn unchanged_inputs(expr: &BoundExpression, file: &DType) -> bool {
-        if expr.is_root() {
-            return false;
-        }
-        if expr.children().iter().any(BoundExpression::is_root) {
-            return FieldMaskOps::physical_field(expr, file).is_some();
-        }
-        expr.children()
-            .iter()
-            .all(|child| Self::unchanged_inputs(child, file))
     }
 
     /// Slots are ordinals in compiled order. Never recover them from an

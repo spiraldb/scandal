@@ -1,0 +1,383 @@
+//! Distinguish Bloom, page-index and data reads at the scheduler's physical dispatch boundary.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
+use bytes::Bytes;
+use parking_lot::Mutex;
+use parquet::arrow::ArrowWriter;
+use parquet::file::metadata::ParquetMetaData;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use parquet::schema::types::ColumnPath;
+use scandal::compile::Blueprint;
+use scandal::format::{IndexProbeCounters, IndexProbeCounts, ScanNeeds, ScanRequest};
+use scandal::host::{HostIoDriver, MemoryObjectDriver};
+use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
+use scandal::kernel::ObjectLatencyProfile;
+use scandal::plan::{ColMask, CompareOperator, FieldId, IoCx, LazyNode, Plan, bound, col, dynamic};
+use scandal::scan::{EvidencePolicy, OrderMode, Progress, Scan, ScanOptions};
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::{PrimitiveArray, StructArray};
+use vortex_array::scalar::{Scalar, ScalarValue};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
+
+use crate::format::{PageIndexes, ParquetFile};
+use crate::metadata::pq_err;
+use crate::tests::run_sans_io;
+use crate::{ParquetMetadataLoader, ParquetSession};
+
+mod deletes;
+
+const PROBE: u64 = (1 << 63) + 10_005;
+
+/// Even keys in both groups, except for one odd key at file row 67. The first page in
+/// each group brackets the probe, so neither footer nor page statistics can rule it out.
+fn write_file() -> VortexResult<Bytes> {
+    let keys = UInt64Array::from_iter_values((0..128_u64).map(|row| match row {
+        67 => PROBE,
+        _ => match row % 64 {
+            0 => 2,
+            63 => u64::MAX - 1,
+            i => PROBE - 5 + 2 * i,
+        },
+    }));
+    write_keys(keys, 64)
+}
+
+fn write_keys(keys: UInt64Array, group_rows: usize) -> VortexResult<Bytes> {
+    let rows = u64::try_from(keys.len())?;
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(keys) as ArrayRef),
+        (
+            "payload",
+            Arc::new(UInt64Array::from_iter_values(0..rows)) as ArrayRef,
+        ),
+    ])
+    .map_err(|e| vortex_err!("{e}"))?;
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(group_rows))
+        .set_data_page_row_count_limit(16)
+        .set_write_batch_size(16)
+        .set_dictionary_enabled(false)
+        .set_column_bloom_filter_fpp(ColumnPath::from("id"), 1e-6)
+        .set_column_bloom_filter_max_ndv(ColumnPath::from("id"), 64)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let mut out = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).map_err(pq_err)?;
+    writer.write(&batch).map_err(pq_err)?;
+    writer.close().map_err(pq_err)?;
+    Ok(Bytes::from(out))
+}
+
+#[derive(Default)]
+struct Trace {
+    payload: Vec<u64>,
+    reads: Vec<Range<u64>>,
+    rounds: usize,
+}
+
+impl Trace {
+    fn drive(
+        scan: &Scan,
+        object: ObjectId,
+        bytes: Bytes,
+        mut dispatched: impl FnMut(Range<u64>),
+    ) -> VortexResult<Self> {
+        let driver = MemoryObjectDriver::new();
+        driver.insert(object, bytes);
+        let mut worker = scan.worker();
+        let mut ctx = scan.session().create_execution_ctx();
+        let mut trace = Self::default();
+        let mut reads = Vec::new();
+        for _ in 0..1024 {
+            match worker.step()? {
+                Progress::Batch(batch) => {
+                    let fields = batch.execute::<StructArray>(&mut ctx)?;
+                    let values = fields
+                        .unmasked_field(0)
+                        .clone()
+                        .execute::<PrimitiveArray>(&mut ctx)?;
+                    trace.payload.extend_from_slice(values.as_slice::<u64>());
+                }
+                Progress::Done => return Ok(trace),
+                Progress::Blocked(_) | Progress::Yield => {}
+            }
+            scan.scheduler().take_reads(32, &mut reads);
+            trace.rounds += usize::from(!reads.is_empty());
+            for read in reads.drain(..) {
+                assert_eq!(read.object, object);
+                let ByteRead::Range { offset, len, .. } = read.read else {
+                    vortex_bail!("unexpected suffix read after loading the footer")
+                };
+                let range = offset..offset + u64::from(len);
+                dispatched(range.clone());
+                trace.reads.push(range);
+                let id = read.id;
+                let result = driver
+                    .execute_read_sync(read)
+                    .ok_or_else(|| vortex_err!("missing Parquet object"))?;
+                scan.scheduler().complete(id, result);
+            }
+        }
+        vortex_bail!("worker stalled while scanning cold Parquet metadata")
+    }
+
+    fn touches(&self, range: Range<u64>) -> bool {
+        self.reads
+            .iter()
+            .any(|r| r.start < range.end && range.start < r.end)
+    }
+
+    fn check_reads(&self, metadata: &ParquetMetaData, wait: bool) -> VortexResult<()> {
+        for (group, rg) in metadata.row_groups().iter().enumerate() {
+            let key = rg.column(0);
+            let bloom = u64::try_from(
+                key.bloom_filter_offset()
+                    .ok_or_else(|| vortex_err!("missing Bloom filter"))?,
+            )?;
+            let length = u64::try_from(
+                key.bloom_filter_length()
+                    .ok_or_else(|| vortex_err!("missing Bloom length"))?,
+            )?;
+            assert_eq!(
+                self.touches(bloom..bloom + length),
+                wait,
+                "Bloom group {group}"
+            );
+            let survives = !wait || group == 1;
+            for index in [key.column_index_range(), key.offset_index_range()] {
+                let range = index.ok_or_else(|| vortex_err!("missing key page index"))?;
+                assert_eq!(self.touches(range), survives, "page index group {group}");
+            }
+            let (start, size) = key.byte_range();
+            assert_eq!(
+                self.touches(start..start + size),
+                survives,
+                "key group {group}"
+            );
+            if !survives {
+                let payload = rg.column(1);
+                let (start, size) = payload.byte_range();
+                assert!(!self.touches(start..start + size));
+                for index in [payload.column_index_range(), payload.offset_index_range()]
+                    .into_iter()
+                    .flatten()
+                {
+                    assert!(!self.touches(index));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn cold_file(
+    bytes: &Bytes,
+    profile: ObjectLatencyProfile,
+) -> VortexResult<(Arc<IoScheduler>, ObjectId, ParquetFile)> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let len = u64::try_from(bytes.len())?;
+    let spec = ObjectSpec::new(ObjectIdentity::unique("cold.parquet"), 16, None, Some(len))
+        .with_latency_profile(profile);
+    let object = scheduler.register(spec.clone());
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
+    let loader = ParquetMetadataLoader::new(object, len).with_tail_prefetch(0);
+    let (metadata, _, _) = run_sans_io(&scheduler, bytes, loader.load_footer(&mut io))?;
+    assert!(metadata.page_index().is_none());
+    let file = ParquetFile::new(
+        spec,
+        metadata,
+        len,
+        ParquetSession::new(),
+        PageIndexes::Leaves {
+            resident: Vec::new(),
+            tail: None,
+        },
+    )?;
+    Ok((scheduler, object, file))
+}
+
+fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<()> {
+    let (scheduler, object, file) = cold_file(bytes, ObjectLatencyProfile::in_memory())?;
+    let metadata = file.metadata();
+    assert_eq!(metadata.num_row_groups(), 2);
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
+    let filter = bound::eq(bound::col("id", file.dtype().clone()), bound::lit(PROBE));
+    let blueprint = Blueprint::compile(
+        file.dtype(),
+        Some(filter),
+        ColMask::from_indices(vec![FieldId(1)]),
+    )?;
+    let mut request = ScanRequest::new(Arc::new(blueprint));
+    let counters = Arc::new(IndexProbeCounters::default());
+    if count {
+        request = request.with_index_probes(Arc::clone(&counters));
+    }
+    let (plan, gets, _) = run_sans_io(&scheduler, bytes, file.plan_file(&request, &mut io))?;
+    assert_eq!(gets, 0, "planning must leave both index tiers cold");
+    assert_eq!(scheduler.admission().queued_reads, 0, "plan queued a read");
+    assert_eq!(plan.plan.row_count(), 128);
+    let scan = Scan::builder_with_scheduler(
+        plan.plan,
+        request,
+        Arc::clone(&scheduler),
+        OrderMode::RowOrdered,
+    )
+    .with_options(ScanOptions::new().with_evidence_policy(policy))
+    .with_session(ParquetSession::new())
+    .start();
+    let trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;
+    assert_eq!(trace.payload, [67], "{policy:?} counters={count}");
+
+    eprintln!(
+        "{policy:?} counters={count} dispatches={} requests={} bytes={}",
+        trace.rounds,
+        trace.reads.len(),
+        trace.reads.iter().map(|r| r.end - r.start).sum::<u64>()
+    );
+    let wait = policy == EvidencePolicy::AlwaysWait;
+    trace.check_reads(metadata, wait)?;
+    let expected = if count && wait {
+        IndexProbeCounts {
+            probes: 2,
+            zones_pruned: 1,
+        }
+    } else {
+        IndexProbeCounts::default()
+    };
+    assert_eq!(counters.snapshot(), expected);
+    Ok(())
+}
+
+#[test]
+fn waiting_for_high_bit_u64_bloom_skips_rejected_group_page_indexes() -> VortexResult<()> {
+    let bytes = write_file()?;
+    for count in [false, true] {
+        trial(&bytes, EvidencePolicy::AlwaysWait, count)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bypassing_bloom_reads_both_groups_and_keeps_the_residual() -> VortexResult<()> {
+    let bytes = write_file()?;
+    for count in [false, true] {
+        trial(&bytes, EvidencePolicy::AlwaysRead, count)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn adaptive_probe_prices_the_extra_round_trip_for_an_isolated_group() -> VortexResult<()> {
+    // Repeat 64 distinct even keys so the Bloom is cheap relative to the
+    // uncompressed chunk. A single group leaves no other work to hide latency.
+    let keys = UInt64Array::from_iter_values((0..1024_u64).map(|i| PROBE - 5 + 2 * (i % 64)));
+    let bytes = write_keys(keys, 1024)?;
+    for (profile, probe) in [
+        (ObjectLatencyProfile::in_memory(), true),
+        (ObjectLatencyProfile::object_store(), false),
+    ] {
+        let (scheduler, object, file) = cold_file(&bytes, profile)?;
+        let metadata = Arc::clone(file.metadata());
+        assert_eq!(metadata.num_row_groups(), 1);
+        let filter = bound::eq(bound::col("id", file.dtype().clone()), bound::lit(PROBE));
+        let blueprint = Blueprint::compile(
+            file.dtype(),
+            Some(filter),
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?;
+        let scan = Scan::builder_with_scheduler(
+            Arc::new(Plan::Lazy(Arc::new(file))),
+            ScanRequest::new(Arc::new(blueprint)),
+            scheduler,
+            OrderMode::RowOrdered,
+        )
+        .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::Adaptive))
+        .with_session(ParquetSession::new())
+        .start();
+        let trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;
+        assert!(trace.payload.is_empty());
+        trace.check_reads(&metadata, probe)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn membership_arriving_during_page_index_io_revisits_the_selected_group() -> VortexResult<()> {
+    let bytes = write_file()?;
+    let (scheduler, object, file) = cold_file(&bytes, ObjectLatencyProfile::in_memory())?;
+    let metadata = Arc::clone(file.metadata());
+    let key = metadata.row_group(0).column(0);
+    let index = key
+        .column_index_range()
+        .ok_or_else(|| vortex_err!("missing page index"))?;
+    let bloom = u64::try_from(
+        key.bloom_filter_offset()
+            .ok_or_else(|| vortex_err!("missing Bloom"))?,
+    )?;
+    let rhs = Arc::new(Mutex::new(None::<ScalarValue>));
+    let reader = Arc::clone(&rhs);
+    let probe = Scalar::from(PROBE);
+    let filter = dynamic(
+        CompareOperator::Eq,
+        move || reader.lock().clone(),
+        probe.dtype().clone(),
+        true,
+        col("id"),
+    )
+    .bind(file.dtype())?;
+    let blueprint = Blueprint::compile(
+        file.dtype(),
+        Some(filter),
+        ColMask::from_indices(vec![FieldId(1)]),
+    )?
+    .with_skip_unselective_dynamic(false);
+    let counters = Arc::new(IndexProbeCounters::default());
+    let request = ScanRequest::new(Arc::new(blueprint))
+        .with_needs(ScanNeeds {
+            dynamic_zone_cols: vec![FieldId(0)],
+            ..Default::default()
+        })
+        .with_index_probes(Arc::clone(&counters));
+    let scan = Scan::builder_with_scheduler(
+        Arc::new(Plan::Lazy(Arc::new(file))),
+        request,
+        scheduler,
+        OrderMode::RowOrdered,
+    )
+    .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::AlwaysWait))
+    .with_session(ParquetSession::new())
+    .start();
+
+    let trace = Trace::drive(&scan, object, bytes, |range| {
+        if range.contains(&index.start) {
+            *rhs.lock() = probe.clone().into_value();
+        }
+        if range.contains(&bloom) {
+            assert!(rhs.lock().is_some(), "Bloom read before membership arrived");
+        }
+    })?;
+    assert!(
+        rhs.lock().is_some(),
+        "never dispatched the first page index"
+    );
+    assert!(
+        trace.touches(bloom..bloom + 1),
+        "missed the first group Bloom"
+    );
+    // The predicate arrived after the group was refined into four 16-row zones.
+    assert_eq!(counters.snapshot().zones_pruned, 4);
+    for column in metadata.row_group(0).columns() {
+        let (start, size) = column.byte_range();
+        assert!(!trace.touches(start..start + size), "read rejected group");
+    }
+    assert_eq!(trace.payload, [67]);
+    Ok(())
+}

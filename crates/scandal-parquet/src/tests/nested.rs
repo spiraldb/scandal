@@ -7,7 +7,7 @@ use std::sync::Arc;
 use arrow_array::{
     ArrayRef as ArrowArrayRef, BinaryArray, FixedSizeBinaryArray, FixedSizeListArray, Float32Array,
     Float64Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray,
-    StructArray as ArrowStructArray, UInt64Array,
+    StructArray as ArrowStructArray,
 };
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::extension::{Json, Uuid};
@@ -43,8 +43,8 @@ use scandal::scan::{OrderMode, Progress, Scan};
 
 use crate::metadata::pq_err;
 use crate::{
-    ParquetBloomStore, ParquetIoPump, ParquetMetadataLoader, ParquetPlanBuilder, ParquetSchemaMap,
-    ParquetSession, ParquetZoneSource, ShreddedPack,
+    ParquetBloomStore, ParquetIoPump, ParquetPlanBuilder, ParquetSchemaMap, ParquetSession,
+    ParquetZoneSource, ShreddedPack,
 };
 
 use super::run_sans_io;
@@ -482,101 +482,6 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
         }
     }
     assert_eq!(total, expected);
-    Ok(())
-}
-
-#[test]
-fn three_tier_bloom_waterfall_skips_page_index_and_handles_u64_high_bit() -> VortexResult<()> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("u64_id", DataType::UInt64, false),
-        Field::new("payload", DataType::Utf8, false),
-    ]));
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(64))
-        .set_data_page_row_count_limit(16)
-        .set_bloom_filter_enabled(true)
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .build();
-    let mut out = Vec::new();
-    let mut writer =
-        ArrowWriter::try_new(&mut out, Arc::clone(&schema), Some(props)).map_err(pq_err)?;
-    // Span `[1, u64::MAX - 1]` so min/max CANNOT prune any probe in `(1..u64::MAX - 1)` — ONLY SBBF can!
-    let high_base: u64 = (1_u64 << 63) + 10_000;
-    let ids: Vec<u64> = (0..64_u64)
-        .map(|i| {
-            if i == 0 {
-                1
-            } else if i == 63 {
-                u64::MAX - 1
-            } else {
-                high_base + i * 2
-            }
-        })
-        .collect();
-    let payload = StringArray::from_iter_values((0..64).map(|i| format!("row_{i:032}")));
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![Arc::new(UInt64Array::from(ids)), Arc::new(payload)],
-    )
-    .map_err(|e| vortex_err!("{e}"))?;
-    writer.write(&batch).map_err(pq_err)?;
-    writer.close().map_err(pq_err)?;
-    let file_bytes = Bytes::from(out);
-    let file_len = u64::try_from(file_bytes.len()).unwrap_or(0);
-
-    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-    let obj_id = scheduler.register(ObjectSpec::new(
-        ObjectIdentity::unique("pq-u64-bloom-waterfall"),
-        16,
-        Some(CoalesceConfig::nvme()),
-        Some(file_len),
-    ));
-    let scope = scheduler.scope();
-    let mut io_sess = scope.session();
-    let session = ParquetSession::new();
-
-    // Probe an absent odd upper-half `u64` (`>= 2^63`) inside `[min, max]`:
-    // Tier-2 SBBF must reinterpret `u64 -> i64` bits, reject the RowGroup, and skip Tier-3 PageIndex!
-    let absent_high_u64 = high_base + 5;
-    let root_dt = DType::struct_(
-        [
-            (
-                "u64_id",
-                DType::Primitive(PType::U64, Nullability::NonNullable),
-            ),
-            ("payload", DType::Utf8(Nullability::NonNullable)),
-        ],
-        Nullability::NonNullable,
-    );
-    let pred = bound::eq(
-        bound::col("u64_id", root_dt.clone()),
-        bound::lit(absent_high_u64),
-    );
-    let bp = Blueprint::compile(
-        &root_dt,
-        Some(pred),
-        ColMask::from_indices(vec![FieldId(1)]),
-    )?;
-    let loader = ParquetMetadataLoader::new(obj_id, file_len).with_tail_prefetch(0);
-    let mut io_cx = IoCx::new(&scope, &mut io_sess);
-    let ((meta, _map, surviving), _gets, _bytes) = run_sans_io(
-        &scheduler,
-        &file_bytes,
-        loader.load_pruned(
-            &bp.masks().project_cols,
-            bp.conjuncts(),
-            &session,
-            &mut io_cx,
-        ),
-    )?;
-    assert!(
-        surviving.is_empty(),
-        "Upper-half u64 SBBF probe must prune RowGroup at Tier 2!"
-    );
-    assert!(
-        meta.page_index().is_none(),
-        "Tier-2 SBBF miss must skip Tier-3 ColumnIndex/OffsetIndex I/O completely!"
-    );
     Ok(())
 }
 

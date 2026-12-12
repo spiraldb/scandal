@@ -14,7 +14,9 @@ use crate::io::session::{CompletionSink, IoSession};
 use crate::io::types::{ByteRead, IoIntent, MemoryPlacement, Priority};
 
 use super::IoScheduler;
-use super::demand::{Demand, DemandEntry, DemandKey, EntryState, FetchWaiter, ImmediateHit};
+use super::demand::{
+    CoalescedSlab, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter, ImmediateHit,
+};
 
 impl IoScheduler {
     /// Flushes staged submits and releases from `session` into per-object shards using swap-buffers.
@@ -286,39 +288,22 @@ impl IoScheduler {
                                 }
                             }
                         } else {
-                            // Fast path: check recently completed coalesced gap slabs before
-                            // issuing a second physical read over bytes already read in Wave 1!
-                            if req.intent.delivers_completion()
-                                && let ByteRead::Range {
-                                    offset,
-                                    len,
-                                    alignment,
-                                } = norm_read
-                                && let Some(end) = offset.checked_add(u64::from(len))
-                                && let Some(slab) = gap_slabs.iter().rev().find(|s| {
-                                    s.placement == placement && s.offset <= offset && end <= s.end
-                                })
-                            {
-                                let rel_start = usize::try_from(offset - slab.offset).unwrap_or(0);
-                                let rel_end = rel_start.saturating_add(len as usize);
-                                if rel_end <= slab.buffer.len() {
-                                    let detach = DetachPolicy::should_detach(
-                                        len as usize,
-                                        slab.buffer.len(),
-                                    );
+                            // Recheck under the lock even for hints. A slab may have arrived
+                            // since admission, and a new entry would shadow it on a later fetch.
+                            if let Some((buffer, range)) = CoalescedSlab::lookup(gap_slabs, d_key) {
+                                if req.intent.delivers_completion() {
+                                    let detach =
+                                        DetachPolicy::should_detach(range.len(), buffer.len());
                                     let sliced = DetachPolicy::slice_handle(
-                                        &slab.buffer,
-                                        rel_start..rel_end,
-                                        alignment,
-                                        detach,
+                                        buffer, range, req_align, detach,
                                     );
                                     immediate_hits.push((
                                         req.request_id,
                                         batch_opt.take(),
-                                        Ok((sliced, alignment)),
+                                        Ok((sliced, req_align)),
                                     ));
-                                    continue;
                                 }
+                                continue;
                             }
 
                             let seed_key = req.intent.seed_priority().map(|prio| {
