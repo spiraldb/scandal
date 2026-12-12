@@ -12,6 +12,8 @@ use bytes::Bytes;
 use futures::TryStreamExt;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
+#[cfg(feature = "iceberg")]
+use scandal_datafusion::{IcebergDataFormat, IcebergPartitionEntry};
 use scandal_datafusion::{
     ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
 };
@@ -30,7 +32,7 @@ pub(super) struct FooterGate {
     started: Notify,
     release: Semaphore,
     window_ready: Semaphore,
-    held: AtomicUsize,
+    blocked_files: AtomicUsize,
     outside_window: AtomicUsize,
 }
 
@@ -40,7 +42,7 @@ impl FooterGate {
             started: Notify::new(),
             release: Semaphore::new(0),
             window_ready: Semaphore::new(0),
-            held: AtomicUsize::new(0),
+            blocked_files: AtomicUsize::new(0),
             outside_window: AtomicUsize::new(0),
         }
     }
@@ -54,12 +56,15 @@ impl FooterGate {
         if path.as_ref() == "0002.parquet" {
             drop(self.window_ready.acquire().await);
         }
-        if matches!(
-            path.as_ref(),
-            "0001.parquet" | "0003.parquet" | "0004.parquet"
-        ) && !self.release.is_closed()
-        {
-            if self.held.fetch_add(1, Ordering::Relaxed) == 2 {
+        // Count distinct stragglers so duplicate reads cannot open the gate.
+        let bit = match path.as_ref() {
+            "0001.parquet" => 1,
+            "0003.parquet" => 2,
+            "0004.parquet" => 4,
+            _ => return,
+        };
+        if !self.release.is_closed() {
+            if (self.blocked_files.fetch_or(bit, Ordering::Relaxed) | bit) == 0b111 {
                 self.window_ready.close();
             }
             self.started.notify_one();
@@ -69,18 +74,40 @@ impl FooterGate {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Registration {
+    SizeOnly,
+    Default,
+    Exact,
+    Nullable,
+    #[cfg(feature = "iceberg")]
+    Iceberg,
+}
+
+const MODES: &[Registration] = &[
+    Registration::SizeOnly,
+    Registration::Default,
+    Registration::Exact,
+    Registration::Nullable,
+    #[cfg(feature = "iceberg")]
+    Registration::Iceberg,
+];
+
 struct Fixture {
-    schema: Arc<Schema>,
     hit: Bytes,
     miss: Bytes,
 }
 
 impl Fixture {
+    fn schema(nullable: bool) -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, nullable),
+            Field::new("payload", DataType::Int64, nullable),
+        ]))
+    }
+
     fn new() -> TestResult<Self> {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("k", DataType::Int64, false),
-            Field::new("payload", DataType::Int64, false),
-        ]));
+        let schema = Self::schema(false);
         let encode = |key: i64| -> TestResult<Bytes> {
             let batch = RecordBatch::try_new(
                 Arc::clone(&schema),
@@ -94,44 +121,86 @@ impl Fixture {
         Ok(Self {
             hit: encode(42)?,
             miss: encode(0)?,
-            schema,
         })
     }
 
-    async fn run(&self, exact: bool, timed: bool) -> TestResult<Sample> {
-        let gate = Arc::new(FooterGate::new());
-        let store = Arc::new(CountingObjectStore {
-            gate: Some(Arc::clone(&gate)),
-            ..CountingObjectStore::new()
-        });
+    async fn register(
+        &self,
+        mode: Registration,
+        store: Arc<CountingObjectStore>,
+    ) -> TestResult<ScandalTableProvider> {
         let mut entries = Vec::with_capacity(FILES);
         for file in 1..=FILES {
             let path = ObjectPath::from(format!("{file:04}.parquet"));
             let bytes = if file == 2 { &self.hit } else { &self.miss };
             store.put(&path, bytes.clone().into()).await?;
-            entries.push(ScandalObjectEntry::with_size(path, bytes.len() as u64));
+            // Keep the size-only control identical to the parent revision.
+            // Other modes include an immutable revision, as in a manifest.
+            let entry = ScandalObjectEntry::with_size(path, bytes.len() as u64);
+            entries.push(if matches!(mode, Registration::SizeOnly) {
+                entry
+            } else {
+                entry.with_version("fixture")
+            });
         }
-        let config = ScandalTableConfig::new()
-            .with_exact_lazy_schema(exact)
-            .with_lazy_footer_concurrency(4);
-        let provider = ScandalTableProvider::try_from_lazy_files(
-            ScandalFormat::Parquet,
-            Arc::clone(&self.schema),
-            Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
-            entries,
-            config,
-        )?;
+        let config = ScandalTableConfig::new().with_lazy_footer_concurrency(4);
+        let objects: Arc<dyn object_store::ObjectStore> = store;
+        let provider = match mode {
+            #[cfg(feature = "iceberg")]
+            Registration::Iceberg => {
+                // Row counts only. Every file remains a candidate for k = 42.
+                let partitions = entries
+                    .into_iter()
+                    .map(|entry| IcebergPartitionEntry::new(IcebergDataFormat::Parquet, entry, 1));
+                ScandalTableProvider::try_from_iceberg_partitions(
+                    objects,
+                    partitions,
+                    config.with_arrow_schema(Self::schema(false)),
+                )
+                .await?
+            }
+            Registration::SizeOnly
+            | Registration::Default
+            | Registration::Exact
+            | Registration::Nullable => {
+                let schema = Self::schema(matches!(mode, Registration::Nullable));
+                let config = if matches!(mode, Registration::Exact) {
+                    config.with_exact_lazy_schema(true)
+                } else {
+                    config
+                };
+                ScandalTableProvider::try_from_lazy_files(
+                    ScandalFormat::Parquet,
+                    schema,
+                    objects,
+                    entries,
+                    config,
+                )?
+            }
+        };
+        Ok(provider)
+    }
+
+    async fn run(&self, mode: Registration, timed: bool) -> TestResult<Sample> {
+        let gate = Arc::new(FooterGate::new());
+        let store = Arc::new(CountingObjectStore {
+            gate: Some(Arc::clone(&gate)),
+            ..CountingObjectStore::new()
+        });
+        let provider = timeout(
+            Duration::from_secs(30),
+            self.register(mode, Arc::clone(&store)),
+        )
+        .await
+        .map_err(|_| format!("{mode:?} registration stalled"))??;
         let ctx = make_scandal_ctx(4);
         ctx.register_table("events", Arc::new(provider))?;
         assert_eq!(store.snapshot(), Io::default());
 
-        // In the untimed regression test, only the eager control needs a release
-        // before output. Timed trials use the same delay for both paths.
+        // Only timed trials release stragglers before the query finishes.
         let release = async {
             gate.started.notified().await;
-            if timed {
-                sleep(HOLD).await;
-            }
+            sleep(HOLD).await;
             gate.window_ready.close();
             gate.release.close();
         };
@@ -146,10 +215,10 @@ impl Fixture {
                 let held = if gate.release.is_closed() {
                     0
                 } else {
-                    gate.held.load(Ordering::Relaxed)
+                    gate.blocked_files.load(Ordering::Relaxed).count_ones()
                 };
                 let io = store.snapshot();
-                if exact && !timed {
+                if !timed {
                     assert_eq!(gate.outside_window.load(Ordering::Relaxed), 0);
                 }
                 assert_eq!(batch.num_rows(), 1);
@@ -167,13 +236,13 @@ impl Fixture {
             tokio::pin!(query);
             tokio::select! {
                 sample = &mut query => sample,
-                () = release, if timed || !exact => query.await,
+                () = release, if timed => query.await,
             }
         })
         .await;
         gate.window_ready.close();
         gate.release.close();
-        result?
+        result.map_err(|_| format!("{mode:?} stalled with {:?}", store.snapshot()))?
     }
 }
 
@@ -181,33 +250,33 @@ impl Fixture {
 struct Sample {
     elapsed: Duration,
     io: Io,
-    held: usize,
+    held: u32,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn limit_returns_while_unrelated_footers_are_held() -> TestResult<()> {
     let fixture = Fixture::new()?;
-    let lazy = fixture.run(true, false).await?;
-    let eager = fixture.run(false, false).await?;
-    assert_eq!(lazy.held, 3, "{lazy:?}");
-    assert!(lazy.io.gets < FILES, "{lazy:?}");
-    assert!(eager.io.gets >= FILES, "{eager:?}");
-    assert!(lazy.io.bytes < eager.io.bytes, "{lazy:?} vs {eager:?}");
+    for &mode in MODES {
+        let sample = fixture.run(mode, false).await?;
+        assert_eq!(sample.held, 3, "{mode:?} {sample:?}");
+        assert_eq!(sample.io.heads, 0, "{mode:?} {sample:?}");
+        // Three blocked reads plus the matching file's footer, indexes and two columns.
+        assert!(sample.io.gets <= 12, "{mode:?} {sample:?}");
+    }
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "manual SQL time-to-first-row experiment, run with --ignored --nocapture"]
 async fn skewed_footer_first_row_trials() -> TestResult<()> {
-    const PATHS: &[bool] = &[true, false];
     let fixture = Fixture::new()?;
-    println!("skew,trial,exact,files,hold_ms,first_row_us,heads,gets,bytes,held");
+    println!("skew,trial,registration,files,hold_ms,first_row_us,heads,gets,bytes,held");
     for trial in 1..=5 {
-        for offset in 0..PATHS.len() {
-            let exact = PATHS[(trial - 1 + offset) % PATHS.len()];
-            let Sample { elapsed, io, held } = fixture.run(exact, true).await?;
+        for offset in 0..MODES.len() {
+            let mode = MODES[(trial - 1 + offset) % MODES.len()];
+            let Sample { elapsed, io, held } = fixture.run(mode, true).await?;
             println!(
-                "skew,{trial},{exact},{FILES},{},{},{},{},{},{held}",
+                "skew,{trial},{mode:?},{FILES},{},{},{},{},{},{held}",
                 HOLD.as_millis(),
                 elapsed.as_micros(),
                 io.heads,
@@ -216,5 +285,59 @@ async fn skewed_footer_first_row_trials() -> TestResult<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// Changing a projected payload must not cost a data read when the key's
+/// physical footer already rules out the entire file.
+#[tokio::test]
+async fn unchanged_key_prunes_despite_payload_evolution() -> TestResult<()> {
+    let batch = RecordBatch::try_new(
+        Fixture::schema(false),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..32_768)),
+            Arc::new(Int64Array::from_iter_values(32_768..65_536)),
+        ],
+    )?;
+    let bytes = write_parquet_bytes(&batch, 4096)?;
+    let measure = |evolved: bool| {
+        let bytes = bytes.clone();
+        async move {
+            let store = Arc::new(CountingObjectStore::new());
+            let path = ObjectPath::from("part.parquet");
+            store.put(&path, bytes.clone().into()).await?;
+            let schema = if evolved {
+                Arc::new(Schema::new(vec![
+                    Field::new("payload", DataType::Int64, true),
+                    Field::new("k", DataType::Int64, false),
+                ]))
+            } else {
+                Fixture::schema(false)
+            };
+            let provider = ScandalTableProvider::try_from_lazy_files(
+                ScandalFormat::Parquet,
+                schema,
+                Arc::<CountingObjectStore>::clone(&store),
+                [ScandalObjectEntry::with_size(path, bytes.len() as u64)],
+                ScandalTableConfig::new(),
+            )?;
+            let ctx = make_scandal_ctx(1);
+            ctx.register_table("events", Arc::new(provider))?;
+            // Payload cannot supply a table-typed proof. Key alone suffices.
+            let result = ctx
+                .sql("SELECT payload FROM events WHERE k = 99999 AND payload > 1")
+                .await?
+                .collect()
+                .await?;
+            assert!(result.iter().all(|batch| batch.num_rows() == 0));
+            Ok::<_, Box<dyn Error>>(store.snapshot())
+        }
+    };
+    let baseline = measure(false).await?;
+    assert!(
+        baseline.gets > 0 && baseline.bytes < bytes.len() as u64 / 2,
+        "{baseline:?}"
+    );
+    assert_eq!(measure(true).await?, baseline);
     Ok(())
 }

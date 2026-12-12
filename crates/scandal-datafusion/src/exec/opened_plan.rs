@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use datafusion::common::Result as DFResult;
 use scandal::compile::Blueprint;
-use scandal::format::{Layout, ScanRequest};
+use scandal::format::ScanRequest;
 
 use crate::provider::TableIo;
 use scandal::plan::{ColMask, Plan};
@@ -15,11 +15,11 @@ use super::ScandalExec;
 use crate::expr::PushedPredicate;
 use crate::provider::vortex_to_df_err;
 
-/// An exact directory can be bound to any compatible query before opening
-/// files. Other inputs have already been expanded in this execution.
+/// A directory keeps the original table domain until a worker opens a file.
+/// A direct input has already been expanded for this execution.
 pub(super) enum ScanInput {
     Directory {
-        layout: Layout,
+        root: Arc<Plan>,
         footer_budget: usize,
     },
     Direct(Arc<Plan>),
@@ -28,8 +28,7 @@ pub(super) enum ScanInput {
 impl ScanInput {
     pub(super) fn root(&self) -> &Arc<Plan> {
         match self {
-            Self::Directory { layout, .. } => layout.root(),
-            Self::Direct(root) => root,
+            Self::Directory { root, .. } | Self::Direct(root) => root,
         }
     }
 }
@@ -58,36 +57,24 @@ impl OpenedPlan {
     ) -> DFResult<ScanBuilder> {
         let scheduler = Arc::clone(self.io.scheduler());
         let request = Arc::clone(&self.request);
-        let mut builder = match &self.input {
-            ScanInput::Directory {
-                layout,
-                footer_budget,
-            } => {
-                // Partitions can start late. Active workers borrow idle slots
-                // from the same scan-wide budget, including for reductions.
-                layout
-                    .plan(request, order)
-                    .map_err(vortex_to_df_err)?
-                    .builder(scheduler)
-                    .map_options(|options| {
-                        options
-                            .with_max_concurrent_lazy_scouts(*footer_budget)
-                            .with_max_scan_lazy_scouts(*footer_budget)
-                    })
-            }
-            // Preserve counters already credited by file expansion and joins.
-            ScanInput::Direct(root) => {
-                Scan::builder_with_scheduler(Arc::clone(root), request, scheduler, order)
-            }
+        let mut builder =
+            Scan::builder_with_scheduler(Arc::clone(self.input.root()), request, scheduler, order)
+                .with_session(source.vortex_session().clone());
+        if let ScanInput::Directory { footer_budget, .. } = self.input {
+            // Late workers borrow idle slots from the same scan-wide grant.
+            builder = builder.map_options(|options| {
+                options
+                    .with_max_concurrent_lazy_scouts(footer_budget)
+                    .with_max_scan_lazy_scouts(footer_budget)
+            });
         }
-        .with_session(source.vortex_session().clone());
         if let Some(kv) = source.kv_cache() {
             builder = builder.with_kv_cache(Arc::clone(kv));
         }
         Ok(builder)
     }
 
-    /// The accumulator must match the file's physical type. An exact directory
+    /// The accumulator must match the file's physical type. A directory
     /// has one declared type even before its first file opens. Expanded parts
     /// can instead require one accumulator for each distinct type.
     pub(crate) fn aggregate_builders(

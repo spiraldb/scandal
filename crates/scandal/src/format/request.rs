@@ -1,6 +1,7 @@
 //! [`ScanRequest`]: what an engine asks of one query's scan of a plan node.
 
 mod expansion;
+mod file;
 pub(crate) use expansion::{Expansion, Region};
 mod predicates;
 use predicates::OpenPredicates;

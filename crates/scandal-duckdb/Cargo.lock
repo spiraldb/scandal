@@ -3933,6 +3933,7 @@ dependencies = [
  "vortex-mask",
  "vortex-row",
  "vortex-session",
+ "vortex-temporal",
  "vortex-utils",
 ]
 

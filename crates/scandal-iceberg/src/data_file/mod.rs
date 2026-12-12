@@ -77,7 +77,9 @@ pub struct IcebergDataFile {
 
 impl IcebergDataFile {
     /// The data file `object` that `entry` describes, stored in `format`, of table type
-    /// `table_dtype`.
+    /// `table_dtype`. The catalog must resolve Iceberg field IDs before
+    /// registration. Each physical name must refer to the same field ID in
+    /// the table. File metadata here does not carry an ID-to-name mapping.
     #[must_use]
     pub fn new(
         object: ObjectSpec,
@@ -99,6 +101,10 @@ impl IcebergDataFile {
         }
     }
 
+    pub(crate) fn has_deletes(&self) -> bool {
+        self.deletes.is_some()
+    }
+
     /// The inner file's node, opening it through `io` on first use.
     async fn inner(&self, io: &mut IoCx<'_>) -> VortexResult<&Arc<dyn LazyNode>> {
         if let Some(inner) = self.inner.get() {
@@ -111,6 +117,16 @@ impl IcebergDataFile {
                 self.bounds.row_count,
                 self.format.name(),
                 opened.row_count()
+            );
+        }
+        // A missing name can be a rename or a field with a non-null initial
+        // default. Neither is equivalent to a directory's synthetic NULL.
+        if let (DType::Struct(table, _), DType::Struct(file, _)) = (self.dtype(), opened.dtype())
+            && (table.nfields() != file.nfields()
+                || table.names().iter().any(|name| file.find(name).is_none()))
+        {
+            vortex_bail!(
+                "Iceberg field IDs must be resolved before scanning files with different names"
             );
         }
         Ok(self.inner.get_or_init(|| opened))
@@ -128,7 +144,7 @@ impl IcebergDataFile {
         let request = request
             .bind_file_deletes(deletes.source(&self.deletion_vector), inner.row_count(), io)
             .await?;
-        inner.expand(&request, io).await
+        request.expand_table_file(self.dtype(), &inner, io).await
     }
 
     /// Whether the manifest's bounds prove the request's open-time conjuncts false for every
@@ -167,9 +183,9 @@ impl LazyNode for IcebergDataFile {
     }
 
     fn has_membership_index(&self, column: FieldId) -> bool {
-        self.inner
-            .get()
-            .is_some_and(|inner| inner.has_membership_index(column))
+        self.inner.get().is_some_and(|inner| {
+            inner.dtype() == self.dtype() && inner.has_membership_index(column)
+        })
     }
 
     /// Zones come from the inner file once a plan has opened it, and only without deletes: its
@@ -178,7 +194,10 @@ impl LazyNode for IcebergDataFile {
         if self.deletes.is_some() {
             return None;
         }
-        self.inner.get()?.zone_aggregates(requests, grain)
+        self.inner
+            .get()
+            .filter(|file| file.dtype() == self.dtype())?
+            .zone_aggregates(requests, grain)
     }
 
     fn expand<'a>(
@@ -196,7 +215,7 @@ impl LazyNode for IcebergDataFile {
                 Some(deletes) => self.expand_with_deletes(deletes, request, io).await,
                 None => {
                     let inner = Arc::clone(self.inner(io).await?);
-                    inner.expand(request, io).await
+                    request.expand_table_file(self.dtype(), &inner, io).await
                 }
             }
         }

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use datafusion::common::{DataFusionError, Result as DFResult};
-use futures::future::try_join_all;
+use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStore;
 use rustc_hash::FxHashMap;
 use scandal::format::FileFormat;
@@ -15,29 +15,54 @@ use vortex_arrow::ArrowSessionExt;
 use super::register::exposed_schema;
 use super::table::{LiveRows, join_format_names};
 use super::{
-    ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider,
+    ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider,
     extract_file_int_bounds, registered_spec, resolve_entry_size, vortex_to_df_err,
 };
 use crate::IcebergPartitionEntry;
 
+// Resolve in place so a slow HEAD neither blocks later requests nor reorders the manifest.
+async fn resolve_data_files<F>(
+    entries: &mut [IcebergPartitionEntry],
+    concurrency: usize,
+    resolve: impl Fn(ScandalObjectEntry) -> F,
+) -> DFResult<()>
+where
+    F: Future<Output = DFResult<ScandalObjectEntry>>,
+{
+    let pending = entries
+        .iter_mut()
+        .map(|entry| &mut entry.data_file)
+        .filter(|file| file.size().is_none() || !file.is_versioned());
+    stream::iter(pending)
+        .map(Ok)
+        .try_for_each_concurrent(concurrency.max(1), |file| {
+            let resolved = resolve(file.clone());
+            async move {
+                *file = resolved.await?;
+                Ok(())
+            }
+        })
+        .await
+}
+
 impl ScandalTableProvider {
-    /// Opens an Apache Iceberg v3 table from its manifest entries as one [`IcebergTable`] node:
-    /// files the manifest prunes are never read, and deletion vectors are read only by scans
-    /// that keep their file. With the table's schema in `config`, registration reads no file
-    /// (and the table may have none); without it, it reads the first data file's footer for the
-    /// schema.
+    /// Opens an Apache Iceberg v3 snapshot from its manifest entries as one [`IcebergTable`].
+    /// The caller must resolve Iceberg field IDs to table columns before registration. This
+    /// adapter does not handle column renames or reuse of a name for a different field ID.
+    ///
+    /// Registration issues HEAD for every data file missing a size or revision, even if a
+    /// later scan prunes that file. [`ScandalTableConfig::lazy_footer_concurrency`] limits
+    /// these requests. Supplying the table schema avoids opening the first file's footer
+    /// and is required for an empty table. Scans read deletion vectors only for kept files.
     pub async fn try_from_iceberg_partitions(
         store: Arc<dyn ObjectStore>,
         entries: impl IntoIterator<Item = IcebergPartitionEntry>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let entries = try_join_all(entries.into_iter().map(|mut entry| {
-            let store = Arc::clone(&store);
-            async move {
-                entry.data_file = resolve_entry_size(&store, entry.data_file).await?;
-                Ok::<_, DataFusionError>(entry)
-            }
-        }))
+        let mut entries = entries.into_iter().collect::<Vec<_>>();
+        resolve_data_files(&mut entries, config.lazy_footer_concurrency, |file| {
+            resolve_entry_size(&store, file)
+        })
         .await?;
         let session = config.session();
         let formats = entries
@@ -117,5 +142,72 @@ impl ScandalTableProvider {
             vortex_session: session,
             config,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::sync::Arc;
+
+    use object_store::memory::InMemory;
+    use object_store::{ObjectStore, ObjectStoreExt};
+
+    use super::{resolve_data_files, resolve_entry_size};
+    use crate::{IcebergDataFormat, IcebergPartitionEntry, ScandalObjectEntry};
+
+    #[tokio::test]
+    async fn manifest_heads_are_bounded_and_preserve_snapshot_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut entries = Vec::new();
+        let mut expected = Vec::new();
+        for path in ["first", "pinned", "second", "third", "fourth"] {
+            let file = ScandalObjectEntry::with_size(path, 4);
+            let file = if path == "pinned" {
+                // Absent from the store. This file must never enter the resolution queue.
+                let pinned = file.with_version("snapshot");
+                expected.push(pinned.clone());
+                pinned
+            } else {
+                store.put(file.path(), "data".into()).await?;
+                expected.push(ScandalObjectEntry::from(store.head(file.path()).await?));
+                file
+            };
+            entries.push(IcebergPartitionEntry::new(
+                IcebergDataFormat::Parquet,
+                file,
+                1,
+            ));
+        }
+
+        let active = Cell::new(0);
+        let peak = Cell::new(0);
+        resolve_data_files(&mut entries, 2, |file| async {
+            assert!(!file.is_versioned());
+            active.set(active.get() + 1);
+            peak.set(peak.get().max(active.get()));
+            tokio::task::yield_now().await;
+            if file.path().as_ref() == "first" {
+                tokio::task::yield_now().await;
+            }
+            let result = resolve_entry_size(&store, file).await;
+            active.set(active.get() - 1);
+            result
+        })
+        .await?;
+        assert_eq!(peak.get(), 2);
+        for (entry, expected) in entries.iter().zip(expected) {
+            assert_eq!(entry.data_file, expected);
+        }
+
+        entries[0].data_file = ScandalObjectEntry::with_size("first", 3);
+        let Err(error) =
+            resolve_data_files(&mut entries, 2, |file| resolve_entry_size(&store, file)).await
+        else {
+            return Err("accepted stale manifest size".into());
+        };
+        assert!(error.to_string().contains("object size changed for first"));
+        Ok(())
     }
 }

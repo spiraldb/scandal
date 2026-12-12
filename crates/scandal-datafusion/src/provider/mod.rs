@@ -341,9 +341,9 @@ impl ScandalTableConfig {
         self
     }
 
-    /// Enables worker-side file opening for ordinary unordered lazy scans. Each file must
-    /// match the declared schema's Vortex type exactly, including nullability. A mismatch
-    /// fails the scan when that file opens. Defaults to false to allow schema rebinding.
+    /// Require each lazy file to match the declared Vortex type exactly.
+    /// By default a worker can resolve compatible schema differences when it
+    /// opens a file. Strictness does not change when files are discovered.
     #[must_use]
     pub const fn with_exact_lazy_schema(mut self, exact: bool) -> Self {
         self.exact_lazy_schema = exact;
@@ -550,21 +550,17 @@ impl ScandalTableProvider {
             .arrow()
             .from_arrow_schema(config.arrow_schema.as_ref().unwrap_or(&schema))
             .map_err(vortex_to_df_err)?;
-        // Only a directory that checks every file can run the table's blueprint unchanged.
-        let mut directory = Directory::new(dtype);
-        if !config.exact_lazy_schema {
-            directory = directory.accepting_other_types();
-        }
+        let mut directory = if config.exact_lazy_schema {
+            Directory::new(dtype)
+        } else {
+            Directory::resolving(dtype)
+        };
         for object in storage.object_specs() {
             directory = directory.unopened(object, Arc::clone(&format));
         }
-        let table = if config.exact_lazy_schema {
-            ScandalTable::exact_directory(directory.into_layout().map_err(vortex_to_df_err)?)
-        } else {
-            ScandalTable::new(directory.into_plan().map_err(vortex_to_df_err)?)
-        }
-        .with_formats(format.name())
-        .with_deletes(config.has_deletes);
+        let table = ScandalTable::directory(directory.into_layout().map_err(vortex_to_df_err)?)
+            .with_formats(format.name())
+            .with_deletes(config.has_deletes);
         let final_schema = config
             .arrow_schema
             .as_ref()

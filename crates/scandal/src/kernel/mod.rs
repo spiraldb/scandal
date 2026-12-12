@@ -20,6 +20,7 @@ pub mod probe;
 #[cfg(any(feature = "probe", feature = "merge"))]
 pub mod row_key;
 pub mod row_set;
+mod sorted_array;
 
 pub use coalesce::CoalesceConfig;
 pub use cursor::Cursor;

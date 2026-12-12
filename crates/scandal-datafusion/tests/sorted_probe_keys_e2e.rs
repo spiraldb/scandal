@@ -11,7 +11,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{
+    ArrayRef, Date32Array, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
+};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -404,6 +406,93 @@ const BOTH: &[ScandalFormat] = &[ScandalFormat::Parquet, ScandalFormat::Vortex];
 
 /// Formats whose files must split into several runs at more than one partition.
 const SPLIT_CHECKED: &[ScandalFormat] = &[ScandalFormat::Parquet, ScandalFormat::Vortex];
+
+/// A catalog knows the row count and table schema before the file opens. Its
+/// key is the second physical column. The first column's bounds exclude every
+/// requested key, so using the table ordinal to read bounds loses both hits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sorted_probe_rebinds_reordered_file_zones() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let keys = 20_000..30_000;
+    let table = fact_batch(Arc::new(Int64Array::from_iter_values(
+        keys.clone().map(i64::from),
+    )))?;
+    let dim = dim_batch(Arc::new(Int64Array::from(vec![21_005, 28_200, 99_999])))?;
+    let dates = fact_batch(Arc::new(Date32Array::from_iter_values(keys.clone())))?;
+    let date_dim = dim_batch(Arc::new(Date32Array::from(vec![21_005, 28_200, 99_999])))?;
+    let date_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Date32, true),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let narrow = fact_batch(Arc::new(Int32Array::from_iter_values(keys)))?;
+    let optional = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    for (physical, schema, skip) in [
+        (table.project(&[1, 0])?, table.schema(), true),
+        (narrow.project(&[1, 0])?, table.schema(), false),
+        (table.project(&[1])?, optional, false),
+        (dates.project(&[1, 0])?, date_schema, false),
+    ] {
+        let missing = physical.num_columns() == 1;
+        let is_date = schema.field(0).data_type() == &DataType::Date32;
+        let dim = if is_date { &date_dim } else { &dim };
+        for &fmt in BOTH {
+            let bytes = match fmt {
+                ScandalFormat::Vortex => write_vortex(&vortex_session(), &physical)?,
+                _ => write_parquet(&physical)?,
+            };
+            let path = tmp
+                .path()
+                .join(format!("reordered-{skip}-{missing}.{}", fmt.extension()));
+            std::fs::write(&path, &bytes)?;
+            let config = ScandalTableConfig::new().with_sort_order("k", SortOrder::ascending_sql());
+            let files = ScandalTableProvider::try_from_lazy_local_paths(
+                fmt,
+                Arc::clone(&schema),
+                [(path, bytes.len() as u64)],
+                config,
+            )?;
+            // A known cardinality makes the catalog table eligible for the join rule.
+            let provider = ScandalTableProvider::from_table(
+                files.table().clone(),
+                files.storage().clone(),
+                Arc::clone(&schema),
+                table.num_rows() as u64,
+                files.total_bytes(),
+                files.config().clone(),
+            );
+            let ctx = scandal_ctx(1);
+            ctx.register_table("sorted_fact", Arc::new(provider))?;
+            ctx.register_table("probe_dim", mem_table(dim)?)?;
+            let sql = SEMI_SQL.replace("v, k", "v");
+            let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+            let probe = sorted_probe_nodes(&plan)
+                .pop()
+                .ok_or_else(|| vortex_err!("missing sorted probe for {fmt:?}"))?;
+            let actual = collect(plan, ctx.task_ctx()).await?;
+            if missing {
+                assert!(canonical_rows(&actual)?.is_empty());
+                let anti = ctx
+                    .sql("SELECT v FROM sorted_fact LEFT ANTI JOIN probe_dim ON k = b_key")
+                    .await?
+                    .create_physical_plan()
+                    .await?;
+                assert!(!sorted_probe_nodes(&anti).is_empty());
+                let retained = collect(anti, ctx.task_ctx()).await?;
+                assert_eq!(
+                    retained.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                    table.num_rows()
+                );
+            } else {
+                assert_eq!(canonical_rows(&actual)?, ["1005", "8200"]);
+            }
+            assert_eq!(probe.telemetry().zones_skipped > 0, skip, "{fmt:?}");
+        }
+    }
+    Ok(())
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sorted_probe_keys_truncated_utf8_bounds_skip_zones() -> VortexResult<()> {
