@@ -228,6 +228,31 @@ impl Fixture {
     }
 
     /// What plain DataFusion returns for `sql` over the files' rows and `dim`.
+    /// A bloom index on `h` over the table's rows, its ranges split at the table rows `splits`.
+    fn bloom_index(&self, splits: &[i64]) -> VortexResult<Arc<VortexZoneBloomIndex>> {
+        let table = arrow_select::concat::concat_batches(&schema(), &self.batches)
+            .map_err(|e| vortex_err!("{e}"))?;
+        let bounds = [Ok(0)]
+            .into_iter()
+            .chain(splits.iter().map(|&split| usize::try_from(split)))
+            .chain([Ok(table.num_rows())])
+            .collect::<Result<Vec<usize>, _>>()
+            .map_err(|e| vortex_err!("{e}"))?;
+        let ranges: Vec<Vec<RecordBatch>> = bounds
+            .windows(2)
+            .map(|w| vec![table.slice(w[0], w[1] - w[0])])
+            .collect();
+        let index = VortexZoneBloomIndex::try_from_file_batches(
+            &schema(),
+            &ranges,
+            &[1],
+            ZONE_ROWS as u64,
+            0.001,
+        )
+        .map_err(|e| vortex_err!("{e}"))?;
+        Ok(Arc::new(index.with_io_roi_gate(false)))
+    }
+
     async fn oracle(&self, sql: &str, dim: Option<&RecordBatch>) -> VortexResult<Vec<String>> {
         let ctx = SessionContext::new();
         let facts = MemTable::try_new(schema(), vec![self.batches.clone()])
@@ -399,21 +424,7 @@ async fn sorted_probe_runs_per_file() -> VortexResult<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn bloom_index_by_row_range() -> VortexResult<()> {
     let fixture = Fixture::new().await?;
-    let index = Arc::new(
-        VortexZoneBloomIndex::try_from_file_batches(
-            &schema(),
-            &fixture
-                .batches
-                .iter()
-                .map(|batch| vec![batch.clone()])
-                .collect::<Vec<_>>(),
-            &[1],
-            ZONE_ROWS as u64,
-            0.001,
-        )
-        .map_err(|e| vortex_err!("{e}"))?
-        .with_io_roi_gate(false),
-    );
+    let index = fixture.bloom_index(&[ROWS])?;
     // Two keys in the second file's fourth zone, one in no file.
     let (a, b) = (hash(ROWS + 3_100), hash(ROWS + 3_200));
     let sql = format!("SELECT k, h FROM t WHERE h IN ({a}, {b}, 7) ORDER BY k");
@@ -451,6 +462,32 @@ async fn bloom_index_by_row_range() -> VortexResult<()> {
         pruned.push(telemetry.zones_pruned_by_index);
     }
     vortex_ensure!(pruned[0] == pruned[1], "{pruned:?}");
+    Ok(())
+}
+
+/// A bloom index whose ranges straddle the files serves each file from every range it overlaps:
+/// the first file spans the first two ranges, the second file the last two.
+#[tokio::test(flavor = "multi_thread")]
+async fn bloom_index_ranges_need_not_match_files() -> VortexResult<()> {
+    let fixture = Fixture::new().await?;
+    let index = fixture.bloom_index(&[ROWS / 2, ROWS * 3 / 2])?;
+    // One key in each of the second file's ranges, one in no file.
+    let (a, b) = (hash(ROWS + 3_100), hash(ROWS + 6_000));
+    let sql = format!("SELECT k, h FROM t WHERE h IN ({a}, {b}, 7) ORDER BY k");
+    let expected = fixture.oracle(&sql, None).await?;
+    vortex_ensure!(expected.len() == 2, "{expected:?}");
+    let config = ScandalTableConfig::new().with_vortex_bloom_index(index);
+    let planned = Planned::new(fixture.iceberg(config).await?, &sql, None).await?;
+    let actual = planned.rows().await?;
+    vortex_ensure!(actual == expected, "{actual:?} != {expected:?}");
+    let telemetry = planned
+        .nodes::<ScandalExec>()
+        .first()
+        .and_then(|scan| scan.runtime_bloom())
+        .map(|bloom| bloom.telemetry())
+        .unwrap_or_default();
+    // Fourteen of the sixteen zones hold neither key, on both sides of every range boundary.
+    vortex_ensure!(telemetry.zones_pruned_by_index >= 13, "{telemetry:?}");
     Ok(())
 }
 
@@ -531,21 +568,7 @@ async fn deletion_vectors_keep_row_addressed_features_off() -> VortexResult<()> 
 #[tokio::test(flavor = "multi_thread")]
 async fn manifest_pruned_files_keep_their_rows() -> VortexResult<()> {
     let fixture = Fixture::new().await?;
-    let index = Arc::new(
-        VortexZoneBloomIndex::try_from_file_batches(
-            &schema(),
-            &fixture
-                .batches
-                .iter()
-                .map(|batch| vec![batch.clone()])
-                .collect::<Vec<_>>(),
-            &[1],
-            ZONE_ROWS as u64,
-            0.001,
-        )
-        .map_err(|e| vortex_err!("{e}"))?
-        .with_io_roi_gate(false),
-    );
+    let index = fixture.bloom_index(&[ROWS])?;
     let (a, b) = (hash(ROWS + 3_100), hash(ROWS + 3_200));
     let bloom = format!("SELECT k, h FROM t WHERE k >= {ROWS} AND h IN ({a}, {b}, 7) ORDER BY k");
     let expected = fixture.oracle(&bloom, None).await?;
