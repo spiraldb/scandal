@@ -3,6 +3,9 @@
 #[path = "evidence/conjuncts.rs"]
 mod conjuncts;
 
+#[path = "evidence/frontier.rs"]
+mod frontier;
+
 use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
@@ -203,10 +206,10 @@ async fn drive(
     }
 }
 
-fn run_trace(
+fn run_trace<T: Send + 'static>(
     host: Host,
-    task: impl Future<Output = VortexResult<Trace>> + Send + 'static,
-) -> VortexResult<Trace> {
+    task: impl Future<Output = VortexResult<T>> + Send + 'static,
+) -> VortexResult<T> {
     match host {
         Host::Fixed => thread::spawn(move || run_fixed(task))
             .join()

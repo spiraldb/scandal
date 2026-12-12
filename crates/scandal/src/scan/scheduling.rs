@@ -2,6 +2,8 @@
 //! index leaves the same compiled predicate for encoded or residual execution.
 
 mod acquisition;
+pub(super) use acquisition::BindingTrace;
+pub(super) mod observe;
 pub(super) mod turn;
 
 use super::EvidencePolicy;
@@ -21,13 +23,14 @@ pub(super) struct Opportunity {
     pub profile: ObjectLatencyProfile,
     pub independent_work: bool,
     pub overlap: Option<IoRequest>,
+    pub probe_headroom: Option<usize>,
 }
 
 /// A pending probe needs an I/O-capable slot. In-memory probes run inline
 /// unless the source itself yields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum IndexAction {
-    Skip(IndexSkip),
+pub enum EvidenceAction {
+    Skip(EvidenceSkip),
     Probe,
     Defer { estimated_bytes: usize },
 }
@@ -35,15 +38,16 @@ pub(super) enum IndexAction {
 /// A declined probe keeps the predicate as a residual. Reasons are stable
 /// across inline and deferred execution, including in decision replay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum IndexSkip {
+pub enum EvidenceSkip {
     Unavailable,
     UnknownLeafSize,
     TooManyBytes,
     ExtraRoundTrip,
     Bypassed,
+    CheaperAlternative,
 }
 
-impl IndexAction {
+impl EvidenceAction {
     pub(super) fn should_probe(self) -> bool {
         !matches!(self, Self::Skip(_))
     }
@@ -57,13 +61,14 @@ pub(super) enum IndexProbe {
 
 #[derive(Clone, Debug)]
 pub(super) struct EvidencePlan {
+    pub(super) decision_id: u64,
     pub(super) falsify: Option<Arc<CompiledProof>>,
     pub(super) satisfy: Option<Arc<CompiledProof>>,
     pub(super) strength: ProofStrength,
     pub(super) index: Option<IndexProbe>,
-    pub(super) deferred_bytes: Option<usize>,
-    /// The zone table is shared by all selected proofs on this source.
-    pub(super) zone_bytes: usize,
+    index_bytes: Option<usize>,
+    /// A single cold zone table serves every selected proof on this source.
+    zone_bytes: Option<usize>,
     /// Cold work can lose its benefit after an earlier acquisition completes.
     pub(super) opportunity: Option<Opportunity>,
 }
@@ -71,7 +76,7 @@ pub(super) struct EvidencePlan {
 impl EvidenceBinding {
     pub(super) fn evaluate(
         self,
-        action: IndexAction,
+        action: EvidenceAction,
         prepared: Option<Arc<dyn PreparedIndex>>,
     ) -> EvidencePlan {
         let index = action.should_probe().then(|| match prepared {
@@ -79,14 +84,15 @@ impl EvidenceBinding {
             None => IndexProbe::Direct(self.predicate),
         });
         EvidencePlan {
+            decision_id: 0,
             falsify: self.falsify,
             satisfy: self.satisfy,
             strength: self.strength,
             index,
-            zone_bytes: 0,
+            zone_bytes: None,
             opportunity: None,
-            deferred_bytes: match action {
-                IndexAction::Defer { estimated_bytes } => Some(estimated_bytes),
+            index_bytes: match action {
+                EvidenceAction::Defer { estimated_bytes } => Some(estimated_bytes),
                 _ => None,
             },
         }
@@ -107,12 +113,10 @@ impl EvidenceQueue {
         if plan.index.is_none() && plan.falsify.is_none() && plan.satisfy.is_none() {
             return;
         }
-        self.shared = self.shared.max(plan.zone_bytes);
-        self.probes = self.probes.saturating_add(
-            plan.deferred_bytes
-                .unwrap_or_default()
-                .saturating_sub(plan.zone_bytes),
-        );
+        self.shared = self.shared.max(plan.zone_bytes.unwrap_or_default());
+        self.probes = self
+            .probes
+            .saturating_add(plan.index_bytes.unwrap_or_default());
         self.entries.push((idx, plan));
     }
 
@@ -125,48 +129,88 @@ impl EvidenceQueue {
     }
 
     pub(super) fn into_ordered(mut self) -> Vec<(usize, EvidencePlan)> {
-        self.entries.sort_by_key(|(_, plan)| plan.deferred_bytes);
+        self.entries.sort_by_key(|(_, plan)| plan.deferred_bytes());
         self.entries
     }
 }
 
 impl EvidencePlan {
+    pub(super) fn deferred_bytes(&self) -> Option<usize> {
+        match (self.zone_bytes, self.index_bytes) {
+            (Some(zone), Some(index)) => Some(zone.saturating_add(index)),
+            (zone, index) => zone.or(index),
+        }
+    }
+
     /// Called only before an unissued operation. A probe already in flight
     /// retains its session and completes normally.
-    pub(super) fn still_useful(
-        &self,
+    pub(super) fn reprice(
+        &mut self,
         scheduler: &crate::io::IoScheduler,
-        zone_cost: impl FnOnce() -> EvidenceCost,
+        source: &dyn crate::plan::EvidenceSource,
+        peers: Option<usize>,
+        observer: Option<&observe::Observer>,
     ) -> bool {
-        let (Some(mut offer), Some(estimated_bytes)) = (self.opportunity, self.deferred_bytes)
+        let (Some(mut offer), Some(estimated_bytes)) = (self.opportunity, self.deferred_bytes())
         else {
             return true;
         };
-        // A preceding proof may have materialized the shared zone table.
-        // Reuse it even if a racing data read is now committed.
-        if (self.falsify.is_some() || self.satisfy.is_some())
-            && zone_cost() == EvidenceCost::InMemory
-        {
-            return true;
-        }
         if offer.policy != EvidencePolicy::Adaptive {
             return true;
         }
-        if let Some(request) = offer.overlap {
-            if scheduler.read_is_committed(request) {
-                offer.cold_bytes = offer
-                    .cold_bytes
-                    .saturating_sub(request.target.read.len() as u64);
-                offer.overlap = None;
-            } else if scheduler.prefetch_headroom_bytes() < request.target.read.len()
-                || scheduler.in_flight_reads() >= scheduler.limits().concurrency
-            {
-                offer.overlap = None;
+        // The preceding operation may have populated a shared zone table
+        // or index. Prepared handles own their original price.
+        // Adaptive chooses at most one cold operation. Resident proofs can
+        // still yield while an unrelated index remains cold.
+        let zones = self.zone_bytes.is_some();
+        let cost = if zones {
+            Some(source.zone_stat_cost())
+        } else if let Some(IndexProbe::Direct(predicate)) = &self.index {
+            source.index_cost(predicate)
+        } else {
+            Some(EvidenceCost::IoIndex { estimated_bytes })
+        };
+        if let Some(request) = offer.overlap
+            && scheduler.read_is_committed(request)
+        {
+            offer.cold_bytes = offer
+                .cold_bytes
+                .saturating_sub(request.target.read.len() as u64);
+            offer.overlap = None;
+        }
+        offer.price_race(scheduler, peers);
+        offer.independent_work = scheduler.has_formable_io() || scheduler.in_flight_reads() > 0;
+        let action = EvidenceAction::choose(cost, || offer);
+        if let Some(observer) = observer {
+            observer.emit(observe::EvidenceEvent::Repriced {
+                id: self.decision_id,
+                price: offer.into(),
+                cost,
+                zones,
+                action,
+            });
+        }
+        let bytes = if zones {
+            &mut self.zone_bytes
+        } else {
+            &mut self.index_bytes
+        };
+        if let EvidenceAction::Defer { estimated_bytes } = action {
+            *bytes = Some(estimated_bytes);
+            self.opportunity = Some(offer);
+        } else {
+            *bytes = None;
+            self.opportunity = None;
+        }
+        if !action.should_probe() {
+            if zones {
+                self.falsify = None;
+                self.satisfy = None;
+            } else {
+                self.index = None;
             }
         }
-        offer.independent_work = scheduler.has_formable_io() || scheduler.in_flight_reads() > 0;
-        IndexAction::choose(Some(EvidenceCost::IoIndex { estimated_bytes }), || offer)
-            .should_probe()
+        self.index.is_some() || self.falsify.is_some() || self.satisfy.is_some()
     }
 }
 
@@ -183,7 +227,35 @@ impl Opportunity {
             },
             independent_work: false,
             overlap: None,
+            probe_headroom: Some(usize::MAX),
         }
+    }
+
+    /// Exact read identity survives changes to admission. Charge both reads
+    /// before using overlap to justify an otherwise serial metadata lookup.
+    pub(super) fn price_race(&mut self, scheduler: &crate::io::IoScheduler, peers: Option<usize>) {
+        self.probe_headroom = self.overlap.and_then(|request| {
+            let peers = peers?;
+            let bytes = request.target.read.len();
+            let profile = scheduler.latency_profile(request.target.object)?;
+            self.profile = profile;
+            let slots = scheduler
+                .limits()
+                .concurrency
+                .saturating_sub(scheduler.in_flight_reads());
+            if slots < 2
+                || !profile.is_high_latency()
+                || bytes as u64 > Self::round_trip_bytes(profile)
+            {
+                return None;
+            }
+            (scheduler.prefetch_headroom_bytes() / peers).checked_sub(bytes)
+        });
+    }
+
+    pub(super) fn race(&self, estimated_bytes: usize) -> Option<IoRequest> {
+        (self.policy == EvidencePolicy::Adaptive && estimated_bytes <= self.probe_headroom?)
+            .then_some(self.overlap?)
     }
 
     pub(super) fn round_trip_bytes(profile: ObjectLatencyProfile) -> u64 {
@@ -192,29 +264,29 @@ impl Opportunity {
     }
 }
 
-impl IndexAction {
+impl EvidenceAction {
     pub(super) fn choose(
         cost: Option<EvidenceCost>,
         opportunity: impl FnOnce() -> Opportunity,
     ) -> Self {
         let estimated_bytes = match cost {
-            None => return Self::Skip(IndexSkip::Unavailable),
+            None => return Self::Skip(EvidenceSkip::Unavailable),
             Some(EvidenceCost::InMemory) => return Self::Probe,
             Some(EvidenceCost::IoIndex { estimated_bytes }) => estimated_bytes,
         };
         let offer = opportunity();
         match offer.policy {
             EvidencePolicy::AlwaysWait => return Self::Defer { estimated_bytes },
-            EvidencePolicy::AlwaysRead => return Self::Skip(IndexSkip::Bypassed),
+            EvidencePolicy::AlwaysRead => return Self::Skip(EvidenceSkip::Bypassed),
             EvidencePolicy::Adaptive => {}
         }
         let bytes = offer.cold_bytes;
         if bytes == 0 {
-            return Self::Skip(IndexSkip::UnknownLeafSize);
+            return Self::Skip(EvidenceSkip::UnknownLeafSize);
         }
         // A conservative prior until a source has measured rejection rates.
         if estimated_bytes as u64 > bytes / 5 {
-            return Self::Skip(IndexSkip::TooManyBytes);
+            return Self::Skip(EvidenceSkip::TooManyBytes);
         }
         // A remote probe costs another TTFB on the critical path unless
         // useful work can hide it or a bounded filter read can race it.
@@ -222,10 +294,10 @@ impl IndexAction {
         // (1 MiB at the default 50 ms / 100 MiB/s backend profile).
         if offer.profile.is_high_latency()
             && !offer.independent_work
-            && offer.overlap.is_none()
+            && offer.race(estimated_bytes).is_none()
             && bytes < Opportunity::round_trip_bytes(offer.profile) / 5
         {
-            return Self::Skip(IndexSkip::ExtraRoundTrip);
+            return Self::Skip(EvidenceSkip::ExtraRoundTrip);
         }
         Self::Defer { estimated_bytes }
     }
@@ -239,7 +311,7 @@ mod tests {
     #[test]
     fn overlapping_read_or_useful_work_changes_the_same_remote_decision() {
         let pick = |offer| {
-            IndexAction::choose(
+            EvidenceAction::choose(
                 Some(EvidenceCost::IoIndex {
                     estimated_bytes: 32,
                 }),
@@ -247,7 +319,10 @@ mod tests {
             )
         };
         let mut offer = Opportunity::test(4096, true);
-        assert_eq!(pick(offer), IndexAction::Skip(IndexSkip::ExtraRoundTrip));
+        assert_eq!(
+            pick(offer),
+            EvidenceAction::Skip(EvidenceSkip::ExtraRoundTrip)
+        );
         offer.independent_work = true;
         assert!(pick(offer).should_probe());
         offer.independent_work = false;
@@ -264,8 +339,8 @@ mod tests {
         offer.policy = EvidencePolicy::AlwaysRead;
         assert!(!pick(offer).should_probe());
         assert_eq!(
-            IndexAction::choose(Some(EvidenceCost::InMemory), || unreachable!()),
-            IndexAction::Probe
+            EvidenceAction::choose(Some(EvidenceCost::InMemory), || unreachable!()),
+            EvidenceAction::Probe
         );
     }
 }

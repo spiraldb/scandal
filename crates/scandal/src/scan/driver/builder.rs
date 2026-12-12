@@ -1,6 +1,8 @@
 //! Execution binding. Only a finalized set of options can seed the frontier.
 
+use crate::scan::EvidenceEvent;
 use crate::scan::agg::PartialWindow;
+use crate::scan::scheduling::observe::Observer;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -194,6 +196,17 @@ impl ScanBuilder {
     /// Share learned predicate costs across scans.
     pub fn with_ewma(mut self, ewma: Arc<ConjunctEwmaTable>) -> Self {
         self.config.ewma = Some(ewma);
+        self
+    }
+
+    /// Observe evidence pricing and execution for this scan. The callback
+    /// runs inline on workers, potentially concurrently. Keep it nonblocking.
+    /// The host observes physical dispatch separately through the scheduler.
+    pub fn with_evidence_observer(
+        mut self,
+        sink: impl Fn(EvidenceEvent) + Send + Sync + 'static,
+    ) -> Self {
+        self.config.observer = Some(Observer::new(sink));
         self
     }
 

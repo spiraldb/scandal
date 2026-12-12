@@ -19,9 +19,11 @@ use crate::scan::steal::StealPool;
 use crate::scan::worker::SharedDictFilterCache;
 
 use super::{OutputControl, ScanOptions};
+use crate::scan::scheduling::observe::Observer;
 
 #[derive(Debug, Default)]
 pub(super) struct WorkConfig {
+    pub(super) observer: Option<Arc<Observer>>,
     pub(super) object_binding: Option<Arc<dyn ObjectBinding>>,
     pub(super) options: ScanOptions,
     pub(super) session: Option<VortexSession>,
@@ -30,6 +32,7 @@ pub(super) struct WorkConfig {
 }
 
 pub(in crate::scan) struct Work {
+    pub(in crate::scan) observer: Option<Arc<Observer>>,
     pub(in crate::scan) partials: Option<Arc<PartialWindow>>,
     pub(in crate::scan) binding_error: Option<&'static str>,
     pub(in crate::scan) frontier: Arc<Frontier>,
@@ -81,6 +84,7 @@ impl Work {
         });
         let options = config.options;
         Self {
+            observer: config.observer,
             partials: None,
             binding_error,
             frontier,

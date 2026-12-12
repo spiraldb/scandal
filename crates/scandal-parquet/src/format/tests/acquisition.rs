@@ -29,6 +29,7 @@ use crate::tests::run_sans_io;
 use crate::{ParquetMetadataLoader, ParquetSession};
 
 mod deletes;
+mod frontier;
 mod ordered;
 
 const PROBE: u64 = (1 << 63) + 10_005;
@@ -78,6 +79,7 @@ struct Trace {
     payload: Vec<u64>,
     reads: Vec<Range<u64>>,
     rounds: usize,
+    before_first_completion: usize,
 }
 
 impl Trace {
@@ -85,6 +87,16 @@ impl Trace {
         scan: &Scan,
         object: ObjectId,
         bytes: Bytes,
+        dispatched: impl FnMut(Range<u64>),
+    ) -> VortexResult<Self> {
+        Self::drive_timed(scan, object, bytes, false, dispatched)
+    }
+
+    fn drive_timed(
+        scan: &Scan,
+        object: ObjectId,
+        bytes: Bytes,
+        delay_first: bool,
         mut dispatched: impl FnMut(Range<u64>),
     ) -> VortexResult<Self> {
         let driver = MemoryObjectDriver::new();
@@ -94,7 +106,7 @@ impl Trace {
         let mut trace = Self::default();
         let mut reads = Vec::new();
         for _ in 0..1024 {
-            match worker.step()? {
+            let mut repoll = match worker.step()? {
                 Progress::Batch(batch) => {
                     let fields = batch.execute::<StructArray>(&mut ctx)?;
                     let values = fields
@@ -102,12 +114,32 @@ impl Trace {
                         .clone()
                         .execute::<PrimitiveArray>(&mut ctx)?;
                     trace.payload.extend_from_slice(values.as_slice::<u64>());
+                    true
                 }
                 Progress::Done => return Ok(trace),
-                Progress::Blocked(_) | Progress::Yield => {}
-            }
+                Progress::Blocked(waiter) => waiter.has_advanced(),
+                Progress::Yield => true,
+            };
             scan.scheduler().take_reads(32, &mut reads);
             trace.rounds += usize::from(!reads.is_empty());
+            if trace.reads.is_empty() && !reads.is_empty() {
+                if delay_first {
+                    // Allow an idle turn to arm speculation and one to issue it.
+                    for _ in 0..2 {
+                        if !repoll {
+                            break;
+                        }
+                        repoll = match worker.step()? {
+                            Progress::Blocked(waiter) => waiter.has_advanced(),
+                            Progress::Yield => true,
+                            _ => vortex_bail!("unexpected output before completing the first read"),
+                        };
+                        let extra = scan.scheduler().take_reads(32, &mut reads);
+                        trace.rounds += usize::from(extra > 0);
+                    }
+                }
+                trace.before_first_completion = reads.len();
+            }
             for read in reads.drain(..) {
                 assert_eq!(read.object, object);
                 let ByteRead::Range { offset, len, .. } = read.read else {
@@ -130,6 +162,10 @@ impl Trace {
         self.reads
             .iter()
             .any(|r| r.start < range.end && range.start < r.end)
+    }
+
+    fn bytes(&self) -> u64 {
+        self.reads.iter().map(|r| r.end - r.start).sum()
     }
 
     fn check_reads(&self, metadata: &ParquetMetaData, wait: bool) -> VortexResult<()> {
@@ -179,6 +215,14 @@ fn cold_file(
     bytes: &Bytes,
     profile: ObjectLatencyProfile,
 ) -> VortexResult<(Arc<IoScheduler>, ObjectId, ParquetFile)> {
+    open_file(bytes, profile, false)
+}
+
+fn open_file(
+    bytes: &Bytes,
+    profile: ObjectLatencyProfile,
+    resident: bool,
+) -> VortexResult<(Arc<IoScheduler>, ObjectId, ParquetFile)> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let len = u64::try_from(bytes.len())?;
     let spec = ObjectSpec::new(ObjectIdentity::unique("cold.parquet"), 16, None, Some(len))
@@ -190,16 +234,22 @@ fn cold_file(
     let loader = ParquetMetadataLoader::new(object, len).with_tail_prefetch(0);
     let (metadata, _, _) = run_sans_io(&scheduler, bytes, loader.load_footer(&mut io))?;
     assert!(metadata.page_index().is_none());
-    let file = ParquetFile::new(
-        spec,
-        metadata,
-        len,
-        ParquetSession::new(),
-        PageIndexes::Leaves {
+    let (metadata, indexes) = if resident {
+        let groups = (0..metadata.num_row_groups()).collect::<Vec<_>>();
+        let columns =
+            (0..metadata.file_metadata().schema_descr().num_columns()).collect::<Vec<_>>();
+        let load = loader.load_page_indexes(metadata, &groups, &columns, &columns, &mut io);
+        let (loaded, _, _) = run_sans_io(&scheduler, bytes, load)?;
+        assert!(loaded.page_index().is_some());
+        (loaded, PageIndexes::All)
+    } else {
+        let indexes = PageIndexes::Leaves {
             resident: Vec::new(),
             tail: None,
-        },
-    )?;
+        };
+        (metadata, indexes)
+    };
+    let file = ParquetFile::new(spec, metadata, len, ParquetSession::new(), indexes)?;
     Ok((scheduler, object, file))
 }
 
@@ -241,7 +291,7 @@ fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<()>
         "{policy:?} counters={count} dispatches={} requests={} bytes={}",
         trace.rounds,
         trace.reads.len(),
-        trace.reads.iter().map(|r| r.end - r.start).sum::<u64>()
+        trace.bytes()
     );
     let wait = policy == EvidencePolicy::AlwaysWait;
     trace.check_reads(metadata, wait)?;
