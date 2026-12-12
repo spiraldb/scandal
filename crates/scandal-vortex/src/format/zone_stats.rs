@@ -70,6 +70,23 @@ impl VortexZoneStatEntry {
         }
     }
 
+    /// A strict slice retains pruning bounds but cannot reuse a stored whole-zone sum.
+    pub(super) fn project_to_subrange(&self, rows: u64, parent_rows: u64) -> Self {
+        if rows == parent_rows {
+            return self.clone();
+        }
+        let zone_stats = self.zone_stats.project_to_subrange(rows, parent_rows);
+        Self {
+            min: self.min.clone(),
+            max: self.max.clone(),
+            sum: None,
+            null_count: zone_stats.null_count,
+            has_nan: self.has_nan,
+            zone_stats,
+            is_sorted: self.is_sorted,
+        }
+    }
+
     /// The statistics of the union of `zones`, or `None` when `zones` is empty.
     ///
     /// A bound survives only when every zone has one of a comparable kind; sums do not survive.

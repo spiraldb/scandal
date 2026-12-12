@@ -14,7 +14,7 @@ use roaring::RoaringTreemap;
 use rustc_hash::FxHashMap;
 use scandal::compile::{Blueprint, ZoneStats};
 use scandal::format::FilePlan;
-use scandal::format::{FileFormat, ScanRequest, ZoneGrain};
+use scandal::format::{FileFormat, ScanNeeds, ScanRequest, ZoneGrain};
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
@@ -381,6 +381,75 @@ fn puffin_dv_file_still_prunes_row_groups() -> VortexResult<()> {
 }
 
 #[test]
+fn count_star_observes_puffin_deletes_under_row_group_evidence() -> VortexResult<()> {
+    let format = parquet();
+    let bytes = data_file()?;
+    let dtype = table_dtype(&format, &bytes)?;
+    let deleted = RoaringTreemap::from_iter([1_u64, 2, 250, 499, 500, 750, 999]);
+    let dv = Bytes::from(PuffinDv::encode(&deleted)?);
+    let object = ObjectSpec::new(
+        ObjectIdentity::versioned("s3://tbl/dv.puffin", "v1"),
+        4,
+        None,
+        None,
+    );
+    let location = PuffinDvLocation {
+        object: object.clone(),
+        offset: 0,
+        length: u32::try_from(dv.len()).map_err(|e| vortex_err!("{e}"))?,
+    };
+    for (lazy, external) in [(true, false), (false, false), (true, true)] {
+        let mut store = Store::new();
+        store.put(data_spec(&bytes), bytes.clone());
+        let dv_obj = store.put(object.clone(), dv.clone());
+        let file = IcebergDataFile::new(
+            data_spec(&bytes),
+            manifest().with_deletes(IcebergDeletes::PuffinDv(location.clone())),
+            dtype.clone(),
+            Arc::clone(&format),
+        );
+        let mut request = ScanRequest::new(Arc::new(Blueprint::compile_aggregates(
+            None,
+            vec![AggRequest::row_count()],
+        )));
+        let plan = if external {
+            let root = store.open(format.as_ref(), &data_spec(&bytes))?;
+            request = request.with_deletes(Arc::new(PosDeleteSource::lazy_sorted(
+                deleted.iter().collect(),
+                Arc::new(AtomicUsize::new(0)),
+            )));
+            Arc::new(Plan::Lazy(root))
+        } else if lazy {
+            Arc::new(Plan::Lazy(Arc::new(file)))
+        } else {
+            store.plan(&file, &request)?.plan
+        };
+        let scan = Scan::open_with_scheduler(
+            plan,
+            request,
+            Arc::clone(&store.scheduler),
+            OrderMode::Unordered,
+        );
+        let mut worker = scan.worker();
+        loop {
+            match worker.step()? {
+                Progress::Done => break,
+                Progress::Blocked(_) | Progress::Yield => store.pump(),
+                Progress::Batch(_) => vortex_bail!("unexpected batch in aggregate scan"),
+            }
+        }
+        let count = worker.take_agg_state().finish()?;
+        assert_eq!(
+            count,
+            vec![Scalar::from(993_u64)],
+            "lazy = {lazy}, external = {external}"
+        );
+        assert_eq!(store.gets(dv_obj), usize::from(!external));
+    }
+    Ok(())
+}
+
+#[test]
 fn positional_deletes_match_brute_force() -> VortexResult<()> {
     let format = parquet();
     let bytes = data_file()?;
@@ -454,6 +523,84 @@ fn summarize_answers_from_the_manifest_and_only_bounds_under_deletes() -> Vortex
         ask(&deleted, lower())?,
         Some(Scalar::from(0_i64).into_nullable())
     );
+    Ok(())
+}
+
+/// Physical addresses can jump over entire files and repeated empty extents. Only the
+/// distinct files holding winners should incur footer reads, in table order.
+#[test]
+fn table_expands_only_addressed_files() -> VortexResult<()> {
+    let format = parquet();
+    let bytes = data_file()?;
+    let dtype = table_dtype(&format, &bytes)?;
+    let n = ROWS as u64;
+    let mut store = Store::new();
+    let mut objects = Vec::new();
+    let mut files = Vec::new();
+    for i in 0..10_000 {
+        let count = if matches!(i, 0 | 9996 | 9997 | 9999) {
+            0
+        } else {
+            n
+        };
+        let spec = ObjectSpec::new(
+            ObjectIdentity::versioned(format!("s3://tbl/data/{i}.parquet"), "v1"),
+            16,
+            None,
+            Some(bytes.len() as u64),
+        );
+        // Unselected files have no transport route. An eager open must fail.
+        if matches!(i, 1 | 9998) {
+            objects.push(store.put(spec.clone(), bytes.clone()));
+        }
+        files.push(Arc::new(IcebergDataFile::new(
+            spec,
+            IcebergManifestEntry::new(count),
+            dtype.clone(),
+            Arc::clone(&format),
+        )));
+    }
+    let table = IcebergTable::new(dtype.clone(), files);
+    assert!(table.locate_rows(&[0, 9996 * n]).is_none());
+    let plan = Arc::new(Plan::Lazy(Arc::new(table)));
+    let request =
+        ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None))).with_needs(ScanNeeds {
+            row_address: true,
+            ..ScanNeeds::default()
+        });
+    let scheduler = Arc::clone(&store.scheduler);
+    let scope = scheduler.scope();
+    let mut session = scheduler.session(&scope);
+    let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
+    let last = 9995 * n;
+    let winners = [
+        last,
+        n - 1,
+        last,
+        0,
+        last + n - 1,
+        1,
+        last + 2,
+        2,
+        last + 3,
+        3,
+    ];
+    let parts = drive(
+        &scheduler,
+        &mut store.objects,
+        plan.expand_addressed_parts(&winners, &request, &mut io, 2)
+            .boxed(),
+    )??;
+    assert_eq!(
+        parts
+            .into_iter()
+            .map(|part| (part.rows, part.plan.row_count()))
+            .collect::<Vec<_>>(),
+        [(0..n, n), (last..last + n, n)]
+    );
+    for object in objects {
+        assert!(store.gets(object) > 0);
+    }
     Ok(())
 }
 

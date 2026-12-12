@@ -43,16 +43,18 @@ impl Worker {
         self
     }
 
+    pub(super) fn is_lazy_root(&self, lazy: &Arc<dyn LazyNode>) -> bool {
+        self.root
+            .as_ref()
+            .is_some_and(|root| std::ptr::addr_eq(Arc::as_ptr(root), Arc::as_ptr(lazy)))
+    }
+
     pub(super) fn spawn_lazy_task(
         &self,
         lazy: Arc<dyn LazyNode>,
         query: Arc<ScanQuery>,
     ) -> PinnedNodeFuture<dyn LazyNode, Arc<ScanRequest>, VortexResult<Arc<Plan>>> {
-        let is_root = self
-            .root
-            .as_ref()
-            .is_some_and(|root| std::ptr::addr_eq(Arc::as_ptr(root), Arc::as_ptr(&lazy)));
-        let request = if is_root {
+        let request = if self.is_lazy_root(&lazy) {
             (*self.request).clone().with_scan_query(query)
         } else {
             self.request.below(query)

@@ -20,7 +20,7 @@ const EXPAND_CONCURRENCY: usize = 16;
 /// It answers from the manifests alone: whole-table aggregates combine the files', and its
 /// zones at [`ZoneGrain::Reorderable`] are its files, each answered from its manifest bounds.
 /// Its rows are one domain, each file at the prefix sum of the manifests' record counts, and a
-/// host addresses them only through [`LazyNode::expand_parts`]: its files stay its own.
+/// host addresses them through [`LazyNode::expand_parts`] or [`LazyNode::locate_rows`]: its files stay its own.
 /// Expanding it drops the files the manifests prove the request's conjuncts false for, at no
 /// reads (neither their footers nor their deletes), and expands the rest through their own
 /// formats with their own deletes.
@@ -29,6 +29,8 @@ pub struct IcebergTable {
     dtype: DType,
     files: Arc<Plan>,
     data_files: Vec<Arc<IcebergDataFile>>,
+    /// Exclusive physical end of each file, including empty files and deleted rows.
+    file_ends: Vec<u64>,
 }
 
 impl IcebergTable {
@@ -39,8 +41,16 @@ impl IcebergTable {
             .iter()
             .map(|file| Arc::new(Plan::Lazy(Arc::clone(file) as Arc<dyn LazyNode>)))
             .collect();
+        let mut row_count = 0_u64;
+        let file_ends = children
+            .iter()
+            .map(|child| {
+                row_count += child.row_count();
+                row_count
+            })
+            .collect();
         let plan = Arc::new(Plan::Concat {
-            row_count: children.iter().map(|child| child.row_count()).sum(),
+            row_count,
             dtype: dtype.clone(),
             children,
         });
@@ -48,6 +58,7 @@ impl IcebergTable {
             dtype,
             files: plan,
             data_files: files,
+            file_ends,
         }
     }
 
@@ -105,6 +116,36 @@ impl LazyNode for IcebergTable {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.plan(request, io).boxed()
+    }
+
+    fn locate_rows(&self, rows: &[u64]) -> Option<Vec<PlanPart>> {
+        let Plan::Concat { children, .. } = self.files.as_ref() else {
+            return None;
+        };
+        let mut indices = Vec::with_capacity(rows.len());
+        for &row in rows {
+            // Equal ends belong to empty files or to the preceding file at a boundary.
+            let index = self.file_ends.partition_point(|&end| end <= row);
+            if index == self.file_ends.len() {
+                return None;
+            }
+            indices.push(index);
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        Some(
+            indices
+                .into_iter()
+                .map(|index| {
+                    let end = self.file_ends[index];
+                    let plan = Arc::clone(&children[index]);
+                    PlanPart {
+                        rows: end - plan.row_count()..end,
+                        plan,
+                    }
+                })
+                .collect(),
+        )
     }
 
     fn expand_parts<'a>(
