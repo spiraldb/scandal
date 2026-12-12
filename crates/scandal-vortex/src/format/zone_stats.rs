@@ -11,6 +11,8 @@ use scandal::plan::{
     AggRequest, AggregateFnRef, EvidenceSource, Field, FieldId, FieldMaskOps, IoCx, ZoneBounds,
     ZoneMask,
 };
+use vortex_array::aggregate_fn::AggregateFnVTableExt as _;
+use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::aggregate_fn::fns::{sum::Sum, sum_v2::SumV2};
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -36,6 +38,8 @@ pub struct VortexZoneStatEntry {
     pub has_nan: bool,
     /// The same bounds as [`ZoneStats`], with signed zeros widened and truncation tracked.
     pub zone_stats: ZoneStats,
+    /// Rows inside the zone are proven sorted ascending.
+    pub is_sorted: bool,
 }
 
 /// Decoded zone statistics per column: `(zone_len, entries)`, or `None` when the column has no
@@ -59,6 +63,7 @@ impl VortexZoneStatEntry {
                 nan_count: None,
                 is_exact: false,
             },
+            is_sorted: false,
         }
     }
 
@@ -101,6 +106,7 @@ impl VortexZoneStatEntry {
             null_count,
             has_nan: any_nan,
             zone_stats,
+            is_sorted: false,
         })
     }
 
@@ -116,6 +122,15 @@ impl VortexZoneStatEntry {
         let sum_c = canonical_stat(stats, Stat::Sum, ctx)?;
         let nc_c = canonical_stat(stats, Stat::NullCount, ctx)?;
         let nan_c = canonical_stat(stats, Stat::NaNCount, ctx)?;
+        let is_sorted = |strict| IsSorted.bind(IsSortedOptions { strict }).to_string();
+        let sorted_c = match canonical_field(stats, &is_sorted(false), ctx)? {
+            Some(c) => Some(c),
+            None => canonical_field(stats, Stat::IsSorted.name(), ctx)?,
+        };
+        let strict_c = match canonical_field(stats, &is_sorted(true), ctx)? {
+            Some(c) => Some(c),
+            None => canonical_field(stats, Stat::IsStrictSorted.name(), ctx)?,
+        };
         let min_trunc_c =
             canonical_field(stats, vortex_layout::layouts::zoned::MIN_IS_TRUNCATED, ctx)?;
         let max_trunc_c =
@@ -150,6 +165,7 @@ impl VortexZoneStatEntry {
                 Some(0)
             };
             let has_nan = is_float && at(&nan_c, z).and_then(|s| scalar_to_u64(&s)) != Some(0);
+            let is_sorted = proven_sorted(at(&sorted_c, z)) || proven_sorted(at(&strict_c, z));
             let min_widened = lo.as_ref().map(ZoneStats::widen_min_zero);
             let max_widened = hi.as_ref().map(ZoneStats::widen_max_zero);
             let float_zero_widened = is_float && (min_widened != lo || max_widened != hi);
@@ -171,10 +187,23 @@ impl VortexZoneStatEntry {
                 null_count,
                 has_nan,
                 zone_stats,
+                is_sorted,
             });
         }
         Ok(out)
     }
+}
+
+/// Whether an `is_sorted` statistic proves its rows sorted. Zone maps store the aggregate's
+/// partial, a struct whose `is_sorted` field holds the answer; a plain bool is read as is.
+pub(super) fn proven_sorted(entry: Option<Scalar>) -> bool {
+    entry
+        .and_then(|s| match s.as_struct_opt() {
+            Some(partial) => partial.field("is_sorted"),
+            None => Some(s),
+        })
+        .and_then(|s| s.as_bool_opt()?.value())
+        .unwrap_or(false)
 }
 
 /// The extreme of `bounds` in the `keep` direction, or `None` when any bound is missing or of a
@@ -298,7 +327,7 @@ fn canonical_field(
         .transpose()
 }
 
-fn scalar_to_u64(s: &Scalar) -> Option<u64> {
+pub(super) fn scalar_to_u64(s: &Scalar) -> Option<u64> {
     match s.as_primitive_opt()?.pvalue()? {
         PValue::U8(v) => Some(u64::from(v)),
         PValue::U16(v) => Some(u64::from(v)),

@@ -8,7 +8,12 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataBuilder};
 use rustc_hash::FxHashSet;
 use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
-use scandal::format::{FileFormat, FileMetadata, FilePlan, FileScanRequest};
+mod summary;
+mod zones;
+
+use scandal::format::{
+    FileFormat, FileMetadata, FilePlan, FileScanRequest, ZoneAnswers, ZoneGrain,
+};
 use scandal::io::ObjectId;
 use scandal::plan::{AggRequest, ColMask, FieldId, FieldMask, FieldPath, IoCx};
 use vortex_array::dtype::DType;
@@ -305,11 +310,13 @@ impl FileMetadata for ParquetFileMetadata {
     }
 
     fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
-        if request.is_row_count() {
-            request.try_satisfy_from_zone_stats(None, self.row_count, None)
-        } else {
-            None
-        }
+        self.summarize_from_footer(request)
+    }
+
+    fn zone_aggregates(&self, requests: &[AggRequest], grain: ZoneGrain) -> Option<ZoneAnswers> {
+        let col = AggRequest::shared_top_field(requests)?;
+        let dtype = self.column_dtype(col)?;
+        Some(self.column_zones(col, grain)?.answer(requests, &dtype))
     }
 
     fn plan<'a>(

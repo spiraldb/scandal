@@ -2,9 +2,11 @@
 //!
 //! A format crate (`scandal-parquet`, `scandal-vortex`, ...) implements [`FileFormat`]; a host
 //! engine (`scandal-datafusion`, `scandal-duckdb`) only ever talks to these traits. Engine-specific
-//! optimizer rules never inspect a footer: they ask [`FileMetadata`] plan-time questions, posed as
-//! Vortex aggregate functions ([`FileMetadata::summarize`]), and express what they decided as a
-//! [`FileScanRequest`], which the format turns into a [`Plan`].
+//! optimizer rules never inspect a footer: they ask [`FileMetadata`] plan-time questions (whole-file
+//! aggregates through [`FileMetadata::summarize`], per-zone aggregates through
+//! [`FileMetadata::zone_aggregates`], all posed as Vortex aggregate functions) and express what they
+//! decided as a [`FileScanRequest`], which the
+//! format turns into a [`Plan`].
 //!
 //! The lifecycle has two phases:
 //!
@@ -18,6 +20,7 @@
 //! sync ones run inside engine optimizer rules, which cannot wait for I/O.
 
 mod request;
+mod zones;
 
 use std::fmt;
 use std::sync::Arc;
@@ -28,6 +31,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 pub use self::request::{FileScanRequest, OrderedScanHint, ScanHints, ZoneOrderHint};
+pub use self::zones::{FileZone, FileZones, ZoneAnswer, ZoneAnswers, ZoneGrain};
 use crate::io::ObjectId;
 use crate::plan::{AggRequest, IoCx, Plan};
 
@@ -58,6 +62,17 @@ pub trait FileMetadata: Send + Sync + fmt::Debug + 'static {
     /// Answers a whole-file aggregate (`min`, `max`, `null_count`, `count`, ...) from metadata, or
     /// `None` when the metadata cannot answer it exactly.
     fn summarize(&self, request: &AggRequest) -> Option<Scalar>;
+
+    /// Answers `requests` zone by zone at `grain`: each zone's exact result of each request, or
+    /// `None` when the metadata cannot describe every zone.
+    ///
+    /// Every request must aggregate the same top-level column (see
+    /// [`AggRequest::shared_top_field`]); the zones partition that column's rows, and a format
+    /// may partition different columns differently.
+    fn zone_aggregates(&self, requests: &[AggRequest], grain: ZoneGrain) -> Option<ZoneAnswers> {
+        let _ = (requests, grain);
+        None
+    }
 
     /// Plans this query's scan of the file, whose reads go to `object` on `io`'s scheduler.
     fn plan<'a>(

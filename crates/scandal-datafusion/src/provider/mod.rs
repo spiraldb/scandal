@@ -22,7 +22,7 @@ use rustc_hash::FxHashMap;
 use scandal::ScanKvCache;
 use scandal::budget::SegmentBudget;
 use scandal::compile::EvidenceEvaluator;
-use scandal::format::FileMetadata as _;
+use scandal::format::FileMetadata;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity};
 use scandal::plan::{FieldId, IoCx, SortOrder};
 use scandal_parquet::{ParquetFileMetadata, ParquetMetadataLoader, ParquetSchemaMap};
@@ -78,6 +78,20 @@ pub enum CachedFileMetadata {
         /// Whether any `RowGroup` has committed `RowVersionManager` delete vectors.
         has_deletes: bool,
     },
+}
+
+impl CachedFileMetadata {
+    /// The file's metadata behind the declarative format API, or `None` for a format not yet
+    /// behind it.
+    #[must_use]
+    pub fn file_metadata(&self) -> Option<&dyn FileMetadata> {
+        match self {
+            Self::Parquet(file) => Some(file.as_ref()),
+            Self::Vortex(file) => Some(file.as_ref()),
+            #[cfg(feature = "duckdb")]
+            Self::DuckDb { .. } => None,
+        }
+    }
 }
 
 /// File format backed by a [`ScandalTableProvider`].

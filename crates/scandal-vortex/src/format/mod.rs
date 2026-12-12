@@ -2,10 +2,12 @@
 //! scan from them.
 
 mod plan;
+mod summary;
 #[cfg(test)]
 mod tests;
 mod zone_maps;
 mod zone_stats;
+mod zones;
 
 use std::fmt;
 use std::sync::Arc;
@@ -15,7 +17,9 @@ use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use scandal::compile::CompiledConjunct;
-use scandal::format::{FileFormat, FileMetadata, FilePlan, FileScanRequest};
+use scandal::format::{
+    FileFormat, FileMetadata, FilePlan, FileScanRequest, ZoneAnswers, ZoneGrain,
+};
 use scandal::io::ObjectId;
 use scandal::plan::{AggRequest, FieldId, IoCx, ScanQuery};
 use vortex_array::buffer::BufferHandle;
@@ -153,10 +157,13 @@ impl FileMetadata for VortexFileMetadata {
     }
 
     fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
-        request
-            .is_row_count()
-            .then(|| request.try_satisfy_from_zone_stats(None, self.row_count(), None))
-            .flatten()
+        self.summarize_from_footer(request)
+    }
+
+    fn zone_aggregates(&self, requests: &[AggRequest], _grain: ZoneGrain) -> Option<ZoneAnswers> {
+        let col = AggRequest::shared_top_field(requests)?;
+        let dtype = self.column_dtype(col)?;
+        Some(self.column_zones(col)?.answer(requests, &dtype))
     }
 
     fn plan<'a>(

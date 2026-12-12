@@ -12,18 +12,22 @@ use datafusion::common::{
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
-use parquet::file::statistics::Statistics as ParquetColStats;
 use rustc_hash::FxHashMap;
+use scandal::format::FileMetadata;
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{CoalesceConfig, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
-use scandal::plan::{FieldId, IoCx};
+use scandal::plan::{
+    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, IoCx,
+    NumericalAggregateOpts,
+};
 use scandal_parquet::{ParquetMetadataLoader, ParquetSchemaMap};
 use scandal_tokio::ScanRuntime;
 use scandal_tokio::{ObjectStoreDriver, SharedIoPump};
 use scandal_vortex::VortexPlanBuilder;
-use vortex_array::dtype::FieldPath;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::scalar::{PValue, Scalar};
-use vortex_array::stats::{Precision as VxPrecision, Stat};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexError, VortexResult};
 use vortex_session::VortexSession;
@@ -756,89 +760,20 @@ pub(super) fn extract_file_int_bounds(
         let mut all_valid = true;
 
         for cached in cached_files {
+            if let Some(file) = cached.file_metadata() {
+                let Some((lo, hi, nc)) = summarize_int_bounds(file, FieldId(col_idx), field) else {
+                    all_valid = false;
+                    break;
+                };
+                null_sum = null_sum.saturating_add(nc);
+                min_val = Some(min_val.map_or(lo, |cur| cur.min(lo)));
+                max_val = Some(max_val.map_or(hi, |cur| cur.max(hi)));
+                continue;
+            }
             match cached {
-                CachedFileMetadata::Parquet(file) => {
-                    let (metadata, schema_map) = (file.metadata(), file.schema_map());
-                    let Some(leaf_r) = schema_map.leaf_range(FieldId(col_idx)) else {
-                        all_valid = false;
-                        break;
-                    };
-                    if leaf_r.len() != 1 || metadata.num_row_groups() == 0 {
-                        all_valid = false;
-                        break;
-                    }
-                    let leaf_idx = leaf_r.start;
-                    for rg_idx in 0..metadata.num_row_groups() {
-                        let col_meta = metadata.row_group(rg_idx).column(leaf_idx);
-                        let Some(st) = col_meta.statistics() else {
-                            all_valid = false;
-                            break;
-                        };
-                        if st.is_min_max_deprecated() {
-                            all_valid = false;
-                            break;
-                        }
-                        if let Some(nc) = st.null_count_opt() {
-                            null_sum = null_sum.saturating_add(nc);
-                        } else if field.is_nullable() {
-                            all_valid = false;
-                            break;
-                        }
-                        let Some((lo, hi)) = parquet_stat_to_i64(st, field.data_type()) else {
-                            all_valid = false;
-                            break;
-                        };
-                        min_val = Some(min_val.map_or(lo, |cur| cur.min(lo)));
-                        max_val = Some(max_val.map_or(hi, |cur| cur.max(hi)));
-                    }
-                }
-                CachedFileMetadata::Vortex(file) => {
-                    let footer = file.footer();
-                    let Some(fs) = footer.statistics() else {
-                        all_valid = false;
-                        break;
-                    };
-                    let agg_opt = if let Some(sf) = footer.layout().dtype().as_struct_fields_opt() {
-                        sf.field_name(col_idx)
-                            .and_then(|n| fs.get_by_path(&FieldPath::from_name(n.clone())))
-                    } else if col_idx == 0 {
-                        fs.get_by_path(&FieldPath::root())
-                    } else {
-                        None
-                    };
-                    let Some((agg_st, _)) = agg_opt else {
-                        all_valid = false;
-                        break;
-                    };
-                    if field.is_nullable() {
-                        if let Some(nc_fn) = Stat::NullCount.aggregate_fn()
-                            && let VxPrecision::Exact(s) = agg_st.get(&nc_fn)
-                            && let Some(nc) = vx_scalar_u64(&s)
-                        {
-                            null_sum = null_sum.saturating_add(nc);
-                        } else {
-                            all_valid = false;
-                            break;
-                        }
-                    }
-                    let lo_opt = Stat::Min.aggregate_fn().and_then(|f| match agg_st.get(&f) {
-                        VxPrecision::Exact(s) | VxPrecision::Inexact(s) => {
-                            vx_scalar_to_i64(&s, field.data_type())
-                        }
-                        VxPrecision::Absent => None,
-                    });
-                    let hi_opt = Stat::Max.aggregate_fn().and_then(|f| match agg_st.get(&f) {
-                        VxPrecision::Exact(s) | VxPrecision::Inexact(s) => {
-                            vx_scalar_to_i64(&s, field.data_type())
-                        }
-                        VxPrecision::Absent => None,
-                    });
-                    let (Some(lo), Some(hi)) = (lo_opt, hi_opt) else {
-                        all_valid = false;
-                        break;
-                    };
-                    min_val = Some(min_val.map_or(lo, |cur| cur.min(lo)));
-                    max_val = Some(max_val.map_or(hi, |cur| cur.max(hi)));
+                CachedFileMetadata::Parquet(_) | CachedFileMetadata::Vortex(_) => {
+                    all_valid = false;
+                    break;
                 }
                 #[cfg(feature = "duckdb")]
                 CachedFileMetadata::DuckDb {
@@ -880,27 +815,27 @@ pub(super) fn extract_file_int_bounds(
     Arc::new(out)
 }
 
-pub(super) fn parquet_stat_to_i64(st: &ParquetColStats, dt: &DataType) -> Option<(i64, i64)> {
-    match (st, dt) {
-        (
-            ParquetColStats::Int32(s),
-            DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Date32
-            | DataType::UInt8
-            | DataType::UInt16,
-        ) => Some((i64::from(*s.min_opt()?), i64::from(*s.max_opt()?))),
-        (ParquetColStats::Int32(s), DataType::UInt32) => {
-            let lo = u32::from_ne_bytes(s.min_opt()?.to_ne_bytes());
-            let hi = u32::from_ne_bytes(s.max_opt()?.to_ne_bytes());
-            Some((i64::from(lo), i64::from(hi)))
-        }
-        (ParquetColStats::Int64(s), DataType::Int64 | DataType::Date64) => {
-            Some((*s.min_opt()?, *s.max_opt()?))
-        }
-        _ => None,
-    }
+/// File `file`'s exact `(min, max, null_count)` of integer column `col`, asked through
+/// [`FileMetadata::summarize`]; `None` unless all three are answered and both bounds convert.
+fn summarize_int_bounds(
+    file: &dyn FileMetadata,
+    col: FieldId,
+    field: &Field,
+) -> Option<(i64, i64, u64)> {
+    let ask = |func: AggregateFnRef| {
+        let request = AggRequest::top_field(file.dtype(), col, func).ok()?;
+        file.summarize(&request)
+    };
+    let nulls = vx_scalar_u64(&ask(NullCount.bind(AggregateEmptyOptions))?)?;
+    let lo = vx_scalar_to_i64(
+        &ask(Min.bind(NumericalAggregateOpts::default()))?,
+        field.data_type(),
+    )?;
+    let hi = vx_scalar_to_i64(
+        &ask(Max.bind(NumericalAggregateOpts::default()))?,
+        field.data_type(),
+    )?;
+    Some((lo, hi, nulls))
 }
 
 pub(super) fn vx_scalar_u64(s: &Scalar) -> Option<u64> {
