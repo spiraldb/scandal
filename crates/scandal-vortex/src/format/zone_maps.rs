@@ -5,6 +5,7 @@ use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::Poll;
 
+use futures::future::try_join_all;
 use rustc_hash::FxHashMap;
 use scandal::io::{ByteRead, ObjectId, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::plan::{FieldId, IoCx};
@@ -18,6 +19,7 @@ use vortex_file::Footer;
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::zoned::Zoned;
+use vortex_layout::segments::{SegmentId, SegmentSource};
 
 use super::zone_table::VortexZoneTable;
 use super::{VortexFileMetadata, VortexZoneStatEntry};
@@ -225,8 +227,47 @@ impl VortexFileMetadata {
         object: ObjectId,
         io: &mut IoCx<'_>,
     ) -> VortexResult<FxHashMap<u32, BufferHandle>> {
+        let wanted: Vec<(u32, ReadTarget)> = Self::zone_segment_ids(footer)?
+            .into_iter()
+            .filter_map(|raw_id| {
+                let spec = usize::try_from(raw_id)
+                    .ok()
+                    .and_then(|i| footer.segment_map().get(i))?;
+                Some((
+                    raw_id,
+                    ReadTarget {
+                        object,
+                        read: ByteRead::Range {
+                            offset: spec.offset,
+                            len: spec.length,
+                            alignment: spec.alignment,
+                        },
+                    },
+                ))
+            })
+            .collect();
+        if wanted.is_empty() {
+            return Ok(FxHashMap::default());
+        }
+        let handles = fetch_batch(io, wanted.iter().map(|&(_, target)| target), true).await?;
+        Ok(wanted.into_iter().map(|(id, _)| id).zip(handles).collect())
+    }
+
+    /// Requests the zone-map segment of every zoned top-level column from `segments`.
+    pub(super) async fn request_zone_segments(
+        footer: &Footer,
+        segments: &dyn SegmentSource,
+    ) -> VortexResult<FxHashMap<u32, BufferHandle>> {
+        let ids = Self::zone_segment_ids(footer)?;
+        let handles =
+            try_join_all(ids.iter().map(|&id| segments.request(SegmentId::from(id)))).await?;
+        Ok(ids.into_iter().zip(handles).collect())
+    }
+
+    /// The zone-map segments of every zoned top-level column, each once.
+    fn zone_segment_ids(footer: &Footer) -> VortexResult<Vec<u32>> {
         let root = footer.layout();
-        let mut wanted: Vec<(u32, ReadTarget)> = Vec::new();
+        let mut ids: Vec<u32> = Vec::new();
         for idx in 0..root.nslots().saturating_sub(1) {
             let Some(field_layout) = root.slot(idx + 1)? else {
                 continue;
@@ -239,32 +280,12 @@ impl VortexFileMetadata {
             };
             for seg_id in stats_layout.segment_ids() {
                 let raw_id = *seg_id;
-                if wanted.iter().any(|&(existing, _)| existing == raw_id) {
-                    continue;
-                }
-                if let Some(spec) = usize::try_from(raw_id)
-                    .ok()
-                    .and_then(|i| footer.segment_map().get(i))
-                {
-                    wanted.push((
-                        raw_id,
-                        ReadTarget {
-                            object,
-                            read: ByteRead::Range {
-                                offset: spec.offset,
-                                len: spec.length,
-                                alignment: spec.alignment,
-                            },
-                        },
-                    ));
+                if !ids.contains(&raw_id) {
+                    ids.push(raw_id);
                 }
             }
         }
-        if wanted.is_empty() {
-            return Ok(FxHashMap::default());
-        }
-        let handles = fetch_batch(io, wanted.iter().map(|&(_, target)| target), true).await?;
-        Ok(wanted.into_iter().map(|(id, _)| id).zip(handles).collect())
+        Ok(ids)
     }
 }
 
